@@ -414,3 +414,34 @@ test("Edit mode context menu places copy-link and insert-image as Gate and omits
     menu.getByRole("menuitem", { name: "上方插入行" }),
   ).toBeVisible();
 });
+
+test("Ctrl+E and toolbar inline-code toggle code on selection and empty caret in Edit mode", async ({
+  page,
+}) => {
+  await boot(page, "hello world!\n");
+  await selectText(page, "hello world");
+  await page.keyboard.press("Control+e");
+  expect(await saved(page)).toBe("`hello world`!\n");
+  await page.keyboard.press("Control+e");
+  expect(await saved(page)).toBe("hello world!\n");
+  await page.keyboard.press("Control+z");
+  expect(await saved(page)).toBe("`hello world`!\n");
+
+  await boot(page, "Start\n");
+  await caretAfter(page, "Start");
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Control+e");
+  await page.keyboard.type("code");
+  await page.keyboard.press("Control+e");
+  await page.keyboard.type("plain");
+  expect(await saved(page)).toBe("Start `code`plain\n");
+
+  await boot(page, "A\n");
+  await caretAfter(page, "A");
+  await page.keyboard.press("Space");
+  await button(page, "行内代码").click();
+  await page.keyboard.type("tb");
+  await button(page, "行内代码").click();
+  await page.keyboard.type("end");
+  expect(await saved(page)).toBe("A `tb`end\n");
+});

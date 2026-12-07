@@ -22,6 +22,7 @@ import {
   joinBackward,
   selectNodeBackward,
   exitCode,
+  toggleMark,
 } from "prosemirror-commands";
 import {
   splitListItem,
@@ -730,6 +731,7 @@ export function createRichEditor({
       "Mod-Shift-z": redo,
       "Mod-b": toggleFormat(M.strong),
       "Mod-i": toggleFormat(M.em),
+      "Mod-e": toggleMark(M.code),
       "Mod-k": (_s, _d, view) => editLink(view),
       ArrowLeft: chainCommands(
         codeEdge(-1),
