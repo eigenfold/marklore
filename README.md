@@ -154,7 +154,7 @@ Want to try it first? The [sample notebook](docs/sample-notebook-en) has formula
 
 **Update:** from v0.3.0, use `Settings → Background & system → Version → Check for updates`. Marklore downloads the new version, checks it, and restarts in the same place, installed or zip, so your settings, drafts, shortcuts, start at login and file registration stay as they are. You can also run the new installer by hand. Moving a zip copy to a new folder needs the registration again in `Settings → Background & system`. Settings and drafts live in your user profile (or in `data` in portable mode), never in the program folder. Coming from Folio Notes (before v0.2.0)? Quit it first, including the tray icon: Marklore moves its profile over on the first start.
 
-**Uninstall:** for the installed version, use `Settings → Apps` (or `Uninstall Marklore.exe` in the program folder); it also removes the start at login and file registration that point to it. For the zip version, delete the program folder. Either way your settings and recovery data stay in `%APPDATA%\Marklore` (`%APPDATA%\folio-notes` for Folio Notes); delete it to remove them too. It contains drafts in plain text, so do not share it.
+**Uninstall:** for the installed version, use `Settings → Apps` (or `Uninstall Marklore.exe` in the program folder); it also removes the start at login and file registration that point to it. For the zip version, delete the program folder. Either way your settings and recovery data stay in `%APPDATA%\Marklore-Electron` (`%APPDATA%\Marklore` or `%APPDATA%\folio-notes` in earlier versions); delete it to remove them too. It contains drafts in plain text, so do not share it.
 
 ## Getting started
 

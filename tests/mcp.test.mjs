@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { createAiStore, LAPSE_DAYS } from "../desktop/ai-store.mjs";
 import { createServer, dataFolder } from "../desktop/mcp-server.mjs";
+import { profileFolder } from "../desktop/profile-folder.mjs";
 
 const server = fileURLToPath(new URL("../desktop/mcp.mjs", import.meta.url));
 
@@ -39,9 +40,14 @@ async function setup() {
 }
 
 // The server as an AI starts it: a program speaking JSON-RPC on stdio.
-function start(data) {
+function start(data, extraEnv = {}) {
   const child = spawn(process.execPath, [server], {
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", FOLIO_DATA_DIR: data },
+    env: {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: "1",
+      ...(data ? { FOLIO_DATA_DIR: data } : {}),
+      ...extraEnv,
+    },
     stdio: ["pipe", "pipe", "inherit"],
   });
   const waiting = new Map();
@@ -330,9 +336,12 @@ test("the server finds the data folder the app uses", () => {
   );
   // Only a packaged copy is portable; development runs use the profile.
   if (process.platform === "win32") {
+    const current = path.join(env.APPDATA, "Marklore-Electron");
+    const oldElectron = path.join(env.APPDATA, "Marklore");
+    const legacy = path.join(env.APPDATA, "folio-notes");
     assert.equal(
       dataFolder({ env, executable: exe, exists: has([]) }),
-      path.join(env.APPDATA, "Marklore"),
+      current,
     );
     assert.equal(
       dataFolder({
@@ -340,13 +349,108 @@ test("the server finds the data folder the app uses", () => {
         executable: path.join("C:", "dev", "electron.exe"),
         exists: has([path.join("C:", "dev", "data")]),
       }),
-      path.join(env.APPDATA, "Marklore"),
+      current,
     );
-    // The Folio Notes folder until the app has moved it.
-    const legacy = path.join(env.APPDATA, "folio-notes");
+    // An Electron Marklore folder before the app has moved it.
     assert.equal(
-      dataFolder({ env, executable: exe, exists: has([legacy]) }),
+      dataFolder({
+        env,
+        executable: exe,
+        exists: has([oldElectron, path.join(oldElectron, "Local Storage")]),
+      }),
+      oldElectron,
+    );
+    // A Marklore folder without Electron markers is ignored.
+    assert.equal(
+      dataFolder({
+        env,
+        executable: exe,
+        exists: has([oldElectron, path.join(oldElectron, "session.json")]),
+      }),
+      current,
+    );
+    // Existing Marklore-Electron wins over an Electron Marklore folder.
+    assert.equal(
+      dataFolder({
+        env,
+        executable: exe,
+        exists: has([
+          current,
+          oldElectron,
+          path.join(oldElectron, "Local Storage"),
+        ]),
+      }),
+      current,
+    );
+    // The Folio Notes folder (with Electron markers) until the app moves it.
+    assert.equal(
+      dataFolder({
+        env,
+        executable: exe,
+        exists: has([legacy, path.join(legacy, "Preferences")]),
+      }),
       legacy,
     );
   }
 });
+
+if (process.platform === "win32") {
+  test("the spawned MCP server finds data in APPDATA before and after the move", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "folio-mcp-move-"));
+    const appData = path.join(root, "roaming");
+    const notes = path.join(root, "Notes");
+    const oldDir = path.join(appData, "Marklore");
+    try {
+      await fs.mkdir(notes, { recursive: true });
+      await fs.writeFile(path.join(notes, "hello.md"), "# Hello\nBody\n");
+      await fs.mkdir(path.join(oldDir, "Local Storage", "leveldb"), {
+        recursive: true,
+      });
+      await fs.writeFile(
+        path.join(oldDir, "Local Storage", "leveldb", "CURRENT"),
+        "MANIFEST-000001\n",
+      );
+      const store = createAiStore(path.join(oldDir, "ai"));
+      await store.writeAccess({ libraries: [{ path: notes }], excluded: [] });
+
+      const mcpEnv = {
+        FOLIO_DATA_DIR: "",
+        FOLIO_PROFILE_DIR: "",
+        APPDATA: appData,
+      };
+      const initAndRead = async () => {
+        const ai = start(null, mcpEnv);
+        const exited = new Promise((resolve) => ai.child.once("exit", resolve));
+        try {
+          await ai.request("initialize", {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "claude-code", version: "1" },
+          });
+          const libs = await ai.call("list_libraries");
+          assert.deepEqual(
+            libs.map((l) => l.library),
+            ["Notes"],
+          );
+          const note = await ai.call("read_note", { note: "Notes/hello.md" });
+          assert.match(note.text, /# Hello/);
+        } finally {
+          ai.close();
+          await exited;
+        }
+      };
+
+      // Before the app runs: MCP reads from Marklore without moving it.
+      await initAndRead();
+      await assert.rejects(fs.access(path.join(appData, "Marklore-Electron")));
+
+      // App moves Marklore -> Marklore-Electron; MCP reads from the new folder.
+      const moved = profileFolder(appData);
+      assert.equal(moved, path.join(appData, "Marklore-Electron"));
+      await fs.access(path.join(moved, "ai", "access.json"));
+      await initAndRead();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+}

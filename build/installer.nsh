@@ -5,7 +5,8 @@
 ; the running Marklore.exe (desktop/integration.mjs). Uninstalling removes the
 ; entries that point at this installation; an upgrade keeps them, since the
 ; program stays at the same path. Entries of another copy (a zip version
-; elsewhere) are left alone. Notes and settings in %APPDATA%\Marklore are kept.
+; elsewhere) are left alone. Notes and settings in %APPDATA%\Marklore-Electron
+; are kept, and %APPDATA%\Marklore is never touched.
 
 !macro markloreForgetIfOurs VALUE
   ; True when VALUE starts with "$INSTDIR\Marklore.exe" (quoted).

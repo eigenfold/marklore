@@ -35,7 +35,8 @@ $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $uninstallRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Marklore.lnk'
 $desktopLink = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Marklore.lnk'
-$appData = Join-Path $env:APPDATA 'Marklore'
+$appData = Join-Path $env:APPDATA 'Marklore-Electron'
+$nativeAppData = Join-Path $env:APPDATA 'Marklore'
 function Snapshot($path) {
   if (-not (Test-Path $path)) { return '' }
   (Get-ChildItem $path -Recurse -Force | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" }) -join "`n"
@@ -91,6 +92,7 @@ $before = @{
   patchKey = Test-Path 'HKCU:\Software\Classes\.patch'
 }
 $appDataBefore = Snapshot $appData
+$nativeAppDataBefore = Snapshot $nativeAppData
 $desktopHad = Test-Path $desktopLink
 $menuHad = Test-Path $startMenu
 
@@ -245,7 +247,8 @@ Check 'shortcuts as before' (((Test-Path $desktopLink) -eq $desktopHad) -and ((T
 foreach ($link in $shortcutBackup.Keys) {
   Check "own shortcut restored: $([IO.Path]::GetFileName([IO.Path]::GetDirectoryName($link)))" ((Get-FileHash -LiteralPath $link).Hash -eq (Get-FileHash -LiteralPath $shortcutBackup[$link]).Hash)
 }
-# The running copy keeps writing to its profile: check it is still there.
-Check '%APPDATA%\Marklore kept' ((-not $appDataBefore) -or (Test-Path (Join-Path $appData 'session.json')))
+# The running copy keeps writing to its profile: check both are still there.
+Check '%APPDATA%\Marklore-Electron kept' ((-not $appDataBefore) -or (Test-Path (Join-Path $appData 'session.json')))
+Check '%APPDATA%\Marklore kept' ((-not $nativeAppDataBefore) -or (Test-Path $nativeAppData))
 $results
 "failed: $failed"

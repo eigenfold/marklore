@@ -1,40 +1,14 @@
 // Marklore's MCP server (desktop/mcp.mjs starts it): JSON-RPC messages in
 // and out, the data folder the app uses, and the tools (desktop/mcp-tools.mjs).
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import { createTools, INSTRUCTIONS } from "./mcp-tools.mjs";
 import { createChannel, pushes, CHANNEL_INSTRUCTIONS } from "./mcp-channel.mjs";
-import { isPortable, portableDir } from "./portable.mjs";
-import { profileName, legacyProfileName } from "./profile-folder.mjs";
-
-// The folder Electron's app.getPath("appData") gives on each system.
-function appData(env = process.env) {
-  if (process.platform === "win32")
-    return env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
-  if (process.platform === "darwin")
-    return path.join(os.homedir(), "Library", "Application Support");
-  return env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
-}
+import { resolveDataFolder } from "./profile-folder.mjs";
 
 // As desktop/main.mjs chooses it: an isolated profile (tests), a portable
-// copy's "data" folder, or the profile folder (the old Folio Notes one while
-// it has not been moved yet; only the app moves it).
-export function dataFolder({
-  env = process.env,
-  executable = process.execPath,
-  exists = fs.existsSync,
-} = {}) {
-  const isolated = env.FOLIO_DATA_DIR;
-  if (isolated && path.isAbsolute(isolated)) return isolated;
-  const packaged = !/^electron(\.exe)?$/i.test(path.basename(executable));
-  if (packaged && isPortable(executable, exists))
-    return portableDir(executable);
-  const stand = env.FOLIO_PROFILE_DIR;
-  if (stand && path.isAbsolute(stand)) return stand;
-  const current = path.join(appData(env), profileName),
-    legacy = path.join(appData(env), legacyProfileName);
-  return exists(current) || !exists(legacy) ? current : legacy;
+// copy's "data" folder, or the profile folder (the old Marklore / Folio Notes
+// one while it has not been moved yet; only the app moves it).
+export function dataFolder(options = {}) {
+  return resolveDataFolder({ ...options, migrate: false }).userData;
 }
 
 // The versions of the protocol this server speaks, newest first.
