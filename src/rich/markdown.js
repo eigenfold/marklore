@@ -391,6 +391,17 @@ const tokenizer = {
   parse(src, env) {
     const tokens = foldDetails(md.parse(src, env), env);
     restorePipes(tokens, env.mathPipe);
+    // Preserve inline footnotes `^[...]` with their raw source instead of falling
+    // back to an undefined label.
+    const inlineFootnotes = env.footnotes?.list;
+    if (inlineFootnotes) {
+      for (const tok of tokens)
+        for (const child of tok.children || [])
+          if (child.type === "footnote_ref" && child.meta?.label == null) {
+            const raw = inlineFootnotes[child.meta?.id]?.content;
+            if (raw != null) child.meta.source = `^[${raw}]`;
+          }
+    }
     // Escaped characters ("\*") stay separate tokens for the reading view's
     // source positions; here they are text like any other.
     for (const tok of tokens)
@@ -585,7 +596,10 @@ const parser = new MarkdownParser(schema, tokenizer, {
   },
   footnote_ref: {
     node: "raw_inline",
-    getAttrs: (tok) => ({ source: `[^${tok.meta.label}]`, kind: "footnote" }),
+    getAttrs: (tok) => ({
+      source: tok.meta.source ?? `[^${tok.meta.label}]`,
+      kind: "footnote",
+    }),
   },
 });
 

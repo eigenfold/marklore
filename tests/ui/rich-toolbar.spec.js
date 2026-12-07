@@ -395,6 +395,7 @@ test("Edit mode context menu places copy-link and insert-image as Gate and omits
   const labels = await menu.locator('[role="menuitem"]').allTextContents();
   expect(labels).toEqual([
     "复制指向这里的链接",
+    "折叠块Ctrl+Shift+D",
     "插入表格",
     "插入图片",
     "添加属性",
@@ -413,4 +414,64 @@ test("Edit mode context menu places copy-link and insert-image as Gate and omits
   await expect(
     menu.getByRole("menuitem", { name: "上方插入行" }),
   ).toBeVisible();
+});
+
+test("Ctrl+E and toolbar inline-code toggle code on selection and empty caret in Edit mode", async ({
+  page,
+}) => {
+  await boot(page, "hello world!\n");
+  await selectText(page, "hello world");
+  await page.keyboard.press("Control+e");
+  expect(await saved(page)).toBe("`hello world`!\n");
+  await page.keyboard.press("Control+e");
+  expect(await saved(page)).toBe("hello world!\n");
+  await page.keyboard.press("Control+z");
+  expect(await saved(page)).toBe("`hello world`!\n");
+
+  await boot(page, "Start\n");
+  await caretAfter(page, "Start");
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Control+e");
+  await page.keyboard.type("code");
+  await page.keyboard.press("Control+e");
+  await page.keyboard.type("plain");
+  expect(await saved(page)).toBe("Start `code`plain\n");
+
+  await boot(page, "A\n");
+  await caretAfter(page, "A");
+  await page.keyboard.press("Space");
+  await button(page, "行内代码").click();
+  await page.keyboard.type("tb");
+  await button(page, "行内代码").click();
+  await page.keyboard.type("end");
+  expect(await saved(page)).toBe("A `tb`end\n");
+});
+
+test("Ctrl+Alt+F and toolbar footnote insert [^N] and [^N]: at end with 1-step undo", async ({
+  page,
+}) => {
+  await boot(page, "Hello world.\n");
+  await caretAfter(page, "world");
+  await page.keyboard.press("Control+Alt+f");
+  expect(await saved(page)).toBe("Hello world[^1].\n\n[^1]: \n");
+  await page.keyboard.press("Control+z");
+  expect(await saved(page)).toBe("Hello world.\n");
+
+  await page.keyboard.press("Control+Alt+f");
+  await page.keyboard.type("First note.");
+  await caretAfter(page, "Hello");
+  await expect(
+    editor(page).locator('.raw-block[data-kind="footnote"]'),
+  ).toHaveCount(1);
+  expect(await saved(page)).toBe("Hello world[^1].\n\n[^1]: First note.\n");
+
+  await button(page, "插入脚注").click();
+  await page.keyboard.type("Second note.");
+  await caretAfter(page, "Hello");
+  await expect(
+    editor(page).locator('.raw-block[data-kind="footnote"]'),
+  ).toHaveCount(2);
+  expect(await saved(page)).toBe(
+    "Hello[^2] world[^1].\n\n[^1]: First note.\n\n[^2]: Second note.\n",
+  );
 });

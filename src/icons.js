@@ -1,6 +1,8 @@
 const paths = {
   inlineMath: '<path d="M4 6 1 12l3 6m16-12 3 6-3 6M9 9l6 6m0-6-6 6"/>',
   rule: '<path d="M3 12h18"/>',
+  footnote:
+    '<path d="M4 9h9M17.5 4.5v6M16 5.8 17.5 4.5M16 10.5h3M4 15.5h16M4 19.5h10"/>',
   // An image to one side of the line, or in its middle.
   alignLeft:
     '<path d="M4 4v16"/><rect x="7" y="8" width="9" height="8" rx="1"/>',
@@ -19,6 +21,7 @@ const paths = {
   task: '<rect x="3" y="5" width="7" height="7" rx="1"/><path d="m4 8 2 2 5-6M14 8h7M3 18h18"/>',
   quote:
     '<path d="M10 6H4v7h6V6Zm0 7c0 4-2 6-5 6M20 6h-6v7h6V6Zm0 7c0 4-2 6-5 6"/>',
+  details: '<path d="m4 7 4 3-4 3V7ZM11 10h9M8 15h12M8 19h8"/>',
   codeBlock:
     '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="m8 9-3 3 3 3m8-6 3 3-3 3m-3-7-2 10"/>',
   link: '<path d="m10 14 4-4m-6 2-2 2a4 4 0 0 0 6 6l3-3m1-5 2-2a4 4 0 0 0-6-6L9 7"/>',

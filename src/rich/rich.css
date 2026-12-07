@@ -184,9 +184,19 @@
 .rich-menu button {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 16px;
   text-align: left;
   padding: 5px 10px;
+}
+.rich-menu-check {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+}
+.rich-menu-check svg {
+  width: 14px;
+  height: 14px;
 }
 .rich-menu kbd {
   color: var(--muted);
@@ -222,7 +232,8 @@
     .table-scroll,
     .image-line,
     .image-row,
-    hr
+    hr,
+    .rich-details
   ) {
   content-visibility: auto;
 }
@@ -728,43 +739,42 @@
   .raw-inline[data-kind="anchor"] {
   left: -2.4em;
 }
-/* <details> folds: card styling and marker matching Read mode; clicking the
-   marker before the summary folds and unfolds. */
+/* <details> folds: borderless prose styling and marker matching Read mode;
+   clicking the marker before the summary folds and unfolds. */
 #rich .rich-details {
+  --details-inset: 0px;
   position: relative;
-  margin: var(--gap-details-y) 0;
-  padding: var(--pad-details);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--bg);
+  margin: 0 0 var(--gap-p-mb);
+  padding: 0 0 0 var(--details-inset);
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
 }
-#rich .rich-details.rich-folded:is(:hover, :focus-within),
-#rich .rich-details:has(> .rich-summary:is(:hover, :focus-visible)) {
-  border-color: color-mix(in srgb, var(--accent) 38%, var(--line));
-  box-shadow: 0 2px 9px #0000000a;
+#rich :is(li, blockquote, .rich-details) .rich-details {
+  --details-inset: 18px;
 }
-#rich .rich-details.rich-folded:is(:hover, :focus-within) {
-  background: color-mix(in srgb, var(--accent) 3%, var(--bg));
-}
-#rich
-  .rich-details.rich-folded:is(:hover, :focus-within)
-  > .rich-summary::before,
 #rich .rich-details > .rich-summary:is(:hover, :focus-visible)::before {
-  color: var(--accent);
+  background-color: var(--accent);
 }
 #rich .rich-summary {
   position: relative;
-  margin: 0 0 0 1.25em;
-  font-weight: var(--strong-weight, 600);
+  margin: 0;
+  min-height: calc(1em * var(--prose-lh, 1.72));
+  font-weight: inherit;
 }
 #rich .rich-summary::before {
-  content: "▸";
-  display: inline-block;
-  text-align: center;
+  content: "";
   position: absolute;
-  left: -1.25em;
-  width: 1em;
-  color: var(--muted);
+  left: -25px;
+  top: calc(0.5em * var(--prose-lh, 1.72) - 12px);
+  width: 24px;
+  height: 24px;
+  background-color: var(--muted);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M4 2.5 10 6 4 9.5Z'/%3E%3C/svg%3E")
+    center / 12px 12px no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M4 2.5 10 6 4 9.5Z'/%3E%3C/svg%3E")
+    center / 12px 12px no-repeat;
   cursor: pointer;
   transform: rotate(90deg);
 }
@@ -773,7 +783,9 @@
 }
 @media (prefers-reduced-motion: no-preference) {
   #rich .rich-summary::before {
-    transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition:
+      transform 140ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 120ms ease;
   }
 }
 #rich .rich-folded:not([data-fold-animating]) > :not(.rich-summary) {
@@ -782,20 +794,12 @@
 #rich
   .rich-details:is(:not(.rich-folded), [data-fold-animating="collapsing"])
   > :nth-child(2 of :not(.anchor-only)) {
-  margin-top: var(--gap-details-inner);
+  margin-top: var(--gap-p-mb);
 }
 #rich
   .rich-details:is(:not(.rich-folded), [data-fold-animating="collapsing"])
   > :nth-last-child(1 of :not(.anchor-only)):not(.rich-summary) {
   margin-bottom: 0;
-}
-@media (prefers-reduced-motion: no-preference) {
-  #rich .rich-details {
-    transition:
-      border-color 120ms ease,
-      background-color 120ms ease,
-      box-shadow 120ms ease;
-  }
 }
 /* An image's box: its address and its description side by side, its
    layout below (image-layout.js). */
