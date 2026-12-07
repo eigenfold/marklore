@@ -21,7 +21,7 @@ import { normalizeExcluded, excludedBy } from "./excluded.mjs";
 import { createExporter } from "./export.mjs";
 import { createIntegration } from "./integration.mjs";
 import { createUpdater, distrusted } from "./updater.mjs";
-import { profileFolder } from "./profile-folder.mjs";
+import { resolveDataFolder } from "./profile-folder.mjs";
 import { createLibraryWatch } from "./library-watch.mjs";
 import { createIndex, indexKind } from "./native-index.mjs";
 import { createLinkOpener } from "./links.mjs";
@@ -77,24 +77,17 @@ const profile = process.env.FOLIO_DATA_DIR;
 // FOLIO_PROFILE_DIR stands in for it in tests (unlike FOLIO_DATA_DIR, it
 // keeps portable detection), so they never touch the real profile.
 const stand = process.env.FOLIO_PROFILE_DIR;
-// Named explicitly, not derived from the app name, so it survives renames;
-// the Folio Notes folder is moved here on first start (profile-folder.mjs).
-// An isolated profile (FOLIO_DATA_DIR) must not move the real one either.
-const profileData =
-  stand && path.isAbsolute(stand)
-    ? stand
-    : profile && path.isAbsolute(profile)
-      ? profile
-      : profileFolder(app.getPath("appData"));
 if (!profile && app.isPackaged) retireDisabled(process.execPath);
-const portable = !profile && app.isPackaged && isPortable(process.execPath);
-if (profile && path.isAbsolute(profile)) app.setPath("userData", profile);
-else if (!portable) app.setPath("userData", profileData);
-else {
-  app.setPath("userData", portableDir(process.execPath));
-  // Chromium caches stay in the profile (see portable.mjs).
-  app.setPath("sessionData", profileData);
-}
+const { userData, profileData, portable } = resolveDataFolder({
+  env: process.env,
+  appDataDir: app.getPath("appData"),
+  executable: process.execPath,
+  packaged: app.isPackaged,
+  migrate: true,
+});
+app.setPath("userData", userData);
+// Chromium caches stay in the profile (see portable.mjs).
+if (portable) app.setPath("sessionData", profileData);
 // Set while moving the data between modes, just before restarting.
 let switchingData = false;
 const files = new FileStore({
