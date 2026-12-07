@@ -293,8 +293,26 @@ test("parseBlocks turns mermaid fences into diagram raw blocks", () => {
   assert.equal(nodes[0].attrs.kind, "diagram");
   assert.equal(nodes[0].attrs.source, src);
 
-  const nested = parseBlocks("- item\n\n  ```mermaid\n  flowchart LR\n    A --> B\n  ```");
+  const nested = parseBlocks(
+    "- item\n\n  ```mermaid\n  flowchart LR\n    A --> B\n  ```",
+  );
   const child = nested[0].firstChild.child(1);
   assert.equal(child.type.name, "raw_block");
   assert.equal(child.attrs.kind, "diagram");
+});
+
+test("inline footnotes ^[...] round-trip unchanged instead of [^undefined]", () => {
+  const src = "Text^[inline note] after.\n";
+  const loaded = load(src);
+  let footnoteSource = null;
+  loaded.doc.descendants((node) => {
+    if (node.type.name === "raw_inline" && node.attrs.kind === "footnote")
+      footnoteSource = node.attrs.source;
+  });
+  assert.equal(footnoteSource, "^[inline note]");
+  assert.equal(write(loaded.doc, loaded).text, src);
+  assert.equal(
+    edit(src, type("after", "more ")).text,
+    "Text^[inline note] more after.\n",
+  );
 });

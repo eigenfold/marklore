@@ -53,6 +53,7 @@ const buttons = [
   ["math", t("公式块"), "∑"],
   ["inlineMath", t("行内公式"), icon("inlineMath")],
   ["rule", t("分割线"), icon("rule")],
+  ["footnote", t("插入脚注"), icon("footnote"), "Ctrl+Alt+F"],
   ["link", t("插入链接"), icon("link"), "Ctrl+K"],
   ["image", t("插入图片"), icon("image")],
   ["table", t("插入表格"), icon("table")],
@@ -106,9 +107,16 @@ export function wireEditing({
     [
       t("插入内容"),
       [
-        ...["link", "image", "table", "code", "math", "rule", "properties"].map(
-          (id) => `[data-edit="${id}"]`,
-        ),
+        ...[
+          "link",
+          "image",
+          "table",
+          "code",
+          "math",
+          "rule",
+          "footnote",
+          "properties",
+        ].map((id) => `[data-edit="${id}"]`),
       ],
     ],
   ];
@@ -295,6 +303,7 @@ export function wireEditing({
         ["Mod-i", "italic"],
         ["Mod-e", "inline"],
         ["Mod-Shift-d", "details"],
+        ["Mod-Alt-f", "footnote"],
         ["Mod-k", "link"],
       ].map(([key, action]) => ({ key, run: () => execute(action) })),
       { key: "Tab", run: () => tableCell(view, 1) },

@@ -1,6 +1,8 @@
 const paths = {
   inlineMath: '<path d="M4 6 1 12l3 6m16-12 3 6-3 6M9 9l6 6m0-6-6 6"/>',
   rule: '<path d="M3 12h18"/>',
+  footnote:
+    '<path d="M4 9h9M17.5 4.5v6M16 5.8 17.5 4.5M16 10.5h3M4 15.5h16M4 19.5h10"/>',
   // An image to one side of the line, or in its middle.
   alignLeft:
     '<path d="M4 4v16"/><rect x="7" y="8" width="9" height="8" rx="1"/>',

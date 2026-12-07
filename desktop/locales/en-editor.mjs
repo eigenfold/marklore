@@ -18,6 +18,7 @@ export default {
   公式块: "Formula block",
   行内公式: "Inline formula",
   分割线: "Divider",
+  插入脚注: "Insert footnote",
   插入链接: "Insert link",
   插入图片: "Insert image",
   插入表格: "Insert table",

@@ -188,3 +188,10 @@ test("details wraps selection or inserts empty fold with blank lines around summ
     "Intro\n\n<details>\n<summary></summary>\n\n</details>\n",
   );
 });
+test("footnote inserts next unused reference and definition at end", () => {
+  const first = edit("Hello world.\n", 11, 11, "footnote");
+  assert.equal(first.text, "Hello world[^1].\n\n[^1]: \n");
+  assert.equal(first.selection.anchor, first.text.length - 1);
+  const second = edit("A[^1] B C.\n\n[^1]: one\n", 7, 7, "footnote");
+  assert.equal(second.text, "A[^1] B[^2] C.\n\n[^1]: one\n\n[^2]: \n");
+});

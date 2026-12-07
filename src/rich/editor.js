@@ -75,7 +75,12 @@ import { linkPlugins, editLink } from "./links.js";
 import { details } from "./details.js";
 import { richSections } from "./sections.js";
 import { selectionBubble } from "./bubble.js";
-import { toggleFormat, toggleDetails, trimmed } from "./commands.js";
+import {
+  toggleFormat,
+  toggleDetails,
+  insertFootnote,
+  trimmed,
+} from "./commands.js";
 import { codeColors } from "./code.js";
 import { imageBox } from "./images.js";
 import {
@@ -748,6 +753,7 @@ export function createRichEditor({
       "Mod-i": toggleFormat(M.em),
       "Mod-e": toggleMark(M.code),
       "Mod-Shift-d": toggleDetails,
+      "Mod-Alt-f": insertFootnote,
       "Mod-k": (_s, _d, view) => editLink(view),
       ArrowLeft: chainCommands(
         codeEdge(-1),

@@ -100,6 +100,42 @@ export function toggleDetailsDefaultOpen(state, dispatch) {
   );
   return true;
 }
+function nextFootnoteNumber(doc) {
+  const used = new Set();
+  const scan = (s) => {
+    if (!s) return;
+    for (const m of s.matchAll(/\[\^(\d+)\]/g)) used.add(Number(m[1]));
+  };
+  doc.descendants((node) => {
+    if (node.isText) scan(node.text);
+    if (node.attrs?.source) scan(node.attrs.source);
+    if (node.attrs?.raw) scan(node.attrs.raw);
+  });
+  let n = 1;
+  while (used.has(n)) n++;
+  return n;
+}
+export function insertFootnote(state, dispatch) {
+  const { $from, to } = state.selection;
+  if (!$from.parent.inlineContent || $from.parent.type === S.code_block)
+    return false;
+  const n = nextFootnoteNumber(state.doc);
+  const defText = `[^${n}]: `;
+  const refNode = S.raw_inline.create({
+    source: `[^${n}]`,
+    kind: "footnote",
+  });
+  const defBlock = S.code_block.create(
+    { params: OPEN_RAW + "footnote", lead: "", tail: "" },
+    schema.text(defText),
+  );
+  const tr = state.tr.insert(to, refNode);
+  const defPos = tr.doc.content.size;
+  tr.insert(defPos, defBlock);
+  tr.setSelection(TextSelection.create(tr.doc, defPos + 1 + defText.length));
+  dispatch?.(tr.scrollIntoView());
+  return true;
+}
 function inside(state, type) {
   const { $from } = state.selection;
   for (let d = $from.depth; d > 0; d--)
@@ -429,6 +465,9 @@ export function richCommand(view, action, options = {}) {
       break;
     case "inlineMath":
       done = run(inlineMath);
+      break;
+    case "footnote":
+      done = run(insertFootnote);
       break;
     case "link":
       done = editLink(view);

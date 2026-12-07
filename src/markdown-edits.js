@@ -180,6 +180,19 @@ export function markdownEdit(text, from, to, action, options = {}) {
     return block(`$$\n${body}\n$$`, 3, body.length);
   }
   if (action === "rule") return block("---", 3, 0);
+  if (action === "footnote") {
+    const used = new Set();
+    for (const m of text.matchAll(/\[\^(\d+)\]/g)) used.add(Number(m[1]));
+    let n = 1;
+    while (used.has(n)) n++;
+    const refStr = `[^${n}]`;
+    const defStr = `[^${n}]: `;
+    const trimmedTail = text.slice(to).replace(/[\r\n]+$/, "");
+    const hadEol = text.endsWith("\n");
+    const prefix = refStr + trimmedTail + "\n\n" + defStr;
+    const caret = to + prefix.length;
+    return result(to, text.length, prefix + (hadEol ? "\n" : ""), caret, caret);
+  }
   if (action === "details") {
     const head = "<details>\n<summary>";
     const body = selected
