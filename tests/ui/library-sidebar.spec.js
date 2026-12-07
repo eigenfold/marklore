@@ -424,10 +424,24 @@ test("Ctrl held on a note row previews it beside the sidebar; without Ctrl nothi
   await expect(card).toBeHidden();
   await page.mouse.move(900, 400);
   await page.keyboard.down("Control");
+  // Not at once: measured in the page, so a slow runner cannot make the
+  // card look early (the pointer move itself may take longer than the delay).
+  await page.evaluate(() => {
+    const start = performance.now();
+    window.__ctrlPreviewAfter = undefined;
+    const watch = () => {
+      const el = document.querySelector("#link-preview");
+      if (el && el.checkVisibility())
+        window.__ctrlPreviewAfter = performance.now() - start;
+      else requestAnimationFrame(watch);
+    };
+    watch();
+  });
   await row.hover();
-  await page.waitForTimeout(120);
-  await expect(card).toBeHidden();
   await expect(card).toBeVisible();
+  expect(
+    await page.evaluate(() => window.__ctrlPreviewAfter),
+  ).toBeGreaterThanOrEqual(200);
   await expect(card.locator("article")).toContainText("第一题的内容");
   await expect(page.locator("#tree-tip")).toBeHidden();
   const [sidebar, at] = await page.evaluate(() => [
