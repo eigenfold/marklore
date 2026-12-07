@@ -175,3 +175,16 @@ test("table sizes are bounded and the first header remains selected", () => {
   );
   assert.throws(() => edit("", 0, 0, "table", { columns: 1000, rows: 3 }));
 });
+test("details wraps selection or inserts empty fold with blank lines around summary", () => {
+  const wrapped = edit("First.\n\nBody text.", 8, 18, "details");
+  assert.equal(
+    wrapped.text,
+    "First.\n\n<details>\n<summary></summary>\n\nBody text.\n\n</details>\n",
+  );
+  assert.equal(wrapped.selection.anchor, 27);
+  const empty = edit("Intro", 5, 5, "details");
+  assert.equal(
+    empty.text,
+    "Intro\n\n<details>\n<summary></summary>\n\n</details>\n",
+  );
+});

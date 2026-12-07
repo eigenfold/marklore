@@ -31,6 +31,75 @@ function listAround(state) {
   }
   return null;
 }
+function findDetails($pos) {
+  for (let d = $pos.depth; d > 0; d--) {
+    const node = $pos.node(d);
+    if (node.type === S.details) return { node, pos: $pos.before(d), depth: d };
+  }
+  return null;
+}
+function withDetailsOpenAttr(head, open) {
+  return head.replace(/^(<details\b)([^>]*)(>)/i, (_m, tag, attrs, gt) => {
+    const stripped = attrs.replace(
+      /\s+\bopen(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/gi,
+      "",
+    );
+    return open ? `${tag}${stripped} open${gt}` : `${tag}${stripped}${gt}`;
+  });
+}
+export function toggleDetails(state, dispatch) {
+  const { $from, $to } = state.selection;
+  const hit = findDetails($from);
+  if (hit) {
+    const { node, pos } = hit;
+    const summary = node.child(0);
+    const unwrapped = [];
+    if (summary.content.size > 0)
+      unwrapped.push(S.paragraph.create(null, summary.content));
+    for (let i = 1; i < node.childCount; i++) unwrapped.push(node.child(i));
+    if (!unwrapped.length) unwrapped.push(S.paragraph.create());
+    const tr = state.tr.replaceWith(pos, pos + node.nodeSize, unwrapped);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 1)));
+    dispatch?.(tr.scrollIntoView());
+    return true;
+  }
+  const range = $from.blockRange($to);
+  if (
+    !range ||
+    !range.parent.canReplaceWith(range.startIndex, range.endIndex, S.details)
+  )
+    return false;
+  const body = [];
+  for (let i = range.startIndex; i < range.endIndex; i++)
+    body.push(range.parent.child(i));
+  const fold = S.details.create(
+    {
+      head: "<details>\n<summary>",
+      tail: "</summary>",
+      close: "</details>",
+      open: false,
+    },
+    [S.details_summary.create(), ...body],
+  );
+  const tr = state.tr.replaceWith(range.start, range.end, fold);
+  tr.setSelection(TextSelection.create(tr.doc, range.start + 2));
+  dispatch?.(tr.scrollIntoView());
+  return true;
+}
+export function toggleDetailsDefaultOpen(state, dispatch) {
+  const hit = findDetails(state.selection.$from);
+  if (!hit) return false;
+  const { node, pos } = hit;
+  const open = !node.attrs.open;
+  dispatch?.(
+    state.tr.setNodeMarkup(pos, null, {
+      ...node.attrs,
+      open,
+      head: withDetailsOpenAttr(node.attrs.head, open),
+    }),
+  );
+  return true;
+}
 function inside(state, type) {
   const { $from } = state.selection;
   for (let d = $from.depth; d > 0; d--)
@@ -348,6 +417,9 @@ export function richCommand(view, action, options = {}) {
       break;
     case "quote":
       done = run(inside(state, S.blockquote) ? lift : wrapIn(S.blockquote));
+      break;
+    case "details":
+      done = run(toggleDetails);
       break;
     case "code":
       done = run(codeBlock(options));

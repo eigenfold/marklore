@@ -75,7 +75,7 @@ import { linkPlugins, editLink } from "./links.js";
 import { details } from "./details.js";
 import { richSections } from "./sections.js";
 import { selectionBubble } from "./bubble.js";
-import { toggleFormat, trimmed } from "./commands.js";
+import { toggleFormat, toggleDetails, trimmed } from "./commands.js";
 import { codeColors } from "./code.js";
 import { imageBox } from "./images.js";
 import {
@@ -317,6 +317,21 @@ const blockOnEnter = (state, dispatch) => {
       S.horizontal_rule.create({ markup: text }),
       S.paragraph.create(),
     ]);
+    tr.setSelection(TextSelection.create(tr.doc, from + 2));
+  } else if (text.toLowerCase() === "<details>") {
+    tr.replaceWith(
+      from,
+      to,
+      S.details.create(
+        {
+          head: "<details>\n<summary>",
+          tail: "</summary>",
+          close: "</details>",
+          open: false,
+        },
+        [S.details_summary.create(), S.paragraph.create()],
+      ),
+    );
     tr.setSelection(TextSelection.create(tr.doc, from + 2));
   } else return false;
   dispatch?.(tr.scrollIntoView());
@@ -732,6 +747,7 @@ export function createRichEditor({
       "Mod-b": toggleFormat(M.strong),
       "Mod-i": toggleFormat(M.em),
       "Mod-e": toggleMark(M.code),
+      "Mod-Shift-d": toggleDetails,
       "Mod-k": (_s, _d, view) => editLink(view),
       ArrowLeft: chainCommands(
         codeEdge(-1),

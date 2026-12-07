@@ -17,6 +17,8 @@ import { schema } from "./markdown.js";
 import { linkAt, editLink, setHref } from "./links.js";
 import { richAnchorMenuState, copyRichLinkHere } from "../link-here.js";
 import { triggerInsertImage } from "../editing.js";
+import { icon } from "../icons.js";
+import { toggleDetails, toggleDetailsDefaultOpen } from "./commands.js";
 
 export function attachMenu(view, { follow, extra = () => [] }) {
   const menu = document.createElement("div");
@@ -124,6 +126,26 @@ export function attachMenu(view, { follow, extra = () => [] }) {
       items.push([t("删除这一列"), run(deleteColumn)]);
       items.push([t("删除表格"), run(deleteTable)]);
     } else {
+      let inDetails = null;
+      const { $from } = state.selection;
+      for (let d = $from.depth; d > 0; d--) {
+        if ($from.node(d).type === schema.nodes.details) {
+          inDetails = $from.node(d);
+          break;
+        }
+      }
+      if (inDetails) {
+        items.push([
+          t("默认展开"),
+          run(toggleDetailsDefaultOpen),
+          "",
+          false,
+          !!inDetails.attrs.open,
+        ]);
+        items.push([t("取消折叠块"), run(toggleDetails), "Ctrl+Shift+D"]);
+      } else {
+        items.push([t("折叠块"), run(toggleDetails), "Ctrl+Shift+D"]);
+      }
       items.push([t("插入表格"), insertTable]);
       items.push([t("插入图片"), () => triggerInsertImage()]);
     }
@@ -139,6 +161,15 @@ export function attachMenu(view, { follow, extra = () => [] }) {
         b.setAttribute("role", "menuitem");
         b.textContent = item[0];
         if (item[3]) b.disabled = true;
+        if (item[4] !== undefined) {
+          b.setAttribute("aria-checked", item[4] ? "true" : "false");
+          if (item[4]) {
+            const check = document.createElement("span");
+            check.className = "rich-menu-check";
+            check.innerHTML = icon("check");
+            b.append(check);
+          }
+        }
         if (item[2]) {
           const key = document.createElement("kbd");
           key.textContent = item[2];

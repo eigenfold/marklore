@@ -180,6 +180,13 @@ export function markdownEdit(text, from, to, action, options = {}) {
     return block(`$$\n${body}\n$$`, 3, body.length);
   }
   if (action === "rule") return block("---", 3, 0);
+  if (action === "details") {
+    const head = "<details>\n<summary>";
+    const body = selected
+      ? `${head}</summary>\n\n${selected}\n\n</details>`
+      : `${head}</summary>\n\n</details>`;
+    return block(body, head.length, 0);
+  }
   if (action === "images") {
     const body = options.images
       .map((image) =>

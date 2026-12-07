@@ -184,9 +184,19 @@
 .rich-menu button {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 16px;
   text-align: left;
   padding: 5px 10px;
+}
+.rich-menu-check {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+}
+.rich-menu-check svg {
+  width: 14px;
+  height: 14px;
 }
 .rich-menu kbd {
   color: var(--muted);

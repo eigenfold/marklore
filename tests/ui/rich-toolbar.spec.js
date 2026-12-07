@@ -395,6 +395,7 @@ test("Edit mode context menu places copy-link and insert-image as Gate and omits
   const labels = await menu.locator('[role="menuitem"]').allTextContents();
   expect(labels).toEqual([
     "复制指向这里的链接",
+    "折叠块Ctrl+Shift+D",
     "插入表格",
     "插入图片",
     "添加属性",
