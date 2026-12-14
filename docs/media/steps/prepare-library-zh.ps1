@@ -27,7 +27,7 @@ Write-Lf (Join-Path $sec02 "频谱估计与窗函数.md") @"
 
 ## 连续频谱与能量守恒
 
-对平方可积信号 `$f \in L^2(\mathbb{R})$`，傅里叶变换与帕塞瓦尔能量恒等式满足（参见[卷积定理](卷积定理.md#thm-conv)）：
+对平方可积信号 `$f \in L^2(\mathbb{R})$`（参见[卷积定理](卷积定理.md#thm-conv)），傅里叶变换与帕塞瓦尔能量恒等式满足：
 
 <a id="eq-energy"></a>
 
@@ -54,22 +54,24 @@ Write-Lf (Join-Path $sec02 "频谱估计与窗函数.md") @"
 
 # 2. Bilingual serif typography + section fold guide rails + --- + <details>
 Write-Lf (Join-Path $sec02 "双语谱分析与折叠.md") @"
-# 双语谱分析与章节折叠 · Spectral Localization
+# 双语谱分析与章节折叠
 
 ## 1. 时频局部化权衡 · Time–Frequency Trade-off
 
-For a smooth window `$w \in \mathcal{S}(\mathbb{R})$`, decay in the frequency domain is governed by boundary regularity. 在离散谱估计中，窗函数在端点处的高阶连续导数直接决定了旁瓣包络的渐近衰减速率，从而抑制强窄带干扰向邻近频带的泄漏。
+For a smooth window `$w \in \mathcal{S}(\mathbb{R})$`, side-lobe decay is set by boundary regularity. 窗函数在端点处越光滑，旁瓣衰减越快。
 
 <details open>
-<summary>推导摘要 · Integration by Parts & Boundary Cancellation</summary>
+<summary>推导摘要 · Integration by Parts</summary>
 
-若 `$w(t)$` 在区间 `$[-T/2, T/2]$` 端点处具有 `$m-1$` 阶连续且为零的导数，分部积分给出 `$\hat{w}(\omega) = (i\omega)^{-m}\widehat{w^{(m)}}(\omega)$`，故高频旁瓣以 `$|\omega|^{-m}$` 速率衰减。
+若 `$w(t)$` 在端点 `$\pm T/2$` 处有 `$m-1$` 阶为零的导数，分部积分可知旁瓣以 `$|\omega|^{-m}$` 速率衰减。
 
 </details>
 
 ### 1.1 渐近旁瓣上界 · Asymptotic Sidelobe Bound
 
-对汉宁窗 `$w_{\mathrm{Hann}}(t) = \frac{1}{2}(1 + \cos(2\pi t/T))$`，端点一阶导数连续，其旁瓣按 `$-18\text{ dB/oct}$` 快速滚降。
+汉宁窗 `$w_{\mathrm{Hann}}(t) = \frac{1}{2}(1 + \cos(2\pi t/T))$` 在端点处一阶导数连续。
+
+其旁瓣按 `$-18\text{ dB/oct}$` 快速滚降，是矩形窗的三倍。
 
 ---
 

@@ -1,7 +1,7 @@
 resize 1280x800
 settings-set theme light
 settings-set language zh
-settings-set typeface serif
+settings-set typeface kai
 settings-set library-placement hidden
 settings-set outline-placement right
 settings-set outline-anchors all
@@ -11,8 +11,10 @@ library-idle
 backlinks-wait
 fold 3
 wait 350
+scroll-pixels -120
+wait 400
 mouse-down 其旁瓣按
-mouse-move-after 快速滚降。
+mouse-move-after 是矩形窗的三倍。
 mouse-up
 key ctrl-alt-m
 ai-mark-type 补充高阶余弦窗在端点处的导数阶数对比

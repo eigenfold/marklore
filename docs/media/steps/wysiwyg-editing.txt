@@ -1,7 +1,7 @@
 resize 1280x800
 settings-set theme light
 settings-set language zh
-settings-set typeface serif
+settings-set typeface kai
 settings-set library-placement hidden
 settings-set outline-placement hidden
 settings-set edit-split false

@@ -1,7 +1,7 @@
 resize 1280x800
 settings-set theme light
 settings-set language zh
-settings-set typeface serif
+settings-set typeface kai
 settings-set library-placement left
 settings-set outline-placement hidden
 open-tree 02-理工与排版/频谱估计与窗函数.md
@@ -33,6 +33,7 @@ wait 9000
 proposals-review enter
 proposals-look rendered full
 proposals-go 0
+scroll-pixels -150
 wait 250
 shot frames/ai-review/f04.png
 

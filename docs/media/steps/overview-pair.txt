@@ -1,7 +1,7 @@
 resize 1280x800
 settings-set theme light
 settings-set language zh
-settings-set typeface serif
+settings-set typeface kai
 settings-set library-placement left
 settings-set outline-placement hidden
 open-tree 02-理工与排版/频谱估计与窗函数.md
@@ -16,7 +16,7 @@ key ctrl-alt-m
 ai-mark-type 补充主瓣半宽与观测长度定量关系
 key ctrl-enter
 proposals-seed {"kind":"edit","client":"claude","summary":"补充主瓣宽度与旁瓣衰减关系","edits":[{"old_text":"乘以窗函数 $w[n]$ 后会引起**谱泄漏**。","new_text":"乘以窗函数 $w[n]$ 后会引起**谱泄漏**（主瓣宽度与 $1/N$ 成正比）。"}]}
-wait 4200
+wait 9000
 preview-trigger-trace 卷积定理
 peek-drag-header 210 245 6
 peek-resize-edge w 155 0 4
