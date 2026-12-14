@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Left time-loop card of docs/media/overview-pair.png (900x1040 at 2x). English version; composed with docs/media/steps/compose-overview-pair.ps1. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="450" height="520" viewBox="0 0 900 1040">
+  <rect width="900" height="1040" fill="#f5f2ea"/>
+  <rect x="28" y="28" width="860" height="984" rx="24" ry="24" fill="#fcfaf5" stroke="#d8d3c6" stroke-width="2.5"/>
+  <text x="64" y="81" font-family="'Segoe UI', sans-serif" font-size="26" font-weight="700" fill="#1f2522">Time loop · one note, many rounds</text>
+  <text x="64" y="114" font-family="'Segoe UI', sans-serif" font-size="19" fill="#626a65">From draft to marks, MCP proposals and in-place review, always plain .md</text>
+  <circle cx="458" cy="568" r="262" fill="none" stroke="#285e50" stroke-opacity="0.745" stroke-width="5"/>
+  <path d="M 564.57 328.65 A 262 262 0 0 1 643.33 382.29" fill="none" stroke="#285e50" stroke-width="5"/>
+  <polygon points="652.7,392.69 629.8,383.7 646.15,368.98" fill="#285e50"/>
+  <path d="M 718.56 595.39 A 262 262 0 0 1 691.9 686.88" fill="none" stroke="#285e50" stroke-width="5"/>
+  <polygon points="684.9,699 686.37,674.45 705.43,685.45" fill="#285e50"/>
+  <path d="M 512.47 824.27 A 262 262 0 0 1 417.22 827.18" fill="none" stroke="#285e50" stroke-width="5"/>
+  <polygon points="403.53,824.27 427.34,818.08 422.76,839.6" fill="#285e50"/>
+  <path d="M 231.1 699 A 262 262 0 0 1 198.9 609.31" fill="none" stroke="#285e50" stroke-width="5"/>
+  <polygon points="197.44,595.39 210.68,616.12 188.8,618.42" fill="#285e50"/>
+  <path d="M 263.3 392.69 A 262 262 0 0 1 338.64 334.34" fill="none" stroke="#285e50" stroke-width="5"/>
+  <polygon points="351.43,328.65 335.81,347.65 326.86,327.55" fill="#285e50"/>
+  <g>
+    <rect x="342" y="514" width="232" height="108" rx="54" ry="54" fill="#e2eee9" stroke="#285e50" stroke-width="2.5"/>
+    <text x="458" y="561" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="21" font-weight="700" fill="#285e50">Many rounds</text>
+    <text x="458" y="590" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="21" font-weight="700" fill="#285e50">in plain text</text>
+  </g>
+  <g>
+    <rect x="290" y="259" width="342" height="104" rx="18" ry="18" fill="#000000" fill-opacity="0.078"/>
+    <rect x="287" y="254" width="342" height="104" rx="18" ry="18" fill="#fffefa" stroke="#285e50" stroke-width="2.5"/>
+    <circle cx="320" cy="289" r="17" fill="#285e50"/>
+    <text x="320" y="296" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="19" font-weight="700" fill="#f8f6f0">1</text>
+    <text x="347" y="296.5" font-family="'Segoe UI', sans-serif" font-size="22" font-weight="700" fill="#1f2522">Write or revise</text>
+    <text x="307" y="334" font-family="'Segoe UI', sans-serif" font-size="17" fill="#626a65">You or AI edit the .md, or propose a note</text>
+  </g>
+  <g>
+    <rect x="578.18" y="440.04" width="264" height="104" rx="18" ry="18" fill="#000000" fill-opacity="0.078"/>
+    <rect x="575.18" y="435.04" width="264" height="104" rx="18" ry="18" fill="#fffefa" stroke="#285e50" stroke-width="2.5"/>
+    <circle cx="608.18" cy="470.04" r="17" fill="#285e50"/>
+    <text x="608.18" y="477.04" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="19" font-weight="700" fill="#f8f6f0">2</text>
+    <text x="635.18" y="477.54" font-family="'Segoe UI', sans-serif" font-size="22" font-weight="700" fill="#1f2522">Read and mark</text>
+    <text x="595.18" y="515.04" font-family="'Segoe UI', sans-serif" font-size="17" fill="#626a65">Ctrl+Alt+M marks passages</text>
+  </g>
+  <g>
+    <rect x="483" y="732.96" width="264" height="104" rx="18" ry="18" fill="#000000" fill-opacity="0.078"/>
+    <rect x="480" y="727.96" width="264" height="104" rx="18" ry="18" fill="#fffefa" stroke="#285e50" stroke-width="2.5"/>
+    <circle cx="513" cy="762.96" r="17" fill="#285e50"/>
+    <text x="513" y="769.96" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="19" font-weight="700" fill="#f8f6f0">3</text>
+    <text x="540" y="770.46" font-family="'Segoe UI', sans-serif" font-size="22" font-weight="700" fill="#1f2522">MCP proposals</text>
+    <text x="500" y="807.96" font-family="'Segoe UI', sans-serif" font-size="17" fill="#626a65">Reads marks, returns a diff</text>
+  </g>
+  <g>
+    <rect x="175" y="732.96" width="264" height="104" rx="18" ry="18" fill="#000000" fill-opacity="0.078"/>
+    <rect x="172" y="727.96" width="264" height="104" rx="18" ry="18" fill="#fffefa" stroke="#285e50" stroke-width="2.5"/>
+    <circle cx="205" cy="762.96" r="17" fill="#285e50"/>
+    <text x="205" y="769.96" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="19" font-weight="700" fill="#f8f6f0">4</text>
+    <text x="232" y="770.46" font-family="'Segoe UI', sans-serif" font-size="22" font-weight="700" fill="#1f2522">Review in place</text>
+    <text x="192" y="807.96" font-family="'Segoe UI', sans-serif" font-size="17" fill="#626a65">Accept, or reject with reason</text>
+  </g>
+  <g>
+    <rect x="79.82" y="440.04" width="264" height="104" rx="18" ry="18" fill="#000000" fill-opacity="0.078"/>
+    <rect x="76.82" y="435.04" width="264" height="104" rx="18" ry="18" fill="#fffefa" stroke="#285e50" stroke-width="2.5"/>
+    <circle cx="109.82" cy="470.04" r="17" fill="#285e50"/>
+    <text x="109.82" y="477.04" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="19" font-weight="700" fill="#f8f6f0">5</text>
+    <text x="136.82" y="477.54" font-family="'Segoe UI', sans-serif" font-size="22" font-weight="700" fill="#1f2522">Plain .md saved</text>
+    <text x="96.82" y="515.04" font-family="'Segoe UI', sans-serif" font-size="17" fill="#626a65">Byte-exact, next round</text>
+  </g>
+</svg>

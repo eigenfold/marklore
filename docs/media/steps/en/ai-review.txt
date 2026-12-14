@@ -1,0 +1,56 @@
+resize 1280x800
+settings-set theme light
+settings-set language en
+settings-set typeface serif
+settings-set library-placement left
+settings-set outline-placement hidden
+open-tree 02-Science and Typesetting/Spectral Estimation and Windows.md
+mode read
+library-idle
+backlinks-wait
+wait-images
+scroll-pixels -168
+wait 350
+shot frames/ai-review/f00.png
+
+mouse-down A real measurement keeps
+mouse-move-after spectral leakage.
+mouse-up
+wait 150
+shot frames/ai-review/f01.png
+
+key ctrl-alt-m
+ai-mark-type Add how the main-lobe half-width depends on N, and tighten the table intro
+wait 150
+shot frames/ai-review/f02.png
+
+key ctrl-enter
+wait 200
+shot frames/ai-review/f03.png
+
+proposals-seed {"kind":"edit","client":"claude","summary":"Relate main-lobe width to N and tighten the table intro","edits":[{"old_text":"multiplying them by a window $w[n]$ causes **spectral leakage**.","new_text":"multiplying them by a window $w[n]$ causes **spectral leakage** (main-lobe half-width $\\Delta\\omega \\propto 1/N$)."},{"old_text":"The table compares three common windows in frequency:","new_text":"The table compares three common windows by main lobe, side lobes and energy:"}]}
+wait 9000
+proposals-review enter
+proposals-look rendered full
+proposals-go 0
+scroll-pixels -150
+wait 250
+shot frames/ai-review/f04.png
+
+proposals-decide accept-one
+wait 200
+shot frames/ai-review/f05.png
+
+proposals-decide reject-menu-one
+key down
+key enter
+clipboard-set Keep the short table intro; derive the Hann side lobes next round
+key ctrl-v
+wait 200
+shot frames/ai-review/f06.png
+
+proposals-decide reject-one-reason:Keep the short table intro; derive the Hann side lobes next round
+wait 300
+scroll-pixels -168
+wait 350
+shot frames/ai-review/f07.png

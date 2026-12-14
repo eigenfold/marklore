@@ -1,0 +1,49 @@
+resize 1280x800
+settings-set theme light
+settings-set language en
+settings-set typeface serif
+settings-set library-placement left
+settings-set outline-placement hidden
+settings-set history-buttons visible
+open-tree 01-Getting Started/Welcome to Marklore.md
+open-tree 01-Getting Started/Links and Backlinks.md
+open-tree 02-Science and Typesetting/Spectral Estimation and Windows.md
+open-tree 02-Science and Typesetting/Convolution Theorem.md
+open-tree 03-AI and Settings/Reviewing with AI.md
+library-idle
+backlinks-wait
+group-new 1 Basics green
+group-assign 2 Basics
+group-new 3 Spectral blue
+group-assign 4 Spectral
+group-new 5 Review amber
+group-toggle Basics
+open-tree 02-Science and Typesetting/Spectral Estimation and Windows.md
+mode read
+wait-images
+scroll-pixels -120
+wait 350
+shot frames/browser-reading/f00.png
+
+preview-trigger-trace Convolution Theorem
+wait 200
+shot frames/browser-reading/f01.png
+
+peek-drag-header 205 140 6
+peek-resize-edge w 145 0 4
+peek-resize-edge n 0 110 4
+wait 200
+shot frames/browser-reading/f02.png
+
+open-backlinks 2
+wait 200
+shot frames/browser-reading/f03.png
+
+follow-backlink 0
+mode read
+wait 350
+shot frames/browser-reading/f04.png
+
+mouse-nav back
+wait 350
+shot frames/browser-reading/f05.png

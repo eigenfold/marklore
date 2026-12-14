@@ -12,4 +12,4 @@ backlinks-wait
 wait-images
 scroll-pixels -585
 wait 400
-shot out/main-window-en.png
+shot out/main-window.png

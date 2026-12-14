@@ -1,0 +1,20 @@
+resize 1280x800
+settings-set theme light
+settings-set language en
+settings-set typeface serif
+settings-set library-placement hidden
+settings-set outline-placement right
+settings-set outline-anchors all
+open-tree 02-Science and Typesetting/Spectral Localization and Folding.md
+mode read
+library-idle
+backlinks-wait
+fold 3
+wait 350
+mouse-down Its side lobes roll
+mouse-move-after rectangular rate.
+mouse-up
+key ctrl-alt-m
+ai-mark-type Compare end-point derivative orders for higher-order cosine windows
+wait 200
+shot out/reading-typography.png

@@ -3,7 +3,7 @@
     Assembles PNG frames into a looping GIF89a with per-frame delays using built-in .NET only.
 
 .DESCRIPTION
-    Loads PNG frames via System.Drawing, optionally crops and downscales to at most MaxWidth (<= 680 px),
+    Loads PNG frames via System.Drawing, optionally crops and downscales to at most MaxWidth (<= 2400 px),
     quantizes all frames to a shared Colors-entry (default 64) adaptive palette via PresentationCore,
     encodes frame 0 and minimal changed-rectangle delta frames (Disposal = 1) with GifBitmapEncoder,
     and writes a GIF89a stream with a NETSCAPE2.0 infinite-loop block and per-frame GCE delays.
@@ -319,7 +319,7 @@ if ($frameList.Count -eq 0) {
 if ($frameList.Count -gt 512) {
     throw "Frame count $($frameList.Count) exceeds 512."
 }
-$MaxWidth = [Math]::Max(1, [Math]::Min(680, $MaxWidth))
+$MaxWidth = [Math]::Max(1, [Math]::Min(2400, $MaxWidth))
 $Colors = [Math]::Max(2, [Math]::Min(256, $Colors))
 
 $bitmaps = New-Object System.Collections.Generic.List[System.Drawing.Bitmap]

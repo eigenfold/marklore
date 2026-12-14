@@ -1,0 +1,52 @@
+resize 1280x800
+settings-set theme light
+settings-set language en
+settings-set typeface serif
+settings-set library-placement hidden
+settings-set outline-placement hidden
+settings-set edit-split false
+open-tree 02-Science and Typesetting/Editing in Place.md
+mode edit
+library-idle
+wait-images
+images-state
+wait 250
+shot frames/wysiwyg-editing/f00.png
+
+click-formula a sample rate of
+math-pop
+wait 150
+shot frames/wysiwyg-editing/f01.png
+
+key backspace
+key backspace
+clipboard-set 2.5B
+key ctrl-v
+math-pop
+wait 150
+shot frames/wysiwyg-editing/f02.png
+
+key enter
+click-cell 0 1 1 2.0B
+key backspace
+key backspace
+key backspace
+key backspace
+type 2.5B
+wait 150
+shot frames/wysiwyg-editing/f03.png
+
+image-click 3 0
+wait 150
+shot frames/wysiwyg-editing/f04.png
+
+image-drag left -72
+wait 150
+shot frames/wysiwyg-editing/f05.png
+
+click Editing in Place
+key ctrl-s
+wait 300
+settings-set edit-split true
+wait 250
+shot frames/wysiwyg-editing/f06.png

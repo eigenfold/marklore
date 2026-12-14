@@ -1,0 +1,31 @@
+resize 1280x800
+settings-set theme light
+settings-set language en
+settings-set typeface serif
+settings-set library-placement hidden
+settings-set outline-placement right
+settings-set outline-anchors all
+settings-set smooth-scroll all
+open-tree 02-Science and Typesetting/Fourier Analysis.md
+mode read
+library-idle
+backlinks-wait
+wait-images
+diagrams-wait
+key ctrl-home
+wait 500
+scroll-pixels -215
+wait 500
+shot frames/equation-references/f0000.png
+
+key ctrl-end
+wait 600
+shot frames/equation-references/f0001.png
+
+hover Click the equation (1)
+wait 900
+shot frames/equation-references/f0002.png
+
+key escape
+srcwiring-open-link #eq-ft
+record-frames frames/equation-references 24 28 3

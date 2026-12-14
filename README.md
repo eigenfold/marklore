@@ -22,7 +22,7 @@ English · [简体中文](README.zh-CN.md)
 
 </div>
 
-![Marklore full-window reading view — library tree on the left, typeset equations, tables, and section fold rails in the centre, and live outline with backlink badges on the right](docs/media/main-window.png)
+![Marklore full-window reading view — library tree on the left, typeset equations, tables, and section fold rails in the centre, and live outline with backlink badges on the right](docs/media/main-window-en.png)
 
 ## Writing Notes with AI
 
@@ -41,7 +41,7 @@ More and more notes are no longer typed by hand alone but written together with 
 - **AI never overwrites a file without your consent**: over MCP, edits stay as proposals until you accept them; if an external tool edits a note on disk while you have unsaved changes, Marklore stops at a conflict bar instead of overwriting your draft.
 - **Plain `.md` from start to finish**: marks and pending proposals live in your local user profile rather than polluting the Markdown source, so any editor, Git workflow, or other AI tool can continue immediately.
 
-![Human–AI revision loop — select text on the typeset page to add a mark, review AI edit proposals in place, accept or reject changes with a reason, and save back to plain Markdown](docs/media/ai-review.gif)
+![Human–AI revision loop — select text on the typeset page to add a mark, review AI edit proposals in place, accept or reject changes with a reason, and save back to plain Markdown](docs/media/ai-review-en.gif)
 
 ### Loop in space: read, look up, write, and revise in one window
 
@@ -53,7 +53,7 @@ More and more notes are no longer typed by hand alone but written together with 
 - **Take it out in one step**: export a single note or merge a folder, subpage tree, or tab group into standalone offline HTML or bookmarked PDF (or an HTML folder / `.zip`), preserving `#` section folds and `<details>` folds, the outline, and cross-note links.
 - **The data layer closes too**: plain `.md` files plus standard `#heading` and `<a id="…"></a>` anchors mean any editor, Git repository, or AI agent sees the exact same knowledge web—with zero lock-in files inside your folders.
 
-![Closed-loop overview — left: five-step time loop from AI draft and marking to in-place proposal review and plain Markdown; right: single-window space loop combining library search, backlinks popover, pinned floating preview, and AI marks and proposals](docs/media/overview-pair.png)
+![Closed-loop overview — left: five-step time loop from AI draft and marking to in-place proposal review and plain Markdown; right: single-window space loop combining library search, backlinks popover, pinned floating preview, and AI marks and proposals](docs/media/overview-pair-en.png)
 
 ## Five Pillars
 
@@ -67,7 +67,7 @@ Long technical and bilingual notes read like a book rather than a raw editor buf
 - **Curtain-style `#` section folding with guide rails**: headings fold and unfold level by level (`Alt+Shift+[` / `]`) with left-margin guide rails that bend cleanly into thematic breaks (`---`) and nest naturally with `<details>` fold blocks.
 - **Select-to-mark while reading**: add AI marks (`Ctrl+Alt+M`) straight from Read mode without editing utensils in the way, or optionally enable the selection format bar in Read mode for one-click highlights and text colors saved as standard inline HTML.
 
-![Bilingual serif reading view — paired Source Serif 4 and Noto Serif SC typography, curtain-style section fold guide rails meeting a horizontal rule and a details block, and selecting a passage to mark while reading](docs/media/reading-typography.png)
+![Serif reading view — Source Serif 4 typography, curtain-style section fold guide rails, a horizontal rule and a details block, and selecting a passage to mark while reading](docs/media/reading-typography-en.png)
 
 ### 2. Read like a browser
 
@@ -77,7 +77,7 @@ Navigate a multi-hundred-note library without losing your train of thought:
 - **Position-preserving history**: `Alt+←` / `Alt+→` and mouse side buttons step back and forth across notes, outline jumps, and equation links while restoring your exact scroll offset.
 - **Hover peek, pinned floating preview, backlinks, and merged export**: preview any link, search hit, or backlink in place, pin it into a floating window for side-by-side comparison, inspect sentence-level citations at the target, and merge related notes into a single navigable HTML e-book or PDF.
 
-![Browser-like reading workflow — colored tab groups at top, hovering a link and pinning it into a floating preview window, inspecting backlink citations, and stepping back with Alt+Left](docs/media/browser-reading.gif)
+![Browser-like reading workflow — colored tab groups at top, hovering a link and pinning it into a floating preview window, inspecting backlink citations, and stepping back with Alt+Left](docs/media/browser-reading-en.gif)
 
 ### 3. Rigorous like LaTeX
 
@@ -86,7 +86,7 @@ Write and cross-reference math-heavy notes without leaving plain Markdown:
 - **Native RaTeX math layout**: typesets `$…$`, `$$…$$`, `\(…\)`, `\[…\]`, and multi-line environments (`align`, `equation`, `gather`, `multline`) using KaTeX fonts drawn directly via DirectWrite—crisp at every display scale, optically scaled to serif or sans body text, and keeping vertical bars (`$|x|$`, `$\|f\|_2$`) intact inside Markdown table cells.
 - **Equation-level `\tag` and clickable references**: display equations with `\tag{1}` (or `\tag*{…}`) keep the formula centered and baseline-align the tag at the right margin. Pair an equation with `<a id="eq-…"></a>` (or right-click any display formula and choose **Copy link to here**), and every reference such as `[equation (1)](#eq-ft)` or `[Parseval's identity](Fourier%20Analysis.md#eq-parseval)` becomes clickable, hover-previewed, counted in backlinks, and shown as rendered math symbols in the outline.
 
-![Rigorous equation numbering and references — right-aligned equation tags, rendered math anchors in the outline, hover formula preview card, and smooth anchor jump](docs/media/equation-references.gif)
+![Rigorous equation numbering and references — right-aligned equation tags, rendered math anchors in the outline, hover formula preview card, and smooth anchor jump](docs/media/equation-references-en.gif)
 
 ### 4. WYSIWYG in place
 
@@ -96,7 +96,7 @@ Edit the page in the exact layout you read it in, without noisy source shifts or
 - **Zero-jump mode switching**: moving between Read (`Ctrl+1`) and Edit (`Ctrl+2`) keeps your exact scroll position; double-clicking any word in Read mode enters Edit mode with that word selected, and an optional synchronized Source split pane (`Settings → Edit → Show the source pane in Edit mode`) is available whenever you want raw Markdown beside the page.
 - **Byte-preserving save**: saving (`Ctrl+S`) merges edits only inside the blocks you touched and writes every untouched block back byte for byte—no reformatted tables, no escaped characters, and minimal diffs for Git and AI tools.
 
-![In-place WYSIWYG editing — editing a formula in the floating TeX popover without paragraph reflow, editing a table cell and resizing a side-by-side image in place, and saving with byte-preserved Markdown source](docs/media/wysiwyg-editing.gif)
+![In-place WYSIWYG editing — editing a formula in the floating TeX popover without paragraph reflow, editing a table cell and resizing a side-by-side image in place, and saving with byte-preserved Markdown source](docs/media/wysiwyg-editing-en.gif)
 
 ### 5. Native: fast, smooth, light
 

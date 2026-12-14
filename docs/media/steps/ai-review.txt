@@ -29,6 +29,7 @@ wait 200
 shot frames/ai-review/f03.png
 
 proposals-seed {"kind":"edit","client":"claude","summary":"补充主瓣宽度关系并调整表格导语","edits":[{"old_text":"乘以窗函数 $w[n]$ 后会引起**谱泄漏**。","new_text":"乘以窗函数 $w[n]$ 后会引起**谱泄漏**（主瓣半宽 $\\Delta\\omega \\propto 1/N$）。"},{"old_text":"下表对比三类常用窗函数的频域特性：","new_text":"下面列出三类经典窗函数的主瓣宽度、峰值旁瓣与能量范数："}]}
+wait 9000
 proposals-review enter
 proposals-look rendered full
 proposals-go 0
