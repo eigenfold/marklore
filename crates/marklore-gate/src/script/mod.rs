@@ -98,6 +98,7 @@ mod crumbscroll;
 mod editing;
 mod editsplit;
 mod exportcrumbs;
+mod film;
 mod findsource;
 mod fonts;
 mod indexview;
@@ -592,6 +593,7 @@ pub fn run(root: WindowHandle<Shell>, steps: Vec<String>, cx: &mut App) {
                         None if cmd == "ai-run-wait" => {
                             wait_ai_run(root, any, arg, cx).await
                         }
+                        None if cmd == "film-hold" => film::hold(any, arg, cx).await,
                         None if cmd == "record-frames" => {
                             Ok(motion::record_frames(handle, any, arg, cx).await)
                         }
@@ -850,6 +852,7 @@ fn draw(any: AnyWindowHandle, cx: &mut App) {
         let t = crate::trace::begin();
         let token = window.draw(cx);
         token.clear(cx);
+        film::after_draw(window);
         crate::trace::end(t, "frame", "");
     });
 }
@@ -934,6 +937,8 @@ fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -> Option
             Ok(String::new())
         },
         "shot" => capture(any, arg, cx),
+        "film" => film::start(arg),
+        "film-stop" => film::stop(),
         // block-y first|BLOCK[:LINE] [PNG] [MODE]
         // Switching and capturing in one step samples the first drawn frame.
         "block-y" => trace_verbs::block_y(handle, any, arg, cx),

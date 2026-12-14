@@ -39,6 +39,9 @@ Copy-Item -Force $steps (Join-Path $work "steps.txt")
 
 $env:FOLIO_DATA_DIR = $data
 $env:MARKLORE_DATA_DIR = $data
+# A scene that shows an animation (a line `# motion: on` in its steps) records it as it plays;
+# the others keep the settled frames the regression screenshots use.
+if (Select-String -Quiet -Pattern '^#\s*motion:\s*on' -Path $steps) { $env:MARKLORE_CHROME_MOTION = "on" } else { Remove-Item Env:MARKLORE_CHROME_MOTION -ErrorAction SilentlyContinue }
 Remove-Item Env:__COMPAT_LAYER -ErrorAction SilentlyContinue
 $started = Get-Date
 $p = Start-Process -FilePath $Gate -WorkingDirectory $work -WindowStyle Hidden -Wait -PassThru `

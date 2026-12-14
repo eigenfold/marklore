@@ -1,3 +1,4 @@
+# motion: on (the selection, the typed mark and each review step are filmed)
 resize 1280x800
 settings-set theme light
 settings-set language en
@@ -13,19 +14,36 @@ scroll-pixels -168
 wait 350
 shot frames/ai-review/f00.png
 
+film frames/ai-review/a
 mouse-down A real measurement keeps
+mouse-move-after keeps only
+mouse-move-after samples, and
+mouse-move-after multiplying them
+mouse-move-after by a window
 mouse-move-after spectral leakage.
 mouse-up
-wait 150
+film-hold 150
+film-stop
 shot frames/ai-review/f01.png
 
+film frames/ai-review/b
 key ctrl-alt-m
-ai-mark-type Add how the main-lobe half-width depends on N, and tighten the table intro
-wait 150
+film-hold 250
+ai-mark-type Add how 
+ai-mark-type the main-lobe 
+ai-mark-type half-width 
+ai-mark-type depends on 
+ai-mark-type N, and 
+ai-mark-type tighten the 
+ai-mark-type table intro
+film-hold 150
+film-stop
 shot frames/ai-review/f02.png
 
+film frames/ai-review/c
 key ctrl-enter
-wait 200
+film-hold 400
+film-stop
 shot frames/ai-review/f03.png
 
 proposals-seed {"kind":"edit","client":"claude","summary":"Relate main-lobe width to N and tighten the table intro","edits":[{"old_text":"multiplying them by a window $w[n]$ causes **spectral leakage**.","new_text":"multiplying them by a window $w[n]$ causes **spectral leakage** (main-lobe half-width $\\Delta\\omega \\propto 1/N$)."},{"old_text":"The table compares three common windows in frequency:","new_text":"The table compares three common windows by main lobe, side lobes and energy:"}]}
@@ -37,20 +55,28 @@ scroll-pixels -150
 wait 250
 shot frames/ai-review/f04.png
 
+film frames/ai-review/d
 proposals-decide accept-one
-wait 200
+film-hold 400
+film-stop
 shot frames/ai-review/f05.png
 
+film frames/ai-review/e
 proposals-decide reject-menu-one
+film-hold 250
 key down
 key enter
+film-hold 250
 clipboard-set Keep the short table intro; derive the Hann side lobes next round
 key ctrl-v
-wait 200
+film-hold 200
+film-stop
 shot frames/ai-review/f06.png
 
+film frames/ai-review/f
 proposals-decide reject-one-reason:Keep the short table intro; derive the Hann side lobes next round
-wait 300
+film-hold 400
+film-stop
 scroll-pixels -168
 wait 350
 shot frames/ai-review/f07.png

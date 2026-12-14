@@ -793,7 +793,8 @@ mod suite {
         assert_eq!(tree_keys::empty_button_rings(false, [true, false]), [false, false]);
         assert_eq!(tree_keys::empty_button_rings(true, [false, false]), [false, false]);
         // The buttons draw the shared `focus::ring`, not GPUI's edge fallback.
-        let src = include_str!("tree_keys.rs");
+        // A Windows checkout may turn the source into CRLF.
+        let src = include_str!("tree_keys.rs").replace("\r\n", "\n");
         let body = &src[src.find("fn render_empty_placeholder").unwrap()..];
         let body = &body[..body.find("\n}\n").unwrap()];
         assert!(body.contains("focus::ring(radius::SM, focus::Kind::Button)"));

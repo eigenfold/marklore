@@ -2990,7 +2990,7 @@ mod tests {
     fn characterize_review_popups_window_geometry_keys_focus_and_click_away() {
         use gpui::Modifiers;
 
-        let dir = std::env::temp_dir().join(format!("marklore-review-popups-{}", std::process::id()));
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-review-popups-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = dir.join("Notes");
         std::fs::create_dir_all(&lib).unwrap();

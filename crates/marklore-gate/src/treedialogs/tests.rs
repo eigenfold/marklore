@@ -434,7 +434,7 @@ mod suite {
 
     #[test]
     fn sync_ai_moves_and_trash_update_store_and_report_store_errors() {
-        let tmp = std::env::temp_dir().join(format!("marklore-treedialogs-ai-{}", std::process::id()));
+        let tmp = marklore_core::paths::canonical_temp_dir().join(format!("marklore-treedialogs-ai-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let store = marklore_ai::store::Store::new(tmp.join("ai"));
@@ -455,9 +455,13 @@ mod suite {
         let trashed_dir = tmp.join("ai").join("marks").join("trashed");
         assert!(std::fs::read_dir(&trashed_dir).unwrap().next().is_some());
 
-        // Broken store (file instead of directory) logs and returns user-facing error text.
-        let broken_path = tmp.join("not_a_dir");
-        std::fs::write(&broken_path, b"x").unwrap();
+        // Broken store (a file where its marks folder belongs) logs and returns
+        // user-facing error text. A store folder that is itself a file would
+        // read as an empty store on Windows, which reports the missing parent
+        // as not found.
+        let broken_path = tmp.join("broken");
+        std::fs::create_dir_all(&broken_path).unwrap();
+        std::fs::write(broken_path.join("marks"), b"x").unwrap();
         let broken = marklore_ai::store::Store::new(broken_path);
         let move_err = sync_ai_moves(&broken, &[(note_a, note_b.clone())], &[]).unwrap();
         assert!(move_err.contains("同步 AI 标记失败"), "unexpected move err: {move_err}");
@@ -1086,7 +1090,7 @@ mod suite {
     #[test]
     fn characterization_creates_wait_and_queued_move_while_write_holds_lock() {
         let _guard = tree_write_test_guard();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!(
             "marklore-t75h-char-lock-{}",
             std::process::id()
         ));
@@ -1191,7 +1195,7 @@ mod suite {
     #[test]
     fn index_create_requested_during_a_move_completes_after_it() {
         let _guard = tree_write_test_guard();
-        let dir = std::env::temp_dir().join(format!("marklore-t75l-create-after-move-{}", std::process::id()));
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-t75l-create-after-move-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let chapter = dir.join("Chapter");
         let part = dir.join("Part");
@@ -1264,7 +1268,7 @@ mod suite {
     #[test]
     fn queued_missing_index_follows_a_rename_of_its_folder() {
         let _guard = tree_write_test_guard();
-        let dir = std::env::temp_dir().join(format!("marklore-t75l-missing-rename-{}", std::process::id()));
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-t75l-missing-rename-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (sub, renamed) = (dir.join("A").join("Sub"), dir.join("A").join("Renamed"));
         std::fs::create_dir_all(&sub).unwrap();
@@ -1616,7 +1620,7 @@ mod suite {
     #[test]
     fn move_of_a_case_sibling_leaves_queued_targets_and_tabs_alone() {
         let _guard = tree_write_test_guard();
-        let dir = std::env::temp_dir().join(format!("marklore-t75l-case-sibling-{}", std::process::id()));
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-t75l-case-sibling-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (upper, part) = (dir.join("Chapter"), dir.join("Part"));
         std::fs::create_dir_all(&upper).unwrap();
@@ -1667,7 +1671,7 @@ mod suite {
     #[test]
     fn queued_missing_entry_refuses_a_case_spelled_replacement_of_a_trashed_folder() {
         let _guard = tree_write_test_guard();
-        let dir = std::env::temp_dir().join(format!("marklore-t75l-case-trash-{}", std::process::id()));
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-t75l-case-trash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let upper = dir.join("Chapter");
         std::fs::create_dir_all(&upper).unwrap();
@@ -1700,7 +1704,10 @@ mod suite {
         let made = rx.recv().unwrap();
         assert!(matches!(made, crate::indexview::MissingCreated::Invalid(_)), "{made:?}");
         assert!(!upper.join("SUMMARY.md").exists(), "nothing is written into the replacement");
-        assert!(!dir.join("chapter").exists());
+        // No separate `chapter` folder was made. (Where case is ignored,
+        // `dir/chapter` names the replacement `Chapter`, so list the names.)
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(!names.iter().any(|n| n == "chapter"), "{names:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1711,7 +1718,7 @@ mod suite {
     #[test]
     fn queued_new_page_reports_the_replacement_it_made() {
         let _guard = tree_write_test_guard();
-        let dir = std::env::temp_dir().join(format!("marklore-t75l-replace-page-{}", std::process::id()));
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-t75l-replace-page-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let index = dir.join(treeops::INDEX_NAMES[0]);

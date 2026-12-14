@@ -88,7 +88,7 @@ jobs:
 
       - name: Build tests
         shell: bash
-        run: cargo test --locked --no-run -p marklore-core -p marklore-gate
+        run: cargo test --locked --no-run --workspace
 
       # Saved once the build has fetched everything, whatever the tests do next.
       - if: steps.cache.outputs.cache-hit != 'true'
@@ -106,7 +106,7 @@ jobs:
         shell: bash
         run: |
           export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
-          cargo test --locked --no-fail-fast -p marklore-core -p marklore-gate
+          cargo test --locked --no-fail-fast --workspace
 
   package:
     needs: preflight

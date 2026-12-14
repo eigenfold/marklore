@@ -1063,7 +1063,7 @@ mod suite {
 
     #[test]
     fn undo_last_move_reverts_marklore_saved_draft_and_refuses_external_identical_replace() {
-        let dir = std::env::temp_dir().join(format!("marklore-ixfix4-draftundo-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-ixfix4-draftundo-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let backups = dir.join("backups");
@@ -1155,13 +1155,13 @@ mod suite {
 
     #[test]
     fn library_link_update_preserves_mixed_line_endings_in_other_index_files() {
-        let dir = std::env::temp_dir().join(format!("marklore-ixfix3-otheridx-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-ixfix3-otheridx-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let backups = dir.join("backups");
         fs::create_dir_all(root.join("Sub")).unwrap();
         fs::write(root.join("A.md"), "# A\n").unwrap();
-        let sub_idx = root.join("Sub/SUMMARY.md");
+        let sub_idx = root.join("Sub").join("SUMMARY.md");
         fs::write(
             &sub_idx,
             b"# Sub\r\n\nProse with LF\n- [Up A](../A.md)\r\n- [Keep LF](../A.md)\n",
@@ -1180,7 +1180,7 @@ mod suite {
 
     #[test]
     fn execute_library_rename_detects_changed_links_and_returns_fresh_plan() {
-        let dir = std::env::temp_dir().join(format!("marklore-ixfix3-prepare-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-ixfix3-prepare-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let backups = dir.join("backups");
@@ -1393,7 +1393,7 @@ mod suite {
 
     #[test]
     fn execute_library_rename_persists_undo_before_disk_change_and_detects_changed_links() {
-        let dir = std::env::temp_dir().join(format!("marklore-ixfix4-order-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-ixfix4-order-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let backups = dir.join("backups");
@@ -1437,7 +1437,7 @@ mod suite {
 
     #[test]
     fn failed_undo_draft_restore_rolls_back_and_keeps_record_for_retry() {
-        let dir = std::env::temp_dir().join(format!("marklore-ixfix4-undorb-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-ixfix4-undorb-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let backups = dir.join("backups");
@@ -1491,7 +1491,7 @@ mod suite {
 
     #[test]
     fn concurrent_renames_and_rewrites_serialize_without_temp_collisions() {
-        let dir = std::env::temp_dir().join(format!("marklore-ixfix4-conc-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-ixfix4-conc-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let backups = dir.join("backups");
@@ -1529,7 +1529,7 @@ mod suite {
 
     #[test]
     fn save_note_serializes_with_tree_rewrites_and_records_handle_identity() {
-        let dir = std::env::temp_dir().join(format!("marklore-ixfix5-save-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-ixfix5-save-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let backups = dir.join("backups");
@@ -1626,7 +1626,7 @@ mod suite {
 
     #[test]
     fn move_and_unify_persist_complete_pre_undo_and_recover_partial_commit() {
-        let dir = std::env::temp_dir().join(format!("marklore-ixfix5-preundo-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-ixfix5-preundo-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let sub = root.join("Sub");
@@ -1693,7 +1693,7 @@ mod suite {
 
     #[test]
     fn rollback_undo_skips_externally_modified_files_and_reports_incomplete() {
-        let dir = std::env::temp_dir().join(format!("marklore-ixfix5-rbcheck-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-ixfix5-rbcheck-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let backups = dir.join("backups");
@@ -1806,7 +1806,7 @@ mod suite {
 
     #[test]
     fn undo_preserves_concurrent_and_subsequent_unrelated_typing_in_dirty_and_saved_drafts() {
-        let dir = std::env::temp_dir().join(format!("marklore-ixfix5-drafttyping-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-ixfix5-drafttyping-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let backups = dir.join("backups");
@@ -2030,7 +2030,7 @@ mod suite {
 
     #[test]
     fn newly_dirty_tab_records_inverse_edit_and_undoes_in_memory_saved_or_discarded() {
-        let dir = std::env::temp_dir().join(format!("marklore-ixfix6-newlydirty-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-ixfix6-newlydirty-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let backups = dir.join("backups");
@@ -2113,7 +2113,7 @@ mod suite {
 
     #[test]
     fn clean_tab_merged_to_disk_rewrite_skips_extra_draft_undo_and_undoes() {
-        let dir = std::env::temp_dir().join(format!("marklore-ixfix7-cleanmerge-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-ixfix7-cleanmerge-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let backups = dir.join("backups");
@@ -2358,7 +2358,7 @@ mod suite {
 
     #[test]
     fn undo_drops_saved_inverse_for_replacement_note() {
-        let dir = std::env::temp_dir().join(format!("marklore-ixfix8-invdrop-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-ixfix8-invdrop-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let backups = dir.join("backups");
@@ -2430,7 +2430,7 @@ mod suite {
 
     #[test]
     fn undo_refuses_draft_inverse_on_replaced_note() {
-        let dir = std::env::temp_dir().join(format!("marklore-tw2-draftid-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-tw2-draftid-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let backups = dir.join("backups");
@@ -2472,7 +2472,7 @@ mod suite {
 
     #[test]
     fn parse_and_undo_v1_sidecar_preserves_verifiable_actions_and_refuses_unverified_inverses() {
-        let dir = std::env::temp_dir().join(format!("marklore-tw2-v1sidecar-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-tw2-v1sidecar-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let backups = dir.join("backups");
@@ -2505,6 +2505,7 @@ mod suite {
             };
             format!("{}\t{}\t{}\t{secs}\t{nanos}", id.volume_or_dev, id.file_id, id.size)
         };
+        let esc = |p: &Path| super::super::undo_escape(&p.to_string_lossy());
         let v1_text = format!(
             "marklore-last-move 1\n\
              kind\trename\tA.md\tB.md\n\
@@ -2517,19 +2518,19 @@ mod suite {
              draft\t{}\t{}\t{}\t{}\n\
              draft_after\t0\t{}\n\
              draft_edit\t0\t16\t20\tB.md\tA.md\n",
-            a.display(),
-            b.display(),
+            esc(&a),
+            esc(&b),
             id_cols(&move_id),
-            clean_ref.display(),
+            esc(&clean_ref),
             backups::sha256_hex(clean_before.as_bytes()),
             backups::sha256_hex(clean_after.as_bytes()),
-            clean_bk.display(),
-            clean_ab.display(),
-            dirty_ref.display(),
+            esc(&clean_bk),
+            esc(&clean_ab),
+            esc(&dirty_ref),
             backups::sha256_hex(dirty_before.as_bytes()),
             backups::sha256_hex(dirty_after.as_bytes()),
-            dirty_bk.display(),
-            dirty_ab.display(),
+            esc(&dirty_bk),
+            esc(&dirty_ab),
         );
         let mut batch = UndoBatch::parse(&v1_text).expect("v1 sidecar should parse");
         assert_eq!(batch.move_ids, vec![Some(move_id)]);
@@ -2670,7 +2671,7 @@ mod suite {
 
     #[test]
     fn rename_refuses_when_prepared_rewrite_drifts_before_first_change() {
-        let dir = std::env::temp_dir().join(format!("marklore-tw2-pre-drift-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-tw2-pre-drift-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let (backups, lmp) = (dir.join("backups"), dir.join("last-move.txt"));
@@ -2712,7 +2713,7 @@ mod suite {
 
     #[test]
     fn rename_rolls_back_move_and_prior_writes_on_late_drift() {
-        let dir = std::env::temp_dir().join(format!("marklore-tw2-late-drift-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-tw2-late-drift-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let (backups, lmp) = (dir.join("backups"), dir.join("last-move.txt"));
@@ -2792,7 +2793,7 @@ mod suite {
 
     #[test]
     fn apply_draft_updates_and_save_waits_for_tree_write_lock() {
-        let dir = std::env::temp_dir().join(format!("marklore-tw2-deferlock-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-tw2-deferlock-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let (backups, lmp) = (dir.join("backups"), dir.join("last-move.txt"));
@@ -2915,7 +2916,7 @@ mod suite {
 
     #[test]
     fn rename_refuses_when_external_sync_adds_new_link_during_backup_prep() {
-        let dir = std::env::temp_dir().join(format!("marklore-treesafe-extlink-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-treesafe-extlink-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         let (backups, lmp) = (dir.join("backups"), dir.join("last-move.txt"));
@@ -3211,7 +3212,7 @@ mod suite {
         assert_eq!(starter_index_name_for(Some("SUMMARY.md")), "SUMMARY.md");
         assert_eq!(starter_index_name_for(Some("summary.md")), "SUMMARY.md");
 
-        let dir = std::env::temp_dir().join(format!("marklore-indexband-folder-{}", std::process::id()));
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-indexband-folder-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("kb");
         fs::create_dir_all(&root).unwrap();
@@ -3584,7 +3585,7 @@ mod suite {
     /// as it is, and nothing moves.
     #[test]
     fn rename_refuses_a_backlink_replaced_after_its_edit_was_computed() {
-        let dir = temp_dir("rename-backlink-swap");
+        let dir = temp_dir("rename-backlink-swap").canonicalize().unwrap();
         let root = dir.join("kb");
         let backups = dir.join("backups");
         fs::create_dir_all(&root).unwrap();

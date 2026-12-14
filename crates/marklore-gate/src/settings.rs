@@ -640,6 +640,36 @@ impl OutlinePlacement {
     }
 }
 
+/// What a start brings back besides unsaved drafts, which always come back
+/// ("启动时恢复标签页").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupTabs {
+    Always,
+    /// A start that opens a file shows only that file and keeps the saved tabs.
+    NotForFiles,
+    Never,
+}
+
+impl StartupTabs {
+    pub const ALL: [Self; 3] = [Self::Always, Self::NotForFiles, Self::Never];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::NotForFiles => "not-for-files",
+            Self::Never => "never",
+        }
+    }
+
+    pub fn from_setting(value: &str) -> Self {
+        match value.trim() {
+            "always" => Self::Always,
+            "never" => Self::Never,
+            _ => Self::NotForFiles,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutlineAnchorsMode {
     Off,
@@ -1062,6 +1092,7 @@ pub struct Settings {
     pub text_rendering: TextRendering,
     pub other_formats: bool,
     pub close_to_tray: bool,
+    pub startup_tabs: StartupTabs,
     /// Electron `checkUpdates`: ask GitHub for a new version at start (off by default).
     pub check_updates: bool,
     pub search_exclude: Vec<String>,
@@ -1268,6 +1299,7 @@ impl Default for Settings {
             text_rendering: TextRendering::Auto,
             other_formats: false,
             close_to_tray: false,
+            startup_tabs: StartupTabs::NotForFiles,
             check_updates: false,
             search_exclude: Vec::new(),
             library_roots: None,
@@ -1558,6 +1590,7 @@ impl Settings {
                     s.other_formats = matches!(val, "true" | "1");
                 }
                 "close_to_tray" => s.close_to_tray = matches!(val, "true" | "1"),
+                "startup_tabs" => s.startup_tabs = StartupTabs::from_setting(val),
                 "check_updates" | "checkUpdates" => s.check_updates = matches!(val, "true" | "1"),
                 "library_roots" => s.library_roots = LibraryRoots::parse(val),
                 "library_width" => {
@@ -1660,6 +1693,7 @@ impl Settings {
              text_rendering={}\n\
              other_formats={}\n\
              close_to_tray={}\n\
+             startup_tabs={}\n\
              check_updates={}\n",
             self.zoom,
             self.preview_zoom,
@@ -1718,6 +1752,7 @@ impl Settings {
             self.text_rendering.as_str(),
             self.other_formats,
             self.close_to_tray,
+            self.startup_tabs.as_str(),
             self.check_updates,
         );
         if let Some(roots) = &self.library_roots {
@@ -2571,6 +2606,17 @@ mod tests {
             )]),
             (false, false)
         );
+    }
+
+    #[test]
+    fn startup_tabs_defaults_and_roundtrips() {
+        assert_eq!(Settings::default().startup_tabs, StartupTabs::NotForFiles);
+        for mode in StartupTabs::ALL {
+            let mut s = Settings::default();
+            s.startup_tabs = mode;
+            assert_eq!(Settings::parse(&s.serialize()).startup_tabs, mode);
+        }
+        assert_eq!(StartupTabs::from_setting("bogus"), StartupTabs::NotForFiles);
     }
 
     #[test]

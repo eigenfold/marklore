@@ -1,13 +1,13 @@
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, ElementId, div, px};
 use marklore_core::i18n::{format_positional, lookup_en, t};
-use crate::settings::Settings;
+use crate::settings::{Settings, StartupTabs};
 use crate::desktop::{AssociationStatus, DataSource, LoginStatus, PortableStatus, UpdateStatus};
 use crate::shell::Shell;
 use std::borrow::Cow;
 
 use super::focus::FocusCollector;
-use super::{PageId, RowDef, SettingsPanelState};
+use super::{PageId, RowDef, SelectOption, SettingsPanelState};
 use super::widgets::{action_button, select_widget, switch_widget};
 
 pub(super) const ROWS: &[RowDef] = &[
@@ -33,6 +33,16 @@ pub(super) const ROWS: &[RowDef] = &[
         implemented: true,
     },
     // Background & Startup
+    RowDef {
+        key: "startup-tabs",
+        page: PageId::System,
+        group: "system-background",
+        parent: None,
+        name: "启动时恢复标签页", // i18n-key
+        note: "从开始菜单或任务栏启动时，恢复上次的标签；直接打开文件启动的窗口，关闭后不保留标签；未保存的草稿始终保留", // i18n-key
+        synonyms: "会话 标签 起始页 session tabs startup restore", // i18n-ignore
+        implemented: true,
+    },
     RowDef {
         key: "close-to-tray",
         page: PageId::System,
@@ -126,8 +136,27 @@ pub(super) const ROWS: &[RowDef] = &[
     },
 ];
 
+pub(super) fn select_options(key: &str, s: &Settings) -> Option<(Vec<SelectOption>, usize)> {
+    if key != "startup-tabs" {
+        return None;
+    }
+    let opts = vec![
+        SelectOption::new(StartupTabs::Always.as_str(), t("始终恢复")),
+        SelectOption::new(StartupTabs::NotForFiles.as_str(), t("直接打开文件时不恢复")),
+        SelectOption::new(StartupTabs::Never.as_str(), t("从不恢复")),
+    ];
+    let ix = opts.iter().position(|o| o.value == s.startup_tabs.as_str()).unwrap_or(0);
+    Some((opts, ix))
+}
+
 pub(super) fn apply_setting_kv(s: &mut Settings, key: &str, v: &str, value: &str) -> Result<bool, String> {
     match key {
+        "startup-tabs" | "startup_tabs" => {
+            if !StartupTabs::ALL.iter().any(|m| m.as_str() == v) {
+                return Err(format!("invalid startup-tabs {value:?}"));
+            }
+            s.startup_tabs = StartupTabs::from_setting(v);
+        }
         "check-updates" | "check_updates" => {
             s.check_updates = match v {
                 "true" | "1" | "on" => true,

@@ -1,3 +1,4 @@
+# motion: on (the selection, the typed mark and each review step are filmed)
 resize 1280x800
 settings-set theme light
 settings-set language zh
@@ -13,19 +14,39 @@ scroll-pixels -168
 wait 350
 shot frames/ai-review/f00.png
 
+film frames/ai-review/a
 mouse-down 实际测量只能截取
+mouse-move-after 有限长度
+mouse-move-after 的样本，
+mouse-move-after 乘以窗函数
+mouse-move-after 后会引起
 mouse-move-after 谱泄漏。
 mouse-up
-wait 150
+film-hold 150
+film-stop
 shot frames/ai-review/f01.png
 
+film frames/ai-review/b
 key ctrl-alt-m
-ai-mark-type 补充主瓣半宽与观测长度定量关系，并精简表格导语
-wait 150
+film-hold 250
+ai-mark-type 补充
+ai-mark-type 主瓣
+ai-mark-type 半宽
+ai-mark-type 与观测
+ai-mark-type 长度
+ai-mark-type 定量
+ai-mark-type 关系，
+ai-mark-type 并精简
+ai-mark-type 表格
+ai-mark-type 导语
+film-hold 150
+film-stop
 shot frames/ai-review/f02.png
 
+film frames/ai-review/c
 key ctrl-enter
-wait 200
+film-hold 400
+film-stop
 shot frames/ai-review/f03.png
 
 proposals-seed {"kind":"edit","client":"claude","summary":"补充主瓣宽度关系并调整表格导语","edits":[{"old_text":"乘以窗函数 $w[n]$ 后会引起**谱泄漏**。","new_text":"乘以窗函数 $w[n]$ 后会引起**谱泄漏**（主瓣半宽 $\\Delta\\omega \\propto 1/N$）。"},{"old_text":"下表对比三类常用窗函数的频域特性：","new_text":"下面列出三类经典窗函数的主瓣宽度、峰值旁瓣与能量范数："}]}
@@ -37,20 +58,28 @@ scroll-pixels -150
 wait 250
 shot frames/ai-review/f04.png
 
+film frames/ai-review/d
 proposals-decide accept-one
-wait 200
+film-hold 400
+film-stop
 shot frames/ai-review/f05.png
 
+film frames/ai-review/e
 proposals-decide reject-menu-one
+film-hold 250
 key down
 key enter
+film-hold 250
 clipboard-set 保留原表简短导语，下一轮再补旁瓣推导
 key ctrl-v
-wait 200
+film-hold 200
+film-stop
 shot frames/ai-review/f06.png
 
+film frames/ai-review/f
 proposals-decide reject-one-reason:保留原表简短导语，下一轮再补充汉宁窗旁瓣推导
-wait 300
+film-hold 400
+film-stop
 scroll-pixels -168
 wait 350
 shot frames/ai-review/f07.png

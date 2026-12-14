@@ -2660,7 +2660,7 @@ mod tests {
         };
         use gpui::{Modifiers, size};
 
-        let dir = std::env::temp_dir().join(format!("marklore-aimarks-popups-{}", std::process::id()));
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-aimarks-popups-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let lib = dir.join("Notes");
         std::fs::create_dir_all(&lib).unwrap();

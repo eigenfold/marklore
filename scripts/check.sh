@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Every check a branch passes before it is merged:
+#   tests of every workspace crate, the gate's shot tests, the Windows build with the disk-write lint,
+#   the architecture checks (and their self-test), the design lint, and the shrink-only baselines.
+# Usage: bash scripts/check.sh [BASE]
+#   BASE (default origin/main): the baselines may not grow relative to the merge base with BASE.
+# Prints "== step" per check, the failing lines of each failed step, and "RESULT fail=N".
+# Exits 0 only when every check passed. Runs on Linux (Windows build via cargo xwin) and on Windows.
+set -u
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+base_ref=${1:-origin/main}
+fail=0
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+
+step() {
+    local name=$1
+    shift
+    echo "== $name"
+    if ! "$@" > "$logs/$name.log" 2>&1; then
+        fail=$((fail + 1))
+        grep -E "^error|^ERROR|FAILED|panicked|^FAIL" "$logs/$name.log" | head -20
+        grep -qE "^error|^ERROR|FAILED|panicked|^FAIL" "$logs/$name.log" || tail -5 "$logs/$name.log"
+    fi
+}
+
+case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) win_cargo=(cargo) ;;
+    *) win_cargo=(cargo xwin) ;;
+esac
+
+# A baseline line is "<key> <count>". A key that is new, or a count that grew, since the merge base fails.
+baselines_shrink_only() {
+    local mb f
+    mb=$(git merge-base HEAD "$base_ref") || { echo "ERROR baselines: no merge base with $base_ref"; return 1; }
+    local bad=0
+    for f in scripts/*-baseline.txt; do
+        git cat-file -e "$mb:$f" 2>/dev/null || { echo "ERROR baselines: $f is new since $base_ref"; bad=1; continue; }
+        if ! awk -v file="$f" '
+            /^[[:space:]]*(#|$)/ { next }
+            NR == FNR { old[$1] = $2; next }
+            !($1 in old) { print "ERROR baselines: " file ": new entry " $1 " " $2; bad = 1; next }
+            $2 + 0 > old[$1] + 0 { print "ERROR baselines: " file ": " $1 " grew from " old[$1] " to " $2; bad = 1 }
+            END { exit bad }
+        ' <(git show "$mb:$f" | tr -d '\r') <(tr -d '\r' < "$f"); then
+            bad=1
+        fi
+    done
+    return $bad
+}
+
+step test cargo test -q --locked --workspace
+step shot cargo test -q --locked -p marklore-gate --features shot
+step windows "${win_cargo[@]}" clippy -q --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
+    -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
+step arch bash scripts/arch-check.sh
+step arch-selftest bash scripts/arch-check-selftest.sh
+step design bash scripts/design-lint.sh
+step baselines baselines_shrink_only
+
+echo "RESULT fail=$fail"
+[ "$fail" -eq 0 ]

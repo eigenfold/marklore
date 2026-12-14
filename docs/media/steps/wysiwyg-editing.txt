@@ -1,3 +1,4 @@
+# motion: on (each edit is filmed as it happens)
 resize 1280x800
 settings-set theme light
 settings-set language zh
@@ -13,35 +14,51 @@ images-state
 wait 250
 shot frames/wysiwyg-editing/f00.png
 
+film frames/wysiwyg-editing/a
 click-formula 采样频率满足
+film-hold 300
+film-stop
 math-pop
-wait 150
 shot frames/wysiwyg-editing/f01.png
 
+film frames/wysiwyg-editing/b
 key backspace
 key backspace
+film-hold 120
 clipboard-set 2.5B
 key ctrl-v
+film-hold 250
+film-stop
 math-pop
-wait 150
 shot frames/wysiwyg-editing/f02.png
 
+film frames/wysiwyg-editing/c
 key enter
+film-hold 200
 click-cell 0 1 1 2.0B
+film-hold 150
 key backspace
 key backspace
 key backspace
 key backspace
-type 2.5B
-wait 150
+type 2
+type .
+type 5
+type B
+film-hold 200
+film-stop
 shot frames/wysiwyg-editing/f03.png
 
+film frames/wysiwyg-editing/d
 image-click 3 0
-wait 150
+film-hold 300
+film-stop
 shot frames/wysiwyg-editing/f04.png
 
-image-drag left -72
-wait 150
+film frames/wysiwyg-editing/e
+image-drag left -72 12
+film-hold 300
+film-stop
 shot frames/wysiwyg-editing/f05.png
 
 click 原位编辑

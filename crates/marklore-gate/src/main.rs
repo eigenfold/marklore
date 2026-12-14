@@ -103,6 +103,7 @@ mod treedialogs;
 #[cfg(feature = "shot")]
 mod script;
 mod smooth_scroll;
+mod startup_tabs;
 mod motion;
 mod source;
 mod sourcebuf;
@@ -520,14 +521,17 @@ struct Args {
     script: Option<PathBuf>,
     size: Option<(f32, f32)>,
     background: bool,
+    /// An in-app restart: bring every saved tab back (`startup_tabs.rs`).
+    restarted: bool,
 }
 
 fn args() -> Args {
-    let mut a = Args { paths: Vec::new(), script: None, size: None, background: false };
+    let mut a = Args { paths: Vec::new(), script: None, size: None, background: false, restarted: false };
     let mut it = std::env::args_os().skip(1);
     while let Some(x) = it.next() {
         match x.to_str() {
             Some(desktop::BACKGROUND_ARG) => a.background = true,
+            Some(startup_tabs::RESTORE_SESSION_ARG) => a.restarted = true,
             Some("--script") => a.script = it.next().map(PathBuf::from),
             Some("--size") => {
                 if let Some((w, h)) = it.next().and_then(|s| s.to_str().and_then(|s| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))) {
@@ -948,6 +952,12 @@ fn main() {
     let shown_target = args.paths.first().map(|p| p.display().to_string()).unwrap_or_else(|| "(start page)".into());
     log(&format!("note: {} (zoom={}%, theme={}, lang={}, settings={})", shown_target, zoom_pct, initial_theme.as_str(), initial_lang.as_str(), settings.display()));
     let app = gpui_platform::application();
+    // An in-app restart (update, portable mode) brings every tab back.
+    let app = if script.is_none() {
+        app.with_restart_arguments(vec![startup_tabs::RESTORE_SESSION_ARG.into()])
+    } else {
+        app
+    };
     // An update restarts a scripted run into the script named here, never
     // into a shown window (desktop_update.rs).
     #[cfg(feature = "shot")]
@@ -1049,6 +1059,12 @@ fn main() {
         } else {
             (Vec::new(), incoming)
         };
+        let (session, kept_session) = startup_tabs::startup_sessions(
+            session,
+            initial_settings.startup_tabs,
+            &start_incoming,
+            args.restarted,
+        );
         let startup_has_note = has_startup_note(
             file.as_deref(),
             restore_at_start,
@@ -1094,7 +1110,7 @@ fn main() {
                 cx.new(|cx| {
                     let mut shell = Shell::new(file, recent, style, backend, zoom_pct, ed_settings, window, cx);
                     if restore_at_start {
-                        shell.restore_startup_tabs(session.as_ref(), start_incoming, window, cx);
+                        shell.restore_startup_tabs(session.as_ref(), kept_session, start_incoming, window, cx);
                     }
                     shell
                 })

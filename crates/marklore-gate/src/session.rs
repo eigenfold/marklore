@@ -1052,7 +1052,10 @@ impl Shell {
         max_bytes: usize,
         cx: &App,
     ) -> Result<Option<PreparedSessionWrite>, String> {
-        let (opt, mut over_cap, lazy_over_cap) = self.capture_session_inner(cx, max_bytes);
+        let (mut opt, mut over_cap, lazy_over_cap) = self.capture_session_inner(cx, max_bytes);
+        if let Some(kept) = &self.disk.kept_session {
+            opt = crate::startup_tabs::merge_quick_look(kept, opt);
+        }
         let res = plan_session_write(
             session_path(),
             opt,
@@ -1745,9 +1748,12 @@ impl Shell {
 
     /// Restores saved tabs/drafts and opens any incoming CLI paths before the
     /// window's first draw so the first presented frame shows the restored note.
+    /// `kept`: the full saved session of a quick-look start (`s` then holds
+    /// only its drafts); the window writes it back instead of its own tabs.
     pub(crate) fn restore_startup_tabs(
         &mut self,
         s: Option<&Session>,
+        kept: Option<Session>,
         incoming: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1756,6 +1762,8 @@ impl Shell {
             let note = self.restore_session(s, window, cx);
             crate::log(&format!("session: {note}"));
         }
+        // The opened note's reading position still comes from the saved tabs.
+        let s = kept.as_ref().or(s);
         let mut files = Vec::new();
         for p in incoming {
             if p.is_dir() {
@@ -1776,6 +1784,7 @@ impl Shell {
                 let _ = self.restore_open_note(s, window, cx);
             }
         }
+        self.disk.kept_session = kept;
     }
 
     /// Starts tray integration, update checks, and session autosave once the
@@ -1796,7 +1805,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.start_tray(window, cx);
-        self.restore_startup_tabs(s.as_ref(), incoming, window, cx);
+        let mode = crate::settings::current().startup_tabs;
+        let (s, kept) = crate::startup_tabs::startup_sessions(s, mode, &incoming, false);
+        self.restore_startup_tabs(s.as_ref(), kept, incoming, window, cx);
         self.start_session_autosave(cx);
     }
 

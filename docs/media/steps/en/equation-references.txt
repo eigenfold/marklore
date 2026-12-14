@@ -1,3 +1,4 @@
+# motion: on (the smooth scroll, the hover card and the jump are filmed)
 resize 1280x800
 settings-set theme light
 settings-set language en
@@ -18,14 +19,21 @@ scroll-pixels -215
 wait 500
 shot frames/equation-references/f0000.png
 
+film frames/equation-references/a
 key ctrl-end
-wait 600
+film-hold 900
+film-stop
 shot frames/equation-references/f0001.png
 
+film frames/equation-references/b
 hover Click the equation (1)
-wait 900
+film-hold 1100
+film-stop
 shot frames/equation-references/f0002.png
 
 key escape
+film frames/equation-references/c
 srcwiring-open-link #eq-ft
-record-frames frames/equation-references 24 28 3
+film-hold 1100
+film-stop
+shot frames/equation-references/f0003.png

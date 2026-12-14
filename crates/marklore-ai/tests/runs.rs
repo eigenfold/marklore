@@ -20,7 +20,10 @@ use serde_json::{Value, json};
 const FAKE: &str = env!("CARGO_BIN_EXE_marklore-run-fixture");
 
 struct Fixture {
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
+    // The temp folder as the app spells an opened note: canonical, without
+    // `\\?\` (long names where TEMP has 8.3 short ones).
+    root: PathBuf,
     store: Store,
     notifications: Arc<AtomicUsize>,
 }
@@ -28,9 +31,11 @@ struct Fixture {
 impl Fixture {
     fn new() -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let store = Store::beside_session(&dir.path().join("marklore-gate.session"));
+        let root = marklore_core::paths::strip_verbatim_path(&dir.path().canonicalize()?).into_owned();
+        let store = Store::beside_session(&root.join("marklore-gate.session"));
         Ok(Self {
-            dir,
+            _dir: dir,
+            root,
             store,
             notifications: Arc::default(),
         })
@@ -39,15 +44,15 @@ impl Fixture {
     fn run_fixture(&self, verb: &str) -> Result<()> {
         let status = Command::new(FAKE)
             .arg(verb)
-            .arg(self.dir.path())
-            .arg(self.dir.path().join("Notebook"))
+            .arg(&self.root)
+            .arg(self.root.join("Notebook"))
             .status()?;
         assert!(status.success(), "{verb} failed with {status}");
         Ok(())
     }
 
     fn note(&self) -> PathBuf {
-        self.dir.path().join("Notebook/Plan.md")
+        self.root.join("Notebook/Plan.md")
     }
 
     fn engine(&self, mode: Option<&str>, timeout: Duration) -> Runs {
@@ -67,7 +72,7 @@ impl Fixture {
                 args: vec!["--mcp".into()],
                 env: Vec::new(),
             },
-            self.dir.path().to_owned(),
+            self.root.clone(),
             move || claude.clone(),
             move || {
                 notifications.fetch_add(1, Ordering::Relaxed);
@@ -211,7 +216,7 @@ fn recovery_ends_a_stale_run_with_its_claims() -> Result<()> {
         now(),
     )?;
     let id = run["id"].as_str().unwrap();
-    let folder = fixture.dir.path().join("marklore-gate.ai/runs").join(id);
+    let folder = fixture.root.join("marklore-gate.ai/runs").join(id);
     std::fs::create_dir_all(&folder)?;
     fixture.store.change_marks(&fixture.note(), |marks| {
         marks[0]["run"] = json!(id);

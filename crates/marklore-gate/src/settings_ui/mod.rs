@@ -526,6 +526,7 @@ const SELECT_OPTIONS: &[SelectOptions] = &[
     layout::select_options,
     navigation::select_options,
     editing::select_options,
+    desktop::select_options,
 ];
 
 pub fn row_select_options(key: &'static str, s: &Settings) -> Option<(Vec<SelectOption>, usize)> {
@@ -1175,7 +1176,7 @@ mod tests {
         assert_eq!(PageId::ALL[5].id(), "settings-system");
         assert_eq!(PageId::from_name("ai"), Some(PageId::Ai));
         assert!(PageId::visible().contains(&PageId::Ai));
-        assert_eq!(ROWS.len(), 51);
+        assert_eq!(ROWS.len(), 52);
         assert!(ROWS.iter().all(|r| GROUPS.iter().any(|g| g.id == r.group && g.page == r.page)));
     }
 

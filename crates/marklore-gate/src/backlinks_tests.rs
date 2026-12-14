@@ -20,7 +20,7 @@ mod suite {
 
     #[test]
     fn parses_headings_slugs_explicit_anchors_and_links() {
-        let dir = PathBuf::from("/lib/notes");
+        let dir = PathBuf::from(if cfg!(windows) { r"C:\lib\notes" } else { "/lib/notes" });
         let file = dir.join("hub.md");
         let src = concat!(
             "\u{feff}# Title\n\n",

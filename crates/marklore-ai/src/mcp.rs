@@ -285,8 +285,11 @@ mod tests {
 
     fn setup() -> Result<Fixture> {
         let dir = tempfile::tempdir()?;
-        let notes = dir.path().join("Notes");
-        let other = dir.path().join("Private");
+        // Spelled as the app spells an opened note (long names, no `\\?\`), so
+        // marks written here key the same file the tools find.
+        let base = crate::library::real(dir.path())?;
+        let notes = base.join("Notes");
+        let other = base.join("Private");
         for folder in [
             notes.join("Projects"),
             notes.join(".hidden"),
@@ -301,7 +304,7 @@ mod tests {
         fs::write(notes.join("Data/Out.md"), "excluded\n")?;
         fs::write(notes.join("image.png"), "not a note")?;
         fs::write(other.join("Diary.md"), "private\n")?;
-        let store = Store::new(dir.path().join("data"));
+        let store = Store::new(base.join("data"));
         store.write_access(
             &json!({"libraries": [{"path": notes}], "excluded": [notes.join("Data")]}),
         )?;

@@ -86,6 +86,9 @@ pub struct DiskState {
     /// individual dirty tabs are saved or discarded so resolved drafts do not
     /// reappear on restart.
     pub(crate) closing_session: Option<crate::session::Session>,
+    /// The session saved before a window started by opening a file; that
+    /// window writes it back with only its drafts changed (`startup_tabs.rs`).
+    pub(crate) kept_session: Option<crate::session::Session>,
     /// Unified quit confirmation / session-write-failure dialog (`session.rs`).
     pub(crate) quit_prompt: Option<crate::session::QuitPrompt>,
     conflict_focuses: std::cell::RefCell<Option<[FocusHandle; 3]>>,

@@ -202,6 +202,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 仅触控板	Touchpad only
 仍然退出	Quit anyway
 从 GitHub 发布页下载新版本，校验后替换程序	Download new releases from GitHub, verify, and replace the app
+从不恢复	Never
+从开始菜单或任务栏启动时，恢复上次的标签；直接打开文件启动的窗口，关闭后不保留标签；未保存的草稿始终保留	Starting from the Start menu or taskbar restores your last tabs; a window started by opening a file does not keep its tabs when it closes; unsaved drafts always come back
 从目录中移除	Remove from index
 代码	Code
 代码与表格	Code & tables
@@ -396,6 +398,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 后退 · Alt+←	Back · Alt+←
 否	No
 含表头	with header
+启动时恢复标签页	Restore tabs at startup
 启动时检查更新	Check for updates at startup
 启动管理	Startup apps
 启动项指向其他版本	Startup points to another copy
@@ -447,6 +450,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 复制链接	Copy link
 外观与布局	Appearance & layout
 大纲与历史	Outline & history
+始终恢复	Always
 子页不能一起移动：{reason}	Child pages cannot go along: {reason}
 子页刚被修改，请重试	Child pages were just changed. Please try again.
 字体下载	Font downloads
@@ -1053,6 +1057,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 目标文件在导出期间改变，请另选文件名	The target file changed during export; choose another file name
 目标文件夹中已有“{}”	The destination already has “{}”
 目标路径无效	Invalid target path
+直接打开文件时不恢复	Not when opening a file
 看一下 Marklore 的标记	Check the Marklore marks
 看完了，去掉这条标记	Done with it: remove the mark
 确定	OK

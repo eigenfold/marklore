@@ -598,7 +598,7 @@ async fn open_trace(
 }
 
 /// Image layout steps (`imgedit.rs`), as a pointer would do them:
-/// `image-click B I` clicks image I of block B; `image-drag left|right DX`
+/// `image-click B I` clicks image I of block B; `image-drag left|right DX [STEPS]`
 /// drags a handle of the selected image DX px outwards; `image-bar N`
 /// clicks button N of its bar (0..2 left/centre/right, 3 own size).
 fn image_step(handle: ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -> Result<String, String> {
@@ -623,11 +623,12 @@ fn image_step(handle: ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -> Resul
             let dx: f32 = words.get(1).and_then(|s| s.parse().ok()).ok_or("bad distance")?;
             let at = handle.read(cx).map_err(|e| e.to_string())?.image_handle_center(right).ok_or("no image selected")?;
             let sign = if right { 1.0 } else { -1.0 };
+            let steps: usize = words.get(2).and_then(|s| s.parse().ok()).unwrap_or(3).max(1);
             send(any, down(at), cx)?;
-            for k in 1..=3 {
-                send(any, mv(at + point(px(sign * dx * k as f32 / 3.0), px(0.0))), cx)?;
+            for k in 1..=steps {
+                send(any, mv(at + point(px(sign * dx * k as f32 / steps as f32), px(0.0))), cx)?;
+                draw(any, cx);
             }
-            draw(any, cx);
             send(any, up(at + point(px(sign * dx), px(0.0))), cx)?;
         }
         "image-bar" => {

@@ -12,7 +12,8 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 
 ## Commands
 
-- Core & gate unit/audit tests: `cargo test -q -p marklore-core` / `cargo test -q -p marklore-gate`
+- Everything a branch passes before merge: `bash scripts/check.sh` (tests of every crate, shot tests, the Windows build with the disk-write lint, architecture checks and self-test, design lint, shrink-only baselines vs `origin/main`). Single steps:
+- Core & gate unit/audit tests (core includes the strict i18n check): `cargo test -q -p marklore-core` / `cargo test -q -p marklore-gate`
 - Windows gate check & disk-write lint:
   `cargo xwin check --profile gate --target x86_64-pc-windows-msvc --features shot -p marklore-gate`
   `cargo xwin clippy -q --profile gate --target x86_64-pc-windows-msvc --features shot -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods`

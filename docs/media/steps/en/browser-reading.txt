@@ -1,3 +1,4 @@
+# motion: on (the hover underline, the card, dragging it and each navigation are filmed)
 resize 1280x800
 settings-set theme light
 settings-set language en
@@ -25,25 +26,35 @@ scroll-pixels -120
 wait 350
 shot frames/browser-reading/f00.png
 
-preview-trigger-trace Convolution Theorem
-wait 200
+film frames/browser-reading/a
+hover-link Convolution Theorem
+film-hold 1100
+film-stop
 shot frames/browser-reading/f01.png
 
-peek-drag-header 205 140 6
-peek-resize-edge w 145 0 4
-peek-resize-edge n 0 110 4
-wait 200
+film frames/browser-reading/b
+peek-drag-header 205 140 14
+peek-resize-edge w 145 0 10
+peek-resize-edge n 0 110 8
+film-hold 200
+film-stop
 shot frames/browser-reading/f02.png
 
+film frames/browser-reading/c
 open-backlinks 2
-wait 200
+film-hold 400
+film-stop
 shot frames/browser-reading/f03.png
 
+film frames/browser-reading/d
 follow-backlink 0
 mode read
-wait 350
+film-hold 500
+film-stop
 shot frames/browser-reading/f04.png
 
+film frames/browser-reading/e
 mouse-nav back
-wait 350
+film-hold 500
+film-stop
 shot frames/browser-reading/f05.png

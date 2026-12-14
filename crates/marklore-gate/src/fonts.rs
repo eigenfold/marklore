@@ -749,7 +749,13 @@ mod tests {
         {
             Arc::new(gpui_fast_wgpu::CosmicTextSystem::new_without_system_fonts(""))
         }
-        #[cfg(not(target_os = "linux"))]
+        // The headless Windows platform shapes nothing (`NoopTextSystem`); the
+        // windowed one has DirectWrite, which needs no open window or GPU.
+        #[cfg(target_os = "windows")]
+        {
+            gpui_platform::current_platform(false).text_system()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
             gpui_platform::current_platform(true).text_system()
         }

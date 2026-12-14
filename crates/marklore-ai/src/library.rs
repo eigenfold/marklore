@@ -9,7 +9,7 @@ use std::{
 
 use marklore_core::excluded::{excluded_keys, is_excluded_by_keys};
 use marklore_core::i18n::t;
-use marklore_core::paths::strip_verbatim_path;
+use marklore_core::paths::{resolve_spelling, strip_verbatim_path};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -60,6 +60,10 @@ pub(crate) fn markdown(file: &Path) -> bool {
         })
 }
 
+/// `file` relative to the library `root`. On Windows letter case is ignored,
+/// and a file spelled differently from the root (an 8.3 short name such as
+/// `PROGRA~1` for `Program Files`) is compared again as the file system
+/// spells both.
 fn relative(root: &Path, file: &Path) -> Option<PathBuf> {
     if let Ok(rest) = file.strip_prefix(root) {
         return Some(rest.to_owned());
@@ -67,6 +71,13 @@ fn relative(root: &Path, file: &Path) -> Option<PathBuf> {
     if !cfg!(windows) {
         return None;
     }
+    relative_ignoring_case(root, file).or_else(|| {
+        let (root, file) = (resolve_spelling(root)?, resolve_spelling(file)?);
+        relative_ignoring_case(&root, &file)
+    })
+}
+
+fn relative_ignoring_case(root: &Path, file: &Path) -> Option<PathBuf> {
     let mut base = root.components();
     let mut tail = file.components();
     base.all(|part| {

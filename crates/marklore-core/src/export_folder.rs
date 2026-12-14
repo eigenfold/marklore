@@ -2137,18 +2137,23 @@ mod tests {
         let out = root.join("out");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(src.join("foo.html")).unwrap();
-        fs::create_dir_all(src.join("CON.v1")).unwrap();
         fs::create_dir_all(src.join("_assets")).unwrap();
         fs::create_dir_all(src.join("_assets-2")).unwrap();
         fs::create_dir_all(src.join("_assets-3")).unwrap();
 
         fs::write(src.join("foo.md"), "# Foo Note\n").unwrap();
         fs::write(src.join("foo.html/bar.md"), "# Bar In FooHtml Dir\n").unwrap();
-        fs::write(src.join("CON.v1.md"), "# Con Note\n").unwrap();
-        fs::write(src.join("COM0.md"), "# Com0 Note\n").unwrap();
-        fs::write(src.join("LPT0.md"), "# Lpt0 Note\n").unwrap();
-        fs::write(src.join("NUL.a.b.md"), "# Nul Note\n").unwrap();
-        fs::write(src.join("CON.v1/sub.md"), "# Sub Con\n").unwrap();
+        // Windows refuses files named after DOS devices, so a library there
+        // never holds them; elsewhere they export under a changed name.
+        let dos = !cfg!(windows);
+        if dos {
+            fs::create_dir_all(src.join("CON.v1")).unwrap();
+            fs::write(src.join("CON.v1.md"), "# Con Note\n").unwrap();
+            fs::write(src.join("COM0.md"), "# Com0 Note\n").unwrap();
+            fs::write(src.join("LPT0.md"), "# Lpt0 Note\n").unwrap();
+            fs::write(src.join("NUL.a.b.md"), "# Nul Note\n").unwrap();
+            fs::write(src.join("CON.v1/sub.md"), "# Sub Con\n").unwrap();
+        }
         fs::write(src.join("_assets/a.md"), "# In Assets\n").unwrap();
         fs::write(src.join("_assets-2/b.md"), "# In Assets 2\n").unwrap();
         fs::write(src.join("_assets-3/c.md"), "# In Assets 3\n").unwrap();
@@ -2189,11 +2194,9 @@ mod tests {
         assert!(layout.note_rel_paths.iter().any(|p| p == "ä-2.html"), "{:?}", layout.note_rel_paths);
         assert!(layout.note_rel_paths.iter().any(|p| p == "foo.html/bar.html"), "{:?}", layout.note_rel_paths);
         assert!(layout.note_rel_paths.iter().any(|p| p == "foo-2.html"), "{:?}", layout.note_rel_paths);
-        assert!(layout.note_rel_paths.iter().any(|p| p == "CON_.v1.html"), "{:?}", layout.note_rel_paths);
-        assert!(layout.note_rel_paths.iter().any(|p| p == "COM0_.html"), "{:?}", layout.note_rel_paths);
-        assert!(layout.note_rel_paths.iter().any(|p| p == "LPT0_.html"), "{:?}", layout.note_rel_paths);
-        assert!(layout.note_rel_paths.iter().any(|p| p == "NUL_.a.b.html"), "{:?}", layout.note_rel_paths);
-        assert!(layout.note_rel_paths.iter().any(|p| p == "CON_.v1/sub.html"), "{:?}", layout.note_rel_paths);
+        for name in ["CON_.v1.html", "COM0_.html", "LPT0_.html", "NUL_.a.b.html", "CON_.v1/sub.html"] {
+            assert_eq!(layout.note_rel_paths.iter().any(|p| p == name), dos, "{:?}", layout.note_rel_paths);
+        }
         assert!(layout.note_rel_paths.iter().any(|p| p == "_assets-2/b.html"), "{:?}", layout.note_rel_paths);
         assert!(layout.note_rel_paths.iter().any(|p| p == "_assets-3/c.html"), "{:?}", layout.note_rel_paths);
         assert!(layout.note_rel_paths.iter().any(|p| p == "_assets-4/a.html"), "{:?}", layout.note_rel_paths);
@@ -2224,7 +2227,7 @@ mod tests {
         assert!(out.join("ä-2.html").is_file());
         assert!(out.join("foo.html/bar.html").is_file());
         assert!(out.join("foo-2.html").is_file());
-        assert!(out.join("CON_.v1.html").is_file());
+        assert_eq!(out.join("CON_.v1.html").is_file(), dos);
         assert!(out.join("_assets-4/a.html").is_file());
 
         let _ = fs::remove_dir_all(&root);

@@ -259,7 +259,27 @@ pub fn path_display_name(path: &Path) -> String {
         .into_owned()
 }
 
+/// `path` relative to the library `root`, refused when it is outside it or
+/// steps up with `..`. On Windows a path spelled differently from the root
+/// (an 8.3 short name such as `PROGRA~1` for `Program Files`, which the root
+/// was opened as) is compared again as the file system spells both.
 pub fn relative_to_root(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    let rel = relative_as_spelled(root, path).or_else(|err| {
+        if !cfg!(windows) {
+            return Err(err);
+        }
+        match (crate::paths::resolve_spelling(root), crate::paths::resolve_spelling(path)) {
+            (Some(root), Some(path)) => relative_as_spelled(&root, &path),
+            _ => Err(err),
+        }
+    })?;
+    if rel.components().any(|part| part == Component::ParentDir) {
+        return Err("path leaves the library".to_string());
+    }
+    Ok(rel)
+}
+
+fn relative_as_spelled(root: &Path, path: &Path) -> Result<PathBuf, String> {
     if let Ok(rel) = path.strip_prefix(root) {
         return Ok(rel.to_path_buf());
     }
