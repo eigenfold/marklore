@@ -1,0 +1,365 @@
+//! Editable code blocks (`Block::Raw { kind: RawKind::Code }`) in the gate:
+//! cached syntax highlighting using Electron's `code-blocks.css` palette,
+//! drawing code cards with `TextBlock`, click-in-padding caret placement,
+//! vertical navigation into/out of code blocks, and Shift+Enter (`exitCode`).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
+
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, Entity, MouseDownEvent, Window, div, point, px};
+use marklore_core::edit::{Caret, Flat, TextPath};
+
+use crate::editor::Editor;
+use crate::highlight::{canonical_lang, spans};
+use crate::textblock::{CodeSpan, TextStyle};
+
+const MAX_HIGHLIGHT_CHARS: usize = 100_000;
+const MAX_CACHE_ENTRIES: usize = 256;
+const MAX_PREWARM_ENTRIES: usize = 64;
+
+/// Draws the editable code body inside a code card (`rawdraw::CodeRenderer`).
+pub(crate) type CodeBox = Box<dyn Fn(&TextStyle) -> AnyElement>;
+
+type PreHlCache = HashMap<u64, (&'static str, String, Vec<CodeSpan>)>;
+
+fn pre_hl_cache() -> &'static Mutex<PreHlCache> {
+    static CACHE: OnceLock<Mutex<PreHlCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+thread_local! {
+    static HL_CACHE: RefCell<HashMap<u64, (&'static str, String, Rc<Vec<CodeSpan>>)>> = RefCell::new(HashMap::new());
+}
+
+fn hl_key(canon: &'static str, code: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    canon.hash(&mut h);
+    code.hash(&mut h);
+    h.finish()
+}
+
+/// Converts a highlight span's RGB color to GPUI `Hsla` so callers outside
+/// `codeedit` share the exact run-color split used during layout.
+pub(crate) fn code_span_color(sp: &CodeSpan) -> gpui::Hsla {
+    gpui::rgb(sp.color).into()
+}
+
+/// Computes syntax-highlight spans off the UI thread and stages them in a
+/// bounded hand-off cache consumed on first UI lookup.
+pub(crate) fn prewarm_highlight_code(lang: Option<&str>, code: &str) -> Vec<CodeSpan> {
+    let Some(canon) = canonical_lang(lang) else {
+        return Vec::new();
+    };
+    if code.is_empty() || code.len() > MAX_HIGHLIGHT_CHARS {
+        return Vec::new();
+    }
+    let key = hl_key(canon, code);
+    if let Ok(map) = pre_hl_cache().lock()
+        && let Some((lk, src, cached)) = map.get(&key)
+        && *lk == canon
+        && src == code
+    {
+        return cached.clone();
+    }
+    let highlighted = spans(canon, code);
+    if let Ok(mut map) = pre_hl_cache().lock() {
+        if map.len() >= MAX_PREWARM_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, (canon, code.to_string(), highlighted.clone()));
+    }
+    highlighted
+}
+
+/// Returns cached syntax-highlight spans for `code` in `lang` (empty for
+/// unknown languages or blocks larger than 100 KB).
+pub fn highlight_code(lang: Option<&str>, code: &str) -> Rc<Vec<CodeSpan>> {
+    let Some(canon) = canonical_lang(lang) else {
+        return Rc::new(Vec::new());
+    };
+    if code.is_empty() || code.len() > MAX_HIGHLIGHT_CHARS {
+        return Rc::new(Vec::new());
+    }
+    let key = hl_key(canon, code);
+
+    if let Some(hit) = HL_CACHE.with(|c| {
+        c.borrow().get(&key).and_then(|(lk, src, cached)| {
+            (*lk == canon && src == code).then(|| Rc::clone(cached))
+        })
+    }) {
+        return hit;
+    }
+
+    let prewarmed = pre_hl_cache().lock().ok().and_then(|mut map| {
+        let matches = map
+            .get(&key)
+            .is_some_and(|(lk, src, _)| *lk == canon && src == code);
+        if matches {
+            map.remove(&key).map(|(_, _, v)| v)
+        } else {
+            None
+        }
+    });
+    let highlighted = if let Some(v) = prewarmed {
+        Rc::new(v)
+    } else {
+        crate::trace::count_miss("hl");
+        Rc::new(spans(canon, code))
+    };
+    HL_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= MAX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, (canon, code.to_string(), Rc::clone(&highlighted)));
+    });
+    highlighted
+}
+
+pub(crate) fn readonly_code_style(style: &TextStyle) -> TextStyle {
+    let p = crate::theme::palette();
+    let hl = crate::theme::code_highlight();
+    let mut code_style = style.clone();
+    code_style.font = style.mono.clone();
+    code_style.size = style.size * 0.84;
+    code_style.line_height = crate::settings::current().code_line_height();
+    code_style.color = p.code_ink;
+    code_style.caret = hl.caret;
+    code_style.selection = hl.selection;
+    code_style
+}
+
+pub(crate) fn code_body_box(child: AnyElement) -> gpui::Div {
+    div().w_full().px(px(16.0)).pt(px(12.0)).pb(px(14.0)).child(child)
+}
+
+pub(crate) fn code_body_box_unwrapped(child: AnyElement) -> gpui::Div {
+    div().flex().flex_row().min_w_full().flex_none().px(px(16.0)).pt(px(12.0)).pb(px(14.0)).child(child)
+}
+
+impl Editor {
+    /// Editable body renderer for a `Block::Raw { kind: RawKind::Code }` block.
+    pub(crate) fn code_renderer(&self, this: &Entity<Editor>, path: &TextPath) -> Option<CodeBox> {
+        let cb = self.doc.code_at(path)?;
+        let highlights = highlight_code(cb.lang(), &cb.text);
+        let flat = Flat::from_code(&cb.text);
+        let paint_rev = self.doc_rev;
+        let editable = self.editable;
+        let (editor, path) = (this.clone(), path.clone());
+        Some(Box::new(move |style| {
+            crate::rawdraw::codetoolbar::CodeCard {
+                editor: Some(editor.clone()),
+                path: path.clone(),
+                editable,
+                paint_rev,
+                cb: cb.clone(),
+                flat: flat.clone(),
+                highlights: Rc::clone(&highlights),
+                style: style.clone(),
+                ro_body: None,
+                ro_unwrapped_body: None,
+            }
+            .into_any_element()
+        }))
+    }
+
+    pub(crate) fn set_code_language(&mut self, path: &TextPath, value: &str, cx: &mut Context<Self>) -> bool {
+        if !self.editable {
+            return false;
+        }
+        let trimmed = value.trim();
+        let Some(cb) = self.doc.code_at(path) else {
+            return false;
+        };
+        if cb.params == trimmed {
+            return false;
+        }
+        self.checkpoint_isolated();
+        if !self.doc.set_code_params(path, trimmed) {
+            return false;
+        }
+        self.edited(path.block, cx);
+        true
+    }
+
+    pub(crate) fn click_code_padding(
+        &mut self,
+        path: &TextPath,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((bounds, lay)) = self.painted.get(path) else { return };
+        if bounds.contains(&ev.position) {
+            return;
+        }
+        let local = ev.position - bounds.origin;
+        let y = local.y.max(px(0.0)).min((bounds.size.height - px(1.0)).max(px(0.0)));
+        let at = lay.index_for(point(local.x, y));
+        self.click(Caret { path: path.clone(), at }, ev.modifiers.shift, ev.click_count, None, window, cx);
+    }
+
+    /// Up or Down from the first or last line when a code block is involved.
+    /// Moves into/out of code blocks at the current x position (for both
+    /// unshifted movement and Shift-selection).
+    pub(crate) fn code_vertical(&self, down: bool, select: bool) -> Option<Caret> {
+        let here = self.caret.path.clone();
+        let len_of = |p: &TextPath| self.doc.flat(p).map_or(0, |f| f.text.len());
+        if self.doc.is_code(&here) {
+            let next = if select { self.step_place(down, true) } else { self.place_beside(down) };
+            let Some(next) = next else {
+                return Some(Caret {
+                    at: if down { len_of(&here) } else { 0 },
+                    path: here,
+                });
+            };
+            if next.cell.is_some() {
+                return Some(Caret {
+                    at: if down { 0 } else { len_of(&next) },
+                    path: next,
+                });
+            }
+            return Some(Caret { at: self.column_in(&next, down), path: next });
+        }
+
+        let next = if select { self.step_place(down, true)? } else { self.place_beside(down)? };
+        if !self.doc.is_code(&next) {
+            return None;
+        }
+        Some(Caret { at: self.column_in(&next, down), path: next })
+    }
+
+    /// Enter at the end of a paragraph reading ```` ```lang ```` or `~~~lang`
+    /// turns it into an empty code block (`src/rich/editor.js::blockOnEnter`).
+    pub(crate) fn try_enter_code_block(&mut self, cx: &mut Context<Self>) -> bool {
+        let p = &self.caret.path;
+        if p.cell.is_some() {
+            return false;
+        }
+        let Some(f) = self.doc.flat(p) else {
+            return false;
+        };
+        if !matches!(self.doc.node(p), Some(marklore_core::Block::Paragraph(_)))
+            || !f.atoms.is_empty()
+            || self.caret.at != f.text.len()
+        {
+            return false;
+        }
+        let fence = if f.text.starts_with("```") {
+            "```"
+        } else if f.text.starts_with("~~~") {
+            "~~~"
+        } else {
+            return false;
+        };
+        let _ = fence;
+        if !f.text[3..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '#' | '.' | '-'))
+        {
+            return false;
+        }
+        self.checkpoint_isolated();
+        let block = self.caret.path.block;
+        let Some(next) = self.doc.enter_code_block(&self.caret) else {
+            return false;
+        };
+        self.anchor = None;
+        self.caret = next;
+        self.edited(block, cx);
+        true
+    }
+
+    /// Shift+Enter / Mod-Enter in a code block: leaves it into a new paragraph
+    /// right after it (Electron's `exitCode`).
+    pub(crate) fn exit_code(&mut self, cx: &mut Context<Self>) {
+        if !self.editable || self.marked.is_some() {
+            return;
+        }
+        if self.doc.is_frontmatter(&self.caret.path) {
+            return;
+        }
+        if !self.doc.is_code(&self.caret.path) {
+            return;
+        }
+        self.stored_marks = None;
+        self.checkpoint_isolated();
+        let block = self.caret.path.block;
+        if let Some(next) = self.doc.exit_code(&self.caret) {
+            self.anchor = None;
+            self.caret = next;
+            self.edited(block, cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_valid_spans(code: &str, spans: &[CodeSpan]) {
+        let mut prev_end = 0usize;
+        for sp in spans {
+            assert!(sp.range.start < sp.range.end, "empty span {sp:?}");
+            assert!(sp.range.end <= code.len(), "oob span {sp:?}");
+            assert!(code.is_char_boundary(sp.range.start), "start boundary");
+            assert!(code.is_char_boundary(sp.range.end), "end boundary");
+            assert!(sp.range.start >= prev_end, "overlapping spans: {prev_end} vs {sp:?}");
+            prev_end = sp.range.end;
+        }
+    }
+
+    #[test]
+    fn highlights_common_languages_cleanly() {
+        let hl = crate::theme::code_highlight();
+
+        let rust = "fn main() { // hi\n    let x = \"中文\";\n    println!(\"{}\", 42);\n}";
+        let rs_spans = highlight_code(Some("rust"), rust);
+        assert_valid_spans(rust, &rs_spans);
+        assert!(rs_spans.iter().any(|s| &rust[s.range.clone()] == "fn" && s.color == hl.keyword));
+        assert!(rs_spans.iter().any(|s| &rust[s.range.clone()] == "main" && s.color == hl.function));
+        assert!(rs_spans.iter().any(|s| &rust[s.range.clone()] == "// hi" && s.color == hl.comment));
+        assert!(rs_spans.iter().any(|s| &rust[s.range.clone()] == "\"中文\"" && s.color == hl.string));
+        assert!(rs_spans.iter().any(|s| &rust[s.range.clone()] == "42" && s.color == hl.number));
+
+        // Cache hit returns identical Rc across aliases
+        assert!(Rc::ptr_eq(&rs_spans, &highlight_code(Some("rs"), rust)));
+
+        let js = "const f = (x) => `a` + 10; /* c */";
+        let js_spans = highlight_code(Some("ts"), js);
+        assert_valid_spans(js, &js_spans);
+        assert!(js_spans.iter().any(|s| &js[s.range.clone()] == "const" && s.color == hl.keyword));
+        assert!(Rc::ptr_eq(&js_spans, &highlight_code(Some("typescript"), js)));
+
+        let py = "@dec\ndef foo(x):\n    return \"hi\" # end\n";
+        let py_spans = highlight_code(Some("python"), py);
+        assert_valid_spans(py, &py_spans);
+        assert!(py_spans.iter().any(|s| &py[s.range.clone()] == "def" && s.color == hl.keyword));
+        assert!(py_spans.iter().any(|s| &py[s.range.clone()] == "foo" && s.color == hl.function));
+
+        let json = "{\"key\": \"val\", \"n\": -3.5, \"ok\": true}";
+        let json_spans = highlight_code(Some("json"), json);
+        assert_valid_spans(json, &json_spans);
+        assert!(json_spans.iter().any(|s| &json[s.range.clone()] == "\"key\"" && s.color == hl.attr));
+        assert!(json_spans.iter().any(|s| &json[s.range.clone()] == "-3.5" && s.color == hl.number));
+
+        let sh = "# comment\nif [ -n \"$HOME\" ]; then echo hi; fi";
+        let sh_spans = highlight_code(Some("bash"), sh);
+        assert_valid_spans(sh, &sh_spans);
+        assert!(sh_spans.iter().any(|s| &sh[s.range.clone()] == "if" && s.color == hl.keyword));
+        assert!(Rc::ptr_eq(&sh_spans, &highlight_code(Some("sh"), sh)));
+
+        let md = "# Title\n> quote\n- item\n";
+        let md_spans = highlight_code(Some("md"), md);
+        assert_valid_spans(md, &md_spans);
+        assert!(md_spans.iter().any(|s| &md[s.range.clone()] == "# Title" && s.bold));
+
+        assert!(highlight_code(None, "abc").is_empty());
+        assert!(highlight_code(Some("unknown_lang"), "abc").is_empty());
+        assert!(highlight_code(Some("rust"), &"a".repeat(MAX_HIGHLIGHT_CHARS + 1)).is_empty());
+    }
+}

@@ -1,0 +1,3 @@
+# Limit 1: receivers followed through if let / let bindings and simple return
+# values of the counted types (Editor, Entity<Editor>, ModeState).
+foreign-write:crates/marklore-gate/src/fx_flow.rs 14

@@ -1,0 +1,11 @@
+[package]
+name = "marklore-core"
+description = "Marklore's document core without any GUI: blocks, tree, byte-exact write and merge (ARCHITECTURE.md L1, L2, L12)"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2 = "1"
+pulldown-cmark.workspace = true

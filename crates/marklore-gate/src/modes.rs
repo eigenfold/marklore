@@ -1,0 +1,2424 @@
+//! Read, Edit and Source modes, as Electron has them (`setMode` in
+//! `src/app.js`; the "阅读 / 编辑 / 源码" switch in the toolbar,
+//! `Ctrl+1` / `Ctrl+2` / `Ctrl+3`). Read shows the note as it reads, with
+//! sections that fold (`sectionfold.rs`) and nothing to type into; Edit is
+//! the editor; Source edits the file's text as it is (`source.rs`), and
+//! leaving it reads the text again. A note the editor would not write back
+//! byte for byte is never edited in the editor: Edit then edits its source,
+//! with Electron's message, and it is saved as typed.
+
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, AnyWindowHandle, App, Context, Div, Entity, EntityInputHandler, InteractiveElement, KeyBinding,
+    ListOffset, MouseButton, Window, actions, canvas, div, px,
+};
+#[cfg(feature = "shot")]
+use gpui::{Modifiers, MouseDownEvent, MouseUpEvent, PlatformInput};
+use marklore_core::Document;
+use marklore_core::i18n::t;
+
+use crate::editor::Editor;
+use crate::sectionfold::{FoldState, Level};
+use crate::shell::Shell;
+use crate::source::SourceView;
+
+#[path = "modes_sourcelink.rs"]
+mod sourcelink;
+use sourcelink::{SourceLayout, SourcePaneLink};
+
+// `FoldAll`: Shift+click on the outline's fold button (no key).
+actions!(modes, [ReadMode, EditMode, SourceMode, FoldLevel, UnfoldLevel, FoldAll]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-1", ReadMode, None),
+        KeyBinding::new("ctrl-2", EditMode, None),
+        KeyBinding::new("ctrl-3", SourceMode, None),
+        KeyBinding::new("alt-shift-[", FoldLevel, None),
+        KeyBinding::new("alt-{", FoldLevel, None),
+        KeyBinding::new("alt-shift-]", UnfoldLevel, None),
+        KeyBinding::new("alt-}", UnfoldLevel, None),
+    ]);
+    crate::linkpreview::bind_keys(cx);
+    crate::backlinks::bind_keys(cx);
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    Read,
+    #[default]
+    Edit,
+    Source,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::Read, Mode::Edit, Mode::Source];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Read => "read",
+            Mode::Edit => "edit",
+            Mode::Source => "source",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Mode> {
+        Mode::ALL.into_iter().find(|m| m.name() == s)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Read => t("阅读"),
+            Mode::Edit => t("编辑"),
+            Mode::Source => t("源码"),
+        }
+    }
+
+    fn tip(self) -> &'static str {
+        match self {
+            Mode::Read => t("阅读 · Ctrl+1"),
+            Mode::Edit => t("编辑 · Ctrl+2"),
+            Mode::Source => t("源码 · Ctrl+3"),
+        }
+    }
+}
+
+/// Electron's message when Edit takes a note's source instead.
+pub const BLOCKED: &str = "这篇笔记含有编辑器还不能原样保留的写法，已改用源码栏编辑"; // i18n-key
+
+/// Whether the editor writes `text` back as it is (each block of the file
+/// read as one, and opening and saving gives the text again).
+pub fn rich_ok(doc: &Document, text: &str) -> bool {
+    doc.editable() && doc.saves_as(text)
+}
+
+/// The mode a request for `want` gives: Edit stays in Edit (showing the
+/// source pane beside the preview with `BLOCKED` toast when `!rich_ok`,
+/// matching Electron's `richBlocked`).
+pub fn resolve(want: Mode, _rich_ok: bool) -> Mode {
+    want
+}
+
+/// Where each block the file was read into starts in the note's text,
+/// counted back from its end (exact until the note is edited, close after).
+pub fn slot_offsets(doc: &Document, text_len: usize) -> Vec<usize> {
+    let slots = doc.slots();
+    let mut out = vec![0; slots.len()];
+    let mut tail = 0usize;
+    for (k, s) in slots.iter().enumerate().rev() {
+        tail += s.text.as_ref().map_or(0, |t| t.len()) + s.gap.len();
+        out[k] = text_len.saturating_sub(tail);
+    }
+    out
+}
+
+/// Where top-level block `block` starts in the text.
+#[cfg(test)]
+pub fn block_offset(doc: &Document, text_len: usize, block: usize) -> usize {
+    let offsets = slot_offsets(doc, text_len);
+    (0..=block.min(doc.blocks.len().saturating_sub(1)))
+        .rev()
+        .find_map(|b| doc.blocks.get(b).and_then(|e| e.origin))
+        .and_then(|k| offsets.get(k).copied())
+        .unwrap_or(0)
+}
+
+/// The top-level block holding text offset `at`.
+#[cfg(test)]
+pub fn block_at_offset(doc: &Document, text_len: usize, at: usize) -> usize {
+    let offsets = slot_offsets(doc, text_len);
+    (0..doc.blocks.len()).rev().find(|&b| doc.blocks[b].origin.and_then(|k| offsets.get(k)).is_some_and(|&o| o <= at)).unwrap_or(0)
+}
+
+pub(crate) struct SourceEntry {
+    doc_rev: u64,
+    /// The first laid-out position can differ from the requested one near EOF.
+    top: Cell<Option<ListOffset>>,
+}
+
+/// The undo step of one Source edit (`Editor::source_edited`): `old_len`
+/// bytes at `at` replaced by `new_len`. `before_text` is the text before the
+/// edit when the view has already changed it (an IME commit); `None` takes
+/// the view's text before the edit is applied.
+pub(crate) struct SourceUndo {
+    pub(crate) kind: crate::sourcebuf::Kind,
+    pub(crate) at: usize,
+    pub(crate) old_len: usize,
+    pub(crate) new_len: usize,
+    pub(crate) now: std::time::Instant,
+    pub(crate) before_sel: (usize, usize),
+    pub(crate) before_text: Option<String>,
+}
+
+pub(crate) struct SourceMapCache {
+    pub(crate) doc_rev: u64,
+    pub(crate) text_len: usize,
+    pub(crate) text: Rc<String>,
+    pub(crate) ranges: Rc<Vec<std::ops::Range<usize>>>,
+}
+
+/// A note's mode and what goes with it.
+pub struct ModeState {
+    pub mode: Mode,
+    /// Whether the editor writes the note back as it is.
+    pub rich_ok: bool,
+    /// Sticky per-tab blocked flag (Electron's `doc.richBlocked`).
+    pub rich_blocked: bool,
+    /// Which pane was interacted with last (`ActivePane::Preview` or `Source`).
+    /// Written only here and through `set_last_pane`; read through `last_pane()`.
+    pub(crate) last_pane: crate::editsplit::ActivePane,
+    /// The note's text when the editor would not write it back: it is
+    /// saved as it is, never from the editor's tree.
+    pub verbatim: Option<String>,
+    pub source: Option<Entity<SourceView>>,
+    pub(crate) source_entry: Option<SourceEntry>,
+    /// Source mode's text, for saving and the tabs without the view.
+    pub source_text: Rc<RefCell<String>>,
+    pub folds: FoldState,
+    /// The `doc_rev` the Source text last matched; set with `source_synced`.
+    last_synced_doc_rev: u64,
+    pub(crate) sync_echo_guard: Cell<bool>,
+    pub(crate) banner_suppressed: bool,
+    /// Source text the tree has not taken yet. Written only in this module
+    /// (`mark_source_pending`, `source_synced`); read through `source_pending()`.
+    pub(crate) source_pending: bool,
+    /// When the split's pending Source edits began; `None` whenever nothing is pending.
+    edits_pending_since: Option<std::time::Instant>,
+    /// Sync cost and layout handoff; private, through `ModeState`/`Editor`
+    /// methods here (modes_sourcelink.rs).
+    pub(crate) source_link: SourcePaneLink,
+    pub(crate) source_map: RefCell<Option<SourceMapCache>>,
+    pub(crate) press_arrival_rev: Option<u64>,
+    /// Top-level indices under which this press's own edit may have moved
+    /// paths. An empty range records an edit that kept the paths in place.
+    pub(crate) press_change: Option<Range<usize>>,
+    pub(crate) dropped_preview_click: Option<(MouseButton, usize)>,
+    pub(crate) last_preview_click_count: usize,
+    pub(crate) window_live_resize: Cell<bool>,
+    pub(crate) pending_fluid_vp_w: Cell<Option<f32>>,
+    pub(crate) source_focus: Option<gpui::FocusHandle>,
+    pub(crate) source_list: Option<gpui::ListState>,
+    pub(crate) source_toolbar: Cell<(usize, bool)>,
+    /// True when `Editor::status` holds a save error message (avoids prefix-matching localized text).
+    pub(crate) save_failed: bool,
+}
+
+/// The mode a note opens in. Electron opens every note in Read (`app.js` `mode: "read"`);
+/// scripted runs open in Edit so the suites can type from their first step.
+static OPEN_MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+
+/// Called once at start: `true` for a `--script` run.
+pub fn set_scripted(scripted: bool) {
+    let _ = OPEN_MODE.set(if scripted { Mode::Edit } else { Mode::Read });
+}
+
+pub fn open_mode() -> Mode {
+    OPEN_MODE.get().copied().unwrap_or(Mode::Read)
+}
+
+impl Default for ModeState {
+    fn default() -> Self {
+        ModeState {
+            mode: open_mode(),
+            rich_ok: true,
+            rich_blocked: false,
+            last_pane: crate::editsplit::ActivePane::Preview,
+            verbatim: None,
+            source: None,
+            source_entry: None,
+            source_text: Rc::default(),
+            folds: FoldState::default(),
+            last_synced_doc_rev: 0,
+            sync_echo_guard: Cell::new(false),
+            banner_suppressed: false,
+            source_pending: false,
+            edits_pending_since: None,
+            source_link: SourcePaneLink::default(),
+            source_map: RefCell::new(None),
+            press_arrival_rev: None,
+            press_change: None,
+            dropped_preview_click: None,
+            last_preview_click_count: 0,
+            window_live_resize: Cell::new(false),
+            pending_fluid_vp_w: Cell::new(None),
+            source_focus: None,
+            source_list: None,
+            source_toolbar: Cell::new((0, false)),
+            save_failed: false,
+        }
+    }
+}
+
+pub(crate) fn preview_click_count_after_drop(
+    dropped: Option<(MouseButton, usize)>,
+    button: MouseButton,
+    raw_count: usize,
+) -> (usize, Option<(MouseButton, usize)>) {
+    match dropped {
+        Some((b, base)) if b == button && raw_count > base => (raw_count - base, Some((b, base))),
+        _ => (raw_count, None),
+    }
+}
+
+impl ModeState {
+    /// A note as opened from `text`, given a precomputed round-trip check.
+    pub fn opening_checked(ok: bool, text: &str) -> ModeState {
+        ModeState {
+            rich_ok: ok,
+            rich_blocked: !ok,
+            verbatim: (!ok).then(|| text.to_string()),
+            ..Default::default()
+        }
+    }
+
+    /// A note as opened from `text`.
+    #[cfg(test)]
+    pub fn opening(doc: &Document, text: &str) -> ModeState {
+        Self::opening_checked(rich_ok(doc, text), text)
+    }
+
+    pub fn is_read(&self) -> bool {
+        self.mode == Mode::Read && !self.banner_suppressed
+    }
+
+    pub fn is_source(&self) -> bool {
+        self.mode == Mode::Source && self.source.is_some()
+    }
+
+    pub(crate) fn last_pane(&self) -> crate::editsplit::ActivePane {
+        self.last_pane
+    }
+
+    /// The pane that actions in the split target from now on.
+    pub(crate) fn set_last_pane(&mut self, pane: crate::editsplit::ActivePane) {
+        self.last_pane = pane;
+    }
+
+    pub(crate) fn source_pending(&self) -> bool {
+        self.source_pending
+    }
+
+    /// The Source text changed and the tree has yet to take it.
+    pub(crate) fn mark_source_pending(&mut self) {
+        self.source_pending = true;
+    }
+
+    /// The tree now matches the Source text at `doc_rev`: nothing is pending.
+    pub(crate) fn source_synced(&mut self, doc_rev: u64) {
+        self.source_pending = false;
+        self.edits_pending_since = None;
+        self.last_synced_doc_rev = doc_rev;
+    }
+
+    pub(crate) fn preview_press_rev(&self, doc_rev: u64) -> u64 {
+        self.press_arrival_rev.unwrap_or(doc_rev)
+    }
+
+    pub(crate) fn begin_preview_press(
+        &mut self,
+        painted_doc_rev: u64,
+        doc_rev: u64,
+        button: MouseButton,
+        raw_count: usize,
+        in_preview: bool,
+    ) -> Option<u64> {
+        let rev = (!crate::editor::is_preview_paint_stale(
+            self.source_pending,
+            painted_doc_rev,
+            doc_rev,
+        ))
+        .then_some(painted_doc_rev);
+        self.press_arrival_rev = rev;
+        self.press_change = None;
+        let (effective, next_dropped) =
+            preview_click_count_after_drop(self.dropped_preview_click, button, raw_count);
+        self.dropped_preview_click = next_dropped;
+        if in_preview {
+            if rev.is_some() {
+                self.last_preview_click_count = effective;
+            } else {
+                self.note_dropped_preview_press(button, raw_count);
+            }
+        }
+        rev
+    }
+
+    pub(crate) fn has_active_preview_press(&self) -> bool {
+        self.press_arrival_rev.is_some() || self.press_change.is_some()
+    }
+
+    pub(crate) fn has_preview_press_state(&self) -> bool {
+        self.has_active_preview_press() || self.dropped_preview_click.is_some()
+    }
+
+    pub(crate) fn clear_non_preview_press(&mut self, button: MouseButton, raw_count: usize) {
+        self.press_arrival_rev = None;
+        self.press_change = None;
+        self.dropped_preview_click =
+            preview_click_count_after_drop(self.dropped_preview_click, button, raw_count).1;
+    }
+
+    pub(crate) fn end_preview_press(&mut self) {
+        self.press_arrival_rev = None;
+        self.press_change = None;
+    }
+
+    /// Record the affected path range while the press is in progress.
+    pub(crate) fn note_press_change(&mut self, paths: Range<usize>) {
+        if self.press_arrival_rev.is_some() {
+            self.press_change = Some(match self.press_change.take() {
+                Some(prior) if paths.is_empty() => prior,
+                Some(prior) if !prior.is_empty() => prior.start.min(paths.start)..prior.end.max(paths.end),
+                _ => paths,
+            });
+        }
+    }
+
+    pub(crate) fn note_dropped_preview_press(&mut self, button: MouseButton, raw_count: usize) {
+        self.dropped_preview_click = Some((button, raw_count));
+        self.last_preview_click_count = 0;
+    }
+
+    pub(crate) fn preview_click_count(&self, button: MouseButton, raw_count: usize) -> usize {
+        preview_click_count_after_drop(self.dropped_preview_click, button, raw_count).0
+    }
+
+    /// The Source view's toolbar state (heading level, composing), mirrored
+    /// for the toolbar. True when it changed.
+    pub(crate) fn mirror_source_toolbar(&self, state: (usize, bool)) -> bool {
+        let changed = self.source_toolbar.get() != state;
+        if changed {
+            self.source_toolbar.set(state);
+        }
+        changed
+    }
+
+    /// The style and insets the split pane hands to the Source view for its
+    /// next paint.
+    pub(crate) fn hand_source_layout(&self, layout: SourceLayout) {
+        self.source_link.hand_layout(layout);
+    }
+
+    pub(crate) fn take_source_layout(&self) -> Option<SourceLayout> {
+        self.source_link.take_layout()
+    }
+}
+
+impl Editor {
+    pub(crate) fn refresh_language(&mut self, cx: &mut Context<Self>) {
+        use marklore_core::i18n::t;
+        let find_ph = if self.modes.is_read() {
+            t("在笔记中查找")
+        } else {
+            t("查找")
+        };
+        self.find_input
+            .update(cx, |input, cx| input.set_placeholder(find_ph, cx));
+        if let Some(f) = &self.find {
+            f.replace_input
+                .update(cx, |input, cx| input.set_placeholder(t("替换为"), cx));
+        }
+        self.link_input
+            .update(cx, |input, cx| input.set_placeholder(t("链接地址"), cx));
+        self.prop_key_input
+            .update(cx, |input, cx| input.set_placeholder(t("属性名"), cx));
+        self.prop_value_input
+            .update(cx, |input, cx| input.set_placeholder(t("属性值"), cx));
+        cx.notify();
+    }
+
+    pub(crate) fn pane_decision(&self) -> crate::editsplit::PaneDecision {
+        let cfg = crate::settings::current();
+        crate::editsplit::decide(
+            self.modes.mode,
+            cfg.rich_edit,
+            cfg.edit_split,
+            self.modes.rich_ok && !self.modes.rich_blocked,
+            self.is_diff(),
+        )
+    }
+
+    pub(crate) fn rich_active(&self) -> bool {
+        self.pane_decision().rich_active
+    }
+
+    pub(crate) fn is_split_shown(&self) -> bool {
+        self.pane_decision().source_pane_shown && self.modes.source.is_some()
+    }
+
+    pub(crate) fn rich_target(&self) -> bool {
+        crate::editsplit::is_rich_target(self.pane_decision(), self.modes.last_pane)
+    }
+
+    /// Source view to receive toolbar / color / image actions when `richTarget()` is null.
+    pub(crate) fn toolbar_source(&self) -> Option<Entity<SourceView>> {
+        if self.modes.is_source() || (self.is_split_shown() && !self.rich_target()) {
+            self.modes.source.clone()
+        } else {
+            None
+        }
+    }
+
+    /// After `from_text`: opens the split source pane in Edit mode if `editSplit`,
+    /// `!richEdit`, or `richBlocked` (showing `BLOCKED` toast for rich-blocked).
+    pub(crate) fn modes_opened(&mut self, cx: &mut Context<Self>) {
+        *self.modes.source_map.borrow_mut() = None;
+        if !self.modes.rich_ok {
+            self.modes.rich_blocked = true;
+        }
+        let d = self.pane_decision();
+        self.editable = d.rich_active;
+        if self.editable {
+            self.clear_fm_card_caret_for_edit();
+        }
+        if d.source_pane_shown {
+            let text = self.note_text();
+            self.ensure_split_source(text, 0, cx);
+        }
+        if d.blocked_toast {
+            self.show_toast(t(BLOCKED), cx);
+        }
+    }
+
+    pub(crate) fn has_uncommitted_inline_edit(&self) -> bool {
+        self.marked.is_some()
+            || self.prop_card.editing.is_some()
+            || self.math_pop.is_some()
+            || self.index_view.as_ref().is_some_and(|ix| ix.title_edit.is_some())
+    }
+
+    /// The note's text as saving writes it.
+    pub(crate) fn note_text(&self) -> String {
+        if self.modes.is_source() || self.modes.source_pending {
+            return self.modes.source_text.borrow().clone();
+        }
+        if self.is_diff() {
+            return self
+                .modes
+                .verbatim
+                .clone()
+                .unwrap_or_else(|| self.saved_text().clone());
+        }
+        if self.is_split_shown()
+            && (!self.editable || self.modes.last_pane == crate::editsplit::ActivePane::Source)
+        {
+            let src_text = self.modes.source_text.borrow();
+            if let Some(v) = &self.modes.verbatim {
+                if v == &*src_text {
+                    return v.clone();
+                }
+            }
+            return src_text.clone();
+        }
+        if let Some(t) = &self.modes.verbatim {
+            return t.clone();
+        }
+        if let Some(t) = self
+            .pending_prop_note_text()
+            .or_else(|| self.pending_math_note_text())
+            .or_else(|| self.pending_index_title_note_text())
+        {
+            return t;
+        }
+        self.doc.save()
+    }
+
+    /// Whether the note can be saved (the editor's tree, or a text kept as it is).
+    pub(crate) fn can_save(&self) -> bool {
+        self.doc.editable()
+            || self.modes.verbatim.is_some()
+            || self.modes.is_source()
+            || self.is_split_shown()
+    }
+
+    /// The note's text was replaced (read again, rewritten, taken from Source).
+    pub(crate) fn modes_text_applied(&mut self, text: &str, cx: &mut Context<Self>) {
+        *self.modes.source_map.borrow_mut() = None;
+        self.modes.rich_ok = !self.is_diff() && rich_ok(&self.doc, text);
+        if !self.modes.rich_ok {
+            self.modes.rich_blocked = true;
+        }
+        self.modes.verbatim =
+            (self.is_diff() || !self.modes.rich_ok || self.modes.rich_blocked)
+                .then(|| text.to_string());
+        self.editable = self.rich_active();
+        if !self.modes.sync_echo_guard.get() {
+            self.modes.source_pending = false;
+            self.modes.edits_pending_since = None;
+            if let Some(src) = self.modes.source.clone() {
+                if src.read(cx).text() != text {
+                    src.update(cx, |s, cx| s.apply_from_rich(text, cx));
+                } else {
+                    src.update(cx, |s, _| s.cancel_pending_sync());
+                }
+            }
+            self.modes.last_synced_doc_rev = self.doc_rev;
+        }
+        self.modes.folds.changed();
+    }
+
+    pub(crate) fn source_sync_delay(&self, now: std::time::Instant) -> std::time::Duration {
+        if self.is_split_shown() {
+            self.modes.source_link.split_sync_delay(self.modes.edits_pending_since, now)
+        } else {
+            crate::source::SYNC_DELAY
+        }
+    }
+
+    /// One edit in Source mode or the split source pane, in one lease of the
+    /// editor: `undo` is recorded against the view's text before `apply`
+    /// changes it, then the toolbar mirror, dirty flag, find bar and active
+    /// pane follow. Notifies only when one of them flipped, so steady-state
+    /// typing does not re-render the editor. Returns how long the tree waits
+    /// before it follows the text (`sync_from_source`).
+    pub(crate) fn source_edited(
+        &mut self,
+        undo: Option<SourceUndo>,
+        view: &mut SourceView,
+        apply: impl FnOnce(&mut SourceView),
+        cx: &mut Context<Self>,
+    ) -> std::time::Duration {
+        let undo_flipped = undo.is_some_and(|u| self.record_source_undo(u, || view.text().to_string()));
+        apply(view);
+        let toolbar_flipped = self.modes.mirror_source_toolbar(view.toolbar_state());
+        self.source_text_followed(cx);
+        let split = self.is_split_shown();
+        let pane_flipped = split && self.modes.last_pane != crate::editsplit::ActivePane::Source;
+        if undo_flipped || toolbar_flipped || pane_flipped {
+            cx.notify();
+        }
+        self.modes.source_pending = true;
+        let now = std::time::Instant::now();
+        if split {
+            self.modes.last_pane = crate::editsplit::ActivePane::Source;
+            self.modes.edits_pending_since.get_or_insert(now);
+        }
+        self.source_sync_delay(now)
+    }
+
+    /// The undo step of a Source edit: joins the open group when it can,
+    /// else records one. True when undo or redo availability flipped.
+    fn record_source_undo(&mut self, u: SourceUndo, text_before: impl FnOnce() -> String) -> bool {
+        if self.undo.try_join_source_read(u.kind, u.at, u.old_len, u.new_len, u.now) {
+            return false;
+        }
+        let before_text = u.before_text;
+        self.record_source_edit(u.kind, u.at, u.old_len, u.new_len, u.now, u.before_sel, || {
+            before_text.unwrap_or_else(text_before)
+        })
+    }
+
+    /// The Source text changed: dirty follows it, and the find bar its matches.
+    fn source_text_followed(&mut self, cx: &mut Context<Self>) {
+        let dirty = *self.modes.source_text.borrow() != *self.saved_text();
+        let dirty_changed = dirty != self.dirty;
+        if dirty_changed {
+            self.set_dirty(dirty);
+        }
+        let find_active = self.find.is_some();
+        if find_active {
+            self.on_find_doc_edited(cx);
+        }
+        if dirty_changed || find_active {
+            cx.notify();
+        }
+    }
+
+    /// The Source view was used (clicked, scrolled, pasted into): in the split
+    /// it becomes the pane that actions target. True when that changed.
+    pub(crate) fn source_pane_used(&mut self) -> bool {
+        let split = self.is_split_shown();
+        let flipped = split && self.modes.last_pane != crate::editsplit::ActivePane::Source;
+        if split {
+            self.modes.last_pane = crate::editsplit::ActivePane::Source;
+        }
+        flipped
+    }
+
+    /// The Source caret moved without an edit: the toolbar mirror takes the
+    /// view's `toolbar` state, the open undo step closes and the split's
+    /// active pane follows.
+    pub(crate) fn source_caret_moved(&mut self, toolbar: (usize, bool), cx: &mut Context<Self>) {
+        let toolbar_flipped = self.modes.mirror_source_toolbar(toolbar);
+        self.seal_source_undo();
+        let pane_flipped = self.source_pane_used();
+        if (toolbar_flipped && (self.modes.is_source() || self.is_split_shown())) || pane_flipped {
+            cx.notify();
+        }
+    }
+
+    /// The editor changed the Source text itself (the find bar's replace,
+    /// after recording its undo step): the tree is due to follow the text.
+    pub(crate) fn source_replaced(&mut self) {
+        self.modes.source_pending = true;
+        self.source_pane_used();
+        let dirty = *self.modes.source_text.borrow() != *self.saved_text();
+        self.set_dirty(dirty);
+    }
+
+    /// Commits any pending un-debounced source edit regardless of current focus
+    /// or whether the split pane is already being torn down.
+    pub(crate) fn commit_pending_source(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.modes.source_pending {
+            return false;
+        }
+        if let Some(src) = self.modes.source.clone() {
+            src.update(cx, |s, _| s.cancel_pending_sync());
+        }
+        self.sync_from_source_now(cx);
+        true
+    }
+
+    /// Typing paused in Source mode or split source pane: the editor's tree
+    /// and preview follow the text.
+    pub(crate) fn sync_from_source(&mut self, cx: &mut Context<Self>) {
+        if !self.modes.source_pending && !self.modes.is_source() && !self.is_split_shown() {
+            return;
+        }
+        self.sync_from_source_now(cx);
+    }
+
+    fn sync_from_source_now(&mut self, cx: &mut Context<Self>) {
+        let t0 = std::time::Instant::now();
+        let text = self.modes.source_text.borrow().clone();
+        self.modes.source_pending = false;
+        self.modes.edits_pending_since = None;
+        self.modes.sync_echo_guard.set(true);
+        self.adopt_text(&text, cx);
+        self.modes.last_synced_doc_rev = self.doc_rev;
+        self.modes.sync_echo_guard.set(false);
+        self.modes.source_link.record_sync_cost(t0.elapsed().as_secs_f32() * 1000.0);
+    }
+
+    fn commit_source_composition_to_undo(&mut self, cx: &mut Context<Self>) -> bool {
+        let committed_ime = self
+            .modes
+            .source
+            .clone()
+            .and_then(|src| src.update(cx, |s, cx| s.commit_composition_for_editor(cx)));
+        let Some(edit) = committed_ime else {
+            return false;
+        };
+        self.record_source_edit(
+            edit.kind,
+            edit.at,
+            edit.old_len,
+            edit.new_len,
+            std::time::Instant::now(),
+            edit.before_sel,
+            || edit.before_text,
+        );
+        self.modes.source_pending = true;
+        true
+    }
+
+    /// Flushes any pending un-debounced source-pane edit before saving.
+    pub(crate) fn flush_source_before_save(&mut self, cx: &mut Context<Self>) {
+        self.commit_source_composition_to_undo(cx);
+        if !self.commit_pending_source(cx)
+            && (self.modes.is_source()
+                || (self.is_split_shown()
+                    && (!self.editable || self.modes.last_pane == crate::editsplit::ActivePane::Source)))
+        {
+            self.sync_from_source_now(cx);
+        }
+    }
+
+    pub(crate) fn record_source_edit(
+        &mut self,
+        kind: crate::sourcebuf::Kind,
+        at: usize,
+        old_len: usize,
+        new_len: usize,
+        now: std::time::Instant,
+        before_sel: (usize, usize),
+        before_text: impl FnOnce() -> String,
+    ) -> bool {
+        let before_undo = !self.undo.past.is_empty();
+        let before_redo = self.undo.can_redo(self.doc_rev);
+        if !self.undo.join_source(kind, at, old_len, new_len, now) {
+            let mut snap = self.snapshot();
+            snap.blocks.clear();
+            snap.raw_text = Some(before_text());
+            snap.source_sel = Some(before_sel);
+            self.undo.push(snap);
+        }
+        let after_undo = !self.undo.past.is_empty();
+        let after_redo = self.undo.can_redo(self.doc_rev);
+        before_undo != after_undo || before_redo != after_redo
+    }
+
+    pub(crate) fn seal_source_undo(&mut self) {
+        self.undo.close_source_group();
+    }
+
+    pub(crate) fn travel_from_source(
+        &mut self,
+        redo: bool,
+        cur_text: &str,
+        cur_sel: (usize, usize),
+        cx: &mut Context<Self>,
+    ) -> Option<(String, Option<(usize, usize)>)> {
+        if self.is_generated_index() {
+            return None;
+        }
+        self.undo.redo_steps(self.doc_rev);
+        loop {
+            let s = if redo { self.undo.future.pop() } else { self.undo.past.pop() }?;
+            let target = self.undo.snapshot_text(&s, &mut self.doc);
+            if target == cur_text {
+                continue;
+            }
+            let mut here = self.snapshot();
+            here.blocks.clear();
+            here.raw_text = Some(cur_text.to_string());
+            here.source_sel = Some(cur_sel);
+            if let Some(op) = s.index_page_op {
+                here.index_page_op = self.apply_index_page_op_for_snapshot(op, cx);
+            }
+            if redo {
+                self.undo.push(here);
+            } else {
+                self.undo.future.push(here);
+            }
+            self.modes.source_pending = false;
+            self.modes.edits_pending_since = None;
+            self.modes.sync_echo_guard.set(true);
+            self.replace_whole_document_text_from_source(&target, cx);
+            self.modes.last_synced_doc_rev = self.doc_rev;
+            self.modes.sync_echo_guard.set(false);
+            self.undo.moved_to(self.doc_rev);
+            return Some((target, s.source_sel));
+        }
+    }
+
+    pub(crate) fn apply_raw_undo_snapshot(
+        &mut self,
+        s: crate::undo::Snapshot,
+        raw: String,
+        here: &mut crate::undo::Snapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(src) = &self.modes.source {
+            let b = &src.read(cx).buf;
+            here.source_sel = Some((b.anchor, b.head));
+        }
+        if self.is_index_view() || s.index_line.is_some() || s.index_page_op.is_some() {
+            here.index_page_op = self.restore_index_snapshot(raw, s.index_line, s.index_page_op, cx);
+        } else {
+            let dirty = raw != *self.saved_text();
+            self.apply_document_text(raw, dirty, cx);
+            if s.source_sel.is_none() {
+                self.caret = crate::editor::sanitize_caret(&self.doc, s.caret);
+                self.anchor = s.anchor.map(|a| crate::editor::sanitize_caret(&self.doc, a));
+            }
+        }
+        if let (Some((a, h)), Some(src)) = (s.source_sel, self.modes.source.clone()) {
+            src.update(cx, |v, cx| {
+                v.buf.move_to(a, false);
+                v.buf.move_to(h, true);
+                cx.notify();
+            });
+        }
+    }
+
+    /// Whether `sync_rich_to_source` has anything to do: split shown, rich
+    /// side editable, a tree revision the pane has not seen, no Source edit
+    /// pending. Shell's editor observer asks this with a read after every
+    /// notify and updates the editor only when it is true: gpui-fast counts
+    /// every update as a write, and retained subtrees that read the editor
+    /// are built again after one.
+    pub(crate) fn rich_to_source_due(&self) -> bool {
+        self.is_split_shown()
+            && self.editable
+            && !self.modes.source_pending
+            && !self.modes.sync_echo_guard.get()
+            && self.doc_rev != self.modes.last_synced_doc_rev
+            && self.modes.source.is_some()
+    }
+
+    /// Pushes rich-editor changes immediately into the split source pane,
+    /// when `rich_to_source_due`.
+    pub(crate) fn sync_rich_to_source(&mut self, cx: &mut Context<Self>) {
+        if !self.rich_to_source_due() {
+            return;
+        }
+        let Some(src) = self.modes.source.clone() else {
+            return;
+        };
+        let text = self.doc.save();
+        self.modes.last_synced_doc_rev = self.doc_rev;
+        self.modes.last_pane = crate::editsplit::ActivePane::Preview;
+        src.update(cx, |s, cx| s.apply_from_rich(&text, cx));
+    }
+
+    fn adopt_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let same = match &self.modes.verbatim {
+            Some(v) => v == text,
+            None => self.doc.save() == text,
+        };
+        if !same {
+            self.replace_whole_document_text_from_source(text, cx);
+        }
+        self.refresh_dirty(text);
+    }
+
+    fn create_source_view(&mut self, text: String, at: usize, cx: &mut Context<Self>) -> Entity<SourceView> {
+        let shared = self.modes.source_text.clone();
+        let weak = cx.weak_entity();
+        let style = self.style.clone();
+        let plain_text = self.is_diff();
+        let mut focus_out = None;
+        let mut list_out = None;
+        let view = cx.new(|cx| {
+            let mut v = SourceView::new(weak, text, shared, style, false, plain_text, cx);
+            v.show_offset(at);
+            focus_out = Some(v.focus.clone());
+            list_out = Some(v.list.clone());
+            v
+        });
+        self.modes.source = Some(view.clone());
+        self.modes.source_focus = focus_out;
+        self.modes.source_list = list_out;
+        self.modes.source_toolbar.set((0, false));
+        self.modes.last_synced_doc_rev = self.doc_rev;
+        view
+    }
+
+    fn ensure_split_source(&mut self, text: String, at: usize, cx: &mut Context<Self>) {
+        if self.modes.source.is_none() {
+            let _ = self.create_source_view(text, at, cx);
+        }
+    }
+
+    fn open_source(&mut self, text: String, at: usize, cx: &mut Context<Self>) {
+        let _ = self.create_source_view(text, at, cx);
+        self.modes.source_entry = None;
+        self.modes.mode = Mode::Source;
+        self.editable = false;
+    }
+
+    pub(crate) fn apply_edit_split_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modes.mode != Mode::Edit || self.is_diff() {
+            return;
+        }
+        let had_source = self.modes.source.is_some();
+        let was_editable = self.editable;
+        let d = self.pane_decision();
+        self.editable = d.rich_active;
+        if self.editable {
+            self.clear_fm_card_caret_for_edit();
+        }
+        if d.source_pane_shown {
+            if !d.rich_active && was_editable {
+                self.leave_tab(window, cx);
+            }
+            if !had_source {
+                let text = self.note_text();
+                let top = self.list.logical_scroll_top().item_ix;
+                let at = self.source_offset_for_block(top, text.len());
+                self.ensure_split_source(text, at, cx);
+            }
+            if !d.rich_active && was_editable && self.focus.is_focused(window) {
+                if let Some(src) = &self.modes.source {
+                    let f = src.read(cx).focus.clone();
+                    window.focus(&f, cx);
+                }
+            }
+            if d.blocked_toast && (!had_source || was_editable) {
+                self.show_toast(t(BLOCKED), cx);
+            }
+        } else if had_source {
+            self.commit_source_composition_to_undo(cx);
+            if self.modes.source_pending || self.modes.last_pane == crate::editsplit::ActivePane::Source {
+                if !self.commit_pending_source(cx) {
+                    self.sync_from_source_now(cx);
+                }
+            } else {
+                self.sync_rich_to_source(cx);
+            }
+            if let Some(src) = self.modes.source.take() {
+                if src.read(cx).focus.is_focused(window) {
+                    window.focus(&self.focus, cx);
+                }
+            }
+            self.modes.last_pane = crate::editsplit::ActivePane::Preview;
+        }
+        self.list.remeasure_items(0..self.list.item_count());
+        cx.notify();
+    }
+
+    pub(crate) fn set_location_highlight(
+        &mut self,
+        loc: crate::editsplit::PreviewLocation,
+        scroll: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let task = crate::editsplit::spawn_location_highlight_task(cx);
+        self.locate = Some(crate::editsplit::LocationHighlight::new(loc, scroll, task));
+        cx.notify();
+    }
+
+    /// Serialized document text and top-level block byte ranges cached per `doc_rev`.
+    pub(crate) fn cached_source_map(&self) -> (Rc<String>, Rc<Vec<std::ops::Range<usize>>>) {
+        let verbatim_len = self.modes.verbatim.as_ref().map(String::len);
+        if let Some(hit) = self.modes.source_map.borrow().as_ref()
+            && hit.doc_rev == self.doc_rev
+            && verbatim_len.is_none_or(|len| hit.text_len == len)
+        {
+            return (hit.text.clone(), hit.ranges.clone());
+        }
+        let (text, ranges) = if let Some(v) = &self.modes.verbatim {
+            let r = crate::editsplit::block_source_ranges(&self.doc, v);
+            (Rc::new(v.clone()), Rc::new(r))
+        } else if self.doc.editable() {
+            let (saved, r) = self.doc.save_with_ranges();
+            (Rc::new(saved), Rc::new(r))
+        } else {
+            let saved = self.doc.save();
+            let r = crate::editsplit::block_source_ranges(&self.doc, &saved);
+            (Rc::new(saved), Rc::new(r))
+        };
+        *self.modes.source_map.borrow_mut() = Some(SourceMapCache {
+            doc_rev: self.doc_rev,
+            text_len: text.len(),
+            text: text.clone(),
+            ranges: ranges.clone(),
+        });
+        (text, ranges)
+    }
+
+    pub(crate) fn sync_source_dblclick_to_preview(
+        &mut self,
+        src_range: std::ops::Range<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_split_shown() || self.doc.blocks.is_empty() {
+            return;
+        }
+        let src_dirty = self.modes.source_pending || {
+            let (cached_text, _) = self.cached_source_map();
+            let text = self.modes.source_text.borrow();
+            cached_text.len() != text.len() || *cached_text != *text
+        };
+        if src_dirty && !self.commit_pending_source(cx) {
+            self.sync_from_source(cx);
+        }
+        let (text, ranges) = self.cached_source_map();
+        let Some(loc) = crate::editsplit::source_range_to_preview_location_with_ranges(
+            &self.doc,
+            &text,
+            &ranges,
+            src_range,
+        ) else {
+            return;
+        };
+        let path = loc.path().clone();
+        self.reveal_path_for_navigation(&path);
+        self.smooth_scroll.cancel();
+        self.outline_target = None;
+        self.reveal = 0;
+        let block = self
+            .block_to_list_item(path.block)
+            .unwrap_or_else(|| path.block.min(self.list.item_count().saturating_sub(1)));
+        self.list.scroll_to(ListOffset {
+            item_ix: block,
+            offset_in_item: px(0.0),
+        });
+        self.set_location_highlight(loc, true, cx);
+    }
+
+    /// Switches the note to `want` (the switch, `Ctrl+1/2/3`, `mode` in scripts).
+    pub(crate) fn set_mode(&mut self, want: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_diff() && want == Mode::Edit { return; }
+        if self.is_generated_index() && want != Mode::Read {
+            if want == Mode::Edit {
+                self.request_create_index_for_generated(window, cx);
+                return;
+            }
+            self.show_toast(t("自动生成的目录为只读视图"), cx);
+            return;
+        }
+        let from = self.modes.mode;
+        if from == want { return; }
+        self.commit_source_composition_to_undo(cx);
+        self.undo.close();
+        self.close_editing_tools(window, cx);
+        self.close_ctx_menu(false, window, cx);
+        self.close_color_picker(false, window, cx);
+        self.clear_focused_link(cx);
+        self.smooth_scroll.cancel();
+        self.scrollbar.cancel(&self.list);
+        self.reveal = 0;
+        self.zoom_pin = None;
+        if from == Mode::Source {
+            let Some(src) = self.modes.source.clone() else { return };
+            let _ = self.commit_pending_source(cx);
+            let (text, source_top, byte) = {
+                let s = src.read(cx);
+                (s.text().to_string(), s.list.logical_scroll_top(), s.top_offset())
+            };
+            self.adopt_text(&text, cx);
+            let to = resolve(want, self.modes.rich_ok);
+            let top = if self.modes.source_entry.take().is_some_and(|entry| {
+                entry.doc_rev == self.doc_rev && entry.top.get().is_none_or(|top| top == source_top)
+            }) {
+                // The rich list retains its block and exact sub-block offset
+                // while Source is open, even if Source had to clamp at EOF.
+                self.list.logical_scroll_top()
+            } else {
+                ListOffset {
+                    item_ix: self.block_for_source_offset(byte, text.len()),
+                    offset_in_item: px(0.0),
+                }
+            };
+            self.find = None;
+            self.modes.mode = to;
+            self.modes.folds.fresh = true;
+            if let Some(ix) = &mut self.index_view {
+                ix.mark_dirty();
+            }
+            let d = self.pane_decision();
+            self.editable = d.rich_active;
+            if self.editable {
+                self.clear_fm_card_caret_for_edit();
+            }
+            if d.source_pane_shown {
+                self.modes.last_synced_doc_rev = self.doc_rev;
+                self.modes.last_pane = if d.rich_active {
+                    crate::editsplit::ActivePane::Preview
+                } else {
+                    crate::editsplit::ActivePane::Source
+                };
+                if d.blocked_toast {
+                    self.show_toast(t(BLOCKED), cx);
+                }
+                let focus = if d.rich_active {
+                    self.focus.clone()
+                } else {
+                    src.read(cx).focus.clone()
+                };
+                window.focus(&focus, cx);
+            } else {
+                self.modes.source = None;
+                window.focus(&self.focus, cx);
+            }
+            if to == Mode::Read {
+                self.reveal_block(top.item_ix);
+            }
+            self.list.remeasure_items(0..self.list.item_count());
+            self.list.scroll_to(top);
+            if self.index_view.as_ref().is_some_and(|ix| !ix.subfolders.is_empty()) {
+                self.notify_shell_follow_disk(cx);
+            }
+            cx.notify();
+            return;
+        }
+        match resolve(want, self.modes.rich_ok) {
+            Mode::Source => {
+                self.find = None;
+                if from == Mode::Edit && self.is_split_shown() {
+                    let pending_src = self.modes.source_pending;
+                    if pending_src {
+                        self.commit_pending_source(cx);
+                    }
+                    self.leave_tab(window, cx);
+                    if !pending_src {
+                        if self.editable
+                            && (self.modes.last_pane == crate::editsplit::ActivePane::Preview
+                                || self.doc_rev != self.modes.last_synced_doc_rev)
+                        {
+                            self.sync_rich_to_source(cx);
+                        } else {
+                            self.sync_from_source(cx);
+                        }
+                    }
+                    self.modes.mode = Mode::Source;
+                    self.editable = false;
+                    self.modes.source_entry = Some(SourceEntry { doc_rev: self.doc_rev, top: Cell::new(None) });
+                    if let Some(src) = &self.modes.source {
+                        let f = src.read(cx).focus.clone();
+                        window.focus(&f, cx);
+                    }
+                } else {
+                    self.leave_tab(window, cx);
+                    let text = self.note_text();
+                    let top = self.list.logical_scroll_top().item_ix;
+                    let at = self.source_offset_for_block(top, text.len());
+                    self.open_source(text, at, cx);
+                    self.modes.source_entry = Some(SourceEntry { doc_rev: self.doc_rev, top: Cell::new(None) });
+                    if let Some(src) = &self.modes.source {
+                        let f = src.read(cx).focus.clone();
+                        window.focus(&f, cx);
+                    }
+                }
+                if self.index_view.as_mut().is_some_and(|ix| {
+                    std::mem::replace(&mut ix.outline_slots_rev, u64::MAX) != u64::MAX
+                }) {
+                    let block_counts: std::collections::HashMap<usize, usize> = self
+                        .backlinks
+                        .targets
+                        .iter()
+                        .map(|t| (t.block_ix, t.own_count))
+                        .collect();
+                    let cur_anchor_mode = crate::settings::current().outline_anchors;
+                    self.outline_items = Rc::new(marklore_core::outline::extract_outline_with_anchors(
+                        &self.doc,
+                        cur_anchor_mode.to_core(),
+                        &block_counts,
+                    ));
+                    self.outline_dirty = true;
+                    self.reset_spy_cache();
+                    self.emit_event(crate::editor::EditorEvent::OutlineItems(self.outline_items.clone()), cx);
+                }
+                if self.index_view.as_ref().is_some_and(|ix| !ix.subfolders.is_empty()) {
+                    self.notify_shell_follow_disk(cx);
+                }
+            }
+            to => {
+                if self.bubble.focus.is_focused(window) {
+                    window.focus(&self.focus, cx);
+                }
+                self.bubble.clear_shown();
+                if to == Mode::Read {
+                    if self.is_split_shown() {
+                        self.flush_source_before_save(cx);
+                        self.modes.source = None;
+                    }
+                    self.leave_tab(window, cx);
+                    self.anchor = None;
+                }
+                self.modes.mode = to;
+                self.modes.folds.fresh = true;
+                let d = self.pane_decision();
+                self.editable = d.rich_active;
+                if self.editable {
+                    self.clear_fm_card_caret_for_edit();
+                }
+                if d.source_pane_shown {
+                    let text = self.note_text();
+                    let top = self.list.logical_scroll_top().item_ix;
+                    let at = self.source_offset_for_block(top, text.len());
+                    self.ensure_split_source(text, at, cx);
+                    self.modes.last_pane = if d.rich_active {
+                        crate::editsplit::ActivePane::Preview
+                    } else {
+                        crate::editsplit::ActivePane::Source
+                    };
+                    if !d.rich_active {
+                        if let Some(src) = &self.modes.source {
+                            let f = src.read(cx).focus.clone();
+                            window.focus(&f, cx);
+                        }
+                    } else {
+                        window.focus(&self.focus, cx);
+                    }
+                    if d.blocked_toast {
+                        self.show_toast(t(BLOCKED), cx);
+                    }
+                }
+                if to == Mode::Read {
+                    self.reveal_block(self.list.logical_scroll_top().item_ix);
+                }
+                self.list.remeasure_items(0..self.list.item_count());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Source mode's frame: the source view (focus moved into it) and the
+    /// toast, with the editor's keys for the mode and zoom.
+    /// In Edit split preview mode (`!self.editable`), temporarily masks
+    /// `mode = Mode::Read` so `editor.rs` skips its developer status banner;
+    /// `render_editing_toolbar` restores `Mode::Edit` before `Editor::render` finishes.
+    pub(crate) fn render_source(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.modes.mode == Mode::Edit && !self.editable && self.is_split_shown() {
+            self.modes.mode = Mode::Read;
+            self.modes.banner_suppressed = true;
+            return None;
+        }
+        let src = self.modes.source.clone().filter(|_| self.modes.mode == Mode::Source)?;
+        let style = self.style.clone();
+        let inset = px(self.source_toolbar_inset(window));
+        let cover = px(self.toolbar_note_top(window));
+        self.modes.hand_source_layout((style, inset, cover));
+        let entry_probe = self.modes.source_entry.as_ref().filter(|entry| entry.top.get().is_none()).and_then(|_| {
+            let editor = cx.entity();
+            let list = self.modes.source_list.clone()?;
+            Some(canvas(
+                move |_, _, cx| {
+                    if let Some(entry) = &editor.read(cx).modes.source_entry {
+                        entry.top.set(Some(list.logical_scroll_top()));
+                    }
+                },
+                |_, _, _, _| {},
+            ).absolute())
+        });
+        if self.focus.is_focused(window)
+            && let Some(f) = self.modes.source_focus.clone()
+        {
+            window.defer(cx, move |w, cx| w.focus(&f, cx));
+        }
+        let save_banner = self
+            .modes
+            .save_failed
+            .then(|| (crate::theme::palette().danger, self.status.clone()));
+        let el = div()
+            .key_context("Editor")
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(crate::theme::palette().bg)
+            .font(crate::shell_style::ui_font(cx))
+            .map(|d| editor_actions(d, cx))
+            .on_action(cx.listener(|e, _: &crate::editor::Save, w, cx| {
+                e.request_save(w, cx);
+            }))
+            .on_action(cx.listener(|e, _: &crate::editor::ZoomIn, w, cx| e.set_zoom(e.zoom_pct.saturating_add(10), w, cx)))
+            .on_action(cx.listener(|e, _: &crate::editor::ZoomOut, w, cx| e.set_zoom(e.zoom_pct.saturating_sub(10), w, cx)))
+            .on_action(cx.listener(|e, _: &crate::editor::ZoomReset, w, cx| e.set_zoom(100, w, cx)))
+            // Find over the text, with the editor's bar (`find.rs`, `source.rs`).
+            .on_action(cx.listener(|e, _: &crate::editor::OpenFind, w, cx| e.open_find(w, cx)))
+            .on_action(cx.listener(|e, _: &crate::editor::FindNext, w, cx| {
+                if e.find.is_some() {
+                    e.step_find(true, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|e, _: &crate::editor::FindPrev, w, cx| {
+                if e.find.is_some() {
+                    e.step_find(false, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|e, _: &crate::editor::CloseFind, w, cx| {
+                if e.find.is_some() {
+                    e.close_find(w, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .when_some(save_banner, |d, (color, text)| {
+                let sm = crate::shell_style::typography::CHROME_SM;
+                d.child(
+                    div()
+                        .px(px(crate::shell_style::space::S6))
+                        .py(px(crate::shell_style::space::S2))
+                        .font(crate::shell_style::ui_font(cx))
+                        .text_size(px(sm.size))
+                        .line_height(px(sm.line_height))
+                        .text_color(color)
+                        .child(text),
+                )
+            })
+            .child(div().relative().flex_1().min_h_0().flex().flex_col()
+                .child(div().flex_1().min_h_0().child(src.cached(gpui::StyleRefinement::default().size_full())))
+                .children(entry_probe)
+                .children(self.render_editing_toolbar(window, cx))
+                .children(self.render_find_bar(window, cx))
+                .children(self.render_color_picker(window, cx))
+                .when(!self.has_l3_modal(), |d| d.children(self.render_ctx_menu(window, cx))))
+            .children(self.render_toolbar_form(window, cx))
+            .children(self.render_toast(cx))
+            .into_any_element();
+        Some(el)
+    }
+
+    pub(crate) fn apply_viewport_font_size(&mut self, vp_w: f32, dpr: f32) -> bool {
+        let cfg = crate::settings::current();
+        let next_size = px(crate::settings::note_size_px(cfg.typeface, self.zoom_pct, vp_w));
+        let next_weight = cfg.body_font_weight_px(dpr);
+        if next_size != self.style.size || next_weight != self.style.font.weight {
+            self.style.size = next_size;
+            self.style.font.weight = next_weight;
+            self.active = None;
+            self.places.clear();
+            self.places_rev = 0;
+            self.list.remeasure();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn sync_viewport_style(&mut self, dpr: f32, vp_w: f32) {
+        let dpr_changed = (dpr - self.style.dpr).abs() > 0.001;
+        if dpr_changed || (vp_w - self.last_vp_w).abs() > 0.5 {
+            self.last_vp_w = vp_w;
+            self.style.dpr = dpr;
+            if dpr_changed || !self.modes.window_live_resize.get() {
+                self.modes.pending_fluid_vp_w.set(None);
+                self.apply_viewport_font_size(vp_w, dpr);
+            } else {
+                self.modes.pending_fluid_vp_w.set(Some(vp_w));
+            }
+        }
+    }
+
+    pub(crate) fn set_window_live_resize(&self, active: bool, cx: &App) {
+        self.modes.window_live_resize.set(active);
+        self.images.read(cx).set_defer_svg_raster(active);
+        #[cfg(feature = "fast")]
+        {
+            self.list.set_live_resize(active);
+            self.list.pause_idle_measure(active);
+            if let Some(src) = &self.modes.source {
+                src.read(cx).list.set_live_resize(active);
+            }
+        }
+    }
+
+    pub(crate) fn settle_window_resize(&mut self, clear_list_live: bool, cx: &mut Context<Self>) {
+        self.modes.window_live_resize.set(false);
+        let _ = self.images.read(cx).set_defer_svg_raster(false);
+        if clear_list_live {
+            #[cfg(feature = "fast")]
+            {
+                self.list.set_live_resize(false);
+                self.list.pause_idle_measure(false);
+                if let Some(src) = &self.modes.source {
+                    src.read(cx).list.set_live_resize(false);
+                }
+            }
+        }
+        if let Some(vp_w) = self.modes.pending_fluid_vp_w.take() {
+            self.apply_viewport_font_size(vp_w, self.style.dpr);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn can_toggle_task(&self) -> bool {
+        can_toggle_task_for(
+            self.marked.is_some(),
+            self.is_generated_index(),
+            self.is_diff(),
+            self.modes.is_source(),
+        )
+    }
+
+    /// Updates state after toggling a task box without calling `request_reveal`
+    /// or remeasuring blocks between the task and the caret.
+    pub(crate) fn finish_task_toggle(&mut self, block: usize, cx: &mut Context<Self>) {
+        self.dismiss_link_tooltip(false, cx);
+        self.bump_rev();
+        *self.modes.source_map.borrow_mut() = None;
+        if self.is_split_shown()
+            && !self.modes.source_pending
+            && !self.modes.sync_echo_guard.get()
+            && self.doc_rev != self.modes.last_synced_doc_rev
+            && let Some(src) = self.modes.source.clone()
+        {
+            let text = self.modes.verbatim.clone().unwrap_or_else(|| self.doc.save());
+            self.modes.last_synced_doc_rev = self.doc_rev;
+            self.modes.last_pane = crate::editsplit::ActivePane::Preview;
+            self.modes.sync_echo_guard.set(true);
+            src.update(cx, |s, cx| s.apply_from_rich(&text, cx));
+            self.modes.sync_echo_guard.set(false);
+        }
+        self.refresh_dirty(&self.note_text());
+        self.undo.ended(&self.caret);
+        self.active = None;
+        self.upstream = false;
+        let hi = (block + 1).min(self.doc.blocks.len());
+        let lo = block.min(hi.saturating_sub(1));
+        self.undo.sync_span(&self.doc, lo, hi, hi, self.doc_rev);
+        self.note_outline_touch(lo, hi, hi);
+        self.sync_list_after_doc_edit(lo, hi, hi);
+        self.on_find_doc_edited(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_task(&mut self, list_path: &marklore_core::edit::TextPath, item_ix: usize, cx: &mut Context<Self>) {
+        if !self.can_toggle_task() {
+            return;
+        }
+        if self.modes.source_pending {
+            self.commit_pending_source(cx);
+        }
+        self.stored_marks = None;
+        if let Some(before) = self.modes.verbatim.clone() {
+            let Some(origin) = self.doc.blocks.get(list_path.block).and_then(|e| e.origin) else {
+                return;
+            };
+            let Some(range) = verbatim_slot_span(&self.doc, &before, origin) else {
+                return;
+            };
+            let Some(orig_block) = self.doc.blocks.get(list_path.block).map(|e| e.block.clone()) else {
+                return;
+            };
+            if !self.doc.toggle_task(list_path, item_ix) {
+                return;
+            }
+            let next_block = &self.doc.blocks[list_path.block].block;
+            let Some(next_text) = patch_verbatim_task_toggle(
+                &before,
+                range,
+                &orig_block,
+                next_block,
+                self.doc.ref_defs_arc(),
+            ) else {
+                self.doc.blocks[list_path.block].block = orig_block;
+                return;
+            };
+            let mut snap = self.snapshot();
+            snap.blocks.clear();
+            snap.raw_text = Some(before);
+            self.push_undo(snap);
+            self.modes.verbatim = Some(next_text);
+            self.finish_task_toggle(list_path.block, cx);
+            return;
+        }
+        self.checkpoint_isolated();
+        if self.doc.toggle_task(list_path, item_ix) {
+            self.finish_task_toggle(list_path.block, cx);
+        }
+    }
+
+    /// A task's box as Chromium draws Electron's checkbox: 0.95 em, a grey
+    /// 1 px border on white; done, filled with the accent and a white tick.
+    pub(crate) fn task_box(
+        &self,
+        this: &Entity<Editor>,
+        list_path: &marklore_core::edit::TextPath,
+        item_ix: usize,
+        done: bool,
+        window: &mut Window,
+    ) -> AnyElement {
+        let n = f32::from(self.style.size);
+        let side = px(0.95 * n);
+        let r = (0.15 * n).max(2.0);
+        let hits = self.task_hits.clone();
+        let hit_path = list_path.clone();
+        let ed = this.clone();
+        let click_path = list_path.clone();
+        let paint_rev = self.doc_rev;
+        let interactive = self.can_toggle_task();
+        let p = crate::theme::palette();
+        let task_id: gpui::ElementId =
+            gpui::SharedString::from(format!("task-box-{list_path:?}-{item_ix}")).into();
+        let overlay = interactive
+            .then(|| crate::motion::current_hover_overlay(window))
+            .flatten();
+        let hover_rec = overlay.as_ref().map(|ov| {
+            let fk = crate::motion::OverlayKey::Tag(task_id.clone(), "frame");
+            let wk = crate::motion::OverlayKey::Tag(task_id.clone(), "wash");
+            let (idle_border, hover_border, wash_color, wash_alpha, wash_inset) = if done {
+                (self.style.caret, p.accent_hover, gpui::black(), 0.14, 0.0)
+            } else {
+                (p.task_box_border, p.accent, p.accent, 0.10, 1.0)
+            };
+            ov.upsert(
+                &fk,
+                crate::motion::HoverVisual::Frame {
+                    idle_border,
+                    hover_border,
+                    radius: r,
+                    plain_tb: false,
+                    soft_shadow: false,
+                    details_shadow: false,
+                },
+                crate::motion::BUTTON_TINT,
+                true,
+                false,
+            );
+            ov.upsert(
+                &wk,
+                crate::motion::HoverVisual::Wash {
+                    color: wash_color,
+                    max_alpha: wash_alpha,
+                    radius: r,
+                    expand_x: 0.0,
+                    inset: wash_inset,
+                },
+                crate::motion::BUTTON_TINT,
+                true,
+                false,
+            );
+            (ov.clone(), fk, wk)
+        });
+        let b = div()
+            .id(task_id)
+            .flex_none()
+            .relative()
+            .size(side)
+            .rounded(px(r))
+            .border_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(interactive, |d| {
+                let d = d
+                    .cursor(gpui::CursorStyle::PointingHand)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        ed.update(cx, |e, cx| {
+                            if !e.preview_hit_is_stale(paint_rev) {
+                                e.toggle_task(&click_path, item_ix, cx);
+                            }
+                        });
+                    });
+                if overlay.is_none() {
+                    if done {
+                        d.hover(move |s| s.bg(p.accent_hover).border_color(p.accent_hover))
+                    } else {
+                        d.hover(move |s| s.border_color(p.accent))
+                    }
+                } else {
+                    d
+                }
+            })
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        if let Some((ov, fk, wk)) = &hover_rec {
+                            let hb = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);
+                            ov.record_hitbox(fk, hb.id);
+                            ov.record_hitbox(wk, hb.id);
+                        }
+                    },
+                    move |bounds, _, _, _| {
+                        hits.borrow_mut().push((hit_path.clone(), item_ix, bounds));
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        let styled = if done {
+            b.bg(self.style.caret)
+                .border_color(self.style.caret)
+                .font(self.style.font.clone())
+                .text_color(p.task_check_ink)
+                .text_size(side * 0.8)
+                .font_weight(gpui::FontWeight::BOLD)
+                .child("✓")
+                .into_any_element()
+        } else {
+            b.bg(p.task_box_bg)
+                .border_color(p.task_box_border)
+                .into_any_element()
+        };
+        if self.task_box_is_selected(list_path, item_ix) {
+            div()
+                .rounded(px((0.2 * n).max(2.0)))
+                .bg(self.style.selection)
+                .p(px(1.0))
+                .child(styled)
+                .into_any_element()
+        } else {
+            styled
+        }
+    }
+}
+
+fn can_toggle_task_for(marked: bool, generated_index: bool, diff: bool, source_mode: bool) -> bool {
+    !marked && !generated_index && !diff && !source_mode
+}
+
+fn verbatim_slot_span(doc: &Document, before: &str, origin: usize) -> Option<Range<usize>> {
+    let slots = doc.slots();
+    if !slots.last().is_some_and(|s| s.span.end + s.gap.len() == before.len()) {
+        return None;
+    }
+    let slot = slots.get(origin)?;
+    if slot.text.is_none() {
+        return None;
+    }
+    before.get(slot.span.clone())?;
+    Some(slot.span.clone())
+}
+
+fn patch_verbatim_task_toggle(
+    before: &str,
+    range: Range<usize>,
+    orig_block: &marklore_core::Block,
+    next_block: &marklore_core::Block,
+    ref_defs: &std::sync::Arc<marklore_core::refdefs::RefDefs>,
+) -> Option<String> {
+    let slice = before.get(range.clone())?;
+    let merged = marklore_core::read::with_ref_defs_arc(ref_defs, || {
+        let plain_orig = marklore_core::write::write_with(orig_block, false);
+        let plain_next = marklore_core::write::write_with(next_block, false);
+        if let Some(m) = marklore_core::merge::splices(slice, &plain_orig, &plain_next)
+            .into_iter()
+            .find(|cand| marklore_core::write::reads_as(cand, next_block))
+        {
+            return Some(m);
+        }
+        let esc_orig = marklore_core::write::write_block(orig_block);
+        let esc_next = marklore_core::write::write_block(next_block);
+        marklore_core::merge::splices(slice, &esc_orig, &esc_next)
+            .into_iter()
+            .find(|cand| marklore_core::write::reads_as(cand, next_block))
+    })?;
+    if merged == slice || merged.len() != slice.len() {
+        return None;
+    }
+    Some(format!("{}{merged}{}", &before[..range.start], &before[range.end..]))
+}
+
+/// The mode and fold keys on the editor's root (both its frames).
+pub(crate) fn editor_actions(d: Div, cx: &mut Context<Editor>) -> Div {
+    fn can_tab_links(e: &Editor, w: &Window) -> bool {
+        e.modes.is_read()
+            && e.focus.is_focused(w)
+            && !e.has_l3_modal()
+            && e.ctx_menu.is_none()
+            && e.find.is_none()
+            && e.link_box.is_none()
+            && e.backlinks.card.is_none()
+            && !e.breadcrumb.has_open_menu()
+    }
+    fn card_focused(e: &Editor, w: &Window, cx: &App) -> bool {
+        e.note_peek().is_some_and(|pk| pk.read(cx).is_card_focused(w))
+    }
+    d.on_action(cx.listener(|e, _: &ReadMode, w, cx| e.set_mode(Mode::Read, w, cx)))
+        .on_action(cx.listener(|e, _: &EditMode, w, cx| e.set_mode(Mode::Edit, w, cx)))
+        .on_action(cx.listener(|e, _: &SourceMode, w, cx| e.set_mode(Mode::Source, w, cx)))
+        .on_action(cx.listener(|e, _: &crate::find::OpenReplace, w, cx| e.open_find_replace(w, cx)))
+        .on_action(cx.listener(|e, _: &FoldLevel, _, cx| {
+            if !e.fold_level(Level::Collapse, cx) {
+                cx.propagate();
+            }
+        }))
+        .on_action(cx.listener(|e, _: &UnfoldLevel, _, cx| {
+            if !e.fold_level(Level::Expand, cx) {
+                cx.propagate();
+            }
+        }))
+        .on_action(cx.listener(|e, _: &FoldAll, _, cx| {
+            e.fold_level(Level::CollapseAll, cx);
+        }))
+        .on_action(cx.listener(|e, _: &crate::htmlclip::CopyRendered, _, cx| {
+            e.copy_rendered(cx);
+        }))
+        .on_action(cx.listener(|e, _: &crate::htmlclip::PastePlain, _, cx| {
+            e.paste_plain_clipboard(cx);
+        }))
+        .capture_action(cx.listener(|e, _: &crate::editor::Tab, w, cx| {
+            if card_focused(e, w, cx) || (can_tab_links(e, w) && e.step_focused_link(false, w, cx)) {
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(|e, _: &crate::editor::ShiftTab, w, cx| {
+            if card_focused(e, w, cx) || (can_tab_links(e, w) && e.step_focused_link(true, w, cx)) {
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(|e, _: &crate::editor::Enter, w, cx| {
+            if card_focused(e, w, cx)
+                || (can_tab_links(e, w)
+                    && e.prose_peek.has_focused_link()
+                    && e.open_focused_link(w, cx))
+            {
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(|e, _: &crate::editor::CloseFind, w, cx| {
+            if e.is_preview_visible(cx) && !e.is_preview_pinned(cx) {
+                e.dismiss_link_preview_and_refocus(w, cx);
+                cx.stop_propagation();
+            }
+        }))
+        .on_mouse_down(MouseButton::Left, cx.listener(|e, _, _, cx| {
+            e.clear_focused_link(cx);
+        }))
+}
+
+/// The same keys with the focus elsewhere in the window (the library, the outline).
+pub(crate) fn shell_actions<E: InteractiveElement>(d: E, cx: &mut Context<Shell>) -> E {
+    fn with(s: &mut Shell, cx: &mut Context<Shell>, f: impl FnOnce(&mut Editor, &mut Context<Editor>)) {
+        if let Some(ed) = s.editor().cloned() {
+            ed.update(cx, f);
+        }
+    }
+    d.on_action(cx.listener(|s, _: &ReadMode, w, cx| with(s, cx, |e, cx| e.set_mode(Mode::Read, w, cx))))
+        .on_action(cx.listener(|s, _: &EditMode, w, cx| with(s, cx, |e, cx| e.set_mode(Mode::Edit, w, cx))))
+        .on_action(cx.listener(|s, _: &SourceMode, w, cx| with(s, cx, |e, cx| e.set_mode(Mode::Source, w, cx))))
+        .on_action(cx.listener(|s, _: &FoldLevel, _, cx| with(s, cx, |e, cx| {
+            e.fold_level(Level::Collapse, cx);
+        })))
+        .on_action(cx.listener(|s, _: &UnfoldLevel, _, cx| with(s, cx, |e, cx| {
+            e.fold_level(Level::Expand, cx);
+        })))
+        .on_action(cx.listener(|s, _: &FoldAll, _, cx| with(s, cx, |e, cx| {
+            e.fold_level(Level::CollapseAll, cx);
+        })))
+}
+
+/// The "阅读 / 编辑 / 源码" switch in the top bar (Electron's `.modes`):
+/// a `bg` well with a `line` edge; the current mode on a `hover` pill in
+/// the accent.
+pub(crate) fn visible_modes_for(is_diff: bool, is_gen: bool, show_source: bool) -> impl Iterator<Item = Mode> {
+    Mode::ALL.into_iter().filter(move |&m| match m {
+        Mode::Read => true,
+        Mode::Edit => !is_diff,
+        Mode::Source => !is_gen && (show_source || is_diff),
+    })
+}
+
+pub(crate) fn mode_switch(editor: Option<&Entity<Editor>>, cx: &App) -> Option<AnyElement> {
+    use crate::shell_style::{radius, space, typography};
+    const SEGMENT_MIN: f32 = 48.0;
+    let ed = editor?.clone();
+    let ed_r = ed.read(cx);
+    let current = ed_r.modes.mode;
+    let is_diff = ed_r.is_diff();
+    let is_gen = ed_r.is_generated_index();
+    let show_source = crate::settings::with_current(|s| s.show_source_button);
+    let visible: Vec<Mode> = visible_modes_for(is_diff, is_gen, show_source).collect();
+    let p = crate::theme::palette();
+    let sm = typography::CHROME_SM;
+    let animate = crate::motion::enabled(cx);
+    let indicator = visible.iter().position(|&m| m == current);
+    let segment = |m: Mode| {
+        let on = m == current;
+        let ed = ed.clone();
+        let label = m.label();
+        #[cfg(feature = "shot")]
+        crate::script::i18n::record_chrome(&format!("mode:{}", m.name()), label);
+        div()
+            .id(("mode-switch", m as usize))
+            .h_full()
+            .min_w(px(SEGMENT_MIN))
+            .px(px(space::S2))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(radius::SM))
+            .text_size(px(sm.size))
+            .line_height(px(sm.line_height))
+            .font_weight(sm.weight)
+            .text_color(if on { p.accent } else { p.muted })
+            .when(on && !animate, |d| d.bg(p.hover))
+            .when(!on, |d| d.cursor_pointer().hover(move |s| s.text_color(p.ink)).active(move |s| s.bg(p.pressed)))
+            .tooltip(crate::tooltip::Tooltip::text(m.tip()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| ed.update(cx, |e, cx| e.set_mode(m, window, cx)))
+            .child(label)
+    };
+    Some(
+        div()
+            .id("mode-switch")
+            .relative()
+            .flex_none()
+            .h(px(crate::icons::STANDARD_BOX))
+            .p(px(space::INSET_HAIR))
+            .flex()
+            .items_center()
+            .rounded(px(radius::SM))
+            .bg(p.bg)
+            .border_1()
+            .border_color(p.line)
+            .when_some(indicator.filter(|_| animate), |d, ix| {
+                d.child(crate::motion::segment_indicator(ix, SEGMENT_MIN, p.hover))
+            })
+            .children(visible.into_iter().map(segment))
+            .into_any_element(),
+    )
+}
+
+/// Script steps: `mode read|edit|source`, `mode-state`, `sections`,
+/// `fold <n>` / `unfold <n>` (no number: all), `fold-level`,
+/// `unfold-level`, `fold-all`, `click-section <n> marker|rail|summary`,
+/// `source-state`, `source-caret <offset>`, `source-select <a> <b>`,
+/// `source-text`, `source-compose <text>`.
+#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+#[cfg(feature = "shot")]
+pub(crate) fn try_step(
+    handle: &crate::script::ActiveWindow,
+    cmd: &str,
+    arg: &str,
+    cx: &mut App,
+) -> Option<Result<String, String>> {
+    match cmd {
+        "mode" | "mode-state" | "mode-blocked" | "sections" | "fold" | "unfold" | "fold-level" | "unfold-level" | "fold-all" | "click-section" | "source-state" | "source-text" | "source-caret" | "source-select" | "source-compose" => Some(handle.entity(cx).cloned().and_then(|ed| script_step(ed, (*handle).into(), cmd, arg, cx))),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "shot")]
+fn script_step(ed: Entity<Editor>, any: AnyWindowHandle, cmd: &str, arg: &str, cx: &mut App) -> Result<String, String> {
+    let update = |cx: &mut App, f: &mut dyn FnMut(&mut Editor, &mut Window, &mut Context<Editor>) -> Result<String, String>| {
+        cx.update_window(any, |_, w, cx| ed.update(cx, |e, cx| f(e, w, cx))).map_err(|e| e.to_string())?
+    };
+    let source = |cx: &App| ed.read(cx).modes.source.clone().ok_or_else(|| "not in Source mode".to_string());
+    match cmd {
+        "mode" => {
+            let m = Mode::parse(arg.trim()).ok_or_else(|| format!("expected read, edit or source, got {arg:?}"))?;
+            update(cx, &mut |e, w, cx| {
+                e.set_mode(m, w, cx);
+                Ok(format!("mode={}", e.modes.mode.name()))
+            })
+        }
+        "mode-state" => {
+            let e = ed.read(cx);
+            Ok(format!(
+                "mode={} rich_ok={} editable={} dirty={} verbatim={} toast={:?}",
+                e.modes.mode.name(),
+                e.modes.rich_ok,
+                e.editable,
+                e.dirty,
+                e.modes.verbatim.is_some(),
+                e.img_insert.toast.clone().unwrap_or_default()
+            ))
+        }
+        // Opens the note again as one the editor would not write back as it
+        // is (none of the test notes is): the path a real one takes.
+        "mode-blocked" => update(cx, &mut |e, w, cx| {
+            if e.modes.mode == Mode::Source {
+                e.set_mode(Mode::Edit, w, cx);
+            }
+            e.modes.rich_ok = false;
+            e.modes.rich_blocked = true;
+            e.modes.verbatim = Some(e.note_text());
+            e.modes_opened(cx);
+            Ok(format!("mode={}", e.modes.mode.name()))
+        }),
+        "sections" => update(cx, &mut |e, _, _| Ok(crate::sectionfold::sections_state(e))),
+        "fold" | "unfold" => {
+            let fold = cmd == "fold";
+            update(cx, &mut |e, _, cx| crate::sectionfold::script_fold(e, fold, arg, cx))
+        }
+        "fold-level" | "unfold-level" | "fold-all" => {
+            let step = match cmd {
+                "fold-level" => Level::Collapse,
+                "unfold-level" => Level::Expand,
+                _ => Level::CollapseAll,
+            };
+            update(cx, &mut |e, _, cx| Ok(format!("changed={}", e.fold_level(step, cx))))
+        }
+        "click-section" => {
+            let mut it = arg.split_whitespace();
+            let n: usize = it.next().and_then(|s| s.parse().ok()).ok_or_else(|| format!("expected section number, got {arg:?}"))?;
+            let target = it.next().unwrap_or("marker").to_string();
+            let position = update(cx, &mut |e, _, _| crate::sectionfold::marker_point(e, n.wrapping_sub(1), &target).map(|p| format!("{} {}", f32::from(p.x), f32::from(p.y))))?;
+            let v: Vec<f32> = position.split(' ').filter_map(|s| s.parse().ok()).collect();
+            let position = gpui::point(px(v[0]), px(v[1]));
+            let modifiers = Modifiers::default();
+            cx.update_window(any, |_, w, cx| {
+                w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position, modifiers, click_count: 1, first_mouse: false }), cx);
+                w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position, modifiers, click_count: 1 }), cx);
+            })
+            .map_err(|e| e.to_string())?;
+            Ok(format!("at {:.0},{:.0}", v[0], v[1]))
+        }
+        "source-state" => {
+            let s = source(cx)?;
+            Ok(crate::source::state(s.read(cx)))
+        }
+        "source-text" => {
+            let s = source(cx)?;
+            Ok(format!("{:?}", s.read(cx).text()))
+        }
+        "source-caret" | "source-select" => {
+            let s = source(cx)?;
+            let v: Vec<usize> = arg.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            let (a, b) = match v[..] {
+                [a] => (a, a),
+                [a, b] => (a, b),
+                _ => return Err(format!("expected offsets, got {arg:?}")),
+            };
+            cx.update_window(any, |_, _, cx| {
+                s.update(cx, |s, cx| {
+                    s.buf.move_to(a, false);
+                    s.buf.move_to(b, true);
+                    cx.notify();
+                });
+                let _ = ed.update(cx, |_, cx| cx.notify());
+            })
+            .map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }
+        "source-compose" => {
+            let s = source(cx)?;
+            cx.update_window(any, |_, w, cx| s.update(cx, |s, cx| s.replace_and_mark_text_in_range(None, arg, None, w, cx))).map_err(|e| e.to_string())?;
+            Ok(String::new())
+        }
+        _ => Err(format!("unknown mode step {cmd:?}")),
+    }
+}
+
+/// `type` in scripts when the note is in Source mode or the split source pane
+/// is active: text from the input method, into the source view.
+#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+pub(crate) fn script_type(ed: &Entity<Editor>, any: AnyWindowHandle, text: &str, cx: &mut App) -> Option<Result<String, String>> {
+    if cx
+        .update_window(any, |_, w, cx| ed.read(cx).find_focused_input(w, cx).is_some())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let (is_source, is_split, editable, rich_target, source_entity) = {
+        let e = ed.read(cx);
+        (
+            e.modes.is_source(),
+            e.is_split_shown(),
+            e.editable,
+            e.rich_target(),
+            e.modes.source.clone(),
+        )
+    };
+    let src = if is_source {
+        source_entity
+    } else if is_split {
+        let s = source_entity?;
+        let src_focused = cx
+            .update_window(any, |_, w, cx| s.read(cx).focus.is_focused(w))
+            .unwrap_or(false);
+        if !editable || src_focused || !rich_target {
+            Some(s)
+        } else {
+            None
+        }
+    } else {
+        None
+    }?;
+    Some(
+        cx.update_window(any, |_, w, cx| src.update(cx, |s, cx| s.replace_text_in_range(None, text, w, cx)))
+            .map(|_| String::new())
+            .map_err(|e| e.to_string()),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_synced_clears_the_pending_edit_and_its_start_together() {
+        let mut m = ModeState::default();
+        m.mark_source_pending();
+        m.edits_pending_since = Some(std::time::Instant::now());
+        m.set_last_pane(crate::editsplit::ActivePane::Source);
+        assert!(m.source_pending());
+        m.source_synced(7);
+        assert!(!m.source_pending());
+        assert_eq!(m.edits_pending_since, None);
+        assert_eq!(m.last_synced_doc_rev, 7);
+        assert_eq!(m.last_pane(), crate::editsplit::ActivePane::Source);
+    }
+
+    #[test]
+    fn edit_stays_edit_even_when_rich_blocked() {
+        assert_eq!(resolve(Mode::Edit, true), Mode::Edit);
+        assert_eq!(resolve(Mode::Edit, false), Mode::Edit);
+        assert_eq!(resolve(Mode::Read, false), Mode::Read);
+        assert_eq!(resolve(Mode::Source, true), Mode::Source);
+        for m in Mode::ALL {
+            assert_eq!(Mode::parse(m.name()), Some(m));
+        }
+        assert_eq!(Mode::parse("preview"), None);
+    }
+
+    #[test]
+    fn notes_that_round_trip_open_in_read_and_can_be_edited() {
+        let text = "# T\r\n\r\nPara *one*.\r\n\r\n- a\r\n- b\r\n";
+        let doc = Document::open(text);
+        let s = ModeState::opening(&doc, text);
+        assert!(s.rich_ok);
+        assert!(!s.rich_blocked);
+        assert!(s.verbatim.is_none());
+        assert_eq!(s.mode, Mode::Read);
+        assert_eq!(resolve(Mode::Edit, s.rich_ok), Mode::Edit);
+    }
+
+    #[test]
+    fn a_note_the_editor_would_rewrite_keeps_its_text_and_splits() {
+        // A tree read from one text but standing for another: a note the
+        // editor does not write back as it is.
+        let text = "# T\n\nbody\n";
+        let s = ModeState::opening(&Document::open("# T\n\nother\n"), text);
+        assert!(!s.rich_ok);
+        assert!(s.rich_blocked);
+        assert_eq!(s.verbatim.as_deref(), Some(text));
+        assert_eq!(resolve(Mode::Edit, s.rich_ok), Mode::Edit);
+        let d = crate::editsplit::decide(Mode::Edit, true, false, s.rich_ok, false);
+        assert!(!d.rich_active);
+        assert!(d.source_pane_shown);
+        assert!(d.blocked_toast);
+    }
+
+    #[test]
+    fn block_offsets_find_each_block_in_the_text() {
+        let text = "---\ntitle: x\n---\n\n# Head\n\nFirst para.\n\n- a\n- b\n\nLast.\n";
+        let doc = Document::open(text);
+        assert_eq!(doc.save(), text);
+        for (b, needle) in [(1, "# Head"), (2, "First"), (3, "- a"), (4, "Last")] {
+            assert_eq!(block_offset(&doc, text.len(), b), text.find(needle).unwrap(), "block {b}");
+            assert_eq!(block_at_offset(&doc, text.len(), text.find(needle).unwrap() + 1), b);
+        }
+        assert_eq!(block_offset(&doc, text.len(), 0), 0);
+        assert_eq!(block_at_offset(&doc, text.len(), 0), 0);
+    }
+
+    #[test]
+    fn fresh_preview_press_keeps_arrival_rev_across_own_popover_commit() {
+        let mut modes = ModeState::default();
+        // Paint is current (rev 5) when the press arrives outside the popover.
+        assert_eq!(
+            modes.begin_preview_press(5, 5, MouseButton::Left, 1, true),
+            Some(5)
+        );
+        // Capture commits the display formula popover, advancing doc_rev to 6.
+        let doc = Document::open("$$\nx^2+1\n$$\n\ntarget paragraph\n");
+        let press_rev = modes.preview_press_rev(6);
+        assert!(!crate::editor::is_preview_paint_stale(
+            modes.source_pending,
+            5,
+            press_rev
+        ));
+        assert!(!crate::editor::is_preview_hit_stale(
+            modes.source_pending,
+            5,
+            press_rev,
+            5
+        ));
+        let target = crate::editor::sanitize_caret(
+            &doc,
+            marklore_core::edit::Caret {
+                path: marklore_core::edit::TextPath::top(1),
+                at: 2,
+            },
+        );
+        assert_eq!(target.path, marklore_core::edit::TextPath::top(1));
+        assert_eq!(target.at, 2);
+
+        // Once the press ends, paint rev 5 against doc_rev 6 is stale again.
+        modes.end_preview_press();
+        assert!(crate::editor::is_preview_hit_stale(
+            modes.source_pending,
+            5,
+            modes.preview_press_rev(6),
+            5
+        ));
+
+        // A press arriving on already-stale paint stays dropped.
+        assert_eq!(
+            modes.begin_preview_press(4, 5, MouseButton::Left, 1, true),
+            None
+        );
+        assert!(crate::editor::is_preview_hit_stale(
+            modes.source_pending,
+            4,
+            modes.preview_press_rev(5),
+            4
+        ));
+        modes.source_pending = true;
+        assert_eq!(
+            modes.begin_preview_press(5, 5, MouseButton::Left, 1, true),
+            None
+        );
+    }
+
+    #[test]
+    fn dropped_stale_press_resets_next_accepted_click_count() {
+        let mut modes = ModeState::default();
+        // Press 1 arrives on stale paint and is dropped.
+        assert_eq!(
+            modes.begin_preview_press(4, 5, MouseButton::Left, 1, true),
+            None
+        );
+        assert_eq!(modes.last_preview_click_count, 0);
+
+        // Paint refreshes; Windows sends click_count=2 for the retry, which rebases to 1 (Ctrl-click navigates).
+        assert_eq!(
+            modes.begin_preview_press(5, 5, MouseButton::Left, 2, true),
+            Some(5)
+        );
+        assert_eq!(modes.preview_click_count(MouseButton::Left, 2), 1);
+        assert_eq!(modes.last_preview_click_count, 1);
+
+        // Immediate follow-up press with raw count 3 is count 2 (double-click).
+        assert_eq!(
+            modes.begin_preview_press(5, 5, MouseButton::Left, 3, true),
+            Some(5)
+        );
+        assert_eq!(modes.preview_click_count(MouseButton::Left, 3), 2);
+        assert_eq!(modes.last_preview_click_count, 2);
+
+        // A fresh OS click sequence (raw count 1) clears the drop offset.
+        assert_eq!(
+            modes.begin_preview_press(5, 5, MouseButton::Left, 1, true),
+            Some(5)
+        );
+        assert_eq!(modes.preview_click_count(MouseButton::Left, 1), 1);
+        assert_eq!(
+            modes.begin_preview_press(5, 5, MouseButton::Left, 2, true),
+            Some(5)
+        );
+        assert_eq!(modes.preview_click_count(MouseButton::Left, 2), 2);
+
+        // Two consecutive dropped stale presses (1, 2) rebase retry 3 to 1.
+        assert_eq!(
+            modes.begin_preview_press(5, 6, MouseButton::Left, 1, true),
+            None
+        );
+        assert_eq!(
+            modes.begin_preview_press(5, 6, MouseButton::Left, 2, true),
+            None
+        );
+        assert_eq!(
+            modes.begin_preview_press(6, 6, MouseButton::Left, 3, true),
+            Some(6)
+        );
+        assert_eq!(modes.preview_click_count(MouseButton::Left, 3), 1);
+    }
+
+    #[test]
+    fn own_commit_keeps_arrival_rev_for_caret_placement_only() {
+        use crate::editor::{caret_path_kept, is_preview_hit_stale};
+        use marklore_core::edit::{Step, TextPath};
+        let lists = "- [ ] first task\n\n1. [ ] second task\n";
+        let edited = Document::open(&format!("$$\nx^2+1\n$$\n\n{lists}"));
+        // Clearing the formula in its popover deletes it: both lists move up.
+        let mut cleared = Document::open(lists);
+        let item = TextPath { block: 1, steps: vec![Step::List(0, 0)], cell: None };
+        let mut modes = ModeState::default();
+        // Outside a press nothing is recorded.
+        modes.note_press_change(0..3);
+        assert_eq!(modes.press_change, None);
+        assert_eq!(modes.begin_preview_press(5, 5, MouseButton::Left, 1, true), Some(5));
+        let arrival = modes.preview_press_rev(6);
+        // Capture committed (doc_rev 6): controls that change the document check the live revision.
+        assert!(is_preview_hit_stale(false, 5, 6, 5));
+        // A caret hit may use the arrival revision only while the path holds the painted text.
+        assert!(!is_preview_hit_stale(false, 5, arrival, 5));
+        assert!(!caret_path_kept(&cleared, own_change(0..3).as_ref(), &item, "first task"));
+        assert!(caret_path_kept(&edited, own_change(0..0).as_ref(), &item, "first task"));
+        // No change recorded by the press: dropped.
+        assert!(!caret_path_kept(&edited, None, &item, "first task"));
+        // A second click on the fresh paint toggles the task it shows.
+        modes.end_preview_press();
+        assert_eq!(modes.begin_preview_press(6, 6, MouseButton::Left, 1, true), Some(6));
+        assert!(!is_preview_hit_stale(false, 6, modes.preview_press_rev(6), 6));
+        assert!(cleared.toggle_task(&TextPath::top(0), 0));
+        assert_eq!(cleared.save(), "- [x] first task\n\n1. [ ] second task\n");
+    }
+
+    /// What a fresh press records when its own capture changes the note.
+    fn own_change(paths: Range<usize>) -> Option<Range<usize>> {
+        let mut modes = ModeState::default();
+        assert_eq!(modes.begin_preview_press(5, 5, MouseButton::Left, 1, true), Some(5));
+        modes.note_press_change(paths);
+        modes.press_change
+    }
+
+    #[test]
+    fn caret_hit_above_a_deleted_formula_is_kept() {
+        use crate::editor::caret_path_kept;
+        use marklore_core::edit::TextPath;
+        // Clearing the formula at block 2 removes it.
+        let after = Document::open("one\n\ntwo\n");
+        let change = own_change(2..3);
+        assert!(caret_path_kept(&after, change.as_ref(), &TextPath::top(0), "one"));
+        assert!(caret_path_kept(&after, change.as_ref(), &TextPath::top(1), "two"));
+    }
+
+    #[test]
+    fn caret_hit_the_deletion_shifts_is_dropped() {
+        use crate::editor::caret_path_kept;
+        use marklore_core::edit::TextPath;
+        // The formula at block 1 goes: the paragraph below moves up into the painted path, with the same text.
+        let after = Document::open("one\n\nRepeat\n\nRepeat\n");
+        let change = own_change(1..4);
+        assert!(!caret_path_kept(&after, change.as_ref(), &TextPath::top(2), "Repeat"));
+        assert!(!caret_path_kept(&after, change.as_ref(), &TextPath::top(1), "Repeat"));
+        // A formula edited in place moves nothing.
+        assert!(caret_path_kept(&after, own_change(1..1).as_ref(), &TextPath::top(2), "Repeat"));
+    }
+
+    #[test]
+    fn caret_hit_below_a_rolled_back_split_is_dropped() {
+        use crate::editor::caret_path_kept;
+        use marklore_core::edit::TextPath;
+        // `$$` typed at the end of `Start` split it; the press rolls the empty formula back
+        // (the undo history still holds the four blocks of a formula committed earlier).
+        let made = Document::open("Start\n\n**Repeat**\n\n*Repeat*\n");
+        let split = Document::open("Start\n\n$$\n$$\n\n**Repeat**\n\n*Repeat*\n");
+        let change = own_change(crate::mathpop::rollback_press_paths(&split.blocks, &made.blocks, 1));
+        // The bold paragraph was painted at block 2; the italic one is there now.
+        assert!(!caret_path_kept(&made, change.as_ref(), &TextPath::top(2), "Repeat"));
+        assert!(caret_path_kept(&made, change.as_ref(), &TextPath::top(0), "Start"));
+    }
+
+    #[test]
+    fn nested_formula_deletion_keeps_hits_outside_its_quote() {
+        use crate::{editor::caret_path_kept, mathpop::math_press_paths};
+        use marklore_core::edit::{Step, TextPath};
+        let formula = TextPath { block: 0, steps: vec![Step::Quote(0)], cell: None };
+        let hit = TextPath { steps: vec![Step::Quote(1)], ..formula.clone() };
+        let mut doc = Document::open("> $$x$$\n>\n> **Repeat**\n>\n> *Repeat*\n\nOutside\n");
+        let painted = doc.flat(&hit).unwrap().text;
+        let old_len = doc.blocks.len();
+        assert!(doc.remove_math_display(&formula));
+        assert_eq!(doc.flat(&hit).unwrap().text, painted);
+        let change = own_change(math_press_paths(formula.block, old_len, doc.blocks.len()));
+        assert!(!caret_path_kept(&doc, change.as_ref(), &hit, &painted));
+        assert!(caret_path_kept(&doc, change.as_ref(), &TextPath::top(1), "Outside"));
+
+        // Removing the quote's only child also removes the top-level quote.
+        let mut doc = Document::open("> $$x$$\n\n**Repeat**\n\n*Repeat*\n");
+        let old_len = doc.blocks.len();
+        assert!(doc.remove_math_display(&formula));
+        let change = own_change(math_press_paths(formula.block, old_len, doc.blocks.len()));
+        assert!(!caret_path_kept(&doc, change.as_ref(), &TextPath::top(1), "Repeat"));
+    }
+
+    #[test]
+    fn nested_split_rollback_keeps_hits_outside_its_quote() {
+        use crate::{editor::caret_path_kept, mathpop::rollback_press_paths};
+        use marklore_core::{edit::{Caret, Step, TextPath}, rules::insert_inline_formula};
+        let source = "> Start\n>\n> **Repeat**\n>\n> *Repeat*\n\nOutside\n";
+        let made = Document::open(source);
+        let mut split = Document::open(source);
+        let caret = Caret { path: TextPath { block: 0, steps: vec![Step::Quote(0)], cell: None }, at: 5 };
+        let inline = insert_inline_formula(&mut split, &caret, &caret).unwrap();
+        let display = split.split_inline_atom_to_math_display(&inline.path, inline.at).unwrap();
+        let hit = TextPath { steps: vec![Step::Quote(2)], ..inline.path };
+        let painted = split.flat(&hit).unwrap().text;
+        assert_eq!(made.flat(&hit).unwrap().text, painted);
+        let change = own_change(rollback_press_paths(&split.blocks, &made.blocks, display.block));
+        assert!(!caret_path_kept(&made, change.as_ref(), &hit, &painted));
+        assert!(caret_path_kept(&made, change.as_ref(), &TextPath::top(1), "Outside"));
+    }
+
+    #[test]
+    fn caret_hit_above_a_rolled_back_split_is_kept() {
+        use crate::editor::caret_path_kept;
+        use marklore_core::edit::TextPath;
+        // No undo history: `$$` at the end of the second paragraph, then a click on the first.
+        let made = Document::open("first\n\nsecond\n");
+        let split = Document::open("first\n\nsecond\n\n$$\n$$\n");
+        let change = own_change(crate::mathpop::rollback_press_paths(&split.blocks, &made.blocks, 2));
+        assert!(caret_path_kept(&made, change.as_ref(), &TextPath::top(0), "first"));
+    }
+
+    #[test]
+    fn clearing_fresh_inline_formula_invalidates_paint_without_undo() {
+        use crate::{editor::caret_path_kept, mathpop::math_pop_changes};
+        use marklore_core::{edit::{ATOM, Caret, TextPath}, rules::insert_inline_formula};
+        let before = Document::open("abc def ghi\n");
+        let mut doc = Document::open("abc def ghi\n");
+        let caret = Caret { path: TextPath::top(0), at: 0 };
+        let inline = insert_inline_formula(&mut doc, &caret, &caret).unwrap();
+        let painted = doc.flat(&inline.path).unwrap().text;
+        assert_eq!(painted, format!("{ATOM}abc def ghi"));
+        let removed = doc.set_formula(&inline.path, inline.at, "");
+        assert_eq!(removed, Some(0));
+        assert_eq!(math_pop_changes(&before.blocks, &doc.blocks, removed.is_some()), (false, true));
+        assert!(!caret_path_kept(&doc, own_change(0..0).as_ref(), &inline.path, &painted));
+    }
+
+    #[test]
+    fn dropped_caret_press_then_click_on_fresh_paint_is_single() {
+        let mut modes = ModeState::default();
+        // Fresh paint when the press arrives; its own commit then drops the caret hit.
+        assert_eq!(modes.begin_preview_press(5, 5, MouseButton::Left, 1, true), Some(5));
+        modes.note_dropped_preview_press(MouseButton::Left, 1);
+        modes.end_preview_press();
+        assert_eq!(modes.begin_preview_press(6, 6, MouseButton::Left, 2, true), Some(6));
+        assert_eq!(modes.preview_click_count(MouseButton::Left, 2), 1);
+        assert_eq!(modes.last_preview_click_count, 1);
+    }
+
+    #[test]
+    fn visible_modes_respect_source_button_setting_and_special_views() {
+        let normal_off: Vec<Mode> = visible_modes_for(false, false, false).collect();
+        assert_eq!(normal_off, vec![Mode::Read, Mode::Edit]);
+        assert_eq!(normal_off.iter().position(|&m| m == Mode::Source), None);
+
+        let normal_on: Vec<Mode> = visible_modes_for(false, false, true).collect();
+        assert_eq!(normal_on, vec![Mode::Read, Mode::Edit, Mode::Source]);
+        assert_eq!(normal_on.iter().position(|&m| m == Mode::Source), Some(2));
+
+        let generated_off: Vec<Mode> = visible_modes_for(false, true, false).collect();
+        assert_eq!(generated_off, vec![Mode::Read, Mode::Edit]);
+        let generated_on: Vec<Mode> = visible_modes_for(false, true, true).collect();
+        assert_eq!(generated_on, vec![Mode::Read, Mode::Edit]);
+
+        let diff_off: Vec<Mode> = visible_modes_for(true, false, false).collect();
+        assert_eq!(diff_off, vec![Mode::Read, Mode::Source]);
+        let diff_on: Vec<Mode> = visible_modes_for(true, false, true).collect();
+        assert_eq!(diff_on, vec![Mode::Read, Mode::Source]);
+    }
+
+    #[test]
+    fn toggle_task_updates_single_block_and_keeps_crlf_byte_exact() {
+        let src = "Intro\r\n\r\n- [ ] first\r\n  * [x] nested\r\n+ [X] third\r\n\r\nEnd\r\n";
+        let mut doc = Document::open(src);
+        assert!(doc.toggle_task(&marklore_core::edit::TextPath::top(1), 0));
+        assert_eq!(doc.save(), "Intro\r\n\r\n- [x] first\r\n  * [x] nested\r\n+ [X] third\r\n\r\nEnd\r\n");
+        let nested = marklore_core::edit::TextPath {
+            block: 1,
+            steps: vec![marklore_core::edit::Step::List(0, 1)],
+            cell: None,
+        };
+        assert!(doc.toggle_task(&nested, 0));
+        assert_eq!(doc.save(), "Intro\r\n\r\n- [x] first\r\n  * [ ] nested\r\n+ [X] third\r\n\r\nEnd\r\n");
+    }
+
+    #[test]
+    fn verbatim_task_toggle_patches_only_the_toggled_checkbox_and_guards_readonly() {
+        let src = "Before\r\n\r\n- [ ] alpha\r\n- [x] beta\r\n\r\n<span>keep</span>\r\n";
+        let mut doc = Document::open(src);
+        let origin = doc.blocks[1].origin.expect("origin");
+        let range = verbatim_slot_span(&doc, src, origin).expect("slot span");
+        let orig = doc.blocks[1].block.clone();
+        assert!(doc.toggle_task(&marklore_core::edit::TextPath::top(1), 0));
+        let patched = patch_verbatim_task_toggle(src, range, &orig, &doc.blocks[1].block, doc.ref_defs_arc())
+            .expect("patched text");
+        assert_eq!(patched, "Before\r\n\r\n- [x] alpha\r\n- [x] beta\r\n\r\n<span>keep</span>\r\n");
+        assert!(can_toggle_task_for(false, false, false, false));
+        assert!(!can_toggle_task_for(true, false, false, false));
+        assert!(!can_toggle_task_for(false, true, false, false));
+        assert!(!can_toggle_task_for(false, false, true, false));
+        assert!(!can_toggle_task_for(false, false, false, true));
+    }
+
+    #[test]
+    fn verbatim_task_toggle_keeps_ref_links_gap_and_raw_html_byte_exact() {
+        let src = "- [ ] see [x][ref]\n\nParagraph\n\n[ref]: https://example.com\n\n<div>raw</div>\n";
+        let mut doc = Document::open(src);
+        let origin = doc.blocks[0].origin.expect("origin");
+        let range = verbatim_slot_span(&doc, src, origin).expect("slot span");
+        let orig = doc.blocks[0].block.clone();
+        assert!(doc.toggle_task(&marklore_core::edit::TextPath::top(0), 0));
+        let patched = patch_verbatim_task_toggle(src, range.clone(), &orig, &doc.blocks[0].block, doc.ref_defs_arc())
+            .expect("patched text");
+        assert_eq!(
+            patched,
+            "- [x] see [x][ref]\n\nParagraph\n\n[ref]: https://example.com\n\n<div>raw</div>\n"
+        );
+        // Toggling back restores every byte.
+        let toggled_orig = doc.blocks[0].block.clone();
+        assert!(doc.toggle_task(&marklore_core::edit::TextPath::top(0), 0));
+        let restored = patch_verbatim_task_toggle(&patched, range, &toggled_orig, &doc.blocks[0].block, doc.ref_defs_arc())
+            .expect("restored text");
+        assert_eq!(restored, src);
+    }
+
+    #[test]
+    fn verbatim_slot_span_rejects_multi_block_slot() {
+        let src = "para\n# heading\n\n<span>raw</span>\n";
+        let doc = Document::open(src);
+        let multi = doc.slots().iter().position(|s| s.text.is_none());
+        if let Some(ix) = multi {
+            assert_eq!(verbatim_slot_span(&doc, src, ix), None);
+        }
+        assert_eq!(verbatim_slot_span(&doc, src, doc.slots().len()), None);
+        assert_eq!(verbatim_slot_span(&doc, "short", 0), None);
+    }
+
+    #[test]
+    fn save_failed_flag_is_typed_and_language_independent() {
+        let mut state = ModeState::default();
+        assert!(!state.save_failed);
+        state.save_failed = true;
+        assert!(state.save_failed);
+        state.save_failed = false;
+        assert!(!state.save_failed);
+    }
+}

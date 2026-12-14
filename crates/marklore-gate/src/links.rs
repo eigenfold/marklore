@@ -1,0 +1,1904 @@
+//! Editor link resolution, Ctrl+click opening, same-note heading scroll, and
+//! delayed hover tooltips matching the Marklore Electron editor.
+
+use std::cell::Cell;
+use std::fs::File;
+use std::io::Read;
+use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, App, Bounds, Context, ModifiersChangedEvent, MouseMoveEvent, Pixels, Point,
+    Subscription, Task, Window, px,
+};
+use marklore_core::edit::{Step, TextPath, block_at};
+use marklore_core::i18n::{t, tf};
+use marklore_core::model::plain;
+use marklore_core::slug::{Slugger, for_each_heading, heading_text, legacy_heading_slug, walk_blocks};
+use marklore_core::{Block, Document, Inline, RawKind};
+
+use crate::editor::Editor;
+use crate::tooltip::{self, CTRL_DELAY, DEFAULT_DELAY, REST_SLOP};
+
+#[cfg(feature = "shot")]
+static SCRIPT_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "shot")]
+pub fn enable_script_mode() {
+    SCRIPT_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_script_mode() -> bool {
+    #[cfg(feature = "shot")]
+    {
+        SCRIPT_MODE.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(feature = "shot"))]
+    {
+        false
+    }
+}
+
+/// Opens an external HTTP(S) URL, or logs `opened web <url>` in script mode
+/// so automated tests never launch a browser.
+pub fn open_web_url(url: &str, cx: &mut App) {
+    if is_script_mode() {
+        crate::log(&format!("opened web {url}"));
+        return;
+    }
+    cx.open_url(url);
+}
+
+/// Electron's executable/script/shortcut block list (`desktop/links.mjs`).
+pub fn is_blocked_executable(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "exe"
+                | "com"
+                | "bat"
+                | "cmd"
+                | "ps1"
+                | "psm1"
+                | "psd1"
+                | "vbs"
+                | "vbe"
+                | "js"
+                | "jse"
+                | "wsf"
+                | "wsh"
+                | "msi"
+                | "msp"
+                | "scr"
+                | "cpl"
+                | "reg"
+                | "lnk"
+                | "url"
+                | "appref-ms"
+                | "application"
+                | "scf"
+                | "hta"
+                | "dll"
+                | "pif"
+        )
+    })
+}
+
+/// Electron's allowed attachment/media extensions (`desktop/links.mjs`).
+pub fn is_allowed_local_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "pdf"
+                | "doc"
+                | "docx"
+                | "xls"
+                | "xlsx"
+                | "ppt"
+                | "pptx"
+                | "odt"
+                | "ods"
+                | "odp"
+                | "rtf"
+                | "csv"
+                | "tsv"
+                | "tex"
+                | "bib"
+                | "json"
+                | "yml"
+                | "yaml"
+                | "xml"
+                | "log"
+                | "ipynb"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "gif"
+                | "webp"
+                | "bmp"
+                | "avif"
+                | "svg"
+                | "tif"
+                | "tiff"
+                | "ico"
+                | "mp3"
+                | "mp4"
+                | "m4a"
+                | "m4v"
+                | "wav"
+                | "flac"
+                | "ogg"
+                | "aac"
+                | "opus"
+                | "webm"
+                | "mov"
+                | "avi"
+                | "mkv"
+                | "zip"
+                | "7z"
+                | "rar"
+                | "htm"
+                | "html"
+        )
+    })
+}
+
+/// Opens a local attachment in the system default app (`ShellExecuteW`),
+/// rechecking guards immediately before launch (`desktop/links.mjs`).
+/// In script mode, logs `opened local <path>` without launching an app.
+pub fn open_local_file(path: &Path) -> Result<(), String> {
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let clean = crate::appshell::plain_path(&real);
+    let s = clean.to_string_lossy();
+    if s.starts_with(r"\\") || s.starts_with("//") {
+        return Err(t("不支持打开网络路径").into());
+    }
+    if is_blocked_executable(&clean) {
+        return Err(t("不从笔记启动程序、脚本或快捷方式；请在文件夹中自行打开。").into());
+    }
+    if !is_allowed_local_file(&clean) {
+        return Err(t("此文件类型暂不直接启动，请在文件夹中打开。").into());
+    }
+    if !clean.is_file() {
+        return Err(t("链接目标不是普通文件").into());
+    }
+    if is_script_mode() {
+        crate::log(&format!("opened local {}", clean.display()));
+        return Ok(());
+    }
+    shell_execute_open(&clean)
+}
+
+#[cfg(windows)]
+fn shell_execute_open(path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+
+    const SW_SHOWNORMAL: i32 = 1;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> *mut c_void;
+    }
+
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let mut file: Vec<u16> = path.as_os_str().encode_wide().collect();
+    file.push(0);
+    let rc = unsafe { ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) } as usize;
+    if rc > 32 {
+        Ok(())
+    } else {
+        Err(tf!("ShellExecuteW 错误码 {rc}", rc => rc))
+    }
+}
+
+#[cfg(not(windows))]
+fn shell_execute_open(_path: &Path) -> Result<(), String> {
+    Err(t("当前平台暂不支持打开本地附件").into())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedLink {
+    Web(String),
+    Heading {
+        anchor: String,
+    },
+    Note {
+        path: PathBuf,
+        display: String,
+        anchor: Option<String>,
+    },
+    MissingNote {
+        path: PathBuf,
+        display: String,
+        anchor: Option<String>,
+    },
+    Folder {
+        path: PathBuf,
+        display: String,
+    },
+    LocalFile {
+        path: PathBuf,
+        display: String,
+    },
+    MissingLocalFile {
+        path: PathBuf,
+        display: String,
+    },
+    BlockedExecutable {
+        path: PathBuf,
+        display: String,
+    },
+    Unsupported(String),
+}
+
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push((a * 16 + b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+pub fn split_link(href: &str) -> (String, Option<String>) {
+    let trimmed = href.trim();
+    let unwrapped = trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(trimmed);
+    match unwrapped.split_once('#') {
+        Some((t, a)) => {
+            let anchor = percent_decode(a);
+            (
+                percent_decode(t),
+                (!anchor.is_empty()).then_some(anchor),
+            )
+        }
+        None => (percent_decode(unwrapped), None),
+    }
+}
+
+pub fn is_web_url(href: &str) -> bool {
+    let s = href.trim();
+    let s = s
+        .strip_prefix('<')
+        .and_then(|v| v.strip_suffix('>'))
+        .unwrap_or(s);
+    let low = s.to_ascii_lowercase();
+    low.starts_with("http://") || low.starts_with("https://")
+}
+
+pub fn is_note_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "md" | "markdown" | "mdown" | "mkd" | "txt"
+        )
+    })
+}
+
+fn has_uri_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once(':') else {
+        return false;
+    };
+    if scheme.len() <= 1 {
+        // Single ASCII letter before ':' is a Windows drive letter (e.g. C:\note.md).
+        return false;
+    }
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+}
+
+fn strip_file_drive_prefix(s: &str) -> &str {
+    let low = s.to_ascii_lowercase();
+    if !low.starts_with("file:") {
+        return s;
+    }
+    let rest = s[5..].trim_start_matches('/');
+    let mut chars = rest.chars();
+    if chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.next() == Some(':') {
+        return rest;
+    }
+    s
+}
+
+/// Lexically resolves `rel` against `base_dir` (handling `.`, `..`, `/` and `\`)
+/// without requiring the target file to exist on disk.
+pub fn normalize_path(base_dir: &Path, rel: &str) -> PathBuf {
+    let rel_clean = rel.replace('\\', "/");
+    let candidate = Path::new(&rel_clean);
+    let mut out = if candidate.is_absolute() {
+        PathBuf::new()
+    } else {
+        base_dir.to_path_buf()
+    };
+    for comp in candidate.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+pub(crate) fn unsupported_link_message(target: &str) -> &'static str {
+    if target.is_empty() || target == "#" {
+        t("无效链接")
+    } else if target.starts_with("//") || target.starts_with("\\\\") {
+        t("暂不支持网络共享路径，请使用本机磁盘文件")
+    } else if has_uri_scheme(target) {
+        t("不支持此链接协议")
+    } else {
+        t("此文件类型暂不直接启动，请在文件夹中打开。")
+    }
+}
+
+pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
+    let trimmed = href
+        .trim()
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(href.trim());
+    if trimmed.is_empty() {
+        return ResolvedLink::Unsupported(String::new());
+    }
+    if is_web_url(trimmed) {
+        return ResolvedLink::Web(trimmed.to_string());
+    }
+    let (target, anchor) = split_link(trimmed);
+    if target.is_empty() {
+        return match anchor {
+            Some(a) => ResolvedLink::Heading { anchor: a },
+            None => ResolvedLink::Unsupported(trimmed.to_string()),
+        };
+    }
+    let local = strip_file_drive_prefix(&target);
+    if local.starts_with("//") || local.starts_with("\\\\") || has_uri_scheme(local) {
+        return ResolvedLink::Unsupported(trimmed.to_string());
+    }
+    let base_dir = base_file.parent().unwrap_or_else(|| Path::new("."));
+    let path = normalize_path(base_dir, local);
+    let display = match &anchor {
+        Some(a) => format!("{target}#{a}"),
+        None => target,
+    };
+    if !is_note_path(&path) {
+        if path.is_dir() {
+            return ResolvedLink::Folder { path, display };
+        }
+        if is_blocked_executable(&path) {
+            return ResolvedLink::BlockedExecutable { path, display };
+        }
+        if is_allowed_local_file(&path) {
+            return if path.is_file() {
+                ResolvedLink::LocalFile { path, display }
+            } else {
+                ResolvedLink::MissingLocalFile { path, display }
+            };
+        }
+        return ResolvedLink::Unsupported(display);
+    }
+    if path.is_file() {
+        ResolvedLink::Note {
+            path,
+            display,
+            anchor,
+        }
+    } else {
+        ResolvedLink::MissingNote {
+            path,
+            display,
+            anchor,
+        }
+    }
+}
+
+fn inlines_have_explicit_anchor(inlines: &[Inline], anchor: &str) -> bool {
+    inlines.iter().any(|i| match i {
+        Inline::Raw { source } => marklore_core::rawview::html_has_explicit_anchor(source, anchor),
+        Inline::Link { children, .. } | Inline::Html { children, .. } => {
+            inlines_have_explicit_anchor(children, anchor)
+        }
+        _ => false,
+    })
+}
+
+/// A heading's label in link tooltips and backlink groups: its text with
+/// whitespace collapsed, or its plain text when that is empty.
+fn heading_label(content: &[Inline], text: &str) -> String {
+    let label = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if label.is_empty() { plain(content) } else { label }
+}
+
+/// The first heading (by its slug) or explicit `<a id>` named `anchor` in
+/// document order, else the first heading whose slug matches it ignoring
+/// ASCII case.
+fn walk_anchor_exact(doc: &Document, anchor: &str) -> Option<(TextPath, String)> {
+    let mut slugger = Slugger::default();
+    let mut ci_match = None;
+    let exact = walk_blocks(doc, |path, block, _| match block {
+        Block::Heading { content, .. } => {
+            let text = heading_text(content);
+            let slug = slugger.next(&text);
+            if slug == anchor {
+                return Some((path.clone(), heading_label(content, &text)));
+            }
+            if ci_match.is_none() && slug.eq_ignore_ascii_case(anchor) {
+                ci_match = Some((path.clone(), heading_label(content, &text)));
+            }
+            None
+        }
+        Block::Paragraph(inlines) => {
+            inlines_have_explicit_anchor(inlines, anchor).then(|| (path.clone(), format!("#{anchor}")))
+        }
+        Block::Raw { kind: RawKind::Html | RawKind::Other, source } => {
+            marklore_core::rawview::html_has_explicit_anchor(source, anchor)
+                .then(|| (path.clone(), format!("#{anchor}")))
+        }
+        _ => None,
+    });
+    exact.or(ci_match)
+}
+
+/// A heading named `anchor` in a form earlier versions wrote, for a fragment
+/// no heading or anchor has now: Electron's link picker took its slug from
+/// the heading's Markdown line ([`raw_line_heading`]), Marklore's own copies
+/// before they followed Electron's pattern from Rust's character classes
+/// ([`legacy_heading_slug`]). When the two compatibility forms name different
+/// headings in the same note, treat the anchor as ambiguous (`None`).
+fn older_heading_form(doc: &Document, anchor: &str) -> Option<(TextPath, String)> {
+    let raw = raw_line_heading(doc, anchor);
+    let mut slugger = Slugger::default();
+    let legacy = for_each_heading(doc, |path, _, content, _| {
+        let text = heading_text(content);
+        (slugger.number(legacy_heading_slug(&text)).0 == anchor)
+            .then(|| (path.clone(), heading_label(content, &text)))
+    });
+    match (raw, legacy) {
+        (Some(r), Some(l)) if r.0 != l.0 => None,
+        (Some(r), _) => Some(r),
+        (None, Some(l)) => Some(l),
+        (None, None) => None,
+    }
+}
+
+/// The heading Electron's link picker would have named `anchor`. The picker
+/// takes its anchors from the link index, which slugs each heading's
+/// Markdown line (inline HTML tags left out) and numbers repeats over the
+/// lines it reads as headings: not those after `>` or a list marker. So `See
+/// [A](a.md)` gives `see-aamd` and `A**Σ**` gives `aσ` there.
+fn raw_line_heading(doc: &Document, anchor: &str) -> Option<(TextPath, String)> {
+    let (text, ranges) = doc.save_with_ranges();
+    let bom = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+    let body = &text[bom..];
+    let heads: Vec<(u32, String)> = marklore_index::parse::parse_note(body, "")
+        .anchors
+        .into_iter()
+        .filter(|a| a.heading_kind)
+        .map(|a| (a.line, a.id))
+        .collect();
+    let hit = heads.iter().position(|(_, id)| id == anchor)?;
+    let starts: Vec<usize> =
+        std::iter::once(0).chain(body.match_indices('\n').map(|(at, _)| at + 1)).collect();
+    let line_start = |line: u32| Some(bom + *starts.get((line as usize).checked_sub(1)?)?);
+    let block_of = |line| {
+        let at = line_start(line)?;
+        ranges.iter().position(|r| r.start <= at && at < r.end)
+    };
+    let block = block_of(heads[hit].0)?;
+    let mut paths = Vec::new();
+    for_each_heading(doc, |path, _, _, _| {
+        if path.block == block {
+            paths.push(path.clone());
+        }
+        (path.block > block).then_some(())
+    });
+    if paths.is_empty() {
+        return None;
+    }
+    let path = if matches!(doc.blocks[block].block, Block::Heading { .. }) {
+        paths.into_iter().next()?
+    } else {
+        let block_range = &ranges[block];
+        let block_text = &text[block_range.clone()];
+        let spans = if let Some(cached) = doc.slot_heading_spans_matching(block, block_text) {
+            Some(std::borrow::Cow::Borrowed(cached))
+        } else if paths.len() > 1
+            && paths.iter().any(|p| p.steps.iter().any(|s| matches!(s, Step::List(..))))
+        {
+            Some(doc.block_heading_spans(block, block_text))
+        } else {
+            None
+        };
+        if let Some(spans) = spans
+            && spans.len() == paths.len()
+            && spans.iter().any(Option::is_some)
+        {
+            // Reuse the document parse's heading byte spans to match the exact
+            // indexed line without reparsing the container or snapping nearby.
+            let start = line_start(heads[hit].0)?;
+            let end = text[start..block_range.end]
+                .find('\n')
+                .map_or(block_range.end, |nl| start + nl);
+            let rel_start = start.saturating_sub(block_range.start);
+            let rel_end = end.saturating_sub(block_range.start);
+            paths
+                .into_iter()
+                .zip(spans.iter())
+                .find_map(|(p, span)| {
+                    let s = span.as_ref()?;
+                    (s.start < rel_end && s.end > rel_start).then_some(p)
+                })?
+        } else {
+            let nth = heads[..hit].iter().filter(|(line, _)| block_of(*line) == Some(block)).count();
+            paths
+                .into_iter()
+                .filter(|p| {
+                    // The index skips headings after a quote or list marker and
+                    // headings indented at least four spaces in a nested list.
+                    let lists: Vec<&Step> = p.steps.iter().filter(|s| matches!(s, Step::List(..))).collect();
+                    !p.steps.iter().any(|s| matches!(s, Step::Quote(_)))
+                        && match lists[..] {
+                            [] => true,
+                            [Step::List(_, c)] => *c > 0,
+                            _ => false,
+                        }
+                })
+                .nth(nth)?
+        }
+    };
+    let Block::Heading { content, .. } = block_at(&doc.blocks[block].block, &path.steps)? else {
+        return None;
+    };
+    Some((path, heading_label(content, &heading_text(content))))
+}
+
+fn find_block_id_suffix_path(block: &Block, path: &TextPath, id: &str) -> Option<TextPath> {
+    match block {
+        Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
+            let text = plain(inlines);
+            let trimmed = text.trim_end();
+            let suffix = format!("^{id}");
+            let matched = trimmed == suffix
+                || trimmed
+                    .strip_suffix(&suffix)
+                    .is_some_and(|prefix| prefix.ends_with(char::is_whitespace));
+            matched.then(|| path.clone())
+        }
+        Block::List { items, .. } => items.iter().enumerate().find_map(|(ii, item)| {
+            item.blocks.iter().enumerate().find_map(|(ci, child)| {
+                let mut cp = path.clone();
+                cp.steps.push(Step::List(ii, ci));
+                find_block_id_suffix_path(child, &cp, id)
+            })
+        }),
+        Block::Quote(children) => children.iter().enumerate().find_map(|(ci, child)| {
+            let mut cp = path.clone();
+            cp.steps.push(Step::Quote(ci));
+            find_block_id_suffix_path(child, &cp, id)
+        }),
+        Block::Details { children, .. } => children.iter().enumerate().find_map(|(ci, child)| {
+            let mut cp = path.clone();
+            cp.steps.push(Step::Details(ci));
+            find_block_id_suffix_path(child, &cp, id)
+        }),
+        Block::Columns(cols) => cols.iter().enumerate().find_map(|(ci, col)| {
+            col.blocks.iter().enumerate().find_map(|(bi, child)| {
+                let mut cp = path.clone();
+                cp.steps.push(Step::Column(ci, bi));
+                find_block_id_suffix_path(child, &cp, id)
+            })
+        }),
+        _ => None,
+    }
+}
+
+/// Exact anchor lookup (rendered heading slugs, explicit `<a id="...">`,
+/// and `^block-id` suffixes), without compatibility fallbacks.
+pub(crate) fn find_anchor_path_exact(doc: &Document, anchor: &str) -> Option<(TextPath, String)> {
+    if let Some(found) = walk_anchor_exact(doc, anchor) {
+        return Some(found);
+    }
+    if let Some(id) = anchor.strip_prefix('^').filter(|s| !s.is_empty()) {
+        for (ix, entry) in doc.blocks.iter().enumerate() {
+            if let Some(p) = find_block_id_suffix_path(&entry.block, &TextPath::top(ix), id) {
+                return Some((p, format!("#{anchor}")));
+            }
+        }
+        return walk_anchor_exact(doc, id);
+    }
+    None
+}
+
+/// Finds the nested block path and display label matching `anchor`
+/// (heading slug with Electron's deduplication, explicit `<a id="...">`,
+/// or `^block-id` suffix across top-level blocks, lists, quotes, and details;
+/// failing those, a heading named in a form earlier versions wrote).
+pub fn find_anchor_path(doc: &Document, anchor: &str) -> Option<(TextPath, String)> {
+    find_anchor_path_exact(doc, anchor).or_else(|| older_heading_form(doc, anchor))
+}
+
+/// Returns the paths of all enclosing `<details>` blocks whose body contains `path`.
+pub fn enclosing_details_paths(path: &TextPath) -> Vec<TextPath> {
+    let mut out = Vec::new();
+    for k in 0..path.steps.len() {
+        if let Step::Details(i) = path.steps[k] {
+            let direct_summary = i == 0 && k + 1 == path.steps.len();
+            if !direct_summary {
+                out.push(TextPath {
+                    block: path.block,
+                    steps: path.steps[..k].to_vec(),
+                    cell: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Finds the top-level block index and display label matching `anchor`
+/// (heading slug with Electron's deduplication, or an explicit `<a id="...">`).
+pub fn find_heading_block(doc: &Document, anchor: &str) -> Option<(usize, String)> {
+    find_anchor_path(doc, anchor).map(|(p, label)| (p.block, label))
+}
+
+fn read_note_title(path: &Path) -> Option<String> {
+    let mut buf = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(16 * 1024).read_to_end(&mut buf))
+        .ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let doc = Document::open(&text);
+    for entry in &doc.blocks {
+        match &entry.block {
+            Block::Raw {
+                kind: RawKind::FrontMatter,
+                ..
+            } => continue,
+            Block::Heading {
+                level: 1,
+                content,
+            } => {
+                let label = heading_text(content).split_whitespace().collect::<Vec<_>>().join(" ");
+                if !label.is_empty() {
+                    return Some(label);
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct HoveredLink {
+    pub path: TextPath,
+    pub range: Range<usize>,
+    pub dest: String,
+    pub title: String,
+    pub anchor_bounds: Bounds<Pixels>,
+}
+
+#[derive(Clone)]
+struct TipData {
+    title: Option<String>,
+    target: String,
+    hint: String,
+    danger: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct LinkHoverState {
+    hovered: Option<HoveredLink>,
+    visible: bool,
+    rest_from: Option<Point<Pixels>>,
+    dismissed_key: Option<(TextPath, Range<usize>)>,
+    pending: Option<Task<()>>,
+    tip: Option<TipData>,
+    last_origin: Rc<Cell<Option<Point<Pixels>>>>,
+    _keystroke_sub: Option<Subscription>,
+}
+
+impl LinkHoverState {
+    pub(crate) fn is_pointer_active(&self) -> bool {
+        self.hovered.is_some() || self.visible || self.pending.is_some()
+    }
+
+    pub(crate) fn new(cx: &mut Context<Editor>) -> Self {
+        let sub = cx.observe_keystrokes(|e, _, _, cx| {
+            e.dismiss_link_tooltip(true, cx);
+        });
+        Self {
+            _keystroke_sub: Some(sub),
+            ..Default::default()
+        }
+    }
+}
+
+pub(crate) fn dispatch_editor_pointer_move(
+    ed: &gpui::Entity<Editor>,
+    ev: &MouseMoveEvent,
+    over: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let needs_update = {
+        let e = ed.read(cx);
+        let in_preview_card = e.preview_bounds(cx).is_some_and(|b| b.contains(&ev.position));
+        if in_preview_card {
+            e.dragging
+                || e.math_edit.pressed.is_some()
+                || e.backlinks.has_close_timer()
+                || e.prose_peek.has_pending()
+                || e.note_peek().is_some_and(|pk| pk.read(cx).has_leave_timer())
+        } else {
+            e.dragging
+                || e.math_edit.pressed.is_some()
+                || e.link_hover.is_pointer_active()
+                || e.is_preview_visible(cx)
+                || e.prose_peek.hovered.is_some()
+                || e.backlinks.is_pointer_active()
+                || (over
+                    && ev.pressed_button.is_none()
+                    && (e.link_at_point(ev.position).is_some()
+                        || e.backlinks
+                            .badge_hits
+                            .borrow()
+                            .values()
+                            .any(|b| b.contains(&ev.position))))
+        }
+    };
+    if needs_update {
+        ed.update(cx, |e, cx| {
+            e.drag_move(ev, cx);
+            e.on_link_pointer_move(ev, over, cx);
+            e.on_backlinks_pointer_move(
+                ev.position,
+                ev.modifiers.control || ev.modifiers.platform,
+                ev.pressed_button.is_some(),
+                window,
+                cx,
+            );
+        });
+    }
+}
+
+impl Editor {
+    pub(crate) fn needs_post_paint(&self, window: &Window) -> bool {
+        self.painted_doc_rev != self.doc_rev
+            || (!self.bubble.is_shown() && self.bubble.focus.is_focused(window))
+            || self.sel().is_some()
+            || self.bubble.anchor.is_some()
+            || self.bubble.is_shown()
+            || self.has_pending_heading()
+            || self.heading_refine.is_some()
+            || self.outline_target.is_some()
+            || self.spy_needs_update()
+            || self.find.as_ref().is_some_and(|f| f.reveal.is_some())
+            || self.zoom_pin.is_some()
+            || self.reveal > 0
+    }
+
+    /// The link under the pointer (its tooltip, the link preview).
+    pub(crate) fn link_at_point(&self, pos: Point<Pixels>) -> Option<HoveredLink> {
+        for (path, (bounds, lay)) in self.painted_for(pos).filter(|(_, (b, _))| b.contains(&pos)) {
+            if let Some((range, meta, local_rect)) = lay.link_at(pos - bounds.origin) {
+                return Some(HoveredLink {
+                    path: path.clone(),
+                    range,
+                    dest: meta.dest.clone(),
+                    title: meta.title.clone(),
+                    anchor_bounds: Bounds::new(bounds.origin + local_rect.origin, local_rect.size),
+                });
+            }
+        }
+        None
+    }
+
+    fn build_tip_data(&self, hit: &HoveredLink) -> TipData {
+        match resolve_link(&self.file, &hit.dest) {
+            ResolvedLink::Web(url) => TipData {
+                title: (!hit.title.is_empty()).then(|| hit.title.clone()),
+                target: url,
+                hint: t("Ctrl+点击 在浏览器中打开").to_string(),
+                danger: false,
+            },
+            ResolvedLink::Heading { anchor } => {
+                if let Some(entry) = self.footnotes.entry_by_anchor(&anchor) {
+                    TipData {
+                        title: Some(tf!("脚注 [{}]", entry.num)),
+                        target: format!("[^{}]", entry.label),
+                        hint: t("点击跳转到脚注").to_string(),
+                        danger: false,
+                    }
+                } else {
+                    match find_heading_block(&self.doc, &anchor) {
+                        Some((_, heading)) => TipData {
+                            title: Some(heading),
+                            target: format!("#{anchor}"),
+                            hint: t("Ctrl+点击 跳转到标题").to_string(),
+                            danger: false,
+                        },
+                        None => TipData {
+                            title: Some(t("没有找到锚点").to_string()),
+                            target: format!("#{anchor}"),
+                            hint: t("当前笔记中无此标题").to_string(),
+                            danger: true,
+                        },
+                    }
+                }
+            }
+            ResolvedLink::Note {
+                path,
+                display,
+                anchor,
+            } => {
+                let base_title = read_note_title(&path)
+                    .unwrap_or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+                let title = match &anchor {
+                    Some(a) => format!("{base_title} › #{a}"),
+                    None => base_title,
+                };
+                TipData {
+                    title: Some(title),
+                    target: display,
+                    hint: t("Ctrl+点击 在新标签页打开").to_string(),
+                    danger: false,
+                }
+            }
+            ResolvedLink::MissingNote { display, .. } => TipData {
+                title: Some(t("链接的笔记不存在").to_string()),
+                target: display,
+                hint: t("目标文件不存在").to_string(),
+                danger: true,
+            },
+            ResolvedLink::Folder { path, display } => TipData {
+                title: path.file_name().map(|n| n.to_string_lossy().into_owned()),
+                target: display,
+                hint: t("Ctrl+点击 打开目录页").to_string(),
+                danger: false,
+            },
+            ResolvedLink::LocalFile { path, display } => TipData {
+                title: (!hit.title.is_empty())
+                    .then(|| hit.title.clone())
+                    .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned())),
+                target: display,
+                hint: t("Ctrl+点击 用系统默认程序打开").to_string(),
+                danger: false,
+            },
+            ResolvedLink::MissingLocalFile { display, .. } => TipData {
+                title: Some(t("链接的文件不存在").to_string()),
+                target: display,
+                hint: t("目标文件不存在").to_string(),
+                danger: true,
+            },
+            ResolvedLink::BlockedExecutable { display, .. } => TipData {
+                title: Some(t("已阻止启动此文件").to_string()),
+                target: display,
+                hint: t("不从笔记启动程序、脚本或快捷方式；请在文件夹中自行打开。").to_string(),
+                danger: true,
+            },
+            ResolvedLink::Unsupported(target) => TipData {
+                title: (!hit.title.is_empty()).then(|| hit.title.clone()),
+                target: if target.is_empty() { hit.dest.clone() } else { target },
+                hint: t("此文件类型暂不直接启动，请在文件夹中打开。").to_string(),
+                danger: true,
+            },
+        }
+    }
+
+    fn arm_link_tooltip(&mut self, hit: HoveredLink, pos: Point<Pixels>, ctrl: bool, cx: &mut Context<Self>) {
+        let delay = if ctrl { CTRL_DELAY } else { DEFAULT_DELAY };
+        self.link_hover.hovered = Some(hit.clone());
+        self.link_hover.rest_from = Some(pos);
+        self.link_hover.pending = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |ed, cx| {
+                let Some(cur) = ed.link_hover.hovered.as_ref() else {
+                    return;
+                };
+                if cur.path != hit.path || cur.range != hit.range {
+                    return;
+                }
+                ed.link_hover.pending = None;
+                ed.link_hover.tip = Some(ed.build_tip_data(cur));
+                ed.link_hover.visible = true;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(crate) fn on_link_pointer_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        over_editor: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.on_preview_pointer_move(ev, over_editor, cx) {
+            return;
+        }
+        if !over_editor {
+            self.dismiss_link_tooltip(false, cx);
+            return;
+        }
+        let preview_mode = crate::settings::current().link_preview;
+        if matches!(preview_mode, crate::settings::LinkPreviewMode::Off)
+            || self.dragging
+            || ev.pressed_button.is_some()
+            || self.ctx_menu.is_some()
+            || self.modal_dialog.is_some()
+            || self.link_box.is_some()
+            || self.find_bar_bounds().is_some_and(|b| b.contains(&ev.position))
+            || !self.list.viewport_bounds().contains(&ev.position)
+        {
+            self.link_hover.dismissed_key = None;
+            self.dismiss_link_tooltip(false, cx);
+            return;
+        }
+
+        let ctrl = ev.modifiers.control || ev.modifiers.platform;
+        if matches!(preview_mode, crate::settings::LinkPreviewMode::Ctrl) && !ctrl {
+            self.link_hover.dismissed_key = None;
+            self.dismiss_link_tooltip(false, cx);
+            return;
+        }
+
+        let Some(hit) = self.link_at_point(ev.position) else {
+            self.link_hover.dismissed_key = None;
+            self.dismiss_link_tooltip(false, cx);
+            return;
+        };
+
+        let key = (hit.path.clone(), hit.range.clone());
+        if self.link_hover.dismissed_key.as_ref() == Some(&key) {
+            return;
+        }
+
+        let same_link = self
+            .link_hover
+            .hovered
+            .as_ref()
+            .is_some_and(|h| h.path == hit.path && h.range == hit.range);
+        if same_link {
+            if self.link_hover.visible {
+                return;
+            }
+            if self.link_hover.pending.is_some()
+                && self.link_hover.rest_from.is_some_and(|from| {
+                    let dx = f32::from(ev.position.x - from.x);
+                    let dy = f32::from(ev.position.y - from.y);
+                    dx.hypot(dy) <= REST_SLOP
+                })
+            {
+                return;
+            }
+        } else if self.link_hover.visible {
+            self.link_hover.visible = false;
+            self.link_hover.tip = None;
+            self.link_hover.last_origin.set(None);
+            cx.notify();
+        }
+
+        self.arm_link_tooltip(hit, ev.position, ctrl, cx);
+    }
+
+    pub(crate) fn on_link_modifiers_changed(
+        &mut self,
+        ev: &ModifiersChangedEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_preview_modifiers_changed(ev, cx);
+        self.on_backlinks_peek_modifiers(ev, cx);
+        let preview_mode = crate::settings::current().link_preview;
+        if matches!(preview_mode, crate::settings::LinkPreviewMode::Off) {
+            return;
+        }
+        if !(ev.modifiers.control || ev.modifiers.platform) {
+            if matches!(preview_mode, crate::settings::LinkPreviewMode::Ctrl) {
+                self.dismiss_link_tooltip(false, cx);
+            }
+            return;
+        }
+        if self.link_hover.visible || self.link_hover.pending.is_none() {
+            return;
+        }
+        if let (Some(hit), Some(pos)) = (self.link_hover.hovered.clone(), self.link_hover.rest_from) {
+            self.arm_link_tooltip(hit, pos, true, cx);
+        }
+    }
+
+    pub(crate) fn dismiss_link_tooltip(&mut self, remember_dismissed: bool, cx: &mut Context<Self>) {
+        if remember_dismissed {
+            if let Some(hit) = &self.link_hover.hovered {
+                self.link_hover.dismissed_key = Some((hit.path.clone(), hit.range.clone()));
+            }
+        }
+        self.link_hover.pending = None;
+        if !remember_dismissed {
+            self.link_hover.hovered = None;
+            self.link_hover.rest_from = None;
+        }
+        if self.link_hover.visible {
+            self.link_hover.visible = false;
+            self.link_hover.tip = None;
+            self.link_hover.last_origin.set(None);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn render_link_tooltip(
+        &self,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.link_hover.visible {
+            return None;
+        }
+        let hit = self.link_hover.hovered.as_ref()?;
+        let tip = self.link_hover.tip.as_ref()?;
+        let tip_size = tooltip::estimate_tip_size(
+            tip.title.as_deref(),
+            &tip.target,
+            &tip.hint,
+            window,
+            cx,
+        );
+        let origin = tooltip::place_tooltip(hit.anchor_bounds, tip_size, window.viewport_size());
+        self.link_hover.last_origin.set(Some(origin));
+        let content = tooltip::link_tip_content(
+            tip.title.as_deref(),
+            &tip.target,
+            &tip.hint,
+            tip.danger,
+            cx,
+        );
+        Some(tooltip::render_floating(origin, content, cx))
+    }
+
+    pub(crate) fn open_link(&mut self, dest: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_link_tooltip(true, cx);
+        let resolved = resolve_link(&self.file, dest);
+        self.open_resolved_link(resolved, window, cx);
+    }
+
+    pub(crate) fn open_resolved_link(&mut self, resolved: ResolvedLink, window: &mut Window, cx: &mut Context<Self>) {
+        match resolved {
+            ResolvedLink::Web(url) => self.confirm_external_link(url, window, cx),
+            ResolvedLink::Heading { anchor } => self.scroll_to_heading(&anchor, window, cx),
+            ResolvedLink::Note {
+                path,
+                display,
+                anchor,
+            } => {
+                if is_script_mode() {
+                    crate::log(&format!("opened note {display}"));
+                }
+                self.emit_event(crate::editor::EditorEvent::OpenNote { path, anchor }, cx);
+            }
+            ResolvedLink::MissingNote { display, .. } => {
+                if is_script_mode() {
+                    crate::log(&format!("opened missing-note {display}"));
+                }
+                let msg = tf!("链接的笔记不存在：{display}", display => display);
+                self.status = msg.clone();
+                self.show_toast(msg, cx);
+                cx.notify();
+            }
+            ResolvedLink::Folder { path, display } => {
+                if is_script_mode() {
+                    crate::log(&format!("opened folder {display}"));
+                }
+                if let Some(shell) = self.ai_marks.shell.clone() {
+                    window.defer(cx, move |window, cx| {
+                        let _ = shell.update(cx, |s, cx| s.open_folder_page(path, false, window, cx));
+                    });
+                }
+            }
+            ResolvedLink::LocalFile { path, display } => {
+                if let Err(err) = open_local_file(&path) {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(display);
+                    let msg = tf!("无法打开 {name}：{err}", name => name, err => err);
+                    self.status = msg.clone();
+                    self.show_toast(msg, cx);
+                }
+                cx.notify();
+            }
+            ResolvedLink::MissingLocalFile { display, .. } => {
+                if is_script_mode() {
+                    crate::log(&format!("opened missing-local {display}"));
+                }
+                let msg = tf!("链接的文件不存在：{display}", display => display);
+                self.status = msg.clone();
+                self.show_toast(msg, cx);
+                cx.notify();
+            }
+            ResolvedLink::BlockedExecutable { display, .. } => {
+                if is_script_mode() {
+                    crate::log(&format!("blocked executable {display}"));
+                }
+                let msg = t("不从笔记启动程序、脚本或快捷方式；请在文件夹中自行打开。");
+                self.status = msg.to_string();
+                self.show_toast(msg, cx);
+                cx.notify();
+            }
+            ResolvedLink::Unsupported(target) => {
+                if is_script_mode() {
+                    crate::log(&format!("opened unsupported {target}"));
+                }
+                let msg = unsupported_link_message(&target);
+                self.status = msg.to_string();
+                self.show_toast(msg, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn confirm_external_link(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_link_box(false, window, cx);
+        self.close_ctx_menu(false, window, cx);
+        let dlg = external_link_dialog(url, cx.weak_entity());
+        self.open_dialog(dlg, window, cx);
+    }
+
+    pub(crate) fn scroll_to_heading(
+        &mut self,
+        anchor: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scroll_to_heading_internal(anchor, true, window, cx);
+    }
+
+    pub(crate) fn scroll_to_heading_internal(
+        &mut self,
+        anchor: &str,
+        record_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = record_history.then(|| self.nav_anchor(None));
+        if let Some(ref_path) = self.footnotes.ref_target_by_anchor(anchor).cloned() {
+            if is_script_mode() {
+                crate::log(&format!("opened footnote-backref #{anchor} block={}", ref_path.block));
+            }
+            self.scroll_to_outline_path(&ref_path, window, cx);
+            return;
+        }
+        if let Some(entry) = self.footnotes.entry_by_anchor(anchor).cloned() {
+            if is_script_mode() {
+                crate::log(&format!("opened footnote #{anchor} num={}", entry.num));
+            }
+            if !self.modes.is_read() {
+                self.scroll_to_outline_path(&marklore_core::edit::TextPath::top(entry.def_block), window, cx);
+                return;
+            }
+            let view = self.list.viewport_bounds();
+            if view.size.height <= px(0.0) {
+                self.set_pending_heading(anchor.to_string());
+                window.refresh();
+                return;
+            }
+            if let Some(b) = self.footnote_bounds.borrow().get(&entry.num).copied() {
+                let delta = f32::from(b.origin.y - view.origin.y) - 32.0;
+                if delta.abs() > 1.0 {
+                    self.smooth_scroll.clone().scroll_by(delta, window, cx);
+                }
+                return;
+            }
+            if let Some(last_ix) = (0..self.doc.blocks.len()).rev().find(|&j| !self.folded_away(j)) {
+                self.list.scroll_to_reveal_item(last_ix);
+                self.set_pending_heading(anchor.to_string());
+                window.refresh();
+            }
+            return;
+        }
+        if self.modes.is_source() {
+            if let Some((line, col)) = marklore_core::backlinks::parse_line_col_anchor(anchor) {
+                if self.jump_source_to_line_col(line, col, window, cx) {
+                    if is_script_mode() {
+                        crate::log(&format!("opened heading #{anchor} source"));
+                    }
+                    if let Some(orig) = origin {
+                        let dest = self.nav_anchor(Some(anchor.to_string()));
+                        self.emit_event(crate::editor::EditorEvent::HeadingJump { origin: orig, dest }, cx);
+                    }
+                }
+                return;
+            }
+            if self.modes.source_pending() {
+                self.commit_pending_source(cx);
+            }
+            if let Some((path, _)) = find_anchor_path(&self.doc, anchor)
+                && self.jump_in_diff_source(path.block, window, cx)
+            {
+                if is_script_mode() {
+                    crate::log(&format!("opened heading #{anchor} block={} source", path.block));
+                }
+                if let Some(orig) = origin {
+                    let dest = self.nav_anchor(Some(anchor.to_string()));
+                    self.emit_event(crate::editor::EditorEvent::HeadingJump { origin: orig, dest }, cx);
+                }
+                return;
+            }
+        }
+        let mut unfolded = false;
+        let mut target_path: Option<TextPath> = None;
+        let target_ix = if let Some((line, col)) = marklore_core::backlinks::parse_line_col_anchor(anchor) {
+            let src = self.doc.save();
+            let hit = marklore_core::backlinks::line_col_target(&self.doc, &src, line, col);
+            if let Some((ix, ordinal)) = hit {
+                self.put_caret_on_link(ix, ordinal);
+                let path = if self.caret.path.block == ix {
+                    self.caret.path.clone()
+                } else {
+                    TextPath::top(ix)
+                };
+                unfolded = self.reveal_path_for_navigation(&path);
+                if !path.steps.is_empty() {
+                    target_path = Some(path);
+                }
+            }
+            hit.map(|(ix, _)| ix)
+        } else if self.is_index_view() {
+            if let Some((path, _)) = find_anchor_path(&self.doc, anchor) {
+                let block_ix = path.block;
+                unfolded = self.reveal_path_for_navigation(&path);
+                if !path.steps.is_empty() {
+                    target_path = Some(path);
+                }
+                self.block_to_list_item(block_ix)
+            } else {
+                None
+            }
+        } else if let Some((path, _)) = find_anchor_path(&self.doc, anchor) {
+            let ix = path.block;
+            unfolded = self.reveal_path_for_navigation(&path);
+            if !path.steps.is_empty() {
+                target_path = Some(path);
+            }
+            Some(ix)
+        } else {
+            None
+        };
+        let Some(ix) = target_ix else {
+            if is_script_mode() {
+                crate::log(&format!("opened missing-heading #{anchor}"));
+            }
+            let msg = tf!("没有找到锚点：{anchor}", anchor => anchor);
+            self.status = msg.clone();
+            self.show_toast(msg, cx);
+            cx.notify();
+            return;
+        };
+        if is_script_mode() {
+            crate::log(&format!("opened heading #{anchor} block={ix}"));
+        }
+        let view = self.list.viewport_bounds();
+        if view.size.height <= px(0.0) {
+            self.set_pending_heading(anchor.to_string());
+            if let Some(orig) = origin {
+                let dest = crate::history::NavAnchor {
+                    block: ix,
+                    offset_y: 0.0,
+                    caret_path: Some(self.caret.path.clone()),
+                    caret_at: self.caret.at,
+                    target_id: Some(anchor.to_string()),
+                };
+                self.emit_event(crate::editor::EditorEvent::HeadingJump { origin: orig, dest }, cx);
+            }
+            window.refresh();
+            return;
+        }
+        let refine_path = target_path.clone().unwrap_or_else(|| TextPath::top(ix));
+        if unfolded || (target_path.is_some() && self.painted.get(&refine_path).is_none()) {
+            self.smooth_scroll.cancel();
+            self.heading_refine = Some((refine_path, 4));
+            if self.list.bounds_for_item(ix).is_none() {
+                self.list.scroll_to(gpui::ListOffset {
+                    item_ix: ix,
+                    offset_in_item: px(0.0),
+                });
+            }
+            cx.notify();
+            window.refresh();
+        } else {
+            let inset = self.block_jump_inset();
+            let item_inset = if ix == 0 { self.note_top_inset } else { px(0.0) };
+            let delta = if let Some(tp) = target_path.as_ref()
+                && let Some((pb, _)) = self.painted.get(tp)
+            {
+                self.heading_refine = None;
+                f32::from(pb.top() - view.top() - inset)
+            } else if let Some(b) = self.list.bounds_for_item(ix) {
+                self.heading_refine = None;
+                f32::from(b.top() + item_inset - view.top() - inset)
+            } else {
+                let (est_offset, est_content, _) = crate::scrollbar::estimated_metrics(&self.list);
+                let n = if self.is_index_view() {
+                    self.index_view
+                        .as_ref()
+                        .map_or(1, |iv| iv.slots.len())
+                        .max(1)
+                } else {
+                    self.doc.blocks.len().max(1)
+                } as f32;
+                let est_y = f32::from(est_content) * (ix as f32 / n);
+                self.heading_refine = Some((refine_path, 3));
+                est_y - f32::from(est_offset + inset)
+            };
+            if delta.abs() > 1.0 {
+                self.smooth_scroll.clone().scroll_by(delta, window, cx);
+            }
+        }
+        if let Some(orig) = origin {
+            let dest = crate::history::NavAnchor {
+                block: ix,
+                offset_y: 0.0,
+                caret_path: Some(self.caret.path.clone()),
+                caret_at: self.caret.at,
+                target_id: Some(anchor.to_string()),
+            };
+            self.emit_event(crate::editor::EditorEvent::HeadingJump { origin: orig, dest }, cx);
+        }
+    }
+
+    pub(crate) fn step_pending_heading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.list.viewport_bounds();
+        if view.size.height <= px(0.0) {
+            return;
+        }
+        if let Some(anchor) = self.take_pending_heading() {
+            self.scroll_to_heading_internal(&anchor, false, window, cx);
+            return;
+        }
+        if let Some((tp, tries)) = self.heading_refine.clone() {
+            if self.smooth_scroll.is_animating() {
+                return;
+            }
+            let painted_y = (!tp.steps.is_empty())
+                .then(|| self.painted.get(&tp).map(|(b, _)| b.top()))
+                .flatten();
+            if let Some(y) = painted_y {
+                let delta = f32::from(y - view.top() - self.block_jump_inset());
+                self.heading_refine = None;
+                if delta.abs() > 4.0 {
+                    self.smooth_scroll.clone().scroll_by(delta, window, cx);
+                }
+            } else if (tp.steps.is_empty() || self.doc.flat(&tp).is_none() || tries <= 1)
+                && let Some(b) = self.list.bounds_for_item(tp.block)
+            {
+                let item_inset = if tp.block == 0 && tp.steps.is_empty() {
+                    self.note_top_inset
+                } else {
+                    px(0.0)
+                };
+                let delta = f32::from(b.top() + item_inset - view.top() - self.block_jump_inset());
+                self.heading_refine = None;
+                if delta.abs() > 4.0 {
+                    self.smooth_scroll.clone().scroll_by(delta, window, cx);
+                }
+            } else if tries > 0 {
+                let block = tp.block;
+                self.heading_refine = Some((tp, tries - 1));
+                if self.list.bounds_for_item(block).is_none() {
+                    self.list.scroll_to(gpui::ListOffset {
+                        item_ix: block,
+                        offset_in_item: px(0.0),
+                    });
+                }
+                window.request_animation_frame();
+            } else {
+                self.heading_refine = None;
+            }
+        }
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub fn tooltip_debug_state(&self) -> String {
+        if !self.link_hover.visible {
+            return "hidden".to_string();
+        }
+        let target = self
+            .link_hover
+            .tip
+            .as_ref()
+            .map(|t| t.target.as_str())
+            .unwrap_or("");
+        let title = self
+            .link_hover
+            .tip
+            .as_ref()
+            .and_then(|t| t.title.as_deref())
+            .unwrap_or("");
+        let origin = self
+            .link_hover
+            .last_origin
+            .get()
+            .map(|p| format!("{:.0},{:.0}", f32::from(p.x), f32::from(p.y)))
+            .unwrap_or_else(|| "none".into());
+        format!("visible origin={origin} title={title:?} target={target:?}")
+    }
+}
+
+/// External link confirmation spec matching Electron's `desktop/links.mjs`:
+/// message `"在系统浏览器打开外部链接？"`, detail `url`, buttons `["取消", "打开"]`,
+/// defaultId `0` (`取消`), cancelId `0` (`取消`).
+pub fn external_link_dialog_spec(url: &str) -> (&'static str, String, [&'static str; 2], usize, usize) {
+    (t("在系统浏览器打开外部链接？"), url.to_string(), [t("取消"), t("打开")], 0, 0)
+}
+
+pub fn external_link_dialog(
+    url: String,
+    editor: gpui::WeakEntity<Editor>,
+) -> crate::dialog::ModalDialog {
+    let (title, message, labels, default_ix, cancel_ix) = external_link_dialog_spec(&url);
+    let cancel_ed = editor.clone();
+    let open_ed = editor;
+    let open_url = url;
+    crate::dialog::ModalDialog {
+        title: title.into(),
+        message: message.into(),
+        buttons: vec![
+            crate::dialog::DialogButton {
+                id: "dialog-cancel".into(),
+                label: labels[0].into(),
+                tone: crate::dialog::ButtonTone::Secondary,
+                on_press: Rc::new(move |window, cx| {
+                    if let Some(ed) = cancel_ed.upgrade() {
+                        ed.update(cx, |e, cx| e.close_dialog(window, cx));
+                    }
+                }),
+            },
+            crate::dialog::DialogButton {
+                id: "dialog-open".into(),
+                label: labels[1].into(),
+                tone: crate::dialog::ButtonTone::Primary,
+                on_press: Rc::new(move |window, cx| {
+                    if let Some(ed) = open_ed.upgrade() {
+                        ed.update(cx, |e, cx| e.close_dialog(window, cx));
+                    }
+                    open_web_url(&open_url, cx);
+                }),
+            },
+        ],
+        default_ix,
+        cancel_ix,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_web_heading_and_unsupported_links() {
+        let base = Path::new("/tmp/notes/main.md");
+        assert_eq!(
+            resolve_link(base, "https://example.com/docs"),
+            ResolvedLink::Web("https://example.com/docs".into())
+        );
+        assert_eq!(
+            resolve_link(base, "HTTP://example.com"),
+            ResolvedLink::Web("HTTP://example.com".into())
+        );
+        assert_eq!(
+            resolve_link(base, "#my-heading"),
+            ResolvedLink::Heading {
+                anchor: "my-heading".into()
+            }
+        );
+        assert_eq!(
+            resolve_link(base, "#%E4%B8%AD%E6%96%87%20%E6%A0%87%E9%A2%98"),
+            ResolvedLink::Heading {
+                anchor: "中文 标题".into()
+            }
+        );
+        assert!(matches!(
+            resolve_link(base, "mailto:user@example.com"),
+            ResolvedLink::Unsupported(_)
+        ));
+        assert!(matches!(
+            resolve_link(base, "javascript:alert(1)"),
+            ResolvedLink::Unsupported(_)
+        ));
+        assert!(matches!(
+            resolve_link(base, "\\\\server\\share\\note.md"),
+            ResolvedLink::Unsupported(_)
+        ));
+    }
+
+    #[test]
+    fn resolves_relative_encoded_and_missing_notes() {
+        let dir = std::env::temp_dir().join(format!("marklore-links-test-{}", std::process::id()));
+        let sub = dir.join("sub dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let main_note = dir.join("main.md");
+        let target_note = sub.join("other note.md");
+        std::fs::write(&main_note, "# Main\n").unwrap();
+        std::fs::write(&target_note, "# Other\n").unwrap();
+
+        match resolve_link(&main_note, "sub%20dir/other%20note.md#deep%20sec") {
+            ResolvedLink::Note {
+                path,
+                display,
+                anchor,
+            } => {
+                assert_eq!(path, target_note);
+                assert_eq!(display, "sub dir/other note.md#deep sec");
+                assert_eq!(anchor.as_deref(), Some("deep sec"));
+            }
+            other => panic!("expected Note, got {other:?}"),
+        }
+
+        match resolve_link(&target_note, "../main.md") {
+            ResolvedLink::Note { path, anchor, .. } => {
+                assert_eq!(path, main_note);
+                assert_eq!(anchor, None);
+            }
+            other => panic!("expected parent Note, got {other:?}"),
+        }
+
+        match resolve_link(&main_note, "missing%20note.md#sec") {
+            ResolvedLink::MissingNote {
+                path,
+                display,
+                anchor,
+            } => {
+                assert_eq!(path, dir.join("missing note.md"));
+                assert_eq!(display, "missing note.md#sec");
+                assert_eq!(anchor.as_deref(), Some("sec"));
+            }
+            other => panic!("expected MissingNote, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heading_slugs_match_electron_deduplication_and_anchors() {
+        let src = "# A\n\n## A-1\n\n### A\n\n<a id=\"custom-id\"></a>\n\n## 中文 标题!\n";
+        let doc = Document::open(src);
+        assert_eq!(find_heading_block(&doc, "a"), Some((0, "A".into())));
+        assert_eq!(find_heading_block(&doc, "a-1"), Some((1, "A-1".into())));
+        assert_eq!(find_heading_block(&doc, "a-2"), Some((2, "A".into())));
+        assert_eq!(find_heading_block(&doc, "custom-id"), Some((3, "#custom-id".into())));
+        assert_eq!(find_heading_block(&doc, "中文-标题"), Some((4, "中文 标题!".into())));
+        assert_eq!(find_heading_block(&doc, "absent"), None);
+    }
+
+    /// Following `note.md#slug` lands on the heading the outline, link picker
+    /// and export gave that slug (`marklore_core::slug::SLUG_CASES`).
+    #[test]
+    fn links_resolve_the_shared_heading_slugs() {
+        use marklore_core::slug::SLUG_CASES;
+        let src: String = SLUG_CASES.iter().map(|(h, _)| format!("## {h}\n\n")).collect();
+        let doc = Document::open(&src);
+        let heads: Vec<usize> = (0..doc.blocks.len())
+            .filter(|&ix| matches!(doc.blocks[ix].block, Block::Heading { .. }))
+            .collect();
+        for (k, (_, slug)) in SLUG_CASES.iter().enumerate() {
+            let (p, _) = find_anchor_path(&doc, slug).unwrap_or_else(|| panic!("{slug}"));
+            assert_eq!(p.block, heads[k], "{slug}");
+        }
+    }
+
+    /// Electron's link picker named a heading by the slug of its Markdown
+    /// line: those links still land, on the heading the picker meant.
+    #[test]
+    fn links_from_the_markdown_line_of_a_heading_resolve() {
+        let src = "## A**Σ**\n\n## Tom &amp; Jerry\n\n## snake __bold__\n\n## See [Foo](bar.md)\n\n## Claim[^1]\n\n[^1]: x\n";
+        let doc = Document::open(src);
+        for (anchor, block) in
+            [("aσ", 0), ("tom-amp-jerry", 1), ("snake-__bold__", 2), ("see-foobarmd", 3), ("claim1", 4)]
+        {
+            let (p, _) = find_anchor_path(&doc, anchor).unwrap_or_else(|| panic!("{anchor}"));
+            assert_eq!(TextPath::top(block), p, "{anchor}");
+        }
+        // The picker numbered repeats over the lines it read as headings: not
+        // those in list items or quotes, but those in folds.
+        let src = "## [A](x.md)\n\n- ## [A](x.md)\n\n## [A](x.md)\n\n<details>\n<summary>S</summary>\n\n## [A](x.md)\n\n</details>\n\n\
+                   - item\n\n  ## [A](x.md)\n\n> ## [A](x.md)\n\n## [A](x.md)\n";
+        let doc = Document::open(src);
+        let at = |block, steps| TextPath { block, steps, cell: None };
+        for (anchor, want) in [
+            ("axmd", at(0, vec![])),
+            ("axmd-1", at(2, vec![])),
+            ("axmd-2", at(3, vec![Step::Details(1)])),
+            ("axmd-3", at(4, vec![Step::List(0, 1)])),
+            ("axmd-4", at(6, vec![])),
+            // The rendered form still comes first.
+            ("a-1", at(1, vec![Step::List(0, 0)])),
+        ] {
+            let (p, _) = find_anchor_path(&doc, anchor).unwrap_or_else(|| panic!("{anchor}"));
+            assert_eq!(want, p, "{anchor}");
+        }
+        assert!(find_anchor_path(&doc, "axmd-5").is_none());
+        // Rendered slug precedence over raw-line compatibility: `[A](x-1)` has raw slug `ax-1`,
+        // while the second `## AX` has rendered slug `ax-1`.
+        let prec = Document::open("## [A](x-1)\n\n## AX\n\n## AX\n");
+        let (p, label) = find_anchor_path(&prec, "ax-1").unwrap();
+        assert_eq!(p, TextPath::top(2));
+        assert_eq!(label, "AX");
+    }
+
+    #[test]
+    fn conflicting_compatibility_heading_forms_are_ambiguous() {
+        // Legacy Rust slugger gives `## ΟΔΟΣ` -> `οδοσ`, while raw-line slugger gives `## ΟΔΟ**Σ**` -> `οδοσ`.
+        let doc = Document::open("## ΟΔΟΣ\n\n## ΟΔΟ**Σ**\n");
+        assert_eq!(find_anchor_path(&doc, "οδοσ"), None);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn standalone_link_check_handles_incomplete_angle_destination() {
+        use marklore_core::backlinks::LinkStatus;
+
+        gpui::TestAppContext::single().update(|cx| {
+            let ed = crate::editor::state_tests::test_editor(
+                PathBuf::new(),
+                "[jump](#missing)\n\n[x](<)\n",
+                cx,
+            );
+            ed.update(cx, |e, cx| {
+                e.sync_backlinks_if_needed(cx);
+                assert_eq!(
+                    e.backlinks.broken_links.get("#missing"),
+                    Some(&LinkStatus::MissingAnchor),
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn indexed_list_heading_uses_its_source_line() {
+        let doc = Document::open("- item\n\n    ## Other\n\n  ## [Target](x.md)\n");
+        let (text, ranges) = doc.save_with_ranges();
+        // The opening parse's heading spans are reused without reparsing the list.
+        assert!(matches!(
+            doc.block_heading_spans(0, &text[ranges[0].clone()]),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let (path, label) = find_anchor_path(&doc, "targetxmd").unwrap();
+        assert_eq!(path, TextPath { block: 0, steps: vec![Step::List(0, 2)], cell: None });
+        assert_eq!(label, "Target");
+
+        // After editing the list in place, the fallback still locates the heading accurately.
+        let mut edited = doc.clone();
+        let item_path = TextPath { block: 0, steps: vec![Step::List(0, 0)], cell: None };
+        let mut flat = edited.flat(&item_path).unwrap();
+        flat.insert(flat.text.len(), " edited");
+        edited.set_flat(&item_path, &flat);
+        assert!(edited.slot_heading_spans(0).is_none());
+        let (path, label) = find_anchor_path(&edited, "targetxmd").unwrap();
+        assert_eq!(path, TextPath { block: 0, steps: vec![Step::List(0, 2)], cell: None });
+        assert_eq!(label, "Target");
+
+        // An empty indexed list heading must not snap to `First`.
+        let empty = Document::open("- ## First\n\n  ##\n");
+        let got = raw_line_heading(&empty, "section");
+        assert_ne!(
+            got.as_ref().map(|(p, _)| p),
+            Some(&TextPath { block: 0, steps: vec![Step::List(0, 0)], cell: None }),
+            "empty list heading snapped to First"
+        );
+        assert_eq!(
+            got,
+            Some((TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None }, String::new())),
+        );
+
+        // An unrendered heading inside raw HTML in a list must not snap to `First`.
+        let ghost = Document::open("- ## First\n\n  <div>\n  ## Ghost\n  </div>\n");
+        assert_eq!(raw_line_heading(&ghost, "ghost"), None);
+    }
+
+    #[test]
+    fn explicit_html_anchor_with_quoted_gt_resolves() {
+        let doc = Document::open("# Note\n\n<div title=\"a > b\" id=\"spot\">body</div>\n");
+        let (path, label) = find_anchor_path(&doc, "spot").expect("anchor after quoted > should resolve");
+        assert_eq!(path, TextPath::top(1));
+        assert_eq!(label, "#spot");
+    }
+
+    #[test]
+    fn unquoted_html_anchor_keeps_its_trailing_slash() {
+        let doc = Document::open("Body <a id=spot/></a>");
+        let target = TextPath::top(0);
+        assert_eq!(find_anchor_path(&doc, "spot/"), Some((target.clone(), "#spot/".into())));
+        assert!(find_anchor_path(&doc, "spot").is_none());
+        assert_eq!(marklore_core::ctxanchor::anchor_at_block(&doc, &target).unwrap().id, "spot/");
+    }
+
+    /// Links copied before Marklore's slugs followed Electron's still land.
+    #[test]
+    fn links_with_the_older_rust_slug_resolve() {
+        let src = "## Intro\n\n## 项目\u{feff}概要\n\n## हिंदी\n"; // i18n-ignore: test data
+        let doc = Document::open(src);
+        for (anchor, block) in [("项目概要", 1), ("项目-概要", 1), ("हिंदी", 2)] { // i18n-ignore: test data
+            let (p, _) = find_anchor_path(&doc, anchor).unwrap_or_else(|| panic!("{anchor}"));
+            assert_eq!(TextPath::top(block), p, "{anchor}");
+        }
+    }
+
+    #[test]
+    fn anchor_opening_a_list_item_before_a_formula_resolves() {
+        let src = "- <a id=\"ref-opt\"></a>**Rule.** text\n- <a id=\"ref-sub\"></a>Def iff\n  $$\n  x\n  $$\n  see [it](#ref-opt).\n";
+        let doc = Document::open(src);
+        let (p, _) = find_anchor_path(&doc, "ref-opt").unwrap();
+        assert_eq!((p.block, p.steps), (0, vec![Step::List(0, 0)]));
+        let (p, _) = find_anchor_path(&doc, "ref-sub").unwrap();
+        assert_eq!((p.block, p.steps), (0, vec![Step::List(1, 0)]));
+    }
+
+    #[test]
+    fn nested_anchors_in_details_lists_and_quotes_resolve_with_fold_paths() {
+        let src = concat!(
+            "<details>\n<summary>Folded</summary>\n\n",
+            "<a id=\"^inside\"></a>\n\n",
+            "Inside details body.\n\n",
+            "- List item text ^inlist\n\n",
+            "> Quoted line ^inquote\n",
+            "</details>\n",
+        );
+        let doc = Document::open(src);
+
+        let (inside_path, _) = find_anchor_path(&doc, "^inside").unwrap();
+        assert_eq!(inside_path.block, 0);
+        assert_eq!(inside_path.steps, vec![Step::Details(1)]);
+        assert_eq!(enclosing_details_paths(&inside_path), vec![TextPath::top(0)]);
+
+        let (list_path, _) = find_anchor_path(&doc, "^inlist").unwrap();
+        assert_eq!(list_path.block, 0);
+        assert_eq!(list_path.steps, vec![Step::Details(3), Step::List(0, 0)]);
+        assert_eq!(enclosing_details_paths(&list_path), vec![TextPath::top(0)]);
+
+        let (quote_path, _) = find_anchor_path(&doc, "^inquote").unwrap();
+        assert_eq!(quote_path.block, 0);
+        assert_eq!(quote_path.steps, vec![Step::Details(4), Step::Quote(0)]);
+        assert_eq!(enclosing_details_paths(&quote_path), vec![TextPath::top(0)]);
+
+        // Direct summary does not open its own fold.
+        assert!(enclosing_details_paths(&TextPath {
+            block: 0,
+            steps: vec![Step::Details(0)],
+            cell: None,
+        })
+        .is_empty());
+    }
+
+    #[test]
+    fn external_link_dialog_matches_electron_texts_and_defaults() {
+        let (title, detail, buttons, default_ix, cancel_ix) =
+            external_link_dialog_spec("https://example.com/a?b=1");
+        assert_eq!(title, "在系统浏览器打开外部链接？");
+        assert_eq!(detail, "https://example.com/a?b=1");
+        assert_eq!(buttons, ["取消", "打开"]);
+        assert_eq!(default_ix, 0);
+        assert_eq!(cancel_ix, 0);
+    }
+
+    #[test]
+    fn resolves_local_attachments_and_blocks_executables() {
+        for ext in [
+            "exe", "EXE", "com", "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse",
+            "wsf", "wsh", "msi", "msp", "scr", "cpl", "reg", "lnk", "url", "appref-ms",
+            "application", "scf", "hta", "dll", "pif",
+        ] {
+            assert!(is_blocked_executable(Path::new(&format!("a.{ext}"))), "{ext}");
+        }
+        assert!(!is_blocked_executable(Path::new("doc.pdf")));
+        for ext in [
+            "pdf", "PDF", "docx", "xlsx", "pptx", "png", "jpg", "svg", "mp3", "mp4", "webm",
+            "zip", "json", "html",
+        ] {
+            assert!(is_allowed_local_file(Path::new(&format!("f.{ext}"))), "{ext}");
+        }
+        assert!(!is_allowed_local_file(Path::new("file.xyz")));
+
+        let dir = std::env::temp_dir().join(format!("marklore-local-links-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let main_note = dir.join("main.md");
+        let pdf = dir.join("report.pdf");
+        let exe = dir.join("run.exe");
+        std::fs::write(&main_note, "# Main\n").unwrap();
+        std::fs::write(&pdf, b"%PDF-1.4\n").unwrap();
+        std::fs::write(&exe, b"MZ").unwrap();
+
+        assert_eq!(
+            resolve_link(&main_note, "report.pdf"),
+            ResolvedLink::LocalFile {
+                path: pdf.clone(),
+                display: "report.pdf".into(),
+            }
+        );
+        assert_eq!(
+            resolve_link(&main_note, "absent.png"),
+            ResolvedLink::MissingLocalFile {
+                path: dir.join("absent.png"),
+                display: "absent.png".into(),
+            }
+        );
+        assert_eq!(
+            resolve_link(&main_note, "run.exe"),
+            ResolvedLink::BlockedExecutable {
+                path: exe.clone(),
+                display: "run.exe".into(),
+            }
+        );
+        let sub = dir.join("Sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(
+            resolve_link(&main_note, "Sub/"),
+            ResolvedLink::Folder {
+                path: sub.clone(),
+                display: "Sub/".into(),
+            }
+        );
+        assert_eq!(
+            resolve_link(&main_note, "Sub"),
+            ResolvedLink::Folder {
+                path: sub,
+                display: "Sub".into(),
+            }
+        );
+        assert!(matches!(
+            resolve_link(&main_note, "other.xyz"),
+            ResolvedLink::Unsupported(_)
+        ));
+        assert!(open_local_file(&exe).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsupported_link_messages_match_electron() {
+        assert_eq!(unsupported_link_message(""), "无效链接");
+        assert_eq!(unsupported_link_message("#"), "无效链接");
+        assert_eq!(
+            unsupported_link_message(r"\\server\share\note.md"),
+            "暂不支持网络共享路径，请使用本机磁盘文件"
+        );
+        assert_eq!(
+            unsupported_link_message("//server/share/note.md"),
+            "暂不支持网络共享路径，请使用本机磁盘文件"
+        );
+        assert_eq!(unsupported_link_message("mailto:user@example.com"), "不支持此链接协议");
+        assert_eq!(unsupported_link_message("javascript:alert(1)"), "不支持此链接协议");
+        assert_eq!(
+            unsupported_link_message("archive.xyz"),
+            "此文件类型暂不直接启动，请在文件夹中打开。"
+        );
+    }
+}

@@ -1,0 +1,1001 @@
+//! Export toolbar button, native save dialog (`prompt_for_new_path`), and
+//! background export runner.
+//!
+//! Adapted from:
+//! - Marklore Electron (`src/icons.js`, `src/menus.js`, `src/app.js`, `desktop/export.mjs`, MIT)
+//! - Velotype (`src/editor/export.rs`, Apache-2.0): `prompt_for_new_path` + worker export flow
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{AnyElement, App, Context, MouseButton, Window};
+use marklore_core::export::{ExportError, ExportOptions, ExportResult};
+use marklore_core::i18n::{t, tf};
+
+use crate::export::{
+    LiveNote, export_note_to_file, export_note_to_pdf, export_options_for,
+    pdf_print::find_chromium,
+};
+use crate::icons::{Icon, standard_icon_box};
+use crate::shell::Shell;
+
+#[path = "pdf_save_dialog.rs"]
+pub(super) mod pdf_save_dialog;
+
+#[path = "export_dialog/mod.rs"]
+mod multi_ui;
+
+pub(crate) use multi_ui::{MultiExportDialog, MultiExportSource};
+#[cfg(feature = "shot")]
+pub(crate) use multi_ui::MultiExportFormat;
+
+pub fn bind_keys(cx: &mut App) {
+    multi_ui::bind_keys(cx);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportAction {
+    Pdf,
+    Html,
+}
+
+impl ExportAction {
+    pub(super) fn extension(self) -> &'static str {
+        match self {
+            Self::Pdf => "pdf",
+            Self::Html => "html",
+        }
+    }
+
+    #[cfg_attr(not(any(windows, feature = "shot", test)), allow(dead_code))]
+    pub(crate) fn dialog_title(self) -> &'static str {
+        match self {
+            Self::Pdf => t("导出 PDF"),
+            Self::Html => t("导出独立 HTML"),
+        }
+    }
+
+    pub(super) fn filter_name(self) -> &'static str {
+        match self {
+            Self::Pdf => "PDF",
+            Self::Html => "HTML",
+        }
+    }
+
+    pub(super) fn filter_extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::Pdf => &["pdf"],
+            Self::Html => &["html"],
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn save_request(
+        self,
+        default_dir: &Path,
+        suggested_name: String,
+    ) -> crate::pickers::SaveDialogRequest {
+        crate::pickers::SaveDialogRequest {
+            start_folder: (!default_dir.as_os_str().is_empty())
+                .then(|| crate::appshell::plain_path(default_dir)),
+            suggested_name,
+            filters: vec![crate::pickers::FileFilter {
+                name: self.filter_name(),
+                extensions: self.filter_extensions(),
+            }],
+        }
+    }
+
+    fn write(
+        self,
+        markdown: &str,
+        dest: &Path,
+        options: &ExportOptions,
+        open_paths: &[PathBuf],
+    ) -> Result<ExportResult, ExportError> {
+        match self {
+            Self::Pdf => {
+                let chromium = find_chromium()
+                    .ok_or_else(|| ExportError::new(t("找不到可用的 PDF 导出浏览器")))?;
+                export_note_to_pdf(&chromium, markdown, dest, options, open_paths)
+            }
+            Self::Html => export_note_to_file(markdown, dest, options, open_paths),
+        }
+    }
+}
+
+/// Appends the default extension if omitted (preserving dotted stems such as
+/// `Section 1.2`), rejects mismatched file extensions, and refuses to silently
+/// overwrite an existing file when the extension was appended after the picker.
+pub(super) fn finalize_export_path_ext(path: PathBuf, ext: &str) -> Result<PathBuf, String> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+        return Ok(path);
+    }
+    let wrong_ext = path.extension().is_some_and(|e| {
+        e.to_str()
+            .is_some_and(|s| s.len() >= 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+    });
+    if wrong_ext {
+        return Err(tf!("请选择 .{ext} 导出文件", ext => ext));
+    }
+    let mut os = path.into_os_string();
+    os.push(".");
+    os.push(ext);
+    let appended = PathBuf::from(os);
+    if std::fs::symlink_metadata(&appended).is_ok() {
+        let name = appended
+            .file_name()
+            .unwrap_or(appended.as_os_str())
+            .to_string_lossy();
+        return Err(tf!(
+            "“{name}”已存在，请带上 .{ext} 后缀再选择覆盖",
+            name => name,
+            ext => ext
+        ));
+    }
+    Ok(appended)
+}
+
+pub(super) fn finalize_export_path(
+    path: PathBuf,
+    action: ExportAction,
+) -> Result<PathBuf, String> {
+    finalize_export_path_ext(path, action.extension())
+}
+
+#[cfg(feature = "shot")]
+thread_local! {
+    static SCRIPT_EXPORT_ANSWERS: std::cell::RefCell<std::collections::VecDeque<Option<PathBuf>>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+#[cfg(feature = "shot")]
+pub(crate) fn push_script_export_answer(answer: Option<PathBuf>) {
+    SCRIPT_EXPORT_ANSWERS.with(|q| q.borrow_mut().push_back(answer));
+}
+
+pub(super) fn pick_save_path_scripted(
+    default_dir: &Path,
+    suggested_name: String,
+    filter_name: &'static str,
+    extensions: &'static [&'static str],
+) -> Option<Option<PathBuf>> {
+    if !crate::appshell::scripted() {
+        return None;
+    }
+    #[cfg(feature = "shot")]
+    {
+        let req = crate::pickers::SaveDialogRequest {
+            start_folder: (!default_dir.as_os_str().is_empty())
+                .then(|| crate::appshell::plain_path(default_dir)),
+            suggested_name,
+            filters: vec![crate::pickers::FileFilter {
+                name: filter_name,
+                extensions,
+            }],
+        };
+        crate::pickers::record_save(&req);
+        Some(SCRIPT_EXPORT_ANSWERS.with(|q| q.borrow_mut().pop_front()).flatten())
+    }
+    #[cfg(not(feature = "shot"))]
+    {
+        let _ = (default_dir, suggested_name, filter_name, extensions);
+        Some(None)
+    }
+}
+
+pub(super) fn pick_export_path_scripted(
+    action: ExportAction,
+    default_dir: &Path,
+    suggested_name: &str,
+) -> Option<Option<PathBuf>> {
+    pick_save_path_scripted(
+        default_dir,
+        suggested_name.to_string(),
+        action.filter_name(),
+        action.filter_extensions(),
+    )
+}
+
+pub(super) fn pick_export_folder_scripted(
+    req: &crate::pickers::OpenDialogRequest,
+) -> Option<Option<PathBuf>> {
+    if !crate::appshell::scripted() {
+        return None;
+    }
+    #[cfg(feature = "shot")]
+    {
+        crate::pickers::record_open(req);
+        Some(SCRIPT_EXPORT_ANSWERS.with(|q| q.borrow_mut().pop_front()).flatten())
+    }
+    #[cfg(not(feature = "shot"))]
+    {
+        let _ = req;
+        Some(None)
+    }
+}
+
+/// Computes `(default_dir, suggested_filename)` matching Electron `desktop/export.mjs`
+/// and Velotype `src/editor/export.rs`.
+#[cfg_attr(not(any(feature = "shot", test)), allow(dead_code))]
+fn suggested_export_target(note_path: Option<&Path>, action: ExportAction) -> (PathBuf, String) {
+    let non_empty = note_path.filter(|p| !p.as_os_str().is_empty());
+    let dir = non_empty
+        .and_then(|p| p.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(crate::appshell::plain_path)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let stem = non_empty
+        .and_then(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Untitled".to_string());
+    (dir, format!("{stem}.{}", action.extension()))
+}
+
+fn format_export_toast(action: ExportAction, res: &ExportResult) -> String {
+    if res.warnings.is_empty() {
+        tf!("已导出 {}", action.extension().to_ascii_uppercase())
+    } else {
+        tf!(
+            "已导出；{} 项内容无法完整嵌入：{}",
+            res.warnings.len(),
+            res.warnings[0]
+        )
+    }
+}
+
+/// Builds the Markdown text and fold options for direct single-note export
+/// from the live document (`raw_text` = `ed.file_text()`, including pending
+/// Source edits) and its live fold states.
+pub(crate) fn quick_export_payload(
+    action: ExportAction,
+    doc: &marklore_core::Document,
+    folded: &std::collections::HashSet<String>,
+    raw_text: String,
+    mut options: ExportOptions,
+) -> (String, ExportOptions) {
+    let interactive = multi_ui::effective_interactive_folds(
+        action == ExportAction::Pdf,
+        options.interactive_folds,
+        options.pdf_expand_folds,
+    );
+    options.interactive_folds = interactive;
+    if interactive {
+        let live = LiveNote::of(doc, folded, raw_text);
+        options.folded_headings = live.folded_headings;
+        (live.markdown, options)
+    } else {
+        options.folded_headings.clear();
+        (raw_text, options)
+    }
+}
+
+impl Shell {
+    pub(crate) fn export_button(cx: &Context<Self>) -> AnyElement {
+        let p = crate::theme::palette();
+        standard_icon_box("export-open", Icon::Export, p.muted)
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover))
+            .active(move |s| s.bg(p.pressed))
+            .tooltip(crate::tooltip::Tooltip::text(t("导出")))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|shell, _, window, cx| shell.export_from_button(window, cx)))
+            .into_any_element()
+    }
+
+    /// The toolbar Export button opens the export dialog directly.
+    pub(crate) fn export_from_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_pending_confirm() || self.settings_panel.is_some() || self.exporting {
+            return;
+        }
+        self.tree_menu = None;
+        self.tab_ext.menu = None;
+        self.hide_tab_preview(None, cx);
+        self.open_export_dialog(window, cx);
+    }
+
+    /// `dpr`: the window's live scale (the editor's stored one lags in Source mode).
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn export_via_prompt(&mut self, action: ExportAction, dpr: f32, cx: &mut Context<Self>) {
+        if self.exporting {
+            self.show_export_toast(t("正在导出，请稍候"), cx);
+            return;
+        }
+        if self.has_l3_modal(cx) {
+            return;
+        }
+        let Some(ed_entity) = self.editor().cloned() else {
+            self.show_export_toast(t("没有可导出的笔记"), cx);
+            return;
+        };
+        let library_roots = self.roots();
+        let image_grants = (*crate::images::grants_snapshot(cx)).clone();
+        let (doc, folded, raw_text, note_path, options) = {
+            let ed = ed_entity.read(cx);
+            let mut options = export_options_for(Some(&ed.file), &crate::settings::current(), dpr);
+            options.image_grants = image_grants;
+            options.library_roots = library_roots;
+            (
+                ed.doc.clone(),
+                ed.modes.folds.folded.clone(),
+                ed.file_text(),
+                ed.file.clone(),
+                options,
+            )
+        };
+        let open_paths = self.open_note_paths();
+        let (default_dir, suggested_name) = suggested_export_target(Some(&note_path), action);
+
+        self.exporting = true;
+        cx.notify();
+
+        if let Some(scripted_choice) = pick_export_path_scripted(action, &default_dir, &suggested_name) {
+            let Some(raw) = scripted_choice else {
+                self.exporting = false;
+                cx.notify();
+                return;
+            };
+            let path = match finalize_export_path(raw, action) {
+                Ok(path) => path,
+                Err(err) => {
+                    self.exporting = false;
+                    self.show_export_toast(tf!("导出失败：{}", err), cx);
+                    cx.notify();
+                    return;
+                }
+            };
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let (markdown, options) =
+                            quick_export_payload(action, &doc, &folded, raw_text, options);
+                        action.write(&markdown, &path, &options, &open_paths)
+                    })
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.exporting = false;
+                    match res {
+                        Ok(ok) => shell.show_export_toast(format_export_toast(action, &ok), cx),
+                        Err(err) => shell.show_export_toast(tf!("导出失败：{}", err), cx),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        #[cfg(not(windows))]
+        let prompt = cx.prompt_for_new_path(&default_dir, Some(&suggested_name));
+        #[cfg(windows)]
+        let owner = pdf_save_dialog::active_window();
+        #[cfg(windows)]
+        let dir = crate::appshell::plain_path(&default_dir);
+
+        cx.spawn(async move |this, cx| {
+            #[cfg(windows)]
+            let chosen = pdf_save_dialog::choose_async(
+                owner,
+                dir,
+                suggested_name,
+                action.dialog_title().to_string(),
+                action.filter_name().to_string(),
+                action.extension().to_string(),
+            )
+            .await;
+            #[cfg(not(windows))]
+            let chosen = match prompt.await {
+                Ok(result) => result.map_err(|err| err.to_string()),
+                Err(_) => Ok(None),
+            };
+            let raw = match chosen {
+                Ok(Some(path)) => path,
+                Ok(None) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.exporting = false;
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(err) => {
+                    let msg = tf!("导出失败：{}", err);
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.exporting = false;
+                        shell.show_export_toast(msg, cx);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let path = match finalize_export_path(raw, action) {
+                Ok(path) => path,
+                Err(err) => {
+                    let msg = tf!("导出失败：{}", err);
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.exporting = false;
+                        shell.show_export_toast(msg, cx);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let (markdown, options) =
+                        quick_export_payload(action, &doc, &folded, raw_text, options);
+                    action.write(&markdown, &path, &options, &open_paths)
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.exporting = false;
+                match res {
+                    Ok(ok) => shell.show_export_toast(format_export_toast(action, &ok), cx),
+                    Err(err) => shell.show_export_toast(tf!("导出失败：{}", err), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn export_html_to_path(
+        &mut self,
+        dest: &Path,
+        dpr: f32,
+        cx: &mut Context<Self>,
+    ) -> Result<ExportResult, String> {
+        self.export_to_path(ExportAction::Html, dest, dpr, cx)
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn export_to_path(
+        &mut self,
+        action: ExportAction,
+        dest: &Path,
+        dpr: f32,
+        cx: &mut Context<Self>,
+    ) -> Result<ExportResult, String> {
+        let ed_entity = self
+            .editor()
+            .cloned()
+            .ok_or_else(|| t("没有可导出的笔记").to_string())?;
+        let library_roots = self.roots();
+        let image_grants = (*crate::images::grants_snapshot(cx)).clone();
+        let (markdown, options) = {
+            let ed = ed_entity.read(cx);
+            let mut options = export_options_for(Some(&ed.file), &crate::settings::current(), dpr);
+            options.image_grants = image_grants;
+            options.library_roots = library_roots;
+            quick_export_payload(action, &ed.doc, &ed.modes.folds.folded, ed.file_text(), options)
+        };
+        let open_paths = self.open_note_paths();
+        match action.write(&markdown, dest, &options, &open_paths) {
+            Ok(res) => {
+                self.show_export_toast(format_export_toast(action, &res), cx);
+                Ok(res)
+            }
+            Err(err) => {
+                self.show_export_toast(tf!("导出失败：{}", err), cx);
+                Err(err.0)
+            }
+        }
+    }
+
+    fn show_export_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        let msg = msg.into();
+        if let Some(ed) = self.editor().cloned() {
+            ed.update(cx, |e, cx| e.show_toast(msg, cx));
+        } else {
+            self.message = Some(msg);
+            cx.notify();
+        }
+    }
+
+    /// Open notes as they look now, by `path_key`: Markdown with live folds,
+    /// and folded section headings.
+    #[allow(clippy::type_complexity)]
+    fn collect_live_drafts(
+        &self,
+        cx: &gpui::App,
+    ) -> (
+        std::collections::HashMap<String, String>,
+        std::collections::HashMap<String, std::collections::HashSet<usize>>,
+    ) {
+        let mut drafts = self.collect_open_drafts(cx);
+        let mut folds = std::collections::HashMap::new();
+        for (tab, ed) in self
+            .tabs
+            .iter()
+            .filter_map(|t| (!t.untitled && !t.path.as_os_str().is_empty()).then(|| (t, t.editor()))?.1.map(|e| (t, e.read(cx))))
+        {
+            let live = LiveNote::of(&ed.doc, &ed.modes.folds.folded, ed.file_text());
+            let key = marklore_core::backlinks::path_key(&tab.path);
+            drafts.insert(key.clone(), live.markdown);
+            folds.insert(key, live.folded_headings);
+        }
+        (drafts, folds)
+    }
+
+    pub(crate) fn open_export_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor().is_none() {
+            if !self.roots().is_empty() || self.note_tab_count() > 1 {
+                self.open_multi_export_picker(window, cx);
+            } else {
+                self.show_export_toast(t("没有可导出的笔记"), cx);
+            }
+            return;
+        }
+        let Some(ed_entity) = self.editor().cloned() else {
+            return;
+        };
+        let can_pick_multi = !self.roots().is_empty() || self.note_tab_count() > 1;
+        let (note_path, title, raw_markdown, live_markdown, folded_headings) = {
+            let ed = ed_entity.read(cx);
+            let note_path = (!ed.file.as_os_str().is_empty()).then(|| ed.file.clone());
+            let raw = ed.file_text();
+            let live = LiveNote::of(&ed.doc, &ed.modes.folds.folded, raw.clone());
+            let fallback = note_path
+                .as_deref()
+                .and_then(Path::file_stem)
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Untitled".to_string());
+            let title = marklore_core::treeops::leading_heading(&raw)
+                .map(|h| marklore_core::treeops::plain_title(&h.raw))
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback);
+            (note_path, title, raw, live.markdown, live.folded_headings)
+        };
+        self.open_multi_export_dialog(
+            MultiExportSource::SingleNote {
+                note_path,
+                title,
+                raw_markdown,
+                live_markdown,
+                folded_headings,
+                can_pick_multi,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn open_multi_export_dialog(
+        &mut self,
+        source: MultiExportSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_pending_confirm() || self.settings_panel.is_some() || self.exporting {
+            return;
+        }
+        self.tree_menu = None;
+        self.tab_ext.menu = None;
+        self.toast = None;
+        self.hide_tab_preview(None, cx);
+        if let Some(ed) = self.editor() {
+            ed.update(cx, |e, cx| {
+                e.leave_tab(window, cx);
+                e.shell_modal_open = true;
+                cx.notify();
+            });
+        }
+        let open_drafts = self.collect_open_drafts(cx);
+        let (live_drafts, live_folds) = self.collect_live_drafts(cx);
+        let open_note_paths = self.open_note_paths();
+        let library_roots = self.roots();
+        let image_grants = crate::images::grants_snapshot(cx);
+        let settings = crate::settings::current();
+        let settings_path = self.settings_path().to_path_buf();
+        let dpr = window.scale_factor();
+        let weak = cx.weak_entity();
+        let on_close: Rc<dyn Fn(Option<String>, &mut Window, &mut App)> =
+            Rc::new(move |toast, w, cx| {
+                let weak = weak.clone();
+                w.defer(cx, move |w, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.close_multi_export(toast, w, cx));
+                });
+            });
+        let can_switch = matches!(
+            source,
+            MultiExportSource::SingleNote {
+                can_pick_multi: true,
+                ..
+            }
+        );
+        let on_switch_multi: Option<Rc<dyn Fn(&mut Window, &mut App)>> = can_switch.then(|| {
+            let weak = cx.weak_entity();
+            Rc::new(move |w: &mut Window, cx: &mut App| {
+                let weak = weak.clone();
+                w.defer(cx, move |w, cx| {
+                    let _ = weak.update(cx, |shell, cx| {
+                        shell.close_multi_export(None, w, cx);
+                        shell.open_multi_export_picker(w, cx);
+                    });
+                });
+            }) as Rc<dyn Fn(&mut Window, &mut App)>
+        });
+        let dlg = cx.new(|cx| {
+            MultiExportDialog::new(
+                source,
+                open_drafts,
+                live_drafts,
+                live_folds,
+                open_note_paths,
+                library_roots,
+                image_grants,
+                settings,
+                settings_path,
+                dpr,
+                on_close,
+                on_switch_multi,
+                cx,
+            )
+        });
+        let shell_focus = self.focus.clone();
+        dlg.update(cx, |d, cx| {
+            d.focus.sync(true, &shell_focus, window, cx);
+        });
+        self.set_multi_export(Some(dlg));
+        cx.notify();
+    }
+
+    pub(crate) fn open_multi_export_folder(
+        &mut self,
+        folder: PathBuf,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label = if name.trim().is_empty() {
+            folder
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| t("文件夹").to_string())
+        } else {
+            name
+        };
+        self.open_multi_export_dialog(
+            MultiExportSource::Folder { folder, name: label },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_multi_export_subpages(
+        &mut self,
+        folder: PathBuf,
+        note_path: PathBuf,
+        note_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let fallback = marklore_core::backlinks::note_stem(&note_name);
+        let display_name = self
+            .tabs
+            .iter()
+            .find(|t| t.path == note_path)
+            .and_then(|t| t.editor().map(|e| e.read(cx).file_text()))
+            .or_else(|| {
+                marklore_core::export_multi::read_note_head_utf8(
+                    &note_path,
+                    marklore_core::export_multi::PLAN_TITLE_READ_BYTES,
+                )
+            })
+            .and_then(|text| {
+                marklore_core::treeops::leading_heading(&text)
+                    .map(|h| marklore_core::treeops::plain_title(&h.raw))
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(fallback);
+        self.open_multi_export_dialog(
+            MultiExportSource::Subpages {
+                folder,
+                note_path,
+                note_name,
+                display_name,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_multi_export_group(
+        &mut self,
+        group_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(group_name) = self
+            .tab_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| g.name.clone())
+        else {
+            return;
+        };
+        let (tabs, live): (Vec<(Option<PathBuf>, String, String)>, Vec<LiveNote>) = self
+            .tabs
+            .iter()
+            .filter(|t| !t.is_start() && t.group_id.as_deref() == Some(group_id))
+            .map(|t| tab_export_entry(t, cx))
+            .unzip();
+        if tabs.is_empty() {
+            self.show_toast(t("当前分组没有可导出的笔记"), false, cx);
+            return;
+        }
+        self.open_multi_export_dialog(
+            MultiExportSource::TabGroup { group_name, tabs, live },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_multi_export_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let roots = self.roots();
+        let (open_tabs, open_live): (Vec<(Option<PathBuf>, String, String)>, Vec<LiveNote>) = self
+            .tabs
+            .iter()
+            .filter(|t| !t.is_start() && t.editor().is_some())
+            .map(|t| tab_export_entry(t, cx))
+            .unzip();
+        if roots.is_empty() && open_tabs.is_empty() {
+            self.show_toast(t("没有可导出的笔记"), false, cx);
+            return;
+        }
+        let initial_active = self.editor().and_then(|ed| {
+            let p = &ed.read(cx).file;
+            (!p.as_os_str().is_empty()).then(|| p.clone())
+        });
+        self.open_multi_export_dialog(
+            MultiExportSource::LibraryPicker {
+                roots,
+                open_tabs,
+                open_live,
+                initial_active,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn close_multi_export(
+        &mut self,
+        toast: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dlg) = self.take_multi_export() {
+            let fallback = self.focus.clone();
+            dlg.update(cx, |d, cx| {
+                d.focus.sync(false, &fallback, window, cx);
+            });
+            if let Some(ed) = self.editor() {
+                ed.update(cx, |e, cx| {
+                    e.shell_modal_open = false;
+                    cx.notify();
+                });
+            }
+            self.restore_focus(window, cx);
+            if let Some(msg) = toast {
+                self.show_toast(msg, false, cx);
+            }
+            cx.notify();
+        }
+    }
+}
+
+/// A tab as an export entry `(path, title, saved Markdown)` and as it looks
+/// now (empty for a tab not loaded).
+fn tab_export_entry(t: &crate::tabs::Tab, cx: &gpui::App) -> ((Option<PathBuf>, String, String), LiveNote) {
+    let path = (!t.untitled && !t.path.as_os_str().is_empty()).then(|| t.path.clone());
+    let title = crate::tabbar_ext::tab_display_name(t);
+    let (md, live) = t
+        .editor()
+        .map(|e| {
+            let ed = e.read(cx);
+            let md = ed.file_text();
+            (md.clone(), LiveNote::of(&ed.doc, &ed.modes.folds.folded, md))
+        })
+        .unwrap_or_default();
+    ((path, title, md), live)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggested_html_target_strips_extension_and_handles_empty() {
+        let path = Some(Path::new("notes/a.b.md"));
+        let (dir, name) = suggested_export_target(path, ExportAction::Html);
+        assert_eq!(dir, PathBuf::from("notes"));
+        assert_eq!(name, "a.b.html");
+
+        let (_, pdf_name) = suggested_export_target(path, ExportAction::Pdf);
+        assert_eq!(pdf_name, "a.b.pdf");
+        let (_, empty_name) = suggested_export_target(None, ExportAction::Html);
+        assert_eq!(empty_name, "Untitled.html");
+    }
+
+    #[test]
+    fn export_save_request_uses_electron_titles_and_filters() {
+        let dir = Path::new(r"\\?\D:\notes");
+        let html = ExportAction::Html.save_request(dir, "a.html".into());
+        assert_eq!(ExportAction::Html.dialog_title(), "导出独立 HTML");
+        assert_eq!(html.start_folder, Some(crate::appshell::plain_path(dir)));
+        assert_eq!(html.suggested_name, "a.html");
+        assert_eq!(html.filters.len(), 1);
+        assert_eq!(html.filters[0].name, "HTML");
+        assert_eq!(html.filters[0].win_spec(), "*.html");
+
+        let pdf = ExportAction::Pdf.save_request(dir, "a.pdf".into());
+        assert_eq!(ExportAction::Pdf.dialog_title(), "导出 PDF");
+        assert_eq!(pdf.filters.len(), 1);
+        assert_eq!(pdf.filters[0].name, "PDF");
+        assert_eq!(pdf.filters[0].win_spec(), "*.pdf");
+    }
+
+    #[test]
+    fn finalize_export_path_adds_missing_ext_and_rejects_mismatch() {
+        assert_eq!(
+            finalize_export_path(PathBuf::from("out/note"), ExportAction::Html).unwrap(),
+            PathBuf::from("out/note.html")
+        );
+        assert_eq!(
+            finalize_export_path(PathBuf::from("out/note.HTML"), ExportAction::Html).unwrap(),
+            PathBuf::from("out/note.HTML")
+        );
+        assert_eq!(
+            finalize_export_path(PathBuf::from("out/note.md"), ExportAction::Html),
+            Err("请选择 .html 导出文件".to_string())
+        );
+        assert_eq!(
+            finalize_export_path(PathBuf::from("out/note.htm"), ExportAction::Html),
+            Err("请选择 .html 导出文件".to_string())
+        );
+        assert_eq!(
+            finalize_export_path(PathBuf::from("out/note"), ExportAction::Pdf).unwrap(),
+            PathBuf::from("out/note.pdf")
+        );
+        assert_eq!(
+            finalize_export_path(PathBuf::from("out/note.PDF"), ExportAction::Pdf).unwrap(),
+            PathBuf::from("out/note.PDF")
+        );
+        assert_eq!(
+            finalize_export_path(PathBuf::from("out/note.html"), ExportAction::Pdf),
+            Err("请选择 .pdf 导出文件".to_string())
+        );
+        assert_eq!(
+            finalize_export_path(PathBuf::from("out/note.md"), ExportAction::Pdf),
+            Err("请选择 .pdf 导出文件".to_string())
+        );
+    }
+
+    #[test]
+    fn finalize_export_path_guards_unconfirmed_overwrite_and_dotted_stems() {
+        let dir = std::env::temp_dir().join(format!("marklore-export-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("report.html"), "old").unwrap();
+        std::fs::write(dir.join("report.pdf"), "old").unwrap();
+        std::fs::write(dir.join("Section 1.2.html"), "old").unwrap();
+
+        assert!(finalize_export_path(dir.join("report"), ExportAction::Html).is_err());
+        assert!(finalize_export_path(dir.join("report"), ExportAction::Pdf).is_err());
+        assert!(finalize_export_path(dir.join("Section 1.2"), ExportAction::Html).is_err());
+        assert_eq!(
+            finalize_export_path(dir.join("Section 1.2.html"), ExportAction::Html).unwrap(),
+            dir.join("Section 1.2.html")
+        );
+        assert_eq!(
+            finalize_export_path(dir.join("Section 2.3"), ExportAction::Html).unwrap(),
+            dir.join("Section 2.3.html")
+        );
+        assert_eq!(
+            finalize_export_path(dir.join("report.html"), ExportAction::Html).unwrap(),
+            dir.join("report.html")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_export_payload_uses_live_text_and_folds() {
+        let src = "## A\n\nBody A\n\n<details>\n<summary>More</summary>\n\nHidden\n\n</details>\n";
+        let mut doc = marklore_core::Document::open(src);
+        let p_det = marklore_core::edit::TextPath { block: 2, steps: Vec::new(), cell: None };
+        assert!(doc.set_folded(&p_det, false)); // Live open state differs from saved Markdown.
+        let folded: std::collections::HashSet<String> = ["a".to_string()].into_iter().collect();
+
+        // HTML with interactive folds keeps live details state and folded headings.
+        let html_opts = export_options_for(None, &crate::settings::Settings::default(), 1.0);
+        let (md_html, opts_html) =
+            quick_export_payload(ExportAction::Html, &doc, &folded, doc.save(), html_opts);
+        assert!(md_html.contains("<details open>"), "{md_html}");
+        assert_eq!(opts_html.folded_headings, [0].into_iter().collect());
+
+        // Pending Source edit (live text differs from doc.save()) flows through for both HTML and PDF.
+        let live_source = format!("## New\n\nPending\n\n{src}");
+        let mut pdf_settings = crate::settings::Settings::default();
+        pdf_settings.export_pdf_expand_folds = true;
+        let pdf_opts = export_options_for(None, &pdf_settings, 1.0);
+        let (md_pdf_exp, opts_pdf_exp) =
+            quick_export_payload(ExportAction::Pdf, &doc, &folded, live_source.clone(), pdf_opts);
+        assert_eq!(md_pdf_exp, live_source);
+        assert!(!opts_pdf_exp.interactive_folds);
+        assert!(opts_pdf_exp.folded_headings.is_empty());
+
+        // PDF with pdf_expand_folds unchecked keeps live folds and folded headings.
+        pdf_settings.export_pdf_expand_folds = false;
+        let pdf_kept_opts = export_options_for(None, &pdf_settings, 1.0);
+        assert!(!pdf_kept_opts.pdf_expand_folds);
+        let (md_pdf_kept, opts_pdf_kept) =
+            quick_export_payload(ExportAction::Pdf, &doc, &folded, doc.save(), pdf_kept_opts);
+        assert!(md_pdf_kept.contains("<details open>"), "{md_pdf_kept}");
+        assert!(opts_pdf_kept.interactive_folds);
+        assert_eq!(opts_pdf_kept.folded_headings, [0].into_iter().collect());
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn export_html_to_path_includes_pending_source_edits() {
+        let dir = std::env::temp_dir().join(format!("marklore-quick-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("note.md");
+        let dest = dir.join("note.html");
+        std::fs::write(&note, "## A\n\nSaved body\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.skip_drawing();
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: gpui::px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        };
+        let settings = dir.join("settings");
+        let note_for_shell = note.clone();
+        let shell = cx.add_window(move |window, cx| {
+            Shell::new(Some(note_for_shell), Default::default(), style, "test", 100, settings, window, cx)
+        });
+        shell
+            .update(&mut cx, |s, _, cx| {
+                let ed = s.editor().cloned().expect("active editor");
+                ed.update(cx, |e, _| {
+                    e.modes.source_pending = true;
+                    *e.modes.source_text.borrow_mut() = "## A\n\nPending source edit\n".to_string();
+                    assert_eq!(e.doc.save(), "## A\n\nSaved body\n");
+                    assert_eq!(e.file_text(), "## A\n\nPending source edit\n");
+                });
+                s.export_html_to_path(&dest, 1.0, cx).unwrap();
+            })
+            .unwrap();
+        let html = std::fs::read_to_string(&dest).unwrap();
+        assert!(html.contains("Pending source edit"), "{html}");
+        assert!(!html.contains("Saved body"), "{html}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

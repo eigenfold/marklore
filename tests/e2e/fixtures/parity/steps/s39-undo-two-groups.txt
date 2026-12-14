@@ -1,0 +1,6 @@
+caret-after 第一步
+type 甲
+wait 700
+type 乙
+key ctrl-z
+save @OUT/s39-undo-two-groups.md

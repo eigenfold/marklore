@@ -1,0 +1,5 @@
+caret-after 第一步
+paste 甲\n\n乙
+wait 700
+key ctrl-z
+save @OUT/s43-undo-paste.md

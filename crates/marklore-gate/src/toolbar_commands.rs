@@ -1,0 +1,551 @@
+use gpui::{App, Context, Window};
+use marklore_core::block_edit::Structure;
+use marklore_core::edit::{Caret, Step, TextPath};
+use marklore_core::htmlmark::PaintKind;
+use marklore_core::{Block, RawKind};
+
+use super::{Action, Editor, FormKind, markdown};
+use crate::bubble::BubbleAction;
+use crate::source::SourceView;
+use crate::sourceedit::Format;
+
+use Action::*;
+
+impl Action {
+    fn source_format(self) -> Option<Format> {
+        Some(match self {
+            Inline(BubbleAction::Bold) => Format::Bold,
+            Inline(BubbleAction::Italic) => Format::Italic,
+            Inline(BubbleAction::Strike) => Format::Strike,
+            Inline(BubbleAction::Code) => Format::Code,
+            Inline(BubbleAction::InlineMath) => Format::InlineMath,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn enabled(self, e: &Editor, _cx: &App) -> bool {
+        if e.has_l3_modal() || e.modes.is_read() || e.is_generated_index() {
+            return false;
+        }
+        if e.is_index_view() {
+            if !e.is_split_shown() && e.index_row_focused() {
+                return match self {
+                    Undo => !e.undo.past.is_empty(),
+                    Redo => e.undo.can_redo(e.doc_rev),
+                    Properties => !e.is_diff(),
+                    _ => false,
+                };
+            }
+            if e.is_split_shown() {
+                return match self {
+                    Properties => !e.is_diff(),
+                    Undo => !e.undo.past.is_empty(),
+                    Redo => e.undo.can_redo(e.doc_rev),
+                    _ => e.modes.source.is_some()
+                        && !e.modes.source_toolbar.get().1
+                        && (!matches!(self, Image) || !e.img_insert.busy),
+                };
+            }
+        }
+        if e.toolbar_source().is_some() {
+            return !e.modes.source_toolbar.get().1
+                && match self {
+                    Undo => !e.undo.past.is_empty(),
+                    Redo => e.undo.can_redo(e.doc_rev),
+                    Image => !e.img_insert.busy,
+                    _ => true,
+                };
+        }
+        if !e.editable || e.marked.is_some() {
+            return false;
+        }
+        let whole = e.node_selection() == Some(None);
+        let path = &e.caret.path;
+        let prose = (whole && e.whole_note_text_range().is_some())
+            || (!whole
+                && e.node_selection().is_none()
+                && (path.cell.is_some()
+                    || matches!(
+                        e.doc.node(path),
+                        Some(Block::Paragraph(_) | Block::Heading { .. })
+                    )));
+        match self {
+            Undo => !e.undo.past.is_empty() || e.math_pop.is_some(),
+            Redo => e.undo.can_redo(e.doc_rev),
+            Inline(
+                BubbleAction::Bold | BubbleAction::Italic | BubbleAction::Strike | BubbleAction::Code,
+            ) => prose,
+            Inline(BubbleAction::Color | BubbleAction::Highlight) => {
+                prose && (e.sel().is_some() || whole)
+            }
+            Inline(BubbleAction::InlineMath) => {
+                prose && e.sel().is_none_or(|(a, b)| a.path == b.path)
+            }
+            Inline(BubbleAction::Link) => prose,
+            Inline(BubbleAction::MarkForAi) => false,
+            Image => prose && path.cell.is_none() && !e.img_insert.busy,
+            Table | Code | Math | Rule => prose && path.cell.is_none(),
+            Style => {
+                prose
+                    && path.cell.is_none()
+                    && !matches!(path.steps.last(), Some(Step::List(_, 0) | Step::Details(0)))
+            }
+            BlockStyle(Structure::Quote) => {
+                prose
+                    && path.cell.is_none()
+                    && !matches!(path.steps.last(), Some(Step::List(_, 0) | Step::Details(0)))
+            }
+            BlockStyle(_) => {
+                path.cell.is_none() && matches!(e.doc.node(path), Some(Block::Paragraph(_)))
+            }
+            Details => {
+                prose
+                    && path.cell.is_none()
+                    && (e.doc.enclosing_details(path).is_some()
+                        || !matches!(path.steps.last(), Some(Step::List(_, 0))))
+            }
+            Footnote => prose,
+            Properties => true,
+        }
+    }
+
+    pub(super) fn run(self, e: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) {
+        if !self.enabled(e, cx) {
+            return;
+        }
+        if e.is_index_view() {
+            if matches!(self, Properties) {
+                e.toolbar.style_menu = None;
+                e.ask_property(window, cx);
+                return;
+            }
+            if e.is_split_shown() && !matches!(self, Undo | Redo) {
+                e.modes.last_pane = crate::editsplit::ActivePane::Source;
+            } else if !e.is_split_shown() && !matches!(self, Undo | Redo) {
+                e.clear_index_focus();
+            }
+        }
+        e.toolbar.style_menu = None;
+        let picker_was_open = e.toolbar.table_picker.take().is_some();
+        e.finish_math_pop(true, cx);
+        e.focus_toolbar_target(window, cx);
+        e.close_color_picker(false, window, cx);
+        match self {
+            Inline(BubbleAction::Link) => {
+                if !e.open_link_box(window, cx) {
+                    e.open_toolbar_form(FormKind::Link, window, cx);
+                }
+                return;
+            }
+            Table => {
+                if !picker_was_open {
+                    e.toggle_table_picker(window, cx);
+                }
+                cx.notify();
+                return;
+            }
+            Code => {
+                e.open_toolbar_form(FormKind::Code, window, cx);
+                return;
+            }
+            Image => {
+                e.pick_and_insert_image(window, cx);
+                return;
+            }
+            _ => {}
+        }
+        e.close_link_box(false, window, cx);
+        if let Some(src) = e.toolbar_source() {
+            let paint = match self {
+                Inline(action) => action
+                    .paint_kind()
+                    .map(|kind| (kind, e.color_picker.remembered(kind).to_string())),
+                _ => None,
+            };
+            // The source transaction notifies its parent editor.
+            cx.defer(move |cx| {
+                src.update(cx, |view, cx| {
+                    if let Some(format) = self.source_format() {
+                        view.format(format, cx);
+                        return;
+                    }
+                    if let Some((kind, color)) = paint {
+                        apply_source_paint(view, kind, Some(&color), cx);
+                        return;
+                    }
+                    match self {
+                        Undo | Redo => view.edit_history(matches!(self, Redo), cx),
+                        BlockStyle(kind) => {
+                            view.markdown_key(|b| Some(markdown::structure(b, kind)), cx);
+                        }
+                        Details => {
+                            view.markdown_key(|b| Some(markdown::details(b)), cx);
+                        }
+                        Footnote => {
+                            view.markdown_key(|b| Some(markdown::footnote(b)), cx);
+                        }
+                        Math | Rule => {
+                            view.markdown_key(
+                                |b| {
+                                    let selected = &b.text[b.sel()];
+                                    let (body, at, len) = if matches!(self, Math) {
+                                        let tex =
+                                            if selected.is_empty() { "x^2" } else { selected };
+                                        (
+                                            format!("$${}{tex}{}$$", b.eol, b.eol),
+                                            2 + b.eol.len(),
+                                            tex.len(),
+                                        )
+                                    } else {
+                                        ("---".into(), 3, 0)
+                                    };
+                                    Some(markdown::block(b, &body, at, len))
+                                },
+                                cx,
+                            );
+                        }
+                        Properties => {
+                            let (at, edit) = markdown::frontmatter(view.text());
+                            if let Some(change) = edit {
+                                view.markdown_key(|_| Some(change), cx);
+                            } else {
+                                view.go(at, false, cx);
+                            }
+                        }
+                        _ => {}
+                    }
+                })
+            });
+            return;
+        }
+        match self {
+            Undo => e.undo(&crate::editor::Undo, window, cx),
+            Redo => e.redo(&crate::editor::Redo, window, cx),
+            Inline(action) => e.apply_bubble_action(action, window, cx),
+            BlockStyle(kind) => e.toggle_toolbar_structure(kind, cx),
+            Details => e.toggle_toolbar_details(cx),
+            Math => {
+                let tex = e.toolbar_selected_text(cx);
+                if let Some(path) = e.insert_toolbar_block(Block::MathDisplay { tex }, false, cx) {
+                    e.open_math_block(path, true, cx);
+                }
+            }
+            Rule => {
+                let _ = e.insert_toolbar_block(
+                    Block::Raw {
+                        source: "---".into(),
+                        kind: RawKind::Rule,
+                    },
+                    true,
+                    cx,
+                );
+            }
+            Footnote => e.insert_toolbar_footnote(window, cx),
+            Properties => e.ask_property(window, cx),
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn apply_source_paint(
+    view: &mut SourceView,
+    kind: PaintKind,
+    color: Option<&str>,
+    cx: &mut Context<SourceView>,
+) {
+    view.markdown_key(|b| Some(markdown::paint(b, kind, color)), cx);
+}
+
+impl Editor {
+    pub(crate) fn focus_toolbar_target(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self
+            .toolbar_source()
+            .as_ref()
+            .map_or_else(|| self.focus.clone(), |s| s.read(cx).focus.clone());
+        window.focus(&focus, cx);
+    }
+
+    pub(super) fn toolbar_selected_text(&self, cx: &App) -> String {
+        if let Some(src) = self.toolbar_source() {
+            let buf = &src.read(cx).buf;
+            return buf.text[buf.sel()].to_string();
+        }
+        self.sel().map_or_else(String::new, |(a, b)| {
+            self.doc.copy_rendered(&a, &b, &|_| None).text
+        })
+    }
+
+    pub(super) fn set_toolbar_heading(
+        &mut self,
+        level: u8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toolbar.style_menu = None;
+        if self.is_index_view() {
+            if self.is_split_shown() {
+                self.modes.last_pane = crate::editsplit::ActivePane::Source;
+            } else if self.index_row_focused() {
+                return;
+            }
+        }
+        self.focus_toolbar_target(window, cx);
+        if let Some(src) = self.toolbar_source() {
+            cx.defer(move |cx| {
+                src.update(cx, |view, cx| {
+                    view.markdown_key(|b| Some(markdown::heading(b, level)), cx);
+                })
+            });
+        } else {
+            let (a, b) = self.toolbar_range();
+            self.edit_blocks_isolated(
+                a.path.block,
+                b.path.block + 1,
+                |doc| doc.set_heading(&a.path, &b.path, level),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn toolbar_range(&self) -> (Caret, Caret) {
+        if self.node_selection() == Some(None)
+            && let Some(r) = self.whole_note_text_range()
+        {
+            return r;
+        }
+        self.sel()
+            .unwrap_or_else(|| (self.caret.clone(), self.caret.clone()))
+    }
+
+    fn toggle_toolbar_structure(&mut self, kind: Structure, cx: &mut Context<Self>) {
+        let (a, b) = self.toolbar_range();
+        let snap = self.snapshot();
+        let Some((start, end)) = self.doc.toggle_structure(&a, &b, kind) else {
+            return;
+        };
+        let reversed = self.anchor.as_ref().is_some_and(|anchor| anchor == &b);
+        let (anchor, head) = if reversed { (end, start) } else { (start, end) };
+        self.anchor = (anchor != head).then_some(anchor);
+        self.caret = head;
+        self.reset_toolbar_edit();
+        self.push_undo(snap);
+        self.edited_span(a.path.block, b.path.block + 1, cx);
+    }
+
+    pub(crate) fn run_toggle_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if Action::Details.enabled(self, cx) {
+            Action::Details.run(self, window, cx);
+        }
+    }
+
+    pub(crate) fn run_insert_footnote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if Action::Footnote.enabled(self, cx) {
+            Action::Footnote.run(self, window, cx);
+        }
+    }
+
+    pub(crate) fn insert_toolbar_footnote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.sel().map_or_else(|| self.caret.clone(), |(_, end)| end);
+        let snap = self.snapshot();
+        let old_len = self.doc.blocks.len();
+        let Some((_, def_ix)) = marklore_core::footnotes::insert_footnote(&mut self.doc, &target) else {
+            return;
+        };
+        self.anchor = None;
+        self.caret = Caret { path: target.path.clone(), at: target.at };
+        self.reset_toolbar_edit();
+        self.push_undo(snap);
+        self.edited_span(target.path.block, old_len, cx);
+        self.open_raw_block(TextPath::top(def_ix), window, cx);
+    }
+
+    pub(crate) fn toggle_toolbar_details(&mut self, cx: &mut Context<Self>) {
+        let (a, b) = self.toolbar_range();
+        let snap = self.snapshot();
+        let Some((caret, lo, old_hi)) = self.doc.wrap_or_lift_details(&a, &b) else {
+            return;
+        };
+        self.anchor = None;
+        self.caret = caret;
+        self.reset_toolbar_edit();
+        self.push_undo(snap);
+        self.edited_span(lo, old_hi, cx);
+    }
+
+    pub(super) fn insert_toolbar_block(
+        &mut self,
+        block: Block,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<TextPath> {
+        let (a, b) = self.toolbar_range();
+        let snap = self.snapshot();
+        let replaced = self.take_selection().is_some();
+        let is_rule = matches!(
+            block,
+            Block::Raw {
+                kind: RawKind::Rule,
+                ..
+            }
+        );
+        let Some(path) = self
+            .doc
+            .place_toolbar_block(&self.caret, block, split || replaced)
+        else {
+            self.undo.apply_restore_live(&mut self.doc, snap.blocks, self.doc_rev);
+            self.caret = snap.caret;
+            self.anchor = snap.anchor;
+            return None;
+        };
+        self.reset_toolbar_edit();
+        let cell = self.doc.table_at(&path).is_some().then_some((0, 0));
+        self.caret = if is_rule {
+            self.caret_next_to(&path)
+                .unwrap_or_else(|| self.doc.insert_paragraph_beside_block(&path, true))
+        } else {
+            Caret {
+                path: TextPath {
+                    cell,
+                    ..path.clone()
+                },
+                at: 0,
+            }
+        };
+        self.anchor = None;
+        self.push_undo(snap);
+        self.edited_span(a.path.block, b.path.block + 1, cx);
+        Some(path)
+    }
+
+    pub(crate) fn edit_toolbar_visible(&self) -> bool {
+        !self.modes.is_read() && !self.is_generated_index()
+    }
+
+    pub(crate) fn can_insert_link_at_caret(&self) -> bool {
+        if self.toolbar_source().is_some() {
+            return true;
+        }
+        self.can_format() && !self.is_index_view() && !self.is_generated_index()
+    }
+
+    pub(crate) fn insert_link_at_caret(
+        &mut self,
+        label: &str,
+        dest: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.can_insert_link_at_caret() {
+            return false;
+        }
+        if let Some(src) = self.toolbar_source() {
+            let label = label.to_string();
+            let dest = dest.to_string();
+            cx.defer(move |cx| {
+                src.update(cx, |view, cx| {
+                    view.markdown_key(
+                        |b| Some(crate::editor::toolbar::markdown::link(b, &label, &dest)),
+                        cx,
+                    );
+                });
+            });
+            return true;
+        }
+        let label = if label.trim().is_empty() { dest } else { label.trim() };
+        self.insert_toolbar_link(label, dest, cx);
+        true
+    }
+
+    pub(super) fn insert_toolbar_link(&mut self, label: &str, dest: &str, cx: &mut Context<Self>) {
+        let (a, b) = self.toolbar_range();
+        let snap = self.snapshot();
+        self.take_selection();
+        let start = self.caret.clone();
+        self.caret = self.doc.insert_text(&start, label);
+        if self
+            .doc
+            .set_link(&start.path, start.at, self.caret.at, dest, "")
+        {
+            self.reset_toolbar_edit();
+            self.push_undo(snap);
+            self.edited_span(a.path.block, b.path.block + 1, cx);
+        } else {
+            self.undo.apply_restore_live(&mut self.doc, snap.blocks, self.doc_rev);
+            self.caret = snap.caret;
+            self.anchor = snap.anchor;
+        }
+    }
+
+    fn reset_toolbar_edit(&mut self) {
+        self.stored_marks = None;
+        self.quote_gap = None;
+        self.block_gap = None;
+        self.cells.sel = None;
+    }
+
+    pub(crate) fn toggle_code(&mut self, cx: &mut Context<Self>) {
+        if self.is_index_view() && !self.is_split_shown() && self.index_row_focused() {
+            return;
+        }
+        let whole = self.node_selection() == Some(None);
+        if !self.can_format()
+            || self.marked.is_some()
+            || self.modal_dialog.is_some()
+            || self.link_box.is_some()
+            || self.color_picker.open.is_some()
+            || (!whole
+                && (self.node_selection().is_some()
+                    || (self.doc.is_code(&self.caret.path)
+                        && self.sel().is_none_or(|(s, e)| s.path == e.path))
+                    || self.doc.is_frontmatter(&self.caret.path)
+                    || self.doc.is_local_raw_block(&self.caret.path)
+                    || self.doc.is_math_display(&self.caret.path)))
+        {
+            return;
+        }
+        let sel = if whole {
+            self.whole_note_text_range()
+        } else {
+            self.sel()
+        };
+        let Some((s, e)) = sel else {
+            if !whole && self.editable {
+                let cur = self.stored_marks.unwrap_or_else(|| {
+                    let m = self.flat().marks_at(self.caret.at);
+                    marklore_core::Marks {
+                        code: m.code && self.caret.at > 0,
+                        ..m
+                    }
+                });
+                self.stored_marks = Some(marklore_core::rules::toggle_format_mark(
+                    cur,
+                    marklore_core::rules::FormatMark::Code,
+                ));
+                cx.notify();
+            }
+            return;
+        };
+        self.stored_marks = None;
+        let forward = self
+            .anchor
+            .as_ref()
+            .is_none_or(|a| (&a.path, a.at) <= (&self.caret.path, self.caret.at));
+        let snap = self.snapshot();
+        if let Some((ns, ne)) = marklore_core::rules::toggle_code_selection(&mut self.doc, &s, &e) {
+            self.undo.isolated(snap);
+            if whole {
+                self.edited_span(s.path.block, e.path.block + 1, cx);
+                self.node_sel = Some((None, self.caret.clone(), self.doc_rev));
+                return;
+            }
+            if forward {
+                self.anchor = Some(ns);
+                self.caret = ne;
+            } else {
+                self.anchor = Some(ne);
+                self.caret = ns;
+            }
+            self.edited_span(s.path.block, e.path.block + 1, cx);
+        }
+    }
+}

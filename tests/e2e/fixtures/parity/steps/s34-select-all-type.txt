@@ -1,0 +1,4 @@
+caret-at 第一步
+key ctrl-a
+type 全
+save @OUT/s34-select-all-type.md

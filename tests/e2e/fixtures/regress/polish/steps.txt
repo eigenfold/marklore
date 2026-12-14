@@ -1,0 +1,56 @@
+caret-at bold
+extend-at omega
+key ctrl-c
+clipboard-save @OUT/c01.txt
+caret-at SlotA.
+key ctrl-v
+save @OUT/v01.md
+caret-at Heading
+extend-after line one
+key ctrl-x
+clipboard-save @OUT/c02.txt
+save @OUT/v02.md
+caret-after SlotB.
+key ctrl-v
+save @OUT/v03.md
+caret-at SlotC.
+clipboard-set  $y$ 
+key ctrl-v
+save @OUT/v04.md
+caret-at SlotD.
+clipboard-set one\n\n- two\n\nthree
+key ctrl-v
+save @OUT/v05.md
+caret-after SlotE.
+key enter
+clipboard-set ```js\nconst z = 1;\n```
+key ctrl-v
+save @OUT/v06.md
+caret-after Tail paragraph.
+clipboard-set $$\nu + v\n$$
+key ctrl-v
+save @OUT/v07.md
+caret-after Tail paragraph.
+clipboard-set | X | Y |\n| --- | --- |\n| 1 | 2 |
+key ctrl-v
+save @OUT/v08.md
+caret-at Alpha
+scroll 2000
+click-code 0 main()
+clipboard-set - **raw**
+key ctrl-v
+save @OUT/v09.md
+click-code 0
+key ctrl-a
+key ctrl-c
+clipboard-save @OUT/c10.txt
+click-cell 0 1 0
+key end
+clipboard-set **hi**
+key ctrl-v
+save @OUT/v10.md
+caret-at Alpha
+extend-after Alpha
+clipboard-set https://example.com
+key ctrl-v
+save @OUT/v11.md

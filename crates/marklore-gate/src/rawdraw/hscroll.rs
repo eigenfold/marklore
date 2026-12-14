@@ -1,0 +1,520 @@
+//! Horizontal scrollbar (`8 px` lane, `2 px` inset -> `4 px` pill thumb)
+//! matching Electron's `style.css` / `tables.css` for wide tables and
+//! unwrapped code blocks.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
+use std::rc::{Rc, Weak};
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Bounds, DispatchPhase, ElementId, HitboxBehavior, Hsla, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, RenderOnce, ScrollHandle,
+    Window, canvas, div, fill, point, px, size,
+};
+use marklore_core::edit::TextPath;
+
+use super::{TableBoxes, TableHits};
+
+#[derive(Clone)]
+struct TableHScrollEntry {
+    owner: Weak<RefCell<BTreeMap<TextPath, TableBoxes>>>,
+    handle: ScrollHandle,
+    inner_w: Pixels,
+    view: Option<Bounds<Pixels>>,
+}
+
+thread_local! {
+    static TABLE_HSCROLL: RefCell<HashMap<(usize, TextPath), TableHScrollEntry>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Computes the new horizontal `ScrollHandle` x-offset (`<= 0`) needed to bring
+/// `[target_l, target_r]` inside `[view_l, view_r]` with `margin`, or `None` if already visible.
+pub(crate) fn reveal_x_offset(
+    target_l: f32,
+    target_r: f32,
+    view_l: f32,
+    view_r: f32,
+    cur_offset_x: f32,
+    max_x: f32,
+    margin: f32,
+) -> Option<f32> {
+    let view_w = view_r - view_l;
+    if max_x <= 0.5 || view_w <= 1.0 {
+        return None;
+    }
+    let eff_margin = margin.min((view_w * 0.25).max(0.0));
+    let first = view_l + eff_margin;
+    let last = view_r - eff_margin;
+    let delta_x = if target_l < first {
+        first - target_l
+    } else if target_r > last {
+        (last - target_r).max(first - target_l)
+    } else {
+        return None;
+    };
+    let next_x = (cur_offset_x + delta_x).clamp(-max_x, 0.0);
+    ((next_x - cur_offset_x).abs() >= 0.5).then_some(next_x)
+}
+
+fn reveal_table_x(
+    scope_id: usize,
+    table_path: &TextPath,
+    caret_l: Pixels,
+    caret_r: Pixels,
+    sel: Option<(Pixels, Pixels)>,
+    margin: Pixels,
+) -> bool {
+    let entry = TABLE_HSCROLL.with(|m| m.borrow().get(&(scope_id, table_path.clone())).cloned());
+    let Some(entry) = entry else {
+        return false;
+    };
+    let view = entry.view.unwrap_or_else(|| entry.handle.bounds());
+    if view.size.width <= px(1.0) {
+        return false;
+    }
+    let handle_max = entry.handle.max_offset().x;
+    let max_x = if handle_max > px(0.5) {
+        handle_max
+    } else {
+        (entry.inner_w - view.size.width).max(px(0.0))
+    };
+    let eff_margin = f32::from(margin).min((f32::from(view.size.width) * 0.25).max(0.0));
+    let (tl, tr) = match sel {
+        Some((sl, sr)) if f32::from(sr - sl) <= f32::from(view.size.width) - 2.0 * eff_margin => {
+            (sl.min(caret_l), sr.max(caret_r))
+        }
+        _ => (caret_l, caret_r),
+    };
+    let mut off = entry.handle.offset();
+    if let Some(next_x) = reveal_x_offset(
+        f32::from(tl),
+        f32::from(tr),
+        f32::from(view.left()),
+        f32::from(view.right()),
+        f32::from(off.x),
+        f32::from(max_x),
+        f32::from(margin),
+    ) {
+        off.x = px(next_x);
+        entry.handle.set_offset(off);
+        return true;
+    }
+    false
+}
+
+pub(crate) fn reveal_table_caret(
+    scope_id: usize,
+    path: &TextPath,
+    origin_x: Pixels,
+    caret: &Bounds<Pixels>,
+    selected: Option<&std::ops::Range<usize>>,
+    layout: &crate::textblock::BlockLayout,
+) -> bool {
+    if path.cell.is_none() {
+        return false;
+    }
+    let table_path = TextPath { cell: None, ..path.clone() };
+    let cl = origin_x + caret.origin.x;
+    let cr = cl + caret.size.width.max(px(2.0));
+    let sel_band = selected
+        .filter(|r| r.start < r.end.min(layout.len()))
+        .and_then(|r| {
+            layout.rects(r.start..r.end.min(layout.len())).into_iter().fold(
+                None::<(Pixels, Pixels)>,
+                |acc, b| {
+                    let l = origin_x + b.origin.x;
+                    let r = l + b.size.width;
+                    Some(acc.map_or((l, r), |(al, ar)| (al.min(l), ar.max(r))))
+                },
+            )
+        });
+    reveal_table_x(scope_id, &table_path, cl, cr, sel_band, px(24.0))
+}
+
+pub(crate) fn reveal_table_match(
+    scope_id: usize,
+    path: &TextPath,
+    bounds: &Bounds<Pixels>,
+    spans: &[crate::find::HitSpan],
+    layout: &crate::textblock::BlockLayout,
+) -> bool {
+    if path.cell.is_none() {
+        return false;
+    }
+    let table_path = TextPath { cell: None, ..path.clone() };
+    let (ml, mr) = spans.iter().flat_map(|s| layout.span_rects(s)).fold(
+        (None::<Pixels>, None::<Pixels>),
+        |(lo, hi), r| {
+            let l = bounds.origin.x + r.origin.x;
+            let r = l + r.size.width;
+            (Some(lo.map_or(l, |x| x.min(l))), Some(hi.map_or(r, |x| x.max(r))))
+        },
+    );
+    let l = ml.unwrap_or(bounds.left());
+    let r = mr.unwrap_or(bounds.right());
+    reveal_table_x(scope_id, &table_path, l, r, Some((l, r)), px(24.0))
+}
+
+pub(crate) const LANE_H: f32 = 8.0;
+const THUMB_H: f32 = 4.0;
+const INSET: f32 = 2.0;
+const MIN_THUMB_W: f32 = 32.0;
+const ALPHA_REST: f32 = 0.22;
+const ALPHA_ACTIVE: f32 = 0.35;
+const PAGE_FRACTION: f32 = 0.875;
+
+#[derive(Clone, Copy)]
+struct HScrollDrag {
+    /// Pointer offset from thumb left edge (`dx`) and thumb width at grab.
+    grab: Option<(Pixels, Pixels)>,
+    hot: bool,
+}
+
+impl Default for HScrollDrag {
+    fn default() -> Self {
+        Self { grab: None, hot: false }
+    }
+}
+
+#[cfg(feature = "shot")]
+#[derive(Clone, Debug)]
+pub(crate) struct HScrollSnapshot {
+    pub shown: bool,
+    pub offset_x: f32,
+    pub max_x: f32,
+    pub thumb: Option<Bounds<Pixels>>,
+}
+
+#[cfg(feature = "shot")]
+thread_local! {
+    static SHOT_HSCROLL: RefCell<HashMap<String, HScrollSnapshot>> = RefCell::new(HashMap::new());
+}
+
+#[cfg(feature = "shot")]
+pub(crate) fn snapshot(key: &str) -> Option<HScrollSnapshot> {
+    SHOT_HSCROLL.with(|m| m.borrow().get(key).cloned())
+}
+
+#[cfg(feature = "shot")]
+fn record_snapshot(key: Option<&str>, snap: HScrollSnapshot) {
+    if let Some(k) = key {
+        SHOT_HSCROLL.with(|m| {
+            m.borrow_mut().insert(k.to_string(), snap);
+        });
+    }
+}
+
+/// Computes `(thumb_x, thumb_w)` within `track` for horizontal scroll `scrolled`
+/// in `[0, max_x]` with viewport width `view`. Returns `None` when content fits.
+pub(crate) fn h_thumb_metrics(
+    scrolled: Pixels,
+    max_x: Pixels,
+    view: Pixels,
+    track: Pixels,
+) -> Option<(Pixels, Pixels)> {
+    if max_x <= px(0.5) || track <= px(1.0) {
+        return None;
+    }
+    let content = view + max_x;
+    let thumb_w = (track * (view / content)).max(px(MIN_THUMB_W)).min(track);
+    let travel = (track - thumb_w).max(px(0.0));
+    let f = (f32::from(scrolled) / f32::from(max_x)).clamp(0.0, 1.0);
+    Some((travel * f, thumb_w))
+}
+
+#[derive(IntoElement)]
+pub(crate) struct HScrollbar {
+    pub id: ElementId,
+    pub handle: ScrollHandle,
+    pub ink: Hsla,
+    pub content_w_hint: Option<Pixels>,
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub shot_key: Option<String>,
+}
+
+impl RenderOnce for HScrollbar {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { id, handle, ink, content_w_hint, shot_key } = self;
+        let state = window.use_keyed_state((id, "drag"), cx, |_, _| {
+            Rc::new(Cell::new(HScrollDrag::default()))
+        });
+        let drag = state.read(cx).clone();
+        let drag_paint = drag.clone();
+        let h_prepaint = handle.clone();
+        let h_paint = handle;
+        #[cfg(feature = "shot")]
+        let shot_key_prepaint = shot_key;
+        #[cfg(not(feature = "shot"))]
+        let _ = shot_key;
+
+        canvas(
+            move |bounds, window, _| {
+                let handle_view = h_prepaint.bounds().size.width;
+                let view = if handle_view > px(1.0) { handle_view } else { bounds.size.width };
+                let handle_max = h_prepaint.max_offset().x;
+                let max_x = if handle_max > px(0.5) {
+                    handle_max
+                } else {
+                    content_w_hint.map_or(px(0.0), |c| (c - view).max(px(0.0)))
+                };
+                let track = (bounds.size.width - px(INSET * 2.0)).max(px(1.0));
+                let scrolled = (-h_prepaint.offset().x).clamp(px(0.0), max_x);
+                let Some((rel_x, thumb_w)) = h_thumb_metrics(scrolled, max_x, view, track) else {
+                    let mut st = drag.get();
+                    if st.grab.is_some() || st.hot {
+                        st.grab = None;
+                        st.hot = false;
+                        drag.set(st);
+                    }
+                    #[cfg(feature = "shot")]
+                    record_snapshot(
+                        shot_key_prepaint.as_deref(),
+                        HScrollSnapshot {
+                            shown: false,
+                            offset_x: 0.0,
+                            max_x: 0.0,
+                            thumb: None,
+                        },
+                    );
+                    return None;
+                };
+                let thumb_x = bounds.left() + px(INSET) + rel_x;
+                let thumb_y = bounds.bottom() - px(INSET + THUMB_H);
+                let thumb_rect = Bounds::new(point(thumb_x, thumb_y), size(thumb_w, px(THUMB_H)));
+                #[cfg(feature = "shot")]
+                record_snapshot(
+                    shot_key_prepaint.as_deref(),
+                    HScrollSnapshot {
+                        shown: true,
+                        offset_x: f32::from(scrolled),
+                        max_x: f32::from(max_x),
+                        thumb: Some(thumb_rect),
+                    },
+                );
+                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::BlockMouseExceptScroll);
+                Some((thumb_rect, max_x, view, hitbox))
+            },
+            move |bounds, prepaint, window, _cx| {
+                let drag = drag_paint;
+                let Some((thumb_rect, max_x, view, hitbox)) = prepaint else {
+                    return;
+                };
+                window.set_cursor_style(gpui::CursorStyle::Arrow, &hitbox);
+                let st = drag.get();
+                let hovered = hitbox.is_hovered(window) && {
+                    let m = window.mouse_position();
+                    m.x >= thumb_rect.left() && m.x <= thumb_rect.right()
+                };
+                if hovered != st.hot {
+                    drag.set(HScrollDrag { hot: hovered, ..st });
+                }
+                let active = st.grab.is_some() || hovered;
+                let alpha = if active { ALPHA_ACTIVE } else { ALPHA_REST };
+                let color = Hsla { a: ink.a * alpha, ..ink };
+                window.paint_quad(fill(thumb_rect, color).corner_radii(px(THUMB_H * 0.5)));
+
+                window.on_mouse_event({
+                    let (drag, hitbox, handle) = (drag.clone(), hitbox.clone(), h_paint.clone());
+                    move |ev: &MouseDownEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble
+                            || ev.button != MouseButton::Left
+                            || !hitbox.is_hovered(window)
+                        {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        if ev.position.x >= thumb_rect.left() && ev.position.x <= thumb_rect.right() {
+                            let cur = drag.get();
+                            drag.set(HScrollDrag {
+                                grab: Some((ev.position.x - thumb_rect.left(), thumb_rect.size.width)),
+                                ..cur
+                            });
+                            window.refresh();
+                        } else {
+                            let step = view * PAGE_FRACTION;
+                            let mut off = handle.offset();
+                            let next_x = if ev.position.x < thumb_rect.left() {
+                                off.x + step
+                            } else {
+                                off.x - step
+                            };
+                            off.x = next_x.clamp(-max_x, px(0.0));
+                            handle.set_offset(off);
+                            window.refresh();
+                        }
+                    }
+                });
+
+                window.on_mouse_event({
+                    let (drag, hitbox, handle) = (drag.clone(), hitbox.clone(), h_paint.clone());
+                    move |ev: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        let st = drag.get();
+                        if let Some((dx, thumb_w)) = st.grab {
+                            if ev.pressed_button == Some(MouseButton::Left) {
+                                cx.stop_propagation();
+                                let travel =
+                                    (bounds.size.width - px(INSET * 2.0) - thumb_w).max(px(1.0));
+                                let f = ((ev.position.x - dx - bounds.left() - px(INSET)) / travel)
+                                    .clamp(0.0, 1.0);
+                                let mut off = handle.offset();
+                                off.x = -(max_x * f);
+                                handle.set_offset(off);
+                                window.refresh();
+                            } else {
+                                drag.set(HScrollDrag { grab: None, ..st });
+                                window.refresh();
+                            }
+                        } else {
+                            let now_hot = hitbox.is_hovered(window)
+                                && ev.position.x >= thumb_rect.left()
+                                && ev.position.x <= thumb_rect.right();
+                            if now_hot != st.hot {
+                                drag.set(HScrollDrag { hot: now_hot, ..st });
+                                window.refresh();
+                            }
+                        }
+                    }
+                });
+
+                window.on_mouse_event({
+                    let drag = drag.clone();
+                    move |ev: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                            let st = drag.get();
+                            if st.grab.is_some() {
+                                drag.set(HScrollDrag { grab: None, ..st });
+                                cx.stop_propagation();
+                                window.refresh();
+                            }
+                        }
+                    }
+                });
+            },
+        )
+        .w_full()
+        .h(px(LANE_H))
+    }
+}
+
+/// Wraps a wide table's inner rows with a persistent horizontal `ScrollHandle`
+/// and an `8 px` `HScrollbar` directly underneath, preserving `TableHits::clip`
+/// on the table viewport bounds (excluding the scrollbar lane).
+#[derive(IntoElement)]
+pub(crate) struct TableScrollFrame {
+    pub scroll_id: ElementId,
+    pub shot_key: String,
+    pub inner_w: Pixels,
+    pub inner: AnyElement,
+    pub ink: Hsla,
+    pub clip: Option<(TableHits, TextPath)>,
+}
+
+impl RenderOnce for TableScrollFrame {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { scroll_id, shot_key, inner_w, inner, ink, clip } = self;
+        let handle = window
+            .use_keyed_state((scroll_id.clone(), "handle"), cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+
+        let viewport = div()
+            .id(scroll_id.clone())
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .overflow_x_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&handle)
+            .child(inner);
+
+        let bar = HScrollbar {
+            id: (scroll_id, "hscroll").into(),
+            handle: handle.clone(),
+            ink,
+            content_w_hint: Some(inner_w),
+            shot_key: Some(shot_key),
+        };
+
+        let mut wrap = div().w_full().flex().flex_col();
+        if let Some((sink, path)) = clip {
+            let scope_id = sink.scope_id();
+            let owner = Rc::downgrade(sink.inner());
+            let key = (scope_id, path.clone());
+            TABLE_HSCROLL.with(|m| {
+                let mut m = m.borrow_mut();
+                m.retain(|_, v| v.owner.strong_count() > 0);
+                let prev_view = m.get(&key).and_then(|v| v.view);
+                m.insert(key.clone(), TableHScrollEntry { owner, handle: handle.clone(), inner_w, view: prev_view });
+            });
+            wrap = wrap.on_children_prepainted(move |view, _, _| {
+                let vb = view.first().copied();
+                sink.clip(&path, vb);
+                TABLE_HSCROLL.with(|m| {
+                    if let Some(entry) = m.borrow_mut().get_mut(&key) {
+                        entry.view = vb;
+                    }
+                });
+            });
+        }
+        wrap.child(viewport).child(bar)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h_thumb_metrics_handles_fit_min_width_and_positions() {
+        assert_eq!(h_thumb_metrics(px(0.0), px(0.0), px(400.0), px(396.0)), None);
+        assert_eq!(h_thumb_metrics(px(0.0), px(0.4), px(400.0), px(396.0)), None);
+
+        let (x0, w0) = h_thumb_metrics(px(0.0), px(400.0), px(400.0), px(396.0)).unwrap();
+        assert_eq!(x0, px(0.0));
+        assert!((f32::from(w0) - 198.0).abs() < 0.01);
+
+        let (x_mid, w_mid) = h_thumb_metrics(px(200.0), px(400.0), px(400.0), px(396.0)).unwrap();
+        assert_eq!(w_mid, w0);
+        assert!((f32::from(x_mid) - 99.0).abs() < 0.01);
+
+        let (x_end, _) = h_thumb_metrics(px(400.0), px(400.0), px(400.0), px(396.0)).unwrap();
+        assert!((f32::from(x_end + w0) - 396.0).abs() < 0.01);
+
+        // Very wide content clamps thumb width to MIN_THUMB_W (32 px).
+        let (x_huge_end, w_huge) =
+            h_thumb_metrics(px(20_000.0), px(20_000.0), px(400.0), px(396.0)).unwrap();
+        assert_eq!(w_huge, px(MIN_THUMB_W));
+        assert!((f32::from(x_huge_end + w_huge) - 396.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn reveal_x_offset_scrolls_to_last_column_and_back_without_oscillating() {
+        // Viewport [100, 600], max_x = 800, margin = 24 -> safe band [124, 576].
+        assert_eq!(reveal_x_offset(200.0, 220.0, 100.0, 600.0, 0.0, 800.0, 24.0), None);
+
+        // Last column caret at [1340, 1342] while scrolled at 0: scrolls left to -766.
+        let off = reveal_x_offset(1340.0, 1342.0, 100.0, 600.0, 0.0, 800.0, 24.0).unwrap();
+        assert!((off - (-766.0)).abs() < 0.01, "{off}");
+
+        // Far-right end [1390, 1392] clamps to -max_x (-800); re-running at -800 returns None.
+        assert_eq!(reveal_x_offset(1390.0, 1392.0, 100.0, 600.0, 0.0, 800.0, 24.0), Some(-800.0));
+        assert_eq!(reveal_x_offset(590.0, 592.0, 100.0, 600.0, -800.0, 800.0, 24.0), None);
+
+        // Jumping back to column 1 (now at -680 left of view_l=100) reveals from left.
+        let back = reveal_x_offset(-680.0, -640.0, 100.0, 600.0, -800.0, 800.0, 24.0).unwrap();
+        assert!((back - 0.0).abs() < 0.01, "{back}");
+
+        // Wide target exceeding view width pins left edge at `first` instead of pushing it off-screen.
+        let wide = reveal_x_offset(100.0, 700.0, 100.0, 600.0, 0.0, 800.0, 24.0);
+        assert_eq!(wide, None);
+        let wide_shift = reveal_x_offset(150.0, 700.0, 100.0, 600.0, -100.0, 800.0, 24.0).unwrap();
+        assert!((wide_shift - (-126.0)).abs() < 0.01, "{wide_shift}");
+        assert_eq!(reveal_x_offset(124.0, 674.0, 100.0, 600.0, -126.0, 800.0, 24.0), None);
+    }
+}

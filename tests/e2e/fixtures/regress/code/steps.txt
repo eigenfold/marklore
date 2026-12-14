@@ -1,0 +1,47 @@
+shot @SHOT/c00-light.png
+click-code 0 "hello"
+state
+wait 700
+type  world
+save @OUT/e01.md
+caret-after 42);
+wait 700
+key enter
+wait 700
+type     let y = 7;
+save @OUT/e02.md
+shot @SHOT/c02-edited.png
+wait 700
+key shift-enter
+state
+type after rust
+save @OUT/e03.md
+click-code 1 alpha
+state
+wait 700
+paste \n~~~\ngamma
+save @OUT/e04.md
+wait 700
+key ctrl-z
+save @OUT/e05.md
+click-code 2 after
+wait 700
+type !
+save @OUT/e06.md
+# Test arrow navigation out of code block (up from first line of block 2 into block 1, down back into block 2, then down to End paragraph, and padding click)
+key home
+key up
+key up
+key up
+key up
+state
+key end
+key down
+key down
+key down
+state
+click-code 0 @pad
+state
+theme dark
+shot @SHOT/c06-dark.png
+theme light

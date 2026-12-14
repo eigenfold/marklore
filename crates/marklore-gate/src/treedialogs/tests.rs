@@ -1,0 +1,2404 @@
+#[cfg(test)]
+mod suite {
+    use super::super::*;
+    use super::super::queue::*;
+
+    #[test]
+    fn tree_menu_entries_match_electron_for_note_root_and_subfolder() {
+        let note = TreeMenuTarget {
+            path: PathBuf::from("lib/a.md"),
+            name: "a.md".into(),
+            folder: PathBuf::from("lib"),
+            is_dir: false,
+            top: None,
+            is_index: false,
+            index_path: None,
+            heading: None,
+            mismatch: false,
+            missing_count: 0,
+            has_subpages: false,
+        };
+        let labels: Vec<&str> = build_tree_menu_entries(&note, None, &[])
+            .iter()
+            .filter_map(|e| match e {
+                TreeMenuEntry::Item { label, .. } => Some(*label),
+                TreeMenuEntry::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "打开",
+                "复制链接",
+                "新建子页",
+                "重命名…",
+                "移动到…",
+                "在资源管理器中显示",
+                "撤销上次改名/移动",
+                "移到回收站",
+            ]
+        );
+
+        let mismatched = TreeMenuTarget { mismatch: true, ..note.clone() };
+        let mismatched_entries = build_tree_menu_entries(&mismatched, None, &[]);
+        assert!(find_tree_menu_entry(&mismatched_entries, "unify").is_some());
+        assert!(find_tree_menu_entry(&mismatched_entries, "export-subpages").is_none());
+        let parent_note = TreeMenuTarget { has_subpages: true, ..note.clone() };
+        let parent_entries = build_tree_menu_entries(&parent_note, None, &[]);
+        assert!(find_tree_menu_entry(&parent_entries, "export-subpages").is_some());
+        assert!(mismatched_entries.iter().any(|e| matches!(
+            e,
+            TreeMenuEntry::Item { label: "统一名字…", action: TreeMenuAction::UnifyNames, disabled: false, .. }
+        )));
+
+        let idx = TreeMenuTarget { is_index: true, ..note.clone() };
+        let idx_entries = build_tree_menu_entries(&idx, None, &[]);
+        assert!(matches!(
+            idx_entries.iter().find(|e| matches!(e, TreeMenuEntry::Item { action: TreeMenuAction::CreateChildPage, .. })),
+            Some(TreeMenuEntry::Item { disabled: true, .. })
+        ));
+        assert!(matches!(
+            idx_entries.iter().find(|e| matches!(e, TreeMenuEntry::Item { action: TreeMenuAction::MoveTo, .. })),
+            Some(TreeMenuEntry::Item { disabled: true, .. })
+        ));
+        assert!(matches!(
+            idx_entries.iter().find(|e| matches!(e, TreeMenuEntry::Item { action: TreeMenuAction::RepairIndex, .. })),
+            Some(TreeMenuEntry::Item { label: "修复不存在的条目…", disabled: true, .. })
+        ));
+
+        let idx_broken = TreeMenuTarget { is_index: true, missing_count: 2, ..note };
+        let idx_broken_entries = build_tree_menu_entries(&idx_broken, None, &[]);
+        assert!(find_tree_menu_entry(&idx_broken_entries, "repair-index").is_some());
+
+        let root = TreeMenuTarget {
+            path: PathBuf::from("lib"),
+            name: "lib".into(),
+            folder: PathBuf::from("lib"),
+            is_dir: true,
+            top: Some(TreeTop::Library { at: 0, len: 1 }),
+            is_index: false,
+            index_path: None,
+            heading: None,
+            mismatch: false,
+            missing_count: 0,
+            has_subpages: false,
+        };
+        let root_labels: Vec<&str> = build_tree_menu_entries(&root, None, &[])
+            .iter()
+            .filter_map(|e| match e {
+                TreeMenuEntry::Item { label, .. } => Some(*label),
+                TreeMenuEntry::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            root_labels,
+            vec!["建立 _目录.md", "聚焦此文件夹", "新建笔记", "新建文件夹", "在资源管理器中显示", "导出文件夹…", "上移", "下移", "移出笔记库", "统一名字…", "撤销上次改名/移动"]
+        );
+
+        let root_indexed = TreeMenuTarget {
+            index_path: Some(PathBuf::from("lib/_目录.md")),
+            missing_count: 1,
+            ..root.clone()
+        };
+        let root_indexed_entries = build_tree_menu_entries(&root_indexed, None, &[]);
+        assert!(find_tree_menu_entry(&root_indexed_entries, "open-index").is_some());
+        assert!(find_tree_menu_entry(&root_indexed_entries, "repair-index").is_some());
+        assert!(find_tree_menu_entry(&root_indexed_entries, "reveal-index").is_some());
+        assert!(find_tree_menu_entry(&root_indexed_entries, "copy-index-link").is_some());
+        assert!(find_tree_menu_entry(&root_indexed_entries, "create-index").is_none());
+
+        let outside_unindexed = TreeMenuTarget {
+            top: Some(TreeTop::Outside),
+            ..root
+        };
+        let outside_entries = build_tree_menu_entries(&outside_unindexed, None, &[]);
+        assert!(find_tree_menu_entry(&outside_entries, "create-index").is_none());
+        assert!(find_tree_menu_entry(&outside_entries, "export-folder").is_some());
+
+        let sub = TreeMenuTarget {
+            path: PathBuf::from(r"D:\lib\outputs"),
+            name: "outputs".into(),
+            folder: PathBuf::from(r"D:\lib"),
+            is_dir: true,
+            top: None,
+            is_index: false,
+            index_path: None,
+            heading: None,
+            mismatch: false,
+            missing_count: 0,
+            has_subpages: false,
+        };
+        let sub_normal = build_tree_menu_entries(&sub, None, &[]);
+        assert!(find_tree_menu_entry(&sub_normal, "export-folder").is_some());
+        assert!(matches!(
+            sub_normal.iter().find(|e| matches!(e, TreeMenuEntry::Item { action: TreeMenuAction::ToggleExclude, .. })),
+            Some(TreeMenuEntry::Item { label: "不参与搜索和反向链接", disabled: false, .. })
+        ));
+        assert!(matches!(
+            sub_normal.iter().find(|e| matches!(e, TreeMenuEntry::Item { action: TreeMenuAction::UnifyNames, .. })),
+            Some(TreeMenuEntry::Item {
+                label: "统一名字…",
+                detail: Some(d),
+                disabled: false,
+                ..
+            }) if d == "文件名、目录条目和标题统一为笔记的标题"
+        ));
+        let excl = vec![r"D:\lib\outputs".to_string()];
+        let sub_excl = build_tree_menu_entries(&sub, None, &excl);
+        assert!(matches!(
+            sub_excl.iter().find(|e| matches!(e, TreeMenuEntry::Item { action: TreeMenuAction::ToggleExclude, .. })),
+            Some(TreeMenuEntry::Item { label: "恢复参与搜索和反向链接", disabled: false, .. })
+        ));
+        let child = TreeMenuTarget {
+            path: PathBuf::from(r"D:\lib\outputs\run1"),
+            name: "run1".into(),
+            folder: PathBuf::from(r"D:\lib\outputs"),
+            ..sub.clone()
+        };
+        let child_excl = build_tree_menu_entries(&child, None, &excl);
+        assert!(matches!(
+            child_excl.iter().find(|e| matches!(e, TreeMenuEntry::Item { action: TreeMenuAction::ToggleExclude, .. })),
+            Some(TreeMenuEntry::Item { label: "上级文件夹已不参与搜索", disabled: true, .. })
+        ));
+        assert!(find_tree_menu_entry(&sub_normal, "create-index").is_some());
+        assert!(find_tree_menu_entry(&sub_normal, "open-index").is_none());
+        assert!(find_tree_menu_entry(&sub_normal, "repair-index").is_none());
+        assert!(find_tree_menu_entry(&sub_normal, "reveal-index").is_none());
+        assert!(find_tree_menu_entry(&sub_normal, "copy-index-link").is_none());
+
+        let sub_indexed = TreeMenuTarget {
+            index_path: Some(PathBuf::from(r"D:\lib\outputs\SUMMARY.md")),
+            missing_count: 2,
+            ..sub
+        };
+        let sub_indexed_entries = build_tree_menu_entries(&sub_indexed, None, &[]);
+        assert!(find_tree_menu_entry(&sub_indexed_entries, "open-index").is_some());
+        assert!(find_tree_menu_entry(&sub_indexed_entries, "repair-index").is_some());
+        assert!(find_tree_menu_entry(&sub_indexed_entries, "reveal-index").is_some());
+        assert!(find_tree_menu_entry(&sub_indexed_entries, "copy-index-link").is_some());
+        assert!(find_tree_menu_entry(&sub_indexed_entries, "create-index").is_none());
+    }
+
+    #[test]
+    fn tree_op_job_is_save_close_matches_closing_variants_only() {
+        let ed_id = gpui::EntityId::from(1u64);
+        let anchor = crate::history::NavAnchor {
+            block: 0,
+            offset_y: 0.0,
+            caret_path: None,
+            caret_at: 0,
+            target_id: None,
+        };
+        assert!(!TreeOpJob::SaveNote {
+            editor_id: ed_id,
+            rename_heading: true,
+            after: SaveAfter::None,
+            report: None,
+        }
+        .is_save_close());
+        assert!(TreeOpJob::SaveNote {
+            editor_id: ed_id,
+            rename_heading: true,
+            after: SaveAfter::ConfirmClose(crate::shell::AfterClose::Tab),
+            report: None,
+        }
+        .is_save_close());
+        assert!(!TreeOpJob::SaveNote {
+            editor_id: ed_id,
+            rename_heading: false,
+            after: SaveAfter::SaveAsClose(None),
+            report: None,
+        }
+        .is_save_close());
+        assert!(TreeOpJob::SaveNote {
+            editor_id: ed_id,
+            rename_heading: false,
+            after: SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Window)),
+            report: None,
+        }
+        .is_save_close());
+        assert!(!TreeOpJob::SaveAsOther {
+            editor_id: ed_id,
+            target: PathBuf::from("a.md"),
+            folder: PathBuf::from("."),
+            root: None,
+            text: String::new(),
+            overwrite_id: None,
+            after: None,
+        }
+        .is_save_close());
+        assert!(TreeOpJob::SaveAsOther {
+            editor_id: ed_id,
+            target: PathBuf::from("a.md"),
+            folder: PathBuf::from("."),
+            root: None,
+            text: String::new(),
+            overwrite_id: None,
+            after: Some(crate::shell::AfterClose::Tab),
+        }
+        .is_save_close());
+        assert!(!TreeOpJob::SavedHeadingRename {
+            editor_id: ed_id,
+            fallback_path: PathBuf::from("a.md"),
+            expected_source_id: None,
+            heading: "H".into(),
+            previous: "P".into(),
+            anchor: anchor.clone(),
+            after_close: None,
+        }
+        .is_save_close());
+        assert!(TreeOpJob::SavedHeadingRename {
+            editor_id: ed_id,
+            fallback_path: PathBuf::from("a.md"),
+            expected_source_id: None,
+            heading: "H".into(),
+            previous: "P".into(),
+            anchor,
+            after_close: Some(crate::shell::AfterClose::Window),
+        }
+        .is_save_close());
+    }
+
+    #[test]
+    fn save_as_target_matches_picker_extension_for_overwrite_decision() {
+        let dir = PathBuf::from(r"D:\notes");
+        let existing = dir.join("Target.v2.md");
+        let fake_id = treeops::FileIdentity {
+            volume_or_dev: 1,
+            file_id: 2,
+            size: 3,
+            modified: None,
+            born: None,
+        };
+        let picked_with_ext = crate::appshell::save_as_target(&existing, None, &[]).unwrap();
+        assert_eq!(picked_with_ext, crate::appshell::SaveAsTarget::Other(existing.clone()));
+        let crate::appshell::SaveAsTarget::Other(resolved) = picked_with_ext else { unreachable!() };
+        assert_eq!(resolved, existing);
+        assert_eq!(
+            save_as_overwrite_id(&existing, &resolved, Some(fake_id.clone())),
+            Some(fake_id.clone())
+        );
+        assert_eq!(save_as_overwrite_id(&existing, &resolved, None), None);
+
+        let typed_without_ext = dir.join("Target.v2");
+        let appended = crate::appshell::save_as_target(&typed_without_ext, None, &[]).unwrap();
+        assert_eq!(appended, crate::appshell::SaveAsTarget::Other(existing));
+        let crate::appshell::SaveAsTarget::Other(resolved) = appended else { unreachable!() };
+        assert_ne!(resolved, typed_without_ext);
+        assert_eq!(save_as_overwrite_id(&typed_without_ext, &resolved, Some(fake_id)), None);
+    }
+
+    #[test]
+    fn same_path_save_as_with_conflict_or_picker_overwrite_returns_overwrite_id() {
+        let dir = std::env::temp_dir().join(format!("marklore-same-saveas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("note.md");
+        std::fs::write(&target, "disk\n").unwrap();
+        let disk_id = treeops::path_identity(&target).unwrap();
+        let picker_id = treeops::FileIdentity {
+            volume_or_dev: 9,
+            file_id: 99,
+            size: 5,
+            modified: None,
+            born: None,
+        };
+
+        // Normal same-path Save As without picker overwrite or conflict uses SaveNote.
+        assert_eq!(same_path_save_as_overwrite_id(&target, &target, None, false, false), None);
+
+        // Picker overwrite uses picker identity when chosen has an openable extension.
+        assert_eq!(
+            same_path_save_as_overwrite_id(&target, &target, Some(picker_id.clone()), false, false),
+            Some(Some(picker_id.clone()))
+        );
+
+        // Scripted active conflict falls back to current disk identity without picker overwrite.
+        assert_eq!(
+            same_path_save_as_overwrite_id(&target, &target, None, true, true),
+            Some(Some(disk_id))
+        );
+
+        let typed_without_ext = dir.join("note");
+        assert_eq!(
+            same_path_save_as_overwrite_id(&typed_without_ext, &target, Some(picker_id), false, false),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_save_as_without_extension_does_not_overwrite_unconfirmed() {
+        let dir = std::env::temp_dir().join(format!("marklore-conflict-saveas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("note.md");
+        std::fs::write(&target, "disk\n").unwrap();
+        let picker_id = treeops::FileIdentity {
+            volume_or_dev: 9,
+            file_id: 99,
+            size: 5,
+            modified: None,
+            born: None,
+        };
+
+        let typed_without_ext = dir.join("note");
+        assert_eq!(
+            same_path_save_as_overwrite_id(&typed_without_ext, &target, None, true, false),
+            None
+        );
+        assert_eq!(
+            same_path_save_as_overwrite_id(&typed_without_ext, &target, None, true, true),
+            None
+        );
+        assert_eq!(
+            same_path_save_as_overwrite_id(&target, &target, None, true, false),
+            None
+        );
+        assert_eq!(
+            same_path_save_as_overwrite_id(&target, &target, Some(picker_id.clone()), true, false),
+            Some(Some(picker_id))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_as_other_updates_last_move_draft_undo() {
+        let dir = std::env::temp_dir().join(format!("marklore-saveas-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("note.md");
+        std::fs::write(&target, "external disk\n").unwrap();
+        let disk_id = treeops::file_identity(&target);
+        let backups = dir.join("backups");
+        let last_move_path = dir.join("last-move");
+        let backup = backups.join("draft.bak");
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::write(&backup, b"before\n").unwrap();
+
+        let saved_text = "saved via save as\n";
+        let batch = treeops::UndoBatch {
+            kind: treeops::UndoKind::Rename {
+                name: "old.md".into(),
+                to: "note.md".into(),
+            },
+            moves: Vec::new(),
+            move_ids: Vec::new(),
+            writes: Vec::new(),
+            draft_undos: vec![treeops::DraftUndoRecord {
+                path: target.clone(),
+                before: marklore_core::backups::sha256_hex(b"before\n"),
+                after: marklore_core::backups::sha256_hex(saved_text.as_bytes()),
+                backup,
+                after_backup: None,
+                inverse_edits: Vec::new(),
+                saved_id: None,
+                file_id: None,
+            }],
+            links: false,
+            anchors: Vec::new(),
+        };
+
+        let (wrote, saved_id, updated) = write_save_as_other_and_update_undo(
+            None,
+            &target,
+            saved_text,
+            &backups,
+            disk_id.as_ref(),
+            Some(batch),
+            &last_move_path,
+        )
+        .unwrap();
+
+        assert!(wrote);
+        assert!(saved_id.is_some());
+        let updated = updated.expect("expected updated UndoBatch");
+        assert_eq!(updated.draft_undos[0].saved_id, saved_id);
+        let loaded = treeops::UndoBatch::load(&last_move_path).expect("persisted last_move");
+        assert_eq!(loaded.draft_undos[0].saved_id, saved_id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_after_is_closing_matches_closing_save_paths() {
+        assert!(!SaveAfter::None.is_closing());
+        assert!(!SaveAfter::SaveAsClose(None).is_closing());
+        assert!(SaveAfter::ConfirmClose(crate::shell::AfterClose::Tab).is_closing());
+        assert!(SaveAfter::ConfirmClose(crate::shell::AfterClose::Window).is_closing());
+        assert!(SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Tab)).is_closing());
+        assert!(SaveAfter::SaveAsClose(Some(crate::shell::AfterClose::Window)).is_closing());
+    }
+
+    #[test]
+    fn sync_ai_moves_and_trash_update_store_and_report_store_errors() {
+        let tmp = std::env::temp_dir().join(format!("marklore-treedialogs-ai-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = marklore_ai::store::Store::new(tmp.join("ai"));
+        let note_a = tmp.join("Notes").join("A.md");
+        let note_b = tmp.join("Notes").join("B.md");
+        store
+            .change_marks(&note_a, |m| {
+                m.push(serde_json::json!({"id": "m1", "quote": "q", "text": "t"}));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sync_ai_moves(&store, &[(note_a.clone(), note_b.clone())], &[]), None);
+        assert!(store.marks_of(&note_a).unwrap()["marks"].as_array().unwrap().is_empty());
+        assert_eq!(store.marks_of(&note_b).unwrap()["marks"][0]["id"], "m1");
+
+        assert_eq!(sync_ai_trash(&store, &note_b), None);
+        assert!(store.marks_of(&note_b).unwrap()["marks"].as_array().unwrap().is_empty());
+        let trashed_dir = tmp.join("ai").join("marks").join("trashed");
+        assert!(std::fs::read_dir(&trashed_dir).unwrap().next().is_some());
+
+        // Broken store (file instead of directory) logs and returns user-facing error text.
+        let broken_path = tmp.join("not_a_dir");
+        std::fs::write(&broken_path, b"x").unwrap();
+        let broken = marklore_ai::store::Store::new(broken_path);
+        let move_err = sync_ai_moves(&broken, &[(note_a, note_b.clone())], &[]).unwrap();
+        assert!(move_err.contains("同步 AI 标记失败"), "unexpected move err: {move_err}");
+        let trash_err = sync_ai_trash(&broken, &note_b).unwrap();
+        assert!(trash_err.contains("同步 AI 标记失败"), "unexpected trash err: {trash_err}");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn undo_toast_uses_nine_second_duration_and_plain_uses_five() {
+        assert_eq!(show_toast_duration_ms(true), 9000);
+        assert_eq!(show_toast_duration_ms(false), 5000);
+    }
+
+    #[test]
+    fn save_error_conflict_helper_reads_diverged_disk_only_for_external_change() {
+        let dir = std::env::temp_dir().join(format!("marklore-save-err-conflict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.md");
+        std::fs::write(&file, "external disk\n").unwrap();
+
+        let backups = dir.join("backups");
+        let ext_en = marklore_core::library::SaveNoteError::ExternalChange(
+            "“note.md” was just changed by another program; not saved".to_string(),
+        );
+        let ext_zh = marklore_core::library::SaveNoteError::ExternalChange(
+            "“note.md”刚被其他程序修改，未保存".to_string(),
+        );
+        let other = marklore_core::library::SaveNoteError::Other(
+            "“note.md”刚被其他程序修改，未保存".to_string(),
+        );
+
+        assert!(ext_en.is_external_change());
+        assert!(ext_zh.is_external_change());
+        assert!(!other.is_external_change());
+
+        assert_eq!(
+            read_conflict_disk_on_save_error(&file, "old baseline\n", &ext_en),
+            Some("external disk\n".to_string())
+        );
+        assert_eq!(
+            read_conflict_disk_on_save_error(&file, "external disk\n", &ext_en),
+            None
+        );
+        assert_eq!(
+            read_conflict_disk_on_save_error(&file, "old baseline\n", &other),
+            None
+        );
+
+        let typed_err = marklore_core::library::save_note_with_identity_typed(
+            None,
+            &file,
+            "old baseline\n",
+            "local edit\n",
+            &backups,
+        )
+        .unwrap_err();
+        assert!(typed_err.is_external_change());
+        assert_eq!(
+            read_conflict_disk_on_save_error(&file, "old baseline\n", &typed_err),
+            Some("external disk\n".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_dialog_focus_orders_and_clamps_correctly() {
+        // PickFolderFocus: Input -> Cancel -> Move -> Input when candidates exist; skips Move when empty.
+        let mut f = PickFolderFocus::Input;
+        f = f.step(false, true, false);
+        assert_eq!(f, PickFolderFocus::Cancel);
+        f = f.step(false, true, false);
+        assert_eq!(f, PickFolderFocus::Move);
+        f = f.step(false, true, false);
+        assert_eq!(f, PickFolderFocus::Input);
+        f = f.step(true, true, false);
+        assert_eq!(f, PickFolderFocus::Move);
+        assert_eq!(PickFolderFocus::Move.clamp(false), PickFolderFocus::Cancel);
+        assert_eq!(PickFolderFocus::Cancel.step(false, false, false), PickFolderFocus::Input);
+
+        // AskLinksFocus: Children -> Cancel -> Only -> Ok -> Children (footer_only keeps Children untouched).
+        let mut l = AskLinksFocus::Ok;
+        l = l.step(false, true, true, false);
+        assert_eq!(l, AskLinksFocus::Children);
+        assert_eq!(l.step(false, true, true, true), AskLinksFocus::Children);
+        l = l.step(false, true, true, false);
+        assert_eq!(l, AskLinksFocus::Cancel);
+        l = l.step(false, true, true, false);
+        assert_eq!(l, AskLinksFocus::Only);
+        l = l.step(false, true, true, false);
+        assert_eq!(l, AskLinksFocus::Ok);
+        assert_eq!(AskLinksFocus::Only.clamp(true, false), AskLinksFocus::Ok);
+
+        // AskUnifyFocus: disabled Ok when 0 notes starts on Cancel and skips Ok.
+        assert_eq!(AskUnifyFocus::initial(false), AskUnifyFocus::Cancel);
+        assert_eq!(AskUnifyFocus::initial(true), AskUnifyFocus::Ok);
+        assert_eq!(AskUnifyFocus::Ok.clamp(true, false), AskUnifyFocus::Cancel);
+        assert_eq!(AskUnifyFocus::Cancel.step(false, true, false, false), AskUnifyFocus::Deep);
+
+        // PickIndexIssueFocus
+        assert_eq!(PickIndexIssueFocus::initial(true), PickIndexIssueFocus::Ok);
+        assert_eq!(PickIndexIssueFocus::initial(false), PickIndexIssueFocus::Cancel);
+        assert_eq!(PickIndexIssueFocus::Ok.step(false, true), PickIndexIssueFocus::Cancel);
+
+        // AskIndexRepairFocus: Relocate -> Create -> Cancel fallback order; Tab visits Remove, Cancel, Create, Relocate.
+        assert_eq!(AskIndexRepairFocus::initial(true, true), AskIndexRepairFocus::Relocate);
+        assert_eq!(AskIndexRepairFocus::initial(true, false), AskIndexRepairFocus::Create);
+        assert_eq!(AskIndexRepairFocus::initial(false, false), AskIndexRepairFocus::Cancel);
+        let mut r = AskIndexRepairFocus::Remove;
+        r = r.step(false, true, true);
+        assert_eq!(r, AskIndexRepairFocus::Cancel);
+        r = r.step(false, true, true);
+        assert_eq!(r, AskIndexRepairFocus::Create);
+        r = r.step(false, true, true);
+        assert_eq!(r, AskIndexRepairFocus::Relocate);
+        r = r.step(false, true, true);
+        assert_eq!(r, AskIndexRepairFocus::Remove);
+    }
+
+    #[test]
+    fn characterize_tree_dialog_typed_focus_stepping() {
+        // PickFolderFocus: backward wrap, footer_only single-button [Cancel], and missing Move.
+        assert_eq!(PickFolderFocus::Input.step(true, false, false), PickFolderFocus::Cancel);
+        assert_eq!(PickFolderFocus::Cancel.step(true, false, false), PickFolderFocus::Input);
+        assert_eq!(PickFolderFocus::Move.step(false, false, false), PickFolderFocus::Cancel);
+        assert_eq!(PickFolderFocus::Input.step(false, true, true), PickFolderFocus::Input);
+        assert_eq!(PickFolderFocus::Cancel.step(false, true, true), PickFolderFocus::Move);
+        assert_eq!(PickFolderFocus::Move.step(false, true, true), PickFolderFocus::Cancel);
+        assert_eq!(PickFolderFocus::Cancel.step(false, false, true), PickFolderFocus::Cancel);
+        assert_eq!(PickFolderFocus::Cancel.step(true, false, true), PickFolderFocus::Cancel);
+
+        // AskLinksFocus: backward wrap, skipped Children/Only, footer_only, and missing Only.
+        assert_eq!(AskLinksFocus::Cancel.step(true, false, false, false), AskLinksFocus::Ok);
+        assert_eq!(AskLinksFocus::Ok.step(false, false, false, false), AskLinksFocus::Cancel);
+        assert_eq!(AskLinksFocus::Only.step(false, true, false, false), AskLinksFocus::Cancel);
+        assert_eq!(AskLinksFocus::Cancel.step(false, true, true, true), AskLinksFocus::Only);
+        assert_eq!(AskLinksFocus::Ok.step(false, true, true, true), AskLinksFocus::Cancel);
+
+        // AskUnifyFocus: single stop [Cancel] when !has_deep && !has_notes, backward wrap, footer_only.
+        assert_eq!(AskUnifyFocus::Cancel.step(false, false, false, false), AskUnifyFocus::Cancel);
+        assert_eq!(AskUnifyFocus::Cancel.step(true, false, false, false), AskUnifyFocus::Cancel);
+        assert_eq!(AskUnifyFocus::Ok.step(false, false, false, false), AskUnifyFocus::Cancel);
+        assert_eq!(AskUnifyFocus::Deep.step(false, true, true, true), AskUnifyFocus::Deep);
+        assert_eq!(AskUnifyFocus::Deep.step(true, true, true, false), AskUnifyFocus::Ok);
+
+        // PickIndexIssueFocus: single stop [Cancel] when !has_issues, wrap when has_issues.
+        assert_eq!(PickIndexIssueFocus::Cancel.step(false, false), PickIndexIssueFocus::Cancel);
+        assert_eq!(PickIndexIssueFocus::Cancel.step(true, false), PickIndexIssueFocus::Cancel);
+        assert_eq!(PickIndexIssueFocus::Ok.step(false, false), PickIndexIssueFocus::Cancel);
+        assert_eq!(PickIndexIssueFocus::Cancel.step(true, true), PickIndexIssueFocus::Ok);
+
+        // AskIndexRepairFocus: backward wrap and skipped Create / Relocate.
+        assert_eq!(AskIndexRepairFocus::Remove.step(true, true, true), AskIndexRepairFocus::Relocate);
+        assert_eq!(AskIndexRepairFocus::Cancel.step(false, false, true), AskIndexRepairFocus::Relocate);
+        assert_eq!(AskIndexRepairFocus::Relocate.step(true, false, true), AskIndexRepairFocus::Cancel);
+        assert_eq!(AskIndexRepairFocus::Create.step(false, false, true), AskIndexRepairFocus::Cancel);
+        assert_eq!(AskIndexRepairFocus::Create.step(false, true, false), AskIndexRepairFocus::Remove);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn characterize_tree_picker_candidate_arrows_clamp() {
+        // Tree candidate picker arrows clamp at 0 and len - 1 (and no-op on empty / single).
+        let mut cx = gpui::TestAppContext::single();
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        };
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            crate::shell::Shell::new(
+                None,
+                Default::default(),
+                style,
+                "test-picker-clamp",
+                100,
+                PathBuf::from("test-settings.cfg"),
+                window,
+                cx,
+            )
+        });
+        let make_opts = |n: usize| -> Vec<FolderOption> {
+            (0..n)
+                .map(|i| FolderOption {
+                    path: PathBuf::from(format!("f{i}")),
+                    name: format!("f{i}"),
+                    rel: format!("f{i}"),
+                })
+                .collect()
+        };
+        let selected = |vcx: &mut gpui::VisualTestContext, shell: &gpui::Entity<Shell>| {
+            vcx.update(|_, cx| match &shell.read(cx).tree_dialog {
+                Some(TreeDialog::PickFolder { selected_ix, .. }) => *selected_ix,
+                _ => panic!("expected PickFolder"),
+            })
+        };
+
+        // Empty list: stays 0.
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.tree_dialog = Some(TreeDialog::PickFolder {
+                    source_path: PathBuf::from("a.md"),
+                    source_name: "a.md".into(),
+                    all_folders: Vec::new(),
+                    filtered: Vec::new(),
+                    selected_ix: 0,
+                    scroll: ScrollHandle::new(),
+                    last_query: String::new(),
+                    kb_focus: PickFolderFocus::Input,
+                });
+                s.step_tree_picker(1, cx);
+                s.step_tree_picker(-1, cx);
+            });
+        });
+        assert_eq!(selected(vcx, &shell), 0);
+
+        // Single item: stays 0 in both directions.
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                if let Some(TreeDialog::PickFolder { filtered, .. }) = &mut s.tree_dialog {
+                    *filtered = make_opts(1);
+                }
+                s.step_tree_picker(1, cx);
+            });
+        });
+        assert_eq!(selected(vcx, &shell), 0);
+        vcx.update(|_, cx| shell.update(cx, |s, cx| s.step_tree_picker(-1, cx)));
+        assert_eq!(selected(vcx, &shell), 0);
+
+        // Multi-item (3): clamps at top (0) and bottom (2).
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                if let Some(TreeDialog::PickFolder { filtered, selected_ix, .. }) = &mut s.tree_dialog {
+                    *filtered = make_opts(3);
+                    *selected_ix = 0;
+                }
+                s.step_tree_picker(-1, cx);
+            });
+        });
+        assert_eq!(selected(vcx, &shell), 0);
+        vcx.update(|_, cx| shell.update(cx, |s, cx| s.step_tree_picker(1, cx)));
+        assert_eq!(selected(vcx, &shell), 1);
+        vcx.update(|_, cx| shell.update(cx, |s, cx| s.step_tree_picker(1, cx)));
+        assert_eq!(selected(vcx, &shell), 2);
+        vcx.update(|_, cx| shell.update(cx, |s, cx| s.step_tree_picker(1, cx)));
+        assert_eq!(selected(vcx, &shell), 2);
+        vcx.update(|_, cx| shell.update(cx, |s, cx| s.step_tree_picker(-1, cx)));
+        assert_eq!(selected(vcx, &shell), 1);
+    }
+
+    #[test]
+    fn probe_tree_menu_target_capped_limits_note_and_index_reads_to_64_kib() {
+        let dir = std::env::temp_dir().join(format!("marklore-tree-probe-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // > 64 KiB note: heading at top is found, content after 64 KiB is never read.
+        let note_path = dir.join("old-name.md");
+        let mut note_bytes = String::from("# 新标题\n\n");
+        while note_bytes.len() < 128 * 1024 {
+            note_bytes.push_str("padding line for bounded tree menu probe\n");
+        }
+        std::fs::write(&note_path, &note_bytes).unwrap();
+
+        // > 64 KiB _目录.md: missing entry before 64 KiB is counted, missing entry after 64 KiB is beyond cap.
+        let folder = dir.join("closed");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("filler.md"), "# Filler\n").unwrap();
+        let idx_path = folder.join("_目录.md");
+        let mut idx_bytes = String::from("- [Missing Early](missing-early.md)\n");
+        while idx_bytes.len() < (TREE_MENU_READ_CAP as usize) + 1024 {
+            idx_bytes.push_str("  - [Filler](filler.md)\n");
+        }
+        idx_bytes.push_str("- [Missing Late](missing-late.md)\n");
+        std::fs::write(&idx_path, &idx_bytes).unwrap();
+
+        let note_target = TreeMenuTarget {
+            path: note_path,
+            name: "old-name.md".into(),
+            folder: dir.clone(),
+            is_dir: false,
+            top: None,
+            is_index: false,
+            index_path: None,
+            heading: None,
+            mismatch: false,
+            missing_count: 0,
+            has_subpages: false,
+        };
+        let drafts = std::collections::HashMap::new();
+        let note_probe = probe_tree_menu_target_capped(&note_target, true, true, false, &drafts);
+        assert_eq!(note_probe.heading.as_deref(), Some("新标题"));
+        assert!(note_probe.mismatch);
+
+        let dir_target = TreeMenuTarget {
+            path: folder.clone(),
+            name: "closed".into(),
+            folder: dir.clone(),
+            is_dir: true,
+            top: None,
+            is_index: false,
+            index_path: None,
+            heading: None,
+            mismatch: false,
+            missing_count: 0,
+            has_subpages: false,
+        };
+        let dir_probe = probe_tree_menu_target_capped(&dir_target, false, false, true, &drafts);
+        assert_eq!(dir_probe.index_path.as_deref(), Some(idx_path.as_path()));
+        assert_eq!(dir_probe.missing_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_as_stamp_and_index_guards_reject_diff_and_patch_targets() {
+        for note in ["a.md", "b.markdown", "c.txt"] {
+            assert!(should_stamp_save_as_target(Path::new(note)), "{note}");
+            assert!(should_index_saved_file(Path::new(note)), "{note}");
+        }
+        for diff in ["a.diff", "b.patch", "C.DIFF", "D.PATCH"] {
+            assert!(!should_stamp_save_as_target(Path::new(diff)), "{diff}");
+            assert!(!should_index_saved_file(Path::new(diff)), "{diff}");
+        }
+    }
+
+    #[test]
+    fn default_names_follow_language_and_english_suffix_numbering_matches_zh() {
+        assert_eq!(t(crate::appshell::UNTITLED), "未命名.md");
+        assert_eq!(
+            crate::appshell::untitled_path_named(1, "").file_name().and_then(|n| n.to_str()),
+            Some("未命名.md")
+        );
+        let en_untitled = marklore_core::i18n::lookup_en(crate::appshell::UNTITLED).expect("en untitled");
+        assert_eq!(en_untitled, "Untitled.md");
+        assert_eq!(
+            crate::appshell::untitled_path_named(1, en_untitled).file_name().and_then(|n| n.to_str()),
+            Some("Untitled.md")
+        );
+        assert_eq!(marklore_core::i18n::lookup_en("新建文件夹"), Some("New folder"));
+        assert_eq!(marklore_core::i18n::lookup_en("新页面名称"), Some("New page name"));
+        assert_eq!(marklore_core::i18n::lookup_en("新文件夹名称"), Some("New folder name"));
+
+        let dir = std::env::temp_dir().join(format!("marklore-default-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // English default note name gets "(2)" suffix on second creation in the same folder.
+        assert_eq!(treeops::free_name(&dir, en_untitled, None).unwrap(), "Untitled.md");
+        std::fs::write(dir.join("Untitled.md"), "# Untitled\n").unwrap();
+        assert_eq!(treeops::free_name(&dir, en_untitled, None).unwrap(), "Untitled (2).md");
+        std::fs::write(dir.join("Untitled (2).md"), "# Untitled (2)\n").unwrap();
+        assert_eq!(treeops::free_name(&dir, en_untitled, None).unwrap(), "Untitled (3).md");
+
+        // Chinese default note name keeps identical numbering behavior.
+        assert_eq!(treeops::free_name(&dir, crate::appshell::UNTITLED, None).unwrap(), "未命名.md");
+        std::fs::write(dir.join("未命名.md"), "# 未命名\n").unwrap();
+        assert_eq!(treeops::free_name(&dir, crate::appshell::UNTITLED, None).unwrap(), "未命名 (2).md");
+
+        // Folder uniqueness numbering works identically in English and Chinese.
+        let en_folder = marklore_core::i18n::lookup_en("新建文件夹").unwrap();
+        assert_eq!(treeops::free_name(&dir, en_folder, None).unwrap(), "New folder");
+        std::fs::create_dir(dir.join("New folder")).unwrap();
+        assert_eq!(treeops::free_name(&dir, en_folder, None).unwrap(), "New folder (2)");
+
+        // User-typed names passed to create_entry_with_template are never translated.
+        let backups = dir.join(".backups");
+        let drafts = std::collections::HashMap::new();
+        let (created_zh, _) = treeops::create_entry_with_template(
+            &dir,
+            &dir,
+            "我的笔记",
+            false,
+            None,
+            &drafts,
+            &backups,
+            None,
+        )
+        .unwrap();
+        assert_eq!(created_zh.file_name().and_then(|n| n.to_str()), Some("我的笔记.md"));
+        let (created_en, _) = treeops::create_entry_with_template(
+            &dir,
+            &dir,
+            "Meeting Notes",
+            false,
+            None,
+            &drafts,
+            &backups,
+            None,
+        )
+        .unwrap();
+        assert_eq!(created_en.file_name().and_then(|n| n.to_str()), Some("Meeting Notes.md"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tree_write_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(feature = "shot")]
+    fn reload_test_editor(path: PathBuf, text: &str, cx: &mut App) -> gpui::Entity<crate::editor::Editor> {
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: gpui::px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        };
+        cx.new(|cx| crate::editor::Editor::from_text(path, text.into(), None, style, "test", 100, PathBuf::new(), cx))
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn index_edit_completion_keeps_a_newer_clean_reload() {
+        gpui::TestAppContext::single().update(|cx| {
+            let path = PathBuf::from("SUMMARY.md");
+            let before = "- [A](a.md)\n- [B](b.md)\n";
+            let written = "- [A](a.md)\n  - [B](b.md)\n";
+            let newer = "- [Newer](newer.md)\n";
+            let ed = reload_test_editor(path.clone(), before, cx);
+            ed.update(cx, |ed, cx| {
+                ed.apply_document_text(newer.to_owned(), false, cx);
+                assert!(!ed.has_changes());
+                assert!(!reload_clean_editor(ed, &path, Some(before), written, cx));
+                assert_eq!(ed.file_text(), newer);
+                assert_eq!(ed.saved_text().as_str(), newer);
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn completion_reload_keeps_an_inline_edit_in_progress() {
+        gpui::TestAppContext::single().update(|cx| {
+            let path = PathBuf::from("Note.md");
+            let before = "# Note\n\n[T](../T.md)\n";
+            let written = "# Note\n\n[T](../../T.md)\n";
+            let ed = reload_test_editor(path.clone(), before, cx);
+            ed.update(cx, |ed, cx| {
+                // Document text unchanged, but an open property editor holds
+                // typed input that a reload would drop.
+                ed.prop_card.editing = Some(crate::propcard::PropEdit::First);
+                assert!(!ed.has_changes());
+                assert_eq!(ed.file_text(), before);
+                assert!(!reload_clean_editor(ed, &path, Some(before), written, cx));
+                assert_eq!(ed.saved_text().as_str(), before);
+                assert_eq!(ed.file_text(), before);
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn move_rewrite_updates_a_clean_editor_opened_after_the_pump() {
+        let dir = std::env::temp_dir().join(format!("marklore-late-move-editor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Area")).unwrap();
+        std::fs::create_dir(dir.join("Archive")).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let area = root.join("Area");
+        let archive = root.join("Archive");
+        let old_path = area.join("Note.md");
+        let old_text = "# Note\n\n[Target](../Target.md)\n";
+        std::fs::write(&old_path, old_text).unwrap();
+        std::fs::write(root.join("Target.md"), "# Target\n").unwrap();
+        let drafts = std::collections::HashMap::new();
+        let roots = [root.clone()];
+        let scope = marklore_core::treeops::LinkScope { roots: &roots, excluded: &[] };
+        let plan = treeops::plan_library_move(&root, &area, &archive, &drafts, scope).unwrap();
+
+        gpui::TestAppContext::single().update(|cx| {
+            let old_path_str = old_path.to_string_lossy().into_owned();
+            let ed = reload_test_editor(old_path, old_text, cx);
+            let outcome = treeops::execute_library_move_with_undo(
+                scope, &plan, false, true, &drafts, &root.join("backups"), None,
+            ).unwrap();
+            let new_path = PathBuf::from(outcome.case_twins.moved_path(&old_path_str, &outcome_move_paths(&outcome)));
+            assert_eq!(new_path, archive.join("Area").join("Note.md"));
+            let (path, before, after) = outcome.disk_rewrites.iter()
+                .find(|(path, _, _)| path == &new_path).unwrap();
+            ed.update(cx, |ed, cx| {
+                ed.set_file_path(new_path, cx);
+                assert!(reload_clean_editor(ed, path, Some(before), after, cx));
+                assert_eq!(ed.file_text(), "# Note\n\n[Target](../../Target.md)\n");
+                assert!(!ed.has_changes());
+            });
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn characterization_index_new_page_folder_and_undo_redo_outcomes() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!(
+            "marklore-t75h-char-ix-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1) New page from index + undo/redo outcomes.
+        let page = dir.join("PageA.md");
+        let initial_page = "# PageA\n";
+        let page_id = treeops::create_file_atomic_no_replace_with_id(&page, initial_page.as_bytes())
+            .expect("create new index page");
+        assert_eq!(std::fs::read_to_string(&page).unwrap(), initial_page);
+
+        // Creating the same page again refuses with AlreadyExists without overwriting.
+        let dup_err = treeops::create_file_atomic_no_replace_with_id(&page, b"# Overwrite\n").unwrap_err();
+        assert_eq!(dup_err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&page).unwrap(), initial_page);
+
+        // Undo of untouched created page fails safe with Unsupported and leaves the file intact.
+        match treeops::recycle_file_matching_identity(
+            Some(&dir),
+            &page,
+            &page_id,
+            initial_page.as_bytes(),
+        ) {
+            Err(treeops::RecycleCheckedError::Unsupported(msg)) => {
+                assert!(msg.contains("PageA.md"), "unexpected unsupported msg: {msg}");
+            }
+            other => panic!("expected Unsupported on untouched page recycle, got {other:?}"),
+        }
+        assert!(page.is_file());
+
+        // Undo after user edits the page returns Changed.
+        std::fs::write(&page, "# PageA\n\nedited\n").unwrap();
+        assert!(matches!(
+            treeops::recycle_file_matching_identity(
+                Some(&dir),
+                &page,
+                &page_id,
+                initial_page.as_bytes(),
+            ),
+            Err(treeops::RecycleCheckedError::Changed)
+        ));
+
+        // Redo (restore) after the file is gone re-creates it with a fresh identity.
+        std::fs::remove_file(&page).unwrap();
+        let restored_id = treeops::create_file_atomic_no_replace_with_id(&page, initial_page.as_bytes())
+            .expect("redo restore page");
+        assert_eq!(std::fs::read_to_string(&page).unwrap(), initial_page);
+        assert_eq!(restored_id.size, initial_page.len() as u64);
+
+        // 2) New folder with starter index + undo/redo outcomes.
+        let starter = treeops::INDEX_NAMES[0];
+        let initial_folder = "# FolderA\n\n";
+        let created_folder =
+            treeops::create_folder_with_index(Some(&dir), &dir, "FolderA", starter, initial_folder.as_bytes())
+                .expect("create new index folder");
+        assert!(created_folder.folder_path.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(&created_folder.index_path).unwrap(),
+            initial_folder
+        );
+
+        // Duplicate folder fails with AlreadyExists.
+        assert!(matches!(
+            treeops::create_folder_with_index(
+                Some(&dir),
+                &dir,
+                "FolderA",
+                starter,
+                initial_folder.as_bytes(),
+            ),
+            Err(treeops::FolderCreateError::AlreadyExists(_))
+        ));
+
+        // Undo of untouched created folder fails safe with Unsupported.
+        assert!(matches!(
+            treeops::recycle_folder_with_index_matching_identity(
+                Some(&dir),
+                &created_folder.folder_path,
+                starter,
+                &created_folder.index_file_id,
+                initial_folder.as_bytes(),
+            ),
+            Err(treeops::RecycleCheckedError::Unsupported(_))
+        ));
+
+        // Adding another file inside the folder causes recycle to return Changed.
+        std::fs::write(created_folder.folder_path.join("extra.md"), "# Extra\n").unwrap();
+        assert!(matches!(
+            treeops::recycle_folder_with_index_matching_identity(
+                Some(&dir),
+                &created_folder.folder_path,
+                starter,
+                &created_folder.index_file_id,
+                initial_folder.as_bytes(),
+            ),
+            Err(treeops::RecycleCheckedError::Changed)
+        ));
+
+        // 3) Missing folder creation from index entry (`create_folder`).
+        let missing_dir =
+            treeops::create_folder(&dir, &dir, "MissingFolder", Some((starter, b"# MissingFolder\n")))
+                .expect("create missing folder");
+        assert!(missing_dir.join(starter).is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn characterization_creates_wait_and_queued_move_while_write_holds_lock() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!(
+            "marklore-t75h-char-lock-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hold_file = dir.join("hold.md");
+        let src_note = dir.join("MoveMe.md");
+        let ref_note = dir.join("Ref.md");
+        let dest_dir = dir.join("Sub");
+        let backups = dir.join(".backups");
+        std::fs::create_dir_all(&dest_dir).unwrap();
+        std::fs::write(&hold_file, "# Hold\n").unwrap();
+        std::fs::write(&src_note, "# MoveMe\n").unwrap();
+        std::fs::write(&ref_note, "# Ref\n\n[MoveMe](MoveMe.md)\n").unwrap();
+
+        let roots = vec![dir.clone()];
+        let drafts = std::collections::HashMap::new();
+        let plan = treeops::plan_library_move(
+            &dir,
+            &src_note,
+            &dest_dir,
+            &drafts,
+            treeops::LinkScope { roots: &roots, excluded: &[] },
+        )
+        .expect("plan move");
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hold_path = hold_file.clone();
+        let holder = std::thread::spawn(move || {
+            let _ = treeops::rewrite_note(&hold_path, &hold_path, |_| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+                None
+            });
+        });
+        locked_rx.recv().expect("holder acquired tree write lock");
+
+        // While another write holds the tree write lock, index creates wait
+        // for it (no Busy refusal) and complete once it is released.
+        let creates = {
+            let d = dir.clone();
+            std::thread::spawn(move || {
+                let page = treeops::create_file_atomic_no_replace_with_id(&d.join("Waited.md"), b"# Waited\n");
+                let folder = treeops::create_folder_with_index(
+                    Some(&d),
+                    &d,
+                    "WaitedDir",
+                    treeops::INDEX_NAMES[0],
+                    b"# WaitedDir\n",
+                );
+                let missing = treeops::create_folder(&d, &d, "WaitedMissingDir", None);
+                (page.is_ok(), folder.is_ok(), missing.is_ok())
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!dir.join("Waited.md").exists());
+        assert!(!dir.join("WaitedDir").exists());
+        assert!(!dir.join("WaitedMissingDir").exists());
+
+        // A queued move started while the lock is held waits for release and then commits cleanly.
+        let (move_started_tx, move_started_rx) = std::sync::mpsc::channel();
+        let move_roots = roots.clone();
+        let move_backups = backups.clone();
+        let mover = std::thread::spawn(move || {
+            let _ = move_started_tx.send(());
+            treeops::execute_library_move_with_undo(
+                treeops::LinkScope { roots: &move_roots, excluded: &[] },
+                &plan,
+                false,
+                true,
+                &std::collections::HashMap::new(),
+                &move_backups,
+                None,
+            )
+        });
+        move_started_rx.recv().unwrap();
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+
+        let outcome = mover.join().unwrap().expect("queued move commits after lock release");
+        assert!(!src_note.exists());
+        assert!(dest_dir.join("MoveMe.md").is_file());
+        assert_eq!(outcome.rewritten_count, 1);
+        assert!(
+            std::fs::read_to_string(&ref_note)
+                .unwrap()
+                .contains("Sub/MoveMe.md")
+        );
+        assert_eq!(creates.join().unwrap(), (true, true, true), "the waiting creates ran after release");
+        assert_eq!(std::fs::read_to_string(dir.join("Waited.md")).unwrap(), "# Waited\n");
+        assert!(dir.join("WaitedDir").join(treeops::INDEX_NAMES[0]).is_file());
+        assert!(dir.join("WaitedMissingDir").is_dir());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An index create asked for while a move runs waits behind it in the
+    /// queue. The move's confirmed paths reach the waiting job, and in its
+    /// turn the write finds the index's folder where the move left it and
+    /// creates the page there.
+    #[test]
+    fn index_create_requested_during_a_move_completes_after_it() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-t75l-create-after-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let chapter = dir.join("Chapter");
+        let part = dir.join("Part");
+        std::fs::create_dir_all(&chapter).unwrap();
+        std::fs::create_dir_all(&part).unwrap();
+        let index = chapter.join(treeops::INDEX_NAMES[0]);
+        std::fs::write(&index, "# Chapter\n").unwrap();
+        let roots = vec![dir.clone()];
+        let drafts = std::collections::HashMap::new();
+        let plan = treeops::plan_library_move(&dir, &chapter, &part, &drafts, treeops::LinkScope { roots: &roots, excluded: &[] })
+            .expect("plan move");
+
+        // The move is the running write; the create asked for meanwhile
+        // waits in the queue with the paths as they were then.
+        let mut q = TreeWriteQueue::new(None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (root, index_file, folder) = (dir.clone(), index.clone(), chapter.clone());
+        q.push_back(TreeOpJob::IndexPageEffect {
+            editor: gpui::WeakEntity::new_invalid(),
+            moved: MovedSince::default(),
+            write: Box::new(move |moved: &MovedSince| {
+                let (index_now, folder_now, made) =
+                    crate::indexview::new_page_write(Some(root), &index_file, &folder, "Page.md", "# Page\n", moved);
+                let _ = tx.send((index_now, folder_now, made.is_ok()));
+                let apply: EditorApply = Box::new(|_, _| {});
+                IndexWritten::from(apply)
+            }),
+        });
+        let outcome = treeops::execute_library_move_with_undo(
+            treeops::LinkScope { roots: &roots, excluded: &[] },
+            &plan,
+            false,
+            true,
+            &std::collections::HashMap::new(),
+            &dir.join(".backups"),
+            None,
+        )
+        .expect("move commits");
+        // Applying the move's outcome remaps what waits in the queue.
+        let moves: Vec<(String, String)> = outcome
+            .moves
+            .iter()
+            .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
+            .collect();
+        q.remap_queued_paths(&moves, &outcome.case_twins);
+
+        // Its turn: the create runs after the move, in the moved folder.
+        let Some(TreeOpJob::IndexPageEffect { moved, write, .. }) = q.pop_front() else {
+            panic!("the create waits in the queue");
+        };
+        let _ = write(&moved);
+        let (index_now, folder_now, made) = rx.recv().unwrap();
+        let moved_chapter = part.join("Chapter");
+        assert!(made, "the queued create completes after the move");
+        assert_eq!(folder_now, moved_chapter);
+        assert_eq!(index_now, moved_chapter.join(treeops::INDEX_NAMES[0]));
+        assert_eq!(std::fs::read_to_string(moved_chapter.join("Page.md")).unwrap(), "# Page\n");
+        assert!(!chapter.exists(), "nothing was recreated where the folder used to be");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn moves_of(from: &std::path::Path, to: &std::path::Path) -> Vec<(String, String)> {
+        vec![(from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())]
+    }
+
+    /// A missing folder index created while its folder is renamed: the
+    /// queued write remaps the whole target, so the index goes into the
+    /// renamed folder and no second folder appears under the old name.
+    #[test]
+    fn queued_missing_index_follows_a_rename_of_its_folder() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-t75l-missing-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (sub, renamed) = (dir.join("A").join("Sub"), dir.join("A").join("Renamed"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("Note.md"), "# Note\n").unwrap();
+        let index_name = treeops::INDEX_NAMES[0];
+
+        let mut moved = MovedSince::default();
+        std::fs::rename(&sub, &renamed).unwrap();
+        moved.push(&moves_of(&sub, &renamed), &treeops::CaseTwins::default());
+        let make = crate::indexview::MissingMake::Folder(Some((index_name.to_string(), "# Sub\n".to_string())));
+        let made = crate::indexview::missing_entry_write(&dir, &sub, "Sub", make, &moved);
+        let crate::indexview::MissingCreated::Done { path, created } = made else {
+            panic!("the index is created: {made:?}");
+        };
+        assert_eq!(path, renamed);
+        // Only the index is new: notes already in the folder are untouched.
+        assert_eq!(created, renamed.join(index_name));
+        assert_eq!(std::fs::read_to_string(renamed.join(index_name)).unwrap(), "# Sub\n");
+        assert!(!sub.exists(), "no second folder under the old name");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Trash succeeds while index page writes wait: those inside the trashed
+    /// folder refuse, even though a replacement folder now has its path;
+    /// one for its parent still runs.
+    #[test]
+    fn queued_index_writes_refuse_a_replacement_of_a_trashed_folder() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-t75l-trash-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let chapter = dir.join("Chapter");
+        std::fs::create_dir_all(&chapter).unwrap();
+        let index = chapter.join(treeops::INDEX_NAMES[0]);
+        std::fs::write(&index, "# Chapter\n").unwrap();
+
+        let mut q = TreeWriteQueue::new(None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        for (folder, index_file) in [(chapter.clone(), index.clone()), (dir.clone(), dir.join(treeops::INDEX_NAMES[0]))] {
+            let (root, tx) = (dir.clone(), tx.clone());
+            q.push_back(TreeOpJob::IndexPageEffect {
+                editor: gpui::WeakEntity::new_invalid(),
+                moved: MovedSince::default(),
+                write: Box::new(move |moved: &MovedSince| {
+                    let (_, _, made) =
+                        crate::indexview::new_page_write(Some(root), &index_file, &folder, "Page.md", "# Page\n", moved);
+                    let _ = tx.send(made);
+                    let apply: EditorApply = Box::new(|_, _| {});
+                    IndexWritten::from(apply)
+                }),
+            });
+        }
+        // The trash ran, and a queued New Folder made a replacement.
+        std::fs::remove_dir_all(&chapter).unwrap();
+        let twins = treeops::CaseTwins::read([&chapter]);
+        std::fs::create_dir_all(&chapter).unwrap();
+        q.mark_trashed_in_queue(&chapter, &twins);
+
+        for _ in 0..2 {
+            let Some(TreeOpJob::IndexPageEffect { moved, write, .. }) = q.pop_front() else {
+                panic!("the creates wait in the queue");
+            };
+            let _ = write(&moved);
+        }
+        let inside = rx.recv().unwrap();
+        assert!(
+            matches!(&inside, Err(crate::indexview::NewPageError::Invalid(msg)) if msg == marklore_core::i18n::t("所在的文件夹不存在")),
+            "{inside:?}"
+        );
+        assert!(!chapter.join("Page.md").exists(), "nothing is written into the replacement");
+        assert!(rx.recv().unwrap().is_ok(), "a write outside the trashed folder runs");
+        assert!(dir.join("Page.md").is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A queued create checks its target under the library holding it when
+    /// the job starts: after a move to another library it creates there, and
+    /// once no library holds it, it refuses.
+    #[test]
+    fn queued_create_resolves_the_library_root_in_its_turn() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-t75l-root-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (lib_a, lib_b) = (dir.join("LibA"), dir.join("LibB"));
+        let (chapter, moved_chapter) = (lib_a.join("Chapter"), lib_b.join("Chapter"));
+        std::fs::create_dir_all(&chapter).unwrap();
+        std::fs::create_dir_all(&lib_b).unwrap();
+        let index_name = treeops::INDEX_NAMES[0];
+        std::fs::write(chapter.join(index_name), "# Chapter\n").unwrap();
+
+        // Chapter moved from library A to B while the create waited.
+        std::fs::rename(&chapter, &moved_chapter).unwrap();
+        let mut moved = MovedSince::default();
+        moved.push(&moves_of(&chapter, &moved_chapter), &treeops::CaseTwins::default());
+        moved.set_roots(vec![lib_a.clone(), lib_b.clone()]);
+        let (index_now, folder_now, made) = crate::indexview::new_page_write(
+            Some(lib_a.clone()),
+            &chapter.join(index_name),
+            &chapter,
+            "Page.md",
+            "# Page\n",
+            &moved,
+        );
+        assert!(made.is_ok(), "{made:?}");
+        assert_eq!(folder_now, moved_chapter);
+        assert_eq!(index_now, moved_chapter.join(index_name));
+        assert!(moved_chapter.join("Page.md").is_file());
+
+        // Library B removed from the list before the job's turn.
+        let mut gone = MovedSince::default();
+        gone.set_roots(vec![lib_a.clone()]);
+        let refused = |r: &Result<_, crate::indexview::NewPageError>| {
+            matches!(r, Err(crate::indexview::NewPageError::Invalid(msg)) if msg == marklore_core::i18n::t("仅支持在笔记库内创建页面"))
+        };
+        let (_, _, made) =
+            crate::indexview::new_page_write(Some(lib_b.clone()), &moved_chapter.join(index_name), &moved_chapter, "Other.md", "# Other\n", &gone);
+        assert!(refused(&made), "{made:?}");
+        assert!(!moved_chapter.join("Other.md").exists());
+        let make = crate::indexview::MissingMake::Note("# Other\n".to_string());
+        let missing = crate::indexview::missing_entry_write(&lib_b, &moved_chapter.join("Other.md"), "Other.md", make, &gone);
+        assert!(matches!(missing, crate::indexview::MissingCreated::Invalid(_)), "{missing:?}");
+        assert!(!moved_chapter.join("Other.md").exists(), "nothing is written under a removed library");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A confirmed tree rewrite makes an open note forget its saved identity
+    /// when it changed the note's file: the note or a folder above it moved
+    /// or was renamed, or the rewrite wrote the note. Others keep theirs.
+    #[test]
+    fn open_note_forgets_saved_identity_when_a_tree_rewrite_changes_its_file() {
+        let changed = |p: &str, moves: &[(String, String)], keys: &std::collections::HashSet<String>| {
+            open_note_identity_changed(p, &treeops::CaseTwins::default().moved_path(p, moves), keys)
+        };
+        let moves = vec![("/lib/A".to_string(), "/lib/B/A".to_string())];
+        let rewritten: std::collections::HashSet<String> =
+            [treeops::path_key("/lib/Ref.md")].into_iter().collect();
+        assert!(changed("/lib/A/x.md", &moves, &rewritten));
+        assert!(changed("/lib/A", &moves, &rewritten));
+        assert!(changed("/lib/Ref.md", &moves, &rewritten));
+        assert!(!changed("/lib/Other.md", &moves, &rewritten));
+        assert!(!changed("/lib/AB.md", &moves, &rewritten));
+        assert!(!changed("/lib/A/x.md", &[], &std::collections::HashSet::new()));
+    }
+
+    /// AI proposal writes wait their turn: an accepted edit's save carries
+    /// the review decision as its report (told that save's own result), an
+    /// accepted new note is a queued write, and neither counts as a
+    /// save-before-close.
+    #[test]
+    fn ai_proposal_jobs_queue_behind_the_save_and_are_not_save_close() {
+        let mut q = TreeWriteQueue::new(None);
+        let ed = gpui::EntityId::from(7u64);
+        q.push_back(TreeOpJob::SaveNote {
+            editor_id: ed,
+            rename_heading: false,
+            after: SaveAfter::None,
+            report: Some(Box::new(|_: bool, _: &mut gpui::Window, _: &mut gpui::Context<crate::shell::Shell>| {})),
+        });
+        q.push_back(TreeOpJob::AiNewNote {
+            write: Box::new(|| {
+                Box::new(|_: &mut crate::shell::Shell, _: &mut gpui::Window, _: &mut gpui::Context<crate::shell::Shell>| {})
+                    as crate::treedialogs::ShellApply
+            }),
+        });
+        assert!(q.is_busy());
+        assert!(!q.is_save_close());
+        let save = q.pop_front();
+        assert!(matches!(save, Some(TreeOpJob::SaveNote { editor_id, report: Some(_), .. }) if editor_id == ed));
+        assert!(!save.unwrap().is_save_close());
+        assert!(matches!(q.pop_front(), Some(TreeOpJob::AiNewNote { .. })));
+        assert!(!q.is_busy());
+    }
+
+    /// Image import copies into `assets` without the tree write lock: only
+    /// the queue (`ImportAssets`) keeps it from running in the middle of a
+    /// move or rename of that folder.
+    #[test]
+    fn characterization_image_import_ignores_the_tree_lock() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-img-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("Note.md");
+        std::fs::write(&note, "# Note\n").unwrap();
+        let hold_file = dir.join("hold.md");
+        std::fs::write(&hold_file, "# Hold\n").unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _ = treeops::rewrite_note(&hold_file, &hold_file, |_| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+                None
+            });
+        });
+        locked_rx.recv().expect("holder acquired tree write lock");
+        let png = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0];
+        let imported = marklore_core::imginsert::import_image_bytes(&note, &png, ".png", "image");
+        let assets_written = dir.join("assets").is_dir();
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(imported.is_ok(), "{:?}", imported.as_ref().err());
+        assert!(assets_written, "the copy finished while the tree lock was held");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The AI new-note write itself waits for the tree write lock, so inside
+    /// the queue it runs after any tree write already holding it.
+    #[test]
+    fn characterization_ai_new_note_write_waits_for_the_tree_lock() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-ai-newnote-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("New.md");
+        let backups = dir.join("backups");
+        let hold_file = dir.join("hold.md");
+        std::fs::write(&hold_file, "# Hold\n").unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _ = treeops::rewrite_note(&hold_file, &hold_file, |_| {
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+                None
+            });
+        });
+        locked_rx.recv().expect("holder acquired tree write lock");
+        let (root, d, b) = (dir.clone(), dest.clone(), backups.clone());
+        let writer = std::thread::spawn(move || {
+            marklore_core::library::save_new_or_existing_note_with_identity(Some(&root), &d, "# New\n", &b, None)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!dest.exists(), "the note write waits while another tree write holds the lock");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(writer.join().unwrap().is_ok());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "# New\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_write_queue_owner_tracks_save_close_busy_and_last_move_token() {
+        let mut q = TreeWriteQueue::new(None);
+        assert!(!q.is_busy());
+        assert!(!q.is_save_close());
+        assert_eq!(q.last_move_token(), None);
+        assert!(q.last_move().is_none());
+
+        q.set_active_save_close(true);
+        assert!(q.is_save_close());
+        q.set_active_save_close(false);
+        assert!(!q.is_save_close());
+
+        let dummy_id = gpui::EntityId::from(1u64);
+        q.push_back(TreeOpJob::SaveNote {
+            editor_id: dummy_id,
+            rename_heading: false,
+            after: SaveAfter::None,
+            report: None,
+        });
+        assert!(q.is_busy());
+        assert!(!q.is_save_close());
+
+        q.push_back(TreeOpJob::SaveNote {
+            editor_id: dummy_id,
+            rename_heading: false,
+            after: SaveAfter::ConfirmClose(crate::shell::AfterClose::Tab),
+            report: None,
+        });
+        assert!(q.is_save_close());
+
+        assert!(q.pop_front().is_some());
+        assert!(q.is_save_close());
+        assert!(q.pop_front().is_some());
+        assert!(!q.is_busy());
+        assert!(!q.is_save_close());
+
+        // Move token increments on record_move and returns None after take_last_move.
+        let batch = treeops::UndoBatch {
+            kind: treeops::UndoKind::Rename { name: "a.md".into(), to: "b.md".into() },
+            moves: Vec::new(),
+            move_ids: Vec::new(),
+            writes: Vec::new(),
+            draft_undos: Vec::new(),
+            links: false,
+            anchors: Vec::new(),
+        };
+        let id1 = q.record_move(batch.clone());
+        assert_eq!(q.last_move_token(), Some(id1));
+        assert!(q.last_move().is_some());
+
+        // Mismatched id update is ignored; matching id update replaces the batch.
+        let mut batch2 = batch.clone();
+        batch2.links = true;
+        q.update_last_move_if_matching(id1.wrapping_add(99), batch2.clone());
+        assert!(!q.last_move().unwrap().links);
+        q.update_last_move_if_matching(id1, batch2);
+        assert!(q.last_move().unwrap().links);
+
+        let taken = q.take_last_move().expect("take last move");
+        assert!(taken.links);
+        assert_eq!(q.last_move_token(), None);
+        q.restore_last_move(taken);
+        assert_eq!(q.last_move_token(), Some(id1));
+        q.bump_move_id();
+        assert_eq!(q.last_move_token(), Some(id1.wrapping_add(1)));
+    }
+
+    #[test]
+    fn tree_rewrite_open_note_classification_clears_saved_id_on_every_applied_branch() {
+        // Clean open note: reload from disk and clear saved file identity.
+        assert_eq!(
+            classify_rewritten_open_note(false, false, false),
+            RewrittenOpenNoteAction::ReloadAndClearId
+        );
+        assert_eq!(
+            classify_rewritten_open_note(false, true, true),
+            RewrittenOpenNoteAction::ReloadAndClearId
+        );
+        // Dirty open note already patched via draft_patches whose baseline matches: mark_saved_external (clears saved_id).
+        assert_eq!(
+            classify_rewritten_open_note(true, true, true),
+            RewrittenOpenNoteAction::MarkSavedExternal
+        );
+        assert_eq!(
+            classify_rewritten_open_note(true, true, false),
+            RewrittenOpenNoteAction::Skip
+        );
+        // Dirty open note rewritten on disk (not yet patched) whose baseline matches: patch + mark_saved_external (clears saved_id).
+        assert_eq!(
+            classify_rewritten_open_note(true, false, true),
+            RewrittenOpenNoteAction::PatchAndMarkSavedExternal
+        );
+        assert_eq!(
+            classify_rewritten_open_note(true, false, false),
+            RewrittenOpenNoteAction::Skip
+        );
+    }
+
+    /// In a case-sensitive folder, `chapter/SUMMARY.md` open beside a sibling
+    /// `Chapter` stays where it is when `Chapter` moves: neither a queued
+    /// write's target nor the open tab follows. Where the filesystem ignores
+    /// case the two spellings are one folder and both follow. The match uses
+    /// what the move read on the worker (`OpOutcome::case_twins`), so applying
+    /// it never touches the disk.
+    #[test]
+    fn move_of_a_case_sibling_leaves_queued_targets_and_tabs_alone() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-t75l-case-sibling-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (upper, part) = (dir.join("Chapter"), dir.join("Part"));
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::create_dir_all(&part).unwrap();
+        std::fs::write(upper.join("SUMMARY.md"), "# Chapter\n").unwrap();
+        let sensitive = std::fs::create_dir(dir.join("chapter")).is_ok();
+        let open = dir.join("chapter").join("SUMMARY.md");
+        if sensitive {
+            std::fs::write(&open, "# chapter\n").unwrap();
+        }
+        let roots = vec![dir.clone()];
+        let scope = || treeops::LinkScope { roots: &roots, excluded: &[] };
+        let none = std::collections::HashMap::new();
+        let plan = treeops::plan_library_move(&dir, &upper, &part, &none, scope()).expect("plan move");
+        let outcome =
+            treeops::execute_library_move_with_undo(scope(), &plan, false, true, &none, &dir.join(".backups"), None)
+                .expect("move commits");
+        let moves: Vec<(String, String)> = outcome
+            .moves
+            .iter()
+            .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
+            .collect();
+        let twins = &outcome.case_twins;
+        let mut moved = MovedSince::default();
+        moved.push(&moves, twins);
+        let open_str = open.to_string_lossy().into_owned();
+        let now = twins.moved_path(&open_str, &moves);
+        let rewritten = std::collections::HashSet::new();
+        if sensitive {
+            assert_eq!(moved.path(&open), open);
+            assert_eq!(now, open_str);
+            assert!(!open_note_identity_changed(&open_str, &now, &rewritten));
+            let mut trashed = MovedSince::default();
+            trashed.push_trashed(&upper, &treeops::CaseTwins::read([&upper]));
+            assert!(!trashed.trashed(&open), "a trashed `Chapter` leaves writes into `chapter` alone");
+        } else {
+            let followed = part.join("Chapter").join("SUMMARY.md");
+            assert_eq!(moved.path(&open), followed);
+            assert!(open_note_identity_changed(&open_str, &now, &rewritten));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A missing-entry create queued for `chapter/SUMMARY.md` while `Chapter`
+    /// is trashed and a New Folder `Chapter` made in its place refuses in its
+    /// turn: its folder was the trashed one (no distinct `chapter` was there
+    /// when the trash ran), and nothing is written into the replacement.
+    #[test]
+    fn queued_missing_entry_refuses_a_case_spelled_replacement_of_a_trashed_folder() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-t75l-case-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let upper = dir.join("Chapter");
+        std::fs::create_dir_all(&upper).unwrap();
+        let target = dir.join("chapter").join("SUMMARY.md");
+
+        let mut q = TreeWriteQueue::new(None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (root, asked) = (dir.clone(), target.clone());
+        q.push_back(TreeOpJob::IndexPageEffect {
+            editor: gpui::WeakEntity::new_invalid(),
+            moved: MovedSince::default(),
+            write: Box::new(move |moved: &MovedSince| {
+                let make = crate::indexview::MissingMake::Note("# Summary\n".to_string());
+                let _ = tx.send(crate::indexview::missing_entry_write(&root, &asked, "SUMMARY.md", make, moved));
+                let apply: EditorApply = Box::new(|_, _| {});
+                IndexWritten::from(apply)
+            }),
+        });
+        // The trash runs and reads its twins on the worker; then the
+        // replacement is made before the create's turn.
+        std::fs::remove_dir_all(&upper).unwrap();
+        let twins = treeops::CaseTwins::read([&upper]);
+        q.mark_trashed_in_queue(&upper, &twins);
+        std::fs::create_dir_all(&upper).unwrap();
+
+        let Some(TreeOpJob::IndexPageEffect { moved, write, .. }) = q.pop_front() else {
+            panic!("the create waits in the queue");
+        };
+        let _ = write(&moved);
+        let made = rx.recv().unwrap();
+        assert!(matches!(made, crate::indexview::MissingCreated::Invalid(_)), "{made:?}");
+        assert!(!upper.join("SUMMARY.md").exists(), "nothing is written into the replacement");
+        assert!(!dir.join("chapter").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Save Page.md, delete it outside, keep its tab, and let a queued New
+    /// Page make a replacement after the index tab closed: the write still
+    /// reports the path it made, which Shell has the open note forget its
+    /// saved identity for. A refused write reports nothing.
+    #[test]
+    fn queued_new_page_reports_the_replacement_it_made() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-t75l-replace-page-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join(treeops::INDEX_NAMES[0]);
+        std::fs::write(&index, "# Index\n").unwrap();
+        let page = dir.join("Page.md");
+        std::fs::write(&page, "# Page\n").unwrap();
+        std::fs::remove_file(&page).unwrap();
+
+        let none = MovedSince::default();
+        let (_, _, made) = crate::indexview::new_page_write(Some(dir.clone()), &index, &dir, "Page.md", "# Page\n", &none);
+        let changed = crate::indexview::created_dest(&made).expect("the replacement is reported");
+        assert_eq!(treeops::path_key(&changed.to_string_lossy()), treeops::path_key(&page.to_string_lossy()));
+        let (_, _, again) = crate::indexview::new_page_write(Some(dir.clone()), &index, &dir, "Page.md", "# Page\n", &none);
+        assert!(matches!(again, Err(crate::indexview::NewPageError::Exists)));
+        assert_eq!(crate::indexview::created_dest(&again), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tree_menu_stepping_uses_shared_stepper_and_skips_disabled_and_separators() {
+        let items = vec![
+            TreeMenuEntry::Item {
+                id: "off0",
+                label: "Off0",
+                detail: None,
+                action: TreeMenuAction::CreateChildPage,
+                disabled: true,
+            },
+            TreeMenuEntry::Item {
+                id: "on1",
+                label: "On1",
+                detail: None,
+                action: TreeMenuAction::Open,
+                disabled: false,
+            },
+            TreeMenuEntry::Separator,
+            TreeMenuEntry::Item {
+                id: "off3",
+                label: "Off3",
+                detail: None,
+                action: TreeMenuAction::MoveTo,
+                disabled: true,
+            },
+            TreeMenuEntry::Item {
+                id: "on4",
+                label: "On4",
+                detail: None,
+                action: TreeMenuAction::MoveToTrash,
+                disabled: false,
+            },
+        ];
+        assert_eq!(
+            crate::ctxmenu::edge_menu_index(&items, false, is_menu_entry_enabled),
+            Some(1)
+        );
+        assert_eq!(
+            crate::ctxmenu::edge_menu_index(&items, true, is_menu_entry_enabled),
+            Some(4)
+        );
+        assert_eq!(
+            crate::ctxmenu::step_menu_index(&items, None, true, is_menu_entry_enabled),
+            Some(1)
+        );
+        assert_eq!(
+            crate::ctxmenu::step_menu_index(&items, Some(1), true, is_menu_entry_enabled),
+            Some(4)
+        );
+        assert_eq!(
+            crate::ctxmenu::step_menu_index(&items, Some(4), true, is_menu_entry_enabled),
+            Some(1)
+        );
+        assert_eq!(
+            crate::ctxmenu::step_menu_index(&items, Some(1), false, is_menu_entry_enabled),
+            Some(4)
+        );
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn tree_menu_paints_and_steps_enabled_rows() {
+        use gpui::{point, px};
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            crate::treedialogs::bind_keys(cx);
+        });
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        };
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            crate::shell::Shell::new(
+                None,
+                Default::default(),
+                style,
+                "test",
+                100,
+                PathBuf::from("test-settings.cfg"),
+                window,
+                cx,
+            )
+        });
+        let idx_note = TreeMenuTarget {
+            path: PathBuf::from("lib/SUMMARY.md"),
+            name: "SUMMARY.md".into(),
+            folder: PathBuf::from("lib"),
+            is_dir: false,
+            top: None,
+            is_index: true,
+            index_path: None,
+            heading: None,
+            mismatch: false,
+            missing_count: 0,
+            has_subpages: false,
+        };
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| s.open_tree_menu(idx_note, point(px(120.0), px(140.0)), w, cx));
+        });
+        vcx.run_until_parked();
+
+        let (expected_sz, enabled) = vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            let m = s.tree_menu.as_ref().expect("tree menu open");
+            let (_, sz) = tree_menu_size(&m.items);
+            let b = m.bounds.get().expect("tree menu painted");
+            assert_eq!(b.origin, point(px(120.0), px(140.0 + crate::ctxmenu::PAD)));
+            assert_eq!(b.size.width, px(TREE_MENU_W));
+            let en: Vec<usize> = m
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    matches!(e, TreeMenuEntry::Item { disabled: false, .. }).then_some(i)
+                })
+                .collect();
+            (sz, en)
+        });
+        assert!(enabled.len() >= 4);
+        let _ = expected_sz;
+
+        vcx.simulate_keystrokes("down");
+        vcx.update(|_, cx| {
+            assert_eq!(shell.read(cx).tree_menu.as_ref().unwrap().selected, Some(enabled[0]));
+        });
+        vcx.simulate_keystrokes("up");
+        vcx.update(|_, cx| {
+            assert_eq!(
+                shell.read(cx).tree_menu.as_ref().unwrap().selected,
+                enabled.last().copied()
+            );
+        });
+        vcx.simulate_keystrokes("home");
+        vcx.update(|_, cx| {
+            assert_eq!(shell.read(cx).tree_menu.as_ref().unwrap().selected, Some(enabled[0]));
+        });
+        vcx.simulate_keystrokes("end");
+        vcx.update(|_, cx| {
+            assert_eq!(
+                shell.read(cx).tree_menu.as_ref().unwrap().selected,
+                enabled.last().copied()
+            );
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.update(|_, cx| {
+            assert!(shell.read(cx).tree_menu.is_none());
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn pin_pick_folder_filter_order_unicode_mixed_case_ime_escape_and_keys() {
+        use gpui::{EntityInputHandler as _, Focusable as _, size};
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::find::bind_keys(cx);
+            crate::treedialogs::bind_keys(cx);
+        });
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        };
+        let settings_path = std::env::temp_dir().join(format!(
+            "marklore-pickfolder-pin-{}.cfg",
+            std::process::id()
+        ));
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            crate::shell::Shell::new(
+                None,
+                Default::default(),
+                style,
+                "test-pickfolder-pin",
+                100,
+                settings_path,
+                window,
+                cx,
+            )
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+
+        let folder_opt = |rel: &str| FolderOption {
+            path: PathBuf::from(rel),
+            name: rel.rsplit('/').next().unwrap_or(rel).to_string(),
+            rel: rel.to_string(),
+        };
+        let mut all = vec![
+            folder_opt("Docs/Alpha"),
+            folder_opt("Docs/Äpfel Archive"),
+            folder_opt("笔记/归档/2026"),
+            folder_opt("笔记/草稿"),
+            folder_opt("笔记/专题"),
+        ];
+        for i in 0..305 {
+            all.push(folder_opt(&format!("Bulk/Sub-{i:03}")));
+        }
+
+        let init_all = all.clone();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.tree_input.update(cx, |f, cx| {
+                    f.set_placeholder("搜索文件夹…", cx);
+                    f.set_text("", cx);
+                });
+                s.tree_dialog = Some(TreeDialog::PickFolder {
+                    source_path: PathBuf::from("note.md"),
+                    source_name: "note.md".into(),
+                    filtered: init_all.iter().take(300).cloned().collect(),
+                    all_folders: init_all,
+                    selected_ix: 0,
+                    scroll: ScrollHandle::new(),
+                    last_query: String::new(),
+                    kb_focus: PickFolderFocus::Input,
+                });
+                let fh = s.tree_input.read(cx).focus_handle(cx);
+                w.focus(&fh, cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+
+        let filtered_rels = |vcx: &mut gpui::VisualTestContext, shell: &gpui::Entity<Shell>| -> Vec<String> {
+            vcx.update(|_, cx| match &shell.read(cx).tree_dialog {
+                Some(TreeDialog::PickFolder { filtered, .. }) => {
+                    filtered.iter().map(|f| f.rel.clone()).collect()
+                }
+                _ => panic!("expected PickFolder"),
+            })
+        };
+
+        // 1. Cap at 300 items on bulk query ("Bulk" matches 305 folders -> capped at 300 in order).
+        vcx.update(|w, cx| {
+            let inp = shell.read(cx).tree_input.clone();
+            inp.update(cx, |f, cx| f.replace_text_in_range(None, "bUlK", w, cx));
+        });
+        vcx.run_until_parked();
+        let bulk = filtered_rels(vcx, &shell);
+        assert_eq!(bulk.len(), 300);
+        assert_eq!(bulk[0], "Bulk/Sub-000");
+        assert_eq!(bulk[299], "Bulk/Sub-299");
+
+        // Mixed-case multi-word + Unicode multi-word queries preserve all_folders order.
+        vcx.update(|w, cx| {
+            let inp = shell.read(cx).tree_input.clone();
+            inp.update(cx, |f, cx| {
+                f.select_all_text(cx);
+                f.replace_text_in_range(None, "dOcS äPfEl", w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(filtered_rels(vcx, &shell), vec!["Docs/Äpfel Archive".to_string()]);
+
+        vcx.update(|w, cx| {
+            let inp = shell.read(cx).tree_input.clone();
+            inp.update(cx, |f, cx| {
+                f.select_all_text(cx);
+                f.replace_text_in_range(None, "笔记 归档", w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(filtered_rels(vcx, &shell), vec!["笔记/归档/2026".to_string()]);
+
+        vcx.update(|w, cx| {
+            let inp = shell.read(cx).tree_input.clone();
+            inp.update(cx, |f, cx| {
+                f.select_all_text(cx);
+                f.replace_text_in_range(None, "笔记", w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            filtered_rels(vcx, &shell),
+            vec!["笔记/归档/2026", "笔记/草稿", "笔记/专题"]
+        );
+
+        // 2. IME composition: marked preedit leaves filtered list unchanged, blocks Up/Down/Tab,
+        // and Escape cancels preedit only without closing PickFolder.
+        vcx.update(|w, cx| {
+            let inp = shell.read(cx).tree_input.clone();
+            inp.update(cx, |f, cx| f.replace_and_mark_text_in_range(None, "xyz", None, w, cx));
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            filtered_rels(vcx, &shell),
+            vec!["笔记/归档/2026", "笔记/草稿", "笔记/专题"]
+        );
+        vcx.simulate_keystrokes("down tab");
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert!(s.tree_input.read(cx).is_focused(w));
+            match &s.tree_dialog {
+                Some(TreeDialog::PickFolder { selected_ix, kb_focus, .. }) => {
+                    assert_eq!(*selected_ix, 0);
+                    assert_eq!(*kb_focus, PickFolderFocus::Input);
+                }
+                _ => panic!("expected PickFolder"),
+            }
+        });
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert!(s.tree_dialog.is_some());
+            assert_eq!(s.tree_input.read(cx).text, "笔记");
+            assert!(s.tree_input.read(cx).marked.is_none());
+            assert!(s.tree_input.read(cx).is_focused(w));
+        });
+
+        // 3. Keys moving result cursor and dialog focus: Down/Up clamp selected_ix while input keeps focus;
+        // Tab cycles Input -> Cancel -> Move -> Input.
+        vcx.simulate_keystrokes("down down down");
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert!(s.tree_input.read(cx).is_focused(w));
+            match &s.tree_dialog {
+                Some(TreeDialog::PickFolder { selected_ix, .. }) => assert_eq!(*selected_ix, 2),
+                _ => panic!("expected PickFolder"),
+            }
+        });
+        vcx.simulate_keystrokes("up");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| match &shell.read(cx).tree_dialog {
+            Some(TreeDialog::PickFolder { selected_ix, .. }) => assert_eq!(*selected_ix, 1),
+            _ => panic!("expected PickFolder"),
+        });
+
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert!(s.tree_dialog_focus.handle.is_focused(w));
+            assert!(matches!(
+                s.tree_dialog,
+                Some(TreeDialog::PickFolder { kb_focus: PickFolderFocus::Cancel, .. })
+            ));
+        });
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(matches!(
+                shell.read(cx).tree_dialog,
+                Some(TreeDialog::PickFolder { kb_focus: PickFolderFocus::Move, .. })
+            ));
+        });
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert!(s.tree_input.read(cx).is_focused(w));
+            assert!(matches!(
+                s.tree_dialog,
+                Some(TreeDialog::PickFolder { kb_focus: PickFolderFocus::Input, .. })
+            ));
+        });
+
+        // 4. Clearing text restores capped full list; Escape when not composing closes PickFolder.
+        vcx.simulate_keystrokes("ctrl-a backspace");
+        vcx.run_until_parked();
+        assert_eq!(filtered_rels(vcx, &shell).len(), 300);
+
+        vcx.update(|w, cx| {
+            let inp = shell.read(cx).tree_input.clone();
+            inp.update(cx, |f, cx| f.replace_text_in_range(None, "Docs", w, cx));
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| shell.read(cx).tree_dialog.is_none()));
+    }
+
+    #[test]
+    fn pin_pick_folder_bfs_order_exclusions_and_3000_cap() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = TempDir(
+            std::env::temp_dir().join(format!("marklore-pickfolder-bfs-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&base.0);
+        let root_a = base.0.join("RootA");
+        let root_b = base.0.join("RootB");
+        for rel in [
+            "Alpha/Deep1",
+            "Beta/Deep2",
+            "Excluded/Child",
+            ".git/hooks",
+        ] {
+            std::fs::create_dir_all(root_a.join(rel)).unwrap();
+        }
+        std::fs::create_dir_all(root_b.join("Gamma/SubG")).unwrap();
+
+        let excluded = vec![root_a.join("Excluded").to_string_lossy().into_owned()];
+        let listed = treeops::list_library_folders(&[root_a, root_b], &excluded);
+        let rels: Vec<&str> = listed.iter().map(|f| f.rel.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                "RootA",
+                "RootB",
+                "RootA/Alpha",
+                "RootA/Beta",
+                "RootB/Gamma",
+                "RootA/Alpha/Deep1",
+                "RootA/Beta/Deep2",
+                "RootB/Gamma/SubG",
+            ]
+        );
+
+        let cap_dir = TempDir(
+            std::env::temp_dir().join(format!("marklore-pickfolder-cap-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&cap_dir.0);
+        let cap_root = cap_dir.0.join("CapRoot");
+        std::fs::create_dir_all(&cap_root).unwrap();
+        for i in 0..3_005usize {
+            std::fs::create_dir(cap_root.join(format!("d{i:04}"))).unwrap();
+        }
+        let capped = treeops::list_library_folders(std::slice::from_ref(&cap_root), &[]);
+        assert_eq!(capped.len(), 3_000);
+        assert_eq!(capped[0].rel, "CapRoot");
+        assert_eq!(capped[1].rel, "CapRoot/d0000");
+        assert_eq!(capped[2_999].rel, "CapRoot/d2998");
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn pin_pick_folder_flat_indent_focus_regions_and_offscreen_reveal() {
+        use gpui::{EntityInputHandler as _, Focusable as _, size};
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::find::bind_keys(cx);
+            crate::treedialogs::bind_keys(cx);
+        });
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        };
+        let settings_path = std::env::temp_dir().join(format!(
+            "marklore-pickfolder-reveal-{}.cfg",
+            std::process::id()
+        ));
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            crate::shell::Shell::new(
+                None,
+                Default::default(),
+                style,
+                "test-pickfolder-reveal",
+                100,
+                settings_path,
+                window,
+                cx,
+            )
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+
+        let folder_opt = |rel: &str| FolderOption {
+            path: PathBuf::from(rel),
+            name: rel.rsplit('/').next().unwrap_or(rel).to_string(),
+            rel: rel.to_string(),
+        };
+        let mut opts = vec![
+            folder_opt("Root"),
+            folder_opt("Root/Alpha"),
+            folder_opt("Root/Alpha/Deep"),
+        ];
+        for i in 3..30usize {
+            opts.push(folder_opt(&format!("Root/Sub-{i:02}")));
+        }
+
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.tree_input.update(cx, |f, cx| {
+                    f.set_placeholder("筛选文件夹", cx);
+                    f.set_text("", cx);
+                });
+                s.tree_dialog = Some(TreeDialog::PickFolder {
+                    source_path: PathBuf::from("note.md"),
+                    source_name: "note.md".into(),
+                    filtered: opts.clone(),
+                    all_folders: opts,
+                    selected_ix: 0,
+                    scroll: ScrollHandle::new(),
+                    last_query: String::new(),
+                    kb_focus: PickFolderFocus::Input,
+                });
+                let fh = s.tree_input.read(cx).focus_handle(cx);
+                w.focus(&fh, cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+
+        // Flat list across depths: all 30 options are present and share identical left x (zero depth indent).
+        vcx.update(|_, cx| {
+            let Some(TreeDialog::PickFolder { scroll, filtered, .. }) = &shell.read(cx).tree_dialog else {
+                panic!("expected PickFolder");
+            };
+            assert_eq!(filtered.len(), 30);
+            let well = scroll.bounds();
+            assert!(well.size.height > px(0.0));
+            let b0 = scroll.bounds_for_item(0).expect("row 0 painted");
+            let b1 = scroll.bounds_for_item(1).expect("row 1 painted");
+            let b2 = scroll.bounds_for_item(2).expect("row 2 painted");
+            assert!((f32::from(b0.left()) - f32::from(b1.left())).abs() < 0.5);
+            assert!((f32::from(b1.left()) - f32::from(b2.left())).abs() < 0.5);
+            assert_eq!(scroll.offset().y, px(0.0));
+            let b25 = scroll.bounds_for_item(25).expect("row 25 laid out");
+            assert!(b25.bottom() > well.bottom(), "row 25 starts off screen below the 240px well");
+        });
+
+        // Stepping Down off screen reveals the selected row inside the scroll well and clamps at the end.
+        for _ in 0..25 {
+            vcx.simulate_keystrokes("down");
+        }
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let Some(TreeDialog::PickFolder { selected_ix, scroll, .. }) = &shell.read(cx).tree_dialog else {
+                panic!("expected PickFolder");
+            };
+            assert_eq!(*selected_ix, 25);
+            let off_y = scroll.offset().y;
+            assert!(off_y < px(0.0), "scroll well scrolled down to reveal row 25");
+            let well = scroll.bounds();
+            let b25 = scroll.bounds_for_item(25).unwrap();
+            assert!(
+                b25.top() + off_y >= well.top() - px(1.0)
+                    && b25.bottom() + off_y <= well.bottom() + px(1.0)
+            );
+        });
+        for _ in 0..10 {
+            vcx.simulate_keystrokes("down");
+        }
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let Some(TreeDialog::PickFolder { selected_ix, scroll, .. }) = &shell.read(cx).tree_dialog else {
+                panic!("expected PickFolder");
+            };
+            assert_eq!(*selected_ix, 29, "clamps at last item");
+            let off_y = scroll.offset().y;
+            let well = scroll.bounds();
+            let b29 = scroll.bounds_for_item(29).unwrap();
+            assert!(
+                b29.top() + off_y >= well.top() - px(1.0)
+                    && b29.bottom() + off_y <= well.bottom() + px(1.0)
+            );
+        });
+
+        // Tab crosses Input -> Cancel -> Move, Left/Right cycles footer only, and Up/Down still steps list while footer-focused.
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("up");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| match &shell.read(cx).tree_dialog {
+            Some(TreeDialog::PickFolder { selected_ix, kb_focus, .. }) => {
+                assert_eq!(*kb_focus, PickFolderFocus::Cancel);
+                assert_eq!(*selected_ix, 28);
+            }
+            _ => panic!("expected PickFolder"),
+        });
+        vcx.simulate_keystrokes("right");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(matches!(
+                shell.read(cx).tree_dialog,
+                Some(TreeDialog::PickFolder { kb_focus: PickFolderFocus::Move, .. })
+            ));
+        });
+        vcx.simulate_keystrokes("right");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(matches!(
+                shell.read(cx).tree_dialog,
+                Some(TreeDialog::PickFolder { kb_focus: PickFolderFocus::Cancel, .. })
+            ));
+        });
+        vcx.simulate_keystrokes("shift-tab");
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert!(s.tree_input.read(cx).is_focused(w));
+            assert!(matches!(
+                s.tree_dialog,
+                Some(TreeDialog::PickFolder { kb_focus: PickFolderFocus::Input, .. })
+            ));
+        });
+
+        // Stepping Up back to item 0 clamps at 0 and reveals the top of the well.
+        for _ in 0..35 {
+            vcx.simulate_keystrokes("up");
+        }
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let Some(TreeDialog::PickFolder { selected_ix, scroll, .. }) = &shell.read(cx).tree_dialog else {
+                panic!("expected PickFolder");
+            };
+            assert_eq!(*selected_ix, 0);
+            assert_eq!(scroll.top_item(), 0);
+            let off_y = scroll.offset().y;
+            let well = scroll.bounds();
+            let b0 = scroll.bounds_for_item(0).unwrap();
+            assert!(
+                b0.top() + off_y >= well.top() - px(1.0)
+                    && b0.bottom() + off_y <= well.bottom() + px(1.0)
+            );
+        });
+
+        // Empty filter result hides all choices, disables Move, and Tab cycles Input <-> Cancel only.
+        vcx.update(|w, cx| {
+            let inp = shell.read(cx).tree_input.clone();
+            inp.update(cx, |f, cx| f.replace_text_in_range(None, "no-such-folder-zzz", w, cx));
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("tab tab");
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert!(s.tree_input.read(cx).is_focused(w));
+            match &s.tree_dialog {
+                Some(TreeDialog::PickFolder { filtered, kb_focus, .. }) => {
+                    assert!(filtered.is_empty());
+                    assert_eq!(*kb_focus, PickFolderFocus::Input);
+                }
+                _ => panic!("expected PickFolder"),
+            }
+        });
+    }
+}

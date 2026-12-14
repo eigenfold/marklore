@@ -1,0 +1,5 @@
+caret-at 可知
+key up
+key home
+type U
+save @OUT/s25-up-home.md

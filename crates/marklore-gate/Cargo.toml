@@ -1,0 +1,49 @@
+[package]
+name = "marklore-gate"
+description = "Marklore's native window: Windows IME, RaTeX formulas, byte-exact save"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "marklore-gate"
+path = "src/main.rs"
+
+# L9: gpui-fast by default; `--no-default-features --features pre` builds the
+# same app on gpui-pre as the control.
+[features]
+default = ["fast"]
+fast = ["dep:gpui_fast", "dep:gpui_fast_platform", "dep:gpui_fast_windows"]
+pre = ["dep:gpui_pre", "dep:gpui_pre_platform", "dep:usvg"]
+# Tests drive the window from a script and read frames back without ever
+# showing it (src/script.rs). Not in release builds.
+shot = ["fast", "gpui_fast/test-support", "gpui_fast_platform/test-support"]
+
+[dependencies]
+marklore-ai = { path = "../marklore-ai" }
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+marklore-core = { path = "../marklore-core" }
+pulldown-cmark.workspace = true
+marklore-index = { path = "../marklore-index" }
+marklore-math = { path = "../marklore-math" }
+# Mermaid diagrams, drawn as Electron draws them (vendor/PATCHES.md).
+ondine-compiler = { path = "../../vendor/ondine-compiler" }
+ratex-katex-fonts.workspace = true
+image = { version = "0.25.1", default-features = false }
+flate2 = "1"
+log = "0.4"
+gpui_fast = { package = "gpui-fast", version = "=0.1.22", optional = true }
+gpui_fast_platform = { package = "gpui-fast-platform", version = "=0.1.22", optional = true }
+gpui_pre = { package = "gpui-pre", version = "=0.3.16", optional = true }
+gpui_pre_platform = { package = "gpui-pre-platform", version = "=0.3.16", optional = true }
+usvg = { version = "0.46", default-features = false, optional = true }
+icu_segmenter = "2.4.0"
+
+# Present statistics for the glide log (vendored patch, vendor/PATCHES.md).
+[target.'cfg(windows)'.dependencies]
+gpui_fast_windows = { package = "gpui-fast-windows", version = "=0.1.22", optional = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gpui_fast_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.22" }

@@ -1,0 +1,4 @@
+caret-after 宽一点
+extend-at 第一步
+press X
+save @OUT/s27-select-across-type.md

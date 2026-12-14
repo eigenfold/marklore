@@ -1,0 +1,80 @@
+theme light
+caret-after under
+type X
+caret-after Ctrl+S
+type Y
+caret-after and font
+compose han
+type 汉字
+save @OUT/k01.md
+
+caret-at alpha
+extend-after alpha
+key ctrl-b
+caret-at beta
+extend-after beta
+key ctrl-i
+save @OUT/k02.md
+
+caret-at Some 
+extend-after heavy
+bubble-state
+bubble-click highlight
+shot @SHOT/marks-light-bubble.png
+save @OUT/k03.md
+
+caret-at gamma
+extend-after gamma
+bubble-right-click highlight
+color-picker-state
+shot @SHOT/marks-light-picker-hl.png
+color-pick #bddcee
+save @OUT/k04.md
+
+bubble-right-click color
+color-picker-state
+shot @SHOT/marks-light-picker-col.png
+color-pick #286ba0
+save @OUT/k05.md
+
+bubble-right-click highlight
+color-pick #efc4d1
+bubble-right-click highlight
+color-pick clear
+save @OUT/k06.md
+
+bubble-right-click color
+color-pick clear
+save @OUT/k07.md
+
+find nested
+find-state
+find-close
+caret-at nested
+extend-after nested
+copy
+
+key ctrl-z
+caret-at delta
+extend-after delta
+bubble-right-click color
+color-pick #9a511f
+bubble-right-click highlight
+color-pick #efc4d1
+save @OUT/k08.md
+
+theme dark
+caret-at delta
+extend-after delta
+bubble-right-click highlight
+shot @SHOT/marks-dark-picker.png
+key escape
+caret-at Some 
+extend-after heavy
+shot @SHOT/marks-dark-bubble.png
+caret-at Untouched
+shot @SHOT/marks-dark.png
+
+theme light
+caret-at Untouched
+shot @SHOT/marks-light.png

@@ -1,0 +1,108 @@
+//! Document-wide link reference definitions (`[id]: url "title"`),
+//! resolution for reference links/images across blocks, and standalone
+//! definition detection so Read hides them and Edit keeps them editable.
+
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+
+use pulldown_cmark::Parser;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefDefs {
+    map: HashMap<String, (String, String)>,
+    hash: u64,
+}
+
+impl RefDefs {
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn hash(&self) -> u64 {
+        self.hash
+    }
+
+    pub fn get(&self, label: &str) -> Option<(&str, &str)> {
+        let key = normalize_label(label);
+        self.map.get(&key).map(|(d, t)| (d.as_str(), t.as_str()))
+    }
+}
+
+/// Normalizes a CommonMark link reference label: trim outer ASCII whitespace,
+/// collapse internal whitespace runs to `' '`, and lowercase.
+pub fn normalize_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut in_ws = false;
+    for ch in label.trim().chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            in_ws = false;
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+/// Extracts all link reference definitions present in `src`.
+pub fn extract(src: &str) -> RefDefs {
+    if !src.contains("]:") {
+        return RefDefs::default();
+    }
+    let parser = Parser::new_ext(src, crate::read::options());
+    let defs = parser.reference_definitions();
+    if defs.iter().next().is_none() {
+        return RefDefs::default();
+    }
+    let mut map: HashMap<String, (String, String)> = HashMap::new();
+    for (label, def) in defs.iter() {
+        let key = normalize_label(label);
+        let title = def.title.as_deref().unwrap_or("").to_string();
+        map.entry(key).or_insert_with(|| (def.dest.to_string(), title));
+    }
+    let mut entries: Vec<(&str, &str, &str)> = map
+        .iter()
+        .map(|(k, (d, t))| (k.as_str(), d.as_str(), t.as_str()))
+        .collect();
+    entries.sort_unstable();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    entries.len().hash(&mut h);
+    for e in entries {
+        e.hash(&mut h);
+    }
+    RefDefs {
+        map,
+        hash: h.finish(),
+    }
+}
+
+/// Returns `true` when a raw block `source` consists solely of one or more
+/// link reference definitions (`[id]: url ...`).
+pub fn is_link_ref_def_source(source: &str) -> bool {
+    if !source.contains("]:") {
+        return false;
+    }
+    let mut parser = Parser::new_ext(source, crate::read::options());
+    parser.reference_definitions().iter().next().is_some() && parser.next().is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_normalizes_and_identifies_link_ref_defs() {
+        let src = "See [Area][A  b] and ![Plot][p].\n\n[a b]: area.md \"Area Title\"\n[p]: <my dir/plot.png>\n";
+        let defs = extract(src);
+        assert_eq!(defs.get("A\n b"), Some(("area.md", "Area Title")));
+        assert_eq!(defs.get("P"), Some(("my dir/plot.png", "")));
+        assert!(is_link_ref_def_source("[a b]: area.md \"Area Title\"\n[p]: <my dir/plot.png>"));
+        assert!(!is_link_ref_def_source("[^a]: footnote body"));
+        assert!(!is_link_ref_def_source("[a]: area.md\nTrailing paragraph"));
+    }
+}

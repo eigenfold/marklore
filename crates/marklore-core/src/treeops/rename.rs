@@ -1,0 +1,1514 @@
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::backlinks::same_path as same_path_ci;
+use crate::backups;
+use crate::i18n::{t, tf};
+use crate::library;
+use super::*;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedLinkCheck {
+    pub path: PathBuf,
+    pub before_hash: String,
+    pub after_hash: String,
+    pub links: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenamePlan {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub old_name: String,
+    pub new_name: String,
+    pub directory: bool,
+    pub title: String,
+    pub heading: Option<String>,
+    pub entry_title: Option<String>,
+    pub anchors: Vec<AnchorMove>,
+    pub affected: Vec<AffectedNote>,
+    /// Exact per-note pre/post hashes computed at plan time.
+    pub planned_links: Vec<PlannedLinkCheck>,
+    pub source_id: Option<FileIdentity>,
+    /// A rename after a save (`plan_saved_rename_checked`): the note holds its
+    /// new heading already, so only its front-matter `title` follows.
+    pub keep_heading: bool,
+    pub case_recovery: CaseRecoveryReport,
+}
+
+pub fn plan_library_rename(
+    root: &Path,
+    folder: &Path,
+    old_name: &str,
+    typed: &str,
+    drafts: &HashMap<String, String>,
+    scope: LinkScope<'_>,
+) -> Result<RenamePlan, String> {
+    plan_rename_with(root, folder, old_name, typed, drafts, Some(scope), false)
+}
+
+/// A note saved with another leading heading than it had on disk
+/// (Electron's `syncName`): the heading now and the one before ("" when it
+/// had none), or None when the save leaves its name as it was.
+pub fn saved_heading_change(before: &str, after: &str) -> Option<(String, String)> {
+    let now = leading_heading(after)?;
+    let was = leading_heading(before).map(|h| h.raw).unwrap_or_default();
+    (now.raw != was && !now.raw.trim().is_empty()).then_some((now.raw, was))
+}
+
+/// Identity-verified rename after a save with a new leading heading (Electron's
+/// `syncName`, `renameEntry` with `previous`): verifies that `note` still
+/// refers to `expected_source_id` before planning and locks that identity onto
+/// the returned `RenamePlan`. None for an index file.
+pub fn plan_saved_rename_checked(
+    root: &Path,
+    note: &Path,
+    heading: &str,
+    previous: &str,
+    expected_source_id: Option<&FileIdentity>,
+) -> Result<Option<RenamePlan>, String> {
+    let _lock = lock_tree_writes();
+    plan_saved_rename_inner(root, note, heading, previous, expected_source_id)
+}
+
+pub(super) fn plan_saved_rename_inner(
+    root: &Path,
+    note: &Path,
+    heading: &str,
+    previous: &str,
+    expected_source_id: Option<&FileIdentity>,
+) -> Result<Option<RenamePlan>, String> {
+    let Some(expected) = expected_source_id else {
+        return Err(t("无法确认已保存文件的身份，未自动改名").to_string());
+    };
+    let name = note.file_name().ok_or_else(|| t("无效路径"))?.to_string_lossy().into_owned();
+    if is_index_name(&name) {
+        return Ok(None);
+    }
+    if path_identity(note).as_ref() != Some(expected) {
+        return Err(t("源文件已被修改或替换，未自动改名").to_string());
+    }
+    let folder = note.parent().ok_or_else(|| t("无效路径"))?;
+    let mut plan = plan_rename_with(root, folder, &name, heading, &HashMap::new(), None, true)?;
+    plan.keep_heading = true;
+    plan.anchors.clear();
+    if let (false, Some(h)) = (previous.is_empty(), plan.heading.as_deref()) {
+        let (from, to) = (heading_anchor(previous), heading_anchor(h));
+        if from != to {
+            plan.anchors.push(AnchorMove { file: plan.target.to_string_lossy().into_owned(), from, to });
+        }
+    }
+    plan.source_id = Some(expected.clone());
+    Ok(Some(plan))
+}
+
+pub(super) fn plan_rename_with(
+    root: &Path,
+    folder: &Path,
+    old_name: &str,
+    typed: &str,
+    drafts: &HashMap<String, String>,
+    scope: Option<LinkScope<'_>>,
+    recover_locked: bool,
+) -> Result<RenamePlan, String> {
+    let folder_canon = ensure_inside_root(root, folder)?;
+    let case_recovery = if recover_locked {
+        recover_case_rename_temps_locked(&folder_canon)
+    } else {
+        recover_case_rename_temps(&folder_canon)
+    };
+    let source = match ensure_inside_root(root, &folder_canon.join(old_name)) {
+        Ok(s) => s,
+        Err(e) => {
+            if !case_recovery.stranded.is_empty() {
+                let items: Vec<String> = case_recovery
+                    .stranded
+                    .iter()
+                    .map(|(p, orig)| match orig {
+                        Some(name) => tf!("{tmp_s} (原文件名：{name})", tmp_s => p.display(), name => name),
+                        None => p.display().to_string(),
+                    })
+                    .collect();
+                return Err(tf!("{e}；发现上次未完成改名的临时文件：{items}", e => e, items => items.join(", ")));
+            }
+            return Err(e);
+        }
+    };
+    let source_id = path_identity(&source);
+    let directory = source.is_dir();
+    let heading_present = !directory
+        && fs::read_to_string(&source)
+            .ok()
+            .and_then(|t| leading_heading(&t))
+            .is_some();
+
+    let typed_trimmed = typed.trim();
+    if typed_trimmed.is_empty() {
+        return Err(t("名称不能为空").to_string());
+    }
+    let typed_ext = if directory || heading_present {
+        None
+    } else {
+        openable_extension(typed_trimmed)
+    };
+    let title = match typed_ext {
+        Some(ext) => &typed_trimmed[..typed_trimmed.len() - ext.len()],
+        None => typed_trimmed,
+    };
+    let same_ext = typed_ext
+        .is_some_and(|e| old_name.to_lowercase().ends_with(&e.to_lowercase()));
+    let wanted_ext = if same_ext { None } else { typed_ext };
+
+    let plain = if directory {
+        title.trim().to_string()
+    } else {
+        plain_title(title)
+    };
+    let ext = if directory {
+        ""
+    } else if let Some(we) = wanted_ext {
+        we
+    } else if let Some(oe) = openable_extension(old_name) {
+        oe
+    } else {
+        ".md"
+    };
+    let folder_len = folder_canon.to_string_lossy().encode_utf16().count();
+    let ext_len = ext.encode_utf16().count();
+    let max = 250usize
+        .saturating_sub(folder_len + ext_len + 6)
+        .min(120)
+        .max(MIN_NAME);
+    let base = safe_base(&plain, max);
+    if base.is_empty() {
+        return Err(t("名称不能为空").to_string());
+    }
+    let new_name = free_name(&folder_canon, &format!("{base}{ext}"), Some(&source))?;
+    check_name(&new_name)?;
+    let target = folder_canon.join(&new_name);
+
+    let mut heading = None;
+    let mut entry_title = None;
+    let mut anchors = Vec::new();
+    if directory {
+        entry_title = Some(new_name.clone());
+    } else if !is_index_name(old_name) {
+        let text = drafts
+            .get(&path_key(&source.to_string_lossy()))
+            .cloned()
+            .or_else(|| fs::read_to_string(&source).ok());
+        if let Some(found) = text.as_deref().and_then(leading_heading) {
+            let h = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            let et = plain_title(&h);
+            let from_a = heading_anchor(&found.raw);
+            let to_a = heading_anchor(&h);
+            if from_a != to_a {
+                anchors.push(AnchorMove {
+                    file: target.to_string_lossy().into_owned(),
+                    from: from_a,
+                    to: to_a,
+                });
+            }
+            heading = Some(h);
+            entry_title = Some(et);
+        } else {
+            entry_title = Some(base_name(&new_name).to_string());
+        }
+    }
+
+    let moves = if target != source {
+        vec![(
+            source.to_string_lossy().into_owned(),
+            target.to_string_lossy().into_owned(),
+        )]
+    } else {
+        Vec::new()
+    };
+
+    let own_index = find_index_file(&folder_canon).map(|p| path_key(&p.to_string_lossy()));
+    let (affected, planned_links) = scope
+        .filter(|_| !moves.is_empty() || !anchors.is_empty())
+        .map_or_else(
+            || (Vec::new(), Vec::new()),
+            |scope| compute_affected_notes(&scope.notes(), &moves, &anchors, own_index.as_deref(), drafts),
+        );
+
+    Ok(RenamePlan {
+        source,
+        target,
+        old_name: old_name.to_string(),
+        new_name,
+        directory,
+        title: title.to_string(),
+        heading,
+        entry_title,
+        anchors,
+        affected,
+        planned_links,
+        source_id,
+        keep_heading: false,
+        case_recovery,
+    })
+}
+
+pub(super) enum PreparedNoteLink {
+    Draft {
+        now_path: PathBuf,
+        before_text: String,
+        after_text: String,
+        links: usize,
+        check: PlannedLinkCheck,
+    },
+    Disk {
+        orig_path: PathBuf,
+        now_path: PathBuf,
+        before_bytes: Vec<u8>,
+        after_bytes: Vec<u8>,
+        links: usize,
+        check: PlannedLinkCheck,
+        /// Identity and open handle of the read `before_bytes` came from
+        /// (`prepare_held_note_link_update`).
+        read: Option<(FileIdentity, HeldFile)>,
+    },
+}
+
+pub(super) fn prepare_note_link_update(
+    file: &Path,
+    moves: &[(String, String)],
+    anchors: &[AnchorMove],
+    drafts: &HashMap<String, String>,
+) -> Option<PreparedNoteLink> {
+    let orig_str = file.to_string_lossy().into_owned();
+    let key = path_key(&orig_str);
+    let now_str = moved_path_of(&orig_str, moves);
+    let now_path = PathBuf::from(&now_str);
+    let is_idx = is_index_path(file);
+
+    if let Some(dtext) = drafts.get(&key) {
+        let res = if is_idx {
+            rewrite_links_preserving_eol(dtext, &now_str, &orig_str, moves, anchors)
+        } else {
+            rewrite_links(dtext, &now_str, &orig_str, moves, anchors)
+        };
+        if res.count == 0 || res.text == *dtext {
+            return None;
+        }
+        let check = PlannedLinkCheck {
+            path: file.to_path_buf(),
+            before_hash: backups::sha256_hex(dtext.as_bytes()),
+            after_hash: backups::sha256_hex(res.text.as_bytes()),
+            links: res.count,
+        };
+        return Some(PreparedNoteLink::Draft {
+            now_path,
+            before_text: dtext.clone(),
+            after_text: res.text,
+            links: res.count,
+            check,
+        });
+    }
+
+    let before_bytes = fs::read(file).ok()?;
+    disk_link_update(file, now_path, before_bytes, None, moves, anchors)
+}
+
+/// `prepare_note_link_update` of a saved note a rename will rewrite. The
+/// edit, original bytes and identity come from one held read. Later chunks
+/// recheck that read when opening their files for writing. A note that
+/// cannot be read so (it became a link, say) but would be rewritten counts
+/// as drift; it is never read through a link.
+pub(super) fn prepare_held_note_link_update(
+    file: &Path,
+    moves: &[(String, String)],
+    anchors: &[AnchorMove],
+) -> Result<Option<PreparedNoteLink>, String> {
+    let now_path = PathBuf::from(moved_path_of(&file.to_string_lossy(), moves));
+    match read_file_held(file) {
+        Ok((bytes, id, held)) => Ok(disk_link_update(file, now_path, bytes, Some((id, held)), moves, anchors)),
+        Err(_) => match prepare_note_link_update(file, moves, anchors, &HashMap::new()) {
+            Some(_) => Err(t("关联文件刚被修改，请重试").to_string()),
+            None => Ok(None),
+        },
+    }
+}
+
+fn disk_link_update(
+    file: &Path,
+    now_path: PathBuf,
+    before_bytes: Vec<u8>,
+    read: Option<(FileIdentity, HeldFile)>,
+    moves: &[(String, String)],
+    anchors: &[AnchorMove],
+) -> Option<PreparedNoteLink> {
+    let orig_str = file.to_string_lossy().into_owned();
+    let now_str = now_path.to_string_lossy().into_owned();
+    let is_idx = is_index_path(file);
+    let (raw_text, bom) = decode_tree_text(&before_bytes).ok()?;
+    let (res, final_text) = if is_idx {
+        let res = rewrite_links_preserving_eol(&raw_text, &now_str, &orig_str, moves, anchors);
+        let text = res.text.clone();
+        (res, text)
+    } else {
+        let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+        let res = rewrite_links(&normalized, &now_str, &orig_str, moves, anchors);
+        if res.count == 0 || res.text == normalized {
+            return None;
+        }
+        let eol = if raw_text.contains("\r\n") { "\r\n" } else { "\n" };
+        let final_text = res.text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', eol);
+        (res, final_text)
+    };
+    if res.count == 0 {
+        return None;
+    }
+    let after_bytes = encode_tree_text(bom, &final_text);
+    if after_bytes == before_bytes {
+        return None;
+    }
+    let check = PlannedLinkCheck {
+        path: file.to_path_buf(),
+        before_hash: backups::sha256_hex(&before_bytes),
+        after_hash: backups::sha256_hex(&after_bytes),
+        links: res.count,
+    };
+    Some(PreparedNoteLink::Disk {
+        orig_path: file.to_path_buf(),
+        now_path,
+        before_bytes,
+        after_bytes,
+        links: res.count,
+        check,
+        read,
+    })
+}
+
+pub(super) fn compute_affected_notes(
+    notes: &[PathBuf],
+    moves: &[(String, String)],
+    anchors: &[AnchorMove],
+    skip_index: Option<&str>,
+    drafts: &HashMap<String, String>,
+) -> (Vec<AffectedNote>, Vec<PlannedLinkCheck>) {
+    let mut affected = Vec::new();
+    let mut checks = Vec::new();
+    for file in notes {
+        let key = path_key(&file.to_string_lossy());
+        if skip_index == Some(key.as_str()) {
+            continue;
+        }
+        let Some(prep) = prepare_note_link_update(file, moves, anchors, drafts) else {
+            continue;
+        };
+        let (links, check) = match prep {
+            PreparedNoteLink::Draft { links, check, .. }
+            | PreparedNoteLink::Disk { links, check, .. } => (links, check),
+        };
+        let name = file_label(file);
+        affected.push(AffectedNote { path: file.clone(), name, links });
+        checks.push(check);
+    }
+    affected.sort_by(|a, b| library::name_order(&a.name, &b.name));
+    checks.sort_by(|a, b| path_key(&a.path.to_string_lossy()).cmp(&path_key(&b.path.to_string_lossy())));
+    (affected, checks)
+}
+
+pub(super) fn rename_collision_message(to: &Path) -> String {
+    let name = to
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    tf!("已有同名文件或文件夹“{name}”，未覆盖", name => name)
+}
+
+pub(super) fn format_rename_error(err: std::io::Error, to: &Path) -> String {
+    if err.kind() == std::io::ErrorKind::AlreadyExists {
+        rename_collision_message(to)
+    } else if err.kind() == std::io::ErrorKind::InvalidData && err.to_string().contains("marklore-identity-mismatch") {
+        t("源文件已被修改或替换，请重试").to_string()
+    } else {
+        err.to_string()
+    }
+}
+
+pub(super) fn try_lock_exclusive(file: &File) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+        #[repr(C)]
+        #[allow(non_snake_case)]
+        struct Overlapped {
+            Internal: usize,
+            InternalHigh: usize,
+            Offset: u32,
+            OffsetHigh: u32,
+            hEvent: *mut std::ffi::c_void,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LockFileEx(
+                hFile: *mut std::ffi::c_void,
+                dwFlags: u32,
+                dwReserved: u32,
+                nNumberOfBytesToLockLow: u32,
+                nNumberOfBytesToLockHigh: u32,
+                lpOverlapped: *mut Overlapped,
+            ) -> i32;
+        }
+        let mut ov = Overlapped {
+            Internal: 0,
+            InternalHigh: 0,
+            Offset: 0,
+            OffsetHigh: 0,
+            hEvent: std::ptr::null_mut(),
+        };
+        unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                0,
+                1,
+                0,
+                &mut ov,
+            ) != 0
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        unsafe extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = file;
+        true
+    }
+}
+
+pub(super) fn is_live_marklore_process(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let self_base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .unwrap_or_default();
+    #[cfg(windows)]
+    {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(
+                dwDesiredAccess: u32,
+                bInheritHandle: i32,
+                dwProcessId: u32,
+            ) -> *mut std::ffi::c_void;
+            fn GetExitCodeProcess(
+                hProcess: *mut std::ffi::c_void,
+                lpExitCode: *mut u32,
+            ) -> i32;
+            fn QueryFullProcessImageNameW(
+                hProcess: *mut std::ffi::c_void,
+                dwFlags: u32,
+                lpExeName: *mut u16,
+                lpdwSize: *mut u32,
+            ) -> i32;
+        }
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if raw.is_null() {
+            return false;
+        }
+        let handle = WinHandle(raw);
+        let mut code: u32 = 0;
+        if unsafe { GetExitCodeProcess(handle.0, &mut code) } == 0 || code != STILL_ACTIVE {
+            return false;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(handle.0, 0, buf.as_mut_ptr(), &mut len) } == 0 {
+            return false;
+        }
+        let exe = String::from_utf16_lossy(&buf[..len as usize]);
+        let base = Path::new(&exe)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        base.contains("marklore") || (!self_base.is_empty() && base == self_base)
+    }
+    #[cfg(unix)]
+    {
+        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+            return false;
+        };
+        if status.lines().any(|l| l.starts_with("State:") && l.contains("\tZ")) {
+            return false;
+        }
+        let Ok(exe) = fs::read_link(format!("/proc/{pid}/exe")) else {
+            return false;
+        };
+        let raw_base = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let base = raw_base.strip_suffix(" (deleted)").unwrap_or(&raw_base);
+        base.contains("marklore") || (!self_base.is_empty() && base == self_base)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = self_base;
+        false
+    }
+}
+
+pub(super) fn is_single_normal_segment(name: &str) -> bool {
+    if name.is_empty() || name.contains(['/', '\\', '\0']) {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(s)), None) if s == std::ffi::OsStr::new(name)
+    )
+}
+
+pub(super) fn case_meta_path(tmp: &Path) -> PathBuf {
+    let mut os = tmp.as_os_str().to_os_string();
+    os.push(".meta");
+    PathBuf::from(os)
+}
+
+pub(super) const CASE_JOURNAL_HEADER: &str = "marklore-case-rename 1";
+
+pub(super) fn parse_case_temp_name(name: &str) -> Option<(u32, u64)> {
+    let rest = name.strip_prefix(".marklore-case-")?;
+    let (pid_s, seq_s) = rest.split_once('-')?;
+    if pid_s.is_empty()
+        || seq_s.is_empty()
+        || !pid_s.bytes().all(|b| b.is_ascii_digit())
+        || !seq_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((pid_s.parse::<u32>().ok()?, seq_s.parse::<u64>().ok()?))
+}
+
+pub(super) fn parse_case_meta_name(name: &str) -> Option<(&str, u32, u64)> {
+    let stem = name.strip_suffix(".meta")?;
+    let (pid, seq) = parse_case_temp_name(stem)?;
+    Some((stem, pid, seq))
+}
+
+/// Returns `true` if `name` is a case-rename temp entry or its `.meta` journal.
+pub fn is_case_rename_temp_name(name: &str) -> bool {
+    parse_case_temp_name(name).is_some() || parse_case_meta_name(name).is_some()
+}
+
+/// Read-only scan for leftover case-rename temp entries or journals in `folder`.
+pub fn folder_has_case_rename_temps(folder: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(folder) else {
+        return false;
+    };
+    rd.flatten()
+        .any(|e| is_case_rename_temp_name(&e.file_name().to_string_lossy()))
+}
+
+pub(super) fn parse_case_journal_file(file: &mut fs::File) -> Option<(String, String)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut text = String::new();
+    file.take(4097).read_to_string(&mut text).ok()?;
+    if text.len() > 4096 {
+        return None;
+    }
+    let mut lines = text.lines();
+    if lines.next()? != CASE_JOURNAL_HEADER {
+        return None;
+    }
+    let from = lines.next()?.to_string();
+    let to = lines.next()?.to_string();
+    if lines.next().is_some()
+        || !is_single_normal_segment(&from)
+        || !is_single_normal_segment(&to)
+        || from == to
+        || from.to_lowercase() != to.to_lowercase()
+    {
+        return None;
+    }
+    Some((from, to))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CaseRecoveryReport {
+    pub restored: Vec<(PathBuf, PathBuf)>,
+    pub stranded: Vec<(PathBuf, Option<String>)>,
+}
+
+impl CaseRecoveryReport {
+    pub fn is_empty(&self) -> bool {
+        self.restored.is_empty() && self.stranded.is_empty()
+    }
+}
+
+/// Scans `folder` for leftover `.marklore-case-<pid>-<seq>` temporary entries
+/// from an interrupted two-hop case-only rename and restores them without
+/// overwriting. Journals held by this or another live Marklore process, or
+/// unrecognized `.meta` files, are left untouched.
+pub fn recover_case_rename_temps(folder: &Path) -> CaseRecoveryReport {
+    let _lock = lock_tree_writes();
+    recover_case_rename_temps_locked(folder)
+}
+
+pub(super) fn recover_case_rename_temps_locked(folder: &Path) -> CaseRecoveryReport {
+    let mut report = CaseRecoveryReport::default();
+    let Ok(rd) = fs::read_dir(folder) else {
+        return report;
+    };
+    let mut payloads: Vec<(PathBuf, u32)> = Vec::new();
+    let mut metas: Vec<(PathBuf, u32)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some((_, pid, _)) = parse_case_meta_name(&name) {
+            metas.push((entry.path(), pid));
+        } else if let Some((pid, _)) = parse_case_temp_name(&name) {
+            payloads.push((entry.path(), pid));
+        }
+    }
+    for (payload, pid) in payloads {
+        if is_live_marklore_process(pid) {
+            continue;
+        }
+        let meta = case_meta_path(&payload);
+        let meta_ok = fs::symlink_metadata(&meta)
+            .ok()
+            .is_some_and(|m| !library::link(&m) && m.is_file() && m.len() <= 4096);
+        let mut meta_lock = if meta_ok {
+            let Ok(f) = fs::OpenOptions::new().read(true).write(true).open(&meta) else {
+                continue;
+            };
+            if !try_lock_exclusive(&f) {
+                continue;
+            }
+            Some(f)
+        } else {
+            None
+        };
+        let Some((orig, _to)) = meta_lock.as_mut().and_then(parse_case_journal_file) else {
+            drop(meta_lock);
+            report.stranded.push((payload, None));
+            continue;
+        };
+        let orig_path = folder.join(&orig);
+        match rename_no_replace(&payload, &orig_path) {
+            Ok(()) => {
+                drop(meta_lock);
+                let _ = fs::remove_file(&meta);
+                report.restored.push((payload, orig_path));
+            }
+            Err(_) => {
+                drop(meta_lock);
+                report.stranded.push((payload, Some(orig)));
+            }
+        }
+    }
+    for (meta, pid) in metas {
+        let s = meta.to_string_lossy();
+        if let Some(stem) = s.strip_suffix(".meta") {
+            let payload = PathBuf::from(stem);
+            if !is_live_marklore_process(pid)
+                && fs::symlink_metadata(&payload).is_err()
+                && fs::symlink_metadata(&meta)
+                    .ok()
+                    .is_some_and(|m| !library::link(&m) && m.is_file() && m.len() <= 4096)
+                && let Ok(mut f) = fs::OpenOptions::new().read(true).write(true).open(&meta)
+                && try_lock_exclusive(&f)
+                && parse_case_journal_file(&mut f).is_some()
+            {
+                drop(f);
+                let _ = fs::remove_file(&meta);
+            }
+        }
+    }
+    report
+}
+
+pub(super) fn relocate_single_step(
+    from: &Path,
+    to: &Path,
+    expected_id: Option<&FileIdentity>,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        move_handle_no_replace(from, to, expected_id)
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(exp) = expected_id {
+            if path_identity(from).as_ref() != Some(exp) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    t("源文件已被修改或替换，请重试"),
+                ));
+            }
+        }
+        rename_no_replace(from, to)?;
+        if let Some(exp) = expected_id
+            && path_identity(to).as_ref() != Some(exp)
+        {
+            let _ = rename_no_replace(to, from);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                t("源文件已被修改或替换，请重试"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn relocate_case_only_two_hop_with<S1, S2>(
+    from: &Path,
+    to: &Path,
+    expected_id: Option<&FileIdentity>,
+    step1: S1,
+    step2: S2,
+) -> Result<(), String>
+where
+    S1: FnOnce(&Path, &Path, Option<&FileIdentity>) -> std::io::Result<()>,
+    S2: Fn(&Path, &Path) -> std::io::Result<()>,
+{
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CASE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let from_name = from.file_name().unwrap_or_default().to_string_lossy();
+    let to_name = to.file_name().unwrap_or_default().to_string_lossy();
+    let (tmp, meta, meta_file) = loop {
+        let seq = CASE_SEQ.fetch_add(1, Relaxed);
+        let candidate = from.with_file_name(format!(".marklore-case-{}-{seq}", std::process::id()));
+        if fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        let meta = case_meta_path(&candidate);
+        match File::create_new(&meta) {
+            Ok(mut f) => {
+                if !try_lock_exclusive(&f)
+                    || f.write_all(format!("{CASE_JOURNAL_HEADER}\n{from_name}\n{to_name}\n").as_bytes()).is_err()
+                    || f.sync_all().is_err()
+                {
+                    drop(f);
+                    let _ = fs::remove_file(&meta);
+                    return Err(t("无法创建重命名临时记录").to_string());
+                }
+                break (candidate, meta, f);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    if let Err(e) = step1(from, &tmp, expected_id) {
+        drop(meta_file);
+        let _ = fs::remove_file(&meta);
+        return Err(format_rename_error(e, to));
+    }
+    if let Err(e) = step2(&tmp, to) {
+        if step2(&tmp, from).is_ok() {
+            drop(meta_file);
+            let _ = fs::remove_file(&meta);
+            return Err(format_rename_error(e, to));
+        }
+        drop(meta_file);
+        return Err(tf!(
+            "{err}；原文件已保留在临时路径：{path}",
+            err => format_rename_error(e, to),
+            path => tmp.display()
+        ));
+    }
+    drop(meta_file);
+    let _ = fs::remove_file(&meta);
+    Ok(())
+}
+
+pub(super) fn relocate_path_checked(
+    from: &Path,
+    to: &Path,
+    expected_id: Option<&FileIdentity>,
+) -> Result<(), String> {
+    if from == to {
+        if let Some(exp) = expected_id
+            && path_identity(from).as_ref() != Some(exp)
+        {
+            return Err(t("源文件已被修改或替换，请重试").to_string());
+        }
+        return Ok(());
+    }
+    if same_path_ci(from, to) {
+        #[cfg(windows)]
+        {
+            match relocate_single_step(from, to, expected_id) {
+                Ok(()) if actual_entry_name_matches(to) => return Ok(()),
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format_rename_error(e, to)),
+            }
+            return relocate_case_only_two_hop_with(
+                from,
+                to,
+                expected_id,
+                relocate_single_step,
+                rename_no_replace,
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            match relocate_single_step(from, to, expected_id) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AlreadyExists
+                        && path_identity(from).is_some()
+                        && path_identity(from) == path_identity(to) =>
+                {
+                    return relocate_case_only_two_hop_with(
+                        from,
+                        to,
+                        expected_id,
+                        relocate_single_step,
+                        rename_no_replace,
+                    );
+                }
+                Err(e) => return Err(format_rename_error(e, to)),
+            }
+        }
+    }
+    relocate_single_step(from, to, expected_id).map_err(|e| format_rename_error(e, to))
+}
+
+pub fn validate_rename_plan(root: &Path, plan: &RenamePlan) -> Result<(), String> {
+    let src_canon = ensure_inside_root(root, &plan.source)?;
+    if src_canon.is_dir() != plan.directory {
+        return Err(t("文件状态已变化，请重试").to_string());
+    }
+    if let Some(expected_id) = &plan.source_id
+        && path_identity(&plan.source).as_ref() != Some(expected_id)
+    {
+        return Err(t("源文件已被修改或替换，请重试").to_string());
+    }
+    if plan.target != plan.source {
+        let Some(src_parent) = src_canon.parent() else {
+            return Err(t("无效路径").to_string());
+        };
+        let Some(dst_parent) = plan.target.parent() else {
+            return Err(t("无效路径").to_string());
+        };
+        let dst_parent_canon = ensure_inside_root(root, dst_parent)?;
+        if !same_path_ci(&dst_parent_canon, src_parent) {
+            return Err(t("目标路径无效").to_string());
+        }
+        if !same_path_ci(&plan.source, &plan.target)
+            && fs::symlink_metadata(&plan.target).is_ok()
+        {
+            return Err(rename_collision_message(&plan.target));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedDiskWrite {
+    pub orig_path: PathBuf,
+    pub now_path: PathBuf,
+    pub expected_id: Option<FileIdentity>,
+    /// The file as read, kept open until it is written (`held_for_batch`).
+    pub held: Option<HeldFile>,
+    pub before_bytes: Vec<u8>,
+    pub after_bytes: Vec<u8>,
+    pub counts_as_link_rewrite: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum CommitRenameOutcome {
+    Committed(OpOutcome),
+    LinksChanged(RenamePlan),
+}
+
+pub fn execute_library_rename(
+    root: &Path,
+    scope: LinkScope<'_>,
+    plan: &RenamePlan,
+    update_links: bool,
+    drafts: &HashMap<String, String>,
+    backups: &Path,
+    last_move_path: Option<&Path>,
+) -> Result<CommitRenameOutcome, String> {
+    let _lock = lock_tree_writes();
+    execute_library_rename_locked(
+        Some(root),
+        scope,
+        plan,
+        update_links,
+        drafts,
+        true,
+        backups,
+        last_move_path,
+    )
+}
+
+pub fn execute_saved_heading_rename(
+    root: &Path,
+    note: &Path,
+    heading: &str,
+    previous: &str,
+    expected_source_id: Option<&FileIdentity>,
+    scope: LinkScope<'_>,
+    update_links: bool,
+    drafts: &HashMap<String, String>,
+    backups: &Path,
+    last_move_path: Option<&Path>,
+) -> Result<Option<(RenamePlan, OpOutcome)>, String> {
+    let _lock = lock_tree_writes();
+    let Some(plan) = plan_saved_rename_inner(root, note, heading, previous, expected_source_id)?
+    else {
+        return Ok(None);
+    };
+    match execute_library_rename_locked(
+        None,
+        scope,
+        &plan,
+        update_links,
+        drafts,
+        false,
+        backups,
+        last_move_path,
+    )? {
+        CommitRenameOutcome::Committed(outcome) => Ok(Some((plan, outcome))),
+        CommitRenameOutcome::LinksChanged(_) => Err(t("引用链接刚被修改，请重试").to_string()),
+    }
+}
+
+pub(super) fn execute_library_rename_locked(
+    root: Option<&Path>,
+    scope: LinkScope<'_>,
+    plan: &RenamePlan,
+    update_links: bool,
+    drafts: &HashMap<String, String>,
+    check_plan_links: bool,
+    backups: &Path,
+    last_move_path: Option<&Path>,
+) -> Result<CommitRenameOutcome, String> {
+    execute_library_rename_with_hooks(
+        root,
+        scope,
+        plan,
+        update_links,
+        drafts,
+        check_plan_links,
+        backups,
+        last_move_path,
+        RenameHooks::none(),
+    )
+}
+
+/// Test seams of `execute_library_rename_with_hooks`: called once validation
+/// passed, with the folder's index once found (before it is read), with each
+/// saved file once its edit was computed from its read, once backups and undo
+/// were saved, and with each file before it is written.
+pub(super) struct RenameHooks<A, I, R, B, W> {
+    pub(super) after_validate: A,
+    pub(super) index_found: I,
+    pub(super) after_read: R,
+    pub(super) after_backups: B,
+    pub(super) before_write: W,
+}
+
+impl RenameHooks<fn(), fn(&Path), fn(&Path), fn(), fn(usize, &Path)> {
+    pub(super) fn none() -> Self {
+        RenameHooks {
+            after_validate: || {},
+            index_found: |_| {},
+            after_read: |_| {},
+            after_backups: || {},
+            before_write: |_, _| {},
+        }
+    }
+}
+
+pub(super) fn execute_library_rename_with_hooks(
+    root: Option<&Path>,
+    scope: LinkScope<'_>,
+    plan: &RenamePlan,
+    update_links: bool,
+    drafts: &HashMap<String, String>,
+    check_plan_links: bool,
+    backups: &Path,
+    last_move_path: Option<&Path>,
+    hooks: RenameHooks<
+        impl FnMut(),
+        impl FnMut(&Path),
+        impl FnMut(&Path),
+        impl FnMut(),
+        impl FnMut(usize, &Path),
+    >,
+) -> Result<CommitRenameOutcome, String> {
+    let RenameHooks {
+        after_validate: mut after_validate_hook,
+        index_found: mut index_found_hook,
+        after_read: mut after_read_hook,
+        after_backups: mut after_backups_hook,
+        before_write: before_write_hook,
+    } = hooks;
+    if let Some(r) = root {
+        validate_rename_plan(r, plan)?;
+    } else if let Some(expected_id) = &plan.source_id
+        && path_identity(&plan.source).as_ref() != Some(expected_id)
+    {
+        return Err(t("源文件已被修改或替换，请重试").to_string());
+    }
+    after_validate_hook();
+
+    let moved = plan.target != plan.source;
+    let folder = plan.source.parent().ok_or_else(|| t("无效路径"))?;
+    let own_index = find_index_for_rewrite(folder);
+    let is_own_index = own_index.as_ref().is_some_and(|i| same_path_ci(&i.path, &plan.source));
+    let own_index_key = own_index.as_ref().map(|i| path_key(&i.path.to_string_lossy()));
+
+    let moves_str: Vec<(String, String)> = if moved {
+        vec![(
+            plan.source.to_string_lossy().into_owned(),
+            plan.target.to_string_lossy().into_owned(),
+        )]
+    } else {
+        Vec::new()
+    };
+
+    let mut disk_writes: Vec<PreparedDiskWrite> = Vec::new();
+    let mut draft_map: HashMap<String, (PathBuf, String, String)> = HashMap::new();
+
+    let transform_own_index = |idx_str: &str, t: &str| -> Option<String> {
+        let step1 = rename_in_index(t, &plan.old_name, &plan.new_name, plan.entry_title.as_deref());
+        let base = step1.as_deref().unwrap_or(t);
+        let final_s = if update_links {
+            let res = rewrite_links_preserving_eol(
+                base,
+                idx_str,
+                idx_str,
+                &moves_str,
+                &plan.anchors,
+            );
+            if res.count > 0 { res.text } else { base.to_string() }
+        } else {
+            base.to_string()
+        };
+        (final_s != t).then_some(final_s)
+    };
+
+    if let Some(index) = own_index.filter(|_| !is_own_index) {
+        let idx_path = index.path.clone();
+        let idx_str = idx_path.to_string_lossy().into_owned();
+        let idx_key = path_key(&idx_str);
+        if let Some(dtext) = drafts.get(&idx_key) {
+            if let Some(next) = transform_own_index(&idx_str, dtext) {
+                draft_map.insert(idx_key, (idx_path.clone(), dtext.clone(), next));
+            }
+        } else {
+            index_found_hook(&idx_path);
+            // A replacement counts as drift; an index that is gone has
+            // nothing to edit.
+            let read = match index.read_at(&idx_path) {
+                Ok(read) => Some(read),
+                Err(_) if fs::symlink_metadata(&idx_path).is_err() => None,
+                Err(_) => return Err(t("关联文件刚被修改，请重试").to_string()),
+            };
+            if let Some((before_bytes, read_id, held)) = read
+                && let Ok((raw_text, bom)) = decode_tree_text(&before_bytes)
+                && let Some(final_text) = transform_own_index(&idx_str, &raw_text)
+            {
+                after_read_hook(&idx_path);
+                let after_bytes = encode_tree_text(bom, &final_text);
+                if after_bytes != before_bytes {
+                    let held = held_for_batch(&disk_writes, &idx_path, &idx_path, held);
+                    disk_writes.push(PreparedDiskWrite {
+                        orig_path: idx_path.clone(),
+                        now_path: idx_path.clone(),
+                        expected_id: Some(read_id),
+                        held,
+                        before_bytes,
+                        after_bytes,
+                        counts_as_link_rewrite: false,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(h) = &plan.heading {
+        let src_key = path_key(&plan.source.to_string_lossy());
+        let dst_key = path_key(&plan.target.to_string_lossy());
+        let et = plan.entry_title.as_deref();
+        let h_opt = (!plan.keep_heading).then_some(h.as_str());
+        if let Some(dtext) = drafts.get(&src_key) {
+            if let Some(next) = set_note_name(dtext, h_opt, et, false) {
+                draft_map.insert(dst_key, (plan.target.clone(), dtext.clone(), next));
+            }
+        } else {
+            upsert_prepared_disk_write(
+                &mut disk_writes,
+                &plan.source,
+                plan.target.clone(),
+                plan.source_id.as_ref(),
+                false,
+                false,
+                |t| set_note_name(t, h_opt, et, false),
+            )?;
+        }
+    }
+
+    let mut current_affected = Vec::new();
+    let mut current_checks = Vec::new();
+    let mut draft_rewritten_count = 0usize;
+
+    if update_links && (!moves_str.is_empty() || !plan.anchors.is_empty()) {
+        for note in scope.notes() {
+            let key = path_key(&note.to_string_lossy());
+            let is_skip_own = !is_own_index && own_index_key.as_deref() == Some(key.as_str());
+            if is_skip_own {
+                continue;
+            }
+            // Compute a saved note's edit from a held read if this is its
+            // first planned rewrite.
+            let prep = if drafts.contains_key(&key)
+                || disk_writes.iter().any(|w| same_path_ci(&w.orig_path, &note))
+            {
+                prepare_note_link_update(&note, &moves_str, &plan.anchors, drafts)
+            } else {
+                prepare_held_note_link_update(&note, &moves_str, &plan.anchors)?
+            };
+            let Some(prep) = prep else {
+                continue;
+            };
+            match prep {
+                PreparedNoteLink::Draft { now_path, before_text, after_text, links, check } => {
+                    current_affected.push(AffectedNote {
+                        path: note.clone(),
+                        name: file_label(&note),
+                        links,
+                    });
+                    current_checks.push(check);
+                    let now_key = path_key(&now_path.to_string_lossy());
+                    if let Some((_, _, cur_text)) = draft_map.get_mut(&now_key) {
+                        let orig_str = note.to_string_lossy();
+                        let now_str = now_path.to_string_lossy();
+                        let res = if is_index_path(&now_path) {
+                            rewrite_links_preserving_eol(
+                                cur_text,
+                                &now_str,
+                                &orig_str,
+                                &moves_str,
+                                &plan.anchors,
+                            )
+                        } else {
+                            rewrite_links(
+                                cur_text,
+                                &now_str,
+                                &orig_str,
+                                &moves_str,
+                                &plan.anchors,
+                            )
+                        };
+                        if res.count > 0 {
+                            *cur_text = res.text;
+                        }
+                    } else {
+                        draft_map.insert(now_key, (now_path, before_text, after_text));
+                    }
+                    draft_rewritten_count += 1;
+                }
+                PreparedNoteLink::Disk {
+                    orig_path,
+                    now_path,
+                    before_bytes,
+                    after_bytes,
+                    links,
+                    check,
+                    read,
+                } => {
+                    after_read_hook(&orig_path);
+                    current_affected.push(AffectedNote {
+                        path: note.clone(),
+                        name: file_label(&note),
+                        links,
+                    });
+                    current_checks.push(check);
+                    if let Some(existing) = disk_writes
+                        .iter_mut()
+                        .find(|w| same_path_ci(&w.orig_path, &orig_path))
+                    {
+                        if same_path_ci(&orig_path, &plan.source)
+                            && let Some(src_id) = &plan.source_id
+                            && existing.expected_id.as_ref() != Some(src_id)
+                        {
+                            return Err(t("源文件已被修改或替换，请重试").to_string());
+                        }
+                        if let Ok((raw_text, bom)) = decode_tree_text(&existing.after_bytes) {
+                            let orig_str = orig_path.to_string_lossy();
+                            let now_str = now_path.to_string_lossy();
+                            let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+                            let res = rewrite_links(
+                                &normalized,
+                                &now_str,
+                                &orig_str,
+                                &moves_str,
+                                &plan.anchors,
+                            );
+                            if res.count > 0 {
+                                let eol = if raw_text.contains("\r\n") { "\r\n" } else { "\n" };
+                                let final_text = res
+                                    .text
+                                    .replace("\r\n", "\n")
+                                    .replace('\r', "\n")
+                                    .replace('\n', eol);
+                                existing.after_bytes = encode_tree_text(bom, &final_text);
+                            }
+                        }
+                        existing.counts_as_link_rewrite = true;
+                    } else {
+                        // Carry the identity and, for the first chunk, keep
+                        // the read's handle open until the write.
+                        let Some((read_id, held)) = read else {
+                            return Err(t("关联文件刚被修改，请重试").to_string());
+                        };
+                        let expected_id = if same_path_ci(&orig_path, &plan.source)
+                            && plan.source_id.is_some()
+                        {
+                            if Some(&read_id) != plan.source_id.as_ref() {
+                                return Err(t("源文件已被修改或替换，请重试").to_string());
+                            }
+                            plan.source_id.clone()
+                        } else {
+                            Some(read_id)
+                        };
+                        let held = held_for_batch(&disk_writes, &orig_path, &now_path, held);
+                        disk_writes.push(PreparedDiskWrite {
+                            orig_path: orig_path.clone(),
+                            now_path,
+                            expected_id,
+                            held,
+                            before_bytes,
+                            after_bytes,
+                            counts_as_link_rewrite: true,
+                        });
+                    }
+                }
+            }
+        }
+        current_affected.sort_by(|a, b| library::name_order(&a.name, &b.name));
+        current_checks.sort_by(|a, b| {
+            path_key(&a.path.to_string_lossy()).cmp(&path_key(&b.path.to_string_lossy()))
+        });
+    }
+
+    if update_links && check_plan_links && current_checks != plan.planned_links {
+        let mut fresh = plan.clone();
+        fresh.affected = current_affected;
+        fresh.planned_links = current_checks;
+        fresh.source_id = path_identity(&plan.source);
+        return Ok(CommitRenameOutcome::LinksChanged(fresh));
+    }
+
+    let draft_patches = finalize_draft_patches(draft_map);
+
+    if !moved
+        && plan.entry_title.is_none()
+        && disk_writes.is_empty()
+        && draft_patches.is_empty()
+    {
+        return Ok(CommitRenameOutcome::Committed(OpOutcome {
+            target_path: plan.source.clone(),
+            case_twins: CaseTwins::default(),
+            moves: Vec::new(),
+            rewritten_paths: Vec::new(),
+            rewritten_count: 0,
+            draft_patches: Vec::new(),
+            disk_rewrites: Vec::new(),
+            undo: None,
+            notices: Vec::new(),
+            failed: Vec::new(),
+        }));
+    }
+
+    prepare_backups(backups)?;
+
+    let moves = if moved {
+        vec![(plan.source.clone(), plan.target.clone())]
+    } else {
+        Vec::new()
+    };
+
+    let mut draft_undos = build_draft_undos(&draft_patches, &moves, backups)?;
+    let (planned_backups, pre_writes) = prepare_backups_for_writes(&disk_writes, backups);
+
+    let prev_last_move = last_move_path.and_then(|p| fs::read(p).ok());
+    let pre_undo = (!moves.is_empty() || !pre_writes.is_empty() || !draft_undos.is_empty())
+        .then(|| UndoBatch {
+            kind: UndoKind::Rename {
+                name: plan.old_name.clone(),
+                to: plan.new_name.clone(),
+            },
+            moves: moves.clone(),
+            move_ids: vec![plan.source_id.clone(); moves.len()],
+            writes: pre_writes,
+            draft_undos: draft_undos.clone(),
+            links: update_links,
+            anchors: plan.anchors.clone(),
+        });
+    if let (Some(lmp), Some(u)) = (last_move_path, &pre_undo) {
+        u.save_locked(lmp)
+            .map_err(|e| tf!("无法保存撤销记录，未改动任何文件：{e}", e => e))?;
+    }
+
+    after_backups_hook();
+    let source_drifted = !moved
+        && plan
+            .source_id
+            .as_ref()
+            .is_some_and(|exp| path_identity(&plan.source).as_ref() != Some(exp));
+    let own_index_drifted = || {
+        !is_own_index
+            && find_index_file(folder).is_some_and(|idx_path| {
+                let idx_str = idx_path.to_string_lossy().into_owned();
+                let idx_key = path_key(&idx_str);
+                !drafts.contains_key(&idx_key)
+                    && !disk_writes.iter().any(|w| same_path_ci(&w.orig_path, &idx_path))
+                    && fs::read(&idx_path).ok().is_some_and(|b| {
+                        decode_tree_text(&b)
+                            .ok()
+                            .is_some_and(|(raw, _)| transform_own_index(&idx_str, &raw).is_some())
+                    })
+            })
+    };
+    let links_drifted = || {
+        if !update_links || (moves_str.is_empty() && plan.anchors.is_empty()) {
+            return false;
+        }
+        let skip_idx = (!is_own_index).then_some(own_index_key.as_deref()).flatten();
+        let (_, rechecked) = compute_affected_notes(
+            &scope.notes(),
+            &moves_str,
+            &plan.anchors,
+            skip_idx,
+            drafts,
+        );
+        rechecked != current_checks
+    };
+    if source_drifted
+        || disk_writes_have_drift(&disk_writes)
+        || own_index_drifted()
+        || links_drifted()
+    {
+        if let Some(lmp) = last_move_path {
+            restore_previous_last_move(lmp, prev_last_move)
+                .map_err(|e| tf!("未改动任何文件，但之前的撤销记录无法恢复：{e}", e => e))?;
+        }
+        return Err(t("关联文件刚被修改，请重试").to_string());
+    }
+
+    if moved {
+        if let Err(e) = relocate_path_checked(&plan.source, &plan.target, plan.source_id.as_ref()) {
+            if let Some(lmp) = last_move_path {
+                let _ = restore_previous_last_move(lmp, prev_last_move);
+            }
+            return Err(e);
+        }
+    }
+
+    let mut writes: Vec<FileRewriteRecord> = Vec::new();
+    let mut written_entries: Vec<(&PreparedDiskWrite, FileRewriteRecord)> = Vec::new();
+    let mut rewritten_paths = Vec::new();
+    let mut rewritten_count = draft_rewritten_count;
+    let mut disk_rewrites: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+
+    for (w, result) in write_prepared_disk_chunks(&disk_writes, planned_backups, before_write_hook) {
+        if let Err(ReplaceCheckedError::Drifted(_)) = &result {
+            let mut drift = roll_back_writes(file_label(&w.now_path), &written_entries);
+            let remaining = if moved {
+                roll_back_moves(&moves, std::slice::from_ref(&plan.source_id), &mut drift)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            return Err(drift_error(drift, remaining, last_move_path, prev_last_move, |moves, move_ids, writes| {
+                UndoBatch {
+                    kind: UndoKind::Rename {
+                        name: plan.old_name.clone(),
+                        to: plan.new_name.clone(),
+                    },
+                    moves,
+                    move_ids,
+                    writes,
+                    // Draft patches are applied only once the operation succeeds.
+                    draft_undos: Vec::new(),
+                    links: update_links,
+                    anchors: plan.anchors.clone(),
+                }
+            }));
+        }
+        let rec_res = result.map(Some).map_err(ReplaceCheckedError::into_message);
+        if let Some(rec) = kept(&mut failed, &w.now_path, rec_res) {
+            if w.counts_as_link_rewrite {
+                rewritten_paths.push(rec.path.clone());
+                rewritten_count += 1;
+            }
+            if let (Ok(bs), Ok(as_)) = (
+                String::from_utf8(w.before_bytes.clone()),
+                String::from_utf8(w.after_bytes.clone()),
+            ) {
+                disk_rewrites.push((w.now_path.clone(), bs, as_));
+            }
+            written_entries.push((w, rec.clone()));
+            writes.push(rec);
+        }
+    }
+
+    refresh_draft_undo_ids(&mut draft_undos);
+    let move_ids = moves.iter().map(|(_, to)| path_identity(to)).collect();
+    let undo = (!moves.is_empty() || !writes.is_empty() || !draft_undos.is_empty()).then(|| {
+        UndoBatch {
+            kind: UndoKind::Rename {
+                name: plan.old_name.clone(),
+                to: plan.new_name.clone(),
+            },
+            moves: moves.clone(),
+            move_ids,
+            writes,
+            draft_undos,
+            links: update_links,
+            anchors: plan.anchors.clone(),
+        }
+    });
+    if let (Some(lmp), Some(u)) = (last_move_path, &undo) {
+        let _ = u.save_locked(lmp);
+    }
+
+    Ok(CommitRenameOutcome::Committed(OpOutcome {
+        target_path: plan.target.clone(),
+        case_twins: CaseTwins::read(moves.iter().map(|(from, _)| from)),
+        moves,
+        rewritten_paths,
+        rewritten_count,
+        draft_patches,
+        disk_rewrites,
+        undo,
+        notices: Vec::new(),
+        failed,
+    }))
+}

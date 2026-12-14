@@ -1,0 +1,993 @@
+//! A note as an editable document (ARCHITECTURE.md L1, L2): blocks of the tree, each
+//! remembering which block of the file it came from, and saving that writes
+//! untouched blocks byte for byte. Ported from the Electron editor's `load`
+//! and `write` (`src/rich/markdown.js`).
+
+use std::borrow::Cow;
+use std::mem::discriminant;
+use std::ops::Range;
+use std::sync::Arc;
+
+use crate::merge::merge;
+use crate::model::{Block, RawKind};
+use crate::read::{Span, parse_blocks, parse_blocks_with_heading_spans, split, split_index, with_ref_defs_arc};
+use crate::refdefs::RefDefs;
+use crate::write::write_block;
+
+fn is_index_run(block: &Block) -> bool {
+    matches!(block, Block::Raw { kind: RawKind::IndexRun, .. })
+}
+
+/// A block as read from the file.
+#[derive(Debug, Clone)]
+pub struct Slot {
+    pub node: Block,
+    /// Its own text, when the text read as this one block.
+    pub text: Option<String>,
+    /// What followed it up to the next block (blank lines, line breaks).
+    pub gap: String,
+    /// Byte span of this block's text in the opened source string.
+    pub span: Range<usize>,
+    /// For a container block read as one slot, the source byte span in `text`
+    /// of each nested `Block::Heading` in `for_each_heading` order (`None` for
+    /// headings inside reparsed containers such as quotes or columns).
+    pub(crate) heading_spans: Vec<Option<Range<usize>>>,
+}
+
+/// A block of the document now, and the slot it came from (kept through
+/// edits of that block; `None` for a new block).
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub block: Block,
+    pub origin: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Document {
+    lead: String,
+    slots: Vec<Slot>,
+    pub blocks: Vec<Entry>,
+    /// Tables as Electron's tree holds them after a table edit, by the text
+    /// written for them (a cell's alignment or kind the text cannot show).
+    pub(crate) tables: std::collections::HashMap<String, crate::table::Table>,
+    /// Table cells as Electron's tree holds them where their text reads
+    /// otherwise (a formula open for editing, a pasted line break), by the
+    /// text written for the table (`cell.rs`).
+    pub(crate) cell_trees: crate::cell::CellTrees,
+    /// Document-wide link/image reference definitions (`[id]: url "title"`).
+    ref_defs: Arc<RefDefs>,
+    /// Raw block currently open for local editing (footnote definition or raw
+    /// HTML), kept addressable by block path through intermediate syntax edits.
+    open_raw_block: Option<crate::edit::TextPath>,
+    /// Transient open/closed state of `<details>` inside `RawKind::Html` blocks (never saved).
+    html_details_open: std::collections::HashMap<(crate::edit::TextPath, usize), bool>,
+}
+
+fn has_blank_line(gap: &str) -> bool {
+    let mut seen_break = false;
+    for c in gap.chars() {
+        match c {
+            '\n' if seen_break => return true,
+            '\n' => seen_break = true,
+            ' ' | '\t' | '\r' => {}
+            _ => seen_break = false,
+        }
+    }
+    false
+}
+
+impl Document {
+    pub fn open(src: &str) -> Document {
+        Self::open_with_spans(src, split)
+    }
+
+    /// Opens a folder index file (`_目录.md`, `SUMMARY.md`), parsing prose and
+    /// other blocks normally while keeping top-level index link runs verbatim
+    /// as `Block::Raw { kind: RawKind::IndexRun }`.
+    pub fn open_index(src: &str) -> Document {
+        Self::open_with_spans(src, split_index)
+    }
+
+    fn open_with_spans(src: &str, split_fn: fn(&str) -> Vec<Span>) -> Document {
+        // A byte-order mark stays where it is, outside every block (else front
+        // matter after it would not read as front matter).
+        let (bom, src) = match src.strip_prefix('\u{feff}') {
+            Some(rest) => ("\u{feff}", rest),
+            None => ("", src),
+        };
+        let ref_defs = Arc::new(crate::refdefs::extract(src));
+        // The gap between blocks read from one span: the note's main line end.
+        let crlf_count = src.matches("\r\n").count();
+        let lf_count = src.matches('\n').count().saturating_sub(crlf_count);
+        let default_gap = if crlf_count > lf_count { "\r\n\r\n" } else { "\n\n" };
+        let (spans, slots) = with_ref_defs_arc(&ref_defs, || {
+            let spans = split_fn(src);
+            let mut slots = Vec::new();
+            for (i, s) in spans.iter().enumerate() {
+                let text = &src[s.from..s.to];
+                let next = spans.get(i + 1).map(|n| n.from).unwrap_or(src.len());
+                let gap = &src[s.to..next];
+                let (made, spans_for_slot) = match s.raw {
+                    Some(kind) => (vec![Block::Raw { source: text.to_string(), kind }], Vec::new()),
+                    None => {
+                        let (b, hspans) = parse_blocks_with_heading_spans(text);
+                        if b.is_empty() {
+                            (vec![Block::Raw { source: text.to_string(), kind: crate::model::RawKind::Other }], Vec::new())
+                        } else {
+                            (b, hspans)
+                        }
+                    }
+                };
+                let one = made.len() == 1;
+                let keep_spans = one && !matches!(made[0], Block::Heading { .. }) && !spans_for_slot.is_empty();
+                let mut spans_slot = keep_spans.then_some(spans_for_slot);
+                let count = made.len();
+                for (k, node) in made.into_iter().enumerate() {
+                    slots.push(Slot {
+                        node,
+                        text: one.then(|| text.to_string()),
+                        gap: if k + 1 < count { default_gap.to_string() } else { gap.to_string() },
+                        span: bom.len() + s.from..bom.len() + s.to,
+                        heading_spans: spans_slot.take().unwrap_or_default(),
+                    });
+                }
+            }
+            (spans, slots)
+        });
+        let mut slots = slots;
+        let lead = format!("{bom}{}", &src[..spans.first().map(|s| s.from).unwrap_or(src.len())]);
+        if slots.is_empty() {
+            // A blank note: one empty paragraph standing for nothing.
+            slots.push(Slot {
+                node: Block::empty_paragraph(),
+                text: Some(String::new()),
+                gap: src.to_string(),
+                span: bom.len()..bom.len(),
+                heading_spans: Vec::new(),
+            });
+            let blocks = vec![Entry { block: Block::empty_paragraph(), origin: Some(0) }];
+            return Document { lead: bom.to_string(), slots, blocks, tables: Default::default(), cell_trees: Default::default(), ref_defs, open_raw_block: None, html_details_open: Default::default() };
+        }
+        let blocks = slots.iter().enumerate().map(|(i, s)| Entry { block: s.node.clone(), origin: Some(i) }).collect();
+        Document { lead, slots, blocks, tables: Default::default(), cell_trees: Default::default(), ref_defs, open_raw_block: None, html_details_open: Default::default() }
+    }
+
+    /// Builds a read-only in-memory document directly from parsed blocks (e.g. footnote preview).
+    pub fn from_blocks(blocks: Vec<Block>) -> Document {
+        Self::from_blocks_with_refs(blocks, Arc::new(RefDefs::default()))
+    }
+
+    /// Builds a read-only in-memory document with inherited reference definitions.
+    pub fn from_blocks_with_refs(blocks: Vec<Block>, ref_defs: Arc<RefDefs>) -> Document {
+        let blocks = blocks
+            .into_iter()
+            .map(|block| Entry { block, origin: None })
+            .collect();
+        Document {
+            lead: String::new(),
+            slots: Vec::new(),
+            blocks,
+            tables: Default::default(),
+            cell_trees: Default::default(),
+            ref_defs,
+            open_raw_block: None,
+            html_details_open: Default::default(),
+        }
+    }
+
+    pub fn html_details_is_open(&self, raw_path: &crate::edit::TextPath, detail_index: usize, default_open: bool) -> bool {
+        self.html_details_open.get(&(raw_path.clone(), detail_index)).copied().unwrap_or(default_open)
+    }
+
+    pub fn toggle_html_details(&mut self, raw_path: &crate::edit::TextPath, detail_index: usize, default_open: bool) -> bool {
+        let next = !self.html_details_is_open(raw_path, detail_index, default_open);
+        self.html_details_open.insert((raw_path.clone(), detail_index), next);
+        next
+    }
+
+    pub fn html_details_overrides(&self, raw_path: &crate::edit::TextPath) -> std::collections::HashMap<usize, bool> {
+        self.html_details_open
+            .iter()
+            .filter_map(|((p, ix), &open)| (p == raw_path).then_some((*ix, open)))
+            .collect()
+    }
+
+    pub fn is_html_slot_hidden(&self, raw_path: &crate::edit::TextPath, slot: &crate::rawview::HtmlTextSlot) -> bool {
+        slot.enclosing_details
+            .iter()
+            .any(|&(ix, def)| !self.html_details_is_open(raw_path, ix, def))
+    }
+
+    /// Marks `path` as the raw block currently open for local editing, so
+    /// temporary syntax edits keep the buffer addressable until it closes.
+    pub fn set_open_raw_block(&mut self, path: Option<crate::edit::TextPath>) {
+        self.open_raw_block = path;
+    }
+
+    pub fn open_raw_block(&self) -> Option<&crate::edit::TextPath> {
+        self.open_raw_block.as_ref()
+    }
+
+    /// Marks `block` as the footnote definition currently open for editing.
+    pub fn set_open_footnote_def(&mut self, block: Option<usize>) {
+        self.open_raw_block = block.map(crate::edit::TextPath::top);
+    }
+
+    pub fn open_footnote_def(&self) -> Option<usize> {
+        self.open_raw_block
+            .as_ref()
+            .filter(|p| p.steps.is_empty() && p.cell.is_none())
+            .map(|p| p.block)
+    }
+
+    pub fn ref_defs(&self) -> &RefDefs {
+        &self.ref_defs
+    }
+
+    pub fn ref_defs_arc(&self) -> &Arc<RefDefs> {
+        &self.ref_defs
+    }
+
+    pub(crate) fn refresh_ref_defs(&mut self) {
+        let next = Arc::new(crate::refdefs::extract(&self.save()));
+        if next.hash() == self.ref_defs.hash() && *next == *self.ref_defs {
+            return;
+        }
+        self.ref_defs = Arc::clone(&next);
+        with_ref_defs_arc(&next, || {
+            for entry in &mut self.blocks {
+                if matches!(entry.block, Block::Raw { .. } | Block::MathDisplay { .. }) {
+                    continue;
+                }
+                let src = match entry.origin.and_then(|k| self.slots.get(k)) {
+                    Some(slot) if slot.node == entry.block => {
+                        slot.text.clone().unwrap_or_else(|| write_block(&entry.block))
+                    }
+                    _ => write_block(&entry.block),
+                };
+                if !src.contains('[') {
+                    continue;
+                }
+                let mut parsed = parse_blocks(&src);
+                if parsed.len() == 1 {
+                    entry.block = parsed.pop().unwrap();
+                }
+            }
+        });
+    }
+
+    /// Whether every block of the file reads as exactly one block, so saving
+    /// can keep all of them (a note that does not is opened read-only: L2).
+    pub fn editable(&self) -> bool {
+        self.slots.iter().all(|s| s.text.is_some())
+    }
+
+    pub fn slots(&self) -> &[Slot] {
+        &self.slots
+    }
+
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn slot_node(&self, ix: usize) -> Option<&Block> {
+        self.slots.get(ix).map(|s| &s.node)
+    }
+
+    /// For an untouched container block parsed from its opening slot, returns
+    /// the cached source byte spans (relative to that block's text) of each
+    /// nested `Block::Heading` in `for_each_heading` order without reparsing.
+    pub fn slot_heading_spans(&self, block_ix: usize) -> Option<&[Option<Range<usize>>]> {
+        let entry = self.blocks.get(block_ix)?;
+        let slot = self.slots.get(entry.origin?)?;
+        (slot.text.is_some() && !slot.heading_spans.is_empty() && slot.node == entry.block)
+            .then_some(slot.heading_spans.as_slice())
+    }
+
+    /// For an untouched container block parsed from its opening slot whose
+    /// source matches `block_text`, returns the cached source byte spans of
+    /// each nested `Block::Heading` in `for_each_heading` order without reparsing.
+    pub fn slot_heading_spans_matching(
+        &self,
+        block_ix: usize,
+        block_text: &str,
+    ) -> Option<&[Option<Range<usize>>]> {
+        let entry = self.blocks.get(block_ix)?;
+        let slot = self.slots.get(entry.origin?)?;
+        (slot.text.as_deref() == Some(block_text)
+            && !slot.heading_spans.is_empty()
+            && slot.node == entry.block)
+            .then_some(slot.heading_spans.as_slice())
+    }
+
+    /// Source byte spans (relative to `block_text`) of every `Block::Heading`
+    /// inside `self.blocks[block_ix]` in `for_each_heading` order. Reuses the
+    /// opening parse's mapping when the block is untouched and matches
+    /// `block_text`, parsing `block_text` once only otherwise.
+    pub fn block_heading_spans(&self, block_ix: usize, block_text: &str) -> Cow<'_, [Option<Range<usize>>]> {
+        if let Some(spans) = self.slot_heading_spans_matching(block_ix, block_text) {
+            return Cow::Borrowed(spans);
+        }
+        let (_, spans) = with_ref_defs_arc(&self.ref_defs, || parse_blocks_with_heading_spans(block_text));
+        Cow::Owned(spans)
+    }
+
+    /// Opens `src` and reports whether the document is editable and saves back
+    /// byte-for-byte without reallocating the serialized note.
+    pub fn open_checked(src: &str) -> (Document, bool) {
+        let doc = Self::open(src);
+        let ok = doc.open_saves_as(src);
+        (doc, ok)
+    }
+
+    /// Opens an index file `src` and reports whether it is editable and saves
+    /// back byte-for-byte.
+    pub fn open_index_checked(src: &str) -> (Document, bool) {
+        let doc = Self::open_index(src);
+        let ok = doc.open_saves_as(src);
+        (doc, ok)
+    }
+
+    /// Updates `self.blocks` from `next_text` after an index-entry edit while
+    /// preserving `origin` slots of untouched prose/other blocks and leaving
+    /// `self.slots` immutable so existing `UndoLog` origins stay valid.
+    pub fn sync_index_runs_from_text(&mut self, next_text: &str) -> (usize, usize) {
+        let parsed = Self::open_index(next_text);
+        let old_non: Vec<usize> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| (!is_index_run(&e.block)).then_some(i))
+            .collect();
+        let new_non: Vec<usize> = parsed
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| (!is_index_run(&e.block)).then_some(i))
+            .collect();
+        let same_non = old_non.len() == new_non.len()
+            && old_non
+                .iter()
+                .zip(&new_non)
+                .all(|(&oi, &ni)| self.blocks[oi].block == parsed.blocks[ni].block);
+
+        let mut new_blocks = Vec::with_capacity(parsed.blocks.len());
+        if same_non {
+            let mut old_start = 0usize;
+            let mut new_start = 0usize;
+            for (&oi, &ni) in old_non.iter().zip(&new_non) {
+                let old_gap = &self.blocks[old_start..oi];
+                let new_gap = &parsed.blocks[new_start..ni];
+                for (k, nb) in new_gap.iter().enumerate() {
+                    let origin = old_gap.get(k).and_then(|ob| ob.origin);
+                    new_blocks.push(Entry { block: nb.block.clone(), origin });
+                }
+                new_blocks.push(self.blocks[oi].clone());
+                old_start = oi + 1;
+                new_start = ni + 1;
+            }
+            let old_tail = &self.blocks[old_start..];
+            let new_tail = &parsed.blocks[new_start..];
+            for (k, nb) in new_tail.iter().enumerate() {
+                let origin = old_tail.get(k).and_then(|ob| ob.origin);
+                new_blocks.push(Entry { block: nb.block.clone(), origin });
+            }
+            if new_blocks.is_empty() {
+                new_blocks.push(Entry { block: Block::empty_paragraph(), origin: None });
+            }
+        } else {
+            for nb in &parsed.blocks {
+                let origin = self
+                    .blocks
+                    .iter()
+                    .find(|ob| ob.block == nb.block)
+                    .and_then(|ob| ob.origin);
+                new_blocks.push(Entry { block: nb.block.clone(), origin });
+            }
+        }
+
+        let lo = self
+            .blocks
+            .iter()
+            .zip(&new_blocks)
+            .take_while(|(a, b)| a.block == b.block)
+            .count();
+        let room = self.blocks.len().min(new_blocks.len()) - lo;
+        let tail = self
+            .blocks
+            .iter()
+            .rev()
+            .zip(new_blocks.iter().rev())
+            .take_while(|(a, b)| a.block == b.block)
+            .count()
+            .min(room);
+        let old_hi = (self.blocks.len() - tail).max(lo + 1).min(self.blocks.len().max(1));
+        let lo_ret = lo.min(old_hi.saturating_sub(1));
+        self.blocks = new_blocks;
+        (lo_ret, old_hi)
+    }
+
+    fn default_blank_gap(&self) -> &'static str {
+        let crlf = self.slots.iter().filter(|s| s.gap.contains("\r\n")).count()
+            + usize::from(self.lead.contains("\r\n"));
+        let lf = self
+            .slots
+            .iter()
+            .filter(|s| s.gap.contains('\n') && !s.gap.contains("\r\n"))
+            .count();
+        if crlf > lf {
+            "\r\n\r\n"
+        } else {
+            "\n\n"
+        }
+    }
+
+    fn open_saves_as(&self, expected: &str) -> bool {
+        if !self.editable() || self.slots.len() != self.blocks.len() {
+            return false;
+        }
+        let Some(mut rest) = expected.strip_prefix(&self.lead) else {
+            return false;
+        };
+        let n = self.slots.len();
+        let default_gap = self.default_blank_gap();
+        let end_gap = self.slots.last().map(|s| s.gap.as_str()).unwrap_or("\n");
+        for (i, slot) in self.slots.iter().enumerate() {
+            let Some(text) = slot.text.as_deref() else {
+                return false;
+            };
+            let Some(after_text) = rest.strip_prefix(text) else {
+                return false;
+            };
+            let gap = if i + 1 == n {
+                end_gap
+            } else if slot.gap.is_empty() {
+                default_gap
+            } else {
+                slot.gap.as_str()
+            };
+            let Some(after_gap) = after_text.strip_prefix(gap) else {
+                return false;
+            };
+            rest = after_gap;
+        }
+        rest.is_empty()
+    }
+
+    /// Ordered source-slot match used by the writer for `e`, advancing `next`.
+    fn match_slot(&self, e: &Entry, next: &mut usize) -> Option<usize> {
+        let own = e.origin.filter(|&k| {
+            k < self.slots.len() && self.slots[k].text.is_some() && self.slots[k].node == e.block
+        });
+        let hit = own.or_else(|| {
+            (*next..self.slots.len())
+                .find(|&k| self.slots[k].text.is_some() && self.slots[k].node == e.block)
+        })?;
+        *next = (*next).max(hit + 1);
+        Some(hit)
+    }
+
+    /// The source slot the writer will reuse verbatim for `self.blocks[block]`.
+    pub(crate) fn matching_slot(&self, block: usize) -> Option<&Slot> {
+        let mut next = 0;
+        let hit = self.blocks.get(..=block)?.iter().map(|e| self.match_slot(e, &mut next)).last().flatten()?;
+        self.slots.get(hit)
+    }
+
+    fn resolve_block(&self, e: &Entry, next: &mut usize) -> (Cow<'_, str>, Option<usize>, bool, bool) {
+        if let Some(k) = self.match_slot(e, next) {
+            return (Cow::Borrowed(self.slots[k].text.as_deref().unwrap()), Some(k), true, true);
+        }
+        let origin = e.origin.filter(|&k| self.slots[k].text.is_some());
+        let text = match origin {
+            Some(k) => with_ref_defs_arc(&self.ref_defs, || {
+                merge(self.slots[k].text.as_deref().unwrap(), &self.slots[k].node, &e.block)
+            }),
+            None => write_block(&e.block),
+        };
+        let same = origin.is_some_and(|k| discriminant(&self.slots[k].node) == discriminant(&e.block));
+        (Cow::Owned(text), origin, same, false)
+    }
+
+    /// Whether `self.save() == expected`, checked in a single pass without
+    /// allocating the full output string.
+    pub fn saves_as(&self, expected: &str) -> bool {
+        let Some(mut rest) = expected.strip_prefix(&self.lead) else {
+            return false;
+        };
+        let end_gap = self.slots.last().map(|s| s.gap.as_str()).unwrap_or("\n");
+        let n = self.blocks.len();
+        let mut next = 0usize;
+        let default_gap = self.default_blank_gap();
+        let mut cur = (0..n).next().map(|_| self.resolve_block(&self.blocks[0], &mut next));
+        for i in 0..n {
+            let (text, slot, same, kept) = cur.take().unwrap();
+            let Some(after_text) = rest.strip_prefix(text.as_ref()) else {
+                return false;
+            };
+            let last = i + 1 == n;
+            let next_res = (!last).then(|| self.resolve_block(&self.blocks[i + 1], &mut next));
+            let gap = match slot {
+                Some(k) => {
+                    let b = &self.slots[k];
+                    let tight = (same
+                        && next_res
+                            .as_ref()
+                            .is_some_and(|(_, nslot, nsame, _)| *nsame && *nslot == Some(k + 1))
+                        && (kept || !text.starts_with('<')))
+                        || (next_res
+                            .as_ref()
+                            .is_some_and(|(_, nslot, _, _)| *nslot == Some(k + 1))
+                            && (is_index_run(&self.blocks[i].block)
+                                || self.blocks.get(i + 1).is_some_and(|nx| is_index_run(&nx.block))));
+                    if last {
+                        end_gap
+                    } else if k + 1 == self.slots.len() || b.gap.is_empty() {
+                        default_gap
+                    } else if has_blank_line(&b.gap) || tight {
+                        b.gap.as_str()
+                    } else {
+                        default_gap
+                    }
+                }
+                None if last => end_gap,
+                None => default_gap,
+            };
+            let Some(after_gap) = after_text.strip_prefix(gap) else {
+                return false;
+            };
+            rest = after_gap;
+            cur = next_res;
+        }
+        rest.is_empty()
+    }
+
+    /// The note as Markdown (Electron's `write`).
+    pub fn save(&self) -> String {
+        self.write_into(None)
+    }
+
+    /// Serializes only enough leading blocks to produce at most `max_bytes`
+    /// UTF-8 bytes of the note, matching a prefix of `save()`.
+    pub fn save_prefix(&self, max_bytes: usize) -> String {
+        let mut out = self.lead.clone();
+        if out.len() >= max_bytes {
+            return truncate_utf8_prefix(out, max_bytes);
+        }
+        let end_gap = self
+            .slots
+            .last()
+            .map(|s| s.gap.as_str())
+            .unwrap_or("\n");
+        let n = self.blocks.len();
+        let mut next = 0usize;
+        let default_gap = self.default_blank_gap();
+        let mut cur = (0..n).next().map(|_| self.resolve_block(&self.blocks[0], &mut next));
+        for i in 0..n {
+            let (text, slot, same, kept) = cur.take().unwrap();
+            // Only the part of the block that fits, and the next block only once it is needed.
+            let room = max_bytes - out.len();
+            if text.len() >= room {
+                out.push_str(&text[..text.floor_char_boundary(room)]);
+                return out;
+            }
+            out.push_str(&text);
+            let last = i + 1 == n;
+            let next_res = (!last).then(|| self.resolve_block(&self.blocks[i + 1], &mut next));
+            let gap = match slot {
+                Some(k) => {
+                    let b = &self.slots[k];
+                    let tight = (same
+                        && next_res
+                            .as_ref()
+                            .is_some_and(|(_, nslot, nsame, _)| *nsame && *nslot == Some(k + 1))
+                        && (kept || !text.starts_with('<')))
+                        || (next_res
+                            .as_ref()
+                            .is_some_and(|(_, nslot, _, _)| *nslot == Some(k + 1))
+                            && (is_index_run(&self.blocks[i].block)
+                                || self.blocks.get(i + 1).is_some_and(|nx| is_index_run(&nx.block))));
+                    if last {
+                        end_gap
+                    } else if k + 1 == self.slots.len() || b.gap.is_empty() {
+                        default_gap
+                    } else if has_blank_line(&b.gap) || tight {
+                        &b.gap
+                    } else {
+                        default_gap
+                    }
+                }
+                None if last => end_gap,
+                None => default_gap,
+            };
+            out.push_str(gap);
+            if out.len() >= max_bytes {
+                return truncate_utf8_prefix(out, max_bytes);
+            }
+            cur = next_res;
+        }
+        out
+    }
+
+    /// The note as Markdown paired with the byte span of each top-level block
+    /// in the returned string.
+    pub fn save_with_ranges(&self) -> (String, Vec<Range<usize>>) {
+        let mut ranges = Vec::with_capacity(self.blocks.len());
+        let out = self.write_into(Some(&mut ranges));
+        (out, ranges)
+    }
+
+    fn write_into(&self, mut ranges: Option<&mut Vec<Range<usize>>>) -> String {
+        let end_gap = self.slots.last().map(|s| s.gap.as_str()).unwrap_or("\n");
+        let mut next = 0;
+        let written: Vec<_> = self.blocks.iter().map(|e| self.resolve_block(e, &mut next)).collect();
+        let default_gap = self.default_blank_gap();
+        let mut out = self.lead.clone();
+        let n = written.len();
+        for i in 0..n {
+            let (text, slot, same, kept) = &written[i];
+            let last = i + 1 == n;
+            let start = out.len();
+            out.push_str(text);
+            let end = out.len();
+            if let Some(r) = ranges.as_deref_mut() {
+                r.push(start..end);
+            }
+            let gap = match *slot {
+                Some(k) => {
+                    let b = &self.slots[k];
+                    let tight = (*same
+                        && written.get(i + 1).is_some_and(|(_, nslot, nsame, _)| *nsame && *nslot == Some(k + 1))
+                        && (*kept || !text.starts_with('<')))
+                        || (written.get(i + 1).is_some_and(|(_, nslot, _, _)| *nslot == Some(k + 1))
+                            && (is_index_run(&self.blocks[i].block)
+                                || self.blocks.get(i + 1).is_some_and(|nx| is_index_run(&nx.block))));
+                    if last {
+                        end_gap
+                    } else if k + 1 == self.slots.len() || b.gap.is_empty() {
+                        default_gap
+                    } else if has_blank_line(&b.gap) || tight {
+                        b.gap.as_str()
+                    } else {
+                        default_gap
+                    }
+                }
+                None if last => end_gap,
+                None => default_gap,
+            };
+            out.push_str(gap);
+        }
+        out
+    }
+}
+
+/// Whether opening and saving `src` without edits gives `src` back.
+pub fn round_trips(src: &str) -> bool {
+    Document::open(src).save() == src
+}
+
+fn truncate_utf8_prefix(mut s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edit::{Caret, TextPath};
+
+    #[test]
+    fn save_with_ranges_matches_save_and_utf8_boundaries_after_edit() {
+        let src = "\u{feff}你好\n\nsecond\n";
+        let mut doc = Document::open(src);
+        let (saved, ranges) = doc.save_with_ranges();
+        assert_eq!(saved, src);
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&saved[ranges[0].clone()], "你好");
+        assert_eq!(&saved[ranges[1].clone()], "second");
+
+        let end = doc.flat(&TextPath::top(1)).unwrap().text.len();
+        doc.insert_text(&Caret { path: TextPath::top(1), at: end }, "a");
+        let (edited, edited_ranges) = doc.save_with_ranges();
+        assert_eq!(edited, doc.save());
+        assert_eq!(&edited[edited_ranges[0].clone()], "你好");
+        assert_eq!(&edited[edited_ranges[1].clone()], "seconda");
+    }
+
+    #[test]
+    fn save_prefix_matches_full_save_prefix_on_large_and_edited_docs() {
+        let mut src = String::from("# 标题\n\n第一段包含中文内容。\n\n");
+        for i in 0..2000 {
+            src.push_str(&format!("Paragraph {i} trailing body text.\n\n"));
+        }
+        let mut doc = Document::open(&src);
+        let full = doc.save();
+        for cap in [0usize, 7, 15, 64, 256] {
+            let pref = doc.save_prefix(cap);
+            assert!(pref.len() <= cap);
+            assert!(full.starts_with(&pref));
+            assert_eq!(pref, truncate_utf8_prefix(full.clone(), cap));
+        }
+
+        let end = doc.flat(&TextPath::top(1)).unwrap().text.len();
+        doc.insert_text(&Caret { path: TextPath::top(1), at: end }, "更新");
+        let full_edited = doc.save();
+        let pref_edited = doc.save_prefix(128);
+        assert!(pref_edited.len() <= 128);
+        assert_eq!(pref_edited, truncate_utf8_prefix(full_edited, 128));
+    }
+
+    #[test]
+    fn save_prefix_does_not_serialize_blocks_past_the_budget() {
+        let mut doc = Document::open("first\n\nsecond\n");
+        doc.insert_text(&Caret { path: TextPath::top(1), at: 0 }, "edited ");
+        // An origin no slot has: serializing the edited second block now panics.
+        doc.blocks[1].origin = Some(usize::MAX);
+        assert_eq!(doc.save_prefix(3), "fir");
+        assert_eq!(doc.save_prefix(5), "first");
+    }
+
+    #[test]
+    fn editing_ref_def_and_unrelated_prose_preserves_authored_ref_links() {
+        let src = "See [A][id], [Col][], [Short], and ![Plot][p] here.\n\n[id]: old.md\n[col]: c.md\n[short]: s.md\n[p]: old.png\n";
+        let mut doc = Document::open(src);
+        let def_path = TextPath::top(1);
+        let def_flat = doc.flat(&def_path).unwrap();
+        let new_def = def_flat.text.replace("old.md", "new.md").replace("old.png", "new.png");
+        doc.set_flat(&def_path, &crate::edit::Flat::from_code(&new_def));
+
+        let f0 = doc.flat(&TextPath::top(0)).unwrap();
+        assert_eq!(f0.link_ranges()[0].1.dest, "new.md");
+        let img = crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
+            crate::images::parse_inline_image("![Plot][p]").unwrap()
+        });
+        assert_eq!(img.src, "new.png");
+
+        // Edit unrelated word "here" -> "now" in block 0.
+        let p0 = TextPath::top(0);
+        let here_pos = doc.flat(&p0).unwrap().text.find("here").unwrap();
+        doc.delete_range(&p0, here_pos, here_pos + 4);
+        doc.insert_text(&Caret { path: p0, at: here_pos }, "now");
+        let saved = doc.save();
+        assert_eq!(
+            saved,
+            "See [A][id], [Col][], [Short], and ![Plot][p] now.\n\n[id]: new.md\n[col]: c.md\n[short]: s.md\n[p]: new.png\n"
+        );
+
+        // Even removing the definition preserves `[A][id]` on unrelated prose edits.
+        doc.set_flat(&def_path, &crate::edit::Flat::from_code("[col]: c.md\n[short]: s.md"));
+        let p0 = TextPath::top(0);
+        let end = doc.flat(&p0).unwrap().text.len();
+        doc.insert_text(&Caret { path: p0, at: end }, "!");
+        assert!(doc.save().starts_with("See [A][id], [Col][], [Short], and ![Plot][p] now.!"));
+    }
+
+    #[test]
+    fn escaped_parens_in_link_dest_survive_unrelated_edit_roundtrip() {
+        let src = "Open [Draft](folder\\(draft\\).md) and [Area \\(x^2\\)](folder\\(draft\\).md \"Title \\(t\\)\") word.\n";
+        let mut doc = Document::open(src);
+        assert_eq!(doc.save(), src);
+        let p0 = TextPath::top(0);
+        let f0 = doc.flat(&p0).unwrap();
+        let links = f0.link_ranges();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].1.dest, "folder(draft).md");
+        assert_eq!(links[1].1.dest, "folder(draft).md");
+        assert_eq!(links[1].1.title, "Title (t)");
+
+        let pos = f0.text.find("word").unwrap();
+        doc.delete_range(&p0, pos, pos + 4);
+        doc.insert_text(&Caret { path: p0, at: pos }, "edit");
+        assert_eq!(
+            doc.save(),
+            "Open [Draft](folder\\(draft\\).md) and [Area \\(x^2\\)](folder\\(draft\\).md \"Title \\(t\\)\") edit.\n"
+        );
+    }
+
+    #[test]
+    fn combined_fixture_with_columns_and_ref_links_roundtrips_after_edit() {
+        let src = concat!(
+            "See [Area][id], [Col][], [Short], [Draft](folder\\(draft\\).md), Area^[Proof]^[Same], and mark1.\n\n",
+            "- \\[x^2\\]\n",
+            "- item mark2\n\n",
+            "<div class=\"columns\">\n<div class=\"column\">\n\nCol1^[Same]\n\n</div>\n<div class=\"column\">\n\nCol2^[Same]\n\n</div>\n</div>\n\n",
+            "[id]: target.md\n[col]: col.md\n[short]: short.md",
+        );
+        let mut doc = Document::open(src);
+        assert_eq!(doc.save(), src);
+        let p0 = TextPath::top(0);
+        let end = doc.flat(&p0).unwrap().text.len();
+        doc.insert_text(&Caret { path: p0, at: end }, " edited");
+        let saved = doc.save();
+        assert_eq!(
+            saved,
+            src.replacen("mark1.", "mark1. edited", 1),
+            "unexpected diff in saved:\n{saved}"
+        );
+    }
+
+    #[test]
+    fn open_checked_and_saves_as_match_save_across_note_shapes() {
+        let cases = [
+            "",
+            "\n\n   \n",
+            "\u{feff}---\ntitle: Test\n---\n\n# Heading\n\nBody.\n",
+            "First.\n\n- item 1\n- item 2\n\n| A | B |\n| - | - |\n| 1 | 2 |\n",
+            "- a\n  - b\nparagraph immediately after list\n",
+        ];
+        for src in cases {
+            let (doc, ok) = Document::open_checked(src);
+            let expected = doc.editable() && doc.save() == src;
+            assert_eq!(ok, expected, "open_checked mismatch for {src:?}");
+            assert_eq!(doc.saves_as(src), doc.save() == src, "saves_as mismatch for {src:?}");
+            assert!(!doc.saves_as(&format!("{src}EXTRA")));
+            if !src.is_empty() {
+                assert!(!doc.saves_as("different"));
+            }
+        }
+
+        let mut edited = Document::open("Hello\n\nWorld\n");
+        let p0 = TextPath::top(0);
+        let end = edited.flat(&p0).unwrap().text.len();
+        edited.insert_text(&Caret { path: p0, at: end }, "!");
+        let saved = edited.save();
+        assert!(edited.saves_as(&saved));
+        assert!(!edited.saves_as("Hello\n\nWorld\n"));
+    }
+
+    #[test]
+    fn open_index_roundtrips_and_edits_prose_and_runs_independently() {
+        let src = concat!(
+            "\u{feff}---\ntitle: Index\n---\n\n",
+            "# 目录\n\n",
+            "Intro **prose**.\n\n",
+            "- [First](first.md)\n",
+            "  - [Child](child.md)\n\n",
+            "> Quoted note\n\n",
+            "---\n\n",
+            "<!-- hidden comment -->\n\n",
+            "```rust\nlet x = 1;\n```\n\n",
+            "| A | B |\n| - | - |\n| 1 | 2 |\n\n",
+            "<details>\n<summary>More</summary>\n\nInside\n\n</details>\n\n",
+            "- [Second](second.md)\n",
+        );
+        let (mut doc, ok) = Document::open_index_checked(src);
+        assert!(ok, "open_index_checked should round-trip");
+        assert_eq!(doc.save(), src);
+        // Rule after an IndexRun must be Rule, not FrontMatter.
+        assert!(doc.blocks.iter().any(|e| matches!(e.block, Block::Raw { kind: RawKind::Rule, .. })));
+        assert_eq!(
+            doc.blocks.iter().filter(|e| matches!(e.block, Block::Raw { kind: RawKind::FrontMatter, .. })).count(),
+            1
+        );
+        assert_eq!(
+            doc.blocks.iter().filter(|e| matches!(e.block, Block::Raw { kind: RawKind::IndexRun, .. })).count(),
+            2
+        );
+
+        // Editing intro prose keeps both IndexRuns byte-identical.
+        let intro_ix = doc
+            .blocks
+            .iter()
+            .position(|e| matches!(e.block, Block::Paragraph(_)))
+            .unwrap();
+        let p_intro = TextPath::top(intro_ix);
+        let end = doc.flat(&p_intro).unwrap().text.len();
+        doc.insert_text(&Caret { path: p_intro, at: end }, " Edited");
+        let after_prose = doc.save();
+        assert_eq!(after_prose, src.replacen("Intro **prose**.", "Intro **prose**. Edited", 1));
+
+        // Updating IndexRun via sync_index_runs_from_text keeps edited prose and other IndexRun intact.
+        let renamed = crate::index_list::retitle_entry(&after_prose, 0, "Renamed").unwrap().text;
+        let (lo, old_hi) = doc.sync_index_runs_from_text(&renamed);
+        assert!(lo < old_hi);
+        assert_eq!(doc.save(), renamed);
+
+        // Removing the second run's sole entry keeps prose and first run intact.
+        let removed_second = crate::index_list::remove_entry(&renamed, 2).unwrap().text;
+        doc.sync_index_runs_from_text(&removed_second);
+        assert_eq!(doc.save(), removed_second.trim_end_matches('\n').to_string() + "\n");
+    }
+
+    #[test]
+    fn open_index_preserves_tight_heading_before_index_run() {
+        let tight = "# 目录\n- [A](a.md)\n";
+        let (doc, ok) = Document::open_index_checked(tight);
+        assert!(ok);
+        assert_eq!(doc.save(), tight);
+        assert!(doc.saves_as(tight));
+    }
+
+    #[test]
+    fn matching_slot_matches_writer_order_across_duplicates_and_edits() {
+        let mut doc = Document::open("Alpha _one_\n\nBeta *two*\n\nBeta _two_\n");
+        let end = doc.flat(&TextPath::top(0)).unwrap().text.len();
+        doc.insert_text(&Caret { path: TextPath::top(0), at: end }, "!");
+        assert!(doc.matching_slot(0).is_none());
+        assert_eq!(doc.matching_slot(1).and_then(|s| s.text.as_deref()), Some("Beta *two*"));
+        assert_eq!(doc.matching_slot(2).and_then(|s| s.text.as_deref()), Some("Beta _two_"));
+
+        let dup = doc.blocks[1].block.clone();
+        doc.blocks.insert(1, Entry { block: dup.clone(), origin: None });
+        doc.blocks.insert(2, Entry { block: dup.clone(), origin: None });
+        doc.blocks.insert(3, Entry { block: dup, origin: None });
+        let (saved, ranges) = doc.save_with_ranges();
+        assert_eq!(doc.matching_slot(1).and_then(|s| s.text.as_deref()), Some("Beta *two*"));
+        assert_eq!(doc.matching_slot(2).and_then(|s| s.text.as_deref()), Some("Beta _two_"));
+        assert!(doc.matching_slot(3).is_none());
+        assert_eq!(doc.matching_slot(4).and_then(|s| s.text.as_deref()), Some("Beta *two*"));
+        assert_eq!(doc.matching_slot(5).and_then(|s| s.text.as_deref()), Some("Beta _two_"));
+        assert_eq!(&saved[ranges[1].clone()], "Beta *two*");
+        assert_eq!(&saved[ranges[2].clone()], "Beta _two_");
+        assert_eq!(&saved[ranges[4].clone()], "Beta *two*");
+        assert_eq!(&saved[ranges[5].clone()], "Beta _two_");
+        assert!(doc.saves_as(&saved));
+    }
+
+    #[test]
+    fn origin_first_slot_matching_guards_move_duplicate_and_edited_origin() {
+        // Cut-and-paste move before an untouched block keeps every untouched block's spelling.
+        let src = "First _a_\n\nSecond _b_\n\nThird _c_\n";
+        let mut cut_move = Document::open(src);
+        let moved = cut_move.copy_node(Some(&TextPath::top(2)));
+        cut_move.delete_node(&TextPath::top(2));
+        let end = cut_move.flat(&TextPath::top(0)).unwrap().text.len();
+        let blank = cut_move.enter(&Caret { path: TextPath::top(0), at: end });
+        cut_move.paste(&blank, &moved);
+        let saved = cut_move.save();
+        assert_eq!(saved, "First _a_\n\nThird _c_\n\nSecond _b_\n");
+        assert!(cut_move.saves_as(&saved));
+        assert_eq!(cut_move.save_prefix(20), truncate_utf8_prefix(saved, 20));
+
+        // Direct block reorder preserving origins keeps every original slot's bytes.
+        let mut swapped = Document::open(src);
+        swapped.blocks.swap(0, 2);
+        let saved = swapped.save();
+        assert_eq!(saved, "Third _c_\n\nSecond _b_\n\nFirst _a_\n");
+        assert!(swapped.saves_as(&saved));
+        assert_eq!(swapped.save_prefix(20), truncate_utf8_prefix(saved, 20));
+
+        // Duplicating a block via copy-and-paste preserves untouched duplicates' spellings.
+        let mut dup = Document::open("Intro\n\nBeta *two*\n\nBeta _two_\n");
+        let copied = dup.copy_node(Some(&TextPath::top(1)));
+        let end = dup.flat(&TextPath::top(0)).unwrap().text.len();
+        let before = dup.enter(&Caret { path: TextPath::top(0), at: end });
+        dup.paste(&before, &copied);
+        let saved = dup.save();
+        assert_eq!(saved, "Intro\n\nBeta *two*\n\nBeta *two*\n\nBeta _two_\n");
+        assert!(dup.saves_as(&saved));
+        let last_end = dup.flat(&TextPath::top(3)).unwrap().text.len();
+        let after = dup.enter(&Caret { path: TextPath::top(3), at: last_end });
+        dup.paste(&after, &copied);
+        let saved = dup.save();
+        assert_eq!(saved, "Intro\n\nBeta *two*\n\nBeta *two*\n\nBeta _two_\n\nBeta *two*\n");
+        assert!(dup.saves_as(&saved));
+        assert_eq!(dup.save_prefix(28), truncate_utf8_prefix(saved, 28));
+
+        // An edited block whose origin slot no longer renders to it never reuses old bytes.
+        let mut edited = Document::open("Alpha _one_.\n\nBeta _two_\n");
+        let end = edited.flat(&TextPath::top(0)).unwrap().text.len();
+        edited.insert_text(&Caret { path: TextPath::top(0), at: end }, "!");
+        assert_eq!(edited.blocks[0].origin, Some(0));
+        assert!(edited.matching_slot(0).is_none());
+        let saved = edited.save();
+        assert_eq!(saved, "Alpha _one_.!\n\nBeta _two_\n");
+        assert!(edited.saves_as(&saved));
+
+        assert!(edited.set_heading(&TextPath::top(0), &TextPath::top(0), 2));
+        assert_eq!(edited.blocks[0].origin, Some(0));
+        assert!(edited.matching_slot(0).is_none());
+        let saved = edited.save();
+        assert!(saved.starts_with("## ") && saved.ends_with("\n\nBeta _two_\n"), "{saved:?}");
+        assert_ne!(saved, "Alpha _one_.\n\nBeta _two_\n");
+        assert!(edited.saves_as(&saved));
+        assert_eq!(edited.save_prefix(16), truncate_utf8_prefix(saved, 16));
+    }
+}

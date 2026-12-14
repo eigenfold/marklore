@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Left 5-step time-loop schematic for docs/media/overview-pair.png (2x 900x1040 viewBox -> 450x520).
+  After capturing <scratch>\work\out\overview-space.png via docs/media/steps/overview-pair.txt,
+  run from the repository root (with $env:OVERVIEW_SPACE_PNG set to that capture path):
+
+  $env:__COMPAT_LAYER = 'DPIUNAWARE'; powershell -NoProfile -STA -Command @'
+  Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'
+  Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+  function New-RoundedPath([float]$x,[float]$y,[float]$w,[float]$h,[float]$r) {
+      $gp = New-Object System.Drawing.Drawing2D.GraphicsPath; $d = $r * 2.0
+      $gp.AddArc($x,$y,$d,$d,180,90); $gp.AddArc($x+$w-$d,$y,$d,$d,270,90)
+      $gp.AddArc($x+$w-$d,$y+$h-$d,$d,$d,0,90); $gp.AddArc($x,$y+$h-$d,$d,$d,90,90)
+      $gp.CloseFigure(); return $gp
+  }
+  $spacePng = if ($env:OVERVIEW_SPACE_PNG) { $env:OVERVIEW_SPACE_PNG } else { '<scratch>\work\out\overview-space.png' }
+  $svgPath = Join-Path $PWD.Path 'docs\media\steps\overview-pair-diagram.svg'
+  $outPath = Join-Path $PWD.Path 'docs\media\overview-pair.png'
+  $svg = [System.IO.File]::ReadAllText($svgPath, [System.Text.Encoding]::UTF8)
+  $svg2x = [regex]::Replace($svg, 'width=.450.\s+height=.520.', 'width=900 height=1040', 1)
+  $html = '<!DOCTYPE html><html><head><meta charset=utf-8><meta http-equiv=X-UA-Compatible content=IE=edge><style>html,body{margin:0;padding:0;width:900px;height:1040px;overflow:hidden;background:#f5f2ea;}</style></head><body>' + $svg2x + '</body></html>'
+  $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('marklore-overview-diag-' + $PID + '.html')
+  [System.IO.File]::WriteAllText($tmp, $html, (New-Object System.Text.UTF8Encoding($false)))
+  try {
+      $wb = New-Object System.Windows.Forms.WebBrowser
+      $wb.ScrollBarsEnabled = $false; $wb.ScriptErrorsSuppressed = $true; $wb.Width = 900; $wb.Height = 1040
+      $wb.Navigate(([System.Uri]$tmp).AbsoluteUri)
+      while ($wb.ReadyState -ne [System.Windows.Forms.WebBrowserReadyState]::Complete) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 }
+      $left = New-Object System.Drawing.Bitmap(900, 1040, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+      $wb.DrawToBitmap($left, (New-Object System.Drawing.Rectangle(0, 0, 900, 1040))); $wb.Dispose()
+  } finally { Remove-Item -Force $tmp -ErrorAction SilentlyContinue }
+  $bmp2x = New-Object System.Drawing.Bitmap(2560, 1040, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+  $g = [System.Drawing.Graphics]::FromImage($bmp2x)
+  $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+  $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+  $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+  $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+  $g.Clear([System.Drawing.Color]::FromArgb(255, 245, 242, 234))
+  $g.DrawImage($left, 0, 0, 900, 1040); $left.Dispose()
+  $borderPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 216, 211, 198), 2.5)
+  $rightPath = New-RoundedPath 912 28 1620 984 24
+  $g.FillPath((New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 252, 250, 245))), $rightPath)
+  $g.DrawPath($borderPen, $rightPath)
+  $fh = New-Object System.Drawing.Font('Microsoft YaHei UI', 26, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+  $fs = New-Object System.Drawing.Font('Microsoft YaHei UI', 19, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+  $g.DrawString('空间闭环 · 读、查、写、审都在同一窗口', $fh, (New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 31, 37, 34))), 948, 54)
+  $g.DrawString('全库搜索、反向链接浮层、固定悬浮预览窗与 AI 标记／提议并排协作', $fs, (New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 98, 106, 101))), 948, 92)
+  $sp = [System.Drawing.Bitmap]::FromFile($spacePng)
+  $sc = [Math]::Min(1556.0 / $sp.Width, 842.0 / $sp.Height)
+  $dw = [float]([Math]::Round($sp.Width * $sc)); $dh = [float]([Math]::Round($sp.Height * $sc))
+  $dx = [float](912.0 + (1620.0 - $dw) / 2.0); $dy = [float](138.0 + (842.0 - $dh) / 2.0)
+  $g.FillPath((New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(28, 0, 0, 0))), (New-RoundedPath ($dx+4) ($dy+6) $dw $dh 16))
+  $clip = New-RoundedPath $dx $dy $dw $dh 14; $old = $g.Clip; $g.SetClip($clip); $g.DrawImage($sp, $dx, $dy, $dw, $dh); $g.Clip = $old
+  $g.DrawPath($borderPen, $clip); $sp.Dispose()
+  $out = New-Object System.Drawing.Bitmap(1280, 520, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+  $go = [System.Drawing.Graphics]::FromImage($out)
+  $go.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+  $go.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+  $go.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+  $go.DrawImage($bmp2x, 0, 0, 1280, 520); $go.Dispose(); $g.Dispose(); $bmp2x.Dispose()
+  $out.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png); $out.Dispose()
+  '@
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="450" height="520" viewBox="0 0 900 1040">
+  <rect width="900" height="1040" fill="#f5f2ea"/>
+  <rect x="28" y="28" width="860" height="984" rx="24" ry="24" fill="#fcfaf5" stroke="#d8d3c6" stroke-width="2.5"/>
+  <text x="64" y="81" font-family="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="26" font-weight="700" fill="#1f2522">时间闭环 · 一篇笔记的多轮共创</text>
+  <text x="64" y="114" font-family="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="19" fill="#626a65">从初稿到精读标记、MCP 提议与原位审阅，落盘始终是普通 .md</text>
+  <circle cx="458" cy="568" r="262" fill="none" stroke="#285e50" stroke-opacity="0.745" stroke-width="5"/>
+  <path d="M 564.57 328.65 A 262 262 0 0 1 643.33 382.29" fill="none" stroke="#285e50" stroke-width="5"/>
+  <polygon points="652.7,392.69 629.8,383.7 646.15,368.98" fill="#285e50"/>
+  <path d="M 718.56 595.39 A 262 262 0 0 1 691.9 686.88" fill="none" stroke="#285e50" stroke-width="5"/>
+  <polygon points="684.9,699 686.37,674.45 705.43,685.45" fill="#285e50"/>
+  <path d="M 512.47 824.27 A 262 262 0 0 1 417.22 827.18" fill="none" stroke="#285e50" stroke-width="5"/>
+  <polygon points="403.53,824.27 427.34,818.08 422.76,839.6" fill="#285e50"/>
+  <path d="M 231.1 699 A 262 262 0 0 1 198.9 609.31" fill="none" stroke="#285e50" stroke-width="5"/>
+  <polygon points="197.44,595.39 210.68,616.12 188.8,618.42" fill="#285e50"/>
+  <path d="M 263.3 392.69 A 262 262 0 0 1 338.64 334.34" fill="none" stroke="#285e50" stroke-width="5"/>
+  <polygon points="351.43,328.65 335.81,347.65 326.86,327.55" fill="#285e50"/>
+  <g>
+    <rect x="342" y="514" width="232" height="108" rx="54" ry="54" fill="#e2eee9" stroke="#285e50" stroke-width="2.5"/>
+    <text x="458" y="561" text-anchor="middle" font-family="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="21" font-weight="700" fill="#285e50">多轮迭代</text>
+    <text x="458" y="590" text-anchor="middle" font-family="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="21" font-weight="700" fill="#285e50">纯文本闭环</text>
+  </g>
+  <g>
+    <rect x="290" y="259" width="342" height="104" rx="18" ry="18" fill="#000000" fill-opacity="0.078"/>
+    <rect x="287" y="254" width="342" height="104" rx="18" ry="18" fill="#fffefa" stroke="#285e50" stroke-width="2.5"/>
+    <circle cx="320" cy="289" r="17" fill="#285e50"/>
+    <text x="320" y="296" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="19" font-weight="700" fill="#f8f6f0">1</text>
+    <text x="347" y="296.5" font-family="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="22" font-weight="700" fill="#1f2522">写下或修改笔记</text>
+    <text x="307" y="334" font-family="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="17" fill="#626a65">你或 AI 写进 .md，或提交新建笔记提议</text>
+  </g>
+  <g>
+    <rect x="578.18" y="440.04" width="264" height="104" rx="18" ry="18" fill="#000000" fill-opacity="0.078"/>
+    <rect x="575.18" y="435.04" width="264" height="104" rx="18" ry="18" fill="#fffefa" stroke="#285e50" stroke-width="2.5"/>
+    <circle cx="608.18" cy="470.04" r="17" fill="#285e50"/>
+    <text x="608.18" y="477.04" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="19" font-weight="700" fill="#f8f6f0">2</text>
+    <text x="635.18" y="477.54" font-family="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="22" font-weight="700" fill="#1f2522">排版阅读与标记</text>
+    <text x="595.18" y="515.04" font-family="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="17" fill="#626a65">Ctrl+Alt+M 划选多处批注</text>
+  </g>
+  <g>
+    <rect x="483" y="732.96" width="264" height="104" rx="18" ry="18" fill="#000000" fill-opacity="0.078"/>
+    <rect x="480" y="727.96" width="264" height="104" rx="18" ry="18" fill="#fffefa" stroke="#285e50" stroke-width="2.5"/>
+    <circle cx="513" cy="762.96" r="17" fill="#285e50"/>
+    <text x="513" y="769.96" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="19" font-weight="700" fill="#f8f6f0">3</text>
+    <text x="540" y="770.46" font-family="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="22" font-weight="700" fill="#1f2522">MCP 提交提议</text>
+    <text x="500" y="807.96" font-family="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="17" fill="#626a65">读取标记与选区，返回差异</text>
+  </g>
+  <g>
+    <rect x="175" y="732.96" width="264" height="104" rx="18" ry="18" fill="#000000" fill-opacity="0.078"/>
+    <rect x="172" y="727.96" width="264" height="104" rx="18" ry="18" fill="#fffefa" stroke="#285e50" stroke-width="2.5"/>
+    <circle cx="205" cy="762.96" r="17" fill="#285e50"/>
+    <text x="205" y="769.96" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="19" font-weight="700" fill="#f8f6f0">4</text>
+    <text x="232" y="770.46" font-family="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="22" font-weight="700" fill="#1f2522">原位逐处审阅</text>
+    <text x="192" y="807.96" font-family="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="17" fill="#626a65">逐处接受或附理由拒绝</text>
+  </g>
+  <g>
+    <rect x="79.82" y="440.04" width="264" height="104" rx="18" ry="18" fill="#000000" fill-opacity="0.078"/>
+    <rect x="76.82" y="435.04" width="264" height="104" rx="18" ry="18" fill="#fffefa" stroke="#285e50" stroke-width="2.5"/>
+    <circle cx="109.82" cy="470.04" r="17" fill="#285e50"/>
+    <text x="109.82" y="477.04" text-anchor="middle" font-family="'Segoe UI', sans-serif" font-size="19" font-weight="700" fill="#f8f6f0">5</text>
+    <text x="136.82" y="477.54" font-family="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="22" font-weight="700" fill="#1f2522">普通 .md 落盘</text>
+    <text x="96.82" y="515.04" font-family="'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" font-size="17" fill="#626a65">逐字节保真，进入下一轮</text>
+  </g>
+</svg>

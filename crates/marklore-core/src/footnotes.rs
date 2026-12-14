@@ -1,0 +1,1000 @@
+//! Footnote references (`[^label]`), footnote definitions (`[^label]: ...`),
+//! document-level numbering by order of first reference, and anchor/backlink
+//! resolution (`markdown-it-footnote`).
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+
+use crate::doc::Document;
+use crate::edit::{Step, TextPath};
+use crate::model::{Block, Inline, RawKind};
+
+/// Parses an inline footnote reference `[^label]` and returns `label`.
+/// Rejects empty labels and labels containing whitespace, `[`, `]`, `^`, or newlines.
+pub fn parse_footnote_ref(source: &str) -> Option<&str> {
+    let inner = source.strip_prefix("[^")?.strip_suffix(']')?;
+    if inner.is_empty()
+        || inner
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '[' | ']' | '^' | '\r' | '\n'))
+    {
+        return None;
+    }
+    Some(inner)
+}
+
+/// Parses an inline footnote `^[body]` and returns `body`.
+pub fn parse_inline_footnote(source: &str) -> Option<&str> {
+    if !source.starts_with("^[") || source.len() < 4 || !source.ends_with(']') {
+        return None;
+    }
+    let close = crate::mathdelim::scan_inline_footnote_end(source, 2, source.len())?;
+    (close + 1 == source.len()).then(|| &source[2..close])
+}
+
+/// Whether `source` is either a named `[^label]` or inline `^[body]` footnote.
+pub fn is_any_footnote_ref(source: &str) -> bool {
+    parse_footnote_ref(source).is_some() || parse_inline_footnote(source).is_some()
+}
+
+fn split_def_header(source: &str) -> Option<(&str, &str)> {
+    let lead_spaces = source.bytes().take(4).take_while(|&b| b == b' ').count();
+    if lead_spaces > 3 {
+        return None;
+    }
+    let after_indent = &source[lead_spaces..];
+    let after_open = after_indent.strip_prefix("[^")?;
+    let close = after_open.find("]:")?;
+    let label = &after_open[..close];
+    if label.is_empty()
+        || label
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '[' | ']' | '^' | '\r' | '\n'))
+    {
+        return None;
+    }
+    let rest = &after_open[close + 2..];
+    Some((label, rest))
+}
+
+/// Fast check for whether a raw block source is a footnote definition (`[^label]: ...`)
+/// or a standalone link reference definition (`[id]: url ...`).
+pub fn is_footnote_def_source(source: &str) -> bool {
+    split_def_header(source).is_some() || crate::refdefs::is_link_ref_def_source(source)
+}
+
+fn strip_def_continuation(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut col = 0usize;
+    while i < bytes.len() && col < 4 {
+        match bytes[i] {
+            b' ' => {
+                col += 1;
+                i += 1;
+            }
+            b'\t' => {
+                // Tab advances to the next 4-column stop, matching markdown-it-footnote.
+                i += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    &line[i..]
+}
+
+/// Parses a footnote definition block `[^label]: ...` into `(label, body_blocks)`.
+pub fn parse_footnote_def(source: &str) -> Option<(String, Vec<Block>)> {
+    let (label, rest) = split_def_header(source)?;
+    let mut lines = rest.split('\n');
+    let first_line = lines.next().unwrap_or("").trim_start_matches([' ', '\t']);
+    let mut body = String::new();
+    if !first_line.is_empty() {
+        body.push_str(first_line.trim_end_matches('\r'));
+    }
+    for line in lines {
+        let clean = line.trim_end_matches('\r');
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        if clean.trim().is_empty() {
+            // Preserve blank lines inside multi-paragraph definitions.
+            continue;
+        }
+        body.push_str(strip_def_continuation(clean));
+    }
+    let trimmed = body
+        .trim_end_matches([' ', '\t', '\r', '\n'])
+        .trim_start_matches(['\r', '\n']);
+    let blocks = if trimmed.trim().is_empty() {
+        Vec::new()
+    } else {
+        crate::read::parse_blocks(trimmed)
+    };
+    Some((label.to_string(), blocks))
+}
+
+/// One referenced footnote in document reference order (`1`-based `num`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FootnoteEntry {
+    pub num: usize,
+    pub label: String,
+    pub def_block: usize,
+    pub blocks: Vec<Block>,
+    /// Text block paths containing references to this footnote, in document order.
+    pub refs: Vec<TextPath>,
+}
+
+/// Document-wide footnote index built from `Document::blocks`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FootnoteIndex {
+    pub entries: Vec<FootnoteEntry>,
+    by_label: HashMap<String, usize>,
+    def_blocks: HashSet<usize>,
+    ref_blocks: HashSet<usize>,
+    block_count: usize,
+    inline_by_path: HashMap<(TextPath, String), Vec<usize>>,
+    inline_by_source: HashMap<String, Vec<usize>>,
+    hash: u64,
+}
+
+fn has_inline_fn_in_inlines(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|i| match i {
+        Inline::Raw { source } => parse_inline_footnote(source).is_some(),
+        Inline::Link { children, .. } | Inline::Html { children, .. } => {
+            has_inline_fn_in_inlines(children)
+        }
+        _ => false,
+    })
+}
+
+fn has_any_fn_ref_in_inlines(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|i| match i {
+        Inline::Raw { source } => is_any_footnote_ref(source),
+        Inline::Link { children, .. } | Inline::Html { children, .. } => {
+            has_any_fn_ref_in_inlines(children)
+        }
+        _ => false,
+    })
+}
+
+fn block_affects_footnotes(block: &Block) -> bool {
+    match block {
+        Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
+            has_any_fn_ref_in_inlines(inlines)
+        }
+        Block::List { items, .. } => {
+            items.iter().any(|it| it.blocks.iter().any(block_affects_footnotes))
+        }
+        Block::Quote(children) | Block::Details { children, .. } => {
+            children.iter().any(block_affects_footnotes)
+        }
+        Block::Columns(cols) => cols.iter().any(|c| c.blocks.iter().any(block_affects_footnotes)),
+        Block::Raw {
+            kind: RawKind::Other,
+            source,
+        } => is_footnote_def_source(source),
+        Block::Raw {
+            kind: RawKind::Table | RawKind::Quote | RawKind::Html,
+            source,
+        } => source.contains("[^") || source.contains("^["),
+        _ => false,
+    }
+}
+
+fn has_inline_fn_in_block(block: &Block) -> bool {
+    match block {
+        Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
+            has_inline_fn_in_inlines(inlines)
+        }
+        Block::List { items, .. } => {
+            items.iter().any(|it| it.blocks.iter().any(has_inline_fn_in_block))
+        }
+        Block::Quote(children) | Block::Details { children, .. } => {
+            children.iter().any(has_inline_fn_in_block)
+        }
+        Block::Columns(cols) => cols.iter().any(|c| c.blocks.iter().any(has_inline_fn_in_block)),
+        Block::Raw {
+            kind: RawKind::Table | RawKind::Quote | RawKind::Html,
+            source,
+        } => source.contains("^["),
+        _ => false,
+    }
+}
+
+impl FootnoteIndex {
+    pub fn build(doc: &Document) -> Self {
+        let mut has_any_def = false;
+        let mut has_any_inline = false;
+        for e in &doc.blocks {
+            if !has_any_def
+                && matches!(&e.block, Block::Raw { kind: RawKind::Other, source } if is_footnote_def_source(source))
+            {
+                has_any_def = true;
+            }
+            if !has_any_inline && has_inline_fn_in_block(&e.block) {
+                has_any_inline = true;
+            }
+            if has_any_def && has_any_inline {
+                break;
+            }
+        }
+        if !has_any_def && !has_any_inline {
+            return Self {
+                block_count: doc.blocks.len(),
+                ..Self::default()
+            };
+        }
+
+        let mut def_blocks = HashSet::new();
+        let mut defs: HashMap<String, (usize, Vec<Block>)> = HashMap::new();
+        crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
+            for (ix, entry) in doc.blocks.iter().enumerate() {
+                if let Block::Raw {
+                    kind: RawKind::Other,
+                    source,
+                } = &entry.block
+                {
+                    if let Some((label, blocks)) = parse_footnote_def(source) {
+                        def_blocks.insert(ix);
+                        defs.entry(label).or_insert((ix, blocks));
+                    } else if crate::refdefs::is_link_ref_def_source(source) {
+                        def_blocks.insert(ix);
+                    }
+                }
+            }
+        });
+        if defs.is_empty() && !has_any_inline {
+            return Self {
+                entries: Vec::new(),
+                by_label: HashMap::new(),
+                def_blocks,
+                ref_blocks: HashSet::new(),
+                block_count: doc.blocks.len(),
+                inline_by_path: HashMap::new(),
+                inline_by_source: HashMap::new(),
+                hash: 0,
+            };
+        }
+
+        let mut out = Self {
+            entries: Vec::new(),
+            by_label: HashMap::new(),
+            def_blocks,
+            ref_blocks: HashSet::new(),
+            block_count: doc.blocks.len(),
+            inline_by_path: HashMap::new(),
+            inline_by_source: HashMap::new(),
+            hash: 0,
+        };
+        crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
+            for (ix, entry) in doc.blocks.iter().enumerate() {
+                if out.def_blocks.contains(&ix) {
+                    continue;
+                }
+                out.collect_block(&entry.block, &TextPath::top(ix), &defs);
+            }
+            // Also index footnote references (and inline footnotes) nested inside
+            // referenced footnote bodies. Loop terminates because `by_label` deduplicates
+            // named references and inline footnotes form a finite tree.
+            let mut i = 0usize;
+            while i < out.entries.len() {
+                let blocks = out.entries[i].blocks.clone();
+                let def_block = out.entries[i].def_block;
+                let p = TextPath::top(def_block);
+                for b in &blocks {
+                    out.collect_block(b, &p, &defs);
+                }
+                i += 1;
+            }
+        });
+        out.recompute_hash();
+        out
+    }
+
+    fn recompute_hash(&mut self) {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.entries.len().hash(&mut h);
+        for e in &self.entries {
+            e.num.hash(&mut h);
+            e.label.hash(&mut h);
+            e.def_block.hash(&mut h);
+            e.refs.len().hash(&mut h);
+        }
+        self.hash = h.finish();
+    }
+
+    pub fn index_hash(&self) -> u64 {
+        self.hash
+    }
+
+    /// Whether an edit confined to top-level blocks `lo..hi` without changing the
+    /// block count leaves the footnote index identical.
+    pub fn edit_spares_index(&self, doc: &Document, lo: usize, hi: usize) -> bool {
+        self.block_count == doc.blocks.len()
+            && lo < hi
+            && hi <= doc.blocks.len()
+            && (lo..hi).all(|i| {
+                !self.def_blocks.contains(&i)
+                    && !self.ref_blocks.contains(&i)
+                    && !block_affects_footnotes(&doc.blocks[i].block)
+            })
+    }
+
+    /// Updates stored block indices after an edit replacing `lo..old_hi` with
+    /// `lo..new_hi` when neither removed nor inserted blocks touch footnotes.
+    pub fn shift_after_edit(&mut self, doc: &Document, lo: usize, old_hi: usize, new_hi: usize) -> bool {
+        let old_len = self.block_count;
+        let new_len = doc.blocks.len();
+        if lo > old_hi
+            || old_hi > old_len
+            || lo > new_hi
+            || new_hi > new_len
+            || old_len - (old_hi - lo) + (new_hi - lo) != new_len
+        {
+            return false;
+        }
+        if (lo..old_hi).any(|i| self.def_blocks.contains(&i) || self.ref_blocks.contains(&i))
+            || (lo..new_hi).any(|i| block_affects_footnotes(&doc.blocks[i].block))
+        {
+            return false;
+        }
+        self.block_count = new_len;
+        if old_hi == new_hi
+            || (self.entries.is_empty()
+                && self.def_blocks.is_empty()
+                && self.ref_blocks.is_empty()
+                && self.inline_by_path.is_empty())
+        {
+            return true;
+        }
+        let delta = new_hi as isize - old_hi as isize;
+        let shift = |b: usize| -> usize {
+            if b >= old_hi { (b as isize + delta) as usize } else { b }
+        };
+        self.def_blocks = self.def_blocks.iter().map(|&b| shift(b)).collect();
+        self.ref_blocks = self.ref_blocks.iter().map(|&b| shift(b)).collect();
+        for entry in &mut self.entries {
+            entry.def_block = shift(entry.def_block);
+            for path in &mut entry.refs {
+                path.block = shift(path.block);
+            }
+        }
+        let mut next_inline = HashMap::with_capacity(self.inline_by_path.len());
+        for ((mut path, src), nums) in self.inline_by_path.drain() {
+            path.block = shift(path.block);
+            next_inline.insert((path, src), nums);
+        }
+        self.inline_by_path = next_inline;
+        self.recompute_hash();
+        true
+    }
+
+    fn record_ref(&mut self, label: &str, path: &TextPath, defs: &HashMap<String, (usize, Vec<Block>)>) {
+        if let Some(&idx) = self.by_label.get(label) {
+            self.entries[idx].refs.push(path.clone());
+            return;
+        }
+        let Some((def_block, blocks)) = defs.get(label) else {
+            return;
+        };
+        let idx = self.entries.len();
+        self.by_label.insert(label.to_string(), idx);
+        self.entries.push(FootnoteEntry {
+            num: idx + 1,
+            label: label.to_string(),
+            def_block: *def_block,
+            blocks: blocks.clone(),
+            refs: vec![path.clone()],
+        });
+    }
+
+    fn record_inline(&mut self, source: &str, body: &str, path: &TextPath) {
+        let idx = self.entries.len();
+        let num = idx + 1;
+        let blocks = if body.trim().is_empty() {
+            Vec::new()
+        } else {
+            crate::read::parse_blocks(body.trim())
+        };
+        self.entries.push(FootnoteEntry {
+            num,
+            label: format!("^{num}"),
+            def_block: path.block,
+            blocks,
+            refs: vec![path.clone()],
+        });
+        self.inline_by_path
+            .entry((path.clone(), source.to_string()))
+            .or_default()
+            .push(num);
+        self.inline_by_source
+            .entry(source.to_string())
+            .or_default()
+            .push(num);
+    }
+
+    fn collect_inlines(&mut self, inlines: &[Inline], path: &TextPath, defs: &HashMap<String, (usize, Vec<Block>)>) {
+        for inline in inlines {
+            match inline {
+                Inline::Raw { source } => {
+                    if let Some(label) = parse_footnote_ref(source) {
+                        self.ref_blocks.insert(path.block);
+                        self.record_ref(label, path, defs);
+                    } else if let Some(body) = parse_inline_footnote(source) {
+                        self.ref_blocks.insert(path.block);
+                        self.record_inline(source, body, path);
+                    }
+                }
+                Inline::Link { children, .. } | Inline::Html { children, .. } => {
+                    self.collect_inlines(children, path, defs);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_block(&mut self, block: &Block, path: &TextPath, defs: &HashMap<String, (usize, Vec<Block>)>) {
+        match block {
+            Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
+                self.collect_inlines(inlines, path, defs);
+            }
+            Block::Quote(children) => {
+                for (i, child) in children.iter().enumerate() {
+                    let mut p = path.clone();
+                    p.steps.push(Step::Quote(i));
+                    self.collect_block(child, &p, defs);
+                }
+            }
+            Block::Details { children, .. } => {
+                for (i, child) in children.iter().enumerate() {
+                    let mut p = path.clone();
+                    p.steps.push(Step::Details(i));
+                    self.collect_block(child, &p, defs);
+                }
+            }
+            Block::Columns(cols) => {
+                for (c, col) in cols.iter().enumerate() {
+                    for (i, child) in col.blocks.iter().enumerate() {
+                        let mut p = path.clone();
+                        p.steps.push(Step::Column(c, i));
+                        self.collect_block(child, &p, defs);
+                    }
+                }
+            }
+            Block::List { items, .. } => {
+                for (i, item) in items.iter().enumerate() {
+                    for (c, child) in item.blocks.iter().enumerate() {
+                        let mut p = path.clone();
+                        p.steps.push(Step::List(i, c));
+                        self.collect_block(child, &p, defs);
+                    }
+                }
+            }
+            Block::Raw {
+                kind: RawKind::Table,
+                source,
+            } => {
+                if source.contains("[^") || source.contains("^[") {
+                    self.ref_blocks.insert(path.block);
+                    if let crate::rawview::RawView::Table(tbl) =
+                        crate::rawview::parse(RawKind::Table, source)
+                    {
+                        for (c, cell) in tbl.header.iter().enumerate() {
+                            let mut cp = path.clone();
+                            cp.cell = Some((0, c));
+                            self.collect_inlines(cell, &cp, defs);
+                        }
+                        for (r, row) in tbl.rows.iter().enumerate() {
+                            for (c, cell) in row.iter().enumerate() {
+                                let mut cp = path.clone();
+                                cp.cell = Some((r + 1, c));
+                                self.collect_inlines(cell, &cp, defs);
+                            }
+                        }
+                    }
+                }
+            }
+            Block::Raw {
+                kind: RawKind::Quote,
+                source,
+            } => {
+                if source.contains("[^") || source.contains("^[") {
+                    self.ref_blocks.insert(path.block);
+                    if let crate::rawview::RawView::Quote(blocks) =
+                        crate::rawview::parse(RawKind::Quote, source)
+                    {
+                        for (i, child) in blocks.iter().enumerate() {
+                            let mut p = path.clone();
+                            p.steps.push(Step::Quote(i));
+                            self.collect_block(child, &p, defs);
+                        }
+                    }
+                }
+            }
+            Block::Raw {
+                kind: RawKind::Html,
+                source,
+            } => {
+                if source.contains("[^") || source.contains("^[") {
+                    self.ref_blocks.insert(path.block);
+                    if let crate::rawview::RawView::Columns(cols) =
+                        crate::rawview::parse(RawKind::Html, source)
+                    {
+                        for (_, blocks) in cols {
+                            for child in &blocks {
+                                self.collect_block(child, path, defs);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn is_def_block(&self, block_ix: usize) -> bool {
+        self.def_blocks.contains(&block_ix)
+    }
+
+    pub fn number_for(&self, label: &str) -> Option<usize> {
+        self.by_label.get(label).map(|&idx| idx + 1)
+    }
+
+    pub fn number_for_inline(&self, path: Option<&TextPath>, source: &str, occ: usize) -> Option<usize> {
+        if let Some(p) = path {
+            if let Some(nums) = self.inline_by_path.get(&(p.clone(), source.to_string())) {
+                if let Some(&n) = nums.get(occ) {
+                    return Some(n);
+                }
+            }
+        }
+        self.inline_by_source
+            .get(source)
+            .and_then(|nums| nums.get(occ).or_else(|| nums.first()).copied())
+    }
+
+    pub fn number_for_raw(&self, path: Option<&TextPath>, source: &str, inline_occ: usize) -> Option<usize> {
+        if let Some(label) = parse_footnote_ref(source) {
+            return self.number_for(label);
+        }
+        if parse_inline_footnote(source).is_some() {
+            return self.number_for_inline(path, source, inline_occ);
+        }
+        None
+    }
+
+    pub fn entry_by_num(&self, num: usize) -> Option<&FootnoteEntry> {
+        num.checked_sub(1).and_then(|idx| self.entries.get(idx))
+    }
+
+    /// Resolves `"fn1"` or `"fn2"` to its `FootnoteEntry`.
+    pub fn entry_by_anchor(&self, anchor: &str) -> Option<&FootnoteEntry> {
+        let num: usize = anchor.strip_prefix("fn")?.parse().ok()?;
+        self.entry_by_num(num)
+    }
+
+    /// Resolves `"fnref1"` or `"fnref1:1"` back to the referencing `TextPath`.
+    pub fn ref_target_by_anchor(&self, anchor: &str) -> Option<&TextPath> {
+        let rest = anchor.strip_prefix("fnref")?;
+        let (num_str, occ) = match rest.split_once(':') {
+            Some((n, k)) => (n, k.parse::<usize>().ok()?),
+            None => (rest, 0),
+        };
+        let num: usize = num_str.parse().ok()?;
+        let entry = self.entry_by_num(num)?;
+        entry.refs.get(occ)
+    }
+}
+
+fn collect_numeric_footnote_labels(s: &str, used: &mut HashSet<usize>) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'[' && bytes[i + 1] == b'^' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 2 && j < bytes.len() && bytes[j] == b']' {
+                if let Ok(n) = s[i + 2..j].parse::<usize>()
+                    && n > 0
+                {
+                    used.insert(n);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn collect_used_numbers_in_inlines(inlines: &[Inline], used: &mut HashSet<usize>) {
+    for inline in inlines {
+        match inline {
+            Inline::Raw { source } => {
+                if let Some(label) = parse_footnote_ref(source)
+                    && label.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(n) = label.parse::<usize>()
+                    && n > 0
+                {
+                    used.insert(n);
+                }
+            }
+            Inline::Link { children, .. } | Inline::Html { children, .. } => {
+                collect_used_numbers_in_inlines(children, used);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_used_numbers_in_block(block: &Block, used: &mut HashSet<usize>) {
+    match block {
+        Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
+            collect_used_numbers_in_inlines(inlines, used);
+        }
+        Block::Quote(children) | Block::Details { children, .. } => {
+            for child in children {
+                collect_used_numbers_in_block(child, used);
+            }
+        }
+        Block::List { items, .. } => {
+            for it in items {
+                for child in &it.blocks {
+                    collect_used_numbers_in_block(child, used);
+                }
+            }
+        }
+        Block::Columns(cols) => {
+            for col in cols {
+                for child in &col.blocks {
+                    collect_used_numbers_in_block(child, used);
+                }
+            }
+        }
+        Block::Raw { kind: RawKind::Other, source } => {
+            if let Some((label, _)) = split_def_header(source)
+                && label.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(n) = label.parse::<usize>()
+                && n > 0
+            {
+                used.insert(n);
+            }
+        }
+        Block::Raw { kind: RawKind::Table | RawKind::Quote | RawKind::Html, source } => {
+            collect_numeric_footnote_labels(source, used);
+        }
+        _ => {}
+    }
+}
+
+/// Returns the smallest positive integer `N` not used as a numeric footnote
+/// reference or definition in raw Markdown `text` (skipping fenced code lines).
+pub fn next_footnote_number_in_text(text: &str) -> usize {
+    let mut used = HashSet::new();
+    let mut fence: Option<(char, usize)> = None;
+    for line in text.split('\n') {
+        let trimmed = line.trim_end_matches('\r').trim_start();
+        if let Some((ch, len)) = fence {
+            let run = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+            if run >= len && trimmed[run..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        let first = trimmed.chars().next();
+        if let Some(ch @ ('`' | '~')) = first {
+            let run = trimmed.bytes().take_while(|&b| b == ch as u8).count();
+            if run >= 3 && (ch == '~' || !trimmed[run..].contains('`')) {
+                fence = Some((ch, run));
+                continue;
+            }
+        }
+        collect_numeric_footnote_labels(line, &mut used);
+    }
+    (1..).find(|n| !used.contains(n)).unwrap_or(1)
+}
+
+/// Returns the smallest positive integer `N` not used as a numeric footnote
+/// reference or definition in `doc`.
+pub fn next_footnote_number(doc: &Document) -> usize {
+    let mut used = HashSet::new();
+    for entry in &doc.blocks {
+        collect_used_numbers_in_block(&entry.block, &mut used);
+    }
+    (1..).find(|n| !used.contains(n)).unwrap_or(1)
+}
+
+/// Inserts `[^N]` at `caret` (with `N` the next unused number in `doc`) and
+/// appends `[^N]: ` at the end of the note. Returns `(N, def_block_ix)`.
+pub fn insert_footnote(doc: &mut Document, caret: &crate::edit::Caret) -> Option<(usize, usize)> {
+    let path = &caret.path;
+    if doc.is_code(path)
+        || doc.is_frontmatter(path)
+        || doc.is_local_raw_block(path)
+        || doc.is_math_display(path)
+    {
+        return None;
+    }
+    let mut flat = doc.flat(path)?;
+    let n = next_footnote_number(doc);
+    let at = caret.at.min(flat.text.len());
+    let link = flat.link_for_insert(at);
+    let html = flat.html_marks_at(at).to_vec();
+    let piece = crate::edit::Flat::object_piece(
+        Inline::Raw { source: format!("[^{n}]") },
+        link,
+        html,
+    );
+    flat.splice(at, at, &piece);
+    doc.set_flat(path, &flat);
+    doc.blocks.push(crate::doc::Entry {
+        block: Block::Raw { source: format!("[^{n}]: "), kind: RawKind::Other },
+        origin: None,
+    });
+    Some((n, doc.blocks.len() - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_indexing_match_markdown_it_footnote() {
+        let src = concat!(
+            "# Footnotes\n\n",
+            "First ref[^b] and second[^a], repeat[^b], undefined[^missing].\n\n",
+            "[^a]: Second by ref order, with **bold** and $x^2$.\n\n",
+            "[^b]: First paragraph of b.\n\n",
+            "    Second paragraph of b.\n\n",
+            "[^unused]: Never referenced.\n",
+        );
+        let doc = Document::open(src);
+        assert_eq!(doc.save(), src);
+
+        let idx = FootnoteIndex::build(&doc);
+        assert_eq!(idx.entries.len(), 2);
+        // `[^b]` was referenced first so it becomes [1]; `[^a]` becomes [2].
+        assert_eq!(idx.number_for("b"), Some(1));
+        assert_eq!(idx.number_for("a"), Some(2));
+        assert_eq!(idx.number_for("missing"), None);
+        assert_eq!(idx.number_for("unused"), None);
+
+        assert_eq!(idx.entries[0].refs.len(), 2);
+        assert_eq!(idx.entries[0].blocks.len(), 2);
+        assert_eq!(idx.entries[1].refs.len(), 1);
+        assert!(idx.is_def_block(idx.entries[0].def_block));
+        assert!(idx.is_def_block(idx.entries[1].def_block));
+        // Unreferenced definition is still hidden in Read mode.
+        assert!(idx.is_def_block(doc.blocks.len() - 1));
+
+        assert_eq!(idx.entry_by_anchor("fn1").map(|e| e.label.as_str()), Some("b"));
+        assert_eq!(idx.entry_by_anchor("fn2").map(|e| e.label.as_str()), Some("a"));
+        assert_eq!(idx.ref_target_by_anchor("fnref1"), Some(&TextPath::top(1)));
+        assert_eq!(idx.ref_target_by_anchor("fnref1:1"), Some(&TextPath::top(1)));
+    }
+
+    #[test]
+    fn adjacent_definitions_and_edited_paragraph_roundtrip_verbatim() {
+        let src = "Text[^1] and[^2].\n\n[^1]: One\n[^2]: Two\n";
+        let mut doc = Document::open(src);
+        assert_eq!(doc.save(), src);
+
+        // Editing the paragraph keeps `[^1]` and `[^2]` unescaped.
+        let p = TextPath::top(0);
+        let mut flat = doc.flat(&p).unwrap();
+        let end = flat.text.len();
+        flat.insert(end, " More");
+        doc.set_flat(&p, &flat);
+        assert_eq!(doc.save(), "Text[^1] and[^2]. More\n\n[^1]: One\n[^2]: Two\n");
+    }
+
+    #[test]
+    fn inline_footnotes_numbering_nesting_and_roundtrip() {
+        let src = concat!(
+            "Start^[**Proof** with [a](b.md)] and again^[dup] and repeat^[dup].\n\n",
+            "Digit 2^[adj] and escape \\^[lit] and code `^[in code]` and math $a^[b]$.\n",
+        );
+        let doc = Document::open(src);
+        assert_eq!(doc.save(), src);
+
+        let idx = FootnoteIndex::build(&doc);
+        assert_eq!(idx.entries.len(), 4);
+        assert_eq!(idx.entries[0].num, 1);
+        assert_eq!(idx.entries[1].num, 2);
+        assert_eq!(idx.entries[2].num, 3);
+        assert_eq!(idx.entries[3].num, 4);
+        assert_eq!(idx.number_for_inline(Some(&TextPath::top(0)), "^[**Proof** with [a](b.md)]", 0), Some(1));
+        assert_eq!(idx.number_for_inline(Some(&TextPath::top(0)), "^[dup]", 0), Some(2));
+        assert_eq!(idx.number_for_inline(Some(&TextPath::top(0)), "^[dup]", 1), Some(3));
+        assert_eq!(idx.number_for_inline(Some(&TextPath::top(1)), "^[adj]", 0), Some(4));
+        assert_eq!(idx.number_for_inline(Some(&TextPath::top(1)), "^[lit]", 0), None);
+        assert_eq!(idx.number_for_inline(Some(&TextPath::top(1)), "^[in code]", 0), None);
+    }
+
+    #[test]
+    fn footnotes_in_containers_and_nested_bodies_and_cycles() {
+        let src = concat!(
+            "- List item[^l] and inline^[li]\n\n",
+            "> Quote[^q]\n\n",
+            "| A | B |\n|---|---|\n| C[^t] | D^[ti] |\n\n",
+            "<div class=\"columns\">\n<div>\n\nCol[^c]\n\n</div>\n</div>\n\n",
+            "<details><summary>Sum</summary>\n\nDet[^d]\n\n</details>\n\n",
+            "[^l]: List body referencing[^nested]\n",
+            "[^q]: Quote body\n",
+            "[^t]: Table body\n",
+            "[^c]: Column body\n",
+            "[^d]: Details body\n",
+            "[^nested]: Nested body[^a]\n",
+            "[^a]: Cycle a[^b]\n",
+            "[^b]: Cycle b[^a]\n",
+        );
+        let doc = Document::open(src);
+        assert_eq!(doc.save(), src);
+
+        let idx = FootnoteIndex::build(&doc);
+        for label in ["l", "q", "t", "c", "d", "nested", "a", "b"] {
+            assert!(idx.number_for(label).is_some(), "missing footnote `{label}`");
+        }
+        assert!(idx.entries.iter().any(|e| e.label.starts_with('^')));
+        assert_eq!(idx.entries.iter().filter(|e| e.label.starts_with('^')).count(), 2);
+        assert!(idx.number_for("nested").unwrap() > idx.number_for("d").unwrap());
+        assert!(idx.number_for("a").unwrap() > idx.number_for("nested").unwrap());
+        assert!(idx.number_for("b").unwrap() > idx.number_for("a").unwrap());
+    }
+
+    #[test]
+    fn identical_inline_footnotes_in_columns_keep_distinct_numbers() {
+        let src = concat!(
+            "Intro^[Same]\n\n",
+            "<div class=\"columns\">\n<div class=\"column\">\n\nCol1^[Same]\n\n</div>\n<div class=\"column\">\n\nCol2^[Same]\n\n</div>\n</div>\n",
+        );
+        let doc = Document::open(src);
+        assert_eq!(doc.blocks.len(), 2);
+        let idx = FootnoteIndex::build(&doc);
+        assert_eq!(idx.entries.len(), 3);
+        assert_eq!(idx.number_for_inline(Some(&TextPath::top(0)), "^[Same]", 0), Some(1));
+        let col0 = TextPath { block: 1, steps: vec![Step::Column(0, 0)], cell: None };
+        let col1 = TextPath { block: 1, steps: vec![Step::Column(1, 0)], cell: None };
+        assert_eq!(idx.number_for_inline(Some(&col0), "^[Same]", 0), Some(2));
+        assert_eq!(idx.number_for_inline(Some(&col1), "^[Same]", 0), Some(3));
+    }
+
+    #[test]
+    fn edit_spares_index_for_plain_edits_only() {
+        let plain_doc = Document::open("# Title\n\nAlpha.\n\nBeta.\n");
+        let plain_idx = FootnoteIndex::build(&plain_doc);
+        let plain_edited = Document::open("# Title\n\nAlpha x.\n\nBeta.\n");
+        assert!(plain_idx.edit_spares_index(&plain_edited, 1, 2));
+        let added_ref = Document::open("# Title\n\nAlpha[^a].\n\nBeta.\n");
+        assert!(!plain_idx.edit_spares_index(&added_ref, 1, 2));
+        let added_inline = Document::open("# Title\n\nAlpha^[inline].\n\nBeta.\n");
+        assert!(!plain_idx.edit_spares_index(&added_inline, 1, 2));
+
+        let fn_doc = Document::open("# Title\n\nPlain.\n\nHas[^a] and[^missing].\n\nInline^[in].\n\n[^a]: Def\n");
+        let fn_idx = FootnoteIndex::build(&fn_doc);
+        let fn_plain_edit = Document::open("# Title\n\nPlain edited.\n\nHas[^a] and[^missing].\n\nInline^[in].\n\n[^a]: Def\n");
+        assert!(fn_idx.edit_spares_index(&fn_plain_edit, 1, 2));
+        // Editing a block that previously held a ref (even undefined) or inline or def must rebuild.
+        let removed_ref = Document::open("# Title\n\nPlain.\n\nNo more refs.\n\nInline^[in].\n\n[^a]: Def\n");
+        assert!(!fn_idx.edit_spares_index(&removed_ref, 2, 3));
+        let removed_inline = Document::open("# Title\n\nPlain.\n\nHas[^a] and[^missing].\n\nNo inline.\n\n[^a]: Def\n");
+        assert!(!fn_idx.edit_spares_index(&removed_inline, 3, 4));
+        let edited_def = Document::open("# Title\n\nPlain.\n\nHas[^a] and[^missing].\n\nInline^[in].\n\n[^a]: Def 2\n");
+        assert!(!fn_idx.edit_spares_index(&edited_def, 4, 5));
+        // Block count changes must rebuild unless shifted via shift_after_edit.
+        let split_doc = Document::open("# Title\n\nPlain.\n\nExtra.\n\nHas[^a] and[^missing].\n\nInline^[in].\n\n[^a]: Def\n");
+        assert!(!fn_idx.edit_spares_index(&split_doc, 1, 3));
+
+        let mut shifted = fn_idx.clone();
+        assert!(shifted.shift_after_edit(&split_doc, 1, 2, 3));
+        let rebuilt = FootnoteIndex::build(&split_doc);
+        assert_eq!(shifted.index_hash(), rebuilt.index_hash());
+        assert_eq!(shifted.entries, rebuilt.entries);
+        assert_eq!(shifted.def_blocks, rebuilt.def_blocks);
+        assert_eq!(shifted.ref_blocks, rebuilt.ref_blocks);
+
+        // Plain doc with no footnotes shifts in O(1).
+        let mut plain_shifted = plain_idx.clone();
+        let plain_split = Document::open("# Title\n\nAlpha.\n\nNew1.\n\nNew2.\n\nBeta.\n");
+        assert!(plain_shifted.shift_after_edit(&plain_split, 1, 2, 4));
+        assert_eq!(plain_shifted.index_hash(), FootnoteIndex::build(&plain_split).index_hash());
+    }
+
+    #[test]
+    fn insert_footnote_allocates_next_unused_number_and_appends_definition() {
+        let mut doc = Document::open("Hello world.\n");
+        let (n, def_ix) = insert_footnote(&mut doc, &crate::edit::Caret { path: TextPath::top(0), at: 12 }).unwrap();
+        assert_eq!((n, def_ix), (1, 1));
+        assert_eq!(doc.save(), "Hello world.[^1]\n\n[^1]: \n");
+
+        // Next footnote skips existing [^1] and appends after it.
+        let (n2, def_ix2) = insert_footnote(&mut doc, &crate::edit::Caret { path: TextPath::top(0), at: 5 }).unwrap();
+        assert_eq!((n2, def_ix2), (2, 2));
+        assert_eq!(doc.save(), "Hello[^2] world.[^1]\n\n[^1]: \n\n[^2]: \n");
+
+        // Gap in numbers selects smallest unused positive integer.
+        let mut gap = Document::open("One[^1] and three[^3].\n\n[^1]: a\n[^3]: c\n");
+        let (ng, _) = insert_footnote(&mut gap, &crate::edit::Caret { path: TextPath::top(0), at: 3 }).unwrap();
+        assert_eq!(ng, 2);
+
+        // Source text helper skips fenced code and finds next unused.
+        assert_eq!(next_footnote_number_in_text("```md\n[^1]\n```\nBody[^2].\n"), 1);
+        assert_eq!(next_footnote_number_in_text("Body[^1] and[^note].\n"), 2);
+    }
+
+    #[test]
+    fn parse_footnote_def_preserves_rich_inlines_lists_code_and_roundtrip() {
+        let src = concat!(
+            "Refs[^1][^note][^img][^multi][^code] and inline^[**bold** [Ref][r] $x^2$ ![d][i]].\n\n",
+            "[^1]: **bold** *italic* `code` ~~strike~~ $x^2$ \\(\\alpha\\) [Ex](https://example.com) [Ref][r] [Rel](target.md)\n\n",
+            "[^note]: 测试**中文**与**（注）**加粗。\n\n",
+            "[^img]: Before ![dot](dot.png) and ![ref][i] after.\n\n",
+            "[^multi]: First para.\n\n",
+            "    Second para with **bold**.\n\n",
+            "  \t- Item one\n",
+            "\t- Item two\n\n",
+            "[^code]:\n",
+            "        indented_code();\n\n",
+            "[r]: https://example.org \"Ref Title\"\n",
+            "[i]: dot.png \"Dot\"\n",
+        );
+        crate::read::with_cjk_emphasis(true, || {
+            let doc = Document::open(src);
+            assert_eq!(doc.save(), src);
+            let idx = FootnoteIndex::build(&doc);
+            assert_eq!(idx.entries.len(), 6);
+
+            // Rich formatting, math, and links in [^1].
+            let Block::Paragraph(inlines) = &idx.entries[0].blocks[0] else {
+                panic!("expected paragraph in [^1]");
+            };
+            assert!(inlines.iter().any(|i| matches!(i, Inline::Text { text, marks } if text == "bold" && marks.strong)));
+            assert!(inlines.iter().any(|i| matches!(i, Inline::Text { text, marks } if text == "italic" && marks.em)));
+            assert!(inlines.iter().any(|i| matches!(i, Inline::Code { text, .. } if text == "code")));
+            assert!(inlines.iter().any(|i| matches!(i, Inline::Text { text, marks } if text == "strike" && marks.strike)));
+            assert!(inlines.iter().any(|i| matches!(i, Inline::Math { tex, .. } if tex == "x^2")));
+            assert!(inlines.iter().any(|i| matches!(i, Inline::Math { tex, .. } if tex == "\\alpha")));
+            assert!(inlines.iter().any(|i| matches!(i, Inline::Link { dest, .. } if dest == "https://example.com")));
+            assert!(inlines.iter().any(|i| matches!(i, Inline::Link { ref_label: Some(_), .. })));
+            assert!(inlines.iter().any(|i| matches!(i, Inline::Link { dest, .. } if dest == "target.md")));
+
+            // CJK emphasis in [^note].
+            let Block::Paragraph(cjk) = &idx.entries[1].blocks[0] else {
+                panic!("expected paragraph in [^note]");
+            };
+            assert!(cjk.iter().any(|i| matches!(i, Inline::Text { text, marks } if text == "中文" && marks.strong)));
+            assert!(cjk.iter().any(|i| matches!(i, Inline::Text { text, marks } if text == "（注）" && marks.strong)));
+
+            // Multi-paragraph + mixed space/tab indented list in [^multi].
+            assert_eq!(idx.entries[3].blocks.len(), 3);
+            assert!(matches!(idx.entries[3].blocks[2], Block::List { .. }));
+
+            // 8-space indented code block stays RawKind::Code (not stripped to plain paragraph).
+            assert!(
+                matches!(
+                    idx.entries[4].blocks.first(),
+                    Some(Block::Raw { kind: RawKind::Code, source }) if source.contains("indented_code();")
+                ),
+                "expected indented code block, got {:?}",
+                idx.entries[4].blocks
+            );
+
+            // Inline footnote parses bold, ref link, math, and ref image.
+            let Block::Paragraph(inl) = &idx.entries[5].blocks[0] else {
+                panic!("expected paragraph in inline footnote");
+            };
+            assert!(inl.iter().any(|i| matches!(i, Inline::Text { text, marks } if text == "bold" && marks.strong)));
+            assert!(inl.iter().any(|i| matches!(i, Inline::Link { ref_label: Some(_), .. })));
+            assert!(inl.iter().any(|i| matches!(i, Inline::Math { tex, .. } if tex == "x^2")));
+            assert!(inl.iter().any(|i| matches!(i, Inline::Raw { source } if source == "![d][i]")));
+        });
+    }
+}

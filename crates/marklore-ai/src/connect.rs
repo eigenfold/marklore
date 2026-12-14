@@ -1,0 +1,602 @@
+//! Adding Marklore's MCP server to an assistant's own settings, so the owner
+//! connects it with one button instead of pasting lines (Electron
+//! `desktop/ai-connect.mjs`): Claude Code keeps its user-wide servers in
+//! `.claude.json` (in CLAUDE_CONFIG_DIR, else the home folder), Codex in
+//! `config.toml` (in CODEX_HOME, else ~/.codex). Each assistant is either not
+//! connected, connected to this copy of Marklore, or connected to another one
+//! (an older copy, or one moved or deleted since), which one button points at
+//! this copy again.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
+
+use marklore_core::i18n::tf;
+use regex::Regex;
+use serde_json::{Map, Value, json};
+
+const NAME: &str = "marklore";
+
+/// How an assistant starts the server: this exe with `--mcp`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Setup {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+impl Setup {
+    /// The server as an MCP client's JSON settings take it ("其他 AI 助手").
+    pub fn json(&self) -> String {
+        let env: Map<String, Value> = self
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": { NAME: { "command": self.command, "args": self.args, "env": env } }
+        }))
+        .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Claude,
+    Codex,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 2] = [Kind::Claude, Kind::Codex];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Claude => "Claude Code",
+            Kind::Codex => "Codex",
+        }
+    }
+
+    /// Whether a session's `client` (MCP clientInfo.name) is this assistant.
+    pub fn client_matches(self, client: &str) -> bool {
+        let client = client.to_ascii_lowercase();
+        match self {
+            Kind::Claude => {
+                client.starts_with("claude-code")
+                    && !client["claude-code".len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            }
+            Kind::Codex => client.starts_with("codex"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    None,
+    Ok,
+    /// Connected to another copy: its command, and whether that file is gone.
+    Other { command: String, missing: bool },
+    Unreadable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub kind: Kind,
+    pub file: PathBuf,
+    pub installed: bool,
+    pub state: State,
+}
+
+#[derive(Clone, Debug)]
+pub struct Connections {
+    setup: Setup,
+    home: PathBuf,
+    claude_dir: Option<PathBuf>,
+    codex_dir: PathBuf,
+}
+
+struct Entry {
+    command: Option<String>,
+    args: Vec<String>,
+}
+
+impl Connections {
+    pub fn new(
+        setup: Setup,
+        home: PathBuf,
+        claude_config_dir: Option<PathBuf>,
+        codex_home: Option<PathBuf>,
+    ) -> Self {
+        let codex_dir = codex_home.unwrap_or_else(|| home.join(".codex"));
+        Self {
+            setup,
+            home,
+            claude_dir: claude_config_dir,
+            codex_dir,
+        }
+    }
+
+    /// From the environment (CLAUDE_CONFIG_DIR, CODEX_HOME, the home folder).
+    pub fn from_env(setup: Setup) -> Option<Self> {
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let home = var("USERPROFILE").or_else(|| var("HOME"))?;
+        Some(Self::new(setup, home, var("CLAUDE_CONFIG_DIR"), var("CODEX_HOME")))
+    }
+
+    pub fn setup(&self) -> &Setup {
+        &self.setup
+    }
+
+    pub fn file(&self, kind: Kind) -> PathBuf {
+        match kind {
+            Kind::Claude => self.claude_dir.as_ref().unwrap_or(&self.home).join(".claude.json"),
+            Kind::Codex => self.codex_dir.join("config.toml"),
+        }
+    }
+
+    fn installed(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Claude => match &self.claude_dir {
+                Some(dir) => dir.exists() || dir.join(".claude.json").exists(),
+                None => self.home.join(".claude").exists() || self.home.join(".claude.json").exists(),
+            },
+            Kind::Codex => self.codex_dir.exists(),
+        }
+    }
+
+    /// Err: the file is there but cannot be read as settings.
+    fn read(&self, kind: Kind) -> Result<(Option<String>, Option<Entry>), ()> {
+        let text = match fs::read_to_string(self.file(kind)) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return Err(()),
+        };
+        let Some(text) = text else { return Ok((None, None)) };
+        let entry = match kind {
+            Kind::Claude => {
+                let data: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| ())?;
+                if !data.is_object() {
+                    return Err(());
+                }
+                data.get("mcpServers").and_then(|s| s.get(NAME)).filter(|e| e.is_object()).map(|e| Entry {
+                    command: e["command"].as_str().map(str::to_owned),
+                    args: e["args"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                        .unwrap_or_default(),
+                })
+            }
+            Kind::Codex => {
+                // Codex cannot start from a file that is not TOML; nor is it changed here.
+                text.trim_start_matches('\u{feff}').parse::<toml::Table>().map_err(|_| ())?;
+                toml_entry(&text)
+            }
+        };
+        Ok((Some(text), entry))
+    }
+
+    pub fn status(&self, kind: Kind) -> Status {
+        let file = self.file(kind);
+        let installed = self.installed(kind);
+        let state = match self.read(kind) {
+            Err(()) => State::Unreadable,
+            Ok((_, None)) => State::None,
+            Ok((_, Some(entry))) => {
+                let ours = entry.command.as_deref().is_some_and(|c| same(c, &self.setup.command))
+                    && match (entry.args.first(), self.setup.args.first()) {
+                        (Some(a), Some(b)) => same(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                if ours {
+                    State::Ok
+                } else {
+                    let command = entry.command.unwrap_or_default();
+                    let missing = !command.is_empty() && !Path::new(&command).exists();
+                    State::Other { command, missing }
+                }
+            }
+        };
+        Status { kind, file, installed, state }
+    }
+
+    pub fn connect(&self, kind: Kind) -> io::Result<Status> {
+        self.write(kind, true)?;
+        Ok(self.status(kind))
+    }
+
+    pub fn disconnect(&self, kind: Kind) -> io::Result<Status> {
+        self.write(kind, false)?;
+        Ok(self.status(kind))
+    }
+
+    fn write(&self, kind: Kind, connect: bool) -> io::Result<()> {
+        let (text, _) = self
+            .read(kind)
+            .map_err(|()| io::Error::other(tf!("读不了它的设置文件：{}", self.file(kind).display())))?;
+        let next = match kind {
+            Kind::Claude => {
+                let mut data: Map<String, Value> = match &text {
+                    Some(t) => match serde_json::from_str(t.trim_start_matches('\u{feff}')) {
+                        Ok(Value::Object(map)) => map,
+                        _ => return Err(io::Error::other("unreadable")),
+                    },
+                    None => Map::new(),
+                };
+                let mut servers = match data.get("mcpServers") {
+                    Some(Value::Object(map)) => map.clone(),
+                    _ => Map::new(),
+                };
+                if connect {
+                    let env: Map<String, Value> = self
+                        .setup
+                        .env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                        .collect();
+                    servers.insert(
+                        NAME.into(),
+                        json!({ "type": "stdio", "command": self.setup.command, "args": self.setup.args, "env": env }),
+                    );
+                } else {
+                    servers.remove(NAME);
+                }
+                data.insert("mcpServers".into(), Value::Object(servers));
+                serde_json::to_string_pretty(&Value::Object(data)).map_err(io::Error::other)?
+            }
+            Kind::Codex => toml_with(text.as_deref().unwrap_or(""), connect.then_some(&self.setup)),
+        };
+        write_whole(&self.file(kind), &next)
+    }
+}
+
+fn same(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if cfg!(windows) {
+        let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+        norm(a) == norm(b)
+    } else {
+        a.trim_end_matches('/') == b.trim_end_matches('/')
+    }
+}
+
+/// Written whole under another name, then moved over the file.
+fn write_whole(file: &Path, text: &str) -> io::Result<()> {
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let temp = PathBuf::from(format!("{}.{}.{stamp}.tmp", file.display(), std::process::id()));
+    fs::write(&temp, text)?;
+    let mut tries = 0;
+    loop {
+        match fs::rename(&temp, file) {
+            Ok(()) => return Ok(()),
+            Err(error) if tries >= 5 => {
+                let _ = fs::remove_file(&temp);
+                return Err(error);
+            }
+            Err(_) => {
+                tries += 1;
+                thread::sleep(Duration::from_millis(50 * tries));
+            }
+        }
+    }
+}
+
+// ---- Codex: a [mcp_servers.marklore] table in TOML ----
+
+fn head_re() -> Regex {
+    Regex::new(r#"^\s*\[\s*mcp_servers\s*\.\s*(?:"marklore"|'marklore'|marklore)\s*(?:\.|\])"#).unwrap()
+}
+
+/// The lines of `[mcp_servers.marklore]` and its sub-tables, as [start, end).
+fn toml_block(lines: &[&str]) -> Option<(usize, usize)> {
+    let head = head_re();
+    let Some(start) = lines.iter().position(|l| head.is_match(l)) else {
+        // Written on one line instead: "marklore = { ... }" in [mcp_servers],
+        // or "mcp_servers.marklore = { ... }" before any table.
+        let name = r#"(?:"marklore"|'marklore'|marklore)"#;
+        let inline = Regex::new(&format!(r"^\s*{name}\s*=\s*\{{.*\}}\s*(?:#.*)?$")).unwrap();
+        let dotted = Regex::new(&format!(r"^\s*mcp_servers\s*\.\s*{name}\s*=\s*\{{.*\}}\s*(?:#.*)?$")).unwrap();
+        let opened = Regex::new(r"^\s*\[\s*([^\]]*?)\s*\]").unwrap();
+        let mut table = String::new();
+        for (i, line) in lines.iter().enumerate() {
+            if let Some(m) = opened.captures(line) {
+                table = m[1].to_string();
+            } else if (table.is_empty() && dotted.is_match(line)) || (table == "mcp_servers" && inline.is_match(line)) {
+                return Some((i, i + 1));
+            }
+        }
+        return None;
+    };
+    let table = Regex::new(r"^\s*\[").unwrap();
+    let mut end = start + 1;
+    while end < lines.len() && !(table.is_match(lines[end]) && !head.is_match(lines[end])) {
+        end += 1;
+    }
+    // Blank lines and comments before the next table stay with it.
+    let blank = Regex::new(r"^\s*(#.*)?$").unwrap();
+    while end > start + 1 && blank.is_match(lines[end - 1]) {
+        end -= 1;
+    }
+    Some((start, end))
+}
+
+fn toml_string(value: &str) -> Option<String> {
+    let value = value.trim();
+    if let Some(rest) = value.strip_prefix('\'') {
+        return Some(rest[..rest.find('\'').unwrap_or(rest.len())].to_string());
+    }
+    if value.starts_with('"') {
+        let end = value.rfind('"')?;
+        return serde_json::from_str(&value[..=end]).ok();
+    }
+    None
+}
+
+fn toml_entry(text: &str) -> Option<Entry> {
+    let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let (start, end) = toml_block(&lines)?;
+    let body = &lines[start..end];
+    // On one line ("{ command = ..., args = [...] }"), each key is looked for
+    // within the braces.
+    let within = (body.len() == 1 && !Regex::new(r"^\s*\[").unwrap().is_match(body[0]))
+        .then(|| &body[0][body[0].find('{').map_or(0, |i| i + 1)..]);
+    let value = |key: &str| -> Option<String> {
+        match within {
+            Some(w) => Regex::new(&format!(
+                r#"(?:^|[,\s]){key}\s*=\s*(\[[^\]]*\]|"(?:[^"\\]|\\.)*"|'[^']*')"#
+            ))
+            .unwrap()
+            .captures(w)
+            .map(|c| c[1].to_string()),
+            None => {
+                let re = Regex::new(&format!(r"^\s*{key}\s*=\s*(.*)$")).unwrap();
+                body.iter().find_map(|l| re.captures(l).map(|c| c[1].to_string()))
+            }
+        }
+    };
+    let strings = Regex::new(r#""(?:[^"\\]|\\.)*"|'[^']*'"#).unwrap();
+    Some(Entry {
+        command: value("command").and_then(|v| toml_string(&v)),
+        args: value("args")
+            .map(|a| strings.find_iter(&a).filter_map(|m| toml_string(m.as_str())).collect())
+            .unwrap_or_default(),
+    })
+}
+
+/// JSON strings are TOML basic strings.
+fn toml(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_default()
+}
+
+fn toml_with(text: &str, setup: Option<&Setup>) -> String {
+    // With the file's own line ends.
+    let out = toml_lines(text, setup);
+    if text.contains("\r\n") { out.replace('\n', "\r\n") } else { out }
+}
+
+fn toml_lines(text: &str, setup: Option<&Setup>) -> String {
+    let mut lines: Vec<String> = if text.is_empty() {
+        Vec::new()
+    } else {
+        text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect()
+    };
+    let block = {
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        toml_block(&refs)
+    };
+    if let Some((start, end)) = block {
+        lines.drain(start..end);
+        // One blank line where the table stood, not the two around it.
+        if start > 0
+            && lines[start - 1].trim().is_empty()
+            && lines.get(start).is_some_and(|l| l.trim().is_empty())
+        {
+            lines.remove(start);
+        }
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    // Nor a blank line left at the top where the entry was the first thing.
+    if block.is_some_and(|(start, _)| start == 0) {
+        while lines.first().is_some_and(|l| l.trim().is_empty()) {
+            lines.remove(0);
+        }
+    }
+    let Some(setup) = setup else {
+        return if lines.is_empty() { String::new() } else { lines.join("\n") + "\n" };
+    };
+    let env = setup
+        .env
+        .iter()
+        .map(|(k, v)| format!("{k} = {}", toml(v)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let table = [
+        format!("[mcp_servers.{NAME}]"),
+        format!("command = {}", toml(&setup.command)),
+        format!("args = [{}]", setup.args.iter().map(|a| toml(a)).collect::<Vec<_>>().join(", ")),
+        format!("env = {{ {env} }}"),
+    ];
+    if !lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines.extend(table);
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> Setup {
+        Setup {
+            command: r"C:\Apps\Marklore\marklore-gate.exe".into(),
+            args: vec!["--mcp".into()],
+            env: vec![],
+        }
+    }
+
+    fn fixture() -> (tempfile::TempDir, Connections) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let c = Connections::new(setup(), home, None, None);
+        (tmp, c)
+    }
+
+    #[test]
+    fn claude_connect_keeps_other_settings_and_servers() {
+        let (_tmp, c) = fixture();
+        let file = c.file(Kind::Claude);
+        assert_eq!(c.status(Kind::Claude).state, State::None);
+        assert!(!c.status(Kind::Claude).installed);
+        fs::write(&file, r#"{"numStartups": 3, "mcpServers": {"other": {"command": "x"}}, "z": [1]}"#).unwrap();
+        assert!(c.status(Kind::Claude).installed);
+        assert_eq!(c.connect(Kind::Claude).unwrap().state, State::Ok);
+        let data: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(data["numStartups"], 3);
+        assert_eq!(data["z"], json!([1]));
+        assert_eq!(data["mcpServers"]["other"]["command"], "x");
+        assert_eq!(data["mcpServers"]["marklore"]["type"], "stdio");
+        assert_eq!(data["mcpServers"]["marklore"]["args"], json!(["--mcp"]));
+        // Key order kept: the new server goes after the others.
+        let keys: Vec<_> = data.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["numStartups", "mcpServers", "z"]);
+        assert_eq!(c.disconnect(Kind::Claude).unwrap().state, State::None);
+        let data: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(data["mcpServers"].get("marklore").is_none());
+        assert_eq!(data["mcpServers"]["other"]["command"], "x");
+    }
+
+    #[test]
+    fn claude_other_copy_and_unreadable() {
+        let (tmp, c) = fixture();
+        let file = c.file(Kind::Claude);
+        let gone = tmp.path().join("old").join("marklore-gate.exe");
+        fs::write(
+            &file,
+            serde_json::to_string(&json!({"mcpServers": {"marklore": {"command": gone, "args": ["--mcp"]}}})).unwrap(),
+        )
+        .unwrap();
+        match c.status(Kind::Claude).state {
+            State::Other { command, missing } => {
+                assert_eq!(command, gone.to_string_lossy());
+                assert!(missing);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Case and slashes do not make another copy on Windows.
+        if cfg!(windows) {
+            let mut s = setup();
+            s.command = s.command.to_uppercase().replace('\\', "/");
+            let c2 = Connections::new(s, c.home.clone(), None, None);
+            c2.connect(Kind::Claude).unwrap();
+            assert_eq!(c.status(Kind::Claude).state, State::Ok);
+        }
+        fs::write(&file, "{ not json").unwrap();
+        assert_eq!(c.status(Kind::Claude).state, State::Unreadable);
+        assert!(c.connect(Kind::Claude).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn claude_config_dir_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cfg");
+        let c = Connections::new(setup(), tmp.path().join("home"), Some(dir.clone()), None);
+        assert_eq!(c.file(Kind::Claude), dir.join(".claude.json"));
+        c.connect(Kind::Claude).unwrap();
+        assert!(dir.join(".claude.json").exists());
+        assert!(!tmp.path().join("home").join(".claude.json").exists());
+    }
+
+    #[test]
+    fn codex_table_added_replaced_and_removed() {
+        let (_tmp, c) = fixture();
+        let file = c.file(Kind::Codex);
+        assert!(!c.status(Kind::Codex).installed);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let before = "model = \"o3\"\r\n\r\n[mcp_servers.other]\r\ncommand = \"x\"\r\n\r\n# tail\r\n[profiles.a]\r\nk = 1\r\n";
+        fs::write(&file, before).unwrap();
+        assert!(c.status(Kind::Codex).installed);
+        assert_eq!(c.connect(Kind::Codex).unwrap().state, State::Ok);
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\r\n"));
+        assert!(!text.replace("\r\n", "").contains('\n'));
+        assert!(text.ends_with(
+            "k = 1\r\n\r\n[mcp_servers.marklore]\r\ncommand = \"C:\\\\Apps\\\\Marklore\\\\marklore-gate.exe\"\r\nargs = [\"--mcp\"]\r\nenv = {  }\r\n"
+        ));
+        // Connecting again replaces the table instead of adding another.
+        c.connect(Kind::Codex).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap().matches("[mcp_servers.marklore]").count(), 1);
+        assert_eq!(c.disconnect(Kind::Codex).unwrap().state, State::None);
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    }
+
+    #[test]
+    fn codex_malformed_toml_is_unreadable_and_kept() {
+        let (_tmp, c) = fixture();
+        let file = c.file(Kind::Codex);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let broken = "model = [\n";
+        fs::write(&file, broken).unwrap();
+        assert_eq!(c.status(Kind::Codex).state, State::Unreadable);
+        assert!(c.connect(Kind::Codex).is_err());
+        assert!(c.disconnect(Kind::Codex).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), broken);
+    }
+
+    #[test]
+    fn codex_entry_in_the_middle_and_inline_forms() {
+        let text = "a = 1\n\n[mcp_servers.marklore]\ncommand = 'C:\\old\\m.exe'\nargs = [\"--mcp\"]\n\n[mcp_servers.marklore.env]\nX = \"1\"\n\n# keep\n[b]\nc = 2\n";
+        let e = toml_entry(text).unwrap();
+        assert_eq!(e.command.as_deref(), Some("C:\\old\\m.exe"));
+        assert_eq!(e.args, ["--mcp"]);
+        assert_eq!(toml_lines(text, None), "a = 1\n\n# keep\n[b]\nc = 2\n");
+
+        let inline = "[mcp_servers]\nmarklore = { command = \"m.exe\", args = [\"--mcp\"] }\nother = { command = \"o\" }\n";
+        let e = toml_entry(inline).unwrap();
+        assert_eq!(e.command.as_deref(), Some("m.exe"));
+        assert_eq!(toml_lines(inline, None), "[mcp_servers]\nother = { command = \"o\" }\n");
+
+        let dotted = "mcp_servers.marklore = { command = \"m.exe\", args = [] }\n[x]\n";
+        assert_eq!(toml_entry(dotted).unwrap().command.as_deref(), Some("m.exe"));
+        assert_eq!(toml_lines(dotted, None), "[x]\n");
+        assert!(toml_entry("[mcp_servers.marklorex]\ncommand = \"m\"\n").is_none());
+    }
+
+    #[test]
+    fn client_names() {
+        assert!(Kind::Claude.client_matches("claude-code"));
+        assert!(Kind::Claude.client_matches("Claude-Code 2.1"));
+        assert!(!Kind::Claude.client_matches("claude-codex"));
+        assert!(Kind::Codex.client_matches("codex-mcp-client"));
+        assert!(!Kind::Codex.client_matches("claude-code"));
+    }
+
+    #[test]
+    fn setup_json_for_other_assistants() {
+        let v: Value = serde_json::from_str(&setup().json()).unwrap();
+        assert_eq!(v["mcpServers"]["marklore"]["args"], json!(["--mcp"]));
+        assert_eq!(v["mcpServers"]["marklore"]["env"], json!({}));
+    }
+}

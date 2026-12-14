@@ -1,0 +1,5 @@
+caret-after 嵌套项：试 Shift+Tab 拿出来
+key enter
+key enter
+type 出
+save @OUT/s17-enter-empty-nested.md

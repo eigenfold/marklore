@@ -1,0 +1,35 @@
+shot @SHOT/c00-before.png
+tables
+click-cell 0 1 0 apple
+state
+type s
+save @OUT/c01.md
+key tab
+state
+type 7
+save @OUT/c02.md
+key tab
+state
+key right
+type |
+save @OUT/c03.md
+key down
+state
+type X
+save @OUT/c04.md
+shot @SHOT/c04-in-cell.png
+key down
+state
+type M
+save @OUT/c05.md
+wait 700
+click-cell 1 1 0 @pad
+state
+key backspace
+type Z
+save @OUT/c06.md
+shot @SHOT/c06-after.png
+wait 700
+key ctrl-z
+state
+save @OUT/c07.md

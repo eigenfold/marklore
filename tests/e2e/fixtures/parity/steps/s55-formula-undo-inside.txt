@@ -1,0 +1,8 @@
+caret-after 打字：设
+key right
+key right
+type +1
+wait 700
+key end
+key ctrl-z
+save @OUT/s55-formula-undo-inside.md

@@ -1,0 +1,6 @@
+caret-at 由切比雪夫
+key end
+type E
+key home
+type H
+save @OUT/s20-end-home-wrapped.md

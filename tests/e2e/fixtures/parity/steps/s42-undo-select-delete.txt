@@ -1,0 +1,6 @@
+caret-at 第二项
+extend-at 第四条
+key backspace
+wait 700
+key ctrl-z
+save @OUT/s42-undo-select-delete.md

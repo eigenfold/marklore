@@ -1,0 +1,2924 @@
+//! Sidebar context menu, the name typed in place in the tree (`NamePrompt`,
+//! drawn by `tree.rs`), file operation dialogs (`AskCreateIndex`,
+//! `PickFolder`, `AskLinks`, `ConfirmTrash`), and toast banner matching
+//! Electron's `src/library.js`, `src/tree-dialogs.js`, and `src/menus.js`.
+//!
+//! Adapted from:
+//! - Gate `dialog.rs` (`Dialog`, `DialogFocus`, `scrim`, `ButtonTone`) and
+//!   `ctxmenu.rs` (`place_menu`, `ROW_H`, `SEP_H`, `PAD`, `BORDER`, `EDGE`).
+//! - Ely-GPUI-Components `lists/tree/{mod,row}.rs` (MIT): a row's rename
+//!   box, taken on Enter or when it loses focus.
+
+mod queue;
+mod render;
+#[cfg(test)]
+mod tests;
+
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Bounds, Context, FocusHandle, Focusable, KeyBinding, MouseButton, Pixels,
+    Point, ScrollHandle, Size, Subscription, Window, actions, div, px, size,
+};
+use marklore_core::i18n::{t, t_plural, tf};
+use marklore_core::treeops::{
+    self, AffectedNote, FolderOption, MovePlan, RenamePlan, UndoBatch,
+};
+
+use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, ROW_H, SEP_H, step_list_cursor};
+use crate::find::SearchEvent;
+use crate::shell::Shell;
+
+pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveReport, ShellApply, TreeOpJob, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, sync_ai_moves};
+// Live once shell.rs moves its 5 queue fields into `TreeWriteQueue`.
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use queue::TreeWriteQueue;
+
+pub(crate) fn should_stamp_save_as_target(target: &Path) -> bool {
+    !crate::diffview::is_diff(target)
+}
+
+pub(crate) fn should_index_saved_file(target: &Path) -> bool {
+    !crate::diffview::is_diff(target)
+}
+
+actions!(
+    tree_menu,
+    [
+        TreeMenuUp,
+        TreeMenuDown,
+        TreeMenuHome,
+        TreeMenuEnd,
+        TreeMenuConfirm,
+        TreeMenuClose,
+        TreeRenameKey,
+        TreeTrashKey,
+        PickFolderTab,
+        PickFolderShiftTab
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    let mc = Some("TreeContextMenu");
+    cx.bind_keys([
+        KeyBinding::new("up", TreeMenuUp, mc),
+        KeyBinding::new("down", TreeMenuDown, mc),
+        KeyBinding::new("home", TreeMenuHome, mc),
+        KeyBinding::new("end", TreeMenuEnd, mc),
+        KeyBinding::new("enter", TreeMenuConfirm, mc),
+        KeyBinding::new("space", TreeMenuConfirm, mc),
+        KeyBinding::new("escape", TreeMenuClose, mc),
+    ]);
+    let tc = Some("LibraryTree");
+    cx.bind_keys([
+        KeyBinding::new("f2", TreeRenameKey, tc),
+        KeyBinding::new("delete", TreeTrashKey, tc),
+    ]);
+    let pf = Some("PickFolderDialog");
+    let pfi = Some("PickFolderDialog > TreeInput");
+    cx.bind_keys([
+        KeyBinding::new("up", crate::find::Up, pfi),
+        KeyBinding::new("down", crate::find::Down, pfi),
+        KeyBinding::new("shift-tab", PickFolderShiftTab, pfi),
+        KeyBinding::new("tab", PickFolderTab, pf),
+        KeyBinding::new("shift-tab", PickFolderShiftTab, pf),
+    ]);
+}
+
+pub(super) const TREE_MENU_W: f32 = 200.0;
+pub(super) const TREE_MENU_WIDE_W: f32 = 248.0;
+pub(super) const DETAIL_ROW_H: f32 = 44.0;
+
+#[derive(Debug, Clone)]
+pub struct TreeMenuTarget {
+    pub path: PathBuf,
+    pub name: String,
+    pub folder: PathBuf,
+    pub is_dir: bool,
+    pub top: Option<TreeTop>,
+    pub is_index: bool,
+    pub index_path: Option<PathBuf>,
+    pub heading: Option<String>,
+    pub mismatch: bool,
+    pub missing_count: usize,
+    pub has_subpages: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeTop {
+    Outside,
+    Library { at: usize, len: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeMenuAction {
+    Open,
+    OpenIndex,
+    CreateIndex,
+    CopyLink,
+    CopyIndexLink,
+    FocusFolder,
+    CreateChildPage,
+    CreateNote,
+    CreateFolder,
+    Rename,
+    UnifyNames,
+    MoveTo,
+    RepairIndex,
+    ExportFolder,
+    ExportSubpages,
+    RevealInExplorer,
+    RevealIndexInExplorer,
+    AddRoot,
+    MoveRoot(isize),
+    RemoveRoot,
+    ToggleExclude,
+    UndoLastMove,
+    MoveToTrash,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeMenuEntry {
+    Item {
+        id: &'static str,
+        label: &'static str,
+        detail: Option<String>,
+        action: TreeMenuAction,
+        disabled: bool,
+    },
+    Separator,
+}
+
+pub fn build_tree_menu_entries(
+    target: &TreeMenuTarget,
+    last_move: Option<&UndoBatch>,
+    excluded: &[String],
+) -> Vec<TreeMenuEntry> {
+    let undo_entry = TreeMenuEntry::Item {
+        id: "tree-ctx-undo",
+        label: t("撤销上次改名/移动"),
+        detail: last_move.map(UndoBatch::detail),
+        action: TreeMenuAction::UndoLastMove,
+        disabled: last_move.is_none(),
+    };
+
+    if !target.is_dir {
+        let own = !target.is_index;
+        let mut items = vec![
+            TreeMenuEntry::Item {
+                id: "tree-ctx-open",
+                label: t("打开"),
+                detail: None,
+                action: TreeMenuAction::Open,
+                disabled: false,
+            },
+            TreeMenuEntry::Item {
+                id: "tree-ctx-copy-link",
+                label: t("复制链接"),
+                detail: None,
+                action: TreeMenuAction::CopyLink,
+                disabled: false,
+            },
+            TreeMenuEntry::Separator,
+            TreeMenuEntry::Item {
+                id: "tree-ctx-new-child",
+                label: t("新建子页"),
+                detail: None,
+                action: TreeMenuAction::CreateChildPage,
+                disabled: !own,
+            },
+            TreeMenuEntry::Item {
+                id: "tree-ctx-rename",
+                label: t("重命名…"),
+                detail: None,
+                action: TreeMenuAction::Rename,
+                disabled: false,
+            },
+        ];
+        if target.mismatch {
+            items.push(TreeMenuEntry::Item {
+                id: "tree-ctx-unify",
+                label: t("统一名字…"),
+                detail: None,
+                action: TreeMenuAction::UnifyNames,
+                disabled: false,
+            });
+        }
+        items.push(TreeMenuEntry::Item {
+            id: "tree-ctx-move",
+            label: t("移动到…"),
+            detail: None,
+            action: TreeMenuAction::MoveTo,
+            disabled: !own,
+        });
+        if target.is_index {
+            items.push(TreeMenuEntry::Item {
+                id: "tree-ctx-repair-index",
+                label: t("修复不存在的条目…"),
+                detail: None,
+                action: TreeMenuAction::RepairIndex,
+                disabled: target.missing_count == 0,
+            });
+        }
+        items.push(TreeMenuEntry::Item {
+            id: "tree-ctx-reveal",
+            label: t("在资源管理器中显示"),
+            detail: None,
+            action: TreeMenuAction::RevealInExplorer,
+            disabled: false,
+        });
+        if target.has_subpages {
+            items.push(TreeMenuEntry::Item {
+                id: "tree-ctx-export-subpages",
+                label: t("导出此页及子页…"),
+                detail: None,
+                action: TreeMenuAction::ExportSubpages,
+                disabled: false,
+            });
+        }
+        items.extend([
+            TreeMenuEntry::Separator,
+            undo_entry,
+            TreeMenuEntry::Separator,
+            TreeMenuEntry::Item {
+                id: "tree-ctx-trash",
+                label: t("移到回收站"),
+                detail: None,
+                action: TreeMenuAction::MoveToTrash,
+                disabled: false,
+            },
+        ]);
+        return items;
+    }
+
+    let focus_folder_entry = TreeMenuEntry::Item {
+        id: "tree-ctx-focus-folder",
+        label: t("聚焦此文件夹"),
+        detail: None,
+        action: TreeMenuAction::FocusFolder,
+        disabled: false,
+    };
+    let export_folder_entry = TreeMenuEntry::Item {
+        id: "tree-ctx-export-folder",
+        label: t("导出文件夹…"),
+        detail: None,
+        action: TreeMenuAction::ExportFolder,
+        disabled: false,
+    };
+    let unify_folder_entry = TreeMenuEntry::Item {
+        id: "tree-ctx-unify",
+        label: t("统一名字…"),
+        detail: Some(t("文件名、目录条目和标题统一为笔记的标题").to_string()),
+        action: TreeMenuAction::UnifyNames,
+        disabled: false,
+    };
+
+    let mut dir_index_head = Vec::new();
+    let mut dir_index_files = Vec::new();
+    if target.index_path.is_some() {
+        dir_index_head.push(TreeMenuEntry::Item {
+            id: "tree-ctx-open-index",
+            label: t("打开目录"),
+            detail: None,
+            action: TreeMenuAction::OpenIndex,
+            disabled: false,
+        });
+        if target.missing_count > 0 {
+            dir_index_head.push(TreeMenuEntry::Item {
+                id: "tree-ctx-repair-index",
+                label: t("修复不存在的条目…"),
+                detail: None,
+                action: TreeMenuAction::RepairIndex,
+                disabled: false,
+            });
+        }
+        dir_index_files.push(TreeMenuEntry::Item {
+            id: "tree-ctx-reveal-index",
+            label: t("在资源管理器中显示目录文件"),
+            detail: None,
+            action: TreeMenuAction::RevealIndexInExplorer,
+            disabled: false,
+        });
+        dir_index_files.push(TreeMenuEntry::Item {
+            id: "tree-ctx-copy-index-link",
+            label: t("复制目录链接"),
+            detail: None,
+            action: TreeMenuAction::CopyIndexLink,
+            disabled: false,
+        });
+    } else if !matches!(target.top, Some(TreeTop::Outside)) {
+        dir_index_head.push(TreeMenuEntry::Item {
+            id: "tree-ctx-create-index",
+            label: t("建立 _目录.md"),
+            detail: None,
+            action: TreeMenuAction::CreateIndex,
+            disabled: false,
+        });
+    }
+
+    if let Some(top) = target.top {
+        let mut items = dir_index_head;
+        items.extend([
+            focus_folder_entry,
+            TreeMenuEntry::Item {
+                id: "tree-ctx-new-note",
+                label: t("新建笔记"),
+                detail: None,
+                action: TreeMenuAction::CreateNote,
+                disabled: false,
+            },
+            TreeMenuEntry::Item {
+                id: "tree-ctx-new-folder",
+                label: t("新建文件夹"),
+                detail: None,
+                action: TreeMenuAction::CreateFolder,
+                disabled: false,
+            },
+            TreeMenuEntry::Separator,
+            TreeMenuEntry::Item {
+                id: "tree-ctx-reveal",
+                label: t("在资源管理器中显示"),
+                detail: None,
+                action: TreeMenuAction::RevealInExplorer,
+                disabled: false,
+            },
+        ]);
+        items.extend(dir_index_files);
+        items.push(export_folder_entry);
+        let root_item = |id, label, action, disabled, detail| TreeMenuEntry::Item {
+            id, label, action, disabled, detail,
+        };
+        match top {
+            TreeTop::Outside => items.push(root_item("tree-ctx-add-root", t("加入笔记库"), TreeMenuAction::AddRoot, false, None)),
+            TreeTop::Library { at, len } => items.extend([
+                TreeMenuEntry::Separator,
+                root_item("tree-ctx-root-up", t("上移"), TreeMenuAction::MoveRoot(-1), at == 0, None),
+                root_item("tree-ctx-root-down", t("下移"), TreeMenuAction::MoveRoot(1), at + 1 == len, None),
+                root_item("tree-ctx-remove-root", t("移出笔记库"), TreeMenuAction::RemoveRoot, false, Some(t("只是不再列出，文件不会删除").into())),
+                TreeMenuEntry::Separator,
+                unify_folder_entry,
+                undo_entry,
+            ]),
+        }
+        return items;
+    }
+
+    let mut items = dir_index_head;
+    items.extend([
+        focus_folder_entry,
+        TreeMenuEntry::Item {
+            id: "tree-ctx-new-note",
+            label: t("新建笔记"),
+            detail: None,
+            action: TreeMenuAction::CreateNote,
+            disabled: false,
+        },
+        TreeMenuEntry::Item {
+            id: "tree-ctx-new-folder",
+            label: t("新建文件夹"),
+            detail: None,
+            action: TreeMenuAction::CreateFolder,
+            disabled: false,
+        },
+        TreeMenuEntry::Separator,
+        TreeMenuEntry::Item {
+            id: "tree-ctx-rename",
+            label: t("重命名…"),
+            detail: None,
+            action: TreeMenuAction::Rename,
+            disabled: false,
+        },
+        TreeMenuEntry::Item {
+            id: "tree-ctx-move",
+            label: t("移动到…"),
+            detail: None,
+            action: TreeMenuAction::MoveTo,
+            disabled: false,
+        },
+        TreeMenuEntry::Item {
+            id: "tree-ctx-reveal",
+            label: t("在资源管理器中显示"),
+            detail: None,
+            action: TreeMenuAction::RevealInExplorer,
+            disabled: false,
+        },
+    ]);
+    items.extend(dir_index_files);
+    items.push(export_folder_entry);
+    items.extend([
+        {
+            let own = marklore_core::excluded::is_own_excluded(excluded, &target.path);
+            let ancestor = !own && marklore_core::excluded::is_excluded_path(excluded, &target.path);
+            TreeMenuEntry::Item {
+                id: "tree-ctx-exclude",
+                label: if own {
+                    t("恢复参与搜索和反向链接")
+                } else if ancestor {
+                    t("上级文件夹已不参与搜索")
+                } else {
+                    t("不参与搜索和反向链接")
+                },
+                detail: None,
+                action: TreeMenuAction::ToggleExclude,
+                disabled: ancestor,
+            }
+        },
+        TreeMenuEntry::Separator,
+        unify_folder_entry,
+        undo_entry,
+        TreeMenuEntry::Separator,
+        TreeMenuEntry::Item {
+            id: "tree-ctx-trash",
+            label: t("移到回收站"),
+            detail: None,
+            action: TreeMenuAction::MoveToTrash,
+            disabled: false,
+        },
+    ]);
+    items
+}
+
+pub(super) fn tree_menu_size(entries: &[TreeMenuEntry]) -> (f32, Size<Pixels>) {
+    let has_detail = entries
+        .iter()
+        .any(|e| matches!(e, TreeMenuEntry::Item { detail: Some(_), .. }));
+    let w = if has_detail { TREE_MENU_WIDE_W } else { TREE_MENU_W };
+    let mut h = 2.0 * (PAD + BORDER);
+    for entry in entries {
+        h += match entry {
+            TreeMenuEntry::Item { detail: Some(_), .. } => DETAIL_ROW_H,
+            TreeMenuEntry::Item { detail: None, .. } => ROW_H,
+            TreeMenuEntry::Separator => SEP_H,
+        };
+    }
+    (w, size(px(w), px(h)))
+}
+
+pub(super) fn is_menu_entry_enabled(entry: &TreeMenuEntry) -> bool {
+    matches!(entry, TreeMenuEntry::Item { disabled: false, .. })
+}
+
+#[cfg_attr(not(feature = "shot"), allow(dead_code))]
+pub fn find_tree_menu_entry(entries: &[TreeMenuEntry], name: &str) -> Option<usize> {
+    let needle = name.trim();
+    let lower = needle.to_ascii_lowercase();
+    entries.iter().enumerate().find_map(|(i, e)| {
+        let TreeMenuEntry::Item { label, action, disabled: false, .. } = e else {
+            return None;
+        };
+        let matched = *label == needle
+            || match action {
+                TreeMenuAction::Open => lower == "open",
+                TreeMenuAction::OpenIndex => lower == "open-index" || lower == "open index",
+                TreeMenuAction::CreateIndex => lower == "create-index" || lower == "create index",
+                TreeMenuAction::CopyLink => lower == "copy-link" || lower == "copy link",
+                TreeMenuAction::CopyIndexLink => {
+                    lower == "copy-index-link" || lower == "copy index link"
+                }
+                TreeMenuAction::FocusFolder => lower == "focus" || lower == "focus-folder",
+                TreeMenuAction::CreateChildPage => {
+                    lower == "new-child" || lower == "new child" || lower == "create-child"
+                }
+                TreeMenuAction::CreateNote => lower == "new-note" || lower == "new note",
+                TreeMenuAction::CreateFolder => lower == "new-folder" || lower == "new folder",
+                TreeMenuAction::Rename => lower == "rename" || needle == "重命名", // i18n-ignore
+                TreeMenuAction::UnifyNames => {
+                    lower == "unify" || lower == "unify-names" || needle == "统一名字" // i18n-ignore
+                }
+                TreeMenuAction::MoveTo => lower == "move" || lower == "move-to" || needle == "移动到", // i18n-ignore
+                TreeMenuAction::RepairIndex => {
+                    lower == "repair-index"
+                        || lower == "repair"
+                        || needle == "修复不存在的条目" // i18n-ignore
+                }
+                TreeMenuAction::ExportFolder => {
+                    lower == "export-folder" || needle == "导出文件夹" // i18n-ignore
+                }
+                TreeMenuAction::ExportSubpages => {
+                    lower == "export-subpages" || needle == "导出此页及子页" // i18n-ignore
+                }
+                TreeMenuAction::RevealInExplorer => lower == "reveal",
+                TreeMenuAction::RevealIndexInExplorer => {
+                    lower == "reveal-index" || lower == "reveal index"
+                }
+                TreeMenuAction::AddRoot | TreeMenuAction::MoveRoot(_) | TreeMenuAction::RemoveRoot => false,
+                TreeMenuAction::ToggleExclude => {
+                    lower == "exclude"
+                        || lower == "toggle-exclude"
+                        || lower == "restore-exclude"
+                        || needle == "不参与搜索和反向链接" // i18n-ignore
+                        || needle == "恢复参与搜索和反向链接" // i18n-ignore
+                }
+                TreeMenuAction::UndoLastMove => lower == "undo" || lower == "undo-move",
+                TreeMenuAction::MoveToTrash => {
+                    lower == "trash" || lower == "delete" || lower == "move-to-trash"
+                }
+            };
+        matched.then_some(i)
+    })
+}
+
+pub struct TreeMenuState {
+    pub pos: Point<Pixels>,
+    pub target: TreeMenuTarget,
+    pub items: Vec<TreeMenuEntry>,
+    pub selected: Option<usize>,
+    pub focus: FocusHandle,
+    pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(crate) probe_id: u64,
+    pub(crate) probe_pending: bool,
+    pub(super) _probe: Option<gpui::Task<()>>,
+    pub(super) _subs: Vec<Subscription>,
+}
+
+static TREE_MENU_PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Debug, Clone)]
+pub enum NamePromptKind {
+    CreateNote,
+    CreateFolder,
+    CreateChildPage { under_name: String },
+    Rename { old_name: String, is_dir: bool },
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexRenameOrigin {
+    pub editor_id: gpui::EntityId,
+    pub folder: PathBuf,
+    pub focus_line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingLinkOp {
+    Rename(RenamePlan, Option<IndexRenameOrigin>),
+    Move(MovePlan),
+    TreeDrop(MovePlan),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskLinksKind {
+    Rename,
+    Move,
+}
+
+pub struct TreeIndexRequest {
+    pub source: PathBuf,
+    pub edit: treeops::IndexEdit,
+    pub keep_focus: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickFolderFocus {
+    Input,
+    Cancel,
+    Move,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskLinksFocus {
+    Children,
+    Cancel,
+    Only,
+    Ok,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskUnifyFocus {
+    Deep,
+    Cancel,
+    Ok,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickIndexIssueFocus {
+    Cancel,
+    Ok,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskIndexRepairFocus {
+    Remove,
+    Cancel,
+    Create,
+    Relocate,
+}
+
+use crate::dialog::step_focus_stops;
+
+impl PickFolderFocus {
+    pub(crate) fn step(self, backward: bool, has_candidates: bool, footer_only: bool) -> Self {
+        let avail = |s| match s {
+            Self::Input => !footer_only,
+            Self::Cancel => true,
+            Self::Move => has_candidates,
+        };
+        if footer_only && !avail(self) {
+            return self;
+        }
+        step_focus_stops(&[Self::Input, Self::Cancel, Self::Move], self, backward, avail)
+    }
+
+    pub(crate) fn clamp(self, has_candidates: bool) -> Self {
+        if !has_candidates && self == Self::Move {
+            Self::Cancel
+        } else {
+            self
+        }
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Input => "input",
+            Self::Cancel => "cancel",
+            Self::Move => "move",
+        }
+    }
+}
+
+impl AskLinksFocus {
+    pub(crate) fn step(self, backward: bool, has_children: bool, has_only: bool, footer_only: bool) -> Self {
+        let avail = |s| match s {
+            Self::Children => !footer_only && has_children,
+            Self::Cancel | Self::Ok => true,
+            Self::Only => has_only,
+        };
+        if footer_only && !avail(self) {
+            return self;
+        }
+        step_focus_stops(&[Self::Children, Self::Cancel, Self::Only, Self::Ok], self, backward, avail)
+    }
+
+    pub(crate) fn clamp(self, has_children: bool, has_only: bool) -> Self {
+        if (self == Self::Children && !has_children) || (self == Self::Only && !has_only) {
+            Self::Ok
+        } else {
+            self
+        }
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Children => "children",
+            Self::Cancel => "cancel",
+            Self::Only => "only",
+            Self::Ok => "ok",
+        }
+    }
+}
+
+impl AskUnifyFocus {
+    pub(crate) fn initial(has_notes: bool) -> Self {
+        if has_notes { Self::Ok } else { Self::Cancel }
+    }
+
+    pub(crate) fn step(self, backward: bool, has_deep: bool, has_notes: bool, footer_only: bool) -> Self {
+        let avail = |s| match s {
+            Self::Deep => !footer_only && has_deep,
+            Self::Cancel => true,
+            Self::Ok => has_notes,
+        };
+        if footer_only && !avail(self) {
+            return self;
+        }
+        step_focus_stops(&[Self::Deep, Self::Cancel, Self::Ok], self, backward, avail)
+    }
+
+    pub(crate) fn clamp(self, has_deep: bool, has_notes: bool) -> Self {
+        if (self == Self::Deep && !has_deep) || (self == Self::Ok && !has_notes) {
+            Self::initial(has_notes)
+        } else {
+            self
+        }
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Deep => "deep",
+            Self::Cancel => "cancel",
+            Self::Ok => "ok",
+        }
+    }
+}
+
+impl PickIndexIssueFocus {
+    pub(crate) fn initial(has_issues: bool) -> Self {
+        if has_issues { Self::Ok } else { Self::Cancel }
+    }
+
+    pub(crate) fn step(self, backward: bool, has_issues: bool) -> Self {
+        step_focus_stops(&[Self::Cancel, Self::Ok], self, backward, |s| {
+            s == Self::Cancel || has_issues
+        })
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::Ok => "ok",
+        }
+    }
+}
+
+impl AskIndexRepairFocus {
+    pub(crate) fn initial(creatable: bool, has_candidates: bool) -> Self {
+        if has_candidates {
+            Self::Relocate
+        } else if creatable {
+            Self::Create
+        } else {
+            Self::Cancel
+        }
+    }
+
+    pub(crate) fn step(self, backward: bool, creatable: bool, has_candidates: bool) -> Self {
+        step_focus_stops(
+            &[Self::Remove, Self::Cancel, Self::Create, Self::Relocate],
+            self,
+            backward,
+            |s| match s {
+                Self::Remove | Self::Cancel => true,
+                Self::Create => creatable,
+                Self::Relocate => has_candidates,
+            },
+        )
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Remove => "remove",
+            Self::Cancel => "cancel",
+            Self::Create => "create",
+            Self::Relocate => "relocate",
+        }
+    }
+}
+
+pub enum TreeDialog {
+    /// A name typed in place in the tree (Electron library.js askName):
+    /// Enter or leaving the box takes it, Esc cancels.
+    NamePrompt {
+        kind: NamePromptKind,
+        folder: PathBuf,
+        initial: String,
+        _blur: Subscription,
+    },
+    AskCreateIndex {
+        folder: PathBuf,
+        folder_name: String,
+        under_name: String,
+        after: Option<TreeIndexRequest>,
+        upgrade_editor: Option<gpui::EntityId>,
+    },
+    PickFolder {
+        source_path: PathBuf,
+        source_name: String,
+        all_folders: Vec<FolderOption>,
+        filtered: Vec<FolderOption>,
+        selected_ix: usize,
+        scroll: ScrollHandle,
+        last_query: String,
+        kb_focus: PickFolderFocus,
+    },
+    AskLinks {
+        kind: AskLinksKind,
+        title: String,
+        children: Vec<String>,
+        children_checked: bool,
+        children_error: Option<String>,
+        affected: Vec<AffectedNote>,
+        affected_with: Vec<AffectedNote>,
+        pending: PendingLinkOp,
+        kb_focus: AskLinksFocus,
+    },
+    ConfirmTrash {
+        target_path: PathBuf,
+        name: String,
+        is_dir: bool,
+    },
+    AskUnify {
+        folder: PathBuf,
+        folder_name: String,
+        only: Option<String>,
+        note_title: Option<String>,
+        deep: bool,
+        plan: treeops::UnifyPlan,
+        scroll: ScrollHandle,
+        kb_focus: AskUnifyFocus,
+    },
+    PickIndexIssue {
+        index_file: PathBuf,
+        index_text: String,
+        issues: Vec<treeops::MissingIndexEntry>,
+        selected_ix: usize,
+        scroll: ScrollHandle,
+        kb_focus: PickIndexIssueFocus,
+    },
+    AskIndexRepair {
+        index_file: PathBuf,
+        entry: treeops::MissingIndexEntry,
+        rel: String,
+        candidates: Vec<treeops::IndexRepairCandidate>,
+        creatable: bool,
+        selected_ix: usize,
+        scroll: ScrollHandle,
+        kb_focus: AskIndexRepairFocus,
+    },
+}
+
+impl TreeDialog {
+    pub(super) fn pick_folder_hierarchy(&self) -> Option<crate::indexrow::HierarchyList> {
+        let Self::PickFolder { filtered, scroll, .. } = self else { return None };
+        let rows = filtered.iter().map(|f| crate::indexrow::HierarchyRow::flat(f.rel.clone())).collect();
+        Some(crate::indexrow::HierarchyList::fixed(scroll.clone(), rows))
+    }
+
+    pub(super) fn picker_selection_mut(&mut self) -> Option<(usize, &mut usize, &ScrollHandle)> {
+        match self {
+            Self::PickFolder { filtered, selected_ix, scroll, .. } => {
+                Some((filtered.len(), selected_ix, scroll))
+            }
+            Self::PickIndexIssue { issues, selected_ix, scroll, .. } => {
+                Some((issues.len(), selected_ix, scroll))
+            }
+            Self::AskIndexRepair { candidates, selected_ix, scroll, .. } => {
+                Some((candidates.len(), selected_ix, scroll))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub struct ShellToast {
+    pub message: String,
+    pub can_undo: bool,
+    pub gen_id: u64,
+}
+
+pub(super) fn render_checkbox(
+    id: &'static str,
+    checked: bool,
+    focused: bool,
+    label: impl Into<gpui::SharedString>,
+    p: &crate::theme::Palette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let md = crate::shell_style::typography::CHROME_MD;
+    let box_el = div()
+        .relative()
+        .size(px(crate::shell_style::space::S4))
+        .rounded(px(crate::shell_style::radius::SM))
+        .border_1()
+        .border_color(if checked { p.accent } else { p.line })
+        .bg(if checked { p.accent } else { p.paper })
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(checked, |b| {
+            b.child(crate::icons::icon(
+                crate::icons::Icon::Check,
+                crate::icons::COMPACT_GLYPH,
+                p.paper,
+            ))
+        })
+        .when(focused, |b| b.child(crate::dialog::dialog_focus_ring()));
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(crate::shell_style::space::S2))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_click)
+        .child(box_el)
+        .child(
+            div()
+                .text_size(px(md.size))
+                .line_height(px(md.line_height))
+                .child(label.into()),
+        )
+        .into_any_element()
+}
+
+pub(crate) fn save_as_overwrite_id(
+    chosen: &Path,
+    resolved: &Path,
+    picker_overwrite: Option<treeops::FileIdentity>,
+) -> Option<treeops::FileIdentity> {
+    picker_overwrite.filter(|_| resolved == chosen)
+}
+
+pub(crate) fn same_path_save_as_overwrite_id(
+    chosen: &Path,
+    target: &Path,
+    picker_overwrite: Option<treeops::FileIdentity>,
+    has_conflict: bool,
+    allow_unconfirmed_conflict: bool,
+) -> Option<Option<treeops::FileIdentity>> {
+    let has_openable_ext = chosen
+        .file_name()
+        .is_some_and(|n| treeops::openable_extension(&n.to_string_lossy()).is_some());
+    if !has_openable_ext {
+        return None;
+    }
+    if let Some(id) = picker_overwrite {
+        return Some(Some(id));
+    }
+    (has_conflict && allow_unconfirmed_conflict).then(|| treeops::path_identity(target))
+}
+
+fn copy_note_link_and_toast(shell: &mut Shell, path: &Path, cx: &mut Context<Shell>) {
+    let (md_link, label) = treeops::copy_note_link(path);
+    crate::editor::copy_text_or_test(&md_link, cx);
+    shell.show_toast(tf!("已复制指向“{label}”的链接", label => label), false, cx);
+}
+
+fn reveal_path_in_explorer(
+    shell: &mut Shell,
+    path: &Path,
+    is_dir: bool,
+    cx: &mut Context<Shell>,
+) {
+    if let Err(e) = treeops::reveal_in_explorer(path, is_dir, crate::links::is_script_mode()) {
+        shell.show_toast(e, false, cx);
+    } else if crate::links::is_script_mode() {
+        crate::log(&format!("reveal {}", marklore_core::paths::strip_verbatim_prefix(&path.to_string_lossy())));
+    }
+}
+
+pub(crate) const fn show_toast_duration_ms(can_undo: bool) -> u64 {
+    crate::shell::toast_duration_ms(can_undo)
+}
+
+impl Shell {
+    pub(crate) fn show_toast(
+        &mut self,
+        message: impl Into<String>,
+        can_undo: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_gen = self.toast_gen.wrapping_add(1);
+        let gen_id = self.toast_gen;
+        self.toast = Some(ShellToast {
+            message: message.into(),
+            can_undo,
+            gen_id,
+        });
+        cx.notify();
+        let duration_ms = show_toast_duration_ms(can_undo);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(duration_ms))
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if s.toast.as_ref().is_some_and(|t| t.gen_id == gen_id) {
+                    s.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn collect_open_drafts(&self, cx: &gpui::App) -> std::collections::HashMap<String, String> {
+        let mut drafts = std::collections::HashMap::new();
+        for (tab, ed) in self.tabs.iter().filter_map(|t| t.editor().map(|e| (t, e.read(cx)))) {
+            if ed.has_changes() {
+                drafts.insert(
+                    treeops::path_key(&tab.path.to_string_lossy()),
+                    ed.file_text(),
+                );
+            }
+        }
+        drafts
+    }
+
+    pub(crate) fn tree_target_for_path(
+        &self,
+        path: &Path,
+        cx: &gpui::App,
+    ) -> Option<TreeMenuTarget> {
+        let tree = self.tree.as_ref()?;
+        let top = tree.outside.as_deref() == Some(path) || tree.roots.index_of(path).is_some();
+        self.tree_target_for_row(path, top, cx)
+    }
+
+    pub(crate) fn tree_target_for_row(&self, path: &Path, top: bool, cx: &gpui::App) -> Option<TreeMenuTarget> {
+        let tree = self.tree.as_ref()?;
+        let top = if top && tree.outside.as_deref() == Some(path) {
+            Some(TreeTop::Outside)
+        } else if top {
+            tree.roots.index_of(path).map(|at| TreeTop::Library { at, len: tree.roots.paths().count() })
+        } else {
+            None
+        };
+        let is_dir = top.is_some() || path.is_dir();
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let folder = if top.is_some() { path } else { path.parent()? }.to_path_buf();
+        let is_index = !is_dir && treeops::is_index_name(&name);
+        let heading = if !is_dir && !is_index {
+            self.tabs
+                .iter()
+                .find(|t| t.editor().is_some() && t.path == path)
+                .and_then(|t| t.editor().map(|e| e.read(cx).file_text()))
+                .as_deref()
+                .and_then(treeops::leading_heading)
+                .map(|lh| lh.raw)
+        } else {
+            None
+        };
+        let cached_title = (!is_dir && !is_index && heading.is_none())
+            .then(|| tree.title_of(path).map(str::to_string))
+            .flatten();
+        let mismatch = !is_dir
+            && !is_index
+            && heading
+                .as_deref()
+                .map(treeops::plain_title)
+                .or(cached_title)
+                .is_some_and(|title| !title.is_empty() && !treeops::file_matches(&title, &name));
+        let index_path = if is_dir {
+            tree.index_path_for_folder(path)
+        } else {
+            None
+        };
+        let missing_count = if is_index {
+            tree.missing_count_for(path)
+        } else if is_dir {
+            tree.missing_count_for_folder(path)
+        } else {
+            0
+        };
+        let has_subpages = if !is_dir && !is_index {
+            let wanted = name.to_lowercase();
+            let open_index_text = tree.index_path_for_folder(&folder).and_then(|idx_p| {
+                self.tabs
+                    .iter()
+                    .find(|t| t.editor().is_some() && t.path == idx_p)
+                    .and_then(|t| t.editor().map(|e| e.read(cx).file_text()))
+            });
+            open_index_text.is_some_and(|txt| {
+                marklore_core::index_list::scan_index(&txt)
+                    .entries
+                    .iter()
+                    .find(|e| e.name.as_deref().is_some_and(|n| n.to_lowercase() == wanted))
+                    .is_some_and(|e| !e.children.is_empty())
+            })
+        } else {
+            false
+        };
+        Some(TreeMenuTarget {
+            path: path.to_path_buf(),
+            name,
+            folder,
+            is_dir,
+            top,
+            is_index,
+            index_path,
+            heading,
+            mismatch,
+            missing_count,
+            has_subpages,
+        })
+    }
+
+    pub(crate) fn open_tree_menu(
+        &mut self,
+        target: TreeMenuTarget,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree_menu = None;
+        self.tab_ext.menu = None;
+        self.hide_tab_preview(None, cx);
+        if let Some(tree) = &mut self.tree {
+            tree.selected_row = Some(target.path.clone());
+        }
+        let excluded = crate::settings::current().search_exclude;
+        let items = build_tree_menu_entries(&target, self.last_move.as_ref(), &excluded);
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+
+        let blur_sub = cx.on_blur(&focus, window, |s, w, cx| {
+            s.close_tree_menu(false, w, cx);
+        });
+        let act_sub = cx.observe_window_activation(window, |s, w, cx| {
+            if !w.is_window_active() {
+                s.close_tree_menu(false, w, cx);
+            }
+        });
+
+        let need_heading = !target.is_dir && !target.is_index && target.heading.is_none();
+        let need_subpages = !target.is_dir && !target.is_index;
+        let need_folder_index = target.is_dir
+            && self
+                .tree
+                .as_ref()
+                .is_none_or(|t| t.folder_index_info(&target.path).is_none());
+        let probe_id = TREE_MENU_PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let probe_task = (need_heading || need_subpages || need_folder_index).then(|| {
+            let probe_target = target.clone();
+            let drafts = self.collect_open_drafts(cx);
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        queue::probe_tree_menu_target_capped(
+                            &probe_target,
+                            need_heading,
+                            need_subpages,
+                            need_folder_index,
+                            &drafts,
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    let excluded = crate::settings::current().search_exclude;
+                    let last_move = shell.last_move.as_ref();
+                    let Some(menu) = &mut shell.tree_menu else {
+                        return;
+                    };
+                    if menu.probe_id != probe_id {
+                        return;
+                    }
+                    let selected_action = menu.selected.and_then(|ix| match menu.items.get(ix) {
+                        Some(TreeMenuEntry::Item { action, .. }) => Some(*action),
+                        _ => None,
+                    });
+                    menu.target.heading = result.heading;
+                    menu.target.mismatch = result.mismatch;
+                    menu.target.index_path = result.index_path;
+                    menu.target.missing_count = result.missing_count;
+                    menu.target.has_subpages = result.has_subpages;
+                    menu.items = build_tree_menu_entries(&menu.target, last_move, &excluded);
+                    if let Some(act) = selected_action {
+                        menu.selected = menu.items.iter().position(|e| {
+                            matches!(e, TreeMenuEntry::Item { action, disabled: false, .. } if *action == act)
+                        });
+                    }
+                    menu.probe_pending = false;
+                    cx.notify();
+                });
+            })
+        });
+
+        self.tree_menu = Some(TreeMenuState {
+            pos,
+            target,
+            items,
+            selected: None,
+            focus,
+            bounds: Rc::new(Cell::new(None)),
+            probe_id,
+            probe_pending: probe_task.is_some(),
+            _probe: probe_task,
+            _subs: vec![blur_sub, act_sub],
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_tree_menu(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tree_menu.take().is_some() {
+            if restore_focus {
+                if let Some(tree) = &self.tree {
+                    window.focus(&tree.focus, cx);
+                } else {
+                    self.restore_focus(window, cx);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn activate_tree_menu_entry(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((action, target)) = self.tree_menu.as_ref().and_then(|m| match m.items.get(ix) {
+            Some(TreeMenuEntry::Item { action, disabled: false, .. }) => {
+                Some((*action, m.target.clone()))
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        self.close_tree_menu(false, window, cx);
+        match action {
+            TreeMenuAction::Open => {
+                if !target.is_dir {
+                    self.open(&target.path, window, cx);
+                }
+            }
+            TreeMenuAction::OpenIndex => {
+                if let Some(index_path) = target.index_path {
+                    self.open(&index_path, window, cx);
+                } else {
+                    self.open_folder_page(target.path, false, window, cx);
+                }
+            }
+            TreeMenuAction::CreateIndex => {
+                if let Some(root) = self.tree_root_for(&target.path).map(Path::to_owned) {
+                    queue::enqueue_tree_op(
+                        self,
+                        TreeOpJob::CreateIndex {
+                            root,
+                            folder: target.path,
+                            after: CreateIndexAfter::Open,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+            TreeMenuAction::CopyLink => {
+                copy_note_link_and_toast(self, &target.path, cx);
+            }
+            TreeMenuAction::CopyIndexLink => {
+                if let Some(index_path) = target.index_path {
+                    copy_note_link_and_toast(self, &index_path, cx);
+                }
+            }
+            TreeMenuAction::FocusFolder => {
+                if let Some(tree) = self.tree.as_mut() {
+                    tree.focus_folder(target.path, cx);
+                    window.focus(&tree.focus, cx);
+                }
+            }
+            TreeMenuAction::CreateChildPage => {
+                self.start_create_child_page(target.folder, target.name, window, cx);
+            }
+            TreeMenuAction::CreateNote => {
+                self.open_name_prompt(
+                    NamePromptKind::CreateNote,
+                    target.path,
+                    "",
+                    window,
+                    cx,
+                );
+            }
+            TreeMenuAction::CreateFolder => {
+                self.open_name_prompt(
+                    NamePromptKind::CreateFolder,
+                    target.path,
+                    "",
+                    window,
+                    cx,
+                );
+            }
+            TreeMenuAction::Rename => {
+                let fallback_title = (!target.is_dir && !target.is_index && target.heading.is_none())
+                    .then(|| self.tree.as_ref().and_then(|t| t.title_of(&target.path).map(str::to_string)))
+                    .flatten();
+                let initial = target
+                    .heading
+                    .or(fallback_title)
+                    .unwrap_or_else(|| target.name.clone());
+                self.open_name_prompt(
+                    NamePromptKind::Rename {
+                        old_name: target.name,
+                        is_dir: target.is_dir,
+                    },
+                    target.folder,
+                    &initial,
+                    window,
+                    cx,
+                );
+            }
+            TreeMenuAction::UnifyNames => {
+                if target.is_dir {
+                    self.open_unify_dialog(&target.path, None, None, window, cx);
+                } else {
+                    self.start_unify_note(&target.path, window, cx);
+                }
+            }
+            TreeMenuAction::MoveTo => {
+                queue::enqueue_tree_op(self, TreeOpJob::OpenPickFolder { target }, window, cx);
+            }
+            TreeMenuAction::RepairIndex => {
+                let folder = if target.is_dir { target.path } else { target.folder };
+                queue::enqueue_tree_op(self, TreeOpJob::StartRepairIndex { folder }, window, cx);
+            }
+            TreeMenuAction::ExportFolder => {
+                self.open_multi_export_folder(target.path, target.name, window, cx);
+            }
+            TreeMenuAction::ExportSubpages => {
+                self.open_multi_export_subpages(target.folder, target.path, target.name, window, cx);
+            }
+            TreeMenuAction::RevealInExplorer => {
+                reveal_path_in_explorer(self, &target.path, target.is_dir, cx);
+            }
+            TreeMenuAction::RevealIndexInExplorer => {
+                if let Some(index_path) = target.index_path {
+                    reveal_path_in_explorer(self, &index_path, false, cx);
+                }
+            }
+            TreeMenuAction::AddRoot => {
+                if let Err(e) = self.open_library(target.path, window, cx) {
+                    self.show_toast(e, false, cx);
+                }
+                self.restore_focus(window, cx);
+            }
+            TreeMenuAction::MoveRoot(step) => {
+                self.move_library_root(&target.path, step, cx);
+                if let Some(tree) = &self.tree {
+                    window.focus(&tree.focus, cx);
+                }
+            }
+            TreeMenuAction::RemoveRoot => {
+                self.remove_library_root(&target.path, cx);
+                self.restore_focus(window, cx);
+            }
+            TreeMenuAction::ToggleExclude => {
+                let mut next = crate::settings::current();
+                let target_key = marklore_core::excluded::excluded_key(&target.path.to_string_lossy());
+                if marklore_core::excluded::is_own_excluded(&next.search_exclude, &target.path) {
+                    next.search_exclude
+                        .retain(|p| marklore_core::excluded::excluded_key(p) != target_key);
+                } else if !marklore_core::excluded::is_excluded_path(&next.search_exclude, &target.path) {
+                    let clean = marklore_core::excluded::strip_verbatim_prefix(&target.path.to_string_lossy());
+                    next.search_exclude.push(clean);
+                    next.search_exclude = marklore_core::excluded::normalize_excluded(&next.search_exclude);
+                }
+                self.apply_settings(next, window, cx);
+            }
+            TreeMenuAction::UndoLastMove => {
+                self.perform_undo_move(window, cx);
+            }
+            TreeMenuAction::MoveToTrash => {
+                self.start_trash(&target.path, &target.name, target.is_dir, window, cx);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn trigger_tree_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selected) = self.tree.as_ref().and_then(|t| t.selected_row.clone()) else {
+            return;
+        };
+        let Some(target) = self.tree_target_for_path(&selected, cx) else {
+            return;
+        };
+        if target.top.is_some() {
+            return;
+        }
+        let fallback_title = (!target.is_dir && !target.is_index && target.heading.is_none())
+            .then(|| self.tree.as_ref().and_then(|t| t.title_of(&target.path).map(str::to_string)))
+            .flatten();
+        let initial = target
+            .heading
+            .or(fallback_title)
+            .unwrap_or_else(|| target.name.clone());
+        self.open_name_prompt(
+            NamePromptKind::Rename { old_name: target.name, is_dir: target.is_dir },
+            target.folder,
+            &initial,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn trigger_tree_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selected) = self.tree.as_ref().and_then(|t| t.selected_row.clone()) else {
+            return;
+        };
+        let Some(target) = self.tree_target_for_path(&selected, cx) else {
+            return;
+        };
+        if target.top.is_some() {
+            return;
+        }
+        self.start_trash(&target.path, &target.name, target.is_dir, window, cx);
+    }
+
+    pub(in crate::treedialogs) fn sync_dialog_modal_flag(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if open {
+            self.tree_menu = None;
+            self.tab_ext.menu = None;
+            self.hide_tab_preview(None, cx);
+        }
+        if let Some(ed) = self.editor().cloned() {
+            ed.update(cx, |e, cx| {
+                if open {
+                    e.begin_shell_modal(window, cx);
+                } else {
+                    e.set_shell_modal_open(false, cx);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn close_tree_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_name_prompt(cx);
+        if self.tree_dialog.take().is_some() {
+            self.tree_dialog_focus.sync(false, &self.focus, window, cx);
+            self.sync_dialog_modal_flag(false, window, cx);
+            self.restore_focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::treedialogs) fn open_name_prompt(
+        &mut self,
+        kind: NamePromptKind,
+        folder: PathBuf,
+        initial: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Electron's askName: a box in the tree, no placeholder; the text is
+        // selected up to `selectTo` (a file name without its extension).
+        let select_to = match &kind {
+            NamePromptKind::Rename { old_name, is_dir: false } if initial == old_name => {
+                old_name.rfind('.').filter(|&dot| dot > 0).unwrap_or(old_name.len())
+            }
+            _ => initial.len(),
+        };
+        let editing = match &kind {
+            NamePromptKind::CreateNote | NamePromptKind::CreateFolder => {
+                crate::tree::TreeEditing::New { parent: folder.clone(), child: false }
+            }
+            NamePromptKind::CreateChildPage { under_name } => {
+                crate::tree::TreeEditing::New { parent: folder.join(under_name), child: true }
+            }
+            NamePromptKind::Rename { old_name, .. } => {
+                crate::tree::TreeEditing::Rename(folder.join(old_name))
+            }
+        };
+        let size = crate::settings::current().navigation_size as f32;
+        self.tree_input.update(cx, |f, cx| {
+            f.set_placeholder("", cx);
+            f.set_text_style(Some(size), false, cx);
+            f.set_text(initial, cx);
+            f.select_range(0..select_to, cx);
+        });
+        let fh = self.tree_input.read(cx).focus_handle(cx);
+        let blur = cx.on_blur(&fh, window, |s, w, cx| {
+            if matches!(s.tree_dialog, Some(TreeDialog::NamePrompt { .. })) {
+                s.submit_tree_dialog(w, cx);
+            }
+        });
+        self.tree_dialog = Some(TreeDialog::NamePrompt {
+            kind,
+            folder,
+            initial: initial.to_string(),
+            _blur: blur,
+        });
+        if let Some(tree) = &mut self.tree {
+            tree.set_editing(Some(editing), cx);
+        }
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub(in crate::treedialogs) fn end_name_prompt(&mut self, cx: &mut Context<Self>) {
+        if let Some(tree) = &mut self.tree
+            && tree.editing.is_some()
+        {
+            tree.set_editing(None, cx);
+        }
+    }
+
+    pub(in crate::treedialogs) fn start_create_child_page(
+        &mut self,
+        folder: PathBuf,
+        under_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(idx_path) = treeops::find_index_file(&folder) {
+            let dirty = self.tabs.iter().any(|t| {
+                treeops::path_key(&t.path.to_string_lossy())
+                    == treeops::path_key(&idx_path.to_string_lossy())
+                    && t.has_changes(cx)
+            });
+            if dirty {
+                let idx_name = idx_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                self.show_toast(
+                    tf!("{idx_name} 有未保存的修改，请先保存，再调整目录", idx_name => idx_name),
+                    false,
+                    cx,
+                );
+                return;
+            }
+            self.open_name_prompt(
+                NamePromptKind::CreateChildPage { under_name },
+                folder,
+                "",
+                window,
+                cx,
+            );
+        } else {
+            let folder_name = folder
+                .file_name()
+                .unwrap_or(folder.as_os_str())
+                .to_string_lossy()
+                .into_owned();
+            self.tree_dialog = Some(TreeDialog::AskCreateIndex {
+                folder,
+                folder_name,
+                under_name,
+                after: None,
+                upgrade_editor: None,
+            });
+            self.sync_dialog_modal_flag(true, window, cx);
+            self.tree_dialog_focus.sync(true, &self.focus, window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn start_tree_index(
+        &mut self,
+        request: TreeIndexRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = request.source.parent().map(Path::to_owned) else { return };
+        if treeops::find_index_file(&folder).is_some() {
+            self.finish_tree_index(request, window, cx);
+            return;
+        }
+        let folder_name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into_owned();
+        self.tree_dialog = Some(TreeDialog::AskCreateIndex {
+            folder,
+            folder_name,
+            under_name: String::new(),
+            after: Some(request),
+            upgrade_editor: None,
+        });
+        self.sync_dialog_modal_flag(true, window, cx);
+        self.tree_dialog_focus.sync(true, &self.focus, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn tree_ops_busy(&self) -> bool {
+        self.tree_op_active.is_some() || !self.tree_op_queue.is_empty()
+    }
+
+    pub(crate) fn last_move_token(&self) -> Option<u64> {
+        self.last_move.is_some().then_some(self.last_move_id)
+    }
+
+    pub(crate) fn set_save_close_active(&mut self, closing: bool) {
+        queue::with_tree_queue(self, |q| q.set_active_save_close(closing));
+    }
+
+    pub(crate) fn record_marklore_save(
+        &mut self,
+        path: &Path,
+        saved_text: &str,
+        id: Option<treeops::FileIdentity>,
+    ) {
+        queue::with_tree_queue(self, |q| {
+            if let Some(batch) = q.last_move_mut()
+                && let Err(e) = batch.record_saved_draft_and_save(
+                    path,
+                    saved_text.as_bytes(),
+                    id,
+                    &crate::backups_dir(),
+                    &crate::last_move_path(),
+                )
+            {
+                crate::log(&format!("last move not updated: {e}"));
+            }
+        });
+    }
+
+    pub(crate) fn enqueue_save_editor(
+        &mut self,
+        editor_id: gpui::EntityId,
+        rename_heading: bool,
+        after: SaveAfter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.index_of(editor_id) else { return };
+        if self.tabs[ix].editor().is_none() {
+            return;
+        }
+        if self.tabs[ix].untitled && matches!(after, SaveAfter::None) {
+            self.save_as_dialog(ix, None, window, cx);
+            return;
+        }
+        queue::enqueue_tree_op(self, 
+            TreeOpJob::SaveNote { editor_id, rename_heading, after, report: None },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn enqueue_save_as_to(
+        &mut self,
+        ix: usize,
+        chosen: &Path,
+        picker_overwrite: Option<treeops::FileIdentity>,
+        after: Option<crate::shell::AfterClose>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(ix) else { return };
+        let Some(ed) = tab.editor().cloned() else { return };
+        let ed_id = ed.entity_id();
+        let current = (!tab.untitled).then(|| tab.path.clone());
+        let others: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| *i != ix && !t.untitled)
+            .map(|(_, t)| t.path.clone())
+            .collect();
+        let (t, overwrite_id) = match crate::appshell::save_as_target(chosen, current.as_deref(), &others) {
+            Ok(crate::appshell::SaveAsTarget::Same) => {
+                if let Some(overwrite_id) = same_path_save_as_overwrite_id(
+                    chosen,
+                    &tab.path,
+                    picker_overwrite,
+                    self.disk.conflicts.contains_key(&ed_id),
+                    crate::appshell::scripted(),
+                ) {
+                    (tab.path.clone(), overwrite_id)
+                } else {
+                    self.enqueue_save_editor(ed_id, false, SaveAfter::SaveAsClose(after), window, cx);
+                    return;
+                }
+            }
+            Ok(crate::appshell::SaveAsTarget::Other(t)) => {
+                let overwrite_id = save_as_overwrite_id(chosen, &t, picker_overwrite);
+                (t, overwrite_id)
+            }
+            Err(e) => {
+                self.disk.closing = false;
+                self.show_toast(tf!("保存失败：{}", e), false, cx);
+                self.restore_focus(window, cx);
+                return;
+            }
+        };
+        let Some(folder) = t.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            self.disk.closing = false;
+            self.show_toast(marklore_core::i18n::t("保存失败：无效路径").to_string(), false, cx);
+            self.restore_focus(window, cx);
+            return;
+        };
+        let folder = match folder.canonicalize() {
+            Ok(f) => f,
+            Err(e) => {
+                self.disk.closing = false;
+                self.show_toast(
+                    tf!(
+                        "保存失败：{}：{}",
+                        crate::appshell::plain_path(folder).display(),
+                        e
+                    ),
+                    false,
+                    cx,
+                );
+                self.restore_focus(window, cx);
+                return;
+            }
+        };
+        let Some(fname) = t.file_name() else {
+            self.disk.closing = false;
+            self.show_toast(marklore_core::i18n::t("保存失败：无效路径").to_string(), false, cx);
+            self.restore_focus(window, cx);
+            return;
+        };
+        let target = folder.join(fname);
+        let root = self.library_root_for(&target).map(Path::to_owned);
+        ed.update(cx, |e, cx| {
+            if should_stamp_save_as_target(&target) {
+                e.commit_prop_edit(false, window, cx);
+                e.prepare_for_save(cx);
+            } else {
+                e.commit_pending_edits(window, cx);
+            }
+        });
+        let text = ed.read(cx).file_text();
+        queue::enqueue_tree_op(self,
+            TreeOpJob::SaveAsOther {
+                editor_id: ed_id,
+                target,
+                folder,
+                root,
+                text,
+                overwrite_id,
+                after,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::treedialogs) fn finish_tree_index(
+        &mut self,
+        request: TreeIndexRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = request.source.parent() else { return };
+        let Some(root) = self.tree_root_for(folder).map(Path::to_owned) else { return };
+        queue::enqueue_tree_op(self, TreeOpJob::EditTreeIndex { root, request }, window, cx);
+    }
+
+    pub(in crate::treedialogs) fn drop_scope(&self, source: &Path, dest: &Path) -> Option<PathBuf> {
+        let from = self.tree_root_for(source)?;
+        let to = self.tree_root_for(dest)?;
+        if source == from || self.tree.as_ref()?.outside.as_deref() == Some(dest) {
+            return None;
+        }
+        // Core revalidates both paths. The common ancestor is only used for
+        // this move and its two indexes, never as a library to scan.
+        marklore_core::library::resolve(from, source.strip_prefix(from).ok()?).ok()?;
+        marklore_core::library::resolve(to, dest.strip_prefix(to).ok()?).ok()?;
+        from.ancestors().find(|p| p.has_root() && to.starts_with(p)).map(Path::to_owned)
+    }
+
+    pub(crate) fn link_roots(&self, source_root: &Path) -> Vec<PathBuf> {
+        let mut roots = self.roots();
+        if self.library_root_for(source_root).is_none() {
+            roots.push(source_root.to_owned());
+        }
+        roots
+    }
+
+    pub(crate) fn start_tree_drop_move(
+        &mut self,
+        source: &Path,
+        dest: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = self.drop_scope(source, dest) else {
+            self.show_toast(t("不能移动到这个文件夹"), false, cx);
+            return;
+        };
+        if let (Some(from), Some(to)) = (self.library_root_for(source), self.library_root_for(dest))
+            && from != to
+        {
+            self.confirm_move(source, dest, window, cx);
+            return;
+        }
+        let Some(source_root) = self.tree_root_for(source).map(Path::to_owned) else {
+            self.show_toast(t("不能移动到这个文件夹"), false, cx);
+            return;
+        };
+        queue::enqueue_tree_op(self, 
+            TreeOpJob::PlanMove {
+                bounds,
+                source_root,
+                source: source.to_path_buf(),
+                dest: dest.to_path_buf(),
+                tree_drop: true,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::treedialogs) fn finish_tree_drop_move(
+        &mut self,
+        plan: MovePlan,
+        with_children: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.drop_scope(&plan.source, &plan.to_dir) else { return };
+        queue::enqueue_tree_op(self, 
+            TreeOpJob::CommitMove {
+                root,
+                plan,
+                with_children,
+                update_links: false,
+                tree_drop: true,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::treedialogs) fn start_trash(
+        &mut self,
+        target_path: &Path,
+        name: &str,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_str = target_path.to_string_lossy().into_owned();
+        for tab in &self.tabs {
+            let tab_str = tab.path.to_string_lossy();
+            let inside = if is_dir {
+                treeops::is_under(&tab_str, &target_str)
+            } else {
+                treeops::path_key(&tab_str) == treeops::path_key(&target_str)
+            };
+            if inside && tab.has_changes(cx) {
+                let tab_name = tab
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                self.show_toast(
+                    tf!("{tab_name} 有未保存的修改，请先保存或关闭", tab_name => tab_name),
+                    false,
+                    cx,
+                );
+                return;
+            }
+        }
+        self.tree_dialog = Some(TreeDialog::ConfirmTrash {
+            target_path: target_path.to_path_buf(),
+            name: name.to_string(),
+            is_dir,
+        });
+        self.sync_dialog_modal_flag(true, window, cx);
+        self.tree_dialog_focus.sync(true, &self.focus, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_tree_input_event(
+        &mut self,
+        ev: SearchEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            SearchEvent::StepList(down) => {
+                if matches!(self.tree_dialog, Some(TreeDialog::PickFolder { .. })) {
+                    self.step_tree_picker(if down { 1 } else { -1 }, cx);
+                }
+            }
+            SearchEvent::Query(text) => {
+                if let Some(TreeDialog::PickFolder {
+                    all_folders,
+                    filtered,
+                    selected_ix,
+                    last_query,
+                    kb_focus,
+                    ..
+                }) = &mut self.tree_dialog
+                {
+                    if text == *last_query {
+                        return;
+                    }
+                    *last_query = text.clone();
+                    let words: Vec<String> = text
+                        .trim()
+                        .to_lowercase()
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect();
+                    *filtered = all_folders
+                        .iter()
+                        .filter(|f| {
+                            let low = f.rel.to_lowercase();
+                            words.iter().all(|w| low.contains(w))
+                        })
+                        .take(300)
+                        .cloned()
+                        .collect();
+                    *selected_ix = 0;
+                    *kb_focus = kb_focus.clamp(!filtered.is_empty());
+                }
+                cx.notify();
+            }
+            SearchEvent::Submit(_) => self.submit_tree_dialog(window, cx),
+            SearchEvent::Cancel => self.close_tree_dialog(window, cx),
+            SearchEvent::Tab => {
+                if matches!(self.tree_dialog, Some(TreeDialog::PickFolder { .. })) {
+                    self.step_pick_folder_focus(false, window, cx);
+                }
+            }
+            SearchEvent::Cleared => {}
+        }
+    }
+
+    pub(crate) fn step_pick_folder_focus(
+        &mut self,
+        backward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_pick_folder_focus_with(backward, false, window, cx);
+    }
+
+    pub(crate) fn step_pick_folder_focus_lr(
+        &mut self,
+        backward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_pick_folder_focus_with(backward, true, window, cx);
+    }
+
+    fn step_pick_folder_focus_with(
+        &mut self,
+        backward: bool,
+        footer_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = {
+            let Some(TreeDialog::PickFolder {
+                filtered,
+                kb_focus,
+                ..
+            }) = &mut self.tree_dialog
+            else {
+                return;
+            };
+            if *kb_focus == PickFolderFocus::Input && self.tree_input.read(cx).marked.is_some() {
+                return;
+            }
+            *kb_focus = kb_focus.step(backward, !filtered.is_empty(), footer_only);
+            *kb_focus
+        };
+        if next == PickFolderFocus::Input {
+            let fh = self.tree_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        } else {
+            window.focus(&self.tree_dialog_focus.handle, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn step_tree_dialog_focus(
+        &mut self,
+        backward: bool,
+        footer_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dlg) = &mut self.tree_dialog else {
+            return;
+        };
+        match dlg {
+            TreeDialog::AskLinks {
+                children,
+                children_checked,
+                affected,
+                affected_with,
+                kb_focus,
+                ..
+            } => {
+                let shown = if *children_checked { affected_with } else { affected };
+                *kb_focus = kb_focus.step(backward, !children.is_empty(), !shown.is_empty(), footer_only);
+            }
+            TreeDialog::AskUnify {
+                only,
+                plan,
+                kb_focus,
+                ..
+            } => {
+                *kb_focus = kb_focus.step(backward, only.is_none(), !plan.notes.is_empty(), footer_only);
+            }
+            TreeDialog::PickIndexIssue {
+                issues,
+                kb_focus,
+                ..
+            } => {
+                *kb_focus = kb_focus.step(backward, !issues.is_empty());
+            }
+            TreeDialog::AskIndexRepair {
+                creatable,
+                candidates,
+                kb_focus,
+                ..
+            } => {
+                *kb_focus = kb_focus.step(backward, *creatable, !candidates.is_empty());
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn activate_focused_tree_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        enum Action {
+            Close,
+            Submit,
+            ToggleChildren,
+            AskLinksOnly,
+            ToggleUnifyDeep,
+            Repair(treeops::IndexRepairAction),
+        }
+        let act = match &self.tree_dialog {
+            Some(TreeDialog::PickFolder { kb_focus, filtered, .. }) => match kb_focus {
+                PickFolderFocus::Input | PickFolderFocus::Move => {
+                    (!filtered.is_empty()).then_some(Action::Submit)
+                }
+                PickFolderFocus::Cancel => Some(Action::Close),
+            },
+            Some(TreeDialog::AskLinks { kb_focus, .. }) => match kb_focus {
+                AskLinksFocus::Children => Some(Action::ToggleChildren),
+                AskLinksFocus::Cancel => Some(Action::Close),
+                AskLinksFocus::Only => Some(Action::AskLinksOnly),
+                AskLinksFocus::Ok => Some(Action::Submit),
+            },
+            Some(TreeDialog::AskUnify { kb_focus, plan, .. }) => match kb_focus {
+                AskUnifyFocus::Deep => Some(Action::ToggleUnifyDeep),
+                AskUnifyFocus::Cancel => Some(Action::Close),
+                AskUnifyFocus::Ok => (!plan.notes.is_empty()).then_some(Action::Submit),
+            },
+            Some(TreeDialog::PickIndexIssue { kb_focus, .. }) => match kb_focus {
+                PickIndexIssueFocus::Cancel => Some(Action::Close),
+                PickIndexIssueFocus::Ok => Some(Action::Submit),
+            },
+            Some(TreeDialog::AskIndexRepair { kb_focus, creatable, candidates, .. }) => match kb_focus {
+                AskIndexRepairFocus::Remove => Some(Action::Repair(treeops::IndexRepairAction::Remove)),
+                AskIndexRepairFocus::Cancel => Some(Action::Close),
+                AskIndexRepairFocus::Create => (*creatable).then_some(Action::Repair(treeops::IndexRepairAction::Create)),
+                AskIndexRepairFocus::Relocate => (!candidates.is_empty()).then_some(Action::Submit),
+            },
+            _ => None,
+        };
+        let Some(act) = act else {
+            return;
+        };
+        match act {
+            Action::Close => self.close_tree_dialog(window, cx),
+            Action::Submit => self.submit_tree_dialog(window, cx),
+            Action::ToggleChildren => self.toggle_ask_links_children(cx),
+            Action::AskLinksOnly => self.submit_ask_links_without_rewriting(window, cx),
+            Action::ToggleUnifyDeep => self.toggle_unify_deep(window, cx),
+            Action::Repair(a) => self.apply_index_repair_action(a, window, cx),
+        }
+    }
+
+    pub(crate) fn step_tree_picker(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(h_list) = self.tree_dialog.as_ref().and_then(TreeDialog::pick_folder_hierarchy) {
+            if let Some(TreeDialog::PickFolder { selected_ix, .. }) = &mut self.tree_dialog
+                && let Some(next) = h_list.step_and_reveal(Some(*selected_ix), ListStep::By(delta), ListEdge::Clamp)
+                && next != *selected_ix
+            {
+                *selected_ix = next;
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(dlg) = &mut self.tree_dialog
+            && let Some((len, selected_ix, scroll)) = dlg.picker_selection_mut()
+            && let Some(next) = step_list_cursor(Some(*selected_ix), ListStep::By(delta), len, |_| true, ListEdge::Clamp)
+            && next != *selected_ix
+        {
+            *selected_ix = next;
+            scroll.scroll_to_item(next);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_ask_links_children(&mut self, cx: &mut Context<Self>) {
+        if let Some(TreeDialog::AskLinks {
+            children,
+            children_checked,
+            affected,
+            affected_with,
+            kb_focus,
+            ..
+        }) = &mut self.tree_dialog
+        {
+            *children_checked = !*children_checked;
+            let shown = if *children_checked { affected_with } else { affected };
+            *kb_focus = kb_focus.clamp(!children.is_empty(), !shown.is_empty());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn start_unify_note(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = path.parent() else { return };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return };
+        let note_title = self
+            .tree
+            .as_ref()
+            .and_then(|t| t.title_of(path).map(str::to_string))
+            .unwrap_or_else(|| name.to_string());
+        self.open_unify_dialog(folder, Some(name.to_string()), Some(note_title), window, cx);
+    }
+
+    pub(in crate::treedialogs) fn open_unify_dialog(
+        &mut self,
+        folder: &Path,
+        only: Option<String>,
+        note_title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.tree_root_for(folder).map(Path::to_owned) else { return };
+        queue::enqueue_tree_op(self, 
+            TreeOpJob::OpenUnify {
+                root,
+                folder: folder.to_path_buf(),
+                only,
+                note_title,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn toggle_unify_deep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(TreeDialog::AskUnify { folder, only, deep, .. }) = &self.tree_dialog else { return };
+        if only.is_some() {
+            return;
+        }
+        let Some(root) = self.tree_root_for(folder).map(Path::to_owned) else { return };
+        let folder = folder.clone();
+        let next_deep = !*deep;
+        queue::enqueue_tree_op(self, 
+            TreeOpJob::ToggleUnifyDeep { root, folder, next_deep },
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::treedialogs) fn open_index_repair_entry(
+        &mut self,
+        index_file: PathBuf,
+        index_text: String,
+        entry: treeops::MissingIndexEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(own_root) = self.tree_root_for(&index_file).map(Path::to_owned) else { return };
+        queue::enqueue_tree_op(self, 
+            TreeOpJob::OpenIndexRepairEntry {
+                own_root,
+                index_file,
+                index_text,
+                entry,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn apply_index_repair_action(
+        &mut self,
+        action: treeops::IndexRepairAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(TreeDialog::AskIndexRepair { index_file, entry, .. }) = self.tree_dialog.take() else {
+            return;
+        };
+        self.finish_index_repair(&index_file, &entry, &action, window, cx);
+    }
+
+    pub(in crate::treedialogs) fn finish_index_repair(
+        &mut self,
+        index_file: &Path,
+        entry: &treeops::MissingIndexEntry,
+        action: &treeops::IndexRepairAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree_dialog_focus.sync(false, &self.focus, window, cx);
+        self.sync_dialog_modal_flag(false, window, cx);
+        let Some(own_root) = self.tree_root_for(index_file).map(Path::to_owned) else { return };
+        let mut roots = self.roots();
+        if !roots.iter().any(|r| r == &own_root) {
+            roots.push(own_root);
+        }
+        queue::enqueue_tree_op(self, 
+            TreeOpJob::IndexRepair {
+                roots,
+                index_file: index_file.to_path_buf(),
+                href: entry.href.clone(),
+                action: action.clone(),
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn submit_tree_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dlg) = self.tree_dialog.take() else {
+            return;
+        };
+        match dlg {
+            TreeDialog::NamePrompt { kind, folder, initial, .. } => {
+                let typed = self.tree_input.read(cx).text.trim().to_string();
+                self.end_name_prompt(cx);
+                self.restore_focus(window, cx);
+                // Nothing typed, or a rename to the same name: nothing done.
+                if typed.is_empty()
+                    || (matches!(kind, NamePromptKind::Rename { .. }) && typed == initial)
+                {
+                    cx.notify();
+                    return;
+                }
+                let Some(root) = self.tree_root_for(&folder).map(Path::to_owned) else { return };
+                match kind {
+                    NamePromptKind::CreateNote
+                    | NamePromptKind::CreateFolder
+                    | NamePromptKind::CreateChildPage { .. } => {
+                        let is_folder = matches!(kind, NamePromptKind::CreateFolder);
+                        let under = match &kind {
+                            NamePromptKind::CreateChildPage { under_name } => {
+                                Some(under_name.clone())
+                            }
+                            _ => None,
+                        };
+                        queue::enqueue_tree_op(self, 
+                            TreeOpJob::CreateEntry {
+                                root,
+                                folder,
+                                typed,
+                                is_folder,
+                                under,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                    NamePromptKind::Rename { old_name, .. } => {
+                        let source_path = folder.join(&old_name);
+                        let shown = self
+                            .tree_target_for_path(&source_path, cx)
+                            .and_then(|t| t.heading.map(|h| treeops::plain_title(&h)))
+                            .unwrap_or_else(|| old_name.clone());
+                        queue::enqueue_tree_op(self, 
+                            TreeOpJob::PlanRename {
+                                root,
+                                folder,
+                                old_name,
+                                typed,
+                                shown,
+                                origin: None,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }
+            TreeDialog::AskCreateIndex {
+                folder,
+                under_name,
+                after,
+                upgrade_editor,
+                ..
+            } => {
+                let root = self
+                    .tree_root_for(&folder)
+                    .map(Path::to_owned)
+                    .unwrap_or_else(|| folder.clone());
+                self.tree_dialog_focus.sync(false, &self.focus, window, cx);
+                self.sync_dialog_modal_flag(false, window, cx);
+                queue::enqueue_tree_op(
+                    self,
+                    TreeOpJob::CreateIndex {
+                        root,
+                        folder,
+                        after: match (after, upgrade_editor) {
+                            (Some(req), _) => CreateIndexAfter::IndexEdit(req),
+                            (None, Some(ed_id)) => CreateIndexAfter::UpgradeEditorToEdit(ed_id),
+                            (None, None) => CreateIndexAfter::ChildPage(under_name),
+                        },
+                    },
+                    window,
+                    cx,
+                );
+            }
+            TreeDialog::PickFolder {
+                source_path,
+                source_name,
+                all_folders,
+                filtered,
+                selected_ix,
+                scroll,
+                last_query,
+                kb_focus,
+            } => {
+                let Some(dest) = filtered.get(selected_ix).cloned() else {
+                    self.tree_dialog = Some(TreeDialog::PickFolder {
+                        source_path,
+                        source_name,
+                        all_folders,
+                        filtered,
+                        selected_ix,
+                        scroll,
+                        last_query,
+                        kb_focus,
+                    });
+                    cx.notify();
+                    return;
+                };
+                self.confirm_move(&source_path, &dest.path, window, cx);
+            }
+            TreeDialog::AskLinks {
+                children_checked,
+                pending,
+                ..
+            } => {
+                self.tree_dialog_focus.sync(false, &self.focus, window, cx);
+                self.sync_dialog_modal_flag(false, window, cx);
+                self.dispatch_pending_link_op(pending, children_checked, true, window, cx);
+            }
+            TreeDialog::ConfirmTrash { target_path, .. } => {
+                self.tree_dialog_focus.sync(false, &self.focus, window, cx);
+                self.sync_dialog_modal_flag(false, window, cx);
+                let Some(root) = self.tree_root_for(&target_path).map(Path::to_owned) else { return };
+                queue::enqueue_tree_op(self, TreeOpJob::TrashEntry { root, target_path }, window, cx);
+            }
+            TreeDialog::AskUnify {
+                folder,
+                folder_name,
+                only,
+                note_title,
+                deep,
+                plan,
+                scroll,
+                kb_focus,
+            } => {
+                if plan.notes.is_empty() {
+                    self.tree_dialog = Some(TreeDialog::AskUnify {
+                        folder,
+                        folder_name,
+                        only,
+                        note_title,
+                        deep,
+                        plan,
+                        scroll,
+                        kb_focus,
+                    });
+                    cx.notify();
+                    return;
+                }
+                self.tree_dialog_focus.sync(false, &self.focus, window, cx);
+                self.sync_dialog_modal_flag(false, window, cx);
+                let Some(root) = self.tree_root_for(&folder).map(Path::to_owned) else { return };
+                let expect_key = treeops::unify_key(&plan.notes);
+                queue::enqueue_tree_op(self, 
+                    TreeOpJob::ExecuteUnify {
+                        root,
+                        folder,
+                        deep,
+                        only,
+                        expect_key,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            TreeDialog::PickIndexIssue {
+                index_file,
+                index_text,
+                issues,
+                selected_ix,
+                ..
+            } => {
+                if let Some(entry) = issues.get(selected_ix).cloned() {
+                    self.open_index_repair_entry(index_file, index_text, entry, window, cx);
+                } else {
+                    self.tree_dialog_focus.sync(false, &self.focus, window, cx);
+                    self.sync_dialog_modal_flag(false, window, cx);
+                }
+            }
+            TreeDialog::AskIndexRepair {
+                index_file,
+                entry,
+                rel,
+                candidates,
+                creatable,
+                selected_ix,
+                scroll,
+                kb_focus,
+            } => {
+                let Some(chosen) = candidates.get(selected_ix) else {
+                    self.tree_dialog = Some(TreeDialog::AskIndexRepair {
+                        index_file,
+                        entry,
+                        rel,
+                        candidates,
+                        creatable,
+                        selected_ix,
+                        scroll,
+                        kb_focus,
+                    });
+                    cx.notify();
+                    return;
+                };
+                self.finish_index_repair(
+                    &index_file,
+                    &entry,
+                    &treeops::IndexRepairAction::Relocate(chosen.path.clone()),
+                    window,
+                    cx,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn submit_ask_links_without_rewriting(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(TreeDialog::AskLinks { children_checked, pending, .. }) = self.tree_dialog.take() else {
+            return;
+        };
+        self.tree_dialog_focus.sync(false, &self.focus, window, cx);
+        self.sync_dialog_modal_flag(false, window, cx);
+        self.dispatch_pending_link_op(pending, children_checked, false, window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::treedialogs) fn dispatch_pending_link_op(
+        &mut self,
+        pending: PendingLinkOp,
+        children_checked: bool,
+        update_links: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match pending {
+            PendingLinkOp::Rename(plan, origin) => {
+                self.finish_rename(plan, update_links, origin, window, cx)
+            }
+            PendingLinkOp::Move(plan) => {
+                self.finish_move(plan, children_checked, update_links, window, cx);
+            }
+            PendingLinkOp::TreeDrop(plan) => {
+                self.finish_tree_drop_move(plan, children_checked, window, cx);
+            }
+        }
+    }
+
+    pub(in crate::treedialogs) fn apply_draft_patch(&mut self, patch: &treeops::DraftPatch, cx: &mut Context<Self>) -> usize {
+        let key = treeops::path_key(&patch.path.to_string_lossy());
+        let mut conflicts = 0usize;
+        for tab in &self.tabs {
+            if treeops::path_key(&tab.path.to_string_lossy()) == key
+                && let Some(ed) = tab.editor()
+            {
+                let applied = ed.update(cx, |ed, cx| ed.apply_draft_patch(patch, cx));
+                conflicts += applied.skipped_conflicts;
+            }
+        }
+        conflicts
+    }
+
+    fn apply_outcome_with_reloads(
+        &mut self,
+        outcome: treeops::OpOutcome,
+        reloads: queue::OutcomeReloads,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AppliedOutcome {
+        let mut patched_count = 0usize;
+        let mut skipped_conflicts = 0usize;
+        self.recent_moved(&outcome.moves);
+        let moves_str = queue::outcome_move_paths(&outcome);
+        let rewritten_keys = queue::outcome_rewritten_keys(&outcome);
+        for tab in &mut self.tabs {
+            let old_str = tab.path.to_string_lossy().into_owned();
+            // Matched without touching the disk: the case twins came from the worker.
+            let next_str = outcome.case_twins.moved_path(&old_str, &moves_str);
+            let forget_id = queue::open_note_identity_changed(&old_str, &next_str, &rewritten_keys);
+            if next_str != old_str {
+                let next_path = PathBuf::from(&next_str);
+                tab.path = next_path.clone();
+                if let Some(ed) = tab.editor() {
+                    ed.update(cx, |ed, cx| ed.set_file_path(next_path, cx));
+                }
+            }
+            if forget_id && let Some(ed) = tab.editor() {
+                ed.update(cx, |ed, _| ed.forget_saved_identity());
+            }
+        }
+        if !moves_str.is_empty() {
+            // Image inserts and index page writes waiting for their turn follow the same moves.
+            queue::remap_queued_paths(self, &moves_str, &outcome.case_twins);
+            for tab in &self.tabs {
+                if let Some(ed) = tab.editor() {
+                    ed.update(cx, |ed, _| ed.remap_image_jobs(&moves_str));
+                }
+            }
+        }
+        if !outcome.moves.is_empty() {
+            let moves_for_peek = outcome.moves.clone();
+            self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(&moves_for_peek, cx));
+            if let Some(lib) = self.library_index.clone() {
+                let moves = outcome.moves.clone();
+                lib.update(cx, |l, _| l.record_renames(&moves));
+            }
+            let roots_moved = self.tree.as_mut().is_some_and(|t| t.roots.follow_moves(&outcome.moves));
+            let mut next = crate::settings::current();
+            let (excluded_changed, ai_changed) = next.follow_moves(&outcome.moves);
+            let roots_changed = roots_moved
+                && self.tree.as_ref().is_some_and(|t| next.library_roots.as_ref() != Some(&t.roots));
+            if roots_changed {
+                next.library_roots = self.tree.as_ref().map(|t| t.roots.clone());
+            }
+            if excluded_changed || ai_changed || roots_changed {
+                self.apply_settings(next, window, cx);
+            }
+            self.sync_library_services(cx);
+            self.refresh_ai_marks(window, cx);
+        }
+        let undo = outcome.undo;
+        let mut pending_updates: Vec<PendingDraftUndoUpdate> = Vec::new();
+        let mut updated_keys = std::collections::HashSet::new();
+        let mut patched_keys = std::collections::HashSet::with_capacity(outcome.draft_patches.len());
+        for patch in &outcome.draft_patches {
+            patched_count += 1;
+            let key = treeops::path_key(&patch.path.to_string_lossy());
+            patched_keys.insert(key.clone());
+            let mut live_before_and_applied = None;
+            for ed in self.tabs.iter().filter_map(|t| (treeops::path_key(&t.path.to_string_lossy()) == key).then(|| t.editor()).flatten()) {
+                let live_before = ed.read(cx).file_text();
+                let applied = ed.update(cx, |ed, cx| ed.apply_draft_patch(patch, cx));
+                skipped_conflicts += applied.skipped_conflicts;
+                if live_before_and_applied.is_none() {
+                    live_before_and_applied = Some((live_before, applied));
+                }
+            }
+            if undo.is_some()
+                && let Some((live_before, applied)) = live_before_and_applied
+                && live_before != patch.base_text
+                && updated_keys.insert(key)
+            {
+                pending_updates.push(PendingDraftUndoUpdate {
+                    path: patch.path.clone(),
+                    live_before,
+                    applied,
+                });
+            }
+        }
+        let disk_rewrite_map: std::collections::HashMap<String, (&PathBuf, &str, &str)> = outcome
+            .disk_rewrites
+            .iter()
+            .map(|(p, before, after)| {
+                (
+                    treeops::path_key(&p.to_string_lossy()),
+                    (p, before.as_str(), after.as_str()),
+                )
+            })
+            .collect();
+        for (tab, ed_ent, ed_id) in self.tabs.iter().filter_map(|t| t.editor().map(|e| (t, e, e.entity_id()))) {
+            let key = treeops::path_key(&tab.path.to_string_lossy());
+            let reload = reloads.get(&ed_id).filter(|(path, _)| path == &tab.path);
+            if rewritten_keys.contains(&key) {
+                let rewrite = disk_rewrite_map.get(&key).copied();
+                let (has_changes, saved_matches) = {
+                    let ed = ed_ent.read(cx);
+                    (ed.has_changes(), rewrite.is_some_and(|(_, before_t, _)| ed.saved_text() == before_t))
+                };
+                match queue::classify_rewritten_open_note(has_changes, patched_keys.contains(&key), saved_matches) {
+                    queue::RewrittenOpenNoteAction::ReloadAndClearId => {
+                        if let Some((path, before, text)) = rewrite.filter(|(path, _, _)| *path == &tab.path) {
+                            if ed_ent.update(cx, |ed, cx| queue::reload_clean_editor(ed, path, Some(before), text, cx)) {
+                                self.disk.conflicts.remove(&ed_id);
+                            }
+                        } else {
+                            queue::reread_rewritten_editor(ed_id, tab.path.clone(), ed_ent.read(cx).file_text(), cx);
+                        }
+                    }
+                    queue::RewrittenOpenNoteAction::MarkSavedExternal => {
+                        if let Some((_, _, after_t)) = rewrite {
+                            ed_ent.update(cx, |ed, cx| {
+                                ed.mark_saved_external(after_t.to_string());
+                                cx.notify();
+                            });
+                            self.disk.conflicts.remove(&ed_id);
+                        }
+                    }
+                    queue::RewrittenOpenNoteAction::PatchAndMarkSavedExternal => {
+                        if let Some((p, before_t, after_t)) = rewrite {
+                            let live_before = ed_ent.read(cx).file_text();
+                            let patch = treeops::DraftPatch::from_texts(p.clone(), before_t.to_string(), after_t.to_string());
+                            let applied = ed_ent.update(cx, |ed, cx| {
+                                let applied = ed.apply_draft_patch(&patch, cx);
+                                ed.mark_saved_external(after_t.to_string());
+                                cx.notify();
+                                applied
+                            });
+                            skipped_conflicts += applied.skipped_conflicts;
+                            self.disk.conflicts.remove(&ed_id);
+                            if undo.is_some() && !applied.applied_edits.is_empty() && updated_keys.insert(key) {
+                                pending_updates.push(PendingDraftUndoUpdate { path: p.clone(), live_before, applied });
+                            }
+                        }
+                    }
+                    queue::RewrittenOpenNoteAction::Skip => {}
+                }
+            } else if let Some((path, text)) = reload
+                && ed_ent.update(cx, |ed, cx| queue::reload_clean_editor(ed, path, None, text, cx))
+            {
+                self.disk.conflicts.remove(&ed_id);
+            }
+            ed_ent.update(cx, |ed, cx| {
+                if let Some(ix) = &mut ed.index_view {
+                    ix.invalidate_folder();
+                    cx.notify();
+                }
+            });
+        }
+        if let Some(tree) = &mut self.tree {
+            tree.refresh_all(&outcome.moves, cx);
+        }
+        if let Some(lib) = self.library_index.clone() {
+            lib.update(cx, |l, cx| l.on_folders_changed(None, cx));
+        }
+        if !outcome.moves.is_empty() && let Err(e) = self.save_session_now(cx) {
+            crate::log(&format!("session not written: {e}"));
+        }
+        let deferred_undo = if let Some(undo) = undo {
+            let move_id = queue::with_tree_queue(self, |q| q.record_move(undo.clone()));
+            (!pending_updates.is_empty()).then_some((undo, move_id, pending_updates))
+        } else {
+            None
+        };
+        AppliedOutcome { patched_count, skipped_conflicts, deferred_undo }
+    }
+
+    pub(crate) fn with_conflicts(mut msg: String, skipped_conflicts: usize) -> String {
+        if skipped_conflicts > 0 {
+            msg.push_str(t("；"));
+            msg.push_str(&t_plural(
+                skipped_conflicts,
+                "{n} 处与正在输入的内容冲突，已保留你的输入",
+                "{n} edit conflicted with your typing and kept your input",
+                "{n} edits conflicted with your typing and kept your input",
+            ));
+        }
+        msg
+    }
+
+    /// Electron's `reportMove`: files left as they were, named after the
+    /// message.
+    pub(crate) fn with_failed(msg: String, failed: &[String]) -> String {
+        if failed.is_empty() {
+            msg
+        } else {
+            format!(
+                "{msg}{}{}",
+                t("；"),
+                tf!("{count} 个文件未能更新：{names}", count => failed.len(), names => failed.join(", "))
+            )
+        }
+    }
+
+    pub(in crate::treedialogs) fn open_rename_ask_links(
+        &mut self,
+        plan: RenamePlan,
+        shown: String,
+        origin: Option<IndexRenameOrigin>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let to = if plan.directory {
+            plan.new_name.clone()
+        } else {
+            treeops::plain_title(&plan.title)
+        };
+        self.tree_dialog = Some(TreeDialog::AskLinks {
+            kind: AskLinksKind::Rename,
+            title: tf!("把“{shown}”改名为“{to}”", shown => shown, to => to),
+            children: Vec::new(),
+            children_checked: false,
+            children_error: None,
+            affected: plan.affected.clone(),
+            affected_with: Vec::new(),
+            pending: PendingLinkOp::Rename(plan, origin),
+            kb_focus: AskLinksFocus::Ok,
+        });
+        self.sync_dialog_modal_flag(true, window, cx);
+        self.tree_dialog_focus.sync(true, &self.focus, window, cx);
+        cx.notify();
+    }
+
+    pub(in crate::treedialogs) fn finish_rename(
+        &mut self,
+        plan: RenamePlan,
+        update_links: bool,
+        origin: Option<IndexRenameOrigin>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree_dialog_focus.sync(false, &self.focus, window, cx);
+        self.sync_dialog_modal_flag(false, window, cx);
+        let shown = self
+            .tree_target_for_path(&plan.source, cx)
+            .and_then(|t| t.heading.map(|h| treeops::plain_title(&h)))
+            .unwrap_or_else(|| plan.old_name.clone());
+        queue::enqueue_tree_op(self, 
+            TreeOpJob::CommitRename {
+                plan,
+                update_links,
+                origin,
+                shown,
+            },
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rename_from_index(
+        &mut self,
+        editor_id: gpui::EntityId,
+        folder: &Path,
+        old_name: &str,
+        new_title: &str,
+        shown: &str,
+        focus_line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.tree_root_for(folder).map(Path::to_owned) else {
+            return;
+        };
+        let origin = IndexRenameOrigin {
+            editor_id,
+            folder: folder.to_path_buf(),
+            focus_line,
+        };
+        queue::enqueue_tree_op(self, 
+            TreeOpJob::PlanRename {
+                root,
+                folder: folder.to_path_buf(),
+                old_name: old_name.to_string(),
+                typed: new_title.to_string(),
+                shown: shown.to_string(),
+                origin: Some(origin),
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::treedialogs) fn confirm_move(&mut self, source: &Path, dest: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((bounds, from)) = self.drop_scope(source, dest).zip(self.tree_root_for(source)) else {
+            self.sync_dialog_modal_flag(false, window, cx);
+            self.show_toast(t("不能移动到这个文件夹"), false, cx);
+            return;
+        };
+        let source_root = from.to_path_buf();
+        queue::enqueue_tree_op(self, 
+            TreeOpJob::PlanMove {
+                bounds,
+                source_root,
+                source: source.to_path_buf(),
+                dest: dest.to_path_buf(),
+                tree_drop: false,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::treedialogs) fn finish_move(
+        &mut self,
+        plan: MovePlan,
+        with_children: bool,
+        update_links: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tree_dialog_focus.sync(false, &self.focus, window, cx);
+        self.sync_dialog_modal_flag(false, window, cx);
+        let Some(root) = self
+            .tree_root_for(&plan.source)
+            .filter(|_| self.drop_scope(&plan.source, &plan.to_dir).is_some())
+            .map(Path::to_owned)
+        else {
+            self.show_toast(t("不能移动到这个文件夹"), false, cx);
+            return;
+        };
+        queue::enqueue_tree_op(self, 
+            TreeOpJob::CommitMove {
+                root,
+                plan,
+                with_children,
+                update_links,
+                tree_drop: false,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn perform_undo_move(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.last_move_token().is_none() {
+            self.show_toast(t("没有可撤销的改名或移动"), false, cx);
+            return false;
+        }
+        queue::enqueue_tree_op(self, TreeOpJob::UndoLastMove { index_origin: None }, window, cx);
+        true
+    }
+
+    pub(crate) fn undo_index_rename(
+        &mut self,
+        ed_id: gpui::EntityId,
+        pending: crate::indexview::PendingIndexRename,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.last_move_token() != Some(pending.move_id) {
+            return;
+        }
+        queue::enqueue_tree_op(self, 
+            TreeOpJob::UndoLastMove { index_origin: Some((ed_id, pending)) },
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::treedialogs) fn close_trashed_tabs(&mut self, target: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_peek().clone().update(cx, |pk, cx| pk.on_path_deleted(target, cx));
+        let target_str = target.to_string_lossy().into_owned();
+        let indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, tab)| {
+                (!tab.is_start() && treeops::is_under(&tab.path.to_string_lossy(), &target_str)).then_some(i)
+            })
+            .collect();
+        for ix in indices.into_iter().rev() {
+            self.remove(ix, window, cx);
+        }
+    }
+    /// An index create, recycle or restore changed what is at `path`: notes
+    /// open there or below forget their saved identity, as after a move.
+    pub(crate) fn forget_saved_identities_under(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let path_str = path.to_string_lossy();
+        for tab in &self.tabs {
+            if !tab.is_start()
+                && treeops::is_under(&tab.path.to_string_lossy(), &path_str)
+                && let Some(ed) = tab.editor()
+            {
+                ed.update(cx, |ed, _| ed.forget_saved_identity());
+            }
+        }
+    }
+    /// A tree write replaced or made what is at `path` on disk: every note open
+    /// at or under it, edited or not, forgets its saved identity. A tab spelled with other
+    /// letter case is that entry unless `twins` (read on the worker with the
+    /// write) say that spelling is a different one.
+    pub(crate) fn forget_saved_identity_of(&mut self, path: &Path, twins: &treeops::CaseTwins, cx: &mut Context<Self>) {
+        let path_str = path.to_string_lossy();
+        for tab in &self.tabs {
+            if !tab.is_start()
+                && twins.under(&tab.path.to_string_lossy(), &path_str)
+                && let Some(ed) = tab.editor()
+            {
+                ed.update(cx, |ed, _| ed.forget_saved_identity());
+            }
+        }
+    }
+    pub(crate) fn enqueue_tree_op(
+        &mut self,
+        job: TreeOpJob,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        queue::enqueue_tree_op(self, job, window, cx);
+    }
+
+    pub(crate) fn render_tree_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        render::render_tree_menu(self, window, cx)
+    }
+
+    pub(crate) fn render_tree_dialog(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        render::render_tree_dialog(self, cx)
+    }
+
+    pub(crate) fn render_shell_toast(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        render::render_shell_toast(self, cx)
+    }
+}

@@ -1,0 +1,66 @@
+shot @SHOT/01-folded-light.png
+prop-state
+click-prop summary
+prop-state
+shot @SHOT/02-unfolded-light.png
+click-prop title
+type Renamed Note: Part 1
+key enter
+save @OUT/p01.md
+click-prop value date
+type 2026-04-01
+key enter
+save @OUT/p02.md
+click-prop value tags
+type rust, gpui, yaml
+key enter
+save @OUT/p03.md
+click-prop value aliases
+type one，two, three
+click-at 10 500
+save @OUT/p04.md
+click-prop value draft
+save @OUT/p05.md
+click-prop value count
+type 100
+key enter
+save @OUT/p06.md
+click-prop delete source
+save @OUT/p07.md
+click-prop add
+type status
+key tab
+type draft: true
+key enter
+save @OUT/p08.md
+click-prop more
+click-prop delete uuid
+save @OUT/p09.md
+shot @SHOT/03-edited-light.png
+theme dark
+shot @SHOT/04-unfolded-dark.png
+click-prop summary
+shot @SHOT/05-folded-dark.png
+click-prop summary
+theme light
+click-prop value count
+type 999
+key escape
+save @OUT/p09-after-esc.md
+key ctrl-z
+save @OUT/p10-after-undo.md
+click-prop value nested
+prop-state
+shot @SHOT/06-source-mode.png
+key shift-enter
+prop-state
+click-prop source
+prop-state
+key end
+key enter
+type # extra
+key escape
+prop-state
+save @OUT/p11-after-source.md
+key ctrl-z
+save @OUT/p12-after-source-undo.md

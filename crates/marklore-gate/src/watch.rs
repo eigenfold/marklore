@@ -1,0 +1,1164 @@
+//! Following folders on disk, as Electron's `desktop/library-watch.mjs` and
+//! the open notes' `watchFile` (`desktop/main.mjs`) do: notes and folders
+//! that other programs write, create, rename or delete reach the window
+//! without a manual refresh.
+//!
+//! One thread per watched folder blocks in `ReadDirectoryChangesW` (the
+//! library recursively, the folder of a note opened outside it alone); a
+//! collector thread gathers what they report until the disk has been quiet
+//! for a moment and hands the batch to the window. Nothing runs while
+//! nothing changes. Where a folder cannot be watched (another system, a
+//! share without change notifications) its entries' times and sizes are
+//! compared every 2.5 s instead, as the backlinks index used to do for the
+//! whole library.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Poll, Waker};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Electron waits 180 ms for an open note and 400 ms for the tree after the
+/// last event; one window between them, capped so a program that keeps
+/// writing still shows its changes.
+const QUIET_MS: u64 = 200;
+const MAX_WAIT_MS: u64 = 1000;
+const POLL_MS: u64 = 2500;
+pub const QUIET: Duration = Duration::from_millis(QUIET_MS);
+pub const MAX_WAIT: Duration = Duration::from_millis(MAX_WAIT_MS);
+/// How often a folder that cannot be watched is looked at.
+pub const POLL: Duration = Duration::from_millis(POLL_MS);
+/// More changes than this in one batch: look at everything again.
+const MAX_CHANGES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Added,
+    Removed,
+    Modified,
+    RenamedFrom,
+    RenamedTo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub path: PathBuf,
+    pub action: Action,
+}
+
+/// What the window gets: the changes in the order they happened, per-watcher
+/// paired renames, and whether some were lost (the system's buffer overflowed):
+/// then everything is looked at again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Batch {
+    pub changes: Vec<Change>,
+    pub renames: Vec<(PathBuf, PathBuf)>,
+    pub rescan: bool,
+}
+
+enum Raw {
+    Change(Change),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Events(Vec<Change>, Vec<(PathBuf, PathBuf)>),
+    // The system lost changes (Windows only).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Rescan,
+}
+
+/// Pairs `RenamedFrom`/`RenamedTo` records within a single watcher stream so
+/// concurrent watchers cannot cross-pair renames after merging (#T368).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn pair_watcher_renames(
+    changes: Vec<Change>,
+    pending_from: &mut Option<PathBuf>,
+) -> (Vec<Change>, Vec<(PathBuf, PathBuf)>) {
+    let mut renames = Vec::new();
+    for c in &changes {
+        match c.action {
+            Action::RenamedFrom => *pending_from = Some(c.path.clone()),
+            Action::RenamedTo => {
+                if let Some(from) = pending_from.take() {
+                    renames.push((from, c.path.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    (changes, renames)
+}
+
+/// Gathers changes until the disk has been quiet for `quiet`, or `max`
+/// after the first one.
+pub struct Coalescer {
+    batch: Batch,
+    first: Option<Instant>,
+    last: Option<Instant>,
+    quiet: Duration,
+    max: Duration,
+}
+
+impl Coalescer {
+    pub fn new(quiet: Duration, max: Duration) -> Self {
+        Coalescer { batch: Batch::default(), first: None, last: None, quiet, max }
+    }
+
+    fn touch(&mut self, now: Instant) {
+        self.first.get_or_insert(now);
+        self.last = Some(now);
+    }
+
+    pub fn push_change(&mut self, c: Change, now: Instant) {
+        self.touch(now);
+        if self.batch.rescan {
+            return;
+        }
+        // A save reports the same file several times (size, time, data).
+        if self.batch.changes.last() == Some(&c) {
+            return;
+        }
+        if self.batch.changes.len() >= MAX_CHANGES {
+            self.push_rescan(now);
+            return;
+        }
+        self.batch.changes.push(c);
+    }
+
+    pub fn push_events(&mut self, changes: Vec<Change>, renames: Vec<(PathBuf, PathBuf)>, now: Instant) {
+        if changes.is_empty() && renames.is_empty() {
+            return;
+        }
+        for c in changes {
+            self.push_change(c, now);
+        }
+        if self.batch.rescan {
+            return;
+        }
+        for pair in renames {
+            if self.batch.renames.last() != Some(&pair) {
+                self.batch.renames.push(pair);
+            }
+        }
+    }
+
+    pub fn push_rescan(&mut self, now: Instant) {
+        self.touch(now);
+        self.batch.rescan = true;
+        self.batch.changes.clear();
+        self.batch.renames.clear();
+    }
+
+    /// When the gathered batch is due, if anything was gathered.
+    pub fn deadline(&self) -> Option<Instant> {
+        Some((self.last? + self.quiet).min(self.first? + self.max))
+    }
+
+    pub fn take(&mut self) -> Option<Batch> {
+        self.first.take()?;
+        self.last = None;
+        Some(std::mem::take(&mut self.batch))
+    }
+}
+
+#[derive(Default)]
+struct InboxState {
+    queue: VecDeque<Batch>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+/// Batches waiting for the window, awaited on its thread.
+#[derive(Clone, Default)]
+pub struct Inbox(Arc<Mutex<InboxState>>);
+
+impl Inbox {
+    fn push(&self, b: Batch) {
+        let waker = {
+            let mut s = self.0.lock().unwrap();
+            s.queue.push_back(b);
+            s.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    fn close(&self) {
+        let waker = {
+            let mut s = self.0.lock().unwrap();
+            s.closed = true;
+            s.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    /// The next batch; `None` once the watcher is gone.
+    pub async fn next(&self) -> Option<Batch> {
+        std::future::poll_fn(|cx| {
+            let mut s = self.0.lock().unwrap();
+            if let Some(b) = s.queue.pop_front() {
+                return Poll::Ready(Some(b));
+            }
+            if s.closed {
+                return Poll::Ready(None);
+            }
+            s.waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+/// The folders watched, and the threads watching them.
+pub struct Watcher {
+    tx: Option<mpsc::Sender<Raw>>,
+    dirs: Vec<DirWatch>,
+    targets: Option<TargetPoll>,
+}
+
+/// Paths looked at one by one because no watched folder reports them, at
+/// most this many (#T358).
+pub const MAX_TARGETS: usize = 256;
+
+static NEXT_OBS_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic generation stamped onto each badge or index-link observation so
+/// a fresh check reconciles even when the combined expectation stays unchanged (#T368).
+pub fn next_obs_gen() -> u64 {
+    NEXT_OBS_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Rule under which a caller checked a polled path, reusing each owner's exact
+/// on-disk status check (#T358, #T368).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TargetRule {
+    /// Tree badge (`marklore_core::library::index_link_present`).
+    Badge,
+    /// Index-page link (`crate::indexview::probe_index_link_target`).
+    IndexLink { library_root: Option<PathBuf>, file_only: bool },
+}
+
+/// Sampled state of a polled target under a `TargetRule`: `(exists, is_dir)`.
+pub type TargetSample = (bool, bool);
+
+/// Evaluates `path` under `rule` using the owner's authoritative status check.
+pub fn sample_target(path: &Path, rule: &TargetRule) -> TargetSample {
+    match rule {
+        TargetRule::Badge => (marklore_core::library::index_link_present(path), false),
+        TargetRule::IndexLink { library_root, file_only } => {
+            let (_, exists, is_dir) =
+                crate::indexview::probe_index_link_target(library_root.as_deref(), path, *file_only);
+            (exists, is_dir)
+        }
+    }
+}
+
+/// Newest observation generations seen for a `(path, rule)` pair, split by
+/// observed outcome so disagreeing or fresher observations trigger a one-shot
+/// reconciliation without spurious repeats (#T368).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TargetExpect {
+    pub true_gen: u64,
+    pub false_gen: u64,
+}
+
+impl TargetExpect {
+    pub fn observe(&mut self, exists: bool, obs_gen: u64) {
+        let g = obs_gen.max(1);
+        if exists {
+            self.true_gen = self.true_gen.max(g);
+        } else {
+            self.false_gen = self.false_gen.max(g);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_obs(exists: bool, obs_gen: u64) -> Self {
+        let mut out = Self::default();
+        out.observe(exists, obs_gen);
+        out
+    }
+}
+
+/// The paths no watched folder reports, keyed by `(path, rule)` with their
+/// callers' latest observation generations; a thread looks at them every `POLL`.
+struct TargetPoll {
+    wanted: Arc<Mutex<BTreeMap<(PathBuf, TargetRule), TargetExpect>>>,
+    stop: Arc<Stop>,
+}
+
+impl Drop for TargetPoll {
+    fn drop(&mut self) {
+        self.stop.signal();
+    }
+}
+
+struct DirWatch {
+    key: (PathBuf, bool),
+    stop: Arc<Stop>,
+}
+
+impl Drop for DirWatch {
+    fn drop(&mut self) {
+        self.stop.signal();
+    }
+}
+
+impl Watcher {
+    pub fn new() -> (Watcher, Inbox) {
+        let (tx, rx) = mpsc::channel();
+        let inbox = Inbox::default();
+        let out = inbox.clone();
+        let _ = std::thread::Builder::new().name("marklore-watch".into()).spawn(move || collect(rx, out));
+        (Watcher { tx: Some(tx), dirs: Vec::new(), targets: None }, inbox)
+    }
+
+    /// Looks every `POLL` at these paths, which no watched folder reports
+    /// (link targets outside them, or in hidden/symlinked folders a watched
+    /// folder skips), using each caller's exact status rule: one that comes,
+    /// goes, changes file/folder kind, or disagrees with a fresh check is
+    /// reported (#T358, #T368). At most `MAX_TARGETS` distinct paths.
+    /// Returns deduplicated paths that were previously polled and dropped from `wanted`.
+    pub fn poll_targets(&mut self, mut wanted: BTreeMap<(PathBuf, TargetRule), TargetExpect>) -> Vec<PathBuf> {
+        if wanted.len() > MAX_TARGETS {
+            // Keys are ordered by path first, so the cut keeps all rules for each admitted path.
+            let mut previous = None;
+            let cut = wanted
+                .keys()
+                .filter(|&key| previous.replace(&key.0) != Some(&key.0))
+                .nth(MAX_TARGETS)
+                .cloned();
+            if let Some(cut) = cut {
+                wanted.split_off(&cut);
+            }
+        }
+        if let Some(poll) = &self.targets {
+            let mut cur = poll.wanted.lock().unwrap();
+            let mut dropped = Vec::new();
+            for k in cur.keys() {
+                if !wanted.contains_key(k) && dropped.last() != Some(&k.0) {
+                    dropped.push(k.0.clone());
+                }
+            }
+            if wanted.is_empty() {
+                drop(cur);
+                self.targets = None;
+            } else {
+                *cur = wanted;
+            }
+            return dropped;
+        }
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let Some(tx) = self.tx.clone() else { return Vec::new() };
+        let (shared, stop) = (Arc::new(Mutex::new(wanted)), Stop::new());
+        let (thread_wanted, thread_stop) = (shared.clone(), stop.clone());
+        let spawned = std::thread::Builder::new()
+            .name("marklore-watch-targets".into())
+            .spawn(move || poll_targets(&thread_wanted, &tx, &thread_stop));
+        if spawned.is_ok() {
+            self.targets = Some(TargetPoll { wanted: shared, stop });
+        }
+        Vec::new()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn polled_targets(&self) -> Vec<PathBuf> {
+        let Some(t) = self.targets.as_ref() else { return Vec::new() };
+        let mut out = Vec::new();
+        for (p, _) in t.wanted.lock().unwrap().keys() {
+            if out.last() != Some(p) {
+                out.push(p.clone());
+            }
+        }
+        out
+    }
+
+    /// Watches exactly these folders (`true`: with everything below them);
+    /// folders no longer wanted are let go.
+    pub fn follow(&mut self, wanted: &BTreeSet<(PathBuf, bool)>) {
+        self.dirs.retain(|d| wanted.contains(&d.key));
+        let Some(tx) = self.tx.clone() else { return };
+        for key in wanted {
+            if self.dirs.iter().any(|d| &d.key == key) {
+                continue;
+            }
+            let stop = Stop::new();
+            let (dir, recursive) = key.clone();
+            let (tx, thread_stop) = (tx.clone(), stop.clone());
+            let spawned = std::thread::Builder::new()
+                .name("marklore-watch-dir".into())
+                .spawn(move || watch_dir(dir, recursive, tx, thread_stop));
+            if spawned.is_ok() {
+                self.dirs.push(DirWatch { key: key.clone(), stop });
+            }
+        }
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub fn watched(&self) -> Vec<(PathBuf, bool)> {
+        self.dirs.iter().map(|d| d.key.clone()).collect()
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.dirs.clear();
+        self.targets = None;
+        self.tx = None;
+    }
+}
+
+fn poll_targets(wanted: &Mutex<BTreeMap<(PathBuf, TargetRule), TargetExpect>>, tx: &mpsc::Sender<Raw>, stop: &Stop) {
+    let mut known = HashMap::new();
+    while !stop.wait(POLL) {
+        let now = wanted.lock().unwrap().clone();
+        for c in target_changes(&mut known, &now, sample_target) {
+            if tx.send(Raw::Change(c)).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// What changed among the polled paths: each `(path, rule)` is compared with
+/// its last sampled `(exists, is_dir)` and reconciled against any newer
+/// disagreeing observation generation so a change before the first look, a
+/// file/directory/link replacement, or a fresh check (even with an unchanged
+/// combined expectation) is reported once (#T358, #T368). Entries no longer
+/// wanted are forgotten.
+pub fn target_changes(
+    known: &mut HashMap<(PathBuf, TargetRule), (TargetSample, u64)>,
+    wanted: &BTreeMap<(PathBuf, TargetRule), TargetExpect>,
+    sample: impl Fn(&Path, &TargetRule) -> TargetSample,
+) -> Vec<Change> {
+    known.retain(|k, _| wanted.contains_key(k));
+    let mut out: Vec<Change> = Vec::new();
+    for (key, &expect) in wanted {
+        let now = sample(&key.0, &key.1);
+        let stale_gen = if now.0 { expect.false_gen } else { expect.true_gen };
+        let changed = match known.get_mut(key) {
+            None => {
+                known.insert(key.clone(), (now, stale_gen));
+                stale_gen != 0
+            }
+            Some((prev_now, reconciled_gen)) => {
+                if now != *prev_now {
+                    *prev_now = now;
+                    *reconciled_gen = stale_gen;
+                    true
+                } else if stale_gen > *reconciled_gen {
+                    *reconciled_gen = stale_gen;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if changed {
+            let change = Change {
+                path: key.0.clone(),
+                action: if now.0 { Action::Added } else { Action::Removed },
+            };
+            if out.last() != Some(&change) {
+                out.push(change);
+            }
+        }
+    }
+    out
+}
+
+fn collect(rx: mpsc::Receiver<Raw>, inbox: Inbox) {
+    let mut co = Coalescer::new(QUIET, MAX_WAIT);
+    loop {
+        let msg = match co.deadline() {
+            None => match rx.recv() {
+                Ok(m) => Some(m),
+                Err(_) => break,
+            },
+            Some(due) => {
+                let now = Instant::now();
+                if due <= now {
+                    None
+                } else {
+                    match rx.recv_timeout(due - now) {
+                        Ok(m) => Some(m),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            }
+        };
+        match msg {
+            Some(Raw::Change(c)) => co.push_change(c, Instant::now()),
+            Some(Raw::Events(cs, rs)) => co.push_events(cs, rs, Instant::now()),
+            Some(Raw::Rescan) => co.push_rescan(Instant::now()),
+            None => {
+                if let Some(b) = co.take() {
+                    inbox.push(b);
+                }
+            }
+        }
+    }
+    if let Some(b) = co.take() {
+        inbox.push(b);
+    }
+    inbox.close();
+}
+
+fn watch_dir(dir: PathBuf, recursive: bool, tx: mpsc::Sender<Raw>, stop: Arc<Stop>) {
+    #[cfg(windows)]
+    if win::watch(&dir, recursive, &tx, &stop) {
+        return;
+    }
+    #[cfg(windows)]
+    crate::log(&format!("watch: {} is polled every {} ms", dir.display(), POLL.as_millis()));
+    poll_dir(&dir, recursive, &tx, &stop);
+}
+
+/// Every `POLL`, the folder's entries compared with the last look.
+fn poll_dir(dir: &Path, recursive: bool, tx: &mpsc::Sender<Raw>, stop: &Stop) {
+    let mut before = snapshot(dir, recursive);
+    while !stop.wait(POLL) {
+        let now = snapshot(dir, recursive);
+        for c in diff(&before, &now) {
+            if tx.send(Raw::Change(c)).is_err() {
+                return;
+            }
+        }
+        before = now;
+    }
+}
+
+/// An entry's modified time, size and whether it is a folder.
+pub type Stamp = (Option<SystemTime>, u64, bool);
+
+/// The entries in `dir` (and below it), skipping what the library walk
+/// skips (hidden folders, `node_modules`, environments' caches).
+pub fn snapshot(dir: &Path, recursive: bool) -> HashMap<PathBuf, Stamp> {
+    let mut out = HashMap::new();
+    let mut queue = VecDeque::from([dir.to_path_buf()]);
+    while let Some(folder) = queue.pop_front() {
+        let Ok(rd) = std::fs::read_dir(&folder) else { continue };
+        for e in rd.flatten() {
+            if out.len() >= 50_000 {
+                return out;
+            }
+            let name = e.file_name();
+            if marklore_core::backlinks::skipped_name(&name.to_string_lossy()) {
+                continue;
+            }
+            let Ok(meta) = e.metadata() else { continue };
+            let path = e.path();
+            let is_dir = meta.is_dir();
+            if is_dir && recursive && !meta.file_type().is_symlink() {
+                queue.push_back(path.clone());
+            }
+            out.insert(path, (meta.modified().ok(), if is_dir { 0 } else { meta.len() }, is_dir));
+        }
+    }
+    out
+}
+
+/// What changed between two looks at a folder.
+pub fn diff(before: &HashMap<PathBuf, Stamp>, now: &HashMap<PathBuf, Stamp>) -> Vec<Change> {
+    let mut out = Vec::new();
+    let mut gone: Vec<&PathBuf> = before.keys().filter(|p| !now.contains_key(*p)).collect();
+    gone.sort();
+    out.extend(gone.into_iter().map(|p| Change { path: p.clone(), action: Action::Removed }));
+    let mut seen: Vec<(&PathBuf, &Stamp)> = now.iter().collect();
+    seen.sort_by(|a, b| a.0.cmp(b.0));
+    for (p, s) in seen {
+        match before.get(p) {
+            None => out.push(Change { path: p.clone(), action: Action::Added }),
+            // A folder's own time changes with its entries: those are reported.
+            Some(old) if old != s && !s.2 => out.push(Change { path: p.clone(), action: Action::Modified }),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A stop signal a watching thread waits on. Polling threads wait on the
+/// condition variable on every platform so a failed Windows event never causes
+/// a spin loop (#T368); `ReadDirectoryChangesW` also wakes from `event`.
+struct Stop {
+    flag: (Mutex<bool>, std::sync::Condvar),
+    #[cfg(windows)]
+    event: win::Handle,
+}
+
+impl Stop {
+    fn new() -> Arc<Stop> {
+        Arc::new(Stop {
+            flag: (Mutex::new(false), std::sync::Condvar::new()),
+            #[cfg(windows)]
+            event: win::event(),
+        })
+    }
+
+    fn signal(&self) {
+        *self.flag.0.lock().unwrap() = true;
+        self.flag.1.notify_all();
+        #[cfg(windows)]
+        if self.event != 0 {
+            win::set(self.event);
+        }
+    }
+
+    /// Waits up to `d`; whether the stop came.
+    fn wait(&self, d: Duration) -> bool {
+        let g = self.flag.0.lock().unwrap();
+        let (g, _) = self.flag.1.wait_timeout_while(g, d, |stopped| !*stopped).unwrap();
+        *g
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Stop {
+    fn drop(&mut self) {
+        win::close(self.event);
+    }
+}
+
+/// `ReadDirectoryChangesW` with overlapped I/O, so a stop can end the wait.
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::Path;
+    use std::sync::mpsc;
+
+    use super::{Action, Change, Raw, Stop};
+
+    pub type Handle = isize;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: Handle,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(name: *const u16, access: u32, share: u32, security: *const c_void, disposition: u32, flags: u32, template: Handle) -> Handle;
+        fn ReadDirectoryChangesW(dir: Handle, buffer: *mut c_void, length: u32, subtree: i32, filter: u32, returned: *mut u32, overlapped: *mut Overlapped, routine: *const c_void) -> i32;
+        fn GetOverlappedResult(file: Handle, overlapped: *const Overlapped, transferred: *mut u32, wait: i32) -> i32;
+        fn CancelIoEx(file: Handle, overlapped: *const Overlapped) -> i32;
+        fn CreateEventW(security: *const c_void, manual: i32, initial: i32, name: *const u16) -> Handle;
+        fn SetEvent(event: Handle) -> i32;
+        fn WaitForMultipleObjects(count: u32, handles: *const Handle, all: i32, ms: u32) -> u32;
+        fn CloseHandle(handle: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    const FILE_LIST_DIRECTORY: u32 = 1;
+    const SHARE_ALL: u32 = 1 | 2 | 4;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const INVALID: Handle = -1;
+    // File and folder names, sizes and write times.
+    const FILTER: u32 = 0x1 | 0x2 | 0x8 | 0x10;
+    const WAIT_OBJECT_0: u32 = 0;
+    const INFINITE: u32 = u32::MAX;
+    const ERROR_NOTIFY_ENUM_DIR: u32 = 1022;
+    const BUFFER: usize = 64 * 1024;
+
+    pub fn event() -> Handle {
+        unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) }
+    }
+
+    pub fn set(h: Handle) {
+        unsafe { SetEvent(h) };
+    }
+
+    pub fn close(h: Handle) {
+        if h != 0 && h != INVALID {
+            unsafe { CloseHandle(h) };
+        }
+    }
+
+    /// Watches until stopped (`true`), or `false` when the folder cannot be
+    /// watched this way (the caller then polls it).
+    pub fn watch(dir: &Path, recursive: bool, tx: &mpsc::Sender<Raw>, stop: &Stop) -> bool {
+        if stop.event == 0 {
+            return false;
+        }
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let h = unsafe {
+            CreateFileW(wide.as_ptr(), FILE_LIST_DIRECTORY, SHARE_ALL, std::ptr::null(), OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, 0)
+        };
+        if h == INVALID || h == 0 {
+            return false;
+        }
+        let ev = event();
+        if ev == 0 {
+            unsafe { CloseHandle(h) };
+            return false;
+        }
+        // u32s: the records are 4-byte aligned.
+        let mut buf = vec![0u32; BUFFER / 4];
+        let mut stopped = false;
+        let mut pending_from = None;
+        loop {
+            let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: ev };
+            let ok = unsafe {
+                ReadDirectoryChangesW(h, buf.as_mut_ptr().cast(), BUFFER as u32, recursive as i32, FILTER,
+                    std::ptr::null_mut(), &mut ov, std::ptr::null())
+            };
+            if ok == 0 {
+                break;
+            }
+            let handles = [ev, stop.event];
+            let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            let mut n: u32 = 0;
+            if r != WAIT_OBJECT_0 {
+                unsafe {
+                    CancelIoEx(h, &ov);
+                    GetOverlappedResult(h, &ov, &mut n, 1);
+                }
+                stopped = true;
+                break;
+            }
+            if unsafe { GetOverlappedResult(h, &ov, &mut n, 0) } == 0 {
+                let e = unsafe { GetLastError() };
+                pending_from = None;
+                if e == ERROR_NOTIFY_ENUM_DIR {
+                    let _ = tx.send(Raw::Rescan);
+                    continue;
+                }
+                // The folder itself went away or became unreadable.
+                let _ = tx.send(Raw::Rescan);
+                break;
+            }
+            if n == 0 {
+                pending_from = None;
+                // Too many changes for the buffer: they are lost.
+                if tx.send(Raw::Rescan).is_err() {
+                    break;
+                }
+                continue;
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize) };
+            let (changes, renames) = super::pair_watcher_renames(parse(dir, bytes), &mut pending_from);
+            if tx.send(Raw::Events(changes, renames)).is_err() {
+                stopped = true;
+                break;
+            }
+        }
+        close(ev);
+        unsafe { CloseHandle(h) };
+        // A folder that cannot be watched (some shares), or went away, is
+        // polled from now on.
+        stopped
+    }
+
+    /// `FILE_NOTIFY_INFORMATION` records.
+    fn parse(dir: &Path, bytes: &[u8]) -> Vec<Change> {
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        while off + 12 <= bytes.len() {
+            let word = |at: usize| u32::from_ne_bytes(bytes[off + at..off + at + 4].try_into().unwrap());
+            let (next, action, len) = (word(0) as usize, word(4), word(8) as usize);
+            let end = (off + 12 + len).min(bytes.len());
+            let name: Vec<u16> = bytes[off + 12..end].chunks_exact(2).map(|c| u16::from_ne_bytes([c[0], c[1]])).collect();
+            let action = match action {
+                1 => Some(Action::Added),
+                2 => Some(Action::Removed),
+                3 => Some(Action::Modified),
+                4 => Some(Action::RenamedFrom),
+                5 => Some(Action::RenamedTo),
+                _ => None,
+            };
+            if let Some(action) = action {
+                out.push(Change { path: dir.join(std::ffi::OsString::from_wide(&name)), action });
+            }
+            if next == 0 {
+                break;
+            }
+            off += next;
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ch(p: &str, action: Action) -> Change {
+        Change { path: PathBuf::from(p), action }
+    }
+
+    #[test]
+    fn coalescer_waits_for_quiet_and_caps_the_wait() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut co = Coalescer::new(ms(200), ms(1000));
+        assert_eq!(co.deadline(), None);
+        assert_eq!(co.take(), None);
+        co.push_change(ch("a.md", Action::Modified), t0);
+        assert_eq!(co.deadline(), Some(t0 + ms(200)));
+        // Each change pushes the batch back, up to the cap.
+        co.push_change(ch("b.md", Action::Added), t0 + ms(150));
+        assert_eq!(co.deadline(), Some(t0 + ms(350)));
+        co.push_change(ch("c.md", Action::Added), t0 + ms(900));
+        assert_eq!(co.deadline(), Some(t0 + ms(1000)));
+        let b = co.take().unwrap();
+        assert_eq!(b.changes.len(), 3);
+        assert!(!b.rescan);
+        assert_eq!(co.deadline(), None);
+    }
+
+    #[test]
+    fn coalescer_drops_repeats_and_overflows_to_a_rescan() {
+        let t0 = Instant::now();
+        let mut co = Coalescer::new(QUIET, MAX_WAIT);
+        for _ in 0..3 {
+            co.push_change(ch("a.md", Action::Modified), t0);
+        }
+        co.push_change(ch("a.md", Action::Removed), t0);
+        co.push_change(ch("a.md", Action::Modified), t0);
+        assert_eq!(co.take().unwrap().changes.len(), 3);
+        for i in 0..MAX_CHANGES + 1 {
+            co.push_change(ch(&format!("{i}.md"), Action::Added), t0);
+        }
+        let b = co.take().unwrap();
+        assert!(b.rescan && b.changes.is_empty());
+        co.push_rescan(t0);
+        co.push_change(ch("x.md", Action::Added), t0);
+        let b = co.take().unwrap();
+        assert!(b.rescan && b.changes.is_empty());
+    }
+
+    #[test]
+    fn diff_reports_added_removed_and_modified_files() {
+        let t = SystemTime::UNIX_EPOCH;
+        let later = t + Duration::from_secs(5);
+        let before = HashMap::from([
+            (PathBuf::from("/l/a.md"), (Some(t), 10, false)),
+            (PathBuf::from("/l/gone.md"), (Some(t), 3, false)),
+            (PathBuf::from("/l/sub"), (Some(t), 0, true)),
+        ]);
+        let now = HashMap::from([
+            (PathBuf::from("/l/a.md"), (Some(later), 12, false)),
+            (PathBuf::from("/l/new.md"), (Some(t), 1, false)),
+            (PathBuf::from("/l/sub"), (Some(later), 0, true)),
+        ]);
+        assert_eq!(
+            diff(&before, &now),
+            vec![ch("/l/gone.md", Action::Removed), ch("/l/a.md", Action::Modified), ch("/l/new.md", Action::Added)]
+        );
+        assert!(diff(&now, &now).is_empty());
+    }
+
+    #[test]
+    fn polling_snapshot_skips_hidden_and_software_folders() {
+        let dir = std::env::temp_dir().join(format!("marklore-watch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join("a.md"), "a").unwrap();
+        std::fs::write(dir.join("sub/b.md"), "b").unwrap();
+        std::fs::write(dir.join(".git/c"), "c").unwrap();
+        std::fs::write(dir.join(".marklore-1-1.tmp"), "t").unwrap();
+        let deep = snapshot(&dir, true);
+        assert!(deep.contains_key(&dir.join("a.md")) && deep.contains_key(&dir.join("sub").join("b.md")));
+        assert_eq!(deep.len(), 3, "{deep:?}");
+        let flat = snapshot(&dir, false);
+        assert_eq!(flat.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_watched_folder_reports_a_write_in_one_batch() {
+        let dir = std::env::temp_dir().join(format!("marklore-watch-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut w, inbox) = Watcher::new();
+        w.follow(&BTreeSet::from([(dir.clone(), true)]));
+        assert_eq!(w.watched(), vec![(dir.clone(), true)]);
+        // Polling (other systems) needs one look before a change counts.
+        std::thread::sleep(if cfg!(windows) { Duration::from_millis(100) } else { POLL / 2 });
+        std::fs::write(dir.join("n.md"), "x").unwrap();
+        let start = Instant::now();
+        let got = loop {
+            if let Some(b) = inbox.0.lock().unwrap().queue.pop_front() {
+                break Some(b);
+            }
+            if start.elapsed() > POLL * 3 {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let b = got.expect("no batch");
+        assert!(b.rescan || b.changes.iter().any(|c| c.path == dir.join("n.md")), "{b:?}");
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_polled_target_reports_coming_and_going() {
+        // Review folders6 #3 (#T358): a link target no watched folder
+        // reports. One created between its check and the first look is
+        // reported too.
+        let dir = std::env::temp_dir().join(format!("marklore-watch-targets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".drafts")).unwrap();
+        let (a, b) = (dir.join(".drafts").join("a.md"), dir.join("b.md"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        let mut known = HashMap::new();
+        let wanted = BTreeMap::from([
+            ((a.clone(), TargetRule::Badge), TargetExpect::from_obs(false, 1)),
+            ((b.clone(), TargetRule::Badge), TargetExpect::from_obs(true, 1)),
+        ]);
+        assert_eq!(target_changes(&mut known, &wanted, sample_target), vec![ch(a.to_str().unwrap(), Action::Added)]);
+        assert!(target_changes(&mut known, &wanted, sample_target).is_empty());
+        std::fs::remove_file(&b).unwrap();
+        // Still asked for as it was checked: compared with the last look.
+        assert_eq!(target_changes(&mut known, &wanted, sample_target), vec![ch(b.to_str().unwrap(), Action::Removed)]);
+        let only_a = BTreeMap::from([((a.clone(), TargetRule::Badge), TargetExpect::from_obs(true, 2))]);
+        assert!(target_changes(&mut known, &only_a, sample_target).is_empty());
+        assert_eq!(known.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn polled_targets_are_bounded_and_reach_the_window() {
+        let dir = std::env::temp_dir().join(format!("marklore-watch-poll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut w, inbox) = Watcher::new();
+        let many: BTreeMap<(PathBuf, TargetRule), TargetExpect> = (0..MAX_TARGETS + 10)
+            .map(|i| ((dir.join(format!("m{i:04}.md")), TargetRule::Badge), TargetExpect::from_obs(false, 1)))
+            .collect();
+        w.poll_targets(many);
+        assert_eq!(w.polled_targets().len(), MAX_TARGETS);
+        let x = dir.join("x.md");
+        w.poll_targets(BTreeMap::from([((x.clone(), TargetRule::Badge), TargetExpect::from_obs(false, 1))]));
+        assert_eq!(w.polled_targets(), vec![x.clone()]);
+        std::fs::write(&x, "x").unwrap();
+        let start = Instant::now();
+        let got = loop {
+            if let Some(b) = inbox.0.lock().unwrap().queue.pop_front() {
+                break Some(b);
+            }
+            if start.elapsed() > POLL * 3 {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let b = got.expect("no batch");
+        assert!(b.changes.contains(&Change { path: x.clone(), action: Action::Added }), "{b:?}");
+        let stop_weak = Arc::downgrade(&w.targets.as_ref().unwrap().stop);
+        w.poll_targets(BTreeMap::new());
+        assert!(w.polled_targets().is_empty());
+        let wait_stop = Instant::now();
+        while stop_weak.strong_count() > 0 && wait_stop.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(stop_weak.strong_count(), 0, "target poll worker thread should exit after empty registration");
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_badge_and_index_targets_each_use_one_poll_slot() {
+        let mut wanted = BTreeMap::new();
+        let index_rule = TargetRule::IndexLink { library_root: None, file_only: true };
+        for i in 0..130 {
+            let path = PathBuf::from(format!("target-{i:03}.md"));
+            wanted.insert((path.clone(), TargetRule::Badge), TargetExpect::from_obs(false, 1));
+            wanted.insert((path, index_rule.clone()), TargetExpect::from_obs(false, 2));
+        }
+
+        let (mut w, _inbox) = Watcher::new();
+        w.poll_targets(wanted.clone());
+        assert_eq!(w.polled_targets().len(), 130);
+        assert_eq!(*w.targets.as_ref().unwrap().wanted.lock().unwrap(), wanted);
+
+        // Over the cap: admits MAX_TARGETS distinct paths and retains every rule of each.
+        let mut over_cap = BTreeMap::new();
+        for i in 0..MAX_TARGETS + 5 {
+            let path = PathBuf::from(format!("over-{i:04}.md"));
+            over_cap.insert((path.clone(), TargetRule::Badge), TargetExpect::from_obs(false, 1));
+            over_cap.insert((path, index_rule.clone()), TargetExpect::from_obs(false, 2));
+        }
+        w.poll_targets(over_cap);
+        assert_eq!(w.polled_targets().len(), MAX_TARGETS);
+        assert_eq!(w.targets.as_ref().unwrap().wanted.lock().unwrap().len(), MAX_TARGETS * 2);
+    }
+
+    #[test]
+    fn fresh_check_reconciles_against_known_baseline() {
+        // Review folders7 #2 & folders8 #7 (#T368): poller last saw target present,
+        // a second index page checked it during a brief absence, then it returned
+        // before the next poll. Fresh missing observations reconcile once even
+        // when an inactive tab keeps the same missing expectation.
+        let p = PathBuf::from("/outside/x.md");
+        let rule = TargetRule::IndexLink { library_root: None, file_only: false };
+        let mut known = HashMap::new();
+        let present = BTreeMap::from([((p.clone(), rule.clone()), TargetExpect::from_obs(true, 1))]);
+        assert!(target_changes(&mut known, &present, |_, _| (true, false)).is_empty());
+        let missing1 = BTreeMap::from([((p.clone(), rule.clone()), TargetExpect::from_obs(false, 2))]);
+        assert_eq!(
+            target_changes(&mut known, &missing1, |_, _| (true, false)),
+            vec![Change { path: p.clone(), action: Action::Added }]
+        );
+        // No spurious repeat once reconciled under the same observation.
+        assert!(target_changes(&mut known, &missing1, |_, _| (true, false)).is_empty());
+        // Review folders8 #7: an inactive tab retains `(false, gen=2)`, then a
+        // second tab observes `(false, gen=3)` during a brief absence while the
+        // file returns before the next poll — combined expectation is still
+        // `false`-only, yet the newer gen triggers one reconciliation.
+        let mut missing_newer = TargetExpect::from_obs(false, 2);
+        missing_newer.observe(false, 3);
+        let newer_map = BTreeMap::from([((p.clone(), rule.clone()), missing_newer)]);
+        assert_eq!(
+            target_changes(&mut known, &newer_map, |_, _| (true, false)),
+            vec![Change { path: p.clone(), action: Action::Added }]
+        );
+        // After tab 2 resolves to `(true, gen=4)` while inactive tab 1 keeps
+        // `(false, gen=2)`, already-reconciled gen 2 must not re-fire.
+        let mut mixed = TargetExpect::from_obs(false, 2);
+        mixed.observe(true, 4);
+        let mixed_map = BTreeMap::from([((p.clone(), rule), mixed)]);
+        assert!(target_changes(&mut known, &mixed_map, |_, _| (true, false)).is_empty());
+    }
+
+    #[test]
+    fn index_link_outside_library_root_produces_no_synthetic_arrival() {
+        // Review folders8 #3 (#T368): an existing file outside a library root
+        // legitimately fails `resolve_library_path`, so polling with the shared
+        // index-link rule must not emit a synthetic arrival even alongside a
+        // tree badge that counts the same path as present.
+        let dir = std::env::temp_dir().join(format!("marklore-watch-lib-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("real.md");
+        std::fs::write(&target, "# Real\n").unwrap();
+
+        let (_, exists, _) = crate::indexview::probe_index_link_target(Some(&lib), &target, false);
+        assert!(!exists, "file outside library root must be rejected by index link check");
+
+        let mut known = HashMap::new();
+        let wanted = BTreeMap::from([
+            (
+                (target.clone(), TargetRule::IndexLink { library_root: Some(lib.clone()), file_only: false }),
+                TargetExpect::from_obs(exists, 1),
+            ),
+            ((target.clone(), TargetRule::Badge), TargetExpect::from_obs(true, 1)),
+        ]);
+        assert!(
+            target_changes(&mut known, &wanted, sample_target).is_empty(),
+            "rejected out-of-library target must not produce a synthetic arrival"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_a_polled_file_with_a_directory_triggers_a_change() {
+        // Review folders7 #5 (#T368): replacing an uncovered SUMMARY.md file
+        // with a same-name directory (or symlink) keeps symlink_metadata Ok,
+        // but must trigger a recheck via the shared index-link rule.
+        let dir = std::env::temp_dir().join(format!("marklore-watch-replace-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("SUMMARY.md");
+        std::fs::write(&target, "# Index\n").unwrap();
+        let file_rule = TargetRule::IndexLink { library_root: None, file_only: true };
+        let any_rule = TargetRule::IndexLink { library_root: None, file_only: false };
+        let mut known = HashMap::new();
+        let wanted_file = BTreeMap::from([((target.clone(), file_rule.clone()), TargetExpect::from_obs(true, 1))]);
+        assert!(target_changes(&mut known, &wanted_file, sample_target).is_empty());
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        assert_eq!(
+            target_changes(&mut known, &wanted_file, sample_target),
+            vec![Change { path: target.clone(), action: Action::Removed }]
+        );
+        // First poll when already replaced by a directory before the first look:
+        let mut fresh_known = HashMap::new();
+        assert_eq!(
+            target_changes(&mut fresh_known, &wanted_file, sample_target),
+            vec![Change { path: target.clone(), action: Action::Removed }]
+        );
+        // Non-file-only link replaced from dir -> symlink also triggers.
+        #[cfg(unix)]
+        {
+            let mut any_known = HashMap::new();
+            let wanted_any = BTreeMap::from([((target.clone(), any_rule), TargetExpect::from_obs(true, 1))]);
+            assert!(target_changes(&mut any_known, &wanted_any, sample_target).is_empty());
+            let real = dir.join("real.md");
+            std::fs::write(&real, "# Real\n").unwrap();
+            std::fs::remove_dir(&target).unwrap();
+            std::os::unix::fs::symlink(&real, &target).unwrap();
+            assert_eq!(
+                target_changes(&mut any_known, &wanted_any, sample_target),
+                vec![Change { path: target.clone(), action: Action::Removed }]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_watchers_pair_renames_within_each_watcher_only() {
+        // Review folders8 #1 (#T368): interleaved rename records from two
+        // watchers must never cross-pair B.md -> A-new.md.
+        let mut pending_a = None;
+        let mut pending_b = None;
+        let (c1, r1) = pair_watcher_renames(vec![ch("/lib/a.md", Action::RenamedFrom)], &mut pending_a);
+        let (c2, r2) = pair_watcher_renames(vec![ch("/lib/b.md", Action::RenamedFrom)], &mut pending_b);
+        let (c3, r3) = pair_watcher_renames(vec![ch("/lib/a-new.md", Action::RenamedTo)], &mut pending_a);
+        let (c4, r4) = pair_watcher_renames(vec![ch("/lib/b-new.md", Action::RenamedTo)], &mut pending_b);
+        let t0 = Instant::now();
+        let mut co = Coalescer::new(QUIET, MAX_WAIT);
+        for (cs, rs) in [(c1, r1), (c2, r2), (c3, r3), (c4, r4)] {
+            co.push_events(cs, rs, t0);
+        }
+        let batch = co.take().unwrap();
+        assert_eq!(
+            batch.renames,
+            vec![
+                (PathBuf::from("/lib/a.md"), PathBuf::from("/lib/a-new.md")),
+                (PathBuf::from("/lib/b.md"), PathBuf::from("/lib/b-new.md")),
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_wait_blocks_until_signaled_without_spinning() {
+        // Review folders7 #8 (#T368): `Stop::wait` uses a condition variable
+        // (even if Windows event creation returns null) so polling threads
+        // block cleanly and exit promptly on signal.
+        let stop = Arc::new(Stop {
+            flag: (Mutex::new(false), std::sync::Condvar::new()),
+            #[cfg(windows)]
+            event: 0,
+        });
+        let waiter = stop.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let stopped = waiter.wait(Duration::from_secs(60));
+            let _ = tx.send(stopped);
+        });
+        // Must not spin/return early before signal.
+        assert_eq!(rx.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout));
+        stop.signal();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+        handle.join().unwrap();
+    }
+}

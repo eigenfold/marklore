@@ -1,0 +1,4 @@
+caret-at 第二项
+key backspace
+key backspace
+save @OUT/s05-back-second-bullet-twice.md

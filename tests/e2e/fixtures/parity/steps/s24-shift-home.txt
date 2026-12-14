@@ -1,0 +1,4 @@
+caret-after 可知
+key shift-home
+type Y
+save @OUT/s24-shift-home.md

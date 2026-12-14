@@ -1,0 +1,5 @@
+caret-at ，则导数为
+key left
+type g
+key end
+save @OUT/s49-formula-left-in.md

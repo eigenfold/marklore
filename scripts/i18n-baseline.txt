@@ -1,0 +1,1 @@
+# i18n-check baseline: unwrapped UI literals per file (may only shrink; --update locks in gains)

@@ -1,0 +1,76 @@
+shot @SHOT/q00-light.png
+click-after Plain quote line.
+key left
+type !
+key delete
+key backspace
+type !
+save @OUT/q01.md
+caret-at Plain
+extend-after Plain
+key ctrl-b
+bubble-state
+bubble-click italic
+save @OUT/q02.md
+caret-after quote line!
+compose zhong
+type 中文
+save @OUT/q03.md
+paste  **pasted**
+save @OUT/q04.md
+caret-after Second quote paragraph.
+key enter
+type Third quote paragraph.
+save @OUT/q05.md
+key enter
+key enter
+type Outside after quote.
+save @OUT/q06.md
+caret-at First quote paragraph.
+key backspace
+save @OUT/q07.md
+caret-after Inner quote line.
+type  More.
+key enter
+key enter
+type Outer after inner.
+save @OUT/q08.md
+caret-at Inner quote line.
+key backspace
+save @OUT/q09.md
+caret-after Quote before list.
+type  Edit.
+save @OUT/q10.md
+caret-after lazy second line
+type !
+save @OUT/q11.md
+caret-after End of note.
+key enter
+type > 
+type Created via rule.
+save @OUT/q12.md
+caret-after Trailing quote at end.
+key right
+state
+type Typed after leaveBlock.
+save @OUT/q13.md
+key ctrl-z
+save @OUT/q14.md
+find quote
+shot @SHOT/q01-find-light.png
+find-close
+caret-at Plain
+extend-after Plain
+shot @SHOT/q02-bubble-light.png
+# Arrow navigation: into quote, within quote, out of quote via leaveBlock
+caret-after Intro paragraph.
+key down
+state
+key down
+state
+caret-after Trailing quote at end.
+key down
+state
+theme dark
+shot @SHOT/q03-dark.png
+theme light

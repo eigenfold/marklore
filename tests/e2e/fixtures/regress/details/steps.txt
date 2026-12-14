@@ -1,0 +1,88 @@
+shot @SHOT/d00-light.png
+folds
+wait 400
+click-fold First fold
+folds
+caret-after Body one of the first fold.
+type  Edited.
+save @OUT/d01.md
+caret-after First fold
+type  title
+save @OUT/d02.md
+key enter
+type New first line
+save @OUT/d03.md
+wait 600
+caret-at New first line
+key backspace
+save @OUT/d04.md
+wait 600
+caret-after item two
+key enter
+key enter
+key enter
+type After first fold
+save @OUT/d05.md
+wait 600
+caret-at Middle paragraph.
+key backspace
+save @OUT/d06.md
+wait 600
+key ctrl-z
+save @OUT/d07.md
+caret-at Outer fold
+wait 400
+click-fold Outer fold
+caret-at Inner fold
+wait 400
+click-fold Inner fold
+folds
+shot @SHOT/d-nested-light.png
+caret-after Inner body.
+type  x
+save @OUT/d08.md
+caret-at Quoted fold
+wait 400
+click-fold Quoted fold
+caret-after Quoted body.
+type  More
+save @OUT/d09.md
+caret-after Quoted fold
+type !
+save @OUT/d10.md
+caret-after let a = 1;
+type  // b
+save @OUT/d11.md
+caret-at First fold
+wait 400
+click-fold First fold
+folds
+caret-after Last paragraph.
+caret-after First fold title
+key right
+state
+type Y
+save @OUT/d12.md
+caret-at First fold
+key down
+folds
+state
+type Z
+save @OUT/d13.md
+caret-after Last paragraph.
+type !
+save @OUT/d14.md
+caret-at Outer fold
+key enter
+save @OUT/d15.md
+shot @SHOT/d99-light.png
+theme dark
+shot @SHOT/d99-dark.png
+caret-at First fold
+wait 400
+click-fold First fold
+caret-at Inner fold
+wait 400
+click-fold Inner fold
+shot @SHOT/d98-dark.png
+theme light

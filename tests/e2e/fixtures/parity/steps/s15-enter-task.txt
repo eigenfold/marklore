@@ -1,0 +1,4 @@
+caret-after 已完成的一项
+key enter
+type 新任务
+save @OUT/s15-enter-task.md

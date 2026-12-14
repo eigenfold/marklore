@@ -1,0 +1,3 @@
+# Must stay clean: other owners' fields, reads, comments, strings, method calls
+# of the same name, a closure binding after its closure, and test code.
+pub-fields:Editor 1

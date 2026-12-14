@@ -1,0 +1,4 @@
+caret-at ，则导数为
+key backspace
+key backspace
+save @OUT/s46-formula-back-twice.md

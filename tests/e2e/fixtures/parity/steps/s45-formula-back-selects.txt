@@ -1,0 +1,4 @@
+caret-at ，则导数为
+key backspace
+type 甲
+save @OUT/s45-formula-back-selects.md

@@ -1,0 +1,4 @@
+caret-at 第二项
+extend-at 第四条
+key backspace
+save @OUT/s26-select-across-delete.md

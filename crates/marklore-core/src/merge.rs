@@ -1,0 +1,679 @@
+//! Carrying an edit onto a block's own text (ARCHITECTURE.md L2), ported from the
+//! Electron editor (`src/rich/markdown.js`: `merge`, `splices`, `alignment`,
+//! `mapOffset`). The change between two writings of the block ("as read" and
+//! "as now") is put into the source where the two line up, so a touched block
+//! changes only at the edited spot; the result must read back as the edited
+//! block, else the caller writes the block from the tree.
+
+use std::ops::Range;
+
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+use crate::edit::{Step, block_at, block_at_mut};
+use crate::model::{Block, RawKind};
+use crate::write::{reads_as, write_block, write_with};
+
+/// Runs of equal text between `a` and `b` as `(a_from, a_to, b_from)`, by
+/// Myers' diff; `None` when they differ by more than `limit` edits.
+fn alignment<T: PartialEq>(a: &[T], b: &[T], limit: usize) -> Option<Vec<(usize, usize, usize)>> {
+    let n = a.len() as isize;
+    let m = b.len() as isize;
+    let off = limit as isize + 1;
+    let mut v = vec![0isize; 2 * limit + 3];
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let mut found: Option<isize> = None;
+    'outer: for d in 0..=limit as isize {
+        trace.push(v.clone());
+        let mut k = -d;
+        while k <= d {
+            let down = k == -d || (k != d && v[(off + k - 1) as usize] < v[(off + k + 1) as usize]);
+            let mut x = if down { v[(off + k + 1) as usize] } else { v[(off + k - 1) as usize] + 1 };
+            let mut y = x - k;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[(off + k) as usize] = x;
+            if x >= n && y >= m {
+                found = Some(d);
+                break 'outer;
+            }
+            k += 2;
+        }
+    }
+    let found = found?;
+    let mut runs = Vec::new();
+    let (mut x, mut y) = (n, m);
+    let mut d = found;
+    while d > 0 {
+        let prev = &trace[d as usize];
+        let k = x - y;
+        let down = k == -d || (k != d && prev[(off + k - 1) as usize] < prev[(off + k + 1) as usize]);
+        let pk = if down { k + 1 } else { k - 1 };
+        let px = prev[(off + pk) as usize];
+        let py = px - pk;
+        let sx = if down { px } else { px + 1 };
+        let sy = if down { py + 1 } else { py };
+        if x > sx {
+            runs.push((sx as usize, x as usize, sy as usize));
+        }
+        x = px;
+        y = py;
+        d -= 1;
+    }
+    if x > 0 {
+        runs.push((0, x as usize, 0));
+    }
+    runs.reverse();
+    Some(runs)
+}
+
+/// An offset in `a`, in `b`: only where a run of equal text holds it.
+fn map_offset(runs: &[(usize, usize, usize)], i: usize, start: bool) -> Option<usize> {
+    for &(af, at, bf) in runs {
+        if if start { af <= i && i < at } else { af < i && i <= at } {
+            return Some(bf + (i - af));
+        }
+    }
+    for &(af, at, bf) in runs {
+        if af <= i && i <= at {
+            return Some(bf + (i - af));
+        }
+    }
+    None
+}
+
+/// The source with the change from `before` to `after` carried over where
+/// they line up: the ways it can be done (none where they do not).
+pub fn splices(source: &str, before: &str, after: &str) -> Vec<String> {
+    if before == after {
+        return vec![source.to_string()];
+    }
+    if before == source {
+        return vec![after.to_string()];
+    }
+    let (src, bef, aft): (Vec<char>, Vec<char>, Vec<char>) =
+        (source.chars().collect(), before.chars().collect(), after.chars().collect());
+    let max = bef.len().min(aft.len());
+    let mut p = 0;
+    while p < max && bef[p] == aft[p] {
+        p += 1;
+    }
+    let mut s = 0;
+    while s < max - p && bef[bef.len() - 1 - s] == aft[aft.len() - 1 - s] {
+        s += 1;
+    }
+    let put = crate::match_crlf(source, &aft[p..aft.len() - s].iter().collect::<String>());
+    let text = |v: &[char]| v.iter().collect::<String>();
+    let edge = if bef.len() - s != p {
+        vec![]
+    } else if p == bef.len() {
+        vec![format!("{source}{put}")]
+    } else if p == 0 {
+        vec![format!("{put}{source}")]
+    } else {
+        vec![]
+    };
+    let Some(runs) = alignment(&bef, &src, 1500) else { return edge };
+    let (Some(mut from), Some(mut to)) = (map_offset(&runs, p, true), map_offset(&runs, bef.len() - s, false)) else {
+        return edge;
+    };
+    // Never split an existing `\r\n` pair when aligning LF writings onto CRLF source.
+    if from < to {
+        if from > 0 && src[from - 1] == '\r' && src[from] == '\n' {
+            from -= 1;
+        }
+    } else if from == to && from > 0 && src[from - 1] == '\r' && src.get(from) == Some(&'\n') {
+        from += 1;
+        to += 1;
+    }
+    let at = |a: usize, b: usize| format!("{}{}{}", text(&src[..a]), put, text(&src[b..]));
+    if from <= to {
+        return vec![at(from, to)];
+    }
+    if bef.len() - s == p { vec![at(from, from), at(to, to)] } else { vec![] }
+}
+
+/// Map a paragraph's detached tail back onto its source. Anchor at the end
+/// so a repeated phrase earlier in the paragraph cannot supply the tail.
+pub(crate) fn paragraph_suffix(source: &str, origin: &Block, tail: &Block) -> Option<String> {
+    let (Block::Paragraph(before), Block::Paragraph(after)) = (origin, tail) else { return None };
+    let mut flat = crate::edit::Flat::from_inlines(before);
+    let right = crate::edit::Flat::from_inlines(after);
+    let cut = flat.text.len().checked_sub(right.text.len())?;
+    if right.text.is_empty() || !flat.text.is_char_boundary(cut) || flat.split_off(cut) != right {
+        return None;
+    }
+    if cut == 0 {
+        return Some(source.to_owned());
+    }
+
+    let raw: Vec<_> = source.chars().collect();
+    let mut repaired = None;
+    for escape in [false, true] {
+        let before = write_with(origin, escape);
+        let after = write_with(tail, escape);
+        let kept = before.chars().rev().zip(after.chars().rev())
+            .take_while(|(a, b)| a == b).count();
+        if kept == 0 {
+            continue;
+        }
+        let before: Vec<_> = before.chars().collect();
+        let from = before.len() - kept;
+        let offsets = if before == raw {
+            [Some(from), None]
+        } else {
+            let Some(runs) = alignment(&before, &raw, 1500) else { continue };
+            [map_offset(&runs, from, true), map_offset(&runs, from, false)]
+        };
+        let added: String = after.chars().take(after.chars().count() - kept).collect();
+        for offset in offsets.into_iter().flatten() {
+            let byte = source.char_indices().nth(offset).map_or(source.len(), |(byte, _)| byte);
+            let candidate = format!("{added}{}", &source[byte..]);
+            if reads_as(&candidate, tail) {
+                return Some(candidate);
+            }
+            if repaired.is_none() {
+                repaired = reclose_split_delimiters(candidate, source, byte, &after, added.len())
+                    .filter(|candidate| reads_as(candidate, tail));
+            }
+        }
+    }
+    repaired
+}
+
+/// A split can introduce an opening delimiter in the writer's spelling.
+/// Use its matching closer for the split span and carry the rest from source.
+fn reclose_split_delimiters(
+    mut candidate: String, source: &str, source_cut: usize, written: &str, written_cut: usize,
+) -> Option<String> {
+    let original = split_delimiter_closers(source, source_cut);
+    let reopened = split_delimiter_closers(written, written_cut);
+    if original.is_empty() || original.len() != reopened.len() {
+        return None;
+    }
+    for ((old_tag, old), (new_tag, new)) in original.into_iter().zip(reopened).rev() {
+        if old_tag != new_tag {
+            return None;
+        }
+        let start = written_cut + (old.start - source_cut);
+        let end = written_cut + (old.end - source_cut);
+        candidate.replace_range(start..end, &written[new]);
+    }
+    Some(candidate)
+}
+
+fn split_delimiter_closers(text: &str, cut: usize) -> Vec<(TagEnd, Range<usize>)> {
+    let mut events = Parser::new_ext(text, crate::read::options()).into_offset_iter();
+    if !matches!(events.next(), Some((Event::Start(Tag::Paragraph), _))) {
+        return Vec::new();
+    }
+    let mut closers = Vec::new();
+    let mut content_end = 0;
+    for (event, range) in events {
+        match event {
+            Event::Start(_) => continue,
+            Event::End(TagEnd::Paragraph) => break,
+            Event::End(tag) if range.start < cut && cut <= content_end && content_end < range.end => {
+                let close = content_end..range.end;
+                if text[range.start..cut].starts_with(&text[close.clone()]) {
+                    closers.push((tag, close));
+                }
+            }
+            _ => {}
+        }
+        content_end = range.end;
+    }
+    closers
+}
+
+struct TableRun {
+    path: Vec<Step>,
+    len: usize,
+    anchor: TableAnchor,
+}
+
+#[derive(Clone, Copy)]
+enum TableAnchor {
+    AfterFence,
+    AfterTable,
+    BeforeSibling,
+}
+
+fn is_fence(block: &Block) -> bool {
+    matches!(block, Block::Raw { source, kind: RawKind::Code }
+        if crate::codeblock::fence_markup(source).is_some())
+}
+
+fn sibling_matches<T: PartialEq>(old: &[T], new: &[T]) -> Option<Vec<(usize, usize, usize)>> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b).count();
+    let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
+    let mut matches = vec![(0, prefix, 0)];
+    // A contiguous insertion or deletion needs no diff trace.
+    if prefix < old_end && prefix < new_end {
+        let old = &old[prefix..old_end];
+        let new = &new[prefix..new_end];
+        matches.extend(alignment(old, new, (old.len() + new.len()).min(1500))?
+            .into_iter().map(|(a, b, c)| (a + prefix, b + prefix, c + prefix)));
+    }
+    matches.push((old_end, old.len(), new_end));
+    Some(matches)
+}
+
+/// Find new tables between siblings that survived the edit, keeping existing
+/// tables in place. Descend into the changed containers between those matches.
+fn table_runs(origin: &Block, node: &Block, path: &mut Vec<Step>, runs: &mut Vec<TableRun>) -> bool {
+    fn in_children(
+        old: &[Block], new: &[Block], path: &mut Vec<Step>, runs: &mut Vec<TableRun>,
+        step: impl Fn(usize) -> Step,
+    ) -> bool {
+        let Some(matches) = sibling_matches(old, new) else {
+            return false;
+        };
+        let mut has_table_after_fence = new.windows(2)
+            .any(|pair| is_fence(&pair[0]) && raw_table(&pair[1]).is_some());
+        let (mut i, mut j) = (0, 0);
+        for (start, end, next) in matches {
+            let mut old_siblings = old[i..start].iter().filter(|block| raw_table(block).is_none());
+            while j < next {
+                let len = new[j..next].iter().take_while(|block| raw_table(block).is_some()).count();
+                if len > 0 {
+                    let previous = j.checked_sub(1).and_then(|p| new.get(p));
+                    let anchor = if previous.is_some_and(is_fence) {
+                        Some(TableAnchor::AfterFence)
+                    } else if previous.and_then(raw_table).is_some() {
+                        Some(TableAnchor::AfterTable)
+                    } else if j + len < new.len() {
+                        Some(TableAnchor::BeforeSibling)
+                    } else {
+                        None
+                    };
+                    if let Some(anchor) = anchor {
+                        path.push(step(j));
+                        runs.push(TableRun { path: path.clone(), len, anchor });
+                        path.pop();
+                    }
+                    j += len;
+                } else {
+                    if let Some(old) = old_siblings.next() {
+                        path.push(step(j));
+                        has_table_after_fence |= table_runs(old, &new[j], path, runs);
+                        path.pop();
+                    }
+                    j += 1;
+                }
+            }
+            i = end;
+            j = next + end - start;
+        }
+        has_table_after_fence
+    }
+
+    match (origin, node) {
+        (Block::List { items: old, .. }, Block::List { items: new, .. }) => {
+            let mut has_table_after_fence = false;
+            for (i, (old, new)) in old.iter().zip(new).enumerate() {
+                has_table_after_fence |= in_children(&old.blocks, &new.blocks, path, runs, |child| Step::List(i, child));
+            }
+            has_table_after_fence
+        }
+        (Block::Quote(old), Block::Quote(new)) => in_children(old, new, path, runs, Step::Quote),
+        _ => false,
+    }
+}
+
+fn remove_run(block: &mut Block, run: &TableRun) -> Option<Vec<Block>> {
+    let (&step, parent) = run.path.split_last()?;
+    let (children, i) = match (block_at_mut(block, parent)?, step) {
+        (Block::List { items, .. }, Step::List(item, i)) => (&mut items.get_mut(item)?.blocks, i),
+        (Block::Quote(children), Step::Quote(i)) => (children, i),
+        _ => return None,
+    };
+    let end = i + run.len;
+    (end <= children.len()).then(|| children.drain(i..end).collect())
+}
+
+type OffsetEvent<'a> = (Event<'a>, Range<usize>);
+
+/// Finds a sibling's event and source range. Tight list
+/// items emit their paragraph's inline events directly under the item.
+fn sibling_event<'s>(source: &'s str, path: &[Step]) -> Option<OffsetEvent<'s>> {
+    fn child<'a, 's>(mut events: &'a [OffsetEvent<'s>], index: usize, item: bool) -> Option<&'a [OffsetEvent<'s>]> {
+        let mut count = 0;
+        let mut inlines = false;
+        while let Some((event, _)) = events.first() {
+            if matches!(event, Event::End(_)) {
+                return None;
+            }
+            let inline = item && !matches!(event, Event::Start(
+                Tag::Paragraph | Tag::Heading { .. } | Tag::BlockQuote(_) | Tag::CodeBlock(_)
+                | Tag::HtmlBlock | Tag::List(_) | Tag::Table(_) | Tag::FootnoteDefinition(_)
+                | Tag::MetadataBlock(_) | Tag::DefinitionList
+            ) | Event::Rule);
+            if !matches!(event, Event::TaskListMarker(_)) && (!inline || !inlines) {
+                if count == index {
+                    return Some(events);
+                }
+                count += 1;
+                inlines = inline;
+            }
+            let mut depth = 0;
+            loop {
+                let ((event, _), rest) = events.split_first()?;
+                events = rest;
+                match event {
+                    Event::Start(_) => depth += 1,
+                    Event::End(_) => depth -= 1,
+                    _ => {}
+                }
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        None
+    }
+    let events: Vec<_> = Parser::new_ext(source, crate::read::options()).into_offset_iter().collect();
+    let mut at = events.as_slice();
+    for step in path {
+        at = match (step, at.split_first()?) {
+            (Step::List(item, i), ((Event::Start(Tag::List(_)), _), rest)) => {
+                let ((Event::Start(Tag::Item), _), blocks) = child(rest, *item, false)?.split_first()? else { return None };
+                child(blocks, *i, true)?
+            }
+            (Step::Quote(i), ((Event::Start(Tag::BlockQuote(_)), _), rest)) => child(rest, *i, false)?,
+            _ => return None,
+        };
+    }
+    at.first().cloned()
+}
+
+pub(crate) fn sibling_fence_range(source: &str, path: &[Step]) -> Option<Range<usize>> {
+    let (event, range) = sibling_event(source, path)?;
+    matches!(event, Event::Start(Tag::CodeBlock(_))).then(|| range.start..range.start + 1)
+}
+
+fn raw_table(block: &Block) -> Option<&str> {
+    match block {
+        Block::Raw { source, kind: RawKind::Table } => Some(source),
+        _ => None,
+    }
+}
+
+fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]) -> Option<String> {
+    let (&step, parent) = run.path.split_last()?;
+    let (offset, prefix_line, ending, leading_blank) = if matches!(run.anchor, TableAnchor::BeforeSibling) {
+        let start = sibling_event(source, &run.path)?.1.start;
+        let (prev_line, _) = source[..start].rsplit_once('\n')?;
+        let offset = prev_line.len() - usize::from(prev_line.ends_with('\r'));
+        let leading_blank = !source[..offset].rsplit('\n').next()?.trim_matches([' ', '\t', '>']).is_empty();
+        (offset, &source[prev_line.len() + 1..start], &source[offset..prev_line.len() + 1], leading_blank)
+    } else {
+        let prev = match step {
+            Step::List(item, i) => Step::List(item, i.checked_sub(1)?),
+            Step::Quote(i) => Step::Quote(i.checked_sub(1)?),
+            _ => return None,
+        };
+        let prev_path = [&run.path[..parent.len()], &[prev]].concat();
+        let (event, range) = sibling_event(source, &prev_path)?;
+        match (run.anchor, event) {
+            (TableAnchor::AfterFence, Event::Start(Tag::CodeBlock(_))) => {
+                let Block::Raw { source: code, kind: RawKind::Code } = block_at(node, &prev_path)? else { return None };
+                let quote_depth = prev_path.iter().filter(|step| matches!(step, Step::Quote(_))).count();
+                let fence = crate::codeblock::fence_source(source, &(range.start..range.start + 1), code, quote_depth)?;
+                let (line, ending) = fence.closer?;
+                (fence.start + fence.before_closer.len() + line.len(), line, ending, false)
+            }
+            (TableAnchor::AfterTable, Event::Start(Tag::Table(_))) => {
+                let line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                let offset = range.start + source[range.clone()].trim_end_matches(['\r', '\n']).len();
+                (offset, &source[line_start..range.start], crate::codeblock::line_ending(&source[offset..]), true)
+            }
+            _ => return None,
+        }
+    };
+    let eol = if !ending.is_empty() {
+        ending
+    } else if raw_table(tables.first()?)?.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let prefix = &prefix_line[..prefix_line.len() - prefix_line.trim_start_matches([' ', '\t', '>']).len()];
+    let blank = format!("{eol}{}", prefix.trim_end_matches([' ', '\t']));
+    let mut inserted = String::new();
+    let mut expected = Vec::with_capacity(tables.len());
+    for (i, table) in tables.iter().enumerate() {
+        let table = raw_table(table)?;
+        expected.push(crate::table::Table::parse(table)?);
+        if i > 0 || leading_blank {
+            inserted.push_str(&blank);
+        }
+        for row in table.lines() {
+            inserted.push_str(eol);
+            inserted.push_str(prefix);
+            inserted.push_str(row);
+        }
+    }
+
+    let parsed = crate::read::parse_blocks(source);
+    let [original] = parsed.as_slice() else { return None };
+    let suffixes = if matches!(run.anchor, TableAnchor::BeforeSibling) {
+        [blank.as_str(), ""]
+    } else {
+        ["", blank.as_str()]
+    };
+    for suffix in suffixes {
+        let candidate = format!("{}{inserted}{suffix}{}", &source[..offset], &source[offset..]);
+        if let [back] = crate::read::parse_blocks(&candidate).as_mut_slice()
+            && let Some(added) = remove_run(back, run)
+            && added.iter().zip(&expected).all(|(block, table)| {
+                raw_table(block).and_then(crate::table::Table::parse).as_ref() == Some(table)
+            })
+        {
+            // Blanks between blocks can make an enclosing list loose.
+            for depth in 0..=parent.len() {
+                let ancestor = &parent[..depth];
+                if let (Some(Block::List { tight: was, .. }), Some(Block::List { tight: now, .. })) =
+                    (block_at(original, ancestor), block_at_mut(back, ancestor))
+                {
+                    *now = *was;
+                }
+            }
+            if *back == *original {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Strips new table runs once, then replays them in source order. The same
+/// paths locate each run on replay because its preceding runs are back in place.
+fn merge_table_after_code(source: &str, origin: &Block, node: &Block) -> Option<String> {
+    let mut runs = Vec::new();
+    if !table_runs(origin, node, &mut Vec::new(), &mut runs) || runs.is_empty() {
+        return None;
+    }
+    let mut before = node.clone();
+    let mut tables = Vec::with_capacity(runs.len());
+    for run in runs.iter().rev() {
+        tables.push(remove_run(&mut before, run)?);
+    }
+    let mut source = if &before == origin {
+        source.to_owned()
+    } else {
+        merge_regular(source, origin, &before, true)?
+    };
+    for (run, tables) in runs.iter().zip(tables.iter().rev()) {
+        source = splice_table_run(&source, node, run, tables)?;
+    }
+    let back = crate::read::parse_blocks(&source);
+    matches!(back.as_slice(), [block] if same_table_edit(node, block)).then_some(source)
+}
+
+/// Compare the intended tree to the parsed result. The parser includes the
+/// enclosing list's indentation in table source and can make a list loose.
+pub(crate) fn same_table_edit(expected: &Block, parsed: &Block) -> bool {
+    same_table_edit_with(expected, parsed, &|a, b| {
+        crate::table::Table::parse(a).is_some_and(|table| crate::table::reads_as(b, &table))
+    })
+}
+
+/// Let document-level checks compare the live cell trees as well as the blocks.
+pub(crate) fn same_table_edit_with(
+    expected: &Block, parsed: &Block, same_table: &impl Fn(&str, &str) -> bool,
+) -> bool {
+    let same_children = |expected: &[Block], parsed: &[Block]| {
+        expected.len() == parsed.len()
+            && expected.iter().zip(parsed).all(|(a, b)| same_table_edit_with(a, b, same_table))
+    };
+    match (expected, parsed) {
+        (Block::List { start, marker, items, .. }, Block::List { start: n, marker: m, items: other, .. }) => {
+            start == n && marker == m && items.len() == other.len()
+                && items.iter().zip(other).all(|(a, b)| a.task == b.task && same_children(&a.blocks, &b.blocks))
+        }
+        (Block::Quote(a), Block::Quote(b)) => same_children(a, b),
+        (Block::Details { fold: a, children }, Block::Details { fold: b, children: other }) => {
+            a == b && same_children(children, other)
+        }
+        (Block::Columns(a), Block::Columns(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.width == b.width && same_children(&a.blocks, &b.blocks))
+        }
+        _ => match (raw_table(expected), raw_table(parsed)) {
+            (Some(a), Some(b)) => same_table(a, b),
+            _ => expected == parsed,
+        },
+    }
+}
+
+/// Whether this block is a table or contains one in a nested block.
+pub fn contains_table(block: &Block) -> bool {
+    match block {
+        Block::List { items, .. } => items.iter().flat_map(|item| &item.blocks).any(contains_table),
+        Block::Quote(children) | Block::Details { children, .. } => children.iter().any(contains_table),
+        Block::Columns(cols) => cols.iter().flat_map(|col| &col.blocks).any(contains_table),
+        _ => raw_table(block).is_some(),
+    }
+}
+
+/// A table can be inserted in one gap between surviving siblings while a
+/// different table is deleted in another. Compare the source slots in each
+/// gap separately. A table still occupying the same slot can have cell edits.
+fn has_inserted_table(origin: &Block, node: &Block) -> bool {
+    fn changed<T: PartialEq>(
+        old: &[T],
+        new: &[T],
+        inserted: impl Fn(Option<&T>, &T) -> bool,
+    ) -> bool {
+        let Some(matches) = sibling_matches(old, new) else {
+            return new.iter().any(|node| inserted(None, node));
+        };
+        let (mut i, mut j) = (0, 0);
+        for (start, end, next) in matches {
+            let old_gap = &old[i..start];
+            if new[j..next].iter().enumerate().any(|(k, node)| inserted(old_gap.get(k), node)) {
+                return true;
+            }
+            i = end;
+            j = next + end - start;
+        }
+        false
+    }
+
+    fn children(old: &[Block], new: &[Block]) -> bool {
+        changed(old, new, |old, node| match old {
+            Some(old) => has_inserted_table(old, node),
+            None => contains_table(node),
+        })
+    }
+
+    match (origin, node) {
+        (Block::List { items: old, .. }, Block::List { items: new, .. }) => changed(old, new, |old, node| {
+            children(old.map(|item| item.blocks.as_slice()).unwrap_or_default(), &node.blocks)
+        }),
+        (Block::Quote(old), Block::Quote(new))
+        | (Block::Details { children: old, .. }, Block::Details { children: new, .. }) => children(old, new),
+        (Block::Columns(old), Block::Columns(new)) => changed(old, new, |old, node| {
+            children(old.map(|col| col.blocks.as_slice()).unwrap_or_default(), &node.blocks)
+        }),
+        (_, Block::Raw { kind: RawKind::Table, .. }) => raw_table(origin).is_none(),
+        _ => contains_table(node),
+    }
+}
+
+/// When a table insertion needs the writer, accept its output only if the
+/// edited tree round-trips and the original lines survive byte for byte.
+/// The slot can end mid-line (its final line ending belongs to the gap).
+fn checked_table_rewrite(source: &str, node: &Block, written: String, inserting_table: bool) -> Option<String> {
+    if !inserting_table {
+        return Some(written);
+    }
+    let parsed = crate::read::parse_blocks(&written);
+    let mut lines = written.split_inclusive('\n');
+    (matches!(parsed.as_slice(), [back] if same_table_edit(node, back))
+        && source.split_inclusive('\n').all(|line| {
+            lines.any(|candidate| line == candidate
+                || (!line.ends_with('\n') && crate::strip_eol(candidate) == line))
+        }))
+        .then_some(written)
+}
+
+/// The edited block's text: its own source with only the edit carried over
+/// when that reads back as the block, or the block written from the tree.
+/// Unsafe table rewrites keep the saved source for the insertion preflight.
+pub fn merge(source: &str, origin: &Block, node: &Block) -> String {
+    if let Block::Raw { kind: crate::model::RawKind::IndexRun, source } = node {
+        return source.clone();
+    }
+    if let (Block::MathDisplay { .. }, Block::MathDisplay { tex }) = (origin, node) {
+        return crate::mathblock::merge_math(source, tex);
+    }
+    let inserting_table = contains_table(node) && has_inserted_table(origin, node);
+    if inserting_table && let Some(merged) = merge_table_after_code(source, origin, node) {
+        return merged;
+    }
+    merge_regular(source, origin, node, inserting_table).unwrap_or_else(|| source.to_owned())
+}
+
+fn merge_regular(source: &str, origin: &Block, node: &Block, inserting_table: bool) -> Option<String> {
+    if let (Block::Quote(orig), Block::Quote(now)) = (origin, node) {
+        let written = crate::quote::merge_quote(source, orig, now);
+        return checked_table_rewrite(source, node, written, inserting_table);
+    }
+    if let (Block::Columns(orig), Block::Columns(now)) = (origin, node) {
+        let written = crate::columns::merge_columns(source, orig, now);
+        return checked_table_rewrite(source, node, written, inserting_table);
+    }
+    for plain in splices(source, &write_with(origin, false), &write_with(node, false)) {
+        if reads_as(&plain, node) {
+            return Some(plain);
+        }
+    }
+    let after = write_block(node);
+    for merged in splices(source, &write_block(origin), &after) {
+        if reads_as(&merged, node) {
+            return Some(merged);
+        }
+    }
+    checked_table_rewrite(source, node, crate::match_crlf(source, &after), inserting_table)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splices_carry_an_edit_into_differently_written_source() {
+        // Source writes emphasis with underscores; the writer uses stars.
+        let out = splices("a _b_ c", "a *b* c", "a *b* cd");
+        assert_eq!(out, vec!["a _b_ cd".to_string()]);
+    }
+
+    #[test]
+    fn identical_writings_keep_the_source() {
+        assert_eq!(splices("x  y", "x y", "x y"), vec!["x  y".to_string()]);
+    }
+}

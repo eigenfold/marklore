@@ -1,0 +1,3 @@
+dblclick-formula 设
+type 甲
+save @OUT/s54-formula-dblclick-selects.md

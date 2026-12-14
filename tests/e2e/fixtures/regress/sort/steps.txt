@@ -1,0 +1,46 @@
+tables
+shot @SHOT/s00-light-auto.png
+click-sort 0 1
+tables
+shot @SHOT/s01-sorted-asc.png
+save @OUT/t01.md
+click-sort 0 1
+tables
+shot @SHOT/s02-sorted-desc.png
+save @OUT/t02.md
+right-click-table 0 1 0
+menu 删除这一行
+tables
+save @OUT/t03.md
+caret-at item 10
+wait 800
+tables
+click-sort 1 0
+tables
+shot @SHOT/s04-mixed-asc.png
+click-cell 1 6 0 12
+state
+key down
+state
+type Y
+tables
+save @OUT/t04.md
+key ctrl-z
+save @OUT/t05.md
+key ctrl-z
+tables
+save @OUT/t06.md
+caret-at 上海
+wait 800
+tables
+click-sort 1 0
+tables
+shot @SHOT/s07-chinese-asc.png
+save @OUT/t07.md
+click-sort 1 1
+tables
+click-cell 1 5 1 271
+key tab
+state
+type 柏林
+save @OUT/t08.md

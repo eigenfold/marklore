@@ -1,0 +1,5 @@
+caret-after 第三步
+key enter
+type 新
+key ctrl-z
+save @OUT/s40-undo-enter-typing.md

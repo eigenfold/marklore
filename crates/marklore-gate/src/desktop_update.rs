@@ -1,0 +1,929 @@
+//! Updates from Marklore's GitHub releases (T15), as Electron's
+//! `desktop/updater.mjs` does them for its zip copy: the public releases API
+//! is asked without credentials, the program in a newer release is
+//! downloaded and checked against the release's SHA256SUMS file, and put in
+//! place of this one (`marklore_core::selfupdate`), so the program path, the
+//! file association and the startup entry stay the same. The gate is one
+//! file, so its asset is the program itself. Network through WinHTTP, on the
+//! background executor, with timeouts.
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use marklore_core::i18n::{t, tf};
+
+const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const FEED: &str = "https://api.github.com/repos/eigenfold/marklore/releases?per_page=50";
+const RELEASES_PAGE: &str = "https://github.com/eigenfold/marklore/releases";
+/// A local test feed instead of GitHub (Electron's `FOLIO_UPDATE_FEED`).
+const FEED_ENV: &str = "MARKLORE_UPDATE_FEED";
+/// The script a scripted run restarts into; without it a scripted run does
+/// not restart (it would open a shown window).
+pub(crate) const RESTART_SCRIPT_ENV: &str = "MARKLORE_RESTART_SCRIPT";
+const STAGING: &str = "marklore-gate-update";
+/// Electron checks 5 s after the start.
+pub(crate) const CHECK_DELAY_MS: u64 = 5000;
+/// How often the download's progress is shown.
+pub(crate) const PROGRESS_MS: u64 = 250;
+pub(crate) const READ_ONLY_DIR_ERROR: &str = "程序所在文件夹不可写入，请从发布页下载"; // i18n-key
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PrepareError {
+    ReadOnlyDir(String),
+    Other(String),
+}
+
+impl PrepareError {
+    pub(crate) fn is_read_only_dir(&self) -> bool {
+        matches!(self, Self::ReadOnlyDir(_))
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::ReadOnlyDir(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateAction {
+    Check,
+    Download,
+    OpenPage,
+    Restart,
+}
+
+pub(crate) fn can_replace_in_place(exe: &Path) -> bool {
+    exe.parent().is_some_and(marklore_core::selfupdate::dir_writable)
+}
+
+use marklore_core::selfupdate::release_assets;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Asset {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Release {
+    pub version: String,
+    pub page: String,
+    pub program: Option<Asset>,
+    pub sums: Option<Asset>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct UpdateStatus {
+    /// This copy updates itself: Windows, and scripted runs only with a test feed.
+    pub available: bool,
+    pub checking: bool,
+    /// Download progress in percent.
+    pub downloading: Option<u8>,
+    /// The latest release the last check found.
+    pub release: Option<Release>,
+    /// The install folder is read-only: offer the release page instead of downloading.
+    pub page_only: bool,
+    /// The version put in place, running after a restart.
+    pub ready: Option<String>,
+    pub error: Option<String>,
+    checked: bool,
+}
+
+impl UpdateStatus {
+    pub(crate) fn new(scripted: bool) -> Self {
+        let available = cfg!(windows) && !cfg!(test) && (!scripted || std::env::var_os(FEED_ENV).is_some());
+        Self { available, ..Self::default() }
+    }
+
+    /// The release to update to: newer than this copy, carrying both program and sums.
+    pub(crate) fn offer(&self) -> Option<&Release> {
+        self.release
+            .as_ref()
+            .filter(|r| r.program.is_some() && r.sums.is_some() && newer(&r.version, CURRENT))
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.checking || self.downloading.is_some()
+    }
+
+    pub(crate) fn set_release(&mut self, release: Option<Release>, writable: bool) {
+        self.checked = true;
+        self.page_only = !writable;
+        self.release = release;
+    }
+
+    #[cfg(any(test, feature = "shot"))]
+    pub(crate) fn set_fake_release(&mut self, version: Option<&str>, writable: bool) {
+        match version.map(str::trim).filter(|v| !v.is_empty() && *v != "none") {
+            Some(raw) => {
+                let ver = raw.strip_prefix('v').unwrap_or(raw);
+                let assets = release_assets(ver);
+                self.available = true;
+                self.set_release(
+                    Some(Release {
+                        version: ver.to_string(),
+                        page: format!("{RELEASES_PAGE}/tag/v{ver}"),
+                        program: Some(Asset {
+                            name: assets.program,
+                            url: format!("https://example.invalid/{ver}"),
+                        }),
+                        sums: Some(Asset {
+                            name: assets.sums,
+                            url: format!("https://example.invalid/{ver}/sums"),
+                        }),
+                    }),
+                    writable,
+                );
+            }
+            None => self.set_release(None, writable),
+        }
+    }
+
+    pub(crate) fn action(&self) -> UpdateAction {
+        if self.ready.is_some() {
+            UpdateAction::Restart
+        } else if self.offer().is_some() {
+            if self.page_only {
+                UpdateAction::OpenPage
+            } else {
+                UpdateAction::Download
+            }
+        } else {
+            UpdateAction::Check
+        }
+    }
+
+    /// Electron's `#update-status` line (shown in the row's info tooltip).
+    pub(crate) fn note(&self) -> String {
+        if let Some(progress) = self.downloading {
+            let latest = self.release.as_ref().map_or("", |r| r.version.as_str());
+            tf!("正在下载 v{latest}… {progress}%", latest => latest, progress => progress)
+        } else if self.checking {
+            t("正在检查…").into()
+        } else if let Some(error) = &self.error {
+            format!("v{CURRENT} · {error}")
+        } else if let Some(ready) = &self.ready {
+            tf!("v{CURRENT}，v{ready} 已下载；重新启动后生效", CURRENT => CURRENT, ready => ready)
+        } else if let Some(offer) = self.offer() {
+            if self.page_only {
+                tf!(
+                    "v{CURRENT}，有新版本 v{latest}，请从发布页下载",
+                    CURRENT => CURRENT,
+                    latest => offer.version,
+                )
+            } else {
+                tf!(
+                    "v{CURRENT}，有新版本 v{latest}；更新后自动重新打开",
+                    CURRENT => CURRENT,
+                    latest => offer.version,
+                )
+            }
+        } else if self.checked || self.release.is_some() {
+            tf!("v{CURRENT}，已是最新版本", CURRENT => CURRENT)
+        } else {
+            format!("v{CURRENT}")
+        }
+    }
+
+    pub(crate) fn action_label(&self) -> String {
+        match self.action() {
+            UpdateAction::Restart => t("立即重启").into(),
+            UpdateAction::OpenPage => t("前往下载").into(),
+            UpdateAction::Download => tf!("更新到 v{}", self.offer().map_or("", |r| r.version.as_str())),
+            UpdateAction::Check => t("检查更新").into(),
+        }
+    }
+
+    pub(crate) fn page(&self) -> &str {
+        let allow_http = custom_feed().is_some();
+        self.offer()
+            .or(self.release.as_ref())
+            .map(|r| r.page.as_str().trim())
+            .filter(|p| allowed_url(p, allow_http))
+            .unwrap_or(RELEASES_PAGE)
+    }
+
+    /// One line for the log and the script runner.
+    pub(crate) fn summary(&self) -> String {
+        format!(
+            "available={} checking={} latest={} offer={} page_only={} downloading={:?} ready={:?} error={:?} page={}",
+            self.available,
+            self.checking,
+            self.release.as_ref().map_or("-", |r| r.version.as_str()),
+            self.offer().is_some(),
+            self.page_only,
+            self.downloading,
+            self.ready,
+            self.error,
+            self.page(),
+        )
+    }
+}
+
+fn custom_feed() -> Option<String> {
+    std::env::var(FEED_ENV).ok().filter(|f| !f.trim().is_empty())
+}
+
+fn allowed_url(url: &str, allow_http: bool) -> bool {
+    !url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        && matches!(
+            marklore_core::http::split_url(url),
+            Some((secure, _, _, _)) if secure || allow_http
+        )
+}
+
+fn staging(exe: &Path) -> PathBuf {
+    exe.with_file_name(STAGING)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreIdent {
+    Num(u64),
+    Alpha(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => a.cmp(b),
+            (Self::Num(_), Self::Alpha(_)) => std::cmp::Ordering::Less,
+            (Self::Alpha(_), Self::Num(_)) => std::cmp::Ordering::Greater,
+            (Self::Alpha(a), Self::Alpha(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SemVer {
+    core: [u64; 3],
+    pre: Option<Vec<PreIdent>>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.core.cmp(&other.core).then_with(|| match (&self.pre, &other.pre) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(a), Some(b)) => a.cmp(b),
+        })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn is_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-'
+}
+
+fn parse_semver(raw: &str) -> Option<SemVer> {
+    let without_v = raw.strip_prefix('v').unwrap_or(raw);
+    let (without_build, build) = match without_v.split_once('+') {
+        Some((head, build)) => (head, Some(build)),
+        None => (without_v, None),
+    };
+    if let Some(meta) = build
+        && (meta.is_empty()
+            || meta.split('.').any(|id| id.is_empty() || !id.bytes().all(is_ident_char)))
+    {
+        return None;
+    }
+    let (core_str, pre_str) = match without_build.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (without_build, None),
+    };
+    let mut nums = core_str.split('.');
+    let major = nums.next().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()?;
+    let minor = nums.next().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()?;
+    let patch = nums.next().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()?;
+    if nums.next().is_some() {
+        return None;
+    }
+    let pre = match pre_str {
+        Some(raw_pre) => {
+            if raw_pre.is_empty() {
+                return None;
+            }
+            let mut idents = Vec::new();
+            for id in raw_pre.split('.') {
+                if id.is_empty() || !id.bytes().all(is_ident_char) {
+                    return None;
+                }
+                if id.bytes().all(|b| b.is_ascii_digit()) {
+                    idents.push(PreIdent::Num(id.parse().ok()?));
+                } else {
+                    idents.push(PreIdent::Alpha(id.to_string()));
+                }
+            }
+            Some(idents)
+        }
+        None => None,
+    };
+    Some(SemVer { core: [major, minor, patch], pre })
+}
+
+/// Whether release version `a` is later than `b` ("v0.3.0" > "0.2.9", SemVer 2.0.0 pre-releases).
+fn newer(a: &str, b: &str) -> bool {
+    matches!((parse_semver(a), parse_semver(b)), (Some(va), Some(vb)) if va > vb)
+}
+
+/// Picks the newest non-draft release carrying the native program and sums
+/// assets and not older than `current` from GitHub's `/releases?per_page=50`.
+#[cfg(test)]
+fn parse_releases(json: &str, current: &str) -> Result<Option<Release>, String> {
+    parse_releases_with(json, current, false)
+}
+
+fn parse_releases_with(json: &str, current: &str, allow_http: bool) -> Result<Option<Release>, String> {
+    let invalid = || t("无效更新信息").to_string();
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|_| invalid())?;
+    let items = value.as_array().ok_or_else(invalid)?;
+    let current_ver = parse_semver(current);
+    let mut best: Option<(SemVer, Release)> = None;
+    for item in items {
+        let obj = item.as_object().ok_or_else(invalid)?;
+        if obj.get("draft").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let Some(raw_tag) = obj.get("tag_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(ver) = parse_semver(raw_tag) else {
+            continue;
+        };
+        let is_prerelease =
+            obj.get("prerelease").and_then(|v| v.as_bool()) == Some(true) || ver.pre.is_some();
+        if current_ver.as_ref().is_some_and(|c| c.pre.is_none()) && is_prerelease {
+            continue;
+        }
+        if current_ver.as_ref().is_some_and(|c| ver < *c) {
+            continue;
+        }
+        let version = raw_tag.strip_prefix('v').unwrap_or(raw_tag);
+        let assets = release_assets(version);
+        let find = |name: &str| {
+            obj.get("assets")?.as_array()?.iter().find(|a| a["name"].as_str() == Some(name)).and_then(|a| {
+                let url = a["browser_download_url"].as_str()?.trim();
+                allowed_url(url, allow_http).then(|| Asset { url: url.to_string(), name: name.to_string() })
+            })
+        };
+        let Some(program) = find(&assets.program) else {
+            continue;
+        };
+        let Some(sums) = find(&assets.sums) else {
+            continue;
+        };
+        let page = obj
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| allowed_url(s, allow_http))
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{RELEASES_PAGE}/tag/{raw_tag}"));
+        let release = Release {
+            version: version.to_string(),
+            page,
+            program: Some(program),
+            sums: Some(sums),
+        };
+        if best.as_ref().is_none_or(|(b, _)| ver > *b) {
+            best = Some((ver, release));
+        }
+    }
+    Ok(best.map(|(_, r)| r))
+}
+
+/// `<sha256>  <name>` lines, as sha256sum writes them.
+fn parse_sums(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .filter_map(|line| {
+            let (sum, rest) = line.split_once(char::is_whitespace)?;
+            let name = rest.trim_start().trim_start_matches('*').trim_end();
+            let ok = sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()) && !name.is_empty();
+            ok.then(|| (name.to_string(), sum.to_ascii_lowercase()))
+        })
+        .collect()
+}
+
+/// `http(s)://host[:port]/path` as (secure, host, port, path).
+#[cfg(test)]
+fn split_url(url: &str) -> Option<(bool, &str, u16, &str)> {
+    marklore_core::http::split_url(url)
+}
+
+/// Asks the feed for the latest release (background executor).
+pub(crate) fn fetch_release() -> Result<Option<Release>, String> {
+    let custom = custom_feed();
+    let url = custom.as_deref().unwrap_or(FEED);
+    let mut text = String::new();
+    http::get(url)?.read_to_string(&mut text).map_err(|e| e.to_string())?;
+    parse_releases_with(&text, CURRENT, custom.is_some())
+}
+
+/// Downloads the release's program, checks it against the release's sums
+/// and puts it in place of `exe` (background executor). Any mismatch or
+/// missing sum stops before anything is written.
+pub(crate) fn prepare(release: &Release, exe: &Path, progress: &AtomicU8) -> Result<(), PrepareError> {
+    let missing = |name: String| PrepareError::Other(tf!("发布中缺少 {name}", name => name));
+    let assets = release_assets(&release.version);
+    let program = release.program.as_ref().ok_or_else(|| missing(assets.program))?;
+    let sums = release.sums.as_ref().ok_or_else(|| missing(assets.sums))?;
+    if !can_replace_in_place(exe) {
+        return Err(PrepareError::ReadOnlyDir(t(READ_ONLY_DIR_ERROR).into()));
+    }
+    let mut text = String::new();
+    http::get(&sums.url)
+        .map_err(PrepareError::Other)?
+        .read_to_string(&mut text)
+        .map_err(|e| PrepareError::Other(e.to_string()))?;
+    let expected = parse_sums(&text)
+        .remove(&program.name)
+        .ok_or_else(|| PrepareError::Other(tf!("校验文件中没有 {}", program.name)))?;
+    let mut body = http::get(&program.url).map_err(PrepareError::Other)?;
+    let total = body.length.filter(|&n| n > 0);
+    let mut bytes = Vec::with_capacity(total.unwrap_or(0).min(1 << 29) as usize);
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        let n = body.read(&mut buf).map_err(|e| PrepareError::Other(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if let Some(total) = total {
+            progress.store((bytes.len() as u64 * 100 / total).min(99) as u8, Ordering::Relaxed);
+        }
+    }
+    if marklore_core::backups::sha256_hex(&bytes) != expected {
+        return Err(PrepareError::Other(t("下载的文件校验不符，已放弃更新").into()));
+    }
+    marklore_core::selfupdate::install(&staging(exe), exe, &bytes, &release.version)
+        .map_err(|e| PrepareError::Other(tf!("程序所在文件夹不可写入，请从发布页下载（{e}）", e => e)))
+}
+
+/// After a start: whether the last update landed, as Electron reports it.
+pub(crate) fn settle(exe: &Path) -> Option<String> {
+    let settled = marklore_core::selfupdate::settle(&staging(exe), exe)?;
+    Some(if settled.updated {
+        tf!("已更新到 v{}", settled.version)
+    } else {
+        tf!("未能更新到 v{}；可从发布页下载安装", settled.version)
+    })
+}
+
+mod http {
+    use marklore_core::http::{self, HttpError, HttpResponse};
+    use marklore_core::i18n::{t, tf};
+
+    pub(super) fn get(url: &str) -> Result<HttpResponse, String> {
+        let agent = format!("Marklore/{}", super::CURRENT);
+        http::get(url, &agent, Some("Accept: application/vnd.github+json\r\n")).map_err(|err| match err {
+            HttpError::InvalidUrl => t("无效更新信息").into(),
+            HttpError::Status(status) => tf!("更新服务器返回 {status}", status => status),
+            HttpError::Offline(code) | HttpError::Io(code) => tf!("无法连接更新服务器（{code}）", code => code),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare_as_electron_does() {
+        assert!(newer("v0.3.0", "0.2.9"));
+        assert!(newer("1.0.0", "0.99.99"));
+        assert!(newer("0.0.10", "0.0.9"));
+        assert!(!newer("0.2.9", "v0.3.0"));
+        assert!(!newer("0.3.0", "0.3.0"));
+        assert!(!newer("0.3.0-beta", "0.3.0"));
+        assert!(newer("0.3.1+build", "0.3.0"));
+    }
+
+    #[test]
+    fn versions_compare_prereleases_as_semver() {
+        assert!(newer("0.7.0-preview.2", "0.7.0-preview.1"));
+        assert!(newer("0.7.0", "0.7.0-preview.9"));
+        assert!(newer("0.7.1-preview.1", "0.7.0"));
+        assert!(newer("0.7.0-preview.10", "0.7.0-preview.9"));
+        assert!(!newer("0.7.0-preview.9", "0.7.0"));
+        assert!(newer("0.7.0-rc.1", "0.7.0-preview.9"));
+        assert!(newer("0.7.0-preview.1", "0.7.0-preview"));
+        assert!(newer("0.7.0-alpha", "0.7.0-1"));
+        assert!(!newer("0.7.0-preview.1", "0.7.0-preview.1"));
+        assert!(!newer("0.7.0-preview.1+build", "0.7.0-preview.1"));
+    }
+
+    #[test]
+    fn prerelease_tag_parses_release() {
+        let json = r#"[{"tag_name":"v0.7.0-preview.1","html_url":"https://example.test/r/v0.7.0-preview.1","assets":[
+            {"name":"Marklore-v0.7.0-preview.1-win-x64.exe","browser_download_url":"https://example.test/native"},
+            {"name":"SHA256SUMS-v0.7.0-preview.1.txt","browser_download_url":"https://example.test/sums"}]}]"#;
+        let release = parse_releases(json, "0.7.0-preview.0").unwrap().unwrap();
+        assert_eq!(release.version, "0.7.0-preview.1");
+        assert_eq!(release.program.unwrap().name, "Marklore-v0.7.0-preview.1-win-x64.exe");
+        for ignored_tag in [
+            r#"[{"tag_name":"nightly","assets":[{"name":"Marklore-vnightly-win-x64.exe","browser_download_url":"https://example.test/u"}]}]"#,
+            r#"[{"tag_name":"v1.2"}]"#,
+            r#"[{"tag_name":"v0.7.0-"}]"#,
+            r#"[{"tag_name":"v0.7.0-preview."}]"#,
+            r#"[{"tag_name":"v0.7.0-preview..1"}]"#,
+            r#"[{"tag_name":"vv0.7.0"}]"#,
+            r#"[{"tag_name":"v0.7.0-a_b"}]"#,
+        ] {
+            assert_eq!(parse_releases(ignored_tag, "0.7.0-preview.0"), Ok(None), "expected skipped tag for {ignored_tag}");
+        }
+    }
+
+    #[test]
+    fn feed_queries_releases_list_and_picks_newest_native_prerelease() {
+        assert_eq!(FEED, "https://api.github.com/repos/eigenfold/marklore/releases?per_page=50");
+        assert_eq!(
+            split_url(FEED),
+            Some((true, "api.github.com", 443, "/repos/eigenfold/marklore/releases?per_page=50"))
+        );
+        let list_json = r#"[
+            {"tag_name":"v0.6.9","prerelease":false,"draft":false,"html_url":"https://github.com/eigenfold/marklore/releases/tag/v0.6.9","assets":[
+                {"name":"Marklore-v0.6.9-win-x64.zip","browser_download_url":"https://example.test/e-zip"},
+                {"name":"Marklore-Setup-v0.6.9-x64.exe","browser_download_url":"https://example.test/e-setup"}
+            ]},
+            {"tag_name":"v0.7.0-preview.3","prerelease":true,"draft":true,"html_url":"https://github.com/eigenfold/marklore/releases/tag/v0.7.0-preview.3","assets":[
+                {"name":"Marklore-v0.7.0-preview.3-win-x64.exe","browser_download_url":"https://example.test/draft"},
+                {"name":"SHA256SUMS-v0.7.0-preview.3.txt","browser_download_url":"https://example.test/draft-sums"}
+            ]},
+            {"tag_name":"fonts-v1","prerelease":false,"draft":false,"assets":[]},
+            {"tag_name":"v0.7.0-preview.0","prerelease":true,"draft":false,"html_url":"https://github.com/eigenfold/marklore/releases/tag/v0.7.0-preview.0","assets":[
+                {"name":"Marklore-v0.7.0-preview.0-win-x64.exe","browser_download_url":"https://example.test/old"},
+                {"name":"SHA256SUMS-v0.7.0-preview.0.txt","browser_download_url":"https://example.test/old-sums"}
+            ]},
+            {"tag_name":"v0.7.0-preview.2","prerelease":true,"draft":false,"html_url":"https://github.com/eigenfold/marklore/releases/tag/v0.7.0-preview.2","assets":[
+                {"name":"Marklore-v0.7.0-preview.2-win-x64.exe","browser_download_url":"https://example.test/p2"},
+                {"name":"SHA256SUMS-v0.7.0-preview.2.txt","browser_download_url":"https://example.test/p2-sums"}
+            ]}
+        ]"#;
+        let found = parse_releases(list_json, "0.7.0-preview.1").unwrap().unwrap();
+        assert_eq!(found.version, "0.7.0-preview.2");
+        assert_eq!(found.page, "https://github.com/eigenfold/marklore/releases/tag/v0.7.0-preview.2");
+
+        // Newer Electron-only release does not hide native preview.
+        let electron_newer = r#"[
+            {"tag_name":"v0.8.0","prerelease":false,"draft":false,"assets":[{"name":"Marklore-v0.8.0-win-x64.zip","browser_download_url":"https://example.test/z"}]},
+            {"tag_name":"v0.7.0-preview.2","prerelease":true,"draft":false,"assets":[
+                {"name":"Marklore-v0.7.0-preview.2-win-x64.exe","browser_download_url":"https://example.test/p2"},
+                {"name":"SHA256SUMS-v0.7.0-preview.2.txt","browser_download_url":"https://example.test/p2-sums"}
+            ]}
+        ]"#;
+        assert_eq!(parse_releases(electron_newer, "0.7.0-preview.1").unwrap().unwrap().version, "0.7.0-preview.2");
+
+        // Unsorted numeric pre-release ordering (preview.10 > preview.9 > preview.2) and stable > pre-release.
+        let unsorted = r#"[
+            {"tag_name":"v0.7.0-preview.2","assets":[
+                {"name":"Marklore-v0.7.0-preview.2-win-x64.exe","browser_download_url":"https://example.test/u2"},
+                {"name":"SHA256SUMS-v0.7.0-preview.2.txt","browser_download_url":"https://example.test/s2"}
+            ]},
+            {"tag_name":"v0.7.0-preview.10","assets":[
+                {"name":"Marklore-v0.7.0-preview.10-win-x64.exe","browser_download_url":"https://example.test/u10"},
+                {"name":"SHA256SUMS-v0.7.0-preview.10.txt","browser_download_url":"https://example.test/s10"}
+            ]},
+            {"tag_name":"v0.7.0-preview.9","assets":[
+                {"name":"Marklore-v0.7.0-preview.9-win-x64.exe","browser_download_url":"https://example.test/u9"},
+                {"name":"SHA256SUMS-v0.7.0-preview.9.txt","browser_download_url":"https://example.test/s9"}
+            ]}
+        ]"#;
+        assert_eq!(parse_releases(unsorted, "0.7.0-preview.1").unwrap().unwrap().version, "0.7.0-preview.10");
+
+        let with_stable = r#"[
+            {"tag_name":"v0.7.0-preview.9","prerelease":true,"assets":[
+                {"name":"Marklore-v0.7.0-preview.9-win-x64.exe","browser_download_url":"https://example.test/u9"},
+                {"name":"SHA256SUMS-v0.7.0-preview.9.txt","browser_download_url":"https://example.test/s9"}
+            ]},
+            {"tag_name":"v0.7.0","prerelease":false,"assets":[
+                {"name":"Marklore-v0.7.0-win-x64.exe","browser_download_url":"https://example.test/u0"},
+                {"name":"SHA256SUMS-v0.7.0.txt","browser_download_url":"https://example.test/s0"}
+            ]}
+        ]"#;
+        assert_eq!(parse_releases(with_stable, "0.7.0-preview.1").unwrap().unwrap().version, "0.7.0");
+
+        // Only Electron, drafts, fonts, legacy gate, and older native -> Ok(None) and "已是最新版本".
+        let no_offer = r#"[
+            {"tag_name":"v0.8.0","assets":[{"name":"Marklore-v0.8.0-win-x64.zip","browser_download_url":"https://example.test/z"}]},
+            {"tag_name":"v0.7.0-preview.3","draft":true,"assets":[
+                {"name":"Marklore-v0.7.0-preview.3-win-x64.exe","browser_download_url":"https://example.test/d"},
+                {"name":"SHA256SUMS-v0.7.0-preview.3.txt","browser_download_url":"https://example.test/ds"}
+            ]},
+            {"tag_name":"fonts-v1","assets":[]},
+            {"tag_name":"v0.7.0-preview.2","assets":[{"name":"Marklore-gate-v0.7.0-preview.2-win-x64.exe","browser_download_url":"https://example.test/g"}]},
+            {"tag_name":"v0.7.0-preview.0","assets":[
+                {"name":"Marklore-v0.7.0-preview.0-win-x64.exe","browser_download_url":"https://example.test/o"},
+                {"name":"SHA256SUMS-v0.7.0-preview.0.txt","browser_download_url":"https://example.test/os"}
+            ]}
+        ]"#;
+        assert_eq!(parse_releases(no_offer, "0.7.0-preview.1"), Ok(None));
+        let mut status = UpdateStatus::default();
+        status.set_release(None, true);
+        assert!(status.offer().is_none());
+        assert_eq!(status.action(), UpdateAction::Check);
+        assert!(status.note().ends_with("已是最新版本"));
+
+        // Running version equal to release offers nothing and reports up to date.
+        let same_ver = r#"[{"tag_name":"v0.7.0-preview.1","assets":[
+            {"name":"Marklore-v0.7.0-preview.1-win-x64.exe","browser_download_url":"https://example.test/u"},
+            {"name":"SHA256SUMS-v0.7.0-preview.1.txt","browser_download_url":"https://example.test/s"}
+        ]}]"#;
+        let same = parse_releases(same_ver, "0.7.0-preview.1").unwrap();
+        assert!(same.is_some());
+        assert_eq!(parse_releases("[]", "0.7.0-preview.1"), Ok(None));
+        for bad in ["{}", "not json", "[123]"] {
+            assert_eq!(parse_releases(bad, "0.7.0-preview.1"), Err("无效更新信息".into()));
+        }
+    }
+
+    #[test]
+    fn the_release_gives_the_gate_program_and_the_sums() {
+        let json = r#"[{"tag_name":"v0.4.2","html_url":"https://example.test/r/v0.4.2","assets":[
+            {"name":"Marklore-v0.4.2-win-x64.zip","browser_download_url":"https://example.test/zip"},
+            {"name":"Marklore-gate-v0.4.2-win-x64.exe","browser_download_url":"https://example.test/gate"},
+            {"name":"Marklore-v0.4.2-win-x64.exe","browser_download_url":"https://example.test/native"},
+            {"name":"SHA256SUMS-v0.4.2.txt","browser_download_url":"https://example.test/sums"}]}]"#;
+        let release = parse_releases(json, "0.0.1").unwrap().unwrap();
+        assert_eq!(release.version, "0.4.2");
+        assert_eq!(release.page, "https://example.test/r/v0.4.2");
+        assert_eq!(release.program, Some(Asset { name: release_assets("0.4.2").program, url: "https://example.test/native".into() }));
+        assert_eq!(release.sums.unwrap().url, "https://example.test/sums");
+        // A release without the native program (Electron's zip only, or legacy gate exe only) offers nothing.
+        let electron_only = parse_releases(r#"[{"tag_name":"v9.0.0","assets":[{"name":"Marklore-v9.0.0-win-x64.zip","browser_download_url":"u"}]}]"#, "0.0.1").unwrap();
+        assert!(electron_only.is_none());
+        let mut status = UpdateStatus::default();
+        status.set_release(electron_only, true);
+        assert!(status.offer().is_none());
+        assert_eq!(status.action_label(), "检查更新");
+        assert!(status.note().ends_with("已是最新版本"));
+        for bad in ["{}", "not json"] {
+            assert_eq!(parse_releases(bad, "0.0.1"), Err("无效更新信息".into()));
+        }
+    }
+
+    #[test]
+    fn native_asset_uses_marklore_exe_not_gate_or_zip() {
+        let json = r#"[{"tag_name":"v0.7.0","html_url":"https://example.test/r/v0.7.0","assets":[
+            {"name":"Marklore-v0.7.0-win-x64.zip","browser_download_url":"https://example.test/zip"},
+            {"name":"Marklore-gate-v0.7.0-win-x64.exe","browser_download_url":"https://example.test/gate"},
+            {"name":"Marklore-v0.7.0-win-x64.exe","browser_download_url":"https://example.test/native"},
+            {"name":"SHA256SUMS-v0.7.0.txt","browser_download_url":"https://example.test/sums"}]}]"#;
+        let release = parse_releases(json, "0.0.1").unwrap().unwrap();
+        assert_eq!(
+            release.program,
+            Some(Asset { name: "Marklore-v0.7.0-win-x64.exe".into(), url: "https://example.test/native".into() })
+        );
+        let gate_only = parse_releases(r#"[{"tag_name":"v0.7.0","assets":[{"name":"Marklore-gate-v0.7.0-win-x64.exe","browser_download_url":"u"}]}]"#, "0.0.1").unwrap();
+        assert!(gate_only.is_none());
+    }
+
+    #[test]
+    fn sums_parse_as_sha256sum_writes_them() {
+        let a = "a".repeat(64);
+        let b = "B".repeat(64);
+        let text = format!("{a}  Marklore-v1.0.0-win-x64.exe\r\n{b} *Marklore-v1.0.0-win-x64.zip\nnot a line\n{}  short\n", "c".repeat(10));
+        let sums = parse_sums(&text);
+        assert_eq!(sums.len(), 2);
+        assert_eq!(sums["Marklore-v1.0.0-win-x64.exe"], a);
+        assert_eq!(sums["Marklore-v1.0.0-win-x64.zip"], "b".repeat(64));
+    }
+
+    #[test]
+    fn urls_split_for_winhttp() {
+        assert_eq!(
+            split_url("https://api.github.com/repos/eigenfold/marklore/releases/latest"),
+            Some((true, "api.github.com", 443, "/repos/eigenfold/marklore/releases/latest"))
+        );
+        assert_eq!(split_url("http://127.0.0.1:8765/good/latest"), Some((false, "127.0.0.1", 8765, "/good/latest")));
+        assert_eq!(split_url("http://localhost"), Some((false, "localhost", 80, "/")));
+        assert_eq!(split_url("ftp://x/y"), None);
+        assert_eq!(split_url("http://:80/"), None);
+    }
+
+    #[test]
+    fn status_lines_follow_electron() {
+        let release = Release {
+            version: "99.0.0".into(),
+            page: "p".into(),
+            program: Some(Asset::default()),
+            sums: Some(Asset::default()),
+        };
+        let mut status = UpdateStatus { release: Some(release), ..UpdateStatus::default() };
+        assert_eq!(status.action_label(), "更新到 v99.0.0");
+        assert_eq!(status.note(), format!("v{CURRENT}，有新版本 v99.0.0；更新后自动重新打开"));
+        status.downloading = Some(42);
+        assert_eq!(status.note(), "正在下载 v99.0.0… 42%");
+        status.downloading = None;
+        status.ready = Some("99.0.0".into());
+        assert_eq!(status.action_label(), "立即重启");
+    }
+
+    #[test]
+    fn release_page_opens_found_release_url_not_latest() {
+        assert_eq!(RELEASES_PAGE, "https://github.com/eigenfold/marklore/releases");
+        assert!(!RELEASES_PAGE.ends_with("/latest"));
+
+        let missing_url = r#"[{"tag_name":"v0.7.0-preview.2","html_url":" ","assets":[
+            {"name":"Marklore-v0.7.0-preview.2-win-x64.exe","browser_download_url":"https://example.test/p2"},
+            {"name":"SHA256SUMS-v0.7.0-preview.2.txt","browser_download_url":"https://example.test/p2-sums"}]}]"#;
+        let fallback_release = parse_releases(missing_url, "0.7.0-preview.1").unwrap().unwrap();
+        assert_eq!(fallback_release.page, "https://github.com/eigenfold/marklore/releases/tag/v0.7.0-preview.2");
+
+        let found_json = r#"[{"tag_name":"v0.7.0-preview.2","html_url":"https://github.com/eigenfold/marklore/releases/tag/v0.7.0-preview.2","assets":[
+            {"name":"Marklore-v0.7.0-preview.2-win-x64.exe","browser_download_url":"https://example.test/p2"},
+            {"name":"SHA256SUMS-v0.7.0-preview.2.txt","browser_download_url":"https://example.test/p2-sums"}]}]"#;
+        let found = parse_releases(found_json, "0.7.0-preview.1").unwrap().unwrap();
+
+        let mut desktop = crate::desktop::DesktopState::with_os(
+            r"C:\Program Files\Marklore\Marklore.exe".into(),
+            true,
+            Box::new(crate::desktop::RecordingOs::default()),
+        );
+        assert_eq!(desktop.status.update.page(), "https://github.com/eigenfold/marklore/releases");
+
+        desktop.status.update.set_release(Some(found), false);
+        assert_eq!(desktop.status.update.action(), UpdateAction::OpenPage);
+        assert_eq!(desktop.status.update.action_label(), "前往下载");
+        assert_eq!(
+            desktop.status.update.page(),
+            "https://github.com/eigenfold/marklore/releases/tag/v0.7.0-preview.2"
+        );
+        desktop.open_update_page().unwrap();
+        assert_eq!(
+            desktop.dry_run_log(),
+            vec!["OPEN_URI https://github.com/eigenfold/marklore/releases/tag/v0.7.0-preview.2"]
+        );
+    }
+
+    #[test]
+    fn current_prerelease_version_works_across_status_offer_and_settle() {
+        assert_eq!(CURRENT, "0.7.0-preview.1");
+        assert_eq!(UpdateStatus::default().note(), "v0.7.0-preview.1");
+
+        let mk = |ver: &str| Release {
+            version: ver.into(),
+            page: format!("https://github.com/eigenfold/marklore/releases/tag/v{ver}"),
+            program: Some(Asset { name: release_assets(ver).program, url: "https://example.test/exe".into() }),
+            sums: Some(Asset { name: release_assets(ver).sums, url: "https://example.test/sums".into() }),
+        };
+        for newer_ver in ["0.7.0-preview.2", "0.7.0"] {
+            let status = UpdateStatus { release: Some(mk(newer_ver)), checked: true, ..UpdateStatus::default() };
+            assert_eq!(status.offer().map(|r| r.version.as_str()), Some(newer_ver));
+        }
+        for not_newer in ["0.7.0-preview.1", "0.6.9"] {
+            let status = UpdateStatus { release: Some(mk(not_newer)), checked: true, ..UpdateStatus::default() };
+            assert!(status.offer().is_none(), "should not offer {not_newer} over {CURRENT}");
+            assert_eq!(status.note(), "v0.7.0-preview.1，已是最新版本");
+        }
+
+        let tmp = std::env::temp_dir().join(format!("marklore-settle-pre-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("Marklore.exe");
+        std::fs::write(&exe, b"old").unwrap();
+        marklore_core::selfupdate::install(&staging(&exe), &exe, b"new", "0.7.0-preview.2").unwrap();
+        assert_eq!(settle(&exe), Some("已更新到 v0.7.0-preview.2".into()));
+        std::fs::write(&exe, b"old").unwrap();
+        marklore_core::selfupdate::install(&staging(&exe), &exe, b"new", "0.7.0-preview.2").unwrap();
+        std::fs::write(&exe, b"other").unwrap();
+        assert_eq!(settle(&exe), Some("未能更新到 v0.7.0-preview.2；可从发布页下载安装".into()));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_install_dir_rejects_prepare_before_downloading() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicU32;
+
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        struct RoFixture(PathBuf);
+        impl Drop for RoFixture {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("updater-ro-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = RoFixture(dir.clone());
+        let exe = fixture.0.join("marklore-gate.exe");
+        std::fs::write(&exe, b"old").unwrap();
+        std::fs::set_permissions(&fixture.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let assets = release_assets("99.0.0");
+        let release = Release {
+            version: "99.0.0".into(),
+            page: "https://example.test/r/v99.0.0".into(),
+            program: Some(Asset { name: assets.program, url: "ftp://never-fetched/native".into() }),
+            sums: Some(Asset { name: assets.sums, url: "ftp://never-fetched/sums".into() }),
+        };
+        let progress = AtomicU8::new(0);
+        assert_eq!(
+            prepare(&release, &exe, &progress),
+            Err(PrepareError::ReadOnlyDir(READ_ONLY_DIR_ERROR.to_string()))
+        );
+        assert!(prepare(&release, &exe, &progress).unwrap_err().is_read_only_dir());
+        assert_eq!(progress.load(Ordering::Relaxed), 0);
+
+        assert!(!can_replace_in_place(&exe));
+        let mut ro_status = UpdateStatus::default();
+        ro_status.set_release(Some(release.clone()), can_replace_in_place(&exe));
+        assert!(ro_status.page_only);
+        assert_eq!(ro_status.action(), UpdateAction::OpenPage);
+        assert_eq!(ro_status.action_label(), "前往下载");
+        assert_eq!(
+            ro_status.note(),
+            format!("v{CURRENT}，有新版本 v99.0.0，请从发布页下载")
+        );
+
+        let rw_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("updater-rw-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&rw_dir).unwrap();
+        let rw_fixture = RoFixture(rw_dir);
+        let rw_exe = rw_fixture.0.join("marklore-gate.exe");
+        std::fs::write(&rw_exe, b"old").unwrap();
+        assert!(can_replace_in_place(&rw_exe));
+        let mut rw_status = UpdateStatus::default();
+        rw_status.set_release(Some(release), can_replace_in_place(&rw_exe));
+        assert!(!rw_status.page_only);
+        assert_eq!(rw_status.action(), UpdateAction::Download);
+        assert_eq!(rw_status.action_label(), "更新到 v99.0.0");
+        assert_eq!(
+            rw_status.note(),
+            format!("v{CURRENT}，有新版本 v99.0.0；更新后自动重新打开")
+        );
+    }
+
+    #[test]
+    fn parse_releases_hardens_urls_sums_prereleases_and_page_size() {
+        assert_eq!(FEED, "https://api.github.com/repos/eigenfold/marklore/releases?per_page=50");
+
+        let json = r#"[
+            {"tag_name":"v0.7.1-preview.1","prerelease":true,"html_url":"https://example.test/r/pre","assets":[
+                {"name":"Marklore-v0.7.1-preview.1-win-x64.exe","browser_download_url":"https://example.test/pre.exe"},
+                {"name":"SHA256SUMS-v0.7.1-preview.1.txt","browser_download_url":"https://example.test/pre.sums"}
+            ]},
+            {"tag_name":"v0.7.2","prerelease":false,"html_url":"https://example.test/r/nosums","assets":[
+                {"name":"Marklore-v0.7.2-win-x64.exe","browser_download_url":"https://example.test/nosums.exe"}
+            ]},
+            {"tag_name":"v0.7.1","prerelease":false,"html_url":"\\\\attacker\\share\\x.exe","assets":[
+                {"name":"Marklore-v0.7.1-win-x64.exe","browser_download_url":"http://insecure.test/v0.7.1.exe"},
+                {"name":"SHA256SUMS-v0.7.1.txt","browser_download_url":"https://example.test/v0.7.1.sums"}
+            ]},
+            {"tag_name":"v0.7.0","prerelease":false,"html_url":"file:///C:/Windows/System32/calc.exe","assets":[
+                {"name":"Marklore-v0.7.0-win-x64.exe","browser_download_url":"https://example.test/v0.7.0.exe"},
+                {"name":"SHA256SUMS-v0.7.0.txt","browser_download_url":"https://example.test/v0.7.0.sums"}
+            ]}
+        ]"#;
+        let found = parse_releases(json, "0.6.9").unwrap().unwrap();
+        assert_eq!(found.version, "0.7.0");
+        assert_eq!(found.page, "https://github.com/eigenfold/marklore/releases/tag/v0.7.0");
+
+        // With MARKLORE_UPDATE_FEED (allow_http=true), http:// works while file:// and UNC stay blocked.
+        let custom = parse_releases_with(json, "0.6.9", true).unwrap().unwrap();
+        assert_eq!(custom.version, "0.7.1");
+        assert_eq!(custom.page, "https://github.com/eigenfold/marklore/releases/tag/v0.7.1");
+
+        // offer() requires sums, and page() rejects unsafe URLs.
+        let mut status = UpdateStatus::default();
+        status.set_release(
+            Some(Release {
+                version: "99.0.0".into(),
+                page: r"\\attacker\share\x.exe".into(),
+                program: Some(Asset { name: "p".into(), url: "https://example.test/p".into() }),
+                sums: None,
+            }),
+            false,
+        );
+        assert!(status.offer().is_none());
+        assert_eq!(status.page(), RELEASES_PAGE);
+    }
+
+    #[test]
+    fn prepare_error_read_only_flag_is_independent_of_localized_text() {
+        let en_msg = marklore_core::i18n::lookup_en(READ_ONLY_DIR_ERROR).expect("en entry");
+        let ro_en = PrepareError::ReadOnlyDir(en_msg.to_string());
+        assert!(ro_en.is_read_only_dir());
+        assert_eq!(ro_en.into_message(), en_msg);
+
+        let other = PrepareError::Other(READ_ONLY_DIR_ERROR.to_string());
+        assert!(!other.is_read_only_dir());
+    }
+}

@@ -1,0 +1,4 @@
+caret-after 第二步，在这里回车，后面的编号应当接上
+key enter
+type 新
+save @OUT/s01-enter-item-end.md

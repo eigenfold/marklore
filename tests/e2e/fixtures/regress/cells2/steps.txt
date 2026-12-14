@@ -1,0 +1,94 @@
+# Cells, second round: selection across cells, formulas in cells, pasting.
+# Run on a copy of cells2.md; compare out/wNN.md with expected/wNN.md.
+tables
+# w01: a drag from one cell into others selects cells; Delete empties them.
+mouse-down-cell 0 1 0 apple
+mouse-move-cell 0 1 0
+mouse-move-cell 0 2 1
+mouse-up
+shot @SHOT/w01-cells-light.png
+theme dark
+shot @SHOT/w01-cells-dark.png
+theme light
+key delete
+save @OUT/w01.md
+# w02: typing over the cells still selected: the head cell takes it.
+type Z
+save @OUT/w02.md
+# w03: Shift+Right, Shift+Up from a cell's end; Backspace.
+click-cell 0 3 1 7
+key shift-right
+key shift-up
+key backspace
+save @OUT/w03.md
+# w04: Shift+Left from a cell's start, Shift+Down; typing.
+click-cell 0 1 2 red
+key home
+key shift-left
+key shift-down
+type 42
+save @OUT/w04.md
+# w05: Shift+click selects from the caret's cell; copy; cut. w06: typing.
+click-cell 0 0 0 Name
+shift-click-cell 0 3 1
+copy
+key ctrl-x
+save @OUT/w05.md
+type Q
+save @OUT/w06.md
+# w07: the cut cells pasted into another table from a cell on.
+zoom 60
+tables
+click-cell 2 1 0 one
+key ctrl-v
+shot @SHOT/w07-pasted-light.png
+save @OUT/w07.md
+# w08: one line pasted over the pasted cells (still selected).
+paste xy
+save @OUT/w08.md
+# w09: two lines pasted in a cell: a soft break.
+click-cell 2 2 1
+key home
+key right
+paste a\nb
+save @OUT/w09.md
+# w10: two paragraphs pasted in a cell: the table cut there. w11: typing.
+click-cell 2 3 0
+key home
+key right
+paste p\n\nq
+save @OUT/w10.md
+type !
+save @OUT/w11.md
+# w12: Right into a formula in a cell opens its source; typing in it.
+zoom 100
+caret-at Intro
+wait 300
+tables
+click-cell 1 2 0 @pad
+key right
+type 2
+shot @SHOT/w12-open-light.png
+theme dark
+shot @SHOT/w12-open-dark.png
+theme light
+save @OUT/w12.md
+# w13: Down to the cell below closes it.
+key down
+save @OUT/w13.md
+# w14: a click on a formula in a cell opens it; typing, an IME commit.
+click-formula see
+type +r
+compose zhong
+type 中
+save @OUT/w14.md
+# w15: a click in another cell closes it.
+tables
+click-cell 1 1 1 a
+save @OUT/w15.md
+# w16: Backspace after a formula in a cell selects it; again deletes it.
+click-cell 1 3 1 x
+key end
+key backspace
+key backspace
+save @OUT/w16.md

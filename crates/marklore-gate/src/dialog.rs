@@ -1,0 +1,1260 @@
+// Copyright (c) 2026 s1dashu (quiet-md, MIT License)
+// Copy-adapted from quiet-md/src/design/dialog.rs.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+//! Reusable modal dialog component (adapted from Quiet.md `design/dialog.rs`)
+//! styled in Marklore's paper palette. Supports title, wrapping message,
+//! buttons with default (Enter) and cancel (Escape) actions, and focus trap
+//! restoration.
+
+use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, ClickEvent, CursorStyle, Div, ElementId, FocusHandle, Hsla, KeyBinding,
+    MouseButton, SharedString, Stateful, Window, actions, deferred, div, px,
+};
+
+use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
+
+actions!(
+    dialog,
+    [
+        DialogAccept,
+        DialogCancel,
+        DialogSpace,
+        DialogNext,
+        DialogPrev,
+        DialogRight,
+        DialogLeft
+    ]
+);
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("enter", DialogAccept, Some("Dialog")),
+        KeyBinding::new("space", DialogSpace, Some("Dialog")),
+        KeyBinding::new("escape", DialogCancel, Some("Dialog")),
+        KeyBinding::new("tab", DialogNext, Some("Dialog")),
+        KeyBinding::new("shift-tab", DialogPrev, Some("Dialog")),
+        KeyBinding::new("right", DialogRight, Some("Dialog")),
+        KeyBinding::new("left", DialogLeft, Some("Dialog")),
+    ]);
+}
+
+/// Steps a button/control focus index across `len` items with wraparound.
+pub(crate) fn step_dialog_index(current: usize, len: usize, delta: isize) -> usize {
+    step_list_cursor(Some(current), ListStep::By(delta), len, |_| true, ListEdge::Wrap).unwrap_or(0)
+}
+
+/// Steps `cur` across available `stops` with wraparound (falling back to the first).
+pub(crate) fn step_focus_stops<T: Copy + PartialEq>(
+    stops: &[T],
+    cur: T,
+    backward: bool,
+    is_available: impl Fn(T) -> bool,
+) -> T {
+    let pos = stops
+        .iter()
+        .position(|&s| s == cur && is_available(s))
+        .or_else(|| stops.iter().position(|&s| is_available(s)));
+    let step = ListStep::By(if backward { -1 } else { 1 });
+    pos.and_then(|p| step_list_cursor(Some(p), step, stops.len(), |i| is_available(stops[i]), ListEdge::Wrap))
+        .map_or(cur, |i| stops[i])
+}
+
+/// Steps `cur` through a typed focus order (only the controls a dialog shows)
+/// with wraparound. A value missing from `order` steps from its first stop;
+/// an empty order keeps `cur`.
+pub(crate) fn step_focus_order<T: Copy + PartialEq>(order: &[T], cur: T, backward: bool) -> T {
+    step_focus_stops(order, cur, backward, |_| true)
+}
+
+/// The focus ring of a dialog button (`DESIGN.md` §10): `focus::ring`.
+pub(crate) fn dialog_focus_ring() -> Div {
+    use crate::shell_style::focus::{Kind, ring};
+    ring(crate::shell_style::radius::SM, Kind::Button)
+}
+
+/// Where a `ModalFrame` puts its card.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ModalPlacement {
+    /// Centred in a scrim that covers the frame's parent (alert, tree, repair,
+    /// group, Settings and Export dialogs).
+    Centered,
+    /// Centred in a scrim that covers the window, when mounted inside a pane
+    /// (the full-window diagram viewer).
+    Window,
+    /// In a scrim that covers the window, the card's top pinned at
+    /// `max(16 px, 20%` of the window height`)` so it grows downward
+    /// (insert and anchor forms, `DESIGN.md` §7 "Modals").
+    Pinned,
+}
+
+/// Modal enter/exit (`DESIGN.md` §9): `180 ms`, opacity only, so a settled
+/// frame is laid out exactly as without motion. None with reduced motion.
+pub(crate) const MODAL_MOTION: std::time::Duration = crate::shell_style::motion::SLOW;
+
+/// The timing of the modal motion: `MODAL_MOTION` eased out (`DESIGN.md` §9
+/// "ease-out for opacity").
+pub(crate) fn modal_motion_timing() -> (std::time::Duration, fn(f32) -> f32) {
+    (MODAL_MOTION, crate::motion::EASE_OUT)
+}
+
+/// The opacity a frame applies at motion progress `t` (0 = hidden, 1 = in
+/// place): none once settled, so the settled frame keeps its style unchanged.
+pub(crate) fn modal_frame_opacity(t: f32) -> Option<f32> {
+    (t < 1.0).then(|| t.max(0.0))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every opacity a frame applied, in draw order (tests only).
+    static FRAME_OPACITY: std::cell::RefCell<Vec<Option<f32>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The one modal frame: scrim (occluding, swallowing presses unless the owner
+/// attaches a backdrop handler), placement, optional overlay children above the
+/// card (selects, info tips), the `L3` overlay slot (`z::MODAL`) and the enter
+/// motion.
+#[derive(IntoElement)]
+pub(crate) struct ModalFrame {
+    id: &'static str,
+    placement: ModalPlacement,
+    scrim: Stateful<Div>,
+    card: AnyElement,
+    overlays: Vec<AnyElement>,
+}
+
+impl InteractiveElement for ModalFrame {
+    fn interactivity(&mut self) -> &mut gpui::Interactivity {
+        self.scrim.interactivity()
+    }
+}
+
+impl StatefulInteractiveElement for ModalFrame {}
+
+impl ParentElement for ModalFrame {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.overlays.extend(elements);
+    }
+}
+
+impl ModalFrame {
+    /// `id` keys the motion: a frame that stays mounted keeps its state, and
+    /// one mounted afresh enters again.
+    pub(crate) fn new(id: &'static str, placement: ModalPlacement, card: impl IntoElement) -> Self {
+        Self {
+            id,
+            placement,
+            scrim: scrim(),
+            card: card.into_any_element(),
+            overlays: Vec::new(),
+        }
+    }
+}
+
+impl RenderOnce for ModalFrame {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (t, _) = crate::motion::enter_progress((self.id, 0usize), modal_motion_timing(), window, cx);
+        let opacity = modal_frame_opacity(t);
+        #[cfg(test)]
+        FRAME_OPACITY.with(|seen| seen.borrow_mut().push(opacity));
+        let fade = |d: Stateful<Div>| match opacity {
+            Some(o) => d.opacity(o),
+            None => d,
+        };
+        let z = crate::shell_style::elevation::z::MODAL;
+        let viewport = window.viewport_size();
+        let scrim = match self.placement {
+            ModalPlacement::Centered | ModalPlacement::Window => self.scrim,
+            ModalPlacement::Pinned => {
+                use crate::shell_style::layout;
+                let top = (f32::from(viewport.height) * layout::MODAL_TOP_SHARE)
+                    .max(layout::MODAL_VIEWPORT_INSET);
+                self.scrim.items_start().pt(px(top))
+            }
+        };
+        let layer = fade(scrim).child(self.card).children(self.overlays);
+        match self.placement {
+            ModalPlacement::Centered => deferred(layer).with_priority(z),
+            ModalPlacement::Window | ModalPlacement::Pinned => deferred(
+                gpui::anchored()
+                    .position_mode(gpui::AnchoredPositionMode::Window)
+                    .position(gpui::point(px(0.0), px(0.0)))
+                    .anchor(gpui::Anchor::TopLeft)
+                    .child(div().relative().w(viewport.width).h(viewport.height).child(layer)),
+            )
+            .with_priority(z),
+        }
+    }
+}
+
+/// A dialog footer button (`DESIGN.md` §11): its tone, the focus ring when
+/// keyboard focus is on it, and dimmed and inert when `disabled`.
+pub(crate) fn modal_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    tone: ButtonTone,
+    focused: bool,
+    disabled: bool,
+    on_press: Rc<dyn Fn(&mut Window, &mut App)>,
+) -> Stateful<Div> {
+    let on_press: Rc<dyn Fn(&mut Window, &mut App)> = if disabled { Rc::new(|_, _| {}) } else { on_press };
+    let el = render_dialog_button(id, label, tone, false, on_press).relative();
+    if disabled {
+        el.opacity(0.45).cursor(CursorStyle::Arrow)
+    } else if focused {
+        el.child(dialog_focus_ring())
+    } else {
+        el
+    }
+}
+
+/// The quiet destructive footer action at the left of a split footer
+/// (`从目录中移除`, `移除链接`): `danger` text, `danger-soft` hover.
+pub(crate) fn modal_danger_text_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    focused: bool,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let p = crate::theme::palette();
+    let md = crate::shell_style::typography::CHROME_MD;
+    div()
+        .id(id)
+        .relative()
+        .h(px(crate::shell_style::layout::CONTROL_H))
+        .px(px(crate::shell_style::space::S3))
+        .rounded(px(crate::shell_style::radius::SM))
+        .text_size(px(md.size))
+        .line_height(px(md.line_height))
+        .text_color(p.danger)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.danger_soft))
+        .when(focused, |d| d.child(dialog_focus_ring()))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_press(window, cx);
+        })
+        .child(label.into())
+}
+
+/// A right-aligned footer row (`8 px` gap).
+pub(crate) fn modal_footer() -> Div {
+    div().flex().flex_row().justify_end().gap(px(crate::shell_style::space::S2))
+}
+
+/// A footer with a destructive text action on the left and `right` (a row
+/// of buttons) on the right; English labels may wrap.
+pub(crate) fn modal_split_footer(left: impl IntoElement, right: Vec<Stateful<Div>>) -> Div {
+    let en = marklore_core::i18n::is_en();
+    let gap = px(crate::shell_style::space::S2);
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .when(en, |d| d.flex_wrap())
+        .items_center()
+        .justify_between()
+        .gap(gap)
+        .child(left)
+        .child(div().flex().flex_row().when(en, |d| d.flex_wrap()).items_center().gap(gap).children(right))
+}
+
+/// Full-window modal backdrop matching Electron's `dialog::backdrop { background: #0005; }`.
+fn scrim() -> Stateful<Div> {
+    div()
+        .id("dialog-scrim")
+        .debug_selector(|| "dialog-scrim".into())
+        .absolute()
+        .inset_0()
+        .p(px(crate::shell_style::space::S4))
+        .occlude()
+        .bg(crate::theme::palette().scrim)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorStyle::Arrow)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+}
+
+/// Breaks long unbroken strings (such as URLs or file paths) into lines of at
+/// most `max_cols` characters, preferring URL delimiters (`/`, `?`, `&`, `=`,
+/// `-`, `_`, ` `) so descriptions wrap cleanly inside the 440 px card.
+pub fn wrap_long_message(message: &str, max_cols: usize) -> Vec<String> {
+    let max_cols = max_cols.max(16);
+    let mut lines = Vec::new();
+    for raw in message.split('\n') {
+        if raw.chars().count() <= max_cols {
+            lines.push(raw.to_string());
+            continue;
+        }
+        let mut cur = String::new();
+        let mut cur_len = 0usize;
+        let mut last_break_byte: Option<usize> = None;
+        for ch in raw.chars() {
+            cur.push(ch);
+            cur_len += 1;
+            if matches!(ch, '/' | '?' | '&' | '=' | '-' | '_' | ' ') {
+                last_break_byte = Some(cur.len());
+            }
+            if cur_len >= max_cols {
+                if let Some(split_at) = last_break_byte.filter(|&i| i > 0 && i < cur.len()) {
+                    let tail = cur[split_at..].to_string();
+                    cur.truncate(split_at);
+                    lines.push(std::mem::replace(&mut cur, tail));
+                    cur_len = cur.chars().count();
+                } else {
+                    lines.push(std::mem::take(&mut cur));
+                    cur_len = 0;
+                }
+                last_break_byte = None;
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// Focus trap for a modal dialog: captures focus on open and restores the
+/// previous focus handle (or `fallback`) when closed.
+pub struct DialogFocus {
+    pub handle: FocusHandle,
+    prev: Option<FocusHandle>,
+    open: bool,
+    focused_ix: Rc<Cell<Option<usize>>>,
+    dialog_key: Rc<Cell<u64>>,
+}
+
+impl DialogFocus {
+    pub fn new(cx: &mut App) -> Self {
+        Self {
+            handle: cx.focus_handle(),
+            prev: None,
+            open: false,
+            focused_ix: Rc::new(Cell::new(None)),
+            dialog_key: Rc::new(Cell::new(0)),
+        }
+    }
+
+    pub fn sync(&mut self, open: bool, fallback: &FocusHandle, window: &mut Window, cx: &mut App) {
+        if open == self.open {
+            if open && !self.handle.contains_focused(window, cx) {
+                window.focus(&self.handle, cx);
+            }
+            return;
+        }
+        self.open = open;
+        self.focused_ix.set(None);
+        self.dialog_key.set(0);
+        if open {
+            self.prev = window.focused(cx);
+            window.focus(&self.handle, cx);
+        } else {
+            let prev = self.prev.take();
+            if self.handle.is_focused(window) || window.focused(cx).is_none() {
+                if let Some(p) = prev {
+                    window.focus(&p, cx);
+                } else {
+                    window.focus(fallback, cx);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resolve_button(&self, key: u64, default_ix: usize, len: usize) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        if self.dialog_key.get() != key {
+            self.dialog_key.set(key);
+            self.focused_ix.set(None);
+        }
+        Some(
+            self.focused_ix
+                .get()
+                .filter(|&i| i < len)
+                .unwrap_or_else(|| default_ix.min(len - 1)),
+        )
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn focused_button_index(&self, default_ix: usize, len: usize) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        Some(
+            self.focused_ix
+                .get()
+                .filter(|&i| i < len)
+                .unwrap_or_else(|| default_ix.min(len - 1)),
+        )
+    }
+}
+
+/// Low-level modal card adapted from Quiet.md `design::Dialog`.
+#[derive(IntoElement)]
+pub struct Dialog {
+    base: Stateful<Div>,
+    title: Option<SharedString>,
+    description: Option<SharedString>,
+    footer: Option<AnyElement>,
+    children: Vec<AnyElement>,
+    close: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    escape: Option<Box<dyn Fn(&mut Window, &mut App)>>,
+    enter: Option<Box<dyn Fn(&mut Window, &mut App)>>,
+    alert: bool,
+}
+
+impl Styled for Dialog {
+    fn style(&mut self) -> &mut gpui::StyleRefinement {
+        gpui::Styled::style(&mut self.base)
+    }
+}
+
+impl InteractiveElement for Dialog {
+    fn interactivity(&mut self) -> &mut gpui::Interactivity {
+        self.base.interactivity()
+    }
+}
+
+impl StatefulInteractiveElement for Dialog {}
+
+impl ParentElement for Dialog {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl Dialog {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        let id = id.into();
+        let sel = id.to_string();
+        Self {
+            base: div().id(id).debug_selector(move || sel),
+            title: None,
+            description: None,
+            footer: None,
+            children: Vec::new(),
+            close: None,
+            escape: None,
+            enter: None,
+            alert: false,
+        }
+    }
+
+    pub fn alert(id: impl Into<ElementId>) -> Self {
+        let mut d = Self::new(id);
+        d.alert = true;
+        d
+    }
+
+    pub fn title(mut self, s: impl Into<SharedString>) -> Self {
+        self.title = Some(s.into());
+        self
+    }
+
+    pub fn description(mut self, s: impl Into<SharedString>) -> Self {
+        self.description = Some(s.into());
+        self
+    }
+
+    pub fn footer(mut self, el: impl IntoElement) -> Self {
+        self.footer = Some(el.into_any_element());
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn closable(mut self, on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.close = Some(Box::new(on_close));
+        self
+    }
+
+    pub fn keys(
+        mut self,
+        focus: &DialogFocus,
+        escape: impl Fn(&mut Window, &mut App) + 'static,
+        enter: Option<impl Fn(&mut Window, &mut App) + 'static>,
+    ) -> Self {
+        self.base = self.base.track_focus(&focus.handle).key_context("Dialog");
+        self.escape = Some(Box::new(escape));
+        self.enter = enter.map(|f| Box::new(f) as Box<dyn Fn(&mut Window, &mut App)>);
+        self
+    }
+
+    /// Focus movement whose order the dialog's owner keeps: Tab and Shift+Tab
+    /// call `step(backward, false)`, Right and Left `step(backward, true)`,
+    /// Space `activate`. Each key stops there.
+    pub(crate) fn focus_keys(
+        self,
+        step: impl Fn(bool, bool, &mut Window, &mut App) + 'static,
+        activate: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        let step = Rc::new(step);
+        let key = |backward: bool, arrow: bool| {
+            let step = step.clone();
+            move |window: &mut Window, cx: &mut App| {
+                cx.stop_propagation();
+                step(backward, arrow, window, cx);
+            }
+        };
+        let (next, prev, right, left) = (key(false, false), key(true, false), key(false, true), key(true, true));
+        self.on_action(move |_: &DialogNext, window, cx| next(window, cx))
+            .on_action(move |_: &DialogPrev, window, cx| prev(window, cx))
+            .on_action(move |_: &DialogRight, window, cx| right(window, cx))
+            .on_action(move |_: &DialogLeft, window, cx| left(window, cx))
+            .on_action(move |_: &DialogSpace, window, cx| {
+                cx.stop_propagation();
+                activate(window, cx);
+            })
+    }
+}
+
+impl RenderOnce for Dialog {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Dialog {
+            mut base,
+            title,
+            description,
+            footer,
+            children,
+            close,
+            escape,
+            enter,
+            alert,
+        } = self;
+        let close = close.filter(|_| !alert);
+        let caller = std::mem::take(base.style());
+        let p = crate::theme::palette();
+        let lg = crate::shell_style::typography::CHROME_LG;
+        let md = crate::shell_style::typography::CHROME_MD;
+        let header = (title.is_some() || description.is_some()).then(|| {
+            let mut box_div = div().flex().flex_col().gap(px(crate::shell_style::space::S2));
+            if let Some(t) = title {
+                box_div = box_div.child(
+                    div()
+                        .text_size(px(lg.size))
+                        .line_height(px(lg.line_height))
+                        .font_weight(lg.weight_strong)
+                        .text_color(p.ink)
+                        .child(t),
+                );
+            }
+            if let Some(desc) = description {
+                let mut lines_div = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(crate::shell_style::space::INSET_HAIR))
+                    .text_size(px(md.size))
+                    .line_height(px(md.line_height))
+                    .text_color(p.muted);
+                for line in wrap_long_message(desc.as_ref(), 48) {
+                    lines_div = lines_div.child(div().child(line));
+                }
+                box_div = box_div.child(lines_div);
+            }
+            box_div
+        });
+
+        let mut card = crate::shell_style::elevation::apply_depth(
+            base.occlude()
+                .w(px(crate::shell_style::layout::DIALOG_W))
+                .max_w_full()
+                .max_h_full()
+                .bg(p.paper)
+                .rounded(px(crate::shell_style::radius::LG)),
+            crate::shell_style::elevation::Elevation::L3,
+            crate::theme::current(),
+        )
+        .p(px(crate::shell_style::space::S5))
+        .flex()
+        .flex_col()
+        .gap(px(crate::shell_style::space::S4))
+        .font(crate::shell_style::ui_font(cx))
+        .text_size(px(md.size))
+        .line_height(px(md.line_height))
+        .text_color(p.ink)
+        .cursor(CursorStyle::Arrow)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .children(header)
+        .children(children)
+        .children(footer)
+        .when(cfg!(feature = "shot"), |d| {
+            #[cfg(feature = "shot")]
+            {
+                d.child(crate::chromefont::probe("dialog"))
+            }
+            #[cfg(not(feature = "shot"))]
+            d
+        });
+
+        if let Some(on_close) = close {
+            let hover_bg = p.hover;
+            card = card.relative().child(
+                crate::icons::standard_icon_box("dialog-close", crate::icons::Icon::Close, p.muted)
+                    .absolute()
+                    .top(px(crate::shell_style::space::S3))
+                    .right(px(crate::shell_style::space::S3))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(move |e, window, cx| on_close(e, window, cx)),
+            );
+        }
+
+        if escape.is_some() || enter.is_some() {
+            // Dialog bindings take precedence over Enter and Escape in the editor.
+            card = card
+                .on_action(move |_: &DialogCancel, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(cancel) = &escape {
+                        cancel(window, cx);
+                    }
+                })
+                .on_action(move |_: &DialogAccept, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(accept) = &enter {
+                        accept(window, cx);
+                    }
+                })
+                .on_key_down(|_, _, cx| cx.stop_propagation());
+        }
+
+        card.style().refine(&caller);
+        card
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
+pub enum ButtonTone {
+    Secondary,
+    Primary,
+    Danger,
+}
+
+#[derive(Clone)]
+pub struct DialogButton {
+    pub id: SharedString,
+    pub label: SharedString,
+    pub tone: ButtonTone,
+    pub on_press: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DialogButtonRole {
+    Cancel,
+    Open,
+    Save,
+    Discard,
+}
+
+impl DialogButtonRole {
+    pub fn from_id(id: &str) -> Option<Self> {
+        let low = id.to_ascii_lowercase();
+        if low == "cancel" || low.ends_with("-cancel") {
+            Some(Self::Cancel)
+        } else if low == "open" || low.ends_with("-open") {
+            Some(Self::Open)
+        } else if low == "save" || low.ends_with("-save") {
+            Some(Self::Save)
+        } else if low == "discard" || low.ends_with("-discard") {
+            Some(Self::Discard)
+        } else {
+            None
+        }
+    }
+
+    pub fn from_query(query: &str) -> Option<Self> {
+        let lower = query.to_ascii_lowercase();
+        match lower.as_str() {
+            "cancel" => Some(Self::Cancel),
+            "open" => Some(Self::Open),
+            "save" => Some(Self::Save),
+            "discard" => Some(Self::Discard),
+            _ => match query {
+                "取消" => Some(Self::Cancel), // i18n-ignore
+                "打开" => Some(Self::Open), // i18n-ignore
+                "保存" => Some(Self::Save), // i18n-ignore
+                "不保存" | "放弃修改" => Some(Self::Discard), // i18n-ignore
+                _ => None,
+            },
+        }
+    }
+}
+
+/// High-level reusable modal alert/confirmation dialog (usable for link
+/// confirmations, unsaved-tab prompts, etc.).
+#[derive(Clone)]
+pub struct ModalDialog {
+    pub title: SharedString,
+    pub message: SharedString,
+    pub buttons: Vec<DialogButton>,
+    pub default_ix: usize,
+    pub cancel_ix: usize,
+}
+
+impl ModalDialog {
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub fn press_index(&self, ix: usize, window: &mut Window, cx: &mut App) -> bool {
+        let Some(btn) = self.buttons.get(ix) else {
+            return false;
+        };
+        (btn.on_press)(window, cx);
+        true
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub fn find_button(&self, name: &str) -> Option<usize> {
+        let needle = name.trim();
+        if let Ok(ix) = needle.parse::<usize>() {
+            if ix < self.buttons.len() {
+                return Some(ix);
+            }
+        }
+        if let Some(role) = DialogButtonRole::from_query(needle) {
+            if let Some(ix) = self
+                .buttons
+                .iter()
+                .position(|b| DialogButtonRole::from_id(b.id.as_ref()) == Some(role))
+            {
+                return Some(ix);
+            }
+            if role == DialogButtonRole::Cancel && self.cancel_ix < self.buttons.len() {
+                return Some(self.cancel_ix);
+            }
+        }
+        self.buttons.iter().position(|b| {
+            let lbl = b.label.as_ref();
+            b.id.as_ref().eq_ignore_ascii_case(needle)
+                || lbl == needle
+                || lbl.eq_ignore_ascii_case(needle)
+        })
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub fn debug_state(&self) -> String {
+        let labels: Vec<&str> = self.buttons.iter().map(|b| b.label.as_ref()).collect();
+        format!(
+            "open title={:?} message={:?} buttons=[{}] default={} cancel={}",
+            self.title.as_ref(),
+            self.message.as_ref(),
+            labels.join(","),
+            self.default_ix,
+            self.cancel_ix
+        )
+    }
+
+    pub fn render(&self, focus: &DialogFocus) -> AnyElement {
+        ModalFrame::new("modal-dialog", ModalPlacement::Centered, self.card(focus)).into_any_element()
+    }
+
+    /// The alert card alone, for an owner that mounts it in its own frame.
+    pub(crate) fn card(&self, focus: &DialogFocus) -> Dialog {
+        let cancel_cb = self
+            .buttons
+            .get(self.cancel_ix)
+            .map(|b| b.on_press.clone())
+            .unwrap_or_else(|| Rc::new(|_, _| {}));
+
+        let mut hasher = DefaultHasher::new();
+        self.title.as_ref().hash(&mut hasher);
+        self.default_ix.hash(&mut hasher);
+        self.buttons.len().hash(&mut hasher);
+        for b in &self.buttons {
+            b.id.as_ref().hash(&mut hasher);
+        }
+        let dialog_key = hasher.finish();
+        let active_ix = focus.resolve_button(dialog_key, self.default_ix, self.buttons.len());
+
+        let has_danger = self.buttons.iter().any(|b| b.tone == ButtonTone::Danger);
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .justify_end()
+            .gap(px(crate::shell_style::space::S2));
+        for (ix, btn) in self.buttons.iter().enumerate() {
+            let mut el = render_dialog_button(
+                btn.id.clone(),
+                btn.label.clone(),
+                btn.tone,
+                ix == self.default_ix && !has_danger,
+                btn.on_press.clone(),
+            )
+            .relative();
+            // The default button is marked by its tone; the ring follows the keys.
+            if active_ix == Some(ix) && focus.focused_ix.get().is_some() {
+                el = el.child(dialog_focus_ring());
+            }
+            actions = actions.child(el);
+        }
+
+        let cbs: Rc<Vec<Rc<dyn Fn(&mut Window, &mut App)>>> =
+            Rc::new(self.buttons.iter().map(|b| b.on_press.clone()).collect());
+        let len = self.buttons.len();
+        let default_ix = self.default_ix;
+        let activate = {
+            let focused_cell = focus.focused_ix.clone();
+            let cbs = cbs.clone();
+            move |window: &mut Window, cx: &mut App| {
+                if len == 0 {
+                    return;
+                }
+                let ix = focused_cell
+                    .get()
+                    .filter(|&i| i < len)
+                    .unwrap_or_else(|| default_ix.min(len - 1));
+                if let Some(cb) = cbs.get(ix) {
+                    cb(window, cx);
+                }
+            }
+        };
+        let activate_enter = activate.clone();
+        let activate_space = activate;
+        let cell = focus.focused_ix.clone();
+        let step = move |backward: bool, _arrow: bool, window: &mut Window, _: &mut App| {
+            if len == 0 {
+                return;
+            }
+            let cur = cell
+                .get()
+                .filter(|&i| i < len)
+                .unwrap_or_else(|| default_ix.min(len - 1));
+            cell.set(Some(step_dialog_index(cur, len, if backward { -1 } else { 1 })));
+            window.refresh();
+        };
+
+        Dialog::alert("modal-dialog")
+            .title(self.title.clone())
+            .description(self.message.clone())
+            .footer(actions)
+            .keys(
+                focus,
+                move |window, cx| cancel_cb(window, cx),
+                (len > 0).then_some(move |window: &mut Window, cx: &mut App| activate_enter(window, cx)),
+            )
+            .focus_keys(step, move |window, cx| activate_space(window, cx))
+    }
+}
+
+pub(crate) fn render_dialog_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    tone: ButtonTone,
+    default_accent: bool,
+    on_press: Rc<dyn Fn(&mut Window, &mut App)>,
+) -> Stateful<Div> {
+    let p = crate::theme::palette();
+    let (bg, fg, border, hover_bg): (Hsla, Hsla, Hsla, Hsla) = match tone {
+        ButtonTone::Primary => (p.accent, p.paper, p.accent, p.primary_hover),
+        ButtonTone::Danger => (p.danger, p.paper, p.danger, p.danger_hover),
+        ButtonTone::Secondary if default_accent => (p.panel, p.ink, p.accent, p.hover),
+        ButtonTone::Secondary => (p.paper, p.ink, p.line, p.hover),
+    };
+    let md = crate::shell_style::typography::CHROME_MD;
+    div()
+        .id(id)
+        .h(px(crate::shell_style::layout::CONTROL_H))
+        .px(px(crate::shell_style::space::S3))
+        .rounded(px(crate::shell_style::radius::SM))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(md.size))
+        .line_height(px(md.line_height))
+        .text_color(fg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_press(window, cx);
+        })
+        .child(label.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_dialog() -> ModalDialog {
+        ModalDialog {
+            title: "在系统浏览器打开外部链接？".into(),
+            message: "https://example.com".into(),
+            buttons: vec![
+                DialogButton {
+                    id: "cancel".into(),
+                    label: "取消".into(),
+                    tone: ButtonTone::Secondary,
+                    on_press: Rc::new(|_, _| {}),
+                },
+                DialogButton {
+                    id: "open".into(),
+                    label: "打开".into(),
+                    tone: ButtonTone::Primary,
+                    on_press: Rc::new(|_, _| {}),
+                },
+            ],
+            default_ix: 0,
+            cancel_ix: 0,
+        }
+    }
+
+    #[test]
+    fn find_button_matches_chinese_english_aliases_and_indices() {
+        let d = sample_dialog();
+        assert_eq!(d.find_button("取消"), Some(0));
+        assert_eq!(d.find_button("cancel"), Some(0));
+        assert_eq!(d.find_button("打开"), Some(1));
+        assert_eq!(d.find_button("Open"), Some(1));
+        assert_eq!(d.find_button("0"), Some(0));
+        assert_eq!(d.find_button("1"), Some(1));
+        assert_eq!(d.find_button("nope"), None);
+    }
+
+    #[test]
+    fn find_button_matches_typed_role_with_english_labels() {
+        let d = ModalDialog {
+            title: "Save changes?".into(),
+            message: "note.md".into(),
+            buttons: vec![
+                DialogButton {
+                    id: "save-cancel".into(),
+                    label: "Cancel".into(),
+                    tone: ButtonTone::Secondary,
+                    on_press: Rc::new(|_, _| {}),
+                },
+                DialogButton {
+                    id: "save-discard".into(),
+                    label: "Discard changes".into(),
+                    tone: ButtonTone::Secondary,
+                    on_press: Rc::new(|_, _| {}),
+                },
+                DialogButton {
+                    id: "save-save".into(),
+                    label: "Save".into(),
+                    tone: ButtonTone::Primary,
+                    on_press: Rc::new(|_, _| {}),
+                },
+            ],
+            default_ix: 2,
+            cancel_ix: 0,
+        };
+        assert_eq!(d.find_button("cancel"), Some(0));
+        assert_eq!(d.find_button("取消"), Some(0));
+        assert_eq!(d.find_button("discard"), Some(1));
+        assert_eq!(d.find_button("不保存"), Some(1));
+        assert_eq!(d.find_button("放弃修改"), Some(1));
+        assert_eq!(d.find_button("save"), Some(2));
+        assert_eq!(d.find_button("保存"), Some(2));
+        assert_eq!(d.find_button("Discard changes"), Some(1));
+    }
+
+    #[test]
+    fn wrap_long_message_breaks_long_urls_cleanly() {
+        let url = "https://example.com/very/long/path/segment/alpha/beta/gamma?foo=bar&baz=qux";
+        let lines = wrap_long_message(url, 32);
+        assert!(lines.len() >= 2);
+        assert_eq!(lines.concat(), url);
+        assert!(lines.iter().all(|l| l.chars().count() <= 32));
+    }
+
+    #[test]
+    fn step_dialog_index_wraps_forward_backward_and_empty() {
+        assert_eq!(step_dialog_index(0, 0, 1), 0);
+        assert_eq!(step_dialog_index(0, 0, -1), 0);
+        assert_eq!(step_dialog_index(0, 2, 1), 1);
+        assert_eq!(step_dialog_index(1, 2, 1), 0);
+        assert_eq!(step_dialog_index(0, 2, -1), 1);
+        assert_eq!(step_dialog_index(2, 3, 1), 0);
+        assert_eq!(step_dialog_index(0, 3, -1), 2);
+    }
+
+    #[test]
+    fn resolve_button_resets_when_dialog_key_changes() {
+        let key_cell = Rc::new(Cell::new(0u64));
+        let focus_cell = Rc::new(Cell::new(None::<usize>));
+        let resolve = |key: u64, default_ix: usize, len: usize| -> Option<usize> {
+            if len == 0 {
+                return None;
+            }
+            if key_cell.get() != key {
+                key_cell.set(key);
+                focus_cell.set(None);
+            }
+            Some(focus_cell.get().filter(|&i| i < len).unwrap_or_else(|| default_ix.min(len - 1)))
+        };
+
+        assert_eq!(resolve(10, 0, 2), Some(0));
+        focus_cell.set(Some(1));
+        assert_eq!(resolve(10, 0, 2), Some(1));
+        // New dialog key resets focus back to its default_ix.
+        assert_eq!(resolve(20, 2, 3), Some(2));
+        assert_eq!(focus_cell.get(), None);
+        assert_eq!(resolve(20, 2, 0), None);
+    }
+
+    #[test]
+    fn step_focus_order_wraps_typed_stops_and_keeps_an_empty_order() {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Stop {
+            A,
+            B,
+            C,
+            Gone,
+        }
+        use Stop::*;
+        let order = [A, B, C];
+        assert_eq!(step_focus_order(&order, A, false), B);
+        assert_eq!(step_focus_order(&order, C, false), A);
+        assert_eq!(step_focus_order(&order, A, true), C);
+        // A stop the dialog no longer shows steps from the first one.
+        assert_eq!(step_focus_order(&order, Gone, false), B);
+        assert_eq!(step_focus_order(&order, Gone, true), C);
+        assert_eq!(step_focus_order(&[], Gone, false), Gone);
+    }
+
+    #[test]
+    fn characterize_dialog_index_and_focus_order_policies() {
+        assert_eq!(step_dialog_index(0, 0, 1), 0);
+        assert_eq!(step_dialog_index(3, 0, -1), 0);
+        assert_eq!(step_dialog_index(0, 1, 1), 0);
+        assert_eq!(step_dialog_index(0, 1, -1), 0);
+        assert_eq!(step_dialog_index(9, 1, 1), 0);
+        assert_eq!(step_dialog_index(9, 3, 1), 0);
+        assert_eq!(step_dialog_index(9, 3, -1), 1);
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum Stop {
+            Only,
+            Gone,
+        }
+        assert_eq!(step_focus_order(&[], Stop::Only, true), Stop::Only);
+        assert_eq!(step_focus_order(&[Stop::Only], Stop::Only, false), Stop::Only);
+        assert_eq!(step_focus_order(&[Stop::Only], Stop::Only, true), Stop::Only);
+        assert_eq!(step_focus_order(&[Stop::Only], Stop::Gone, false), Stop::Only);
+        assert_eq!(step_focus_order(&[Stop::Only], Stop::Gone, true), Stop::Only);
+    }
+
+    /// The enter motion is `180 ms`: still moving one refresh before it,
+    /// settled on the first refresh at or past it, opacity rising all along.
+    #[test]
+    fn modal_motion_runs_for_180_ms() {
+        use crate::motion::{FrameTick, Tween, mix_number};
+        use std::time::Duration;
+        assert_eq!(MODAL_MOTION, Duration::from_millis(180));
+        let period = Duration::from_secs_f64(1.0 / 60.0);
+        let tick = |n: u64| FrameTick { seq: n, time: period.mul_f64(n as f64), period };
+        let mut tween = Tween::new(0.0f32);
+        // The first frame shows the card hidden; the clock starts one refresh before the next.
+        let (first, running) = tween.sample(1.0, tick(1), modal_motion_timing(), mix_number, String::new);
+        assert_eq!((first, running), (0.0, true));
+        assert_eq!(modal_frame_opacity(first), Some(0.0));
+        let mut last = first;
+        let mut settled_at = None;
+        for n in 2..40u64 {
+            let (t, running) = tween.sample(1.0, tick(n), modal_motion_timing(), mix_number, String::new);
+            let elapsed = period.mul_f64((n - 1) as f64);
+            if !running {
+                assert_eq!(t, 1.0);
+                assert_eq!(modal_frame_opacity(t), None, "a settled frame applies no opacity");
+                settled_at = Some(elapsed);
+                break;
+            }
+            assert!(t > last && t < 1.0, "t={t} after {elapsed:?}");
+            last = t;
+        }
+        let settled_at = settled_at.expect("the motion settles");
+        assert!(settled_at >= MODAL_MOTION, "settled after {settled_at:?}");
+        assert!(settled_at < MODAL_MOTION + period, "settled after {settled_at:?}");
+    }
+
+    #[test]
+    fn modal_frame_opacity_is_dropped_once_in_place() {
+        assert_eq!(modal_frame_opacity(0.0), Some(0.0));
+        assert_eq!(modal_frame_opacity(0.5), Some(0.5));
+        assert_eq!(modal_frame_opacity(1.0), None);
+    }
+
+    #[cfg(feature = "shot")]
+    struct FrameHost {
+        focus: DialogFocus,
+        dialog: ModalDialog,
+    }
+
+    #[cfg(feature = "shot")]
+    impl gpui::Render for FrameHost {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div().relative().size_full().child(self.dialog.render(&self.focus))
+        }
+    }
+
+    /// The opacities the alert frame applies from opening until it settles
+    /// (at most about `800 ms` of redraws).
+    #[cfg(feature = "shot")]
+    fn frame_opacities_after_open(reduced: bool) -> Vec<Option<f32>> {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(reduced));
+        FRAME_OPACITY.with(|seen| seen.borrow_mut().clear());
+        let (_host, vcx) = cx.add_window_view(|_, cx| FrameHost { focus: DialogFocus::new(cx), dialog: sample_dialog() });
+        vcx.run_until_parked();
+        for _ in 0..40 {
+            if FRAME_OPACITY.with(|seen| seen.borrow().last().is_some_and(Option::is_none)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+        }
+        FRAME_OPACITY.with(|seen| seen.borrow().clone())
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn alert_frame_fades_in_then_draws_unchanged_and_reduced_motion_skips_the_fade() {
+        let seen = frame_opacities_after_open(false);
+        assert_eq!(seen.first(), Some(&Some(0.0)), "the first frame starts hidden: {seen:?}");
+        assert_eq!(seen.last(), Some(&None), "the frame settles: {seen:?}");
+        let moving: Vec<f32> = seen.iter().flatten().copied().collect();
+        assert!(moving.windows(2).all(|w| w[0] <= w[1]), "opacity only rises: {seen:?}");
+        assert!(moving.len() >= 2, "it fades over several frames: {seen:?}");
+
+        let reduced = frame_opacities_after_open(true);
+        assert!(!reduced.is_empty() && reduced.iter().all(Option::is_none), "no fade: {reduced:?}");
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn group_settings_export_and_diagram_viewer_fade_in_and_respect_reduced_motion() {
+        use marklore_core::edit::TextPath;
+        use crate::settings_ui::PageId;
+        use crate::tabbar_ext::GroupDialogMode;
+
+        for kind in 0..4usize {
+            for reduced in [false, true] {
+                let mut cx = gpui::TestAppContext::single();
+                cx.update(|cx| cx.set_reduce_motion(reduced));
+                let font = gpui::font("sans");
+                let style = crate::textblock::TextStyle {
+                    font: font.clone(),
+                    mono: font,
+                    size: px(16.0),
+                    color: gpui::Hsla::default(),
+                    muted: gpui::Hsla::default(),
+                    link: gpui::Hsla::default(),
+                    code_bg: gpui::Hsla::default(),
+                    caret: gpui::Hsla::default(),
+                    selection: gpui::Hsla::default(),
+                    line_height: 1.7,
+                    cjk: "".into(),
+                    dpr: 1.0,
+                };
+                let settings_path = std::env::temp_dir().join(format!(
+                    "marklore-modal-motion-{kind}-{reduced}-{}.cfg",
+                    std::process::id()
+                ));
+                let (shell, vcx) = cx.add_window_view(move |window, cx| {
+                    crate::shell::Shell::new(
+                        None,
+                        Default::default(),
+                        style,
+                        "test",
+                        100,
+                        settings_path,
+                        window,
+                        cx,
+                    )
+                });
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| s.new_note(w, cx));
+                });
+                vcx.run_until_parked();
+
+                FRAME_OPACITY.with(|seen| seen.borrow_mut().clear());
+                vcx.update(|w, cx| {
+                    shell.update(cx, |s, cx| match kind {
+                        0 => {
+                            let tid = s.tabs[0].id;
+                            s.open_group_dialog(GroupDialogMode::CreateForTab(tid), w, cx);
+                        }
+                        1 => s.open_settings(Some(PageId::Appearance), w, cx),
+                        2 => s.open_export_dialog(w, cx),
+                        _ => {
+                            let ed = s.tabs[0].editor().cloned().unwrap();
+                            ed.update(cx, |e, cx| {
+                                e.apply_document_text(
+                                    "```mermaid\ngraph TD\nA-->B\n```\n".into(),
+                                    true,
+                                    cx,
+                                );
+                                e.open_diagram_viewer(
+                                    &TextPath { block: 0, steps: Vec::new(), cell: None },
+                                    w,
+                                    cx,
+                                )
+                                .expect("open diagram viewer");
+                            });
+                        }
+                    });
+                });
+                vcx.run_until_parked();
+                for _ in 0..40 {
+                    if FRAME_OPACITY.with(|seen| seen.borrow().last().is_some_and(Option::is_none)) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    vcx.update(|w, _| w.refresh());
+                    vcx.run_until_parked();
+                }
+                let seen = FRAME_OPACITY.with(|seen| seen.borrow().clone());
+                if reduced {
+                    assert!(
+                        !seen.is_empty() && seen.iter().all(Option::is_none),
+                        "kind={kind} reduced motion should skip fade: {seen:?}"
+                    );
+                } else {
+                    assert_eq!(seen.first(), Some(&Some(0.0)), "kind={kind} starts hidden: {seen:?}");
+                    assert_eq!(seen.last(), Some(&None), "kind={kind} settles: {seen:?}");
+                    let moving: Vec<f32> = seen.iter().flatten().copied().collect();
+                    assert!(moving.windows(2).all(|w| w[0] <= w[1]), "kind={kind} rises: {seen:?}");
+                    assert!(moving.len() >= 2, "kind={kind} fades over frames: {seen:?}");
+                }
+            }
+        }
+    }
+}

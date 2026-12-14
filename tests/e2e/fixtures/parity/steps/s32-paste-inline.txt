@@ -1,0 +1,3 @@
+caret-after 第一步
+paste  $x^2$ 与 **粗** 
+save @OUT/s32-paste-inline.md

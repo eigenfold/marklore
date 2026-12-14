@@ -1,0 +1,6 @@
+caret-at 第三条
+key ctrl-end
+type Z
+key ctrl-home
+type A
+save @OUT/s22-doc-edges.md

@@ -1,0 +1,79 @@
+[workspace]
+resolver = "3"
+members = ["crates/marklore-core", "crates/marklore-index", "crates/marklore-math", "crates/marklore-gate", "crates/marklore-ai", "crates/marklore-gate-migrate", "vendor/ondine-compiler"]
+
+[workspace.package]
+edition = "2024"
+version = "0.7.0-preview.1"
+publish = false
+license = "MIT"
+
+[workspace.dependencies]
+# 0.13.6 on crates.io lacks ENABLE_CJK_FRIENDLY_EMPHASIS (L7); pinned to a main commit.
+pulldown-cmark = { git = "https://github.com/pulldown-cmark/pulldown-cmark", rev = "584c92bc4d1d400fca52d9bf6eb27ebd685bcff5", default-features = false, features = ["std"] }
+ratex-parser = "0.1.16"
+ratex-layout = "0.1.16"
+ratex-types = "0.1.16"
+ratex-katex-fonts = "0.1.16"
+
+# Fast to build and fast enough to judge typing and scrolling (L11).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.package.gpui-fast]
+opt-level = 2
+debug = "line-tables-only"
+
+[profile.dev.package.gpui-fast-windows]
+opt-level = 2
+debug = "line-tables-only"
+
+[profile.dev.package.gpui-fast-d3d11]
+opt-level = 2
+debug = "line-tables-only"
+
+# Windows test builds, cross-compiled on Linux (L10): optimised, without debug
+# assertions. GPUI's Windows renderer precompiles its shaders with fxc.exe only
+# when built on Windows; the vendored copy compiles them at run time, optimised,
+# otherwise (`gpui_runtime_shaders`, vendor/PATCHES.md).
+[profile.gate]
+inherits = "release"
+debug-assertions = false
+overflow-checks = false
+lto = false
+codegen-units = 16
+incremental = true
+debug = "line-tables-only"
+
+[profile.gate.package."*"]
+debug = false
+
+[profile.gate.package.gpui-fast]
+debug = "line-tables-only"
+
+[profile.gate.package.gpui-fast-windows]
+debug = "line-tables-only"
+
+[profile.gate.package.gpui-fast-d3d11]
+debug = "line-tables-only"
+
+# Public distribution build (scripts/build-dist.sh): strips symbols and debug info
+# and uses fat LTO (47.88 MiB vs 50.30 MiB gate / 51.08 MiB thin LTO, peak ~3.6 GiB).
+# Keeps panic = "unwind" because vendored GPUI uses std::panic::catch_unwind.
+[profile.dist]
+inherits = "release"
+debug = false
+debug-assertions = false
+overflow-checks = false
+strip = "symbols"
+lto = "fat"
+
+# Vendored GPUI patches (see vendor/PATCHES.md).
+[patch.crates-io]
+gpui-fast = { path = "vendor/gpui-fast" }
+gpui-fast-windows = { path = "vendor/gpui-fast-windows" }
+gpui-fast-d3d11 = { path = "vendor/gpui-fast-d3d11" }

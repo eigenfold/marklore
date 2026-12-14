@@ -1,0 +1,84 @@
+shot @SHOT/m00-closed-light.png
+click-math 0
+type  + d^2
+shot @SHOT/m01-open-light.png
+theme dark
+shot @SHOT/m01-open-dark.png
+theme light
+save @OUT/m01.md
+click-after before formulas.
+save @OUT/m02.md
+click-math 0
+key shift-left
+key shift-left
+key shift-left
+key ctrl-c
+key right
+type  + 
+key ctrl-v
+save @OUT/m03.md
+click-after before formulas.
+key down
+key down
+key down
+key enter
+key end
+wait 700
+key enter
+compose hanzi
+type 汉字
+type  + y
+save @OUT/m04.md
+key right
+shot @SHOT/m04-error-open-light.png
+key escape
+save @OUT/m05.md
+wait 700
+caret-after before formulas.
+type  Edit.
+wait 700
+key ctrl-z
+save @OUT/m06.md
+key ctrl-z
+save @OUT/m07.md
+key ctrl-y
+save @OUT/m08.md
+caret-after List item before formula
+key down
+key down
+key enter
+key end
+type  + 0
+key escape
+caret-after Quote before formula
+key down
+key down
+key enter
+key end
+type  + 0
+key escape
+save @OUT/m09.md
+caret-after After formulas.
+key enter
+type $$
+key enter
+type E = mc^2
+key shift-enter
+type $$ 
+type p^2 + q^2
+key escape
+save @OUT/m10.md
+caret-at Intro paragraph
+click-math 0
+key ctrl-a
+key backspace
+key escape
+save @OUT/m11.md
+caret-at Intro paragraph
+key end
+wait 700
+key delete
+save @OUT/m12.md
+wait 700
+key ctrl-z
+save @OUT/m13.md

@@ -1,0 +1,20 @@
+resize 1280x800
+settings-set theme light
+settings-set language zh
+settings-set typeface serif
+settings-set library-placement hidden
+settings-set outline-placement right
+settings-set outline-anchors all
+open-tree 02-理工与排版/双语谱分析与折叠.md
+mode read
+library-idle
+backlinks-wait
+fold 3
+wait 350
+mouse-down 其旁瓣按
+mouse-move-after 快速滚降。
+mouse-up
+key ctrl-alt-m
+ai-mark-type 补充高阶余弦窗在端点处的导数阶数对比
+wait 200
+shot out/reading-typography.png

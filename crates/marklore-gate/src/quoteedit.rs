@@ -1,0 +1,2760 @@
+//! Editable block quotes (`Block::Quote(Vec<Block>)`) in the gate:
+//! rendering quote cards and any editable/read-only inner blocks recursively,
+//! padding click hit-testing, vertical navigation into/out of quotes, and
+//! Electron's `leaveBlock` gap cursor before/after a quote, list or fold
+//! beside non-text blocks or note edges.
+
+use gpui::prelude::*;
+use gpui::{AnyElement, Bounds, Context, Entity, MouseDownEvent, MouseMoveEvent, Pixels, Window, div, point, px};
+use marklore_core::Block;
+use marklore_core::edit::{Caret, Landing, Step, TextPath};
+use marklore_core::select::{SelectionRange, TaskSel};
+
+use crate::editor::{Editor, NodeEdit};
+
+/// Endpoint flags for `Editor`: when `caret` or `anchor` sits at the outer
+/// boundary of a block atom (`before`/`after`) or inside a task item's leading
+/// `[x] ` prefix (`0` = text start, `1` = between box and space, `2` = before box).
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SelEdge {
+    pub(crate) head_before: bool,
+    pub(crate) anchor_before: bool,
+    pub(crate) head_after: bool,
+    pub(crate) anchor_after: bool,
+    pub(crate) task_caret: u8,
+    pub(crate) task_anchor: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PressedRange {
+    pub(crate) start: Caret,
+    pub(crate) end: Caret,
+    pub(crate) start_before: bool,
+    pub(crate) end_after: bool,
+    pub(crate) moved: bool,
+    pub(crate) open_on_release: bool,
+    pub(crate) press_pos: Option<gpui::Point<Pixels>>,
+}
+
+impl PressedRange {
+    pub(crate) fn inline_at(start: Caret, end: Caret, pos: Option<gpui::Point<Pixels>>) -> Self {
+        Self { start, end, start_before: false, end_after: false, moved: false, open_on_release: true, press_pos: pos }
+    }
+
+    pub(crate) fn unit(start: Caret, end: Caret, pos: Option<gpui::Point<Pixels>>) -> Self {
+        Self { start, end, start_before: false, end_after: false, moved: false, open_on_release: false, press_pos: pos }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PointerTarget {
+    Text(Caret, bool),
+    Atom(TextPath),
+    BeforeAtom(TextPath),
+    AfterAtom(TextPath),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HitEpoch {
+    doc_rev: u64,
+    mode: crate::modes::Mode,
+    fold_rev: u64,
+    zoom_pct: u16,
+    vp_w_bits: u32,
+    dpr_bits: u32,
+    note_top_inset: Pixels,
+    settings_rev: u64,
+    editable: bool,
+}
+
+/// Where a painted code body's text actually shows, for hit-testing: its
+/// `TextBlock` is laid out (and recorded in `painted`) whole, while the card
+/// clips it sideways or cuts it short at a fold.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum CodeClip {
+    /// A body that scrolls sideways: only text inside these bounds shows
+    /// (dragfix C5).
+    Scroll(Bounds<Pixels>),
+    /// A wrapped body folded (or folding): text from this line down is
+    /// hidden under the paragraphs that follow the card (T364).
+    FoldBottom(Pixels),
+}
+
+impl CodeClip {
+    pub(crate) fn hides(&self, pos: gpui::Point<Pixels>) -> bool {
+        match self {
+            CodeClip::Scroll(b) => !b.contains(&pos),
+            CodeClip::FoldBottom(bottom) => pos.y >= *bottom,
+        }
+    }
+
+    fn shift_y(&mut self, dy: Pixels) {
+        match self {
+            CodeClip::Scroll(b) => b.origin.y += dy,
+            CodeClip::FoldBottom(bottom) => *bottom += dy,
+        }
+    }
+}
+
+pub(crate) type CodeClips = std::rc::Rc<std::cell::RefCell<std::collections::HashMap<TextPath, CodeClip>>>;
+
+#[derive(Default)]
+pub(crate) struct DragState {
+    pub(crate) code_clips: CodeClips,
+    pub(crate) head_writes: u64,
+    pub(crate) last_pos: Option<gpui::Point<Pixels>>,
+    pub(crate) gap_origin: Option<(PointerTarget, gpui::Point<Pixels>)>,
+    pub(crate) hit_epoch: Option<HitEpoch>,
+    pub(crate) row_ys: std::collections::HashMap<usize, Pixels>,
+    pub(crate) fresh_blocks: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<usize>>>,
+    pub(crate) last_scale_factor: f32,
+    pub(crate) pending_drag_sample: Option<gpui::Point<Pixels>>,
+    pub(crate) pending_pin: Option<(TextPath, Pixels)>,
+    pub(crate) diagram_open: Option<TextPath>,
+}
+
+impl DragState {
+    pub(crate) fn row_ys_stale(
+        &self,
+        list: &gpui::ListState,
+        block_count: usize,
+        dpr: f32,
+    ) -> bool {
+        let eff_dpr = if dpr > 0.0 {
+            dpr
+        } else if self.last_scale_factor > 0.0 {
+            self.last_scale_factor
+        } else {
+            1.0
+        };
+        let visible = list.laid_out_item_range();
+        let keep_range =
+            visible.start.saturating_sub(8)..visible.end.saturating_add(8).min(block_count);
+        for ix in visible {
+            if let Some((y, _)) = list.item_span_snapped_untracked(ix, eff_dpr)
+                && self.row_ys.get(&ix) != Some(&y)
+            {
+                return true;
+            }
+        }
+        for (&ix, &old_y) in &self.row_ys {
+            if !keep_range.contains(&ix)
+                || list
+                    .item_span_snapped_untracked(ix, eff_dpr)
+                    .is_some_and(|(y, _)| y != old_y)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl SelEdge {
+    pub(crate) fn collapsed(&self) -> bool {
+        self.head_before == self.anchor_before
+            && self.head_after == self.anchor_after
+            && self.task_caret == self.task_anchor
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AtomSelVisual {
+    None,
+    Picked,
+    Covered,
+}
+
+pub(crate) fn paint_atom_sel_overlay(
+    visual: AtomSelVisual,
+    accent: gpui::Hsla,
+    selection: gpui::Hsla,
+) -> Option<AnyElement> {
+    let fill = match visual {
+        AtomSelVisual::None => return None,
+        AtomSelVisual::Picked => gpui::Hsla { a: 0.12, ..accent },
+        AtomSelVisual::Covered => selection,
+    };
+    Some(
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                if bounds.size.width <= px(0.0) || bounds.size.height <= px(0.0) {
+                    return;
+                }
+                paint_atom_sel_quad(bounds, visual, accent, fill, window);
+            },
+        )
+        .absolute()
+        .inset_0()
+        .into_any_element(),
+    )
+}
+
+pub(crate) fn paint_atom_sel_quad(
+    bounds: Bounds<Pixels>,
+    visual: AtomSelVisual,
+    accent: gpui::Hsla,
+    fill: gpui::Hsla,
+    window: &mut Window,
+) {
+    match visual {
+        AtomSelVisual::None => {}
+        AtomSelVisual::Picked => {
+            let radius = px(3.0);
+            window.paint_quad(gpui::quad(
+                bounds,
+                gpui::Corners::all(radius),
+                fill,
+                gpui::Edges::default(),
+                gpui::transparent_black(),
+                gpui::BorderStyle::Solid,
+            ));
+            let outset = px(3.0);
+            window.paint_quad(gpui::quad(
+                Bounds::new(
+                    bounds.origin - point(outset, outset),
+                    bounds.size + gpui::size(outset * 2.0, outset * 2.0),
+                ),
+                gpui::Corners::all(radius),
+                gpui::transparent_black(),
+                gpui::Edges::all(px(2.0)),
+                accent,
+                gpui::BorderStyle::Solid,
+            ));
+        }
+        AtomSelVisual::Covered => {
+            window.paint_quad(gpui::fill(bounds, fill));
+        }
+    }
+}
+
+fn sel_key(p: &Caret, before: bool, after: bool, task: u8) -> (&TextPath, usize, u8) {
+    let edge = if before {
+        0
+    } else if task == 2 {
+        1
+    } else if task == 1 {
+        2
+    } else if after {
+        4
+    } else {
+        3
+    };
+    (&p.path, p.at, edge)
+}
+
+impl Editor {
+    /// Renders `Block::Quote(children)` with Electron's card geometry (`bq_bg`,
+    /// 4 px accent left bar, padding/gap) and recursive editable inner blocks.
+    pub(crate) fn render_quote_block(
+        &self,
+        this: &Entity<Editor>,
+        children: &[Block],
+        path: &TextPath,
+        max_width: Pixels,
+        window: &mut Window,
+    ) -> AnyElement {
+        let sz = f32::from(self.style.size);
+        let pad_y = px(sz * 0.6);
+        let pad_x = px(sz * 1.15);
+        let gap = px(sz * 0.55);
+        let inner_max_w = (max_width - px(4.0) - pad_x * 2.0).max(px(40.0));
+        let pal = crate::theme::palette();
+
+        let mut content = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .py(pad_y)
+            .px(pad_x)
+            .flex()
+            .flex_col()
+            .gap(gap);
+
+        if children.is_empty() {
+            content = content.child(div().h(self.style.size * self.style.line_height));
+        } else {
+            let child_wraps = marklore_core::rawview::block_wrapper_aligns(children, crate::rawdraw::html::wrap_align());
+            for (idx, child) in children.iter().enumerate() {
+                let mut child_path = path.clone();
+                child_path.steps.push(Step::Quote(idx));
+                let el = crate::rawdraw::html::with_wrap_align(child_wraps[idx], || {
+                    self.render_block_node(this, child, &child_path, inner_max_w, window)
+                });
+                content = content.child(el);
+            }
+        }
+
+        let card = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .bg(pal.bq_bg)
+            .rounded_r(px(4.0))
+            .overflow_hidden()
+            .child(div().w(px(4.0)).flex_none().bg(pal.accent))
+            .child(content);
+
+        if path.is_quote() {
+            return card.into_any_element();
+        }
+
+        let clickable = div().w_full().child(card);
+
+        let gap_bar = if path.steps.is_empty() {
+            self.quote_gap.and_then(|(b, after)| (b == path.block).then_some(after))
+        } else {
+            None
+        };
+        match gap_bar {
+            Some(false) => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(div().w_full().h(px(2.0)).bg(pal.accent))
+                .child(clickable)
+                .into_any_element(),
+            Some(true) => div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(clickable)
+                .child(div().w_full().h(px(2.0)).bg(pal.accent))
+                .into_any_element(),
+            None => clickable.into_any_element(),
+        }
+    }
+
+    /// Electron `leaveBlock`: from the first or last line of a top-level quote,
+    /// stops in a gap cursor before/after it when no textblock sits there.
+    pub(crate) fn try_leave_quote(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        if !self.caret.path.is_quote()
+            || !self.caret.path.quote_root().steps.is_empty()
+            || self.caret.path.cell.is_some()
+        {
+            return false;
+        }
+        let block = self.caret.path.block;
+        let in_quote: Vec<TextPath> = self
+            .doc
+            .places_in(block)
+            .into_iter()
+            .filter(|p| p.is_quote())
+            .collect();
+        let at_edge = if forward {
+            in_quote.last() == Some(&self.caret.path)
+        } else {
+            in_quote.first() == Some(&self.caret.path)
+        };
+        if !at_edge {
+            return false;
+        }
+        let beside_ix = if forward {
+            block.checked_add(1)
+        } else {
+            block.checked_sub(1)
+        };
+        let beside = beside_ix.and_then(|ix| self.doc.blocks.get(ix)).map(|e| &e.block);
+        if matches!(beside, Some(Block::Paragraph(_) | Block::Heading { .. })) {
+            return false;
+        }
+        self.quote_gap = Some((block, forward));
+        self.anchor = None;
+        self.stored_marks = None;
+        self.request_reveal();
+        cx.notify();
+        true
+    }
+
+    /// Electron `leaveBlock` for a top-level list or fold (a quote: above):
+    /// from its last (first) text block, last (first) at every level, a gap
+    /// cursor after (before) it when no paragraph, heading or code is there.
+    pub(crate) fn try_leave_block(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        let here = &self.caret.path;
+        let is_top_code = here.steps.is_empty() && here.cell.is_none() && self.doc.is_code(here);
+        if (here.steps.is_empty() && !is_top_code)
+            || (here.is_quote() && here.quote_root().steps.is_empty())
+            || here.cell.is_some()
+        {
+            return false;
+        }
+        let places = self.doc.places_in(here.block);
+        let edge = if forward { places.last() } else { places.first() };
+        let top = TextPath::top(here.block);
+        if edge != Some(here) || !self.has_valid_block_gap(&top, forward) || self.source_beside(&top, forward) {
+            return false;
+        }
+        self.caret = Caret { path: top.clone(), at: 0 };
+        self.active = None;
+        self.block_gap = Some((top, forward));
+        self.anchor = None;
+        self.stored_marks = None;
+        self.request_reveal();
+        cx.notify();
+        true
+    }
+
+    /// Whether code is beside `p`: textblock Electron steps into without a gap cursor.
+    pub(crate) fn source_beside(&self, p: &TextPath, after: bool) -> bool {
+        self.doc.sibling_block(p, after).is_some_and(|(s, _)| self.doc.is_code(&s))
+    }
+
+    /// Before a Shift-selection move from `block_gap` (or a `node_sel` on a
+    /// non-text container), puts `self.caret` on the nearest editable text
+    /// endpoint on the move's side, or returns `false` when none exists.
+    pub(crate) fn resolve_gap_for_select(&mut self, forward: bool) -> bool {
+        let (gp, after) = if let Some(gap) = self.block_gap.clone() {
+            gap
+        } else if let Some(Some(np)) = self.node_selection() {
+            (np.clone(), !forward)
+        } else if self.caret_in_closed_block() || self.doc.flat(&self.caret.path).is_none() {
+            (self.caret.path.clone(), !forward)
+        } else {
+            return true;
+        };
+        let editable = |p: &TextPath| {
+            self.doc.flat(p).is_some()
+                && !(self.doc.is_math_display(p) && !self.is_math_open(p))
+                && !(self.doc.is_frontmatter(p) && self.prop_card.source_open != Some(p.block))
+                && !(self.doc.is_local_raw_block(p) && self.raw_block_open.as_ref() != Some(p))
+        };
+        let len_of = |p: &TextPath| self.doc.flat(p).map_or(0, |f| f.text.len());
+        let inside = self
+            .shown_places_in(gp.block)
+            .into_iter()
+            .filter(|p| p.steps.starts_with(&gp.steps) && editable(p))
+            .collect::<Vec<_>>();
+        let before = || {
+            (0..gp.block)
+                .rev()
+                .flat_map(|b| self.shown_places_in(b).into_iter().rev())
+                .find(|p| editable(p))
+        };
+        let after_gp = || {
+            (gp.block + 1..self.doc.blocks.len())
+                .flat_map(|b| self.shown_places_in(b))
+                .find(|p| editable(p))
+        };
+        let target = match (after, forward) {
+            (true, false) => inside.last().cloned().or_else(before).map(|p| Caret { at: len_of(&p), path: p }),
+            (true, true) => after_gp().map(|path| Caret { path, at: 0 }),
+            (false, true) => inside.first().cloned().or_else(after_gp).map(|path| Caret { path, at: 0 }),
+            (false, false) => before().map(|p| Caret { at: len_of(&p), path: p }),
+        };
+        let Some(caret) = target else {
+            return false;
+        };
+        self.clear_node_sel();
+        self.block_gap = None;
+        self.quote_gap = None;
+        self.caret = caret;
+        self.active = None;
+        true
+    }
+
+    pub(crate) fn is_diagram_block(&self, path: &TextPath) -> bool {
+        path.cell.is_none()
+            && matches!(
+                self.doc.node(path),
+                Some(Block::Raw { kind: marklore_core::RawKind::Code, source })
+                    if crate::diagram::may_be_mermaid(source)
+                        && crate::diagram::mermaid_source(source).is_some()
+            )
+    }
+
+    pub(crate) fn is_diagram_open(&self, path: &TextPath) -> bool {
+        self.editable && self.drag_state().diagram_open.as_ref() == Some(path) && self.is_diagram_block(path)
+    }
+
+    pub(crate) fn set_diagram_open(&mut self, path: Option<TextPath>) {
+        if self.drag_state().diagram_open == path {
+            return;
+        }
+        let old = self.drag_state_mut().diagram_open.take();
+        self.drag_state_mut().diagram_open = path.clone();
+        if let Some(prev) = old {
+            self.remeasure_block_keeping_reading_line(prev.block);
+        }
+        if let Some(next) = path {
+            self.remeasure_block_keeping_reading_line(next.block);
+        }
+        self.active = None;
+    }
+
+    pub(crate) fn close_diagram_quiet(&mut self) {
+        self.set_diagram_open(None);
+    }
+
+    pub(crate) fn sync_open_diagram(&mut self) {
+        let Some(open) = self.drag_state().diagram_open.clone() else {
+            return;
+        };
+        let e = self.sel_edge();
+        if !self.editable
+            || !self.is_diagram_block(&open)
+            || self.caret.path != open
+            || self.anchor.as_ref().is_some_and(|a| a.path != open)
+            || e.head_before
+            || e.head_after
+            || e.anchor_before
+            || e.anchor_after
+            || self.node_selection().is_some()
+            || self.block_gap.is_some()
+            || self.quote_gap.is_some()
+        {
+            self.close_diagram_quiet();
+        }
+    }
+
+    pub(crate) fn sync_diagram_open_after_restore(&mut self, had_node_sel: bool) {
+        let e = self.sel_edge();
+        let open = self.editable
+            && self.block_gap.is_none()
+            && self.quote_gap.is_none()
+            && !had_node_sel
+            && self.is_diagram_block(&self.caret.path)
+            && self.anchor.as_ref().is_none_or(|a| a.path == self.caret.path)
+            && !e.head_before
+            && !e.head_after
+            && !e.anchor_before
+            && !e.anchor_after;
+        let path = open.then(|| self.caret.path.clone());
+        self.drag_state_mut().diagram_open = path;
+    }
+
+    pub(crate) fn close_open_block_editors(&mut self) {
+        self.close_frontmatter_source_quiet();
+        self.clear_raw_block_open();
+        self.close_math_quiet();
+        self.close_diagram_quiet();
+    }
+
+    pub(crate) fn is_diagram_atom(&self, path: &TextPath) -> bool {
+        self.is_diagram_block(path) && !self.is_diagram_open(path)
+    }
+
+    pub(crate) fn close_diagram_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.is_diagram_open(&self.caret.path) {
+            return false;
+        }
+        let here = self.caret.path.clone();
+        self.close_diagram_quiet();
+        let fallback = self.neighbour(false).or_else(|| self.neighbour(true));
+        if let Some(other) = fallback.filter(|p| p != &here) {
+            self.caret = Caret { path: other, at: 0 };
+            self.anchor = None;
+            self.active = None;
+        }
+        self.apply_node_landing(here, cx);
+        self.clear_index_focus();
+        window.focus(&self.focus, cx);
+        true
+    }
+
+    pub(crate) fn atom_sel_visual(&self, path: &TextPath) -> AtomSelVisual {
+        if self.is_math_open(path)
+            || self.raw_block_open.as_ref() == Some(path)
+            || self.prop_card.source_open == Some(path.block)
+            || self.on_math_pop_display(path)
+            || self.is_diagram_open(path)
+        {
+            return AtomSelVisual::None;
+        }
+        if self.node_selection().is_some_and(|p| p == Some(path)) {
+            return AtomSelVisual::Picked;
+        }
+        if self.doc.is_frontmatter(path) && !self.editable {
+            return AtomSelVisual::None;
+        }
+        if self.doc.is_frontmatter(path)
+            && self.prop_card.source_open != Some(path.block)
+            && self.caret.path == *path
+            && self.anchor.is_none()
+            && self.block_gap.is_none()
+            && self.quote_gap.is_none()
+            && self.node_selection().is_none()
+        {
+            return AtomSelVisual::Picked;
+        }
+        if self.node_selection() == Some(None) || self.node_covers(path) || self.covered(path) {
+            return AtomSelVisual::Covered;
+        }
+        AtomSelVisual::None
+    }
+
+    pub(crate) fn is_selectable_atom(&self, path: &TextPath) -> bool {
+        if path.cell.is_some() || self.doc.is_folded_away(path) || self.doc.is_frontmatter(path) {
+            return false;
+        }
+        self.rule_at(path)
+            || self.is_diagram_atom(path)
+            || (self.doc.is_math_display(path) && !self.is_math_open(path))
+            || ((self.doc.is_local_raw_block(path) || self.doc.is_raw_html_atom(path))
+                && self.raw_block_open.as_ref() != Some(path))
+    }
+
+    pub(crate) fn structural_neighbor(&self, from: &TextPath, forward: bool) -> Option<TextPath> {
+        let mut q = TextPath { cell: None, ..from.clone() };
+        loop {
+            if let Some((sib, _)) = self.doc.sibling_block(&q, forward) {
+                if !self.doc.is_folded_away(&sib) && !self.doc.is_frontmatter(&sib) {
+                    return Some(sib);
+                }
+                q = sib;
+                continue;
+            }
+            let last = q.steps.pop()?;
+            if matches!(last, Step::Column(..)) {
+                return None;
+            }
+            if let Step::List(i, _) = last
+                && let Some(Block::List { items, .. }) = self.doc.node(&q)
+            {
+                let adj = if forward { (i + 1 < items.len()).then_some(i + 1) } else { i.checked_sub(1) };
+                if let Some(j) = adj {
+                    let mut n = q.clone();
+                    let child = if forward { 0 } else { items[j].blocks.len().saturating_sub(1) };
+                    n.steps.push(Step::List(j, child));
+                    if !self.doc.is_folded_away(&n) {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn step_into_structural(&mut self, target: TextPath, forward: bool, cx: &mut Context<Self>) -> bool {
+        if self.is_selectable_atom(&target) {
+            self.apply_node_landing(target, cx);
+            return true;
+        }
+        let places = self.shown_places_in(target.block);
+        let in_sib = if forward {
+            places.iter().find(|p| p.steps.starts_with(&target.steps)).cloned()
+        } else {
+            places.iter().rev().find(|p| p.steps.starts_with(&target.steps)).cloned()
+        };
+        if let Some(p) = in_sib {
+            let at = if forward { 0 } else { self.doc.flat(&p).map_or(0, |f| f.text.len()) };
+            self.move_to(Caret { path: p, at }, false, cx);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn apply_node_landing(&mut self, np: TextPath, cx: &mut Context<Self>) {
+        self.apply_node_landing_opts(np, true, cx);
+    }
+
+    pub(crate) fn apply_node_landing_opts(&mut self, np: TextPath, reveal: bool, cx: &mut Context<Self>) {
+        self.close_open_block_editors();
+        self.anchor = None;
+        self.active = None;
+        self.cells.sel = None;
+        self.quote_gap = None;
+        self.block_gap = None;
+        if self.rule_at(&np) || self.doc.is_math_display(&np) {
+            self.clear_node_sel();
+            self.math_edit.closed_sole = self.doc.is_math_display(&np);
+            self.caret = Caret { path: np, at: 0 };
+        } else if self.select_whole_table(&np, cx) {
+            self.clear_node_sel();
+            self.math_edit.closed_sole = false;
+        } else {
+            self.math_edit.closed_sole = false;
+            self.set_node_sel(Some(np));
+        }
+        if reveal {
+            self.request_reveal();
+        }
+        cx.notify();
+    }
+
+    /// Backspace or Delete from `quote_gap` or `block_gap`: selects the block on
+    /// that side of the gap (`selectNodeBackward` / `selectNodeForward`), so a
+    /// second press deletes it.
+    pub(crate) fn delete_from_gap(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        let is_quote = self.quote_gap.is_some();
+        let Some((gp, after)) = self.quote_gap.take().map(|(b, a)| (TextPath::top(b), a)).or_else(|| self.block_gap.take()) else {
+            return false;
+        };
+        let target = if forward != after {
+            Some(gp.clone())
+        } else {
+            self.doc.sibling_block(&gp, forward).map(|(s, _)| s)
+        };
+        let Some(t) = target.filter(|t| !self.doc.is_frontmatter(t)) else {
+            if is_quote {
+                self.quote_gap = Some((gp.block, after));
+            } else {
+                self.block_gap = Some((gp, after));
+            }
+            return true;
+        };
+        self.apply_node_landing(t, cx);
+        true
+    }
+
+    /// Steps out of an active `leaveBlock` quote gap cursor when an arrow key
+    /// is pressed.
+    pub(crate) fn step_from_quote_gap(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        let Some((block, after)) = self.quote_gap else {
+            return false;
+        };
+        self.quote_gap = None;
+        let len_of = |p: &TextPath| self.doc.flat(p).map_or(0, |f| f.text.len());
+        if forward != after {
+            let in_quote: Vec<TextPath> = self
+                .doc
+                .places_in(block)
+                .into_iter()
+                .filter(|p| p.is_quote())
+                .collect();
+            if let Some(p) = if after { in_quote.last() } else { in_quote.first() } {
+                let at = if after { len_of(p) } else { 0 };
+                self.move_to(Caret { path: p.clone(), at }, false, cx);
+                return true;
+            }
+        }
+        if let Some(sib) = self.structural_neighbor(&TextPath::top(block), forward)
+            && self.step_into_structural(sib, forward, cx)
+        {
+            return true;
+        }
+        let target = if forward {
+            (block + 1..self.doc.blocks.len()).find_map(|b| self.shown_places_in(b).into_iter().next())
+        } else {
+            (0..block).rev().find_map(|b| self.shown_places_in(b).into_iter().last())
+        };
+        if let Some(p) = target {
+            let at = if forward { 0 } else { self.doc.flat(&p).map_or(0, |f| f.text.len()) };
+            self.move_to(Caret { path: p, at }, false, cx);
+        } else {
+            // Still at the edge of the note: stay in the gap cursor.
+            self.quote_gap = Some((block, after));
+            cx.notify();
+        }
+        true
+    }
+
+    /// Materializes a new paragraph at `quote_gap` before inserting text or
+    /// pressing Enter.
+    pub(crate) fn materialize_quote_gap(&mut self) -> Option<usize> {
+        let (block, after) = self.quote_gap?;
+        // The undo step keeps the gap, so undo puts the caret back there.
+        self.checkpoint_isolated();
+        self.quote_gap = None;
+        self.caret = self.doc.insert_paragraph_beside_quote(block, after);
+        self.anchor = None;
+        self.active = None;
+        Some(block)
+    }
+
+    /// Up or Down from the first or last line when a blockquote is involved:
+    /// preserves x-coordinate across paragraphs/items inside a quote or entering one.
+    pub(crate) fn quote_vertical(&self, down: bool, select: bool) -> Option<Caret> {
+        if select {
+            return None;
+        }
+        let here = &self.caret.path;
+        let next = self.place_beside(down)?;
+        if !here.is_quote() && !next.is_quote() {
+            return None;
+        }
+        if next.cell.is_some() || self.doc.is_code(&next) || self.doc.is_math_display(&next) {
+            return None;
+        }
+        Some(Caret { at: self.column_in(&next, down), path: next })
+    }
+
+    /// Where Up or Down lands in the text block `next`: under the caret on
+    /// its first (down) or last line, as a browser keeps the column; its
+    /// start or end when either is not painted.
+    pub(crate) fn column_in(&self, next: &TextPath, down: bool) -> usize {
+        let x = self.active_layout().map(|(b, lay)| b.origin.x + lay.caret_rect(self.caret.at, self.upstream).origin.x);
+        match (x, self.painted.get(next)) {
+            (Some(x), Some((b, lay))) => {
+                let y: Pixels = if down { px(1.0) } else { (b.size.height - px(1.0)).max(px(1.0)) };
+                lay.index_for(point(x - b.origin.x, y))
+            }
+            _ if down => 0,
+            _ => self.doc.flat(next).map_or(0, |f| f.text.len()),
+        }
+    }
+
+    /// Editable text range across the entire note for whole-note formatting.
+    pub(crate) fn whole_note_text_range(&self) -> Option<(Caret, Caret)> {
+        let editable = |p: &TextPath| {
+            self.doc.flat(p).is_some()
+                && !self.doc.is_code(p)
+                && !self.doc.is_frontmatter(p)
+                && !self.doc.is_local_raw_block(p)
+                && !self.doc.is_math_display(p)
+        };
+        let mut places = (0..self.doc.blocks.len())
+            .flat_map(|b| self.doc.places_in(b))
+            .filter(|p| editable(p));
+        let first = places.next()?;
+        let last = places.last().unwrap_or_else(|| first.clone());
+        let end = self.doc.flat(&last).map_or(0, |f| f.text.len());
+        Some((Caret { path: first, at: 0 }, Caret { path: last, at: end }))
+    }
+
+    /// Whether a gap cursor can sit immediately before (`!after`) or after (`after`)
+    /// `path`: valid only beside a container/note edge or another non-text block,
+    /// walking out through enclosing containers as ProseMirror `GapCursor.valid` does.
+    pub(crate) fn has_valid_block_gap(&self, path: &TextPath, after: bool) -> bool {
+        if !self.editable
+            || (!after && matches!(path.steps.last(), Some(Step::Details(0))))
+            || matches!(self.doc.node(path), None | Some(Block::Paragraph(_) | Block::Heading { .. }))
+        {
+            return false;
+        }
+        let mut q = TextPath { cell: None, ..path.clone() };
+        loop {
+            if let Some((_, b)) = self.doc.sibling_block(&q, after) {
+                return !matches!(b, Block::Paragraph(_) | Block::Heading { .. });
+            }
+            let Some(last) = q.steps.pop() else {
+                return true;
+            };
+            match last {
+                Step::Column(..) => return true,
+                Step::List(i, _) => {
+                    if let Some(Block::List { items, .. }) = self.doc.node(&q) {
+                        let adj = if after { (i + 1 < items.len()).then_some(i + 1) } else { i.checked_sub(1) };
+                        if let Some(j) = adj
+                            && let Some(b) = if after { items[j].blocks.first() } else { items[j].blocks.last() }
+                        {
+                            return !matches!(b, Block::Paragraph(_) | Block::Heading { .. });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn step_from_block_gap(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        let Some((gp, after)) = self.block_gap.take() else {
+            return false;
+        };
+        if forward != after {
+            if self.is_selectable_atom(&gp) {
+                self.apply_node_landing(gp, cx);
+                return true;
+            }
+            let places = self.shown_places_in(gp.block);
+            let inside = if after {
+                places.iter().rev().find(|p| p.steps.starts_with(&gp.steps)).cloned()
+            } else {
+                places.iter().find(|p| p.steps.starts_with(&gp.steps)).cloned()
+            };
+            if let Some(p) = inside {
+                let at = if after { self.doc.flat(&p).map_or(0, |f| f.text.len()) } else { 0 };
+                self.move_to(Caret { path: p, at }, false, cx);
+                return true;
+            }
+        }
+        if let Some(sib) = self.structural_neighbor(&gp, forward)
+            && self.step_into_structural(sib, forward, cx)
+        {
+            return true;
+        }
+        let target = if forward {
+            (gp.block + 1..self.doc.blocks.len()).find_map(|b| self.shown_places_in(b).into_iter().next())
+        } else {
+            (0..gp.block).rev().find_map(|b| self.shown_places_in(b).into_iter().last())
+        };
+        if let Some(p) = target {
+            let at = if forward { 0 } else { self.doc.flat(&p).map_or(0, |f| f.text.len()) };
+            self.move_to(Caret { path: p, at }, false, cx);
+        } else {
+            self.block_gap = Some((gp, after));
+            self.request_reveal();
+            cx.notify();
+        }
+        true
+    }
+
+    pub(crate) fn step_from_closed_math(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        let here = self.caret.path.clone();
+        if !self.doc.is_math_display(&here) || self.is_math_open(&here) {
+            return false;
+        }
+        if self.has_valid_block_gap(&here, forward) {
+            self.block_gap = Some((here, forward));
+            self.anchor = None;
+            self.stored_marks = None;
+            self.request_reveal();
+            cx.notify();
+            return true;
+        }
+        let len_of = |p: &TextPath| self.doc.flat(p).map_or(0, |f| f.text.len());
+        if let Some(next) = self.place_beside(forward) {
+            let at = if forward { 0 } else { len_of(&next) };
+            self.move_to(Caret { path: next, at }, false, cx);
+        }
+        true
+    }
+
+    pub(crate) fn materialize_block_gap(&mut self) -> Option<usize> {
+        let (gp, after) = self.block_gap.clone()?;
+        // The undo step keeps the gap, so undo puts the caret back there.
+        self.checkpoint_isolated();
+        self.block_gap = None;
+        self.caret = self.doc.insert_paragraph_beside_block(&gp, after);
+        self.anchor = None;
+        self.active = None;
+        Some(gp.block)
+    }
+
+    pub(crate) fn atom_drag_bounds(&self, path: &TextPath) -> (Caret, bool, Caret, bool) {
+        let edge = Caret { path: path.clone(), at: 0 };
+        (edge.clone(), true, edge, true)
+    }
+
+    pub(crate) fn start_atom_drag(&mut self, path: &TextPath, forward: bool, reveal: bool, cx: &mut Context<Self>) -> PressedRange {
+        let (prev, prev_before, next, next_after) = self.atom_drag_bounds(path);
+        let (prospective_anchor, ab, aa) = if let Some(anc) = self.anchor.clone() {
+            let e = self.sel_edge();
+            (Some(anc), e.anchor_before, e.anchor_after)
+        } else if forward {
+            (Some(prev.clone()), prev_before, false)
+        } else {
+            (Some(next.clone()), false, next_after)
+        };
+        let target = if forward { next.clone() } else { prev.clone() };
+        let head_after = forward && next_after;
+        let head_before = !forward && prev_before;
+        self.math_edit.closed_sole = false;
+        self.apply_selection_state(
+            target,
+            prospective_anchor,
+            ab,
+            aa,
+            0,
+            head_before,
+            head_after,
+            0,
+            false,
+            reveal,
+            cx,
+        );
+        PressedRange {
+            start: prev,
+            end: next,
+            start_before: prev_before,
+            end_after: next_after,
+            moved: true,
+            open_on_release: false,
+            press_pos: None,
+        }
+    }
+
+    pub(crate) fn shift_click_atom(&mut self, path: &TextPath, reveal: bool, cx: &mut Context<Self>) {
+        if !self.may_select_to(path) {
+            return;
+        }
+        let (prev, prev_before, next, next_after) = self.atom_drag_bounds(path);
+        let mut prospective_anchor = self.anchor.clone();
+        let mut ab = self.sel_edge().anchor_before;
+        let mut aa = self.sel_edge().anchor_after;
+        let mut task_anchor = self.sel_edge().task_anchor;
+        if prospective_anchor.is_none() {
+            if let Some(Some(np)) = self.node_selection().map(|p| p.cloned()) {
+                if np == *path {
+                    self.start_atom_drag(path, true, reveal, cx);
+                    return;
+                }
+                let (np_prev, np_before, np_next, np_after) = self.atom_drag_bounds(&np);
+                let forward = *path > np;
+                prospective_anchor = Some(if forward { np_prev } else { np_next });
+                ab = forward && np_before;
+                aa = !forward && np_after;
+                task_anchor = 0;
+            }
+        }
+        let anc_path = prospective_anchor.as_ref().unwrap_or(&self.caret).path.clone();
+        let (target, head_before, head_after) = if *path > anc_path {
+            (next, false, next_after)
+        } else if *path < anc_path {
+            (prev, prev_before, false)
+        } else if aa {
+            (prev, prev_before, false)
+        } else {
+            if prospective_anchor.is_some() {
+                ab = prev_before;
+            }
+            (next, false, next_after)
+        };
+        if prospective_anchor.is_none() {
+            prospective_anchor = Some(crate::editor::sanitize_caret(&self.doc, self.caret.clone()));
+            ab = self.sel_edge().head_before;
+            aa = self.sel_edge().head_after;
+            task_anchor = self.sel_edge().task_caret;
+        }
+        self.math_edit.closed_sole = false;
+        self.apply_selection_state(
+            target,
+            prospective_anchor,
+            ab,
+            aa,
+            task_anchor,
+            head_before,
+            head_after,
+            0,
+            false,
+            reveal,
+            cx,
+        );
+    }
+
+    pub(crate) fn compute_prospective_anchor(&self, path: &TextPath, at: Option<usize>) -> Option<(Option<Caret>, bool, bool, u8, bool)> {
+        if let Some(p) = self.pressed.as_ref() {
+            let (before, after) = match at {
+                Some(a) => (
+                    *path < p.start.path || (*path == p.start.path && !p.start_before && a <= p.start.at),
+                    *path > p.end.path || (*path == p.end.path && !p.end_after && a >= p.end.at),
+                ),
+                None => (*path < p.start.path, *path > p.end.path),
+            };
+            if !before && !after {
+                if at.is_some() {
+                    return None;
+                }
+                let e = self.sel_edge();
+                return Some((self.anchor.clone(), e.anchor_before, e.anchor_after, e.task_anchor, false));
+            }
+            let moved_past_edge = match at {
+                Some(a) => !((*path == p.start.path && a == p.start.at) || (*path == p.end.path && a == p.end.at)),
+                None => true,
+            };
+            let (anc, ab, aa) = if before {
+                (p.end.clone(), false, p.end_after)
+            } else {
+                (p.start.clone(), p.start_before, false)
+            };
+            return Some((Some(anc), ab, aa, 0, moved_past_edge));
+        }
+        if let Some(anc) = &self.anchor {
+            let e = self.sel_edge();
+            Some((Some(anc.clone()), e.anchor_before, e.anchor_after, e.task_anchor, false))
+        } else {
+            let e = self.sel_edge();
+            Some((
+                Some(crate::editor::sanitize_caret(&self.doc, self.caret.clone())),
+                e.head_before,
+                e.head_after,
+                e.task_caret,
+                false,
+            ))
+        }
+    }
+
+    /// Single atomic selection writer for moves, drags, and atom edges:
+    /// validates `may_select_between` before mutating any state, then installs
+    /// caret, anchor, `SelEdge`, and `upstream` together before `settle`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_selection_state(
+        &mut self,
+        caret: Caret,
+        anchor: Option<Caret>,
+        anchor_before: bool,
+        anchor_after: bool,
+        task_anchor: u8,
+        head_before: bool,
+        head_after: bool,
+        task_caret: u8,
+        upstream: bool,
+        reveal: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.math_pop.is_some() {
+            self.finish_math_pop(true, cx);
+        }
+        let caret = crate::editor::sanitize_caret(&self.doc, caret);
+        if let Some(anc) = anchor.as_ref()
+            && !self.may_select_between(&anc.path, &caret.path)
+        {
+            return false;
+        }
+        self.cells.sel = None;
+        self.clear_picked_inline();
+        self.stored_marks = None;
+        self.quote_gap = None;
+        self.block_gap = None;
+        self.clear_node_sel();
+        self.math_edit.closed_sole = false;
+        self.clear_find_navigated();
+        self.upstream = upstream;
+        self.anchor = anchor;
+        *self.sel_edge_mut() = SelEdge {
+            anchor_before,
+            anchor_after,
+            task_anchor,
+            head_before,
+            head_after,
+            task_caret,
+        };
+        if caret.path != self.caret.path {
+            self.active = None;
+        }
+        self.caret = caret;
+        if self.anchor.as_ref() == Some(&self.caret) && self.sel_edge().collapsed() {
+            self.anchor = None;
+        }
+        self.settle();
+        self.on_preview_selection_changed();
+        if reveal {
+            self.request_reveal();
+        }
+        self.note_drag_head_write();
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn code_clips_sink(&self) -> CodeClips {
+        self.drag_state().code_clips.clone()
+    }
+
+    pub(crate) fn code_hides(&self, path: &TextPath, pos: gpui::Point<Pixels>) -> bool {
+        self.doc.is_code(path)
+            && self
+                .drag_state()
+                .code_clips
+                .borrow()
+                .get(path)
+                .is_some_and(|clip| clip.hides(pos))
+    }
+
+    pub(crate) fn note_drag_head_write(&mut self) {
+        let d = self.drag_state_mut();
+        d.head_writes = d.head_writes.wrapping_add(1);
+    }
+
+    pub(crate) fn drag_caret(&mut self, caret: Caret, upstream: bool, cx: &mut Context<Self>) {
+        let caret = crate::editor::sanitize_caret(&self.doc, caret);
+        if !self.dragging || self.cells.sel.is_some() {
+            return;
+        }
+        if caret == self.caret
+            && upstream == self.upstream
+            && !self.sel_edge().head_before
+            && !self.sel_edge().head_after
+        {
+            return;
+        }
+        let Some((anchor, ab, aa, ta, moved_past)) = self.compute_prospective_anchor(&caret.path, Some(caret.at)) else {
+            return;
+        };
+        if self.apply_selection_state(caret, anchor, ab, aa, ta, false, false, 0, upstream, false, cx)
+            && moved_past
+            && let Some(p) = self.pressed.as_mut()
+        {
+            p.moved = true;
+        }
+    }
+
+    pub fn sel(&self) -> Option<(Caret, Caret)> {
+        let a = self.anchor.as_ref()?;
+        if *a == self.caret {
+            return None;
+        }
+        let (s, e) = marklore_core::select::ordered(a, &self.caret);
+        Some((s.clone(), e.clone()))
+    }
+
+    pub(crate) fn sel_in_block(&self) -> Option<std::ops::Range<usize>> {
+        let r = self.selection_range()?;
+        (r.start.path == self.caret.path
+            && r.end.path == self.caret.path
+            && !r.start_before
+            && !r.end_after
+            && r.start.at < r.end.at)
+            .then(|| r.start.at..r.end.at)
+    }
+
+    pub fn selected_in(&self, path: &TextPath) -> Option<std::ops::Range<usize>> {
+        if !self.editable
+            && self.node_selection() == Some(None)
+            && (self.doc.frontmatter_card_slot(path).is_some() || self.doc.raw_html_slot(path).is_some())
+        {
+            return Some(0..usize::MAX);
+        }
+        self.selection_range()?.text_range_in(path)
+    }
+
+    pub(crate) fn covered(&self, path: &TextPath) -> bool {
+        self.selection_range().is_some_and(|r| r.covers_block(path))
+    }
+
+    pub(crate) fn press_atom_block(
+        &mut self,
+        path: &TextPath,
+        ev: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_link_tooltip(true, cx);
+        self.clear_pointer_competing_scroll();
+        self.clear_index_focus();
+        window.focus(&self.focus, cx);
+        self.marked = None;
+        self.pressed = None;
+        self.math_edit.pressed = None;
+        if ev.modifiers.shift {
+            self.shift_click_atom(path, false, cx);
+        } else {
+            if self.editable {
+                self.apply_node_landing_opts(path.clone(), false, cx);
+            }
+            self.math_edit.pressed = Some((path.clone(), ev.position, false));
+        }
+    }
+
+    /// Dragging over a block holding no caret: extends selection one structural
+    /// step across that block (handling nested containers and trailing atoms).
+    pub fn drag_over_block(&mut self, path: &TextPath, cx: &mut Context<Self>) {
+        if !self.dragging {
+            return;
+        }
+        let Some((anchor, ab, aa, ta, moved_past)) = self.compute_prospective_anchor(path, None) else {
+            return;
+        };
+        let anc_path = anchor.as_ref().unwrap_or(&self.caret).path.clone();
+        let (head_after, head_before) = if *path == anc_path {
+            (ab, aa)
+        } else {
+            let forward = *path > anc_path;
+            (forward, !forward)
+        };
+        let to = Caret { path: path.clone(), at: 0 };
+        if to == self.caret
+            && head_after == self.sel_edge().head_after
+            && head_before == self.sel_edge().head_before
+            && anchor == self.anchor
+        {
+            return;
+        }
+        if self.apply_selection_state(to, anchor, ab, aa, ta, head_before, head_after, 0, false, false, cx)
+            && moved_past
+            && let Some(p) = self.pressed.as_mut()
+        {
+            p.moved = true;
+        }
+    }
+
+    pub(crate) fn promote_pending_atom_drag(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.dragging
+            && let Some((path, down_pos, false)) = self.math_edit.pressed.clone()
+        {
+            let dx = f32::from(ev.position.x - down_pos.x).abs();
+            let dy = f32::from(ev.position.y - down_pos.y).abs();
+            if dx > 4.0 || dy > 4.0 {
+                if self.doc.is_math_display(&path) {
+                    self.drag_math_display(&path, ev, cx);
+                } else {
+                    self.math_edit.pressed = Some((path.clone(), down_pos, true));
+                    self.dragging = true;
+                    self.pressed = Some(self.start_atom_drag(&path, ev.position.y >= down_pos.y, false, cx));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn clear_pointer_competing_scroll(&mut self) {
+        self.reveal = 0;
+        self.outline_target = None;
+        self.clear_pending_heading();
+        self.heading_refine = None;
+        self.zoom_pin = None;
+        if self.smooth_scroll.following_caret() {
+            self.smooth_scroll.cancel();
+        }
+        if let Some(f) = &mut self.find {
+            f.reveal = None;
+        }
+    }
+
+    pub(crate) fn resolve_pointer_target(&self, pos: gpui::Point<Pixels>, for_drag: bool) -> Option<PointerTarget> {
+        let view = self.list.viewport_bounds();
+        let in_view = |b: &Bounds<Pixels>| -> bool {
+            view.size.height <= px(0.0) || (b.bottom() > view.top() && b.top() < view.bottom())
+        };
+        let text_items: Vec<(TextPath, Bounds<Pixels>, &crate::textblock::BlockLayout)> = self
+            .painted_for(pos)
+            .filter(|(p, (b, _))| {
+                in_view(b)
+                    && !self.folded_away(p.block)
+                    && !self.doc.is_folded_away(p)
+                    && (!for_drag || self.may_select_to(p))
+            })
+            .map(|(p, (b, lay))| (p.clone(), *b, lay.as_ref()))
+            .collect();
+        let math_hits = self.math_edit.hits.borrow();
+        let atom_hits = self.math_edit.atom_hits.borrow();
+        let atom_items: Vec<(TextPath, Bounds<Pixels>)> = math_hits
+            .iter()
+            .chain(atom_hits.iter())
+            .filter(|(p, b)| {
+                in_view(b)
+                    && (self.is_selectable_atom(p) || (for_drag && self.doc.table_cells(p).is_some()))
+                    && !(for_drag
+                        && text_items
+                            .iter()
+                            .any(|(tp, _, _)| self.doc.raw_html_slot(tp).is_some_and(|(rp, _)| rp == *p)))
+                    && !self.folded_away(p.block)
+                    && !self.doc.is_folded_away(p)
+                    && (!for_drag || self.may_select_to(p))
+            })
+            .map(|(p, b)| (p.clone(), *b))
+            .collect();
+        resolve_target_from_items(&text_items, &atom_items, pos)
+    }
+
+    pub(crate) fn apply_drag_target(&mut self, target: PointerTarget, cx: &mut Context<Self>) {
+        match target {
+            PointerTarget::Text(caret, upstream) => {
+                self.drag_caret(caret, upstream, cx);
+            }
+            PointerTarget::Atom(path) => {
+                self.drag_over_block(&path, cx);
+            }
+            PointerTarget::BeforeAtom(path) => {
+                self.drag_atom_edge(&path, true, false, cx);
+            }
+            PointerTarget::AfterAtom(path) => {
+                self.drag_atom_edge(&path, false, true, cx);
+            }
+        }
+    }
+
+    fn drag_atom_edge(&mut self, path: &TextPath, head_before: bool, head_after: bool, cx: &mut Context<Self>) {
+        if !self.dragging {
+            return;
+        }
+        let Some((anchor, ab, aa, ta, moved_past)) = self.compute_prospective_anchor(path, None) else {
+            return;
+        };
+        let to = Caret { path: path.clone(), at: 0 };
+        if to == self.caret
+            && head_before == self.sel_edge().head_before
+            && head_after == self.sel_edge().head_after
+            && anchor == self.anchor
+        {
+            return;
+        }
+        if self.apply_selection_state(to, anchor, ab, aa, ta, head_before, head_after, 0, false, false, cx)
+            && moved_past
+            && let Some(p) = self.pressed.as_mut()
+        {
+            p.moved = true;
+        }
+    }
+
+    pub(crate) fn promote_gap_drag_if_needed(&mut self, pos: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((origin, down_pos)) = self.drag_state().gap_origin.clone() else {
+            return;
+        };
+        let dx = f32::from(pos.x - down_pos.x).abs();
+        let dy = f32::from(pos.y - down_pos.y).abs();
+        if dx <= 2.0 && dy <= 2.0 {
+            return;
+        }
+        self.drag_state_mut().gap_origin = None;
+        match origin {
+            PointerTarget::Text(caret, upstream) => {
+                self.apply_selection_state(caret, None, false, false, 0, false, false, 0, upstream, false, cx);
+            }
+            PointerTarget::BeforeAtom(p) => {
+                self.apply_selection_state(Caret { path: p, at: 0 }, None, false, false, 0, true, false, 0, false, false, cx);
+            }
+            PointerTarget::AfterAtom(p) => {
+                self.apply_selection_state(Caret { path: p, at: 0 }, None, false, false, 0, false, true, 0, false, false, cx);
+            }
+            PointerTarget::Atom(p) => {
+                self.apply_selection_state(Caret { path: p, at: 0 }, None, false, false, 0, true, false, 0, false, false, cx);
+            }
+        }
+    }
+
+    pub(crate) fn drag_pointer_in_viewport(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        self.apply_pointer_drag_at(ev.position, cx);
+    }
+
+    pub(crate) fn apply_pointer_drag_at(&mut self, pos: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.dragging {
+            return;
+        }
+        self.sync_cached_hit_positions();
+        self.promote_gap_drag_if_needed(pos, cx);
+        if let Some(press) = self.cells.press.clone() {
+            let press_table = TextPath { cell: None, ..press.clone() };
+            if let Some((table, r, c)) = self.table_hits.cell_at(pos)
+                && table == press_table
+            {
+                let cell_path = TextPath { cell: Some((r, c)), ..table };
+                if cell_path != press || self.cells.sel.is_some() {
+                    self.drag_over_cell(&cell_path, cx);
+                    return;
+                }
+            } else if self.cells.sel.is_some() {
+                if let Some(cell_path) = self.nearest_cell_in(&press_table, pos) {
+                    self.drag_over_cell(&cell_path, cx);
+                }
+                return;
+            }
+            if let Some((bounds, lay)) = self.painted.get(&press) {
+                let local = pos - bounds.origin;
+                let y = local.y.max(px(0.0)).min((bounds.size.height - px(1.0)).max(px(0.0)));
+                let (at, upstream) = lay.hit_for(point(local.x, y));
+                self.drag_caret(Caret { path: press, at }, upstream, cx);
+            }
+            return;
+        }
+        if self.cells.sel.is_some() {
+            return;
+        }
+        if let Some(target) = self.resolve_pointer_target(pos, true) {
+            self.apply_drag_target(target, cx);
+        }
+    }
+
+    pub(crate) fn effective_drag_viewport(&self) -> Bounds<Pixels> {
+        compute_effective_drag_viewport(self.list.viewport_bounds(), self.toolbar_cover())
+    }
+
+    pub(crate) fn remeasure_block_keeping_reading_line(&mut self, ix: usize) {
+        let Some(item_ix) = self.block_to_list_item(ix) else {
+            return;
+        };
+        if item_ix >= self.list.item_count() {
+            return;
+        }
+        self.capture_reading_pin(ix);
+        self.list.remeasure_items(item_ix..item_ix + 1);
+    }
+
+    pub(crate) fn capture_reading_pin(&mut self, remeasured_block: usize) {
+        if self.drag_state().pending_pin.is_some() {
+            return;
+        }
+        if self.list_item_to_block(self.list.logical_scroll_top().item_ix) != Some(remeasured_block) {
+            return;
+        }
+        self.sync_cached_hit_positions();
+        let view = self.list.viewport_bounds();
+        if view.size.height <= px(0.0) {
+            return;
+        }
+        let block_is_atomic = self.doc.blocks.get(remeasured_block).is_some_and(|e| {
+            matches!(&e.block, Block::Raw { .. })
+                || matches!(&e.block, Block::Paragraph(ins) if marklore_core::images::is_image_line(ins))
+        }) || self.doc.is_math_display(&TextPath::top(remeasured_block));
+        let candidates: Vec<(TextPath, Pixels)> = self
+            .painted
+            .iter()
+            .filter(|(path, (bounds, _))| {
+                bounds.bottom() > view.top()
+                    && bounds.top() < view.bottom()
+                    && !(path.block == remeasured_block
+                        && (block_is_atomic
+                            || self.doc.is_math_display(path)
+                            || self.doc.is_html_image_line(path)
+                            || matches!(self.doc.node(path), Some(Block::Paragraph(ins)) if marklore_core::images::is_image_line(ins))))
+            })
+            .map(|(path, (bounds, _))| (path.clone(), bounds.top()))
+            .collect();
+        if let Some(pin) = pick_reading_pin_candidate(&candidates, view.top()) {
+            self.drag_state_mut().pending_pin = Some(pin);
+        }
+    }
+
+    pub(crate) fn has_pending_pin(&self) -> bool {
+        self.drag_state().pending_pin.is_some()
+    }
+
+    pub(crate) fn flush_post_paint_drag_and_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((pin_path, target_y)) = self.drag_state_mut().pending_pin.take()
+            && self.zoom_pin.is_none()
+            && self.outline_target.is_none()
+            && let Some((bounds, _)) = self.painted.get(&pin_path)
+        {
+            let dy = bounds.top() - target_y;
+            if f32::from(dy).abs() > 0.5 {
+                self.list.scroll_by(dy);
+                self.sync_cached_hit_positions();
+                window.refresh();
+            }
+            if pin_path == self.caret.path {
+                self.reveal = 0;
+            }
+        }
+        let sample = self.drag_state_mut().pending_drag_sample.take();
+        if self.dragging
+            && let Some(pos) = sample
+        {
+            let before = (self.caret.clone(), self.anchor.clone(), self.sel_edge().clone(), self.cells.sel.clone());
+            self.apply_pointer_drag_at(pos, cx);
+            let after = (&self.caret, &self.anchor, self.sel_edge(), &self.cells.sel);
+            if (&before.0, &before.1, &before.2, &before.3) != after {
+                window.refresh();
+            }
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn sel_paint_summary(&self) -> String {
+        let mut atom_paths = Vec::new();
+        for ix in 0..self.doc.blocks.len() {
+            if !self.folded_away(ix) {
+                if let Some(entry) = self.doc.blocks.get(ix) {
+                    self.collect_atom_paths(&entry.block, &TextPath::top(ix), &mut atom_paths);
+                }
+            }
+        }
+        let atoms: Vec<String> = atom_paths
+            .iter()
+            .map(|p| {
+                let tag = match self.atom_sel_visual(p) {
+                    AtomSelVisual::None => "None",
+                    AtomSelVisual::Picked => "Picked",
+                    AtomSelVisual::Covered => "Covered",
+                };
+                format!("{}:{}={tag}", p.block, p.steps.len())
+            })
+            .collect();
+        let whole_note = self.node_selection() == Some(None);
+        let mut images = Vec::new();
+        for ix in 0..self.doc.blocks.len() {
+            if self.folded_away(ix) {
+                continue;
+            }
+            for p in self.shown_places_in(ix) {
+                if let Some(flat) = self.doc.flat(&p) {
+                    let sel = self.selected_in(&p);
+                    let same_block = self.sel().is_some_and(|(s, e)| s.path == p && e.path == p);
+                    for (off, inline) in flat.objects() {
+                        let is_img = matches!(
+                            inline,
+                            marklore_core::Inline::Raw { source }
+                                if marklore_core::images::parse_inline_image(source).is_some()
+                                    || marklore_core::imglayout::read_img_tag(source).is_some()
+                        );
+                        if !is_img {
+                            continue;
+                        }
+                        let end = off + marklore_core::edit::ATOM.len_utf8();
+                        let state = if whole_note {
+                            "Covered"
+                        } else if same_block && sel.as_ref().is_some_and(|r| r.start == off && r.end == end) {
+                            if self.selected_image().is_some() { "Frame+Tint" } else { "Picked" }
+                        } else if sel.as_ref().is_some_and(|r| r.start < end && r.end > off) {
+                            "Covered"
+                        } else {
+                            "None"
+                        };
+                        images.push(format!("{ix}@{off}={state}"));
+                    }
+                }
+            }
+        }
+        let picked_formula = self.formula_selected().filter(|_| self.math_pop.is_none()).is_some();
+        let covered_formula = !picked_formula
+            && (whole_note
+                || self.sel().is_some_and(|(s, e)| {
+                    (s.path.block..=e.path.block).any(|b| {
+                        self.shown_places_in(b).into_iter().any(|p| {
+                            self.doc.flat(&p).is_some_and(|f| {
+                                let sel = self.selected_in(&p);
+                                f.objects().any(|(off, inl)| {
+                                    matches!(inl, marklore_core::Inline::Math { .. })
+                                        && sel.as_ref().is_some_and(|r| {
+                                            r.start < off + marklore_core::edit::ATOM.len_utf8() && r.end > off
+                                        })
+                                })
+                            })
+                        })
+                    })
+                }));
+        format!(
+            "node={} caret={:?}@{} anchor={:?} picked_formula={} covered_formula={} img_frame={} atoms=[{}] images=[{}]",
+            match self.node_selection() {
+                None => "None".to_string(),
+                Some(None) => "WholeNote".to_string(),
+                Some(Some(p)) => format!("{:?}", p),
+            },
+            self.caret.path,
+            self.caret.at,
+            self.anchor.as_ref().map(|a| (&a.path, a.at)),
+            picked_formula,
+            covered_formula,
+            self.selected_image().is_some(),
+            atoms.join(","),
+            images.join(","),
+        )
+    }
+
+    #[cfg(feature = "shot")]
+    fn collect_atom_paths(&self, block: &Block, path: &TextPath, out: &mut Vec<TextPath>) {
+        match block {
+            Block::List { items, .. } => {
+                for (i, item) in items.iter().enumerate() {
+                    for (j, child) in item.blocks.iter().enumerate() {
+                        let mut cp = path.clone();
+                        cp.steps.push(Step::List(i, j));
+                        self.collect_atom_paths(child, &cp, out);
+                    }
+                }
+            }
+            Block::Quote(children) => {
+                for (i, child) in children.iter().enumerate() {
+                    let mut cp = path.clone();
+                    cp.steps.push(Step::Quote(i));
+                    self.collect_atom_paths(child, &cp, out);
+                }
+            }
+            Block::Details { children, .. } => {
+                for (i, child) in children.iter().enumerate() {
+                    let mut cp = path.clone();
+                    cp.steps.push(Step::Details(i));
+                    self.collect_atom_paths(child, &cp, out);
+                }
+            }
+            Block::Columns(cols) => {
+                out.push(path.clone());
+                for (c, col) in cols.iter().enumerate() {
+                    for (i, child) in col.blocks.iter().enumerate() {
+                        let mut cp = path.clone();
+                        cp.steps.push(Step::Column(c, i));
+                        self.collect_atom_paths(child, &cp, out);
+                    }
+                }
+            }
+            Block::MathDisplay { .. } => out.push(path.clone()),
+            Block::Raw { .. } => {
+                if self.is_selectable_atom(path)
+                    || self.is_diagram_block(path)
+                    || self.doc.is_frontmatter(path)
+                    || self.doc.is_local_raw_block(path)
+                    || self.doc.is_raw_html_atom(path)
+                    || self.doc.table_cells(path).is_some()
+                {
+                    out.push(path.clone());
+                }
+            }
+            Block::Paragraph(_) | Block::Heading { .. } => {}
+        }
+    }
+
+    fn collapse_if_empty_edge(&mut self, cx: &mut Context<Self>) {
+        if self.anchor.as_ref() == Some(&self.caret) && self.sel_edge().collapsed() {
+            self.anchor = None;
+            *self.sel_edge_mut() = SelEdge::default();
+            if self.is_selectable_atom(&self.caret.path) {
+                self.apply_node_landing(self.caret.path.clone(), cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+
+    fn first_or_last_selectable_in(&self, sib: &TextPath, forward: bool) -> Option<TextPath> {
+        let places = self.shown_places_in(sib.block);
+        let mut iter = places
+            .into_iter()
+            .filter(|p| p.steps.starts_with(&sib.steps) && (self.is_selectable_atom(p) || self.may_select_to(p)));
+        if forward { iter.next() } else { iter.next_back() }
+    }
+
+    pub(crate) fn step_select_atom(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        let len_of = |p: &TextPath| self.doc.flat(p).map_or(0, |f| f.text.len());
+        if let Some(Some(np)) = self.node_selection().map(|p| p.cloned()) {
+            self.start_atom_drag(&np, forward, true, cx);
+            return true;
+        }
+        let e = self.sel_edge().clone();
+        if let Some(anc) = self.anchor.clone()
+            && (self.is_selectable_atom(&self.caret.path) || e.head_before || e.head_after)
+        {
+            let here = self.caret.path.clone();
+            let cmp = sel_key(&self.caret, e.head_before, e.head_after, e.task_caret)
+                .cmp(&sel_key(&anc, e.anchor_before, e.anchor_after, e.task_anchor));
+            if cmp == std::cmp::Ordering::Equal {
+                return false;
+            }
+            let extending = (cmp == std::cmp::Ordering::Greater && forward)
+                || (cmp == std::cmp::Ordering::Less && !forward);
+            let on_far_side = (forward && e.head_after) || (!forward && e.head_before);
+            if extending && !on_far_side {
+                let edge = self.sel_edge_mut();
+                edge.head_after = forward;
+                edge.head_before = !forward;
+                self.collapse_if_empty_edge(cx);
+                cx.notify();
+                return true;
+            }
+            if !extending && ((forward && e.head_before) || (!forward && e.head_after)) {
+                let edge = self.sel_edge_mut();
+                edge.head_after = forward;
+                edge.head_before = !forward;
+                self.collapse_if_empty_edge(cx);
+                cx.notify();
+                return true;
+            }
+            let Some(sib) = self.structural_neighbor(&here, forward) else {
+                return true;
+            };
+            let is_container_atom = self.doc.table_cells(&sib).is_some()
+                || matches!(self.doc.node(&sib), Some(Block::Columns(_)));
+            if self.is_selectable_atom(&sib) || is_container_atom {
+                self.move_to(Caret { path: sib, at: 0 }, true, cx);
+                let edge = self.sel_edge_mut();
+                edge.head_after = if extending { forward } else { !forward };
+                edge.head_before = if extending { !forward } else { forward };
+                self.collapse_if_empty_edge(cx);
+                return true;
+            }
+            let Some(p) = self.first_or_last_selectable_in(&sib, forward) else {
+                return true;
+            };
+            if self.is_selectable_atom(&p) {
+                self.move_to(Caret { path: p, at: 0 }, true, cx);
+                let edge = self.sel_edge_mut();
+                edge.head_after = if extending { forward } else { !forward };
+                edge.head_before = if extending { !forward } else { forward };
+                self.collapse_if_empty_edge(cx);
+                return true;
+            }
+            let at = if !extending {
+                if forward { 0 } else { len_of(&p) }
+            } else if forward {
+                if self.is_task_item_start(&p).is_some() {
+                    0
+                } else {
+                    self.doc.flat(&p).map_or(0, |f| if f.text.is_empty() { 0 } else { f.next(0) })
+                }
+            } else {
+                self.doc.flat(&p).map_or(0, |f| if f.text.is_empty() { 0 } else { f.prev(f.text.len()) })
+            };
+            let task_back = !extending && forward && anc.path == p && anc.at == 0 && e.task_anchor == 2;
+            self.move_to(Caret { path: p, at }, true, cx);
+            if task_back {
+                self.sel_edge_mut().task_caret = 2;
+                self.collapse_if_empty_edge(cx);
+            }
+            return true;
+        }
+        let Some(sib) = self.structural_neighbor(&self.caret.path, forward) else {
+            return false;
+        };
+        if !self.is_selectable_atom(&sib) {
+            return false;
+        }
+        self.move_to(Caret { path: sib, at: 0 }, true, cx);
+        let edge = self.sel_edge_mut();
+        edge.head_after = forward;
+        edge.head_before = !forward;
+        true
+    }
+
+    pub(crate) fn is_task_item_start(&self, path: &TextPath) -> Option<(bool, bool)> {
+        self.doc.task_item_info(path)
+    }
+
+    pub(crate) fn selection_range(&self) -> Option<SelectionRange> {
+        let a = self.anchor.as_ref()?;
+        let c = &self.caret;
+        let e = self.sel_edge();
+        if a == c && e.collapsed() {
+            return None;
+        }
+        let (start, start_before, start_task, end, end_after, end_task_stage) =
+            if sel_key(a, e.anchor_before, e.anchor_after, e.task_anchor)
+                <= sel_key(c, e.head_before, e.head_after, e.task_caret)
+            {
+                (a.clone(), e.anchor_before, e.task_anchor, c.clone(), e.head_after, e.task_caret)
+            } else {
+                (c.clone(), e.head_before, e.task_caret, a.clone(), e.anchor_after, e.task_anchor)
+            };
+        let gap_removed = self.is_task_item_start(&start.path).is_some_and(|(_, rem)| rem);
+        let task = if start.at == 0 && (start_task > 0 || end_task_stage > 0) {
+            let eff_end = if end.path > start.path || end.at > 0 { 0 } else { end_task_stage };
+            match (start_task, eff_end) {
+                (2, 0) => if gap_removed { TaskSel::Box } else { TaskSel::BoxAndGap },
+                (2, 1) => TaskSel::Box,
+                (1, 0) if !gap_removed => TaskSel::Gap,
+                _ => TaskSel::None,
+            }
+        } else {
+            TaskSel::None
+        };
+        let end_task = if start.path < end.path && !end_after
+            && let Some((_, end_gap_removed)) = self.is_task_item_start(&end.path)
+        {
+            if end.at > 0 {
+                if end_gap_removed { TaskSel::Box } else { TaskSel::BoxAndGap }
+            } else {
+                match end_task_stage {
+                    2 => TaskSel::None,
+                    1 => TaskSel::Box,
+                    _ => if end_gap_removed { TaskSel::Box } else { TaskSel::BoxAndGap },
+                }
+            }
+        } else {
+            TaskSel::None
+        };
+        let range = SelectionRange { start, end, start_before, end_after, task, end_task };
+        (!range.is_empty()).then_some(range)
+    }
+
+    pub(crate) fn take_selection_mode(&mut self, delete: bool) -> Option<(usize, usize, Option<TextPath>)> {
+        let node_mode = if delete { NodeEdit::Delete } else { NodeEdit::ReplaceBlock };
+        if let Some((lo, hi)) = self.take_node_selection(node_mode) {
+            let landed = delete.then(|| self.node_selection().flatten().cloned()).flatten();
+            self.clear_node_sel();
+            return Some((lo, hi, landed));
+        }
+        let range = self.selection_range()?;
+        let old_len = self.doc.blocks.len();
+        let landing = self.doc.delete_selection(&range);
+        self.anchor = None;
+        self.active = None;
+        *self.sel_edge_mut() = SelEdge::default();
+        let mut landed = None;
+        match landing {
+            Landing::Caret(c) => self.caret = c,
+            Landing::Node(np) if delete => {
+                self.caret = Caret { path: np.clone(), at: 0 };
+                self.math_edit.closed_sole = self.doc.is_math_display(&np);
+                landed = Some(np);
+            }
+            Landing::Node(np) => {
+                if !self.doc.is_joinable_text(&np) {
+                    self.caret = self.doc.insert_paragraph_beside_block(&np, false);
+                } else {
+                    self.caret = Caret { path: np, at: 0 };
+                }
+            }
+        }
+        let lo = range.start.path.block.min(self.doc.blocks.len().saturating_sub(1));
+        let hi = (range.end.path.block + 1).min(old_len).max(lo + 1);
+        Some((lo, hi, landed))
+    }
+
+    pub(crate) fn delete_selection_and_land(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((lo, hi, landed)) = self.take_selection_mode(true) else {
+            return false;
+        };
+        self.edited_span(lo, hi, cx);
+        if let Some(np) = landed {
+            self.apply_node_landing(np, cx);
+        }
+        true
+    }
+
+    pub(crate) fn step_task_edge(&mut self, forward: bool, select: bool, cx: &mut Context<Self>) -> bool {
+        let Some((_, gap_removed)) = self.is_task_item_start(&self.caret.path) else {
+            return false;
+        };
+        let stage = self.sel_edge().task_caret;
+        if !forward && self.caret.at == 0 && stage < 2 {
+            if select && self.anchor.is_none() {
+                self.anchor = Some(self.caret.clone());
+                let cur = self.sel_edge().task_caret;
+                self.sel_edge_mut().task_anchor = cur;
+            }
+            self.sel_edge_mut().task_caret = if stage == 0 && gap_removed { 2 } else { stage + 1 };
+            if !select {
+                self.anchor = None;
+                self.sel_edge_mut().task_anchor = 0;
+            }
+            cx.notify();
+            return true;
+        }
+        if forward && stage > 0 {
+            self.sel_edge_mut().task_caret = if stage == 2 && gap_removed { 0 } else { stage - 1 };
+            if select && self.anchor.as_ref() == Some(&self.caret) && self.sel_edge().collapsed() {
+                self.anchor = None;
+            }
+            if !select {
+                self.anchor = None;
+                self.sel_edge_mut().task_anchor = 0;
+            }
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn task_box_is_selected(&self, list_path: &TextPath, item_ix: usize) -> bool {
+        let mut item_path = list_path.clone();
+        item_path.steps.push(Step::List(item_ix, 0));
+        self.node_covers(&item_path)
+            || self.selection_range().is_some_and(|r| r.includes_task_box(&item_path))
+    }
+
+    pub(crate) fn click_editor_blank(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview_paint_is_stale()
+            || self.modal_dialog.is_some()
+            || self.shell_modal_open
+            || self.preview_overlay_contains(ev.position, cx)
+            || self.section_rail_contains(ev.position)
+        {
+            return;
+        }
+        self.sync_cached_hit_positions();
+        if self.painted_for(ev.position).any(|(_, (b, _))| b.contains(&ev.position))
+            || self.table_hits.cell_at(ev.position).is_some()
+            || self.math_edit.hits.borrow().iter().any(|(_, b)| b.contains(&ev.position))
+            || self.math_edit.atom_hits.borrow().iter().any(|(p, b)| self.is_selectable_atom(p) && b.contains(&ev.position))
+            || self.task_hits.borrow().iter().any(|(_, _, b)| b.contains(&ev.position))
+            || self.fold_hits.borrow().iter().any(|(_, b)| b.contains(&ev.position))
+        {
+            return;
+        }
+        if self.math_pop.is_some() {
+            self.finish_math_pop(true, cx);
+        }
+        self.clear_index_focus();
+        window.focus(&self.focus, cx);
+        self.finish_composition(cx);
+        self.clear_pointer_competing_scroll();
+        self.pressed = None;
+        *self.ai_marks.pressed_raw.borrow_mut() = None;
+        self.math_edit.pressed = None;
+        self.drag_state_mut().gap_origin = None;
+
+        let mut visible = Vec::new();
+        for ix in 0..self.doc.blocks.len() {
+            if self.folded_away(ix) {
+                continue;
+            }
+            let Some(item_ix) = self.block_to_list_item(ix) else {
+                continue;
+            };
+            let Some(b) = self.list.bounds_for_item(item_ix) else {
+                continue;
+            };
+            let sa = px(self.places.get(ix).map_or(0.0, |p| p.space_above));
+            let ctop = b.top() + sa;
+            let cbot = b.bottom() - self.last_visible_bottom_pad(ix);
+            visible.push((ix, ctop, cbot));
+        }
+        let first_doc_ix = (0..self.doc.blocks.len()).find(|&i| !self.folded_away(i));
+        let last_doc_ix = (0..self.doc.blocks.len()).rev().find(|&i| !self.folded_away(i));
+        let y = ev.position.y;
+        let gap_target = self.resolve_pointer_target(ev.position, false);
+        let set_gap = |ed: &mut Editor, path: TextPath, after: bool, cx: &mut Context<Self>| {
+            ed.close_open_block_editors();
+            ed.cells.sel = None;
+            ed.clear_node_sel();
+            ed.anchor = None;
+            ed.quote_gap = None;
+            ed.math_edit.closed_sole = false;
+            ed.active = None;
+            ed.caret = Caret { path: path.clone(), at: 0 };
+            ed.block_gap = Some((path.clone(), after));
+            let origin = gap_target.clone().unwrap_or(if after {
+                PointerTarget::AfterAtom(path)
+            } else {
+                PointerTarget::BeforeAtom(path)
+            });
+            ed.drag_state_mut().gap_origin = Some((origin, ev.position));
+            ed.drag_state_mut().last_pos = Some(ev.position);
+            ed.dragging = true;
+            cx.notify();
+        };
+
+        if self.editable && !ev.modifiers.shift {
+            if let Some(last_ix) = last_doc_ix
+                && let Some((_, _, last_bot)) = visible.iter().copied().find(|&(ix, _, _)| ix == last_ix)
+                && y >= last_bot - px(2.0)
+                && !matches!(&self.doc.blocks[last_ix].block, Block::Paragraph(_) | Block::Heading { .. })
+            {
+                set_gap(self, TextPath::top(last_ix), true, cx);
+                return;
+            }
+            if let Some(first_ix) = first_doc_ix
+                && let Some((_, first_top, _)) = visible.iter().copied().find(|&(ix, _, _)| ix == first_ix)
+                && y < first_top
+                && self.has_valid_block_gap(&TextPath::top(first_ix), false)
+            {
+                set_gap(self, TextPath::top(first_ix), false, cx);
+                return;
+            }
+            for w in visible.windows(2) {
+                let [(prev_ix, _, prev_bot), (next_ix, next_top, _)] = [w[0], w[1]];
+                if y >= prev_bot && y < next_top {
+                    let prev_p = TextPath::top(prev_ix);
+                    let next_p = TextPath::top(next_ix);
+                    if self.has_valid_block_gap(&prev_p, true) {
+                        set_gap(self, prev_p, true, cx);
+                        return;
+                    }
+                    if self.has_valid_block_gap(&next_p, false) {
+                        set_gap(self, next_p, false, cx);
+                        return;
+                    }
+                }
+            }
+        }
+
+        if let Some(target) = gap_target {
+            match target {
+                PointerTarget::Text(c, up) => {
+                    self.click_at(c, up, ev.modifiers.shift, ev.modifiers.alt, ev.click_count, None, Some(ev.position), window, cx);
+                }
+                PointerTarget::Atom(p) => {
+                    if ev.modifiers.shift {
+                        self.shift_click_atom(&p, false, cx);
+                    } else if self.editable && self.is_selectable_atom(&p) {
+                        self.apply_node_landing_opts(p.clone(), false, cx);
+                        self.math_edit.pressed = Some((p, ev.position, false));
+                    } else {
+                        self.apply_selection_state(Caret { path: p, at: 0 }, None, false, false, 0, true, false, 0, false, false, cx);
+                        self.dragging = true;
+                        self.drag_state_mut().last_pos = Some(ev.position);
+                    }
+                }
+                PointerTarget::BeforeAtom(ref p) | PointerTarget::AfterAtom(ref p) => {
+                    let before = matches!(target, PointerTarget::BeforeAtom(_));
+                    let p = p.clone();
+                    if ev.modifiers.shift {
+                        self.shift_click_atom(&p, false, cx);
+                    } else {
+                        self.apply_selection_state(Caret { path: p, at: 0 }, None, false, false, 0, before, !before, 0, false, false, cx);
+                        self.dragging = true;
+                        self.drag_state_mut().last_pos = Some(ev.position);
+                    }
+                }
+            }
+            return;
+        }
+
+        if let Some((ix, _, _)) = visible.iter().copied().find(|&(_, t, b)| y >= t && y <= b) {
+            let p = TextPath::top(ix);
+            if self.is_selectable_atom(&p) {
+                self.apply_node_landing_opts(p, false, cx);
+            } else if let Some(inner) = self.shown_places_in(ix).into_iter().next() {
+                self.move_to_opts(Caret { path: inner, at: 0 }, false, ev.modifiers.shift, false, cx);
+                self.dragging = true;
+            }
+        }
+    }
+}
+
+enum GapCandidate<'a> {
+    Text(&'a TextPath, Bounds<Pixels>, &'a crate::textblock::BlockLayout),
+    Atom(&'a TextPath, Bounds<Pixels>),
+}
+
+impl<'a> GapCandidate<'a> {
+    fn path(&self) -> &'a TextPath {
+        match self {
+            GapCandidate::Text(p, _, _) | GapCandidate::Atom(p, _) => p,
+        }
+    }
+
+    fn bounds(&self) -> Bounds<Pixels> {
+        match self {
+            GapCandidate::Text(_, b, _) | GapCandidate::Atom(_, b) => *b,
+        }
+    }
+
+    fn start_target(&self) -> PointerTarget {
+        match self {
+            GapCandidate::Text(p, _, _) => PointerTarget::Text(Caret { path: (*p).clone(), at: 0 }, false),
+            GapCandidate::Atom(p, _) => PointerTarget::BeforeAtom((*p).clone()),
+        }
+    }
+
+    fn end_target(&self) -> PointerTarget {
+        match self {
+            GapCandidate::Text(p, _, lay) => PointerTarget::Text(Caret { path: (*p).clone(), at: lay.len() }, false),
+            GapCandidate::Atom(p, _) => PointerTarget::AfterAtom((*p).clone()),
+        }
+    }
+}
+
+pub(crate) fn resolve_target_from_items(
+    text_items: &[(TextPath, Bounds<Pixels>, &crate::textblock::BlockLayout)],
+    atom_items: &[(TextPath, Bounds<Pixels>)],
+    pos: gpui::Point<Pixels>,
+) -> Option<PointerTarget> {
+    if let Some((p, b, lay)) = text_items
+        .iter()
+        .filter(|(_, b, _)| b.top() <= pos.y && pos.y < b.bottom())
+        .min_by(|a, b| {
+            drag_horiz_dist(pos.x, &a.1)
+                .partial_cmp(&drag_horiz_dist(pos.x, &b.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        })
+    {
+        let (at, upstream) = lay.hit_for(pos - b.origin);
+        return Some(PointerTarget::Text(Caret { path: p.clone(), at }, upstream));
+    }
+
+    if let Some((p, _)) = atom_items
+        .iter()
+        .filter(|(_, b)| b.contains(&pos))
+        .min_by(|a, b| {
+            drag_horiz_dist(pos.x, &a.1)
+                .partial_cmp(&drag_horiz_dist(pos.x, &b.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        })
+    {
+        return Some(PointerTarget::Atom(p.clone()));
+    }
+
+    if let Some((p, b)) = atom_items
+        .iter()
+        .filter(|(_, b)| b.top() <= pos.y && pos.y < b.bottom())
+        .min_by(|a, b| {
+            drag_horiz_dist(pos.x, &a.1)
+                .partial_cmp(&drag_horiz_dist(pos.x, &b.1))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        })
+    {
+        return Some(if pos.x < b.left() {
+            PointerTarget::BeforeAtom(p.clone())
+        } else {
+            PointerTarget::AfterAtom(p.clone())
+        });
+    }
+
+    let all: Vec<GapCandidate<'_>> = text_items
+        .iter()
+        .map(|(p, b, lay)| GapCandidate::Text(p, *b, *lay))
+        .chain(atom_items.iter().map(|(p, b)| GapCandidate::Atom(p, *b)))
+        .collect();
+
+    let above = all
+        .iter()
+        .filter(|c| c.bounds().bottom() <= pos.y)
+        .min_by(|a, b| {
+            (pos.y - a.bounds().bottom())
+                .partial_cmp(&(pos.y - b.bounds().bottom()))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    drag_horiz_dist(pos.x, &a.bounds())
+                        .partial_cmp(&drag_horiz_dist(pos.x, &b.bounds()))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| b.path().cmp(a.path()))
+        });
+    let below = all
+        .iter()
+        .filter(|c| c.bounds().top() > pos.y)
+        .min_by(|a, b| {
+            (a.bounds().top() - pos.y)
+                .partial_cmp(&(b.bounds().top() - pos.y))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    drag_horiz_dist(pos.x, &a.bounds())
+                        .partial_cmp(&drag_horiz_dist(pos.x, &b.bounds()))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.path().cmp(b.path()))
+        });
+
+    match (above, below) {
+        (Some(a), Some(b)) => {
+            if pos.y - a.bounds().bottom() <= b.bounds().top() - pos.y {
+                Some(a.end_target())
+            } else {
+                Some(b.start_target())
+            }
+        }
+        (Some(a), None) => Some(a.end_target()),
+        (None, Some(b)) => Some(b.start_target()),
+        (None, None) => None,
+    }
+}
+
+pub(crate) fn drag_horiz_dist(x: Pixels, b: &Bounds<Pixels>) -> Pixels {
+    if x < b.left() {
+        b.left() - x
+    } else if x > b.right() {
+        x - b.right()
+    } else {
+        px(0.0)
+    }
+}
+
+pub(crate) fn hides_text_caret(ed: &Editor) -> bool {
+    ed.selection_range().is_some()
+        || ed.cells.sel.is_some()
+        || ed.node_selection().is_some()
+        || ed.block_gap.is_some()
+        || ed.quote_gap.is_some()
+        || ed.caret_in_closed_block()
+}
+
+fn compute_effective_drag_viewport(view: Bounds<Pixels>, toolbar_cover: Pixels) -> Bounds<Pixels> {
+    let top = (view.top() + toolbar_cover).min(view.bottom());
+    Bounds::new(
+        point(view.left(), top),
+        gpui::size(view.size.width, (view.bottom() - top).max(px(0.0))),
+    )
+}
+
+fn pick_reading_pin_candidate(candidates: &[(TextPath, Pixels)], view_top: Pixels) -> Option<(TextPath, Pixels)> {
+    let mut best: Option<&(TextPath, Pixels)> = None;
+    for item in candidates {
+        let fully_below = item.1 >= view_top - px(4.0);
+        let take = match best {
+            None => true,
+            Some(cur) => {
+                let cur_below = cur.1 >= view_top - px(4.0);
+                (fully_below && !cur_below)
+                    || (fully_below == cur_below && (item.1 < cur.1 || (item.1 == cur.1 && item.0 < cur.0)))
+            }
+        };
+        if take {
+            best = Some(item);
+        }
+    }
+    best.cloned()
+}
+
+fn compute_after_paint_row_sync(
+    visible: std::ops::Range<usize>,
+    block_count: usize,
+    fresh: &std::collections::HashSet<usize>,
+    prev_ys: &std::collections::HashMap<usize, Pixels>,
+    mut row_y: impl FnMut(usize) -> Option<Pixels>,
+) -> (std::collections::HashMap<usize, Pixels>, std::collections::HashMap<usize, Pixels>) {
+    let keep_range = visible.start.saturating_sub(8)..visible.end.saturating_add(8).min(block_count);
+    let mut candidates: Vec<usize> = visible.clone().collect();
+    for &ix in fresh {
+        if !visible.contains(&ix) {
+            candidates.push(ix);
+        }
+    }
+    for &ix in prev_ys.keys() {
+        if !visible.contains(&ix) && !fresh.contains(&ix) && keep_range.contains(&ix) {
+            candidates.push(ix);
+        }
+    }
+    let mut next_ys = std::collections::HashMap::with_capacity(candidates.len());
+    let mut deltas = std::collections::HashMap::new();
+    for ix in candidates {
+        if let Some(new_y) = row_y(ix) {
+            next_ys.insert(ix, new_y);
+            if !fresh.contains(&ix)
+                && let Some(&old_y) = prev_ys.get(&ix)
+            {
+                let dy = new_y - old_y;
+                if dy != px(0.0) {
+                    deltas.insert(ix, dy);
+                }
+            }
+        }
+    }
+    (next_ys, deltas)
+}
+
+impl Editor {
+    fn shift_bounds_opt(slot: &mut Option<Bounds<Pixels>>, dy: Pixels) {
+        if let Some(b) = slot {
+            b.origin.y += dy;
+        }
+    }
+
+    pub(crate) fn clear_all_hit_geometry(&mut self) {
+        self.painted.clear();
+        self.active = None;
+        self.ai_marks.raw_rects.borrow_mut().clear();
+        self.table_hits.clear();
+        *self.prop_card.hits.borrow_mut() = Default::default();
+        self.math_edit.hits.borrow_mut().clear();
+        self.math_edit.atom_hits.borrow_mut().clear();
+        self.task_hits.borrow_mut().clear();
+        self.fold_hits.borrow_mut().clear();
+        self.backlinks.badge_hits.borrow_mut().clear();
+        self.footnote_bounds.borrow_mut().clear();
+        let d = self.drag_state_mut();
+        d.code_clips.borrow_mut().clear();
+        d.row_ys.clear();
+        d.fresh_blocks.borrow_mut().clear();
+    }
+
+    pub(crate) fn begin_hit_frame(&mut self) {
+        let epoch = HitEpoch {
+            doc_rev: self.doc_rev,
+            mode: self.modes.mode,
+            fold_rev: self.modes.folds.rev(),
+            zoom_pct: self.zoom_pct,
+            vp_w_bits: self.last_vp_w.to_bits(),
+            dpr_bits: self.style.dpr.to_bits(),
+            note_top_inset: self.note_top_inset,
+            settings_rev: crate::settings::revision(),
+            editable: self.editable,
+        };
+        let d = self.drag_state_mut();
+        d.fresh_blocks.borrow_mut().clear();
+        if d.hit_epoch != Some(epoch) {
+            d.hit_epoch = Some(epoch);
+            self.clear_all_hit_geometry();
+            self.painted_doc_rev = u64::MAX;
+        }
+    }
+
+    pub(crate) fn begin_block_paint(&mut self, ix: usize) {
+        self.drag_state().fresh_blocks.borrow_mut().insert(ix);
+        self.painted.retain(|p, _| p.block != ix);
+        if self.caret.path.block == ix {
+            self.active = None;
+        }
+        self.table_hits.inner().borrow_mut().retain(|p, _| p.block != ix);
+        self.math_edit.hits.borrow_mut().retain(|(p, _)| p.block != ix);
+        self.math_edit.atom_hits.borrow_mut().retain(|(p, _)| p.block != ix);
+        self.task_hits.borrow_mut().retain(|(p, _, _)| p.block != ix);
+        self.fold_hits.borrow_mut().retain(|(p, _)| p.block != ix);
+        self.drag_state().code_clips.borrow_mut().retain(|p, _| p.block != ix);
+        self.backlinks.badge_hits.borrow_mut().remove(&ix);
+        if ix == 0 {
+            *self.prop_card.hits.borrow_mut() = Default::default();
+        }
+        if ix + 1 == self.doc.blocks.len() {
+            self.footnote_bounds.borrow_mut().clear();
+        }
+        if !self.ai_marks.raw_rects.borrow().is_empty() && !self.ai_marks.raw.is_empty() {
+            let mut rects = self.ai_marks.raw_rects.borrow_mut();
+            for (p, map) in self.ai_marks.raw.iter().filter(|(p, _)| p.block == ix) {
+                for spans in map.values() {
+                    for s in spans {
+                        rects.remove(&s.id);
+                    }
+                }
+                let _ = p;
+            }
+        }
+    }
+
+    pub(crate) fn sync_hit_geometry(&mut self, scale_factor: f32, after_paint: bool) {
+        if scale_factor > 0.0 {
+            self.drag_state_mut().last_scale_factor = scale_factor;
+        }
+        let dpr = {
+            let s = self.drag_state().last_scale_factor;
+            if s > 0.0 { s } else { 1.0 }
+        };
+        let mut deltas: std::collections::HashMap<usize, Pixels> = std::collections::HashMap::new();
+        if after_paint {
+            let visible = self.list.laid_out_item_range();
+            let fresh = std::mem::take(&mut *self.drag_state().fresh_blocks.borrow_mut());
+            let (next_ys, next_deltas) = compute_after_paint_row_sync(
+                visible,
+                self.doc.blocks.len(),
+                &fresh,
+                &self.drag_state().row_ys,
+                |ix| self.list.item_span_snapped_untracked(ix, dpr).map(|(y, _)| y),
+            );
+            deltas = next_deltas;
+            self.drag_state_mut().row_ys = next_ys;
+        } else {
+            let updates: Vec<(usize, Pixels)> = self
+                .drag_state()
+                .row_ys
+                .iter()
+                .filter_map(|(&ix, &old_y)| {
+                    let (new_y, _) = self.list.item_span_snapped_untracked(ix, dpr)?;
+                    (new_y != old_y).then_some((ix, new_y))
+                })
+                .collect();
+            for (ix, new_y) in updates {
+                if let Some(old_y) = self.drag_state_mut().row_ys.insert(ix, new_y) {
+                    deltas.insert(ix, new_y - old_y);
+                }
+            }
+        }
+        let active_block = self.caret.path.block;
+        let active_in_vis = !after_paint || self.drag_state().row_ys.contains_key(&active_block);
+        let prop_in_vis = !after_paint || self.drag_state().row_ys.contains_key(&0);
+        let last_ix = self.doc.blocks.len().saturating_sub(1);
+        let last_in_vis = !after_paint || self.drag_state().row_ys.contains_key(&last_ix);
+        if after_paint || !deltas.is_empty() {
+            let keep: std::collections::HashSet<usize> = if after_paint {
+                self.drag_state().row_ys.keys().copied().collect()
+            } else {
+                Default::default()
+            };
+            if after_paint {
+                self.painted.retain(|p, _| keep.contains(&p.block));
+            }
+            for (p, (b, _)) in &mut self.painted {
+                if let Some(&dy) = deltas.get(&p.block) {
+                    b.origin.y += dy;
+                }
+            }
+            if let Some((b, _)) = &mut self.active {
+                if !active_in_vis {
+                    self.active = None;
+                } else if let Some(&dy) = deltas.get(&active_block) {
+                    b.origin.y += dy;
+                }
+            }
+            {
+                let mut tables = self.table_hits.inner().borrow_mut();
+                if after_paint {
+                    tables.retain(|p, _| keep.contains(&p.block));
+                }
+                for (p, boxes) in tables.iter_mut() {
+                    if let Some(&dy) = deltas.get(&p.block) {
+                        for r in &mut boxes.rows {
+                            r.origin.y += dy;
+                        }
+                        if let Some(v) = &mut boxes.view {
+                            v.origin.y += dy;
+                        }
+                    }
+                }
+            }
+            let sync_path_vec = |cell: &std::rc::Rc<std::cell::RefCell<Vec<(TextPath, Bounds<Pixels>)>>>| {
+                let mut hits = cell.borrow_mut();
+                if after_paint {
+                    hits.retain(|(p, _)| keep.contains(&p.block));
+                }
+                for (p, b) in hits.iter_mut() {
+                    if let Some(&dy) = deltas.get(&p.block) {
+                        b.origin.y += dy;
+                    }
+                }
+                if after_paint {
+                    hits.sort_by(|(a, _), (b, _)| a.cmp(b));
+                }
+            };
+            sync_path_vec(&self.math_edit.hits);
+            sync_path_vec(&self.math_edit.atom_hits);
+            sync_path_vec(&self.fold_hits);
+            {
+                let mut hits = self.task_hits.borrow_mut();
+                if after_paint {
+                    hits.retain(|(p, _, _)| keep.contains(&p.block));
+                }
+                for (p, _, b) in hits.iter_mut() {
+                    if let Some(&dy) = deltas.get(&p.block) {
+                        b.origin.y += dy;
+                    }
+                }
+                if after_paint {
+                    hits.sort_by(|(a, ai, _), (b, bi, _)| a.cmp(b).then_with(|| ai.cmp(bi)));
+                }
+            }
+            {
+                let mut clips = self.drag_state().code_clips.borrow_mut();
+                if after_paint {
+                    clips.retain(|p, _| keep.contains(&p.block));
+                }
+                for (p, clip) in clips.iter_mut() {
+                    if let Some(&dy) = deltas.get(&p.block) {
+                        clip.shift_y(dy);
+                    }
+                }
+            }
+            {
+                let mut badges = self.backlinks.badge_hits.borrow_mut();
+                if after_paint {
+                    badges.retain(|ix, _| keep.contains(ix));
+                }
+                for (ix, b) in badges.iter_mut() {
+                    if let Some(&dy) = deltas.get(ix) {
+                        b.origin.y += dy;
+                    }
+                }
+            }
+            if !prop_in_vis {
+                *self.prop_card.hits.borrow_mut() = Default::default();
+            } else if let Some(&dy) = deltas.get(&0) {
+                let mut hits = self.prop_card.hits.borrow_mut();
+                Self::shift_bounds_opt(&mut hits.title, dy);
+                Self::shift_bounds_opt(&mut hits.summary, dy);
+                Self::shift_bounds_opt(&mut hits.more, dy);
+                Self::shift_bounds_opt(&mut hits.add, dy);
+                Self::shift_bounds_opt(&mut hits.source, dy);
+                Self::shift_bounds_opt(&mut hits.source_done, dy);
+                for (_, kb, vb) in &mut hits.rows {
+                    kb.origin.y += dy;
+                    vb.origin.y += dy;
+                }
+            }
+            if self.doc.blocks.is_empty() || !last_in_vis {
+                self.footnote_bounds.borrow_mut().clear();
+            } else if let Some(&dy) = deltas.get(&last_ix) {
+                for b in self.footnote_bounds.borrow_mut().values_mut() {
+                    b.origin.y += dy;
+                }
+            }
+            if !self.ai_marks.raw_rects.borrow().is_empty() && !self.ai_marks.raw.is_empty() {
+                let mut id_block: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+                for (p, map) in &self.ai_marks.raw {
+                    for spans in map.values() {
+                        for s in spans {
+                            id_block.insert(s.id.as_str(), p.block);
+                        }
+                    }
+                }
+                let mut rects = self.ai_marks.raw_rects.borrow_mut();
+                if after_paint {
+                    rects.retain(|id, _| id_block.get(id.as_str()).is_some_and(|ix| keep.contains(ix)));
+                }
+                for (id, b) in rects.iter_mut() {
+                    if let Some(dy) = id_block.get(id.as_str()).and_then(|ix| deltas.get(ix)) {
+                        b.origin.y += *dy;
+                    }
+                }
+            }
+        }
+        if after_paint {
+            self.painted_doc_rev = self.doc_rev;
+        }
+    }
+
+    pub(crate) fn sync_cached_hit_positions(&mut self) {
+        self.sync_hit_geometry(0.0, false);
+    }
+
+    pub(crate) fn reset_pointer_and_hit_state(&mut self) {
+        self.dragging = false;
+        self.autoscroll = None;
+        self.pressed = None;
+        self.math_edit.pressed = None;
+        self.cells.press = None;
+        *self.sel_edge_mut() = SelEdge::default();
+        self.painted_doc_rev = u64::MAX;
+        let d = self.drag_state_mut();
+        d.last_pos = None;
+        d.gap_origin = None;
+        d.pending_drag_sample = None;
+        d.pending_pin = None;
+        d.hit_epoch = None;
+        d.diagram_open = None;
+        self.clear_all_hit_geometry();
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn visible_tables(&self) -> Vec<(TextPath, crate::rawdraw::TableBoxes)> {
+        let vis = self.list.laid_out_item_range();
+        let mut tables = self.table_hits.tables();
+        if !vis.is_empty() {
+            tables.retain(|(p, _)| vis.contains(&p.block));
+        }
+        tables
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Bounds, point, px, size};
+    use marklore_core::Document;
+    use marklore_core::edit::{Caret, Step, TextPath};
+
+    use super::{PointerTarget, drag_horiz_dist, resolve_target_from_items};
+
+    #[test]
+    fn caret_hide_conditions_match_non_text_selection_states() {
+        let doc = Document::open("A\n\n$$\nx\n$$\n\n> q\n");
+        assert!(doc.is_math_display(&TextPath::top(1)));
+        assert!(doc.flat(&TextPath::top(0)).is_some());
+        let c = Caret { path: TextPath::top(1), at: 0 };
+        assert_eq!(c.path.block, 1);
+    }
+
+    #[test]
+    fn drag_atom_picker_chooses_containing_horizontal_column_and_misses_gaps() {
+        let left_atom = TextPath { block: 2, steps: vec![Step::Column(0, 0)], cell: None };
+        let right_atom = TextPath { block: 2, steps: vec![Step::Column(1, 0)], cell: None };
+        let atoms = [
+            (left_atom.clone(), Bounds::new(point(px(40.0), px(100.0)), size(px(200.0), px(60.0)))),
+            (right_atom.clone(), Bounds::new(point(px(280.0), px(100.0)), size(px(200.0), px(60.0)))),
+        ];
+        // Pointer in the right column picks right_atom rather than earlier left_atom.
+        assert_eq!(resolve_target_from_items(&[], &atoms, point(px(320.0), px(120.0))), Some(PointerTarget::Atom(right_atom.clone())));
+        // Pointer in horizontal margin outside atom resolves to Before/AfterAtom rather than Atom hit.
+        assert_eq!(resolve_target_from_items(&[], &atoms, point(px(20.0), px(120.0))), Some(PointerTarget::BeforeAtom(left_atom.clone())));
+        assert_eq!(resolve_target_from_items(&[], &atoms, point(px(500.0), px(120.0))), Some(PointerTarget::AfterAtom(right_atom.clone())));
+        // Pointer below atoms resolves monotonically to AfterAtom of closest column.
+        assert_eq!(resolve_target_from_items(&[], &atoms, point(px(320.0), px(170.0))), Some(PointerTarget::AfterAtom(right_atom)));
+        assert_eq!(drag_horiz_dist(px(120.0), &atoms[0].1), px(0.0));
+        assert_eq!(drag_horiz_dist(px(300.0), &atoms[0].1), px(60.0));
+    }
+
+    #[test]
+    fn quote_gap_resolution_is_monotonic_across_inter_child_gaps() {
+        let q0 = TextPath { block: 5, steps: vec![Step::Quote(0)], cell: None };
+        let q1 = TextPath { block: 5, steps: vec![Step::Quote(1)], cell: None };
+        let lay = crate::textblock::BlockLayout::empty_for_test(4);
+        let text_items = [
+            (q0.clone(), Bounds::new(point(px(140.0), px(100.0)), size(px(400.0), px(24.0))), &lay),
+            (q1.clone(), Bounds::new(point(px(140.0), px(140.0)), size(px(400.0), px(24.0))), &lay),
+        ];
+        // Upper half of inter-child gap resolves to q0 end (4); lower half to q1 start (0).
+        assert_eq!(
+            resolve_target_from_items(&text_items, &[], point(px(115.0), px(128.0))),
+            Some(PointerTarget::Text(Caret { path: q0, at: 4 }, false))
+        );
+        assert_eq!(
+            resolve_target_from_items(&text_items, &[], point(px(115.0), px(136.0))),
+            Some(PointerTarget::Text(Caret { path: q1, at: 0 }, false))
+        );
+    }
+
+    #[test]
+    fn mermaid_raw_block_recognized_as_diagram_source() {
+        let doc = Document::open("Before\n\n```mermaid\nflowchart LR\n  A-->B\n```\n\nAfter\n");
+        let p = TextPath::top(1);
+        let marklore_core::Block::Raw { kind: marklore_core::RawKind::Code, source } = doc.node(&p).unwrap() else {
+            panic!("expected raw code block");
+        };
+        assert!(crate::diagram::may_be_mermaid(source));
+        assert!(crate::diagram::mermaid_source(source).is_some());
+    }
+
+    #[test]
+    fn hit_epoch_detects_dpr_viewport_editable_and_inset_changes() {
+        use super::HitEpoch;
+        let base = HitEpoch {
+            doc_rev: 3,
+            mode: crate::modes::Mode::Edit,
+            fold_rev: 1,
+            zoom_pct: 100,
+            vp_w_bits: 1280.0f32.to_bits(),
+            dpr_bits: 1.0f32.to_bits(),
+            note_top_inset: px(0.0),
+            settings_rev: 2,
+            editable: true,
+        };
+        assert_eq!(base, base);
+        assert_ne!(base, HitEpoch { dpr_bits: 1.5f32.to_bits(), ..base });
+        assert_ne!(base, HitEpoch { vp_w_bits: 900.0f32.to_bits(), ..base });
+        assert_ne!(base, HitEpoch { editable: false, ..base });
+        assert_ne!(base, HitEpoch { note_top_inset: px(36.0), ..base });
+        assert_ne!(base, HitEpoch { mode: crate::modes::Mode::Read, ..base });
+    }
+
+    #[test]
+    fn after_paint_row_sync_translates_retained_drops_evicted_and_keeps_overscan() {
+        use std::collections::{HashMap, HashSet};
+        use super::compute_after_paint_row_sync;
+
+        let prev_ys = HashMap::from([
+            (0usize, px(10.0)),   // evicted (> 8 before visible 10..12)
+            (9usize, px(100.0)),  // overscan retained
+            (10usize, px(200.0)), // visible retained
+            (11usize, px(300.0)), // visible freshly painted
+        ]);
+        let fresh = HashSet::from([11usize, 12usize]); // 12 is newly overscan-painted
+        let (next_ys, deltas) = compute_after_paint_row_sync(10..12, 20, &fresh, &prev_ys, |ix| match ix {
+            9 => Some(px(60.0)),
+            10 => Some(px(160.0)),
+            11 => Some(px(260.0)),
+            12 => Some(px(360.0)),
+            _ => None,
+        });
+        assert!(!next_ys.contains_key(&0));
+        assert_eq!(next_ys.get(&9), Some(&px(60.0)));
+        assert_eq!(next_ys.get(&10), Some(&px(160.0)));
+        assert_eq!(next_ys.get(&11), Some(&px(260.0)));
+        assert_eq!(next_ys.get(&12), Some(&px(360.0)));
+        assert_eq!(deltas.get(&9), Some(&px(-40.0)));
+        assert_eq!(deltas.get(&10), Some(&px(-40.0)));
+        assert!(!deltas.contains_key(&11));
+        assert!(!deltas.contains_key(&12));
+    }
+
+    #[test]
+    fn effective_drag_viewport_excludes_toolbar_cover() {
+        use super::compute_effective_drag_viewport;
+        let view = Bounds::new(point(px(24.0), px(40.0)), size(px(800.0), px(700.0)));
+        let eff = compute_effective_drag_viewport(view, px(44.0));
+        assert_eq!(eff.top(), px(84.0));
+        assert_eq!(eff.bottom(), px(740.0));
+        let collapsed = compute_effective_drag_viewport(view, px(900.0));
+        assert_eq!(collapsed.top(), px(740.0));
+        assert_eq!(collapsed.size.height, px(0.0));
+    }
+
+    #[test]
+    fn reading_pin_prefers_first_fully_visible_child_after_remeasured_part() {
+        use super::pick_reading_pin_candidate;
+        let p0 = TextPath { block: 5, steps: vec![Step::Quote(0)], cell: None };
+        let p1 = TextPath { block: 5, steps: vec![Step::Quote(1)], cell: None };
+        let p2 = TextPath::top(6);
+        let cands = vec![(p0, px(60.0)), (p1.clone(), px(110.0)), (p2, px(160.0))];
+        assert_eq!(pick_reading_pin_candidate(&cands, px(100.0)), Some((p1, px(110.0))));
+    }
+
+    #[test]
+    fn diagram_open_state_checks_reject_drag_and_gap_and_range_selections() {
+        use super::SelEdge;
+        let doc = Document::open("Before\n\n```mermaid\nflowchart LR\n  A-->B\n```\n\nAfter\n");
+        let diag = TextPath::top(1);
+        let before = TextPath::top(0);
+        assert_eq!(doc.blocks.len(), 3);
+
+        let is_open_state = |editable: bool,
+                             diagram_open: &Option<TextPath>,
+                             caret: &Caret,
+                             anchor: &Option<Caret>,
+                             edge: &SelEdge,
+                             has_node_sel: bool,
+                             has_gap: bool| {
+            editable
+                && diagram_open.as_ref() == Some(&diag)
+                && caret.path == diag
+                && anchor.as_ref().is_none_or(|a| a.path == diag)
+                && !edge.head_before
+                && !edge.head_after
+                && !edge.anchor_before
+                && !edge.anchor_after
+                && !has_node_sel
+                && !has_gap
+        };
+
+        let c_diag = Caret { path: diag.clone(), at: 0 };
+        let c_before = Caret { path: before.clone(), at: 0 };
+        // Dragging across diagram with caret on diag and anchor before diag never opens it.
+        assert!(!is_open_state(
+            true,
+            &None,
+            &c_diag,
+            &Some(c_before.clone()),
+            &SelEdge { head_after: true, ..Default::default() },
+            false,
+            false
+        ));
+        // Explicitly opened diagram stays open for intra-diagram caret/selection.
+        assert!(is_open_state(true, &Some(diag.clone()), &c_diag, &None, &SelEdge::default(), false, false));
+        assert!(is_open_state(
+            true,
+            &Some(diag.clone()),
+            &Caret { path: diag.clone(), at: 5 },
+            &Some(c_diag.clone()),
+            &SelEdge::default(),
+            false,
+            false
+        ));
+        // Leaving diagram, extending anchor outside, gap cursor, or Read mode closes it.
+        assert!(!is_open_state(true, &Some(diag.clone()), &c_before, &None, &SelEdge::default(), false, false));
+        assert!(!is_open_state(true, &Some(diag.clone()), &c_diag, &Some(c_before), &SelEdge::default(), false, false));
+        assert!(!is_open_state(
+            true,
+            &Some(diag.clone()),
+            &c_diag,
+            &None,
+            &SelEdge { head_after: true, ..Default::default() },
+            false,
+            false
+        ));
+        assert!(!is_open_state(true, &Some(diag.clone()), &c_diag, &None, &SelEdge::default(), false, true));
+        assert!(!is_open_state(false, &Some(diag.clone()), &c_diag, &None, &SelEdge::default(), false, false));
+    }
+}

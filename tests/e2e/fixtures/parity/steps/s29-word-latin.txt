@@ -1,0 +1,3 @@
+word-at Shift+Tab
+type Z
+save @OUT/s29-word-latin.md

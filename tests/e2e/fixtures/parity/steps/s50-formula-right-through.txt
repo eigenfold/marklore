@@ -1,0 +1,7 @@
+caret-after 打字：设
+key right
+key right
+key right
+key right
+type 乙
+save @OUT/s50-formula-right-through.md

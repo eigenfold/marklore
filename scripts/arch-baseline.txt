@@ -1,0 +1,22 @@
+# arch-check baseline: may only shrink (scripts/arch-check.sh --update locks in gains)
+core-write:crates/marklore-gate/src/aimarks.rs 1
+core-write:crates/marklore-gate/src/editor.rs 1
+core-write:crates/marklore-gate/src/imginsert.rs 2
+core-write:crates/marklore-gate/src/indexview/actions.rs 2
+core-write:crates/marklore-gate/src/indexview/create.rs 6
+core-write:crates/marklore-gate/src/script/overlays.rs 1
+disk:crates/marklore-gate/src/desktop.rs 4
+disk:crates/marklore-gate/src/desktop_portable.rs 7
+disk:crates/marklore-gate/src/main.rs 2
+disk:crates/marklore-gate/src/pdf_print.rs 3
+disk:crates/marklore-gate/src/script/editing.rs 1
+disk:crates/marklore-gate/src/script/media.rs 3
+disk:crates/marklore-gate/src/session.rs 2
+disk:crates/marklore-gate/src/settings.rs 4
+foreign-write:crates/marklore-gate/src/toolbar_commands.rs 2
+impl-files:Editor 37
+impl-files:Shell 12
+lines:crates/marklore-gate/src/editor.rs 5324
+lines:crates/marklore-gate/src/rawdraw.rs 3235
+pub-fields:Editor 90
+pub-fields:Shell 47

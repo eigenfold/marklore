@@ -1,0 +1,4 @@
+caret-at 由切比雪夫
+key shift-end
+type X
+save @OUT/s23-shift-end.md

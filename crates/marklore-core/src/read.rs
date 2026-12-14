@@ -1,0 +1,1808 @@
+//! Reading Markdown into the tree. Byte offsets from the parser are used only
+//! to cut the note into top-level blocks and to keep raw pieces verbatim
+//! (ARCHITECTURE.md L7); editing never goes back through them (L1).
+
+use std::borrow::Cow;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
+
+use crate::htmlmark::{HtmlMark, pair_html_events};
+use crate::mathdelim::{MathToken, MathTokenKind};
+use crate::model::{Block, Inline, LinkRef, ListItem, Marks, MathDelim, RawKind, normalise_inlines};
+use crate::refdefs::RefDefs;
+
+static CJK_EMPHASIS: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static CJK_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether CJK-friendly `*`/`**` emphasis flanking (matching Electron's
+/// `cjkFriendly` rule) is currently enabled. Defaults to `false` (strict CommonMark).
+pub fn cjk_emphasis() -> bool {
+    CJK_OVERRIDE.with(|c| c.get()).unwrap_or_else(|| CJK_EMPHASIS.load(Ordering::Acquire))
+}
+
+/// Sets the process-wide CJK emphasis flag, returning `true` if it changed.
+pub fn set_cjk_emphasis(on: bool) -> bool {
+    CJK_EMPHASIS.swap(on, Ordering::AcqRel) != on
+}
+
+/// Runs `f` with a thread-local CJK emphasis override (safe under parallel tests).
+pub fn with_cjk_emphasis<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CJK_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = CJK_OVERRIDE.with(|c| c.replace(Some(on)));
+    let _guard = Guard(prev);
+    f()
+}
+
+pub fn options_with_cjk(cjk: bool) -> Options {
+    options_with_flags(cjk, true)
+}
+
+fn options_with_flags(cjk: bool, allow_frontmatter: bool) -> Options {
+    let mut opts = Options::ENABLE_MATH
+        | Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES;
+    if allow_frontmatter {
+        opts |= Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    }
+    if cjk {
+        opts |= Options::ENABLE_CJK_FRIENDLY_EMPHASIS;
+    }
+    opts
+}
+
+pub fn options() -> Options {
+    options_with_cjk(cjk_emphasis())
+}
+
+/// A top-level span of the note: `from..to` without trailing line breaks.
+#[derive(Debug, Clone)]
+pub struct Span {
+    pub from: usize,
+    pub to: usize,
+    /// Kept verbatim and never parsed as editable content.
+    pub raw: Option<RawKind>,
+}
+
+fn trim_breaks(src: &str, from: usize, mut to: usize) -> usize {
+    let b = src.as_bytes();
+    while to > from && matches!(b[to - 1], b'\n' | b'\r') {
+        to -= 1;
+    }
+    to
+}
+
+/// Top-level blocks of the note, in order, with the text between them
+/// covered: blank lines become gaps, anything else becomes a raw block.
+pub fn split(src: &str) -> Vec<Span> {
+    split_with_frontmatter(src, true)
+}
+
+/// Top-level blocks of a folder index file, keeping link-list runs verbatim
+/// as `RawKind::IndexRun` while parsing all surrounding blocks normally.
+pub fn split_index(src: &str) -> Vec<Span> {
+    let scan = crate::index_list::scan_index(src);
+    if scan.runs.is_empty() {
+        return split(src);
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    for run in &scan.runs {
+        let run_start = scan.lines[run.first].start;
+        let run_end = crate::index_list::line_end(&scan, run.last);
+        if run_start > pos {
+            for mut s in split_with_frontmatter(&src[pos..run_start], pos == 0) {
+                s.from += pos;
+                s.to += pos;
+                out.push(s);
+            }
+        }
+        out.push(Span {
+            from: run_start,
+            to: run_end,
+            raw: Some(RawKind::IndexRun),
+        });
+        pos = run_end;
+    }
+    if pos < src.len() {
+        for mut s in split_with_frontmatter(&src[pos..], false) {
+            s.from += pos;
+            s.to += pos;
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn split_with_frontmatter(src: &str, allow_frontmatter: bool) -> Vec<Span> {
+    let mut spans: Vec<Span> = Vec::new();
+    let mut is_para: Vec<bool> = Vec::new();
+    let mut depth = 0usize;
+    let masked = mask_math_pipes(src);
+    let pipe_src = masked.as_ref().map_or(src, |(m, _)| m.as_str());
+    let math_masked = crate::mathdelim::mask_for_parse(pipe_src);
+    let parse_src = math_masked.as_ref().map_or(pipe_src, |m| m.src.as_str());
+    let mut display: Vec<Range<usize>> = math_masked.as_ref().map(|m| m.display_ranges.clone()).unwrap_or_default();
+    let opts = options_with_flags(cjk_emphasis(), allow_frontmatter);
+    for (event, range) in Parser::new_ext(parse_src, opts).into_offset_iter() {
+        match &event {
+            // A `$$` formula on lines of its own inside a top-level paragraph.
+            Event::DisplayMath(_)
+                if depth == 1
+                    && is_para.last() == Some(&true)
+                    && !math_masked.as_ref().is_some_and(|m| m.tokens.contains_key(&range.start))
+                    && on_own_lines(src, &range, false) =>
+            {
+                display.push(range.clone());
+            }
+            Event::Start(tag) => {
+                if depth == 0 {
+                    let raw = match tag {
+                        Tag::MetadataBlock(_) => Some(RawKind::FrontMatter),
+                        Tag::HtmlBlock => Some(RawKind::Html),
+                        _ => None,
+                    };
+                    // An indented code block's range starts after its first
+                    // line's indent; without it the text reads as a paragraph.
+                    let mut range = range.clone();
+                    if matches!(tag, Tag::CodeBlock(CodeBlockKind::Indented)) {
+                        range.start = src[..range.start].rfind('\n').map_or(0, |i| i + 1);
+                    }
+                    let before = spans.len();
+                    push_span(src, &mut spans, range, raw);
+                    if spans.len() > before {
+                        is_para.push(matches!(tag, Tag::Paragraph));
+                    }
+                }
+                depth += 1;
+            }
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ if depth == 0 => {
+                let raw = match event {
+                    Event::Rule => Some(RawKind::Rule),
+                    _ => Some(RawKind::Other),
+                };
+                let before = spans.len();
+                push_span(src, &mut spans, range.clone(), raw);
+                if spans.len() > before {
+                    is_para.push(false);
+                }
+            }
+            _ => {}
+        }
+    }
+    // Fill what lies between: blank lines stay gaps, other text is raw.
+    let mut filled: Vec<(Span, bool)> = Vec::new();
+    let mut pos = 0;
+    let gap_text = |from: usize, to: usize, filled: &mut Vec<(Span, bool)>| {
+        let mut run: Option<Span> = None;
+        let mut p = from;
+        while p < to {
+            let end = src[p..to].find('\n').map(|i| p + i).unwrap_or(to);
+            if src[p..end].trim().is_empty() {
+                if let Some(mut r) = run.take() {
+                    r.to = trim_breaks(src, r.from, r.to);
+                    filled.push((r, false));
+                }
+            } else if let Some(r) = run.as_mut() {
+                r.to = end;
+            } else {
+                run = Some(Span { from: p, to: end, raw: Some(RawKind::Other) });
+            }
+            p = end + 1;
+        }
+        if let Some(mut r) = run {
+            r.to = trim_breaks(src, r.from, r.to);
+            filled.push((r, false));
+        }
+    };
+    for (s, para) in spans.into_iter().zip(is_para) {
+        if s.from > pos {
+            gap_text(pos, s.from, &mut filled);
+        }
+        pos = s.to;
+        filled.push((s, para));
+    }
+    if pos < src.len() {
+        gap_text(pos, src.len(), &mut filled);
+    }
+    display.sort_by_key(|r| r.start);
+    let filled = if display.is_empty() {
+        filled.into_iter().map(|(s, _)| s).collect()
+    } else {
+        split_display_spans(src, filled, &display)
+    };
+    crate::details::group_spans(src, group_columns(src, filled))
+}
+
+fn split_display_spans(src: &str, spans: Vec<(Span, bool)>, display_ranges: &[Range<usize>]) -> Vec<Span> {
+    let mut out = Vec::with_capacity(spans.len());
+    for (s, para) in spans {
+        if !para || s.raw.is_some() || !display_ranges.iter().any(|r| r.start >= s.from && r.end <= s.to) {
+            out.push(s);
+            continue;
+        }
+        let mut pos = s.from;
+        for r in display_ranges {
+            if r.start < pos || r.end > s.to {
+                continue;
+            }
+            let line_start = src[pos..r.start].rfind('\n').map_or(pos, |k| pos + k + 1);
+            if !src[line_start..r.start].bytes().all(|b| b == b' ' || b == b'\t') {
+                continue;
+            }
+            let before_to = trim_breaks(src, pos, line_start);
+            if before_to > pos {
+                out.push(Span { from: pos, to: before_to, raw: None });
+            }
+            out.push(Span { from: r.start, to: r.end, raw: None });
+            pos = r.end;
+            while pos < s.to && matches!(src.as_bytes()[pos], b' ' | b'\t' | b'\r' | b'\n') {
+                pos += 1;
+            }
+        }
+        let tail_to = trim_breaks(src, pos, s.to);
+        if tail_to > pos {
+            out.push(Span { from: pos, to: tail_to, raw: None });
+        }
+    }
+    out
+}
+
+/// Each `<div class="columns">` container made one raw HTML span (read as
+/// one block, kept byte for byte), as Electron's `columnsRule` reads it as
+/// one block. Only when it starts and ends where spans do.
+fn group_columns(src: &str, spans: Vec<Span>) -> Vec<Span> {
+    if !src.contains("<div class=\"columns\">") {
+        return spans;
+    }
+    let containers = crate::columns::Containers::new(src);
+    let mut out = Vec::with_capacity(spans.len());
+    let mut k = 0;
+    while k < spans.len() {
+        let s = &spans[k];
+        let end = (s.raw == Some(RawKind::Html)).then(|| containers.len_at(s.from)).flatten().map(|len| s.from + len);
+        // Spans run in order, so the first one reaching `end` is found by halving.
+        let last = end.and_then(|end| {
+            let j = k + spans[k..].partition_point(|t| t.to < end);
+            spans.get(j).is_some_and(|t| t.to == end).then_some(j)
+        });
+        match last {
+            Some(j) => {
+                out.push(Span { from: s.from, to: spans[j].to, raw: None });
+                k = j + 1;
+            }
+            None => {
+                out.push(s.clone());
+                k += 1;
+            }
+        }
+    }
+    out
+}
+
+thread_local! {
+    /// The character standing for `|` in formulas of the text being read.
+    static PIPE: Cell<Option<char>> = const { Cell::new(None) };
+    /// Masked math delimiter tokens (`\(..\)`, `\[..\]`, etc.) for the text being read.
+    static MATH_TOKENS: RefCell<Option<HashMap<usize, MathToken>>> = const { RefCell::new(None) };
+    /// Document-wide link/image reference definitions active during `parse_blocks`.
+    static REF_DEFS: RefCell<Option<Arc<RefDefs>>> = const { RefCell::new(None) };
+    /// Fast flag so `cow()` skips borrowing `CJK_PUNCT_MAP` when no CJK punctuation is masked.
+    static HAS_CJK_MASK: Cell<bool> = const { Cell::new(false) };
+    /// CJK punctuation replacements `(original, marker)` for strict Electron flanking.
+    static CJK_PUNCT_MAP: RefCell<Vec<(char, char)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with document-wide reference definitions active for `parse_blocks`.
+pub fn with_ref_defs<R>(defs: &RefDefs, f: impl FnOnce() -> R) -> R {
+    if defs.is_empty() {
+        return with_ref_defs_opt(None, f);
+    }
+    with_ref_defs_opt(Some(Arc::new(defs.clone())), f)
+}
+
+/// Runs `f` with an `Arc<RefDefs>` active for `parse_blocks` (zero allocation).
+pub fn with_ref_defs_arc<R>(defs: &Arc<RefDefs>, f: impl FnOnce() -> R) -> R {
+    if defs.is_empty() {
+        return with_ref_defs_opt(None, f);
+    }
+    with_ref_defs_opt(Some(Arc::clone(defs)), f)
+}
+
+fn with_ref_defs_opt<R>(defs: Option<Arc<RefDefs>>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<Arc<RefDefs>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REF_DEFS.with(|r| r.replace(self.0.take()));
+        }
+    }
+    let prev = REF_DEFS.with(|r| r.replace(defs));
+    let _guard = Guard(prev);
+    f()
+}
+
+/// Hash of the currently active document-wide `RefDefs` (`0` when empty/none).
+pub fn active_ref_defs_hash() -> u64 {
+    REF_DEFS.with(|r| r.borrow().as_ref().map_or(0, |d| d.hash()))
+}
+
+pub(crate) fn has_active_ref_defs() -> bool {
+    REF_DEFS.with(|r| r.borrow().as_ref().is_some_and(|d| !d.is_empty()))
+}
+
+pub(crate) fn lookup_active_ref_def(label: &str) -> Option<(String, String)> {
+    REF_DEFS.with(|r| {
+        r.borrow()
+            .as_ref()
+            .and_then(|defs| defs.get(label))
+            .map(|(dest, title)| (dest.to_string(), title.to_string()))
+    })
+}
+
+/// Electron's `CJK` character class (`src/markdown.js`): Han, Hiragana,
+/// Katakana, Hangul, CJK Symbols & Punctuation (`U+3000..=U+303F`), and
+/// Halfwidth/Fullwidth Forms (`U+FF00..=U+FFEF`).
+fn is_cjk_char(ch: char) -> bool {
+    let cp = ch as u32;
+    if cp < 0x1100 {
+        return false;
+    }
+    matches!(
+        cp,
+        0x1100..=0x11FF
+            | 0x2E80..=0x2EFF
+            | 0x2F00..=0x2FDF
+            | 0x3000..=0x303F
+            | 0x3041..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x3130..=0x318F
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7AF
+            | 0xD7B0..=0xD7FF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x1AFF0..=0x1B16F
+            | 0x20000..=0x3FFFF
+    )
+}
+
+/// 3-byte CJK punctuation characters that `pulldown-cmark` treats as CJK
+/// when flanking `*` runs.
+fn is_cjk_punct(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2329..=0x232A
+            | 0x3001..=0x3003
+            | 0x3008..=0x3011
+            | 0x3014..=0x301F
+            | 0x3030
+            | 0x303D
+            | 0x30A0
+            | 0x30FB
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE52
+            | 0xFE54..=0xFE66
+            | 0xFE68..=0xFE6B
+            | 0xFF01..=0xFF0F
+            | 0xFF1A..=0xFF20
+            | 0xFF3B..=0xFF40
+            | 0xFF5B..=0xFF65
+    )
+}
+
+fn is_non_cjk_punct(ch: char) -> bool {
+    ch.is_ascii_punctuation() || matches!(ch, '\u{00A1}'..='\u{00BF}' | '\u{2010}'..='\u{206F}')
+}
+
+/// Masks CJK punctuation next to a `*` run when the other side is a non-CJK
+/// non-space non-punctuation character (e.g. `**定义：**foo` or `a**（注）**b`),
+/// replacing the 3-byte CJK punctuation with a 3-byte non-CJK punctuation
+/// marker so `pulldown-cmark`'s `ENABLE_CJK_FRIENDLY_EMPHASIS` matches
+/// Electron's `cjkFriendly` rule without shifting byte offsets.
+pub(crate) fn mask_cjk_non_electron_punct(src: &str) -> Option<(String, Vec<(char, char)>)> {
+    if !cjk_emphasis() || !src.contains('*') {
+        return None;
+    }
+    const MARKERS: &[char] = &[
+        '\u{2027}', '\u{2038}', '\u{2041}', '\u{2042}', '\u{2043}', '\u{204B}', '\u{2055}',
+        '\u{2056}', '\u{2058}', '\u{2059}', '\u{205A}', '\u{205B}', '\u{205C}', '\u{205D}',
+        '\u{205E}',
+    ];
+    let bytes = src.as_bytes();
+    let mut marks: Vec<(usize, char)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'*' {
+            i += 1;
+            continue;
+        }
+        let r_start = i;
+        while i < bytes.len() && bytes[i] == b'*' {
+            i += 1;
+        }
+        let r_end = i;
+        let Some(p) = src[..r_start].chars().next_back() else { continue };
+        let Some(n) = src[r_end..].chars().next() else { continue };
+        if is_cjk_punct(p)
+            && p.len_utf8() == 3
+            && !n.is_whitespace()
+            && !is_cjk_char(n)
+            && !is_non_cjk_punct(n)
+        {
+            let pos = r_start - 3;
+            if marks.last().is_none_or(|&(off, _)| off != pos) {
+                marks.push((pos, p));
+            }
+        }
+        if is_cjk_punct(n)
+            && n.len_utf8() == 3
+            && !p.is_whitespace()
+            && !is_cjk_char(p)
+            && !is_non_cjk_punct(p)
+        {
+            if marks.last().is_none_or(|&(off, _)| off != r_end) {
+                marks.push((r_end, n));
+            }
+        }
+    }
+    if marks.is_empty() {
+        return None;
+    }
+    let mut pairs: Vec<(char, char)> = Vec::new();
+    let mut buf = src.as_bytes().to_vec();
+    for (pos, orig) in marks {
+        let marker = if let Some(&(_, m)) = pairs.iter().find(|&&(o, _)| o == orig) {
+            m
+        } else {
+            let Some(&m) = MARKERS
+                .iter()
+                .find(|&&c| !src.contains(c) && !pairs.iter().any(|&(_, used)| used == c))
+            else {
+                continue;
+            };
+            pairs.push((orig, m));
+            m
+        };
+        let mut utf8 = [0u8; 3];
+        marker.encode_utf8(&mut utf8);
+        buf[pos..pos + 3].copy_from_slice(&utf8);
+    }
+    if pairs.is_empty() {
+        return None;
+    }
+    String::from_utf8(buf).ok().map(|s| (s, pairs))
+}
+
+pub(crate) fn unmask_cjk_punct(s: &str, map: &[(char, char)]) -> String {
+    if map.is_empty() || !map.iter().any(|&(_, m)| s.contains(m)) {
+        return s.to_string();
+    }
+    let mut out = s.to_string();
+    for &(orig, marker) in map {
+        if out.contains(marker) {
+            let mut ob = [0u8; 4];
+            out = out.replace(marker, orig.encode_utf8(&mut ob));
+        }
+    }
+    out
+}
+
+/// Electron's `folio_math_tables` (`src/markdown.js`): on lines holding a
+/// pipe, outside fenced code, the pipes inside formulas are hidden from the
+/// table rule, so `| $a|b$ | c |` reads as a table row of two cells. They
+/// become a character of the same length that the text lacks (offsets stay)
+/// and are put back in what is read (`cow`).
+fn mask_math_pipes(src: &str) -> Option<(String, char)> {
+    if !src.contains('|') || !(src.contains('$') || src.contains("\\(")) {
+        return None;
+    }
+    let marker = ('\u{1}'..='\u{8}').chain('\u{e}'..='\u{1f}').find(|&c| !src.contains(c))?;
+    let fence_of = |line: &str| {
+        let t = line.trim_start();
+        let c = t.chars().next().filter(|&c| c == '`' || c == '~')?;
+        (t.chars().take_while(|&x| x == c).count() >= 3).then_some(c)
+    };
+    let mut out = String::with_capacity(src.len());
+    let mut fence: Option<char> = None;
+    for (k, line) in src.split('\n').enumerate() {
+        if k > 0 {
+            out.push('\n');
+        }
+        if let Some(f) = fence_of(line) {
+            fence = match fence {
+                None => Some(f),
+                Some(open) if open == f => None,
+                keep => keep,
+            };
+            out.push_str(line);
+            continue;
+        }
+        if fence.is_some() || !line.contains('|') {
+            out.push_str(line);
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let guard = crate::table::math_pipes(&chars);
+        out.extend(chars.iter().zip(guard).map(|(&c, g)| if g { marker } else { c }));
+    }
+    (out != src).then_some((out, marker))
+}
+
+fn push_span(src: &str, spans: &mut Vec<Span>, range: Range<usize>, raw: Option<RawKind>) {
+    let from = range.start;
+    let to = trim_breaks(src, from, range.end.min(src.len()));
+    if let Some(last) = spans.last() {
+        if from < last.to {
+            return;
+        }
+    }
+    if to > from {
+        spans.push(Span { from, to, raw });
+    }
+}
+
+/// The blocks a piece of Markdown reads as (normally one).
+pub fn parse_blocks(text: &str) -> Vec<Block> {
+    parse_blocks_depth(text, 0)
+}
+
+/// Parses `text` as [`parse_blocks`] and records the source byte span in `text`
+/// of each parsed `Block::Heading` in `for_each_heading` order (`None` for
+/// headings inside reparsed containers such as quotes or columns).
+pub(crate) fn parse_blocks_with_heading_spans(text: &str) -> (Vec<Block>, Vec<Option<Range<usize>>>) {
+    let mut spans = Vec::new();
+    let blocks = parse_blocks_depth_inner(text, 0, Some(&mut spans));
+    (blocks, spans)
+}
+
+/// Parses `text` with an explicit CJK-emphasis flag (independent of the global setting).
+pub fn parse_blocks_with_cjk(text: &str, cjk: bool) -> Vec<Block> {
+    with_cjk_emphasis(cjk, || parse_blocks(text))
+}
+
+pub(crate) fn parse_blocks_depth(text: &str, quote_depth: usize) -> Vec<Block> {
+    parse_blocks_depth_inner(text, quote_depth, None)
+}
+
+fn count_headings_in_block(block: &Block) -> usize {
+    let mut count = 0;
+    crate::slug::for_each_heading_in_block(block, 0, |_, _, _, _| {
+        count += 1;
+        None::<()>
+    });
+    count
+}
+
+fn parse_blocks_depth_inner(
+    text: &str,
+    quote_depth: usize,
+    mut heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
+) -> Vec<Block> {
+    if let Some(cols) = crate::columns::parse_block(text) {
+        if let Some(spans) = heading_spans.as_deref_mut() {
+            spans.extend(std::iter::repeat_n(None, count_headings_in_block(&cols)));
+        }
+        return vec![cols];
+    }
+    struct ParseGuard {
+        outer_pipe: Option<char>,
+        outer_math: Option<HashMap<usize, MathToken>>,
+        outer_has_cjk: bool,
+        outer_cjk: Vec<(char, char)>,
+    }
+    impl Drop for ParseGuard {
+        fn drop(&mut self) {
+            let prev = std::mem::take(&mut self.outer_cjk);
+            CJK_PUNCT_MAP.with(|c| c.replace(prev));
+            HAS_CJK_MASK.set(self.outer_has_cjk);
+            MATH_TOKENS.with(|m| m.replace(self.outer_math.take()));
+            PIPE.set(self.outer_pipe);
+        }
+    }
+
+    let pipe_masked = mask_math_pipes(text);
+    let pipe_src = pipe_masked.as_ref().map_or(text, |(m, _)| m.as_str());
+    let (math_src, math_tokens) = match crate::mathdelim::mask_for_parse(pipe_src) {
+        Some(mm) => (Some(mm.src), Some(mm.tokens)),
+        None => (None, None),
+    };
+    let base_src = math_src.as_deref().unwrap_or(pipe_src);
+    let cjk_masked = mask_cjk_non_electron_punct(base_src);
+    let parse_src = cjk_masked.as_ref().map_or(base_src, |(m, _)| m.as_str());
+    let _guard = ParseGuard {
+        outer_pipe: PIPE.replace(pipe_masked.as_ref().map(|(_, c)| *c)),
+        outer_math: MATH_TOKENS.with(|m| m.replace(math_tokens)),
+        outer_has_cjk: HAS_CJK_MASK.replace(cjk_masked.is_some()),
+        outer_cjk: CJK_PUNCT_MAP.with(|c| {
+            c.replace(cjk_masked.as_ref().map(|(_, m)| m.clone()).unwrap_or_default())
+        }),
+    };
+    let has_ref_defs = REF_DEFS.with(|r| r.borrow().as_ref().is_some_and(|d| !d.is_empty()));
+    let events: Vec<(Event, Range<usize>)> = if has_ref_defs {
+        let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
+            REF_DEFS.with(|r| {
+                r.borrow()
+                    .as_ref()
+                    .and_then(|defs| defs.get(&broken.reference))
+                    .map(|(dest, title)| (CowStr::from(dest.to_string()), CowStr::from(title.to_string())))
+            })
+        };
+        Parser::new_with_broken_link_callback(parse_src, options(), Some(&mut cb))
+            .into_offset_iter()
+            .collect()
+    } else {
+        Parser::new_ext(parse_src, options()).into_offset_iter().collect()
+    };
+    let containers = crate::columns::Containers::new(text);
+    let cx = BlockCx::new(&containers);
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < events.len() {
+        i = read_block_into(text, &events, i, quote_depth, &cx, &mut out, heading_spans.as_deref_mut());
+    }
+    crate::details::fold_blocks(out)
+}
+
+/// Index just after the End matching the Start at `i`.
+fn skip(events: &[(Event, Range<usize>)], i: usize) -> usize {
+    let mut depth = 0usize;
+    let mut j = i;
+    while j < events.len() {
+        match events[j].0 {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => {
+                depth -= 1;
+                if depth == 0 {
+                    return j + 1;
+                }
+            }
+            _ if depth == 0 => return j + 1,
+            _ => {}
+        }
+        j += 1;
+    }
+    j
+}
+
+fn raw_kind(tag: &Tag) -> RawKind {
+    match tag {
+        Tag::MetadataBlock(_) => RawKind::FrontMatter,
+        Tag::HtmlBlock => RawKind::Html,
+        Tag::CodeBlock(_) => RawKind::Code,
+        Tag::Table(_) => RawKind::Table,
+        Tag::BlockQuote(_) => RawKind::Quote,
+        _ => RawKind::Other,
+    }
+}
+
+fn raw_block(text: &str, range: &Range<usize>, kind: RawKind) -> Block {
+    let to = trim_breaks(text, range.start, range.end.min(text.len()));
+    Block::Raw { source: text[range.start..to].to_string(), kind }
+}
+
+fn math_token_at(start: usize) -> Option<MathToken> {
+    MATH_TOKENS.with(|m| m.borrow().as_ref().and_then(|map| map.get(&start).cloned()))
+}
+
+fn unmask_pipe(s: &str) -> String {
+    match PIPE.get() {
+        Some(m) if s.contains(m) => s.replace(m, "|"),
+        _ => s.to_string(),
+    }
+}
+
+/// What reading one list of events keeps from block to block: the column
+/// containers of the text, and the list's top-level events.
+struct BlockCx<'c, 't> {
+    containers: &'c crate::columns::Containers<'t>,
+    /// The index of each top-level event, once a container asks (`None`
+    /// when their starts do not run in order).
+    tops: OnceCell<Option<Vec<usize>>>,
+}
+
+impl<'c, 't> BlockCx<'c, 't> {
+    fn new(containers: &'c crate::columns::Containers<'t>) -> Self {
+        BlockCx { containers, tops: OnceCell::new() }
+    }
+
+    /// From top-level event `i` on, the top-level events starting before
+    /// byte `end`: the index after the last of them, and where it ends.
+    /// Found by halving, so a container nested in many others costs no
+    /// walk over the blocks of each.
+    fn blocks_before(&self, events: &[(Event, Range<usize>)], i: usize, end: usize) -> (usize, usize) {
+        let tops = self.tops.get_or_init(|| {
+            let mut tops = Vec::new();
+            let mut j = 0;
+            while j < events.len() {
+                tops.push(j);
+                j = skip(events, j);
+            }
+            tops.windows(2).all(|w| events[w[0]].1.start <= events[w[1]].1.start).then_some(tops)
+        });
+        if let Some(tops) = tops
+            && let Ok(p) = tops.binary_search(&i)
+        {
+            let q = p + 1 + tops[p + 1..].partition_point(|&t| events[t].1.start < end);
+            return (tops.get(q).copied().unwrap_or(events.len()), events[tops[q - 1]].1.end);
+        }
+        let (mut j, mut last_end) = (skip(events, i), events[i].1.end);
+        while j < events.len() && events[j].1.start < end {
+            last_end = events[j].1.end;
+            j = skip(events, j);
+        }
+        (j, last_end)
+    }
+}
+
+/// Reads the block(s) starting at event `i`, pushing into `out` and returning the next index.
+fn read_block_into(
+    text: &str,
+    events: &[(Event, Range<usize>)],
+    i: usize,
+    quote_depth: usize,
+    cx: &BlockCx<'_, '_>,
+    out: &mut Vec<Block>,
+    mut heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
+) -> usize {
+    let (event, range) = &events[i];
+    let next = skip(events, i);
+    match event {
+        Event::Start(Tag::Paragraph) => {
+            let inner = &events[i + 1..next - 1];
+            if let [(Event::DisplayMath(_), dm_range)] = inner {
+                if let Some(tok) = math_token_at(dm_range.start) {
+                    if tok.kind == MathTokenKind::Display {
+                        out.push(Block::MathDisplay { tex: unmask_pipe(&tok.tex) });
+                        return next;
+                    }
+                } else if let Some(tex) = display_math(&text[dm_range.clone()]) {
+                    out.push(Block::MathDisplay { tex });
+                    return next;
+                }
+            }
+            push_paragraph(text, inner, false, out);
+            next
+        }
+        Event::Start(Tag::Heading { level, .. }) => {
+            let mut content = read_inlines(text, &events[i + 1..next - 1]);
+            normalise_inlines(&mut content);
+            out.push(Block::Heading { level: *level as u8, content });
+            if let Some(spans) = heading_spans {
+                let from = range.start.min(text.len());
+                let to = trim_breaks(text, from, range.end.min(text.len()));
+                spans.push(Some(from..to));
+            }
+            next
+        }
+        Event::Start(Tag::List(start)) => {
+            let mut items = Vec::new();
+            let mut tight = true;
+            let mut j = i + 1;
+            while j < next - 1 {
+                if let Event::Start(Tag::Item) = events[j].0 {
+                    let end = skip(events, j);
+                    let (item, loose) = read_item(
+                        text,
+                        &events[j + 1..end - 1],
+                        quote_depth,
+                        cx.containers,
+                        heading_spans.as_deref_mut(),
+                    );
+                    tight &= !loose;
+                    items.push(item);
+                    j = end;
+                } else {
+                    j += 1;
+                }
+            }
+            let marker = list_marker(&text[range.start.min(text.len())..], start.is_some());
+            out.push(Block::List { start: *start, marker, tight, items });
+            next
+        }
+        Event::Start(Tag::BlockQuote(_)) if quote_depth < crate::quote::MAX_QUOTE_DEPTH => {
+            let start = range.start.min(text.len());
+            let line_start = text[..start].rfind('\n').map_or(0, |k| k + 1);
+            let col_indent = start.saturating_sub(line_start);
+            let to = trim_breaks(text, start, range.end.min(text.len()));
+            let children = crate::quote::parse_quote_children(&text[start..to], col_indent, quote_depth + 1);
+            if let Some(spans) = heading_spans {
+                let n: usize = children.iter().map(count_headings_in_block).sum();
+                spans.extend(std::iter::repeat_n(None, n));
+            }
+            out.push(Block::Quote(children));
+            next
+        }
+        Event::Start(Tag::HtmlBlock) => {
+            let start = range.start.min(text.len());
+            if let Some(len) = cx.containers.len_at(start) {
+                let end = start + len;
+                let (j, last_end) = cx.blocks_before(events, i, end);
+                if trim_breaks(text, start, last_end.min(text.len())) == end
+                    && let Some(cols) = crate::columns::parse_block(&text[start..end])
+                {
+                    if let Some(spans) = heading_spans {
+                        spans.extend(std::iter::repeat_n(None, count_headings_in_block(&cols)));
+                    }
+                    out.push(cols);
+                    return j;
+                }
+            }
+            out.push(Block::Raw {
+                source: html_block_source(text, range, &events[i + 1..next - 1]),
+                kind: RawKind::Html,
+            });
+            next
+        }
+        Event::Start(tag) => {
+            out.push(raw_block(text, range, raw_kind(tag)));
+            next
+        }
+        Event::Rule => {
+            out.push(raw_block(text, range, RawKind::Rule));
+            next
+        }
+        Event::End(_) => i + 1,
+        _ => {
+            out.push(raw_block(text, range, RawKind::Other));
+            next
+        }
+    }
+}
+
+/// `$$…$$` written as a paragraph of its own: the TeX inside.
+fn display_math(source: &str) -> Option<String> {
+    let inner = source.strip_prefix("$$")?.strip_suffix("$$")?;
+    Some(normalize_math_tex(inner, true))
+}
+
+fn normalize_math_tex(s: &str, trim_nl: bool) -> String {
+    let norm;
+    let body = if s.contains('\r') {
+        norm = s.replace("\r\n", "\n");
+        norm.as_str()
+    } else {
+        s
+    };
+    if trim_nl { body.trim_matches('\n') } else { body }.to_string()
+}
+
+/// Whether `r` stands on lines of its own: only indent before it on its first
+/// line (or it opens the block's text: `opens`), nothing after it on its last.
+fn on_own_lines(text: &str, r: &Range<usize>, opens: bool) -> bool {
+    let (from, to) = (r.start.min(text.len()), r.end.min(text.len()));
+    let line_start = text[..from].rfind('\n').map_or(0, |k| k + 1);
+    let line_end = text[to..].find('\n').map_or(text.len(), |k| to + k);
+    (opens || text[line_start..from].trim().is_empty()) && text[to..line_end].trim().is_empty()
+}
+
+/// The TeX of a display formula that interrupts the paragraph it is read in:
+/// a masked `\[…\]`-style token, or a `$$…$$` on lines of its own (Electron's
+/// `folio_math_block` interrupts a paragraph, in a list item or a quote too,
+/// and opens one: `- $$x$$` right after a list marker is a block). In a tight
+/// item's text a token right after the list marker stays inline.
+fn display_in_paragraph(text: &str, event: &Event, r: &Range<usize>, tight_item: bool, opens: bool) -> Option<String> {
+    let Event::DisplayMath(tex) = event else { return None };
+    match math_token_at(r.start) {
+        Some(tok) => (tok.kind == MathTokenKind::Display && (!tight_item || on_own_lines(text, r, false)))
+            .then(|| unmask_pipe(&tok.tex)),
+        None => on_own_lines(text, r, opens).then(|| normalize_math_tex(&cow(tex), true)),
+    }
+}
+
+/// A paragraph's inline events as blocks: one paragraph, split around the
+/// display formulas that interrupt it (`display_in_paragraph`).
+fn push_paragraph(text: &str, inner: &[(Event, Range<usize>)], tight_item: bool, out: &mut Vec<Block>) {
+    let splits: Vec<(usize, String)> = inner
+        .iter()
+        .enumerate()
+        .filter_map(|(k, (ev, r))| display_in_paragraph(text, ev, r, tight_item, k == 0).map(|tex| (k, tex)))
+        .collect();
+    if splits.is_empty() {
+        let mut inlines = read_inlines(text, inner);
+        normalise_inlines(&mut inlines);
+        out.push(Block::Paragraph(inlines));
+        return;
+    }
+    let flush_para = |slice: &[(Event, Range<usize>)], out: &mut Vec<Block>| {
+        let mut a = 0usize;
+        let mut b = slice.len();
+        while a < b && matches!(slice[a].0, Event::SoftBreak | Event::HardBreak) {
+            a += 1;
+        }
+        while b > a && matches!(slice[b - 1].0, Event::SoftBreak | Event::HardBreak) {
+            b -= 1;
+        }
+        if a < b {
+            let mut inlines = read_inlines(text, &slice[a..b]);
+            normalise_inlines(&mut inlines);
+            if !inlines.is_empty() {
+                out.push(Block::Paragraph(inlines));
+            }
+        }
+    };
+    let mut seg_start = 0usize;
+    for (k, tex) in splits {
+        flush_para(&inner[seg_start..k], out);
+        out.push(Block::MathDisplay { tex });
+        seg_start = k + 1;
+    }
+    flush_para(&inner[seg_start..], out);
+}
+
+/// Raw HTML block source built from its inner `Event::Html` line slices so
+/// enclosing list-item indentation is stripped while unmasked bytes remain intact.
+fn html_block_source(text: &str, range: &Range<usize>, inner: &[(Event, Range<usize>)]) -> String {
+    let mut out = String::new();
+    let mut any = false;
+    for (k, (ev, r)) in inner.iter().enumerate() {
+        if let Event::Html(_) = ev {
+            any = true;
+            let from = r.start.min(text.len());
+            let to = r.end.min(text.len());
+            if from < to {
+                out.push_str(&text[from..to]);
+            }
+            // A CRLF line's slice stops before its `\r\n`: keep the line end
+            // unless the next slice covers it (an LF slice already has its `\n`).
+            let rest = &text[to..];
+            let brk = if rest.starts_with("\r\n") { 2 } else { usize::from(rest.starts_with('\n')) };
+            let next = inner[k + 1..].iter().find(|(e, _)| matches!(e, Event::Html(_))).map(|(_, r)| r.start);
+            if brk > 0 && !out.ends_with('\n') && next.is_none_or(|s| s >= to + brk) {
+                out.push_str(&text[to..to + brk]);
+            }
+        }
+    }
+    if any {
+        while out.ends_with(['\n', '\r']) {
+            out.pop();
+        }
+        return out;
+    }
+    let from = range.start.min(text.len());
+    let to = trim_breaks(text, from, range.end.min(text.len()));
+    text[from..to].to_string()
+}
+
+/// A list item: its blocks, and whether it reads as loose.
+fn read_item(
+    text: &str,
+    events: &[(Event, Range<usize>)],
+    quote_depth: usize,
+    containers: &crate::columns::Containers<'_>,
+    mut heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
+) -> (ListItem, bool) {
+    let cx = BlockCx::new(containers);
+    let mut task = None;
+    let mut blocks = Vec::new();
+    let mut loose = false;
+    let mut inline_run: Vec<(Event, Range<usize>)> = Vec::new();
+    let flush = |run: &mut Vec<(Event, Range<usize>)>, blocks: &mut Vec<Block>| {
+        if !run.is_empty() {
+            push_paragraph(text, run, true, blocks);
+            run.clear();
+        }
+    };
+    let mut j = 0;
+    while j < events.len() {
+        match &events[j].0 {
+            Event::TaskListMarker(checked) => {
+                task = Some(*checked);
+                j += 1;
+            }
+            Event::Start(tag) if is_block_tag(tag) => {
+                flush(&mut inline_run, &mut blocks);
+                if matches!(tag, Tag::Paragraph) {
+                    loose = true;
+                    if j == 0 && task.is_none() && blocks.is_empty() {
+                        if let Some((Event::TaskListMarker(checked), _)) = events.get(j + 1) {
+                            task = Some(*checked);
+                            let end = skip(events, j);
+                            push_paragraph(text, &events[j + 2..end - 1], false, &mut blocks);
+                            j = end;
+                            continue;
+                        }
+                    }
+                }
+                j = read_block_into(
+                    text,
+                    events,
+                    j,
+                    quote_depth,
+                    &cx,
+                    &mut blocks,
+                    heading_spans.as_deref_mut(),
+                );
+            }
+            _ => {
+                let end = skip(events, j);
+                inline_run.extend(events[j..end].iter().cloned());
+                j = end;
+            }
+        }
+    }
+    flush(&mut inline_run, &mut blocks);
+    let blocks = crate::details::fold_blocks(blocks);
+    (ListItem::new(task, blocks), loose)
+}
+
+fn is_block_tag(tag: &Tag) -> bool {
+    matches!(
+        tag,
+        Tag::Paragraph
+            | Tag::Heading { .. }
+            | Tag::BlockQuote(_)
+            | Tag::CodeBlock(_)
+            | Tag::HtmlBlock
+            | Tag::List(_)
+            | Tag::Table(_)
+            | Tag::FootnoteDefinition(_)
+            | Tag::MetadataBlock(_)
+            | Tag::DefinitionList
+    )
+}
+
+fn cow(s: &CowStr) -> String {
+    let pipe_fixed = match PIPE.get() {
+        Some(m) if s.contains(m) => Cow::Owned(s.replace(m, "|")),
+        _ => Cow::Borrowed(s.as_ref()),
+    };
+    if !HAS_CJK_MASK.get() {
+        return pipe_fixed.into_owned();
+    }
+    CJK_PUNCT_MAP.with(|map| {
+        let map = map.borrow();
+        if map.is_empty() {
+            pipe_fixed.into_owned()
+        } else {
+            unmask_cjk_punct(&pipe_fixed, &map)
+        }
+    })
+}
+
+fn wrap_html(mut node: Inline, stack: &[HtmlMark]) -> Inline {
+    let mut seen: Vec<&HtmlMark> = Vec::new();
+    for m in stack {
+        if !seen.contains(&m) {
+            seen.push(m);
+        }
+    }
+    for m in seen.into_iter().rev() {
+        node = Inline::Html { mark: m.clone(), children: vec![node] };
+    }
+    node
+}
+
+fn emit_text_splitting_footnotes(
+    buf: &str,
+    marks: Marks,
+    html_stack: &[HtmlMark],
+    link_stack: &mut Vec<(String, String, Option<LinkRef>, Vec<Inline>)>,
+    out: &mut Vec<Inline>,
+) {
+    let push_node = |node: Inline,
+                     html_stack: &[HtmlMark],
+                     link_stack: &mut Vec<(String, String, Option<LinkRef>, Vec<Inline>)>,
+                     out: &mut Vec<Inline>| {
+        let wrapped = wrap_html(node, html_stack);
+        if let Some((_, _, _, children)) = link_stack.last_mut() {
+            children.push(wrapped);
+        } else {
+            out.push(wrapped);
+        }
+    };
+    let mut pos = 0;
+    while let Some(rel) = buf[pos..].find("[^") {
+        let start = pos + rel;
+        if let Some(close_rel) = buf[start + 2..].find(']') {
+            let end = start + 2 + close_rel + 1;
+            let cand = &buf[start..end];
+            if crate::footnotes::parse_footnote_ref(cand).is_some() {
+                if start > pos {
+                    push_node(
+                        Inline::Text { text: buf[pos..start].to_string(), marks },
+                        html_stack,
+                        link_stack,
+                        out,
+                    );
+                }
+                push_node(Inline::Raw { source: cand.to_string() }, html_stack, link_stack, out);
+                pos = end;
+                continue;
+            }
+        }
+        // Not a valid `[^label]`: emit up through `[^` and keep scanning after it.
+        push_node(
+            Inline::Text { text: buf[pos..start + 2].to_string(), marks },
+            html_stack,
+            link_stack,
+            out,
+        );
+        pos = start + 2;
+    }
+    if pos < buf.len() {
+        push_node(Inline::Text { text: buf[pos..].to_string(), marks }, html_stack, link_stack, out);
+    }
+}
+
+fn link_ref_label(link_type: LinkType, id: &CowStr, raw: &str) -> Option<LinkRef> {
+    let fallback_label = || {
+        let s = raw.trim();
+        match link_type {
+            LinkType::Reference | LinkType::ReferenceUnknown => {
+                let inner = s.strip_suffix(']')?;
+                let open = inner.rfind('[')?;
+                Some(inner[open + 1..].to_string())
+            }
+            LinkType::Collapsed | LinkType::CollapsedUnknown => {
+                let inner = s.strip_prefix('[')?.strip_suffix("][]")?;
+                Some(inner.to_string())
+            }
+            LinkType::Shortcut | LinkType::ShortcutUnknown => {
+                let inner = s.strip_prefix('[')?.strip_suffix(']')?;
+                Some(inner.to_string())
+            }
+            _ => None,
+        }
+    };
+    let label = || {
+        let s = cow(id);
+        if s.is_empty() { fallback_label().unwrap_or(s) } else { s }
+    };
+    match link_type {
+        LinkType::Reference | LinkType::ReferenceUnknown => Some(LinkRef::Full(label())),
+        LinkType::Collapsed | LinkType::CollapsedUnknown => Some(LinkRef::Collapsed(label())),
+        LinkType::Shortcut | LinkType::ShortcutUnknown => Some(LinkRef::Shortcut(label())),
+        _ => None,
+    }
+}
+
+fn read_inlines(text: &str, events: &[(Event, Range<usize>)]) -> Vec<Inline> {
+    let (open_html, close_html) = pair_html_events(events);
+    let mut out = Vec::new();
+    let mut marks = Marks::default();
+    let mut html_stack: Vec<HtmlMark> = Vec::new();
+    let mut link_stack: Vec<(String, String, Option<LinkRef>, Vec<Inline>)> = Vec::new();
+    let mut text_buf = String::new();
+    let flush_text = |buf: &mut String,
+                      marks: Marks,
+                      html_stack: &[HtmlMark],
+                      link_stack: &mut Vec<(String, String, Option<LinkRef>, Vec<Inline>)>,
+                      out: &mut Vec<Inline>| {
+        if !buf.is_empty() {
+            emit_text_splitting_footnotes(buf, marks, html_stack, link_stack, out);
+            buf.clear();
+        }
+    };
+    let emit = |node: Inline,
+                html_stack: &[HtmlMark],
+                link_stack: &mut Vec<(String, String, Option<LinkRef>, Vec<Inline>)>,
+                out: &mut Vec<Inline>| {
+        let wrapped = wrap_html(node, html_stack);
+        if let Some((_, _, _, children)) = link_stack.last_mut() {
+            children.push(wrapped);
+        } else {
+            out.push(wrapped);
+        }
+    };
+    let mut j = 0;
+    while j < events.len() {
+        let (event, range) = &events[j];
+        match event {
+            Event::Text(t) => {
+                let raw_escaped = text.get(range.clone()).is_some_and(|s| s.starts_with('\\'));
+                if raw_escaped || !link_stack.is_empty() {
+                    flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                    emit(Inline::Text { text: cow(t), marks }, &html_stack, &mut link_stack, &mut out);
+                } else {
+                    text_buf.push_str(&cow(t));
+                }
+            }
+            Event::Code(t) => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                emit(Inline::Code { text: cow(t), marks }, &html_stack, &mut link_stack, &mut out);
+            }
+            Event::InlineMath(t) => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                let tex = normalize_math_tex(&cow(t), false);
+                emit(Inline::Math { tex, delim: MathDelim::Dollar }, &html_stack, &mut link_stack, &mut out);
+            }
+            Event::DisplayMath(t) => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                let node = match math_token_at(range.start) {
+                    Some(tok) if tok.kind == MathTokenKind::InlineParen => {
+                        Inline::Math { tex: unmask_pipe(&tok.tex), delim: MathDelim::Paren }
+                    }
+                    Some(tok) if tok.kind == MathTokenKind::Display => {
+                        let raw = text.get(range.clone()).unwrap_or("").trim();
+                        let delim = if raw.starts_with("\\[") && raw.ends_with("\\]") {
+                            MathDelim::Bracket
+                        } else if raw.starts_with("\\begin{") {
+                            MathDelim::Env
+                        } else {
+                            MathDelim::DoubleDollar
+                        };
+                        Inline::Math { tex: unmask_pipe(&tok.tex), delim }
+                    }
+                    Some(tok) if tok.kind == MathTokenKind::InlineFootnote => {
+                        Inline::Raw { source: text[range.clone()].to_string() }
+                    }
+                    _ => {
+                        let tex = text
+                            .get(range.clone())
+                            .and_then(display_math)
+                            .unwrap_or_else(|| cow(t));
+                        Inline::Math { tex, delim: MathDelim::DoubleDollar }
+                    }
+                };
+                emit(node, &html_stack, &mut link_stack, &mut out);
+            }
+            Event::SoftBreak => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                emit(Inline::SoftBreak, &html_stack, &mut link_stack, &mut out);
+            }
+            Event::HardBreak => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                emit(Inline::HardBreak, &html_stack, &mut link_stack, &mut out);
+            }
+            Event::Start(Tag::Emphasis) => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                marks.em = true;
+            }
+            Event::End(TagEnd::Emphasis) => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                marks.em = false;
+            }
+            Event::Start(Tag::Strong) => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                marks.strong = true;
+            }
+            Event::End(TagEnd::Strong) => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                marks.strong = false;
+            }
+            Event::Start(Tag::Strikethrough) => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                marks.strike = true;
+            }
+            Event::End(TagEnd::Strikethrough) => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                marks.strike = false;
+            }
+            Event::Start(Tag::Link {
+                link_type: link_type @ (LinkType::Inline
+                    | LinkType::Reference
+                    | LinkType::ReferenceUnknown
+                    | LinkType::Collapsed
+                    | LinkType::CollapsedUnknown
+                    | LinkType::Shortcut
+                    | LinkType::ShortcutUnknown),
+                dest_url,
+                title,
+                id,
+            }) => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                let ref_label = link_ref_label(*link_type, id, text.get(range.clone()).unwrap_or(""));
+                let (dest, title) = if ref_label.is_some() {
+                    (String::new(), String::new())
+                } else {
+                    (cow(dest_url), cow(title))
+                };
+                link_stack.push((dest, title, ref_label, Vec::new()));
+            }
+            Event::End(TagEnd::Link) => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                if let Some((dest, title, ref_label, children)) = link_stack.pop() {
+                    let node = Inline::Link { dest, title, ref_label, children };
+                    if let Some((_, _, _, parent)) = link_stack.last_mut() {
+                        parent.push(node);
+                    } else {
+                        out.push(node);
+                    }
+                }
+            }
+            Event::InlineHtml(_) => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                if let Some(m) = open_html.get(&j) {
+                    html_stack.push(m.clone());
+                } else if let Some(m) = close_html.get(&j) {
+                    if let Some(pos) = html_stack.iter().rposition(|x| x == m) {
+                        html_stack.remove(pos);
+                    }
+                } else {
+                    emit(Inline::Raw { source: text[range.clone()].to_string() }, &html_stack, &mut link_stack, &mut out);
+                }
+            }
+            Event::Start(_) => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                // Images, other links, footnote references: verbatim.
+                let end = skip(events, j);
+                emit(Inline::Raw { source: text[range.clone()].to_string() }, &html_stack, &mut link_stack, &mut out);
+                j = end;
+                continue;
+            }
+            Event::End(_) => {}
+            _ => {
+                flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+                emit(Inline::Raw { source: text[range.clone()].to_string() }, &html_stack, &mut link_stack, &mut out);
+            }
+        }
+        j += 1;
+    }
+    flush_text(&mut text_buf, marks, &html_stack, &mut link_stack, &mut out);
+    while let Some((dest, title, ref_label, children)) = link_stack.pop() {
+        let node = Inline::Link { dest, title, ref_label, children };
+        if let Some((_, _, _, parent)) = link_stack.last_mut() {
+            parent.push(node);
+        } else {
+            out.push(node);
+        }
+    }
+    out
+}
+
+/// The marker character of a list whose first item starts `at`.
+fn list_marker(at: &str, ordered: bool) -> char {
+    let s = at.trim_start_matches([' ', '\t']);
+    if ordered {
+        s.trim_start_matches(|c: char| c.is_ascii_digit()).chars().next().filter(|&c| c == ')').unwrap_or('.')
+    } else {
+        s.chars().next().filter(|&c| c == '*' || c == '+').unwrap_or('-')
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::round_trips;
+
+    fn render_marks(inlines: &[Inline]) -> String {
+        let mut out = String::new();
+        for item in inlines {
+            match item {
+                Inline::Text { text, marks } => {
+                    if marks.strong {
+                        out.push_str("<strong>");
+                    }
+                    if marks.em {
+                        out.push_str("<em>");
+                    }
+                    if marks.strike {
+                        out.push_str("<del>");
+                    }
+                    out.push_str(text);
+                    if marks.strike {
+                        out.push_str("</del>");
+                    }
+                    if marks.em {
+                        out.push_str("</em>");
+                    }
+                    if marks.strong {
+                        out.push_str("</strong>");
+                    }
+                }
+                Inline::Code { text, .. } => {
+                    out.push_str("<code>");
+                    out.push_str(text);
+                    out.push_str("</code>");
+                }
+                Inline::Link { dest, ref_label, children, .. } => {
+                    let resolved = ref_label
+                        .as_ref()
+                        .and_then(|lr| crate::read::lookup_active_ref_def(lr.label()));
+                    let href = resolved.as_ref().map_or(dest.as_str(), |(d, _)| d.as_str());
+                    out.push_str(&format!("<a href=\"{href}\">{}</a>", render_marks(children)));
+                }
+                Inline::Math { tex, delim } => out.push_str(&delim.wrap(tex)),
+                Inline::Raw { source } => out.push_str(source),
+                Inline::SoftBreak => out.push('\n'),
+                Inline::HardBreak => out.push_str("<br>"),
+                Inline::Html { mark, children } => {
+                    out.push_str(&mark.open);
+                    out.push_str(&render_marks(children));
+                    out.push_str(&mark.close);
+                }
+            }
+        }
+        out
+    }
+
+    fn para_marks(src: &str, cjk: bool) -> String {
+        let blocks = parse_blocks_with_cjk(src, cjk);
+        match blocks.as_slice() {
+            [Block::Paragraph(inlines)] => render_marks(inlines),
+            other => panic!("expected single paragraph for {src:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cjk_emphasis_matches_electron_off_and_on() {
+        let cases: &[(&str, &str, &str)] = &[
+            // Electron's primary example and punctuation-closed emphasis beside CJK
+            ("**定义：**其中", "**定义：**其中", "<strong>定义：</strong>其中"),
+            ("*定义：*其中", "*定义：*其中", "<em>定义：</em>其中"),
+            ("**（定义）**其中", "**（定义）**其中", "<strong>（定义）</strong>其中"),
+            ("*斜体*。", "<em>斜体</em>。", "<em>斜体</em>。"),
+            ("中**粗**文", "中<strong>粗</strong>文", "中<strong>粗</strong>文"),
+            ("中文**（注）**中文", "中文**（注）**中文", "中文<strong>（注）</strong>中文"),
+            ("中文*(note)*中文", "中文*(note)*中文", "中文<em>(note)</em>中文"),
+            ("**foo:**中文", "**foo:**中文", "<strong>foo:</strong>中文"),
+            // Two bold runs in one line
+            ("**定义：**其中**重点**", "<strong>定义：其中</strong>重点", "<strong>定义：</strong>其中<strong>重点</strong>"),
+            ("**定义：**其中 **重点**", "**定义：**其中 <strong>重点</strong>", "<strong>定义：</strong>其中 <strong>重点</strong>"),
+            // Mixed Latin: CJK punctuation before/after Latin stays literal in both modes
+            ("**定义：**foo", "**定义：**foo", "**定义：**foo"),
+            ("a**（注）**b", "a**（注）**b", "a**（注）**b"),
+            ("a*（b）*中文", "a*（b）*中文", "a*（b）*中文"),
+            ("（*a*）", "（<em>a</em>）", "（<em>a</em>）"),
+            ("foo**定义：**其中", "foo**定义：**其中", "foo<strong>定义：</strong>其中"),
+            ("**a:**b", "**a:**b", "**a:**b"),
+            ("a**b**c", "a<strong>b</strong>c", "a<strong>b</strong>c"),
+            // Nested emphasis
+            ("**外*内：*外**其中", "<strong>外*内：*外</strong>其中", "<strong>外</strong><strong><em>内：</em></strong><strong>外</strong>其中"),
+            ("**外*内：*外：**其中", "**外*内：*外：**其中", "<strong>外</strong><strong><em>内：</em></strong><strong>外：</strong>其中"),
+            ("中***粗斜：***文", "中***粗斜：***文", "中<strong><em>粗斜：</em></strong>文"),
+            // Underscore stays strict CommonMark in both modes
+            ("__定义：__其中", "__定义：__其中", "__定义：__其中"),
+            ("中_斜_文", "中_斜_文", "中_斜_文"),
+            ("_斜体_。", "<em>斜体</em>。", "<em>斜体</em>。"),
+            // Code spans and escaped asterisks stay untouched
+            ("`**定义：**其中`", "<code>**定义：**其中</code>", "<code>**定义：**其中</code>"),
+            ("`a**（注）**b`", "<code>a**（注）**b</code>", "<code>a**（注）**b</code>"),
+            (r"\*斜体\*", "*斜体*", "*斜体*"),
+            (r"\*\*定义：\*\*其中", "**定义：**其中", "**定义：**其中"),
+            (r"**定义：\*其中**", "<strong>定义：*其中</strong>", "<strong>定义：*其中</strong>"),
+            // Japanese and Korean
+            ("**定義：**ここ", "**定義：**ここ", "<strong>定義：</strong>ここ"),
+            ("**정의:**여기", "**정의:**여기", "<strong>정의:</strong>여기"),
+        ];
+
+        for &(src, expect_off, expect_on) in cases {
+            assert_eq!(para_marks(src, false), expect_off, "OFF mismatch for {src:?}");
+            assert_eq!(para_marks(src, true), expect_on, "ON mismatch for {src:?}");
+            for cjk in [false, true] {
+                with_cjk_emphasis(cjk, || {
+                    assert!(round_trips(src), "round_trips failed (cjk={cjk}) for {src:?}");
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn cjk_emphasis_in_headings_quotes_links_and_roundtrips() {
+        let doc_src = "# **定义：**标题\n\n> *引文：*其中\n\n[链接：**标签：**这里](https://example.com)\n\n| 列 |\n| --- |\n| **定义：**其中 |\n\n```md\n**定义：**foo\n```\n";
+        for cjk in [false, true] {
+            with_cjk_emphasis(cjk, || {
+                assert!(round_trips(doc_src), "doc round_trips failed (cjk={cjk})");
+                let blocks = parse_blocks(doc_src);
+                match &blocks[0] {
+                    Block::Heading { content, .. } => {
+                        let rendered = render_marks(content);
+                        if cjk {
+                            assert_eq!(rendered, "<strong>定义：</strong>标题");
+                        } else {
+                            assert_eq!(rendered, "**定义：**标题");
+                        }
+                    }
+                    other => panic!("expected heading, got {other:?}"),
+                }
+                match &blocks[1] {
+                    Block::Quote(children) => match &children[0] {
+                        Block::Paragraph(inl) => {
+                            let rendered = render_marks(inl);
+                            if cjk {
+                                assert_eq!(rendered, "<em>引文：</em>其中");
+                            } else {
+                                assert_eq!(rendered, "*引文：*其中");
+                            }
+                        }
+                        other => panic!("expected paragraph in quote, got {other:?}"),
+                    },
+                    other => panic!("expected quote, got {other:?}"),
+                }
+                match &blocks[4] {
+                    Block::Raw { source, kind: RawKind::Code } => {
+                        assert_eq!(source, "```md\n**定义：**foo\n```");
+                    }
+                    other => panic!("expected raw code block, got {other:?}"),
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn tex_math_delimiters_and_mid_paragraph_display_math() {
+        let src = concat!(
+            "## Heading \\(x^2\\) and $$y^2$$\n\n",
+            "Area \\(x^2\\), then $$y^2$$, plus 2\\(z_1\\)2 and \\( a | b \\).\n\n",
+            "\\[x^2\\]\n\n",
+            "Before\n\\[\na+b\n\\]\nAfter\n\n",
+            "\\begin{align*}\na &= b\n\\end{align*}\n\n",
+            "- \\(item\\)\n- \\[blk\\]\n\n",
+            "> Quote \\(q\\) and $$r$$\n>\n> \\[dq\\]\n",
+        );
+        let doc = crate::Document::open(src);
+        assert_eq!(doc.save(), src);
+        assert!(doc.editable());
+        match &doc.blocks[0].block {
+            Block::Heading { content, .. } => {
+                assert!(matches!(
+                    content.as_slice(),
+                    [
+                        Inline::Text { .. },
+                        Inline::Math { tex: t1, delim: MathDelim::Paren },
+                        Inline::Text { .. },
+                        Inline::Math { tex: t2, delim: MathDelim::DoubleDollar },
+                    ] if t1 == "x^2" && t2 == "y^2"
+                ));
+            }
+            other => panic!("expected heading, got {other:?}"),
+        }
+        match &doc.blocks[1].block {
+            Block::Paragraph(inl) => {
+                let maths: Vec<_> = inl
+                    .iter()
+                    .filter_map(|i| match i {
+                        Inline::Math { tex, delim } => Some((tex.as_str(), *delim)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    maths,
+                    vec![
+                        ("x^2", MathDelim::Paren),
+                        ("y^2", MathDelim::DoubleDollar),
+                        ("z_1", MathDelim::Paren),
+                        (" a | b ", MathDelim::Paren),
+                    ]
+                );
+            }
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+        assert!(matches!(&doc.blocks[2].block, Block::MathDisplay { tex } if tex == "x^2"));
+        assert!(matches!(&doc.blocks[3].block, Block::Paragraph(_)));
+        assert!(matches!(&doc.blocks[4].block, Block::MathDisplay { tex } if tex == "a+b"));
+        assert!(matches!(&doc.blocks[5].block, Block::Paragraph(_)));
+        assert!(matches!(
+            &doc.blocks[6].block,
+            Block::MathDisplay { tex } if tex == "\\begin{align*}\na &= b\n\\end{align*}"
+        ));
+    }
+
+    #[test]
+    fn reference_links_and_images_resolve_document_wide_and_preserve_syntax() {
+        let src = concat!(
+            "[Area][a], [Col][], [Short], and ![Plot][p].\n\n",
+            "| [Cell][a] |\n| --- |\n| ![Img][p] |\n\n",
+            "[a]: area.md \"Area Note\"\n",
+            "[col]: col.md\n",
+            "[short]: short.md\n",
+            "[p]: plot.png \"Diagram\"\n",
+        );
+        let mut doc = crate::Document::open(src);
+        assert_eq!(doc.save(), src);
+        assert!(doc.editable());
+
+        let Block::Paragraph(inl) = &doc.blocks[0].block else { panic!() };
+        assert!(matches!(&inl[0], Inline::Link { ref_label: Some(LinkRef::Full(id)), .. } if id == "a"));
+        assert!(matches!(&inl[2], Inline::Link { ref_label: Some(LinkRef::Collapsed(id)), .. } if id == "Col"));
+        assert!(matches!(&inl[4], Inline::Link { ref_label: Some(LinkRef::Shortcut(id)), .. } if id == "Short"));
+        assert!(matches!(&inl[6], Inline::Raw { source } if source == "![Plot][p]"));
+
+        let f0 = doc.flat(&crate::edit::TextPath::top(0)).unwrap();
+        let ranges0 = f0.link_ranges();
+        assert_eq!(ranges0.len(), 3);
+        assert_eq!(ranges0[0].1.dest, "area.md");
+        assert_eq!(ranges0[0].1.title, "Area Note");
+        assert_eq!(ranges0[1].1.dest, "col.md");
+        assert_eq!(ranges0[2].1.dest, "short.md");
+        let img_spec = with_ref_defs_arc(doc.ref_defs_arc(), || {
+            crate::images::parse_inline_image("![Plot][p]").unwrap()
+        });
+        assert_eq!(img_spec.src, "plot.png");
+        assert_eq!(img_spec.title.as_deref(), Some("Diagram"));
+
+        // Table cell reference resolution (editable grid).
+        let cell_p = crate::edit::TextPath { block: 1, steps: Vec::new(), cell: Some((0, 0)) };
+        let cell_flat = doc.flat(&cell_p).unwrap();
+        assert_eq!(cell_flat.text, "Cell");
+        assert_eq!(cell_flat.link_at_byte(0).map(|l| l.dest.as_str()), Some("area.md"));
+
+        // Editing adjacent text preserves `[Area][a]` syntax.
+        let p0 = crate::edit::TextPath::top(0);
+        let end = doc.flat(&p0).unwrap().text.len();
+        doc.insert_text(&crate::edit::Caret { path: p0, at: end }, "!");
+        let saved = doc.save();
+        assert!(saved.contains("[Area][a]"), "saved: {saved}");
+        assert!(saved.contains("![Plot][p].!"), "saved: {saved}");
+
+        // FootnoteIndex marks the link reference definition block as hidden in Read, editable in Edit.
+        let fn_idx = crate::footnotes::FootnoteIndex::build(&doc);
+        assert!(fn_idx.is_def_block(2));
+        assert!(fn_idx.is_empty());
+        assert!(doc.is_footnote_def(&crate::edit::TextPath::top(2)));
+    }
+
+    #[test]
+    fn dollar_formula_on_own_lines_interrupts_paragraphs_in_items_and_at_top() {
+        let src = concat!(
+            "- <a id=\"ref-subgrad\"></a>**Def.** $a$ iff\n",
+            "  $$\n  \\psi(z)\\geq 0.\n  $$\n",
+            "  The book; see [the rule](#ref-opt).\n",
+            "- Plain item, then a formula:\n  $$\n  f(v)\\leq 1.\n  $$\n\n",
+            "Text directly followed by a formula\n$$\na^2+b^2=c^2\n$$\nand more text.\n\n",
+            "> Quoted\n> $$\n> q\n> $$\n\n",
+            "Inline $$y$$ stays inline, as does\n$$z$$ and text.\n",
+        );
+        let mut doc = crate::Document::open(src);
+        assert_eq!(doc.save(), src);
+        assert!(doc.editable());
+        let Block::List { items, tight, .. } = &doc.blocks[0].block else { panic!("{:?}", doc.blocks[0].block) };
+        assert!(*tight);
+        assert!(matches!(
+            items[0].blocks.as_slice(),
+            [Block::Paragraph(_), Block::MathDisplay { tex }, Block::Paragraph(_)] if tex == "\\psi(z)\\geq 0."
+        ));
+        assert!(matches!(
+            items[1].blocks.as_slice(),
+            [Block::Paragraph(_), Block::MathDisplay { tex }] if tex == "f(v)\\leq 1."
+        ));
+        // Top level: three blocks, each its own slot, so the note stays editable.
+        assert!(matches!(&doc.blocks[1].block, Block::Paragraph(_)));
+        assert!(matches!(&doc.blocks[2].block, Block::MathDisplay { tex } if tex == "a^2+b^2=c^2"));
+        assert!(matches!(&doc.blocks[3].block, Block::Paragraph(_)));
+        let Block::Quote(children) = &doc.blocks[4].block else { panic!("{:?}", doc.blocks[4].block) };
+        assert!(matches!(children.as_slice(), [Block::Paragraph(_), Block::MathDisplay { tex }] if tex == "q"));
+        // Not on a line of its own: still an inline formula.
+        assert!(matches!(&doc.blocks[5].block, Block::Paragraph(_)));
+        // Editing the formula in the item changes only its line.
+        let p = crate::edit::TextPath { block: 0, steps: vec![crate::edit::Step::List(0, 1)], cell: None };
+        assert!(doc.set_math_display_tex(&p, "\\psi(z)\\geq 1."));
+        assert_eq!(doc.save(), src.replace("\\geq 0.", "\\geq 1."));
+    }
+
+    #[test]
+    fn dollar_formula_right_after_a_list_marker_is_a_block() {
+        let src = "- $$x^2$$\n- $$\n  y\n  $$\n  then text\n- $$z$$ and more\n";
+        let mut doc = crate::Document::open(src);
+        assert_eq!(doc.save(), src);
+        let Block::List { items, tight: true, .. } = &doc.blocks[0].block else { panic!("{:?}", doc.blocks[0].block) };
+        assert!(matches!(items[0].blocks.as_slice(), [Block::MathDisplay { tex }] if tex == "x^2"));
+        assert!(matches!(
+            items[1].blocks.as_slice(),
+            [Block::MathDisplay { tex }, Block::Paragraph(_)] if tex == "y"
+        ));
+        // Text after it on the same line: an inline formula, as before.
+        assert!(matches!(items[2].blocks.as_slice(), [Block::Paragraph(_)]));
+        let p = crate::edit::TextPath { block: 0, steps: vec![crate::edit::Step::List(0, 0)], cell: None };
+        assert!(doc.set_math_display_tex(&p, "x^3"));
+        assert_eq!(doc.save(), src.replace("x^2", "x^3"));
+    }
+
+    #[test]
+    fn bracket_formula_in_tight_list_preserves_authored_delimiters() {
+        let src = "- \\[x^2\\]\n- second\n";
+        let mut doc = crate::Document::open(src);
+        assert_eq!(doc.save(), src);
+        let p0 = crate::edit::TextPath {
+            block: 0,
+            steps: vec![crate::edit::Step::List(0, 0)],
+            cell: None,
+        };
+        let f0 = doc.flat(&p0).unwrap();
+        assert!(matches!(
+            f0.atoms.first(),
+            Some(Inline::Math { tex, delim: MathDelim::Bracket }) if tex == "x^2"
+        ));
+
+        let opened = doc.open_formula(&p0, 0).unwrap();
+        assert_eq!(doc.flat(&p0).unwrap().text, "\\[x^2\\]");
+        doc.insert_text(&crate::edit::Caret { path: p0.clone(), at: opened.end - 2 }, "+1");
+        doc.close_formulas(&p0, None);
+        assert_eq!(doc.save(), "- \\[x^2+1\\]\n- second\n");
+    }
+
+    #[test]
+    fn undefined_reference_links_stay_literal_on_open_edit_and_export() {
+        let export_html = |md: &str| {
+            crate::export::export_html_document(
+                md,
+                &crate::export::ExportOptions { toc: false, ..Default::default() },
+                &mut crate::export::PlainFormulaRenderer,
+                &crate::export::NoopHighlighter,
+            )
+            .unwrap()
+            .html
+        };
+
+        // Test A: opening notes with undefined `[Ref][r]` (no `[r]: ...` definition).
+        let bare = "[Ref][r], [*Em*][r], [Col][], [Short]\n\n# [Ref][r]\n\n> [Ref][r]\n\n| [Ref][r] |\n| --- |\n| x |\n";
+        let doc_bare = crate::Document::open(bare);
+        assert_eq!(doc_bare.save(), bare);
+        let f0 = doc_bare.flat(&crate::edit::TextPath::top(0)).unwrap();
+        assert_eq!(f0.text, "[Ref][r], [Em][r], [Col][], [Short]");
+        assert!(f0.link_ranges().is_empty());
+        let f1 = doc_bare.flat(&crate::edit::TextPath::top(1)).unwrap();
+        assert_eq!(f1.text, "[Ref][r]");
+        assert!(f1.link_ranges().is_empty());
+        let q_flat = doc_bare
+            .flat(&crate::edit::TextPath { block: 2, steps: vec![crate::edit::Step::Quote(0)], cell: None })
+            .unwrap();
+        assert_eq!(q_flat.text, "[Ref][r]");
+        assert!(q_flat.link_ranges().is_empty());
+        let cell_flat = doc_bare
+            .flat(&crate::edit::TextPath { block: 3, steps: Vec::new(), cell: Some((0, 0)) })
+            .unwrap();
+        assert_eq!(cell_flat.text, "[Ref][r]");
+        assert!(cell_flat.link_ranges().is_empty());
+        let html_bare = export_html(bare);
+        assert!(html_bare.contains("[Ref][r], [<em>Em</em>][r], [Col][], [Short]") || html_bare.contains("[Ref][r], "));
+        assert!(!html_bare.contains("<a "));
+
+        // Mixed: `[Ok][a]` resolves when `[a]` exists, while `[Ref][r]` stays literal.
+        let mixed = "[Ref][r] and [Ok][a]\n\n[a]: a.md\n";
+        let doc_mixed = crate::Document::open(mixed);
+        let fm = doc_mixed.flat(&crate::edit::TextPath::top(0)).unwrap();
+        assert_eq!(fm.text, "[Ref][r] and Ok");
+        assert_eq!(fm.link_ranges().len(), 1);
+        assert_eq!(fm.link_ranges()[0].1.dest, "a.md");
+        let html_mixed = export_html(mixed);
+        assert!(html_mixed.contains("[Ref][r] and <a href=\"a.md\""));
+
+        // Test B: deleting `[r]: target.md` in Edit mode must revert `[Ref][r]` to literal text.
+        let src = "[Ref][r]\n\n[r]: target.md\n";
+        let mut doc = crate::Document::open(src);
+        let p0 = crate::edit::TextPath::top(0);
+        assert_eq!(doc.flat(&p0).unwrap().text, "Ref");
+        assert_eq!(doc.flat(&p0).unwrap().link_ranges()[0].1.dest, "target.md");
+
+        let p1 = crate::edit::TextPath::top(1);
+        doc.set_open_raw_block(Some(p1.clone()));
+        let raw_len = doc.flat(&p1).unwrap().text.len();
+        doc.delete_range(&p1, 0, raw_len);
+        doc.set_open_raw_block(None);
+        doc.reclassify_raw_block(&p1);
+
+        let after_flat = doc.flat(&p0).unwrap();
+        assert_eq!(after_flat.text, "[Ref][r]");
+        assert!(after_flat.link_ranges().is_empty());
+        let saved = doc.save();
+        assert!(saved.contains("[Ref][r]"), "saved: {saved}");
+        let html_after = export_html(&saved);
+        assert!(html_after.contains("[Ref][r]"), "html: {html_after}");
+        assert!(!html_after.contains("<a "), "html: {html_after}");
+    }
+
+    #[test]
+    fn loose_task_list_items_keep_checkboxes_and_round_trip() {
+        let src = "- [ ] a\n\n- [x] b\n";
+        let doc = crate::Document::open(src);
+        assert_eq!(doc.save(), src);
+        let Block::List { items, tight, .. } = &doc.blocks[0].block else {
+            panic!("expected list, got {:?}", doc.blocks[0].block);
+        };
+        assert!(!tight);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].task, Some(false));
+        assert_eq!(items[1].task, Some(true));
+        assert_eq!(doc.flat(&crate::edit::TextPath { block: 0, steps: vec![crate::edit::Step::List(0, 0)], cell: None }).unwrap().text, "a");
+        assert_eq!(doc.flat(&crate::edit::TextPath { block: 0, steps: vec![crate::edit::Step::List(1, 0)], cell: None }).unwrap().text, "b");
+    }
+}

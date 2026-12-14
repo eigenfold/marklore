@@ -1,0 +1,23 @@
+library-idle
+backlinks-wait
+open-tree hub.md
+wait 200
+backlinks-state
+shot @B/shots/broken-light.png
+right-click Broken link
+ctx-state
+menu 修复链接…
+repair-state
+shot @B/shots/repair-light.png
+theme dark
+wait 100
+shot @B/shots/repair-dark.png
+theme light
+repair-select 0
+repair-action relocate
+save @B/out/r1-relocate.md
+wait 400
+backlinks-state
+right-click Missing anchor
+ctx-state
+key escape

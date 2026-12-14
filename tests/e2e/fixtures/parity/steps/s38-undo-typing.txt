@@ -1,0 +1,5 @@
+caret-after 第一步
+type 甲
+type 乙
+key ctrl-z
+save @OUT/s38-undo-typing.md

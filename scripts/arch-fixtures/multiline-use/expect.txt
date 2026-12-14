@@ -1,0 +1,4 @@
+# Limit 2: multi-line `use ... as` where name and alias are on different lines,
+# including grouped imports and `pub use ... as` re-exports.
+core-write:crates/marklore-gate/src/fx_multiline_use.rs 3
+core-write:crates/marklore-gate/src/reexport/child.rs 1

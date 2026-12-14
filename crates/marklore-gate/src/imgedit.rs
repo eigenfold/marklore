@@ -1,0 +1,1997 @@
+//! Resizing and aligning an image in Edit, as Electron's editor does
+//! (`src/rich/image-layout.js`): a click on an image standing in a line of
+//! images selects it; a handle on each side of it changes its width (a
+//! share of the text column, written `width="NN%"`), and a bar above it
+//! aligns an image alone on its line (left, centre, right) or gives it back
+//! its own size. Each change is one undo step; what it writes is
+//! `marklore_core::imglayout`.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Bounds, Context, CursorStyle, DispatchPhase,
+    Element, Entity, EntityId, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
+    KeyBinding, LayoutId, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollEvent, Subscription, Window, actions, canvas,
+    Div, Stateful, div, point, px, size,
+};
+
+actions!(marklore_image_box, [ImageBoxTab, ImageBoxShiftTab]);
+
+static KEYS_BOUND: AtomicBool = AtomicBool::new(false);
+
+fn ensure_keys_bound(cx: &mut App) {
+    if KEYS_BOUND.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let ctx = Some("ImageBox > LinkInput");
+    cx.bind_keys([
+        KeyBinding::new("tab", ImageBoxTab, ctx),
+        KeyBinding::new("shift-tab", ImageBoxShiftTab, ctx),
+    ]);
+}
+use marklore_core::edit::{Caret, TextPath};
+use marklore_core::imglayout::{self, ImageLine, ImagePlace, LayoutEdit, SideTarget};
+use marklore_core::Block;
+
+use crate::editor::Editor;
+use crate::find::{FindInput, FindInputEvent};
+use crate::floating::{AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side};
+use crate::icons::{self, Icon};
+use crate::shell_style::{layout, radius, space, typography, ui_font};
+use crate::tooltip::Tooltip;
+
+/// `.rich-image-handle`: 8 × 36 px (at most 70% of the image's height),
+/// standing 6 px out from the image's side.
+const HANDLE_W: f32 = 8.0;
+const HANDLE_H: f32 = 36.0;
+const HANDLE_OUT: f32 = 6.0;
+/// The frame's outline: 1.5 px, 2 px out from the image.
+const FRAME_LINE: f32 = 1.5;
+const DIVIDER_LINE: f32 = 2.0;
+const DIVIDER_TOP_TOLERANCE: f32 = 1.0;
+const DROP_LINE: f32 = 3.0;
+
+#[derive(Clone, Copy)]
+enum DropTarget {
+    Side(SideTarget, bool),
+    Gap(usize),
+}
+
+#[derive(Clone, Copy)]
+struct DropMarker {
+    target: DropTarget,
+    line: Bounds<Pixels>,
+}
+
+struct MoveImage {
+    source: ImagePlace,
+    start: Point<Pixels>,
+    active: bool,
+    marker: Option<DropMarker>,
+}
+
+/// HTML images drawn in the last frame: their block, where, and the width
+/// their percentage is of (`images.rs` records them as they are laid out).
+#[derive(Clone, Default)]
+pub struct ImageHits {
+    images: Rc<RefCell<Vec<ShownImage>>>,
+    columns: Rc<RefCell<Vec<ShownColumns>>>,
+    preview: Rc<Cell<Option<(Divider, [f32; 2])>>>,
+}
+
+impl ImageHits {
+    pub fn record(
+        &self,
+        place: ImagePlace,
+        bounds: Bounds<Pixels>,
+        caption_bounds: Option<Bounds<Pixels>>,
+        room: Pixels,
+        row: bool,
+    ) {
+        self.images.borrow_mut().push(ShownImage {
+            block: place.line.block,
+            inside: place.line.inside,
+            index: place.index,
+            bounds,
+            caption_bounds,
+            rel_y: px(0.0),
+            caption_rel_y: px(0.0),
+            room,
+            row,
+        });
+    }
+
+    pub fn record_columns(&self, block: usize, boxes: Vec<Bounds<Pixels>>, side_by_side: bool) {
+        self.columns.borrow_mut().push(ShownColumns { block, boxes, rel_ys: Vec::new(), side_by_side });
+    }
+
+    pub fn row_preview(&self, line: ImageLine) -> Option<(usize, [f32; 2])> {
+        let (divider, shares) = self.preview.get()?;
+        (divider.layout == DividerLayout::Row(line)).then_some((divider.left, shares))
+    }
+
+    pub fn column_preview(&self, block: usize) -> Option<(usize, [f32; 2])> {
+        let (divider, shares) = self.preview.get()?;
+        (divider.layout == DividerLayout::Columns(block)).then_some((divider.left, shares))
+    }
+
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.images.borrow().is_empty() || !self.columns.borrow().is_empty()
+    }
+}
+
+struct ShownColumns {
+    block: usize,
+    boxes: Vec<Bounds<Pixels>>,
+    rel_ys: Vec<Pixels>,
+    side_by_side: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DividerLayout {
+    Row(ImageLine),
+    Columns(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Divider {
+    layout: DividerLayout,
+    left: usize,
+}
+
+impl Divider {
+    fn block(self) -> usize {
+        match self.layout {
+            DividerLayout::Row(line) => line.block,
+            DividerLayout::Columns(block) => block,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct ShownDivider {
+    divider: Divider,
+    bounds: Bounds<Pixels>,
+    rel_y: Pixels,
+    room: Pixels,
+    shares: [f32; 2],
+}
+
+struct DividerDrag {
+    start: ShownDivider,
+    x: Pixels,
+}
+
+/// An image of a line of images as drawn: image `index` of top-level block
+/// `block`, and the width of the text column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShownImage {
+    pub block: usize,
+    pub inside: Option<(usize, usize)>,
+    pub index: usize,
+    pub bounds: Bounds<Pixels>,
+    pub caption_bounds: Option<Bounds<Pixels>>,
+    rel_y: Pixels,
+    caption_rel_y: Pixels,
+    pub room: Pixels,
+    row: bool,
+}
+
+impl ShownImage {
+    pub fn place(self) -> ImagePlace {
+        ImagePlace { line: ImageLine { block: self.block, inside: self.inside }, index: self.index }
+    }
+}
+
+struct Drag {
+    image: ShownImage,
+    x0: Pixels,
+    dir: f32,
+    /// A centred image alone grows on both sides at once.
+    factor: f32,
+    share: Option<f32>,
+}
+
+pub(crate) struct ImageBoxInputs {
+    src: Entity<FindInput>,
+    alt: Entity<FindInput>,
+    title: Entity<FindInput>,
+    loaded: Option<(ImagePlace, u64)>,
+    focus_rev: u64,
+    suppress_blur_apply: bool,
+}
+
+#[derive(Default)]
+pub struct ImgEdit {
+    pub hits: ImageHits,
+    /// The selected image: its block and place in the line.
+    selected: Option<ImagePlace>,
+    /// The images of lines of images drawn in the last frame.
+    shown: Vec<ShownImage>,
+    columns: Vec<ShownColumns>,
+    shown_doc_rev: u64,
+    shown_settings_rev: u64,
+    last_paint_scroll: Rc<Cell<Option<(ListOffset, u64)>>>,
+    dividers: Vec<ShownDivider>,
+    hovered_divider: Option<Divider>,
+    divider_drag: Option<DividerDrag>,
+    moving: Option<MoveImage>,
+    drag: Option<Drag>,
+    drag_paused_idle: bool,
+    bar: Rc<Cell<Option<Bounds<Pixels>>>>,
+    layout_bar: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The image bar's measured size and kept side (`floating.rs`).
+    bar_slot: FloatSlot,
+    remove_btn: Rc<Cell<Option<Bounds<Pixels>>>>,
+    box_inputs: Option<ImageBoxInputs>,
+    /// Where the overlay starts in the window (last frame).
+    origin: Rc<Cell<Option<Point<Pixels>>>>,
+}
+
+/// The two handles of an image drawn at `b`: left, right.
+fn handles(b: Bounds<Pixels>) -> [Bounds<Pixels>; 2] {
+    let h = px(HANDLE_H).min(b.size.height * 0.7);
+    let top = b.top() + (b.size.height - h) / 2.0;
+    let left = Bounds::new(point(b.left() - px(HANDLE_OUT), top), size(px(HANDLE_W), h));
+    let right = Bounds::new(point(b.right() + px(HANDLE_OUT) - px(HANDLE_W), top), size(px(HANDLE_W), h));
+    [left, right]
+}
+
+/// A handle's area for the pointer: a little wider than drawn.
+fn grab(b: Bounds<Pixels>) -> Bounds<Pixels> {
+    Bounds::new(point(b.left() - px(space::S1), b.top()), size(b.size.width + px(space::S2), b.size.height))
+}
+
+fn divider_bounds(left: Bounds<Pixels>, right: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+    if (left.top() - right.top()).abs() > px(DIVIDER_TOP_TOLERANCE) || right.left() < left.right() {
+        return None;
+    }
+    let mid = (left.right() + right.left()) / 2.0;
+    let half = ((right.left() - left.right()) / 2.0 + px(4.0)).max(px(8.0));
+    let top = left.top().min(right.top());
+    let bottom = left.bottom().max(right.bottom());
+    Some(Bounds::new(point(mid - half, top), size(half * 2.0, bottom - top)))
+}
+
+impl Editor {
+    #[cfg(feature = "fast")]
+    fn set_img_drag_fast(&mut self, pause: bool) {
+        if self.img_edit.drag_paused_idle != pause {
+            self.img_edit.drag_paused_idle = pause;
+            self.list.pause_idle_measure(pause);
+        }
+    }
+
+    #[cfg(not(feature = "fast"))]
+    fn set_img_drag_fast(&mut self, _pause: bool) {}
+
+    pub(crate) fn image_editing(&self) -> bool {
+        self.editable && self.modes.mode == crate::modes::Mode::Edit
+            && self.modal_dialog.is_none() && !self.shell_modal_open
+    }
+
+    /// Before the note is drawn again: the images drawn in the last frame
+    /// (paragraph images from the painted text blocks, HTML ones from the
+    /// hits), kept for the pointer; then the hits start over.
+    pub(crate) fn snapshot_images(&mut self) {
+        let mut hits_images = std::mem::take(&mut *self.img_edit.hits.images.borrow_mut());
+        let mut hits_columns = std::mem::take(&mut *self.img_edit.hits.columns.borrow_mut());
+        if self.image_editing() {
+            let settings_rev = crate::settings::revision();
+            let same_epoch = self.img_edit.shown_doc_rev == self.doc_rev
+                && self.img_edit.shown_settings_rev == settings_rev;
+            self.img_edit.shown_doc_rev = self.doc_rev;
+            self.img_edit.shown_settings_rev = settings_rev;
+
+            let prev_shown = if same_epoch {
+                std::mem::take(&mut self.img_edit.shown)
+            } else {
+                Vec::new()
+            };
+            let prev_columns = if same_epoch {
+                std::mem::take(&mut self.img_edit.columns)
+            } else {
+                Vec::new()
+            };
+
+            let paint_delta = self
+                .img_edit
+                .last_paint_scroll
+                .get()
+                .and_then(|(top, sgen)| self.list.scroll_delta_from_untracked(top, sgen).0)
+                .unwrap_or(px(0.0));
+            let rel_y_for = |block: usize, bounds: Bounds<Pixels>| -> Pixels {
+                self.list
+                    .item_span_snapped_untracked(block, self.style.dpr)
+                    .map_or(px(0.0), |(by, _)| bounds.top() - (by + paint_delta))
+            };
+
+            let mut replaced_lines = HashSet::new();
+            for s in &mut hits_images {
+                s.rel_y = rel_y_for(s.block, s.bounds);
+                s.caption_rel_y = s.caption_bounds.map_or(px(0.0), |cb| rel_y_for(s.block, cb));
+                replaced_lines.insert(s.place().line);
+            }
+            let mut fresh = hits_images;
+            for (path, (bounds, lay)) in &self.painted {
+                if path.cell.is_some() {
+                    continue;
+                }
+                let inside = match path.steps.as_slice() {
+                    [] => None,
+                    [marklore_core::edit::Step::Column(col, b)] => Some((*col, *b)),
+                    _ => continue,
+                };
+                if !matches!(self.doc.node(path), Some(Block::Paragraph(_))) && !self.doc.is_html_image_line(path) {
+                    continue;
+                }
+                let figures = lay.image_figures(bounds.origin);
+                if figures.is_empty() {
+                    continue;
+                }
+                let line = ImageLine { block: path.block, inside };
+                let Some(layout) = imglayout::document_line(&self.doc, line) else { continue };
+                let matches_prev = same_epoch && {
+                    let mut prev_iter = prev_shown.iter().filter(|p| p.place().line == line);
+                    let mut count = 0usize;
+                    let ok = figures.iter().all(|(r, c)| {
+                        count += 1;
+                        prev_iter
+                            .next()
+                            .is_some_and(|p| p.bounds == *r && p.caption_bounds == *c && p.room == lay.width)
+                    });
+                    ok && count == figures.len() && prev_iter.next().is_none()
+                };
+                if matches_prev {
+                    continue;
+                }
+                replaced_lines.insert(line);
+                let row = layout.images.len() > 1 && layout.images.iter().all(|i| i.width.is_some());
+                for (index, (bounds, caption_bounds)) in figures.into_iter().enumerate() {
+                    let rel_y = rel_y_for(path.block, bounds);
+                    let caption_rel_y = caption_bounds.map_or(px(0.0), |cb| rel_y_for(path.block, cb));
+                    fresh.push(ShownImage { block: path.block, inside, index, bounds, caption_bounds, rel_y, caption_rel_y, room: lay.width, row });
+                }
+            }
+            let mut shown = merge_preserved_shown(prev_shown, fresh, &replaced_lines, &self.doc);
+            shown.sort_unstable_by_key(|s| (s.block, s.inside, s.index));
+
+            let mut col_blocks = HashSet::new();
+            for c in &mut hits_columns {
+                c.rel_ys = c.boxes.iter().map(|b| rel_y_for(c.block, *b)).collect();
+                col_blocks.insert(c.block);
+            }
+            for c in prev_columns {
+                if !col_blocks.contains(&c.block) && c.block < self.doc.blocks.len() {
+                    hits_columns.push(c);
+                }
+            }
+            hits_columns.sort_unstable_by_key(|c| c.block);
+            self.img_edit.columns = hits_columns;
+            self.img_edit.dividers = self.image_dividers(&shown);
+            self.img_edit.shown = shown;
+        } else {
+            self.img_edit.shown.clear();
+            self.img_edit.columns.clear();
+            self.img_edit.shown_doc_rev = 0;
+            self.img_edit.shown_settings_rev = 0;
+            self.img_edit.dividers.clear();
+            self.img_edit.hovered_divider = None;
+            self.img_edit.divider_drag = None;
+            self.img_edit.hits.preview.set(None);
+            self.set_img_drag_fast(false);
+        }
+        let keep = self.image_editing()
+            && self.img_edit.selected.is_some_and(|at| {
+                imglayout::document_line(&self.doc, at.line).is_some_and(|l| at.index < l.images.len())
+            });
+        if !keep {
+            self.img_edit.selected = None;
+            self.img_edit.drag = None;
+            self.img_edit.moving = None;
+            self.set_img_drag_fast(false);
+        }
+    }
+
+    fn image_dividers(&self, shown: &[ShownImage]) -> Vec<ShownDivider> {
+        let mut dividers = Vec::new();
+        for pair in shown.windows(2) {
+            let [a, b] = [
+                live_shown_untracked(pair[0], &self.list, self.style.dpr),
+                live_shown_untracked(pair[1], &self.list, self.style.dpr),
+            ];
+            let line = a.place().line;
+            if !a.row || !b.row || line != b.place().line || a.index + 1 != b.index {
+                continue;
+            }
+            let Some(bounds) = divider_bounds(a.bounds, b.bounds) else { continue };
+            let rel_y = self
+                .list
+                .item_span_snapped_untracked(a.block, self.style.dpr)
+                .map_or(px(0.0), |(by, _)| bounds.top() - by);
+            let room = f32::from(a.room);
+            if room > 0.0 {
+                dividers.push(ShownDivider {
+                    divider: Divider { layout: DividerLayout::Row(line), left: a.index },
+                    bounds, rel_y, room: a.room,
+                    shares: [a.bounds, b.bounds].map(|r| f32::from(r.size.width) / room * 100.0),
+                });
+            }
+        }
+        for columns in &self.img_edit.columns {
+            if !columns.side_by_side {
+                continue;
+            }
+            let live_boxes: Vec<Bounds<Pixels>> = columns
+                .boxes
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let ry = columns.rel_ys.get(i).copied().unwrap_or(px(0.0));
+                    live_image_bounds_untracked(columns.block, ry, *b, &self.list, self.style.dpr)
+                })
+                .collect();
+            let room: f32 = live_boxes.iter().map(|r| f32::from(r.size.width)).sum();
+            if room <= 0.0 {
+                continue;
+            }
+            for (left, pair) in live_boxes.windows(2).enumerate() {
+                if let Some(bounds) = divider_bounds(pair[0], pair[1]) {
+                    let rel_y = self
+                        .list
+                        .item_span_snapped_untracked(columns.block, self.style.dpr)
+                        .map_or(px(0.0), |(by, _)| bounds.top() - by);
+                    dividers.push(ShownDivider {
+                        divider: Divider { layout: DividerLayout::Columns(columns.block), left },
+                        bounds, rel_y, room: px(room),
+                        shares: [pair[0], pair[1]].map(|r| f32::from(r.size.width) / room * 100.0),
+                    });
+                }
+            }
+        }
+        dividers
+    }
+
+    /// The selected image resolved to current scroll position.
+    pub(crate) fn selected_image(&self) -> Option<ShownImage> {
+        let at = self.img_edit.selected?;
+        self.img_edit
+            .shown
+            .iter()
+            .copied()
+            .find(|s| s.place() == at)
+            .map(|s| live_shown(s, &self.list, self.style.dpr))
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn shown_images(&self) -> Vec<ShownImage> {
+        self.img_edit
+            .shown
+            .iter()
+            .copied()
+            .map(|s| live_shown(s, &self.list, self.style.dpr))
+            .collect()
+    }
+
+    fn ensure_image_box_inputs(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> (Entity<FindInput>, Entity<FindInput>, Entity<FindInput>) {
+        ensure_keys_bound(cx);
+        if let Some(bx) = &self.img_edit.box_inputs {
+            return (bx.src.clone(), bx.alt.clone(), bx.title.clone());
+        }
+        let make_field = |id: &'static str, placeholder: &'static str, cx: &mut Context<Self>| {
+            let weak = cx.weak_entity();
+            cx.new(|cx| {
+                FindInput::new_standalone(
+                    id,
+                    "LinkInput",
+                    placeholder,
+                    self.style.clone(),
+                    Rc::new(move |ev, window, cx| {
+                        if let Some(ed) = weak.upgrade() {
+                            ed.update(cx, |e, cx| e.on_image_box_input_event(ev, window, cx));
+                        }
+                    }),
+                    cx,
+                )
+            })
+        };
+        let src = make_field("image-box-src", marklore_core::i18n::t("图片地址"), cx);
+        let alt = make_field("image-box-alt", marklore_core::i18n::t("替代文字"), cx);
+        let title = make_field("image-box-title", marklore_core::i18n::t("图注"), cx);
+        self.img_edit.box_inputs = Some(ImageBoxInputs {
+            src: src.clone(),
+            alt: alt.clone(),
+            title: title.clone(),
+            loaded: None,
+            focus_rev: 0,
+            suppress_blur_apply: false,
+        });
+        (src, alt, title)
+    }
+
+    fn sync_image_box_inputs(&mut self, at: ImagePlace, cx: &mut Context<Self>) {
+        let (src_ent, alt_ent, title_ent) = self.ensure_image_box_inputs(cx);
+        let already = self
+            .img_edit
+            .box_inputs
+            .as_ref()
+            .is_some_and(|bx| bx.loaded == Some((at, self.doc_rev)));
+        if already {
+            return;
+        }
+        let (src, alt, title) = imglayout::document_image_raw_attrs(&self.doc, at).unwrap_or_default();
+        src_ent.update(cx, |inp, cx| inp.set_text(&src, cx));
+        alt_ent.update(cx, |inp, cx| inp.set_text(&alt, cx));
+        title_ent.update(cx, |inp, cx| inp.set_text(&title, cx));
+        if let Some(bx) = &mut self.img_edit.box_inputs {
+            bx.loaded = Some((at, self.doc_rev));
+        }
+    }
+
+    fn step_image_box_focus(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bx) = &self.img_edit.box_inputs else {
+            return;
+        };
+        if bx.src.read(cx).marked.is_some()
+            || bx.alt.read(cx).marked.is_some()
+            || bx.title.read(cx).marked.is_some()
+        {
+            return;
+        }
+        let fields = [&bx.src, &bx.alt, &bx.title];
+        let cur = fields
+            .iter()
+            .position(|f| f.read(cx).is_focused(window))
+            .unwrap_or(0);
+        let next_ix = if backward { (cur + 2) % 3 } else { (cur + 1) % 3 };
+        let next = fields[next_ix].read(cx).focus_handle(cx);
+        window.focus(&next, cx);
+        cx.notify();
+    }
+
+    fn reload_image_box_inputs(&mut self, cx: &mut Context<Self>) {
+        if let Some(at) = self.img_edit.selected {
+            if let Some(bx) = &mut self.img_edit.box_inputs {
+                bx.loaded = None;
+            }
+            self.sync_image_box_inputs(at, cx);
+        }
+    }
+
+    fn on_image_box_input_event(
+        &mut self,
+        ev: FindInputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            FindInputEvent::Submit => {
+                self.apply_image_box_inputs(cx);
+                if let Some(bx) = &mut self.img_edit.box_inputs {
+                    bx.suppress_blur_apply = true;
+                }
+                window.focus(&self.focus, cx);
+                cx.notify();
+            }
+            FindInputEvent::Cancel => {
+                self.reload_image_box_inputs(cx);
+                if let Some(bx) = &mut self.img_edit.box_inputs {
+                    bx.suppress_blur_apply = true;
+                }
+                window.focus(&self.focus, cx);
+                cx.notify();
+            }
+            FindInputEvent::Tab => self.step_image_box_focus(false, window, cx),
+            FindInputEvent::Changed => {
+                if let Some(bx) = &mut self.img_edit.box_inputs {
+                    bx.focus_rev = bx.focus_rev.wrapping_add(1);
+                }
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_image_box_blur(&mut self, cx: &mut Context<Self>) {
+        let suppressed = self
+            .img_edit
+            .box_inputs
+            .as_mut()
+            .is_some_and(|bx| std::mem::take(&mut bx.suppress_blur_apply));
+        if !suppressed && self.img_edit.selected.is_some() {
+            self.apply_image_box_inputs(cx);
+        }
+    }
+
+    fn apply_image_box_inputs(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(at) = self.img_edit.selected else {
+            return false;
+        };
+        let Some(bx) = &self.img_edit.box_inputs else {
+            return false;
+        };
+        let src = bx.src.read(cx).committed_text().into_owned();
+        let alt = bx.alt.read(cx).committed_text().into_owned();
+        let title = bx.title.read(cx).committed_text().into_owned();
+        let edit = imglayout::edit_image_attrs(&self.doc, at, &src, &alt, &title);
+        let applied = self.apply_image_layout(edit, cx);
+        if !applied {
+            self.reload_image_box_inputs(cx);
+        }
+        applied
+    }
+
+    pub(crate) fn remove_selected_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(at) = self.img_edit.selected else {
+            return false;
+        };
+        if let Some(bx) = &mut self.img_edit.box_inputs {
+            bx.suppress_blur_apply = true;
+        }
+        let edit = imglayout::remove_image(&self.doc, at);
+        let removed = self.apply_image_layout(edit, cx);
+        if removed {
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+        removed
+    }
+
+    /// Selects image `index` of block `block`; installs an editing selection
+    /// over that image's inline atom (or its node when HTML-only) so Backspace/Delete
+    /// deletes the selected image rather than the block before it.
+    fn select_image(&mut self, at: ImagePlace, cx: &mut Context<Self>) {
+        self.img_edit.selected = Some(at);
+        self.sync_image_box_inputs(at, cx);
+        let path = match at.line.inside {
+            Some((col, item)) => TextPath {
+                block: at.line.block,
+                steps: vec![marklore_core::edit::Step::Column(col, item)],
+                cell: None,
+            },
+            None => TextPath::top(at.line.block),
+        };
+        if let Some(flat) = self.doc.flat(&path) {
+            if let Some((off, _)) = flat
+                .objects()
+                .filter(|(_, a)| matches!(a, marklore_core::Inline::Raw { source }
+                    if marklore_core::images::parse_inline_image(source).is_some()
+                        || imglayout::read_img_tag(source).is_some()))
+                .nth(at.index)
+            {
+                self.move_to(Caret { path: path.clone(), at: off }, false, cx);
+                self.move_to(Caret { path, at: off + marklore_core::edit::ATOM.len_utf8() }, true, cx);
+                return;
+            }
+            self.move_to(Caret { path, at: 0 }, false, cx);
+            return;
+        }
+        self.apply_node_landing(path, cx);
+    }
+
+    /// A press in the editor: on a handle of the selected image it starts a
+    /// resize, on an image of a line of images it selects it, on a rendered
+    /// caption it selects the image and focuses the caption input, elsewhere it
+    /// lets the selection go. Returns the focus handle to activate when taken.
+    fn image_mouse_down(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        if self.preview_paint_is_stale() {
+            return None;
+        }
+        if self.img_edit.bar.get().is_some_and(|b| b.contains(&pos)) {
+            return None;
+        }
+        if !self.list.viewport_bounds().contains(&pos) {
+            return None;
+        }
+        if let Some(start) = self.divider_at(pos) {
+            self.img_edit.divider_drag = Some(DividerDrag { start, x: pos.x });
+            self.set_img_drag_fast(true);
+            cx.notify();
+            return Some(self.focus.clone());
+        }
+        if let Some(sel) = self.selected_image() {
+            for (k, h) in handles(sel.bounds).into_iter().enumerate() {
+                if grab(h).contains(&pos) {
+                    let line = imglayout::document_line(&self.doc, sel.place().line);
+                    let alone = line.as_ref().is_some_and(|l| l.images.len() == 1);
+                    let centred = line.is_some_and(|l| l.images.get(sel.index).is_some_and(|i| i.align.is_none()));
+                    self.img_edit.drag = Some(Drag {
+                        image: sel,
+                        x0: pos.x,
+                        dir: if k == 1 { 1.0 } else { -1.0 },
+                        factor: if alone && centred { 2.0 } else { 1.0 },
+                        share: None,
+                    });
+                    self.set_img_drag_fast(true);
+                    cx.notify();
+                    return Some(self.focus.clone());
+                }
+            }
+        }
+        let shown: Vec<ShownImage> = self
+            .img_edit
+            .shown
+            .iter()
+            .copied()
+            .map(|s| live_shown(s, &self.list, self.style.dpr))
+            .collect();
+        if let Some(hit) = shown.iter().copied().find(|s| s.bounds.contains(&pos)) {
+            self.select_image(hit.place(), cx);
+            self.img_edit.moving = Some(MoveImage {
+                source: hit.place(), start: pos, active: false, marker: None,
+            });
+            self.set_img_drag_fast(true);
+            return Some(self.focus.clone());
+        }
+        if let Some(hit) = shown
+            .iter()
+            .copied()
+            .find(|s| s.caption_bounds.is_some_and(|cb| cb.contains(&pos)))
+        {
+            self.select_image(hit.place(), cx);
+            let (_, _, title_ent) = self.ensure_image_box_inputs(cx);
+            self.sync_image_box_inputs(hit.place(), cx);
+            return Some(title_ent.read(cx).focus_handle(cx));
+        }
+        if self.img_edit.selected.is_some() {
+            self.apply_image_box_inputs(cx);
+            self.img_edit.selected = None;
+            cx.notify();
+        }
+        None
+    }
+
+    fn image_mouse_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(d) = self.img_edit.divider_drag.as_ref() {
+            let divider = d.start.divider;
+            let delta = f32::from(pos.x - d.x) / f32::from(d.start.room) * 100.0;
+            let preview = imglayout::divider_shares(d.start.shares, delta).map(|shares| (divider, shares));
+            if self.img_edit.hits.preview.replace(preview) != preview {
+                let block = divider.block();
+                self.remeasure_doc_block(block);
+                cx.notify();
+            }
+        } else if let Some(d) = self.img_edit.drag.as_mut() {
+            let w = d.image.bounds.size.width + (pos.x - d.x0) * d.dir * d.factor;
+            let next = Some(imglayout::share_of(f32::from(w), f32::from(d.image.room)));
+            if d.share != next {
+                d.share = next;
+                cx.notify();
+            }
+        } else if let Some(drag) = self.img_edit.moving.as_ref() {
+            let delta = pos - drag.start;
+            if drag.active || delta.x.abs().max(delta.y.abs()) >= px(space::S1) {
+                let marker = self.image_drop_marker(drag.source, pos);
+                if let Some(drag) = self.img_edit.moving.as_mut() {
+                    drag.active = true;
+                    drag.marker = marker;
+                }
+                cx.notify();
+            }
+        } else {
+            let hover = self.divider_at(pos).map(|d| d.divider);
+            if self.img_edit.hovered_divider != hover {
+                self.img_edit.hovered_divider = hover;
+                cx.notify();
+            }
+        }
+    }
+
+    fn image_mouse_up(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        self.set_img_drag_fast(false);
+        if let Some(drag) = self.img_edit.moving.take() {
+            if drag.active {
+                let edit = self.image_drop_marker(drag.source, pos)
+                    .and_then(|marker| self.image_drop_edit(drag.source, marker.target));
+                self.apply_image_layout(edit, cx);
+                cx.notify();
+            }
+            return;
+        }
+        if let Some(drag) = self.img_edit.divider_drag.take() {
+            let block = drag.start.divider.block();
+            self.remeasure_doc_block(block);
+            self.img_edit.hovered_divider = None;
+            if let Some((divider, shares)) = self.img_edit.hits.preview.take() {
+                let edit = match divider.layout {
+                    DividerLayout::Row(line) => imglayout::set_row_shares(&self.doc, line, divider.left, shares),
+                    DividerLayout::Columns(block) => imglayout::set_column_shares(&self.doc, block, divider.left, shares),
+                };
+                self.apply_image_layout(edit, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let Some(d) = self.img_edit.drag.take() else { return };
+        if let Some(share) = d.share {
+            self.resize_image(d.image.place(), Some(imglayout::percent(share)), cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_image_gesture(&mut self, cx: &mut Context<Self>) -> bool {
+        self.set_img_drag_fast(false);
+        let move_cancelled = self.img_edit.moving.take().is_some();
+        let resize_cancelled = self.img_edit.drag.take().is_some();
+        let divider = self.img_edit.divider_drag.take();
+        if let Some(drag) = &divider {
+            self.img_edit.hits.preview.set(None);
+            let block = drag.start.divider.block();
+            self.remeasure_doc_block(block);
+        }
+        let cancelled = move_cancelled || resize_cancelled || divider.is_some();
+        if cancelled {
+            cx.notify();
+        }
+        cancelled
+    }
+
+    fn image_drop_edit(&self, source: ImagePlace, target: DropTarget) -> Option<LayoutEdit> {
+        match target {
+            DropTarget::Side(target, right) => imglayout::move_beside(&self.doc, source, target, right),
+            DropTarget::Gap(gap) => imglayout::move_out_to_gap(&self.doc, source, gap),
+        }
+    }
+
+    fn image_drop_marker(&self, source: ImagePlace, pos: Point<Pixels>) -> Option<DropMarker> {
+        let view = self.list.viewport_bounds();
+        if !view.contains(&pos) {
+            return None;
+        }
+        let side = |target, bounds: Bounds<Pixels>| {
+            let right = near_image_side(pos, bounds)?;
+            let target = DropTarget::Side(target, right);
+            self.image_drop_edit(source, target)?;
+            let x = if right { bounds.right() } else { bounds.left() };
+            Some(DropMarker {
+                target,
+                line: Bounds::new(point(x - px(DROP_LINE) / 2.0, bounds.top()), size(px(DROP_LINE), bounds.size.height)),
+            })
+        };
+        let image = self
+            .img_edit
+            .shown
+            .iter()
+            .copied()
+            .map(|s| live_shown(s, &self.list, self.style.dpr))
+            .find(|s| s.bounds.contains(&pos));
+        if let Some(image) = image {
+            if image.place() == source {
+                return None;
+            }
+            if let Some(marker) = side(SideTarget::Image(image.place()), image.bounds) {
+                return Some(marker);
+            }
+        }
+        for group in &self.img_edit.columns {
+            for (column, raw) in group.boxes.iter().copied().enumerate() {
+                let ry = group.rel_ys.get(column).copied().unwrap_or(px(0.0));
+                let bounds = live_image_bounds(group.block, ry, raw, &self.list, self.style.dpr);
+                if let Some(marker) = side(SideTarget::Column { block: group.block, column }, bounds) {
+                    return Some(marker);
+                }
+            }
+        }
+
+        let column_width = px(crate::settings::current().column_width_px(f32::from(self.style.size)));
+        let top = self.list.logical_scroll_top().item_ix;
+        let mut nearest = None;
+        for block in top..self.list.item_count() {
+            let Some(mut bounds) = self.list.bounds_for_item(block) else { break };
+            if bounds.top() > view.bottom() {
+                break;
+            }
+            if bounds.size.height <= px(0.0) {
+                continue;
+            }
+            let width = column_width.min(bounds.size.width);
+            bounds.origin.x = bounds.center().x - width / 2.0;
+            bounds.size.width = width;
+            if pos.y <= bounds.bottom() {
+                if let Some(marker) = side(SideTarget::Block(block), bounds) {
+                    return Some(marker);
+                }
+                nearest = Some((block, bounds));
+                break;
+            }
+            nearest = Some((block, bounds));
+        }
+        let (block, bounds) = nearest?;
+        let after = pos.y > bounds.center().y;
+        let target = DropTarget::Gap(block + usize::from(after));
+        self.image_drop_edit(source, target)?;
+        let y = if after { bounds.bottom() } else { bounds.top() };
+        Some(DropMarker {
+            target,
+            line: Bounds::new(point(bounds.left(), y - px(DROP_LINE) / 2.0), size(bounds.size.width, px(DROP_LINE))),
+        })
+    }
+
+    /// Image `index` of block `block` given `width` (`None`: its own size).
+    fn resize_image(&mut self, at: ImagePlace, width: Option<String>, cx: &mut Context<Self>) -> bool {
+        let edit = imglayout::document_line(&self.doc, at.line).and_then(|mut line| {
+            let image = line.images.get_mut(at.index)?;
+            if image.width == width { return None; }
+            image.width = width;
+            imglayout::replace_document_line(&self.doc, at.line, line, Some(at.index))
+        });
+        self.apply_image_layout(edit, cx)
+    }
+
+    /// The image alone on block `block`'s line aligned (`None`: centred).
+    fn align_image(&mut self, at: ImagePlace, align: &str, cx: &mut Context<Self>) -> bool {
+        let edit = imglayout::document_line(&self.doc, at.line).and_then(|mut line| {
+            let [image] = line.images.as_mut_slice() else { return None };
+            let align = (align != "center").then(|| align.to_owned());
+            if image.align == align { return None; }
+            image.align = align;
+            imglayout::replace_document_line(&self.doc, at.line, line, Some(at.index))
+        });
+        self.apply_image_layout(edit, cx)
+    }
+
+    /// One undo step: the block written again as `make` gives it.
+    fn apply_image_layout(&mut self, edit: Option<LayoutEdit>, cx: &mut Context<Self>) -> bool {
+        if !self.image_editing() {
+            return false;
+        }
+        let Some(edit) = edit else { return false };
+        let range = edit.range.clone();
+        let selected = edit.selected;
+        let snap = self.snapshot();
+        edit.apply(&mut self.doc);
+        if let Some(at) = selected {
+            self.select_image(at, cx);
+        } else {
+            self.img_edit.selected = None;
+            self.anchor = None;
+            self.active = None;
+            let block = range.start.min(self.doc.blocks.len().saturating_sub(1));
+            self.caret = self
+                .doc
+                .leaf_paths()
+                .into_iter()
+                .find(|p| p.block >= block)
+                .or_else(|| self.doc.leaf_paths().into_iter().next())
+                .map(|path| Caret { path, at: 0 })
+                .unwrap_or_else(|| Caret { path: TextPath::top(0), at: 0 });
+        }
+        self.push_undo(snap);
+        self.edited_span(range.start, range.end, cx);
+        if let Some(at) = self.img_edit.selected {
+            self.sync_image_box_inputs(at, cx);
+        }
+        true
+    }
+
+    fn divider_at(&self, pos: Point<Pixels>) -> Option<ShownDivider> {
+        if !self.list.viewport_bounds().contains(&pos) {
+            return None;
+        }
+        self.img_edit
+            .dividers
+            .iter()
+            .copied()
+            .map(|d| live_divider(d, &self.list, self.style.dpr))
+            .find(|d| d.bounds.contains(&pos))
+    }
+
+    /// The frame, handles and bar of the selected image, and the pointer
+    /// handling for them (none outside Edit).
+    pub(crate) fn render_image_overlay(&mut self, this: &gpui::Entity<Editor>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.image_editing() {
+            return None;
+        }
+        if let Some(at) = self.img_edit.selected {
+            self.sync_image_box_inputs(at, cx);
+        }
+        let ed = this.clone();
+        let origin = self.img_edit.origin.clone();
+        let last_paint_scroll = self.img_edit.last_paint_scroll.clone();
+        let scroll_list = self.list.clone();
+        let listen = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                origin.set(Some(bounds.origin));
+                let (_, top, sgen) = scroll_list.scroll_delta_from_untracked(ListOffset::default(), 0);
+                last_paint_scroll.set(Some((top, sgen)));
+                let e = ed.clone();
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                        return;
+                    }
+                    let may_hit = {
+                        let ed = e.read(cx);
+                        (!ed.img_edit.shown.is_empty() || ed.img_edit.selected.is_some())
+                            && !ed.preview_paint_is_stale()
+                            && ed.list.viewport_bounds().contains(&ev.position)
+                    };
+                    if may_hit {
+                        if let Some(focus) = e.update(cx, |e, cx| e.image_mouse_down(ev.position, cx)) {
+                            window.focus(&focus, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                });
+                let e = ed.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let edit = &e.read(cx).img_edit;
+                    let dragging = edit.drag.is_some() || edit.divider_drag.is_some() || edit.moving.is_some();
+                    if dragging && ev.pressed_button != Some(MouseButton::Left) {
+                        e.update(cx, |e, cx| {
+                            e.cancel_image_gesture(cx);
+                        });
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if dragging {
+                        e.update(cx, |e, cx| e.image_mouse_move(ev.position, cx));
+                        cx.stop_propagation();
+                    } else if ev.pressed_button.is_none() {
+                        let changed = {
+                            let ed = e.read(cx);
+                            ed.img_edit.hovered_divider != ed.divider_at(ev.position).map(|d| d.divider)
+                        };
+                        if changed {
+                            e.update(cx, |e, cx| e.image_mouse_move(ev.position, cx));
+                        }
+                    }
+                });
+                let e = ed.clone();
+                window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
+                    let edit = &e.read(cx).img_edit;
+                    if phase == DispatchPhase::Capture && ev.button == MouseButton::Left
+                        && (edit.drag.is_some() || edit.divider_drag.is_some() || edit.moving.is_some()) {
+                        e.update(cx, |e, cx| e.image_mouse_up(ev.position, cx));
+                        cx.stop_propagation();
+                    }
+                });
+                let e = ed.clone();
+                window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && e.read(cx).img_edit.hovered_divider.is_some() {
+                        e.update(cx, |e, cx| {
+                            if e.img_edit.hovered_divider.take().is_some() {
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+
+        let moving = self.img_edit.moving.as_ref().filter(|drag| drag.active);
+        let moving_marker = moving.and_then(|drag| drag.marker).map(|m| m.line);
+        let div_drag = self.img_edit.divider_drag.as_ref();
+        let divider_key = div_drag.map(|d| d.start.divider).or(self.img_edit.hovered_divider);
+        let active_divider = self
+            .img_edit
+            .dividers
+            .iter()
+            .copied()
+            .find(|d| Some(d.divider) == divider_key)
+            .map(|d| (d, div_drag.is_some()));
+        let selected = self
+            .img_edit
+            .selected
+            .and_then(|at| self.img_edit.shown.iter().copied().find(|s| s.place() == at));
+        let box_inputs = self
+            .img_edit
+            .box_inputs
+            .as_ref()
+            .map(|bx| (bx.src.clone(), bx.alt.clone(), bx.title.clone()));
+        let focus_rev = self.img_edit.box_inputs.as_ref().map_or(0, |bx| bx.focus_rev);
+        let drag_preview = self
+            .img_edit
+            .drag
+            .as_ref()
+            .filter(|d| d.share.is_some())
+            .map(|d| (d.image.room, d.share.unwrap_or(100.0), d.factor, d.dir));
+        let show_bar = self.img_edit.drag.is_none() && div_drag.is_none() && moving.is_none();
+        let props = ImageOverlayProps {
+            ed: this.clone(),
+            list: self.list.clone(),
+            origin: self.img_edit.origin.clone(),
+            bar_cell: self.img_edit.bar.clone(),
+            layout_bar_cell: self.img_edit.layout_bar.clone(),
+            remove_btn_cell: self.img_edit.remove_btn.clone(),
+            bar_slot: self.img_edit.bar_slot.clone(),
+            box_inputs,
+            focus_rev,
+            doc_rev: self.doc_rev,
+            selected,
+            drag_preview,
+            active_divider,
+            moving_marker,
+            show_bar,
+        };
+        let out = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(listen)
+            .child(ImageOverlayElement { props });
+        Some(out.into_any_element())
+    }
+}
+
+#[derive(Clone)]
+struct ImageOverlayProps {
+    ed: Entity<Editor>,
+    list: ListState,
+    origin: Rc<Cell<Option<Point<Pixels>>>>,
+    bar_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
+    layout_bar_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Shared for the editor's life, so it never changes the props.
+    bar_slot: FloatSlot,
+    remove_btn_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
+    box_inputs: Option<(Entity<FindInput>, Entity<FindInput>, Entity<FindInput>)>,
+    focus_rev: u64,
+    doc_rev: u64,
+    selected: Option<ShownImage>,
+    drag_preview: Option<(Pixels, f32, f32, f32)>,
+    active_divider: Option<(ShownDivider, bool)>,
+    moving_marker: Option<Bounds<Pixels>>,
+    show_bar: bool,
+}
+
+impl PartialEq for ImageOverlayProps {
+    fn eq(&self, other: &Self) -> bool {
+        self.ed == other.ed
+            && Rc::ptr_eq(&self.origin, &other.origin)
+            && Rc::ptr_eq(&self.bar_cell, &other.bar_cell)
+            && Rc::ptr_eq(&self.layout_bar_cell, &other.layout_bar_cell)
+            && Rc::ptr_eq(&self.remove_btn_cell, &other.remove_btn_cell)
+            && self.box_inputs == other.box_inputs
+            && self.focus_rev == other.focus_rev
+            && self.doc_rev == other.doc_rev
+            && self.selected == other.selected
+            && self.drag_preview == other.drag_preview
+            && self.active_divider == other.active_divider
+            && self.moving_marker == other.moving_marker
+            && self.show_bar == other.show_bar
+    }
+}
+
+struct ImageOverlayView {
+    props: Rc<RefCell<ImageOverlayProps>>,
+    /// The image the bar was last placed for.
+    bar_for: Option<ImagePlace>,
+    bound_inputs: Option<(EntityId, EntityId, EntityId)>,
+    _focus_subs: Vec<Subscription>,
+}
+
+impl ImageOverlayView {
+    fn new(props: Rc<RefCell<ImageOverlayProps>>) -> Self {
+        Self { props, bar_for: None, bound_inputs: None, _focus_subs: Vec::new() }
+    }
+}
+
+struct ImageOverlayElement {
+    props: ImageOverlayProps,
+}
+
+impl Element for ImageOverlayElement {
+    type RequestLayoutState = AnyElement;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let key = self.props.ed.entity_id();
+        let mut el = crate::motion::keyed_view(
+            ("image-overlay-view", key).into(),
+            window,
+            cx,
+            ImageOverlayView::new,
+            self.props.clone(),
+        )
+        .into_any_element();
+        let layout_id = el.request_layout(window, cx);
+        (layout_id, el)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        el: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        el.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        el: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        el.paint(window, cx);
+    }
+}
+
+impl gpui::Render for ImageOverlayView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.props.borrow().clone();
+        p.bar_cell.set(None);
+        if p.selected.is_none() {
+            self.bar_for = None;
+            p.bar_slot.reset();
+        }
+        p.layout_bar_cell.set(None);
+        p.remove_btn_cell.set(None);
+        if let Some((src, alt, title)) = &p.box_inputs {
+            let ids = (src.entity_id(), alt.entity_id(), title.entity_id());
+            if self.bound_inputs != Some(ids) {
+                self.bound_inputs = Some(ids);
+                let src_fh = src.read(cx).focus_handle(cx);
+                let alt_fh = alt.read(cx).focus_handle(cx);
+                let title_fh = title.read(cx).focus_handle(cx);
+                let mut subs = Vec::new();
+                for fh in [&src_fh, &alt_fh, &title_fh] {
+                    subs.push(cx.on_focus_in(fh, window, |_, _, cx| cx.notify()));
+                    let s_fh = src_fh.clone();
+                    let a_fh = alt_fh.clone();
+                    let t_fh = title_fh.clone();
+                    subs.push(cx.on_blur(fh, window, move |this, window, cx| {
+                        let ed = this.props.borrow().ed.clone();
+                        let s_fh = s_fh.clone();
+                        let a_fh = a_fh.clone();
+                        let t_fh = t_fh.clone();
+                        window.defer(cx, move |window, cx| {
+                            if !s_fh.is_focused(window)
+                                && !a_fh.is_focused(window)
+                                && !t_fh.is_focused(window)
+                            {
+                                ed.update(cx, |e, cx| e.on_image_box_blur(cx));
+                            }
+                        });
+                        cx.notify();
+                    }));
+                }
+                self._focus_subs = subs;
+            }
+        }
+        if p.selected.is_none() && p.active_divider.is_none() && p.moving_marker.is_none() {
+            return div().into_any_element();
+        }
+        let mut out = div().absolute().top_0().left_0().size_full();
+        let Some(origin) = p.origin.get() else {
+            return out.into_any_element();
+        };
+        let sf = window.scale_factor();
+        let view = p.list.viewport_bounds();
+        if let Some(marker) = p.moving_marker.filter(|line| line.intersects(&view)) {
+            let line = marker.intersect(&view);
+            out = out.child(
+                div()
+                    .absolute()
+                    .left(line.left() - origin.x)
+                    .top(line.top() - origin.y)
+                    .w(line.size.width)
+                    .h(line.size.height)
+                    .rounded(px(radius::SM))
+                    .bg(crate::theme::palette().accent),
+            );
+        }
+        if let Some((raw_d, is_drag)) = p.active_divider {
+            let d = live_divider(raw_d, &p.list, sf);
+            if d.bounds.intersects(&view) {
+                let visible = d.bounds.intersect(&view);
+                let pal = crate::theme::palette();
+                out = out.child(
+                    div()
+                        .id("image-divider")
+                        .absolute()
+                        .left(visible.left() - origin.x)
+                        .top(visible.top() - origin.y)
+                        .w(visible.size.width)
+                        .h(visible.size.height)
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(DIVIDER_LINE))
+                                .h_full()
+                                .rounded(px(radius::SM))
+                                .bg(if is_drag { pal.accent } else { pal.accent.opacity(0.45) }),
+                        ),
+                );
+            }
+        }
+        let Some(raw_sel) = p.selected else {
+            return out.into_any_element();
+        };
+        let sel = live_shown(raw_sel, &p.list, sf);
+        if !view.intersects(&sel.bounds) {
+            return out.into_any_element();
+        }
+        // While dragging, the frame shows the width the image will take.
+        let mut b = sel.bounds;
+        if let Some((room, share, factor, dir)) = p.drag_preview {
+            let w = room * (share / 100.0);
+            let h = if b.size.width > px(0.0) { b.size.height * (w / b.size.width) } else { b.size.height };
+            let left = if factor > 1.0 {
+                b.left() + (b.size.width - w) / 2.0
+            } else if dir < 0.0 {
+                b.right() - w
+            } else {
+                b.left()
+            };
+            b = Bounds::new(point(left, b.top()), size(w, h));
+        }
+        let pal = crate::theme::palette();
+        let ring = pal.accent.opacity(0.55);
+        let edge = pal.accent.opacity(0.7);
+        let out_by = px(space::INSET_HAIR) + px(FRAME_LINE);
+        let frame = div()
+            .w(b.size.width + out_by * 2.0)
+            .h(b.size.height + out_by * 2.0)
+            .rounded(px(radius::SM))
+            .border(px(FRAME_LINE))
+            .border_color(ring);
+        // Frame and handles are cut off at the edges of the note's view.
+        let at = |pt: Point<Pixels>| (pt.x - view.left(), pt.y - view.top());
+        let (fx, fy) = at(point(b.left() - out_by, b.top() - out_by));
+        let mut clip = div()
+            .absolute()
+            .left(view.left() - origin.x)
+            .top(view.top() - origin.y)
+            .w(view.size.width)
+            .h(view.size.height)
+            .overflow_hidden()
+            .child(frame.absolute().left(fx).top(fy));
+        for h in handles(b) {
+            let handle = div()
+                .id("image-handle")
+                .w(h.size.width)
+                .h(h.size.height)
+                .rounded(px(radius::SM))
+                .bg(pal.paper)
+                .border(px(FRAME_LINE))
+                .border_color(edge)
+                .cursor(CursorStyle::ResizeLeftRight);
+            let (hx, hy) = at(h.origin);
+            clip = clip.child(handle.absolute().left(hx).top(hy));
+        }
+        out = out.child(clip);
+        if p.show_bar {
+            let ed = &p.ed;
+            let bar = {
+                let doc = &ed.read(cx).doc;
+                image_bar_element(
+                    ed,
+                    doc,
+                    sel,
+                    p.box_inputs.as_ref(),
+                    p.bar_cell.clone(),
+                    p.layout_bar_cell.clone(),
+                    p.remove_btn_cell.clone(),
+                    window,
+                    cx,
+                )
+            };
+            if let Some((bar, row_count)) = bar {
+                if self.bar_for != Some(raw_sel.place()) {
+                    self.bar_for = Some(raw_sel.place());
+                    p.bar_slot.reset();
+                }
+                let rows_h = layout::ROW_H * (row_count as f32) + space::S1 * (row_count.saturating_sub(1) as f32) + 2.0 * space::S2;
+                let est_w = if p.box_inputs.is_some() { layout::IMAGE_BAR_W } else { f32::from(b.size.width) };
+                let anchor_bottom = sel.caption_bounds.map_or(b.bottom(), |cb| cb.bottom().max(b.bottom()));
+                let anchor = Bounds::from_corners(b.origin, point(b.right(), anchor_bottom));
+                let avoid = p.ed.read(cx).popup_avoid(Popup::ImageBar);
+                let est = size(px(est_w), px(rows_h));
+                let spec = FloatSpec::new(anchor, est, view, Side::Below).avoid(&avoid);
+                let overlay = AnchoredOverlay::new(Popup::ImageBar, &p.bar_slot, spec).measure_outside();
+                out = out.child(overlay.render(bar, cx));
+            }
+        }
+        out.into_any_element()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn image_bar_element(
+    ed: &Entity<Editor>,
+    doc: &marklore_core::Document,
+    sel: ShownImage,
+    box_inputs: Option<&(Entity<FindInput>, Entity<FindInput>, Entity<FindInput>)>,
+    cell: Rc<Cell<Option<Bounds<Pixels>>>>,
+    layout_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
+    remove_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
+    window: &Window,
+    cx: &App,
+) -> Option<(Stateful<Div>, usize)> {
+    let at = sel.place();
+    let line = imglayout::document_line(doc, at.line)?;
+    let image = line.images.get(sel.index)?;
+    let alone = line.images.len() == 1;
+    let reset = alone && image.width.is_some();
+    let beside = alone && imglayout::beside_before(doc, at).is_some();
+    let take_out = !alone || at.line.inside.is_some();
+    let has_layout_row = alone || reset || beside || take_out;
+    let p = crate::theme::palette();
+    let bp = crate::theme::bubble_palette();
+    let md = typography::CHROME_MD;
+
+    let mut box_col = div().flex().flex_col().gap(px(space::S1));
+    let xs = typography::CHROME_XS;
+    if let Some((src, alt, title)) = box_inputs {
+        // One labelled, full-width input per row; the label column is fixed.
+        let field = |input: &Entity<FindInput>, id: &'static str, label: &'static str, tip: &'static str| {
+            let focused = input.read(cx).is_focused(window);
+            let border = if focused { p.accent } else { p.line };
+            let hover_border = p.muted;
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(space::S2))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(layout::IMAGE_BAR_LABEL_W))
+                        .text_size(px(xs.size))
+                        .line_height(px(xs.line_height))
+                        .text_color(p.muted)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(layout::ROW_H))
+                        .px(px(space::S2))
+                        .rounded(px(radius::SM))
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(border)
+                        .when(!focused, |d| d.hover(move |s| s.border_color(hover_border)))
+                        .flex()
+                        .items_center()
+                        .tooltip(Tooltip::text(tip))
+                        .child(input.clone()),
+                )
+        };
+        box_col = box_col
+            .child(field(
+                src,
+                "image-box-src-field",
+                marklore_core::i18n::t("地址"),
+                marklore_core::i18n::t("图片地址：本地路径或网址"),
+            ))
+            .child(field(
+                alt,
+                "image-box-alt-field",
+                marklore_core::i18n::t("替代文字"),
+                marklore_core::i18n::t("替代文字：图片无法显示时显示，供读屏软件朗读；阅读时不显示在图片下方"),
+            ))
+            .child(field(
+                title,
+                "image-box-title-field",
+                marklore_core::i18n::t("图注"),
+                marklore_core::i18n::t("图注：显示在图片下方的说明文字；留空则不显示"),
+            ));
+    }
+    let remove_btn = box_inputs.is_some().then(|| {
+        let ed_rm = ed.clone();
+        let danger_soft = p.danger_soft;
+        div()
+            .id("image-box-remove")
+            .relative()
+            .flex_none()
+            .ml_auto()
+            .h(px(layout::ROW_H))
+            .px(px(space::S2))
+            .rounded(px(radius::SM))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_size(px(md.size))
+            .line_height(px(md.line_height))
+            .text_color(p.danger)
+            .hover(move |s| s.bg(danger_soft))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                ed_rm.update(cx, |e, cx| {
+                    e.remove_selected_image(window, cx);
+                });
+            })
+            .child(marklore_core::i18n::t("移除图片"))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, _, _| remove_cell.set(Some(bounds)),
+                )
+                .absolute()
+                .inset_0(),
+            )
+    });
+
+    if has_layout_row || remove_btn.is_some() {
+        // The action row: layout buttons, then "remove" at the right end.
+        let mut row = div().relative().flex().flex_row().flex_wrap().items_center().gap(px(space::S1));
+        if alone {
+            let current = image.align.clone().unwrap_or_else(|| "center".to_string());
+            for (name, label, glyph) in [
+                ("left", marklore_core::i18n::t("靠左"), Icon::AlignLeft),
+                ("center", marklore_core::i18n::t("居中"), Icon::AlignCenter),
+                ("right", marklore_core::i18n::t("靠右"), Icon::AlignRight),
+            ] {
+                let on = current == name;
+                let color = if on { p.accent } else { p.muted };
+                let ed_cb = ed.clone();
+                row = row.child(
+                    div()
+                        .id(name)
+                        .flex_none()
+                        .size(px(icons::STANDARD_BOX))
+                        .rounded(px(radius::SM))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(p.accent_soft))
+                        .hover(move |s| s.bg(bp.hover))
+                        .tooltip(Tooltip::text(label))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            ed_cb.update(cx, |e, cx| {
+                                e.align_image(at, name, cx);
+                            });
+                        })
+                        .child(icons::icon(glyph, icons::STANDARD_GLYPH, color)),
+                );
+            }
+        }
+        if reset {
+            let ed_cb = ed.clone();
+            row = row.child(
+                div()
+                    .id("image-own-size")
+                    .flex_none()
+                    .h(px(icons::STANDARD_BOX))
+                    .px(px(space::S2))
+                    .rounded(px(radius::SM))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(px(md.size))
+                    .text_color(p.ink)
+                    .hover(move |s| s.bg(bp.hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        ed_cb.update(cx, |e, cx| {
+                            e.resize_image(at, None, cx);
+                        });
+                    })
+                    .child(marklore_core::i18n::t("原始大小")),
+            );
+        }
+        for (show, id, label, make) in [
+            (beside, "image-beside", marklore_core::i18n::t("并排到前一块"), imglayout::beside_before as fn(&marklore_core::Document, ImagePlace) -> Option<LayoutEdit>),
+            (take_out, "image-out", marklore_core::i18n::t("移出并排"), imglayout::take_out),
+        ] {
+            if show {
+                let ed_cb = ed.clone();
+                row = row.child(
+                    div()
+                        .id(id)
+                        .flex_none()
+                        .h(px(icons::STANDARD_BOX))
+                        .px(px(space::S2))
+                        .rounded(px(radius::SM))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(md.size))
+                        .text_color(p.ink)
+                        .hover(move |s| s.bg(bp.hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            ed_cb.update(cx, |e, cx| {
+                                let edit = make(&e.doc, at);
+                                e.apply_image_layout(edit, cx);
+                            });
+                        })
+                        .child(label),
+                );
+            }
+        }
+        if let Some(btn) = remove_btn {
+            row = row.child(btn);
+        }
+        row = row.child(
+            canvas(|_, _, _| (), move |bounds, _, _, _| layout_cell.set(Some(bounds)))
+                .absolute()
+                .inset_0(),
+        );
+        box_col = box_col.child(row);
+    }
+
+    let ed_tab = ed.clone();
+    let ed_stab = ed.clone();
+    let bar = div()
+        .id("image-layout-bar")
+        .key_context("ImageBox")
+        .on_action(move |_: &ImageBoxTab, window, cx| {
+            ed_tab.update(cx, |e, cx| e.step_image_box_focus(false, window, cx));
+        })
+        .on_action(move |_: &ImageBoxShiftTab, window, cx| {
+            ed_stab.update(cx, |e, cx| e.step_image_box_focus(true, window, cx));
+        })
+        .when(box_inputs.is_some(), |d| d.w(px(layout::IMAGE_BAR_W)))
+        .p(px(space::S2))
+        .rounded(px(radius::MD))
+        .bg(p.paper)
+        .text_color(p.ink)
+        .font(ui_font(cx))
+        .child(box_col)
+        .child(
+            canvas(|_, _, _| (), move |bounds, _, window, _| {
+                cell.set(Some(bounds));
+                #[cfg(feature = "shot")]
+                crate::chromefont::record(
+                    "image-bar",
+                    window.text_style().font_family.as_ref(),
+                    false,
+                );
+                #[cfg(not(feature = "shot"))]
+                let _ = window;
+            })
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        );
+    let row_count = usize::from(box_inputs.is_some()) * 3 + usize::from(has_layout_row || box_inputs.is_some());
+    Some((bar, row_count))
+}
+
+impl Editor {
+    /// The open image bar, as last drawn (other popups keep clear of it).
+    pub(crate) fn image_bar_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.img_edit.selected.and(self.img_edit.bar.get())
+    }
+
+    /// For the step runner: the image layout state.
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn image_layout_state(&self) -> String {
+        let sel = self.selected_image();
+        let bar = self.img_edit.bar.get();
+        let shown: Vec<ShownImage> = self
+            .img_edit
+            .shown
+            .iter()
+            .copied()
+            .map(|s| live_shown(s, &self.list, self.style.dpr))
+            .collect();
+        format!(
+            "selected={:?} frame={} bar={} drag={} images=[{}]",
+            self.img_edit.selected,
+            sel.map_or("none".to_string(), |s| fmt_bounds(s.bounds)),
+            bar.map_or("none".to_string(), fmt_bounds),
+            self.img_edit.drag.as_ref().and_then(|d| d.share).map_or("none".to_string(), |s| format!("{s:.1}")),
+            shown.iter().map(|s| format!("{}.{}@{}", s.block, s.index, fmt_bounds(s.bounds))).collect::<Vec<_>>().join(" ")
+        )
+    }
+
+    /// For the step runner: the bar of the selected image, as last drawn.
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn img_edit_bar(&self) -> Option<Bounds<Pixels>> {
+        match (self.img_edit.bar.get(), self.img_edit.layout_bar.get()) {
+            (Some(outer), Some(lr)) => Some(Bounds::new(
+                point(outer.left(), lr.top()),
+                size(outer.size.width, lr.size.height),
+            )),
+            (bar, _) => bar,
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn image_box_script_state(&self, window: &Window, cx: &App) -> String {
+        if self.img_edit.selected.is_none() {
+            return "closed".to_string();
+        }
+        let Some(bx) = &self.img_edit.box_inputs else {
+            return "closed".to_string();
+        };
+        let src = bx.src.read(cx);
+        let alt = bx.alt.read(cx);
+        let title = bx.title.read(cx);
+        let focus = if src.is_focused(window) {
+            "src"
+        } else if alt.is_focused(window) {
+            "alt"
+        } else if title.is_focused(window) {
+            "title"
+        } else {
+            "none"
+        };
+        let cap = self
+            .selected_image()
+            .and_then(|s| s.caption_bounds)
+            .map_or("none".to_string(), fmt_bounds);
+        let remove = self
+            .img_edit
+            .remove_btn
+            .get()
+            .map_or("none".to_string(), fmt_bounds);
+        format!(
+            "open src={:?} alt={:?} title={:?} focus={focus} caption={cap} remove={remove}",
+            src.text, alt.text, title.text
+        )
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn image_box_script_field(
+        &mut self,
+        which: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(Entity<FindInput>, gpui::FocusHandle), String> {
+        let (src, alt, title) = self.ensure_image_box_inputs(cx);
+        let field = match which {
+            "src" => src,
+            "alt" => alt,
+            "title" => title,
+            _ => return Err(format!("expected src|alt|title, got {which:?}")),
+        };
+        let focus = field.read(cx).focus_handle(cx);
+        Ok((field, focus))
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn image_caption_center(&self, index: usize) -> Option<Point<Pixels>> {
+        self.shown_images().get(index)?.caption_bounds.map(|b| b.center())
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn image_box_remove_center(&self) -> Option<Point<Pixels>> {
+        self.img_edit.remove_btn.get().map(|b| b.center())
+    }
+
+    /// For the step runner: where a handle of the selected image is.
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub(crate) fn image_handle_center(&self, right: bool) -> Option<Point<Pixels>> {
+        let sel = self.selected_image()?;
+        Some(handles(sel.bounds)[usize::from(right)].center())
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn image_layout_geometry(&self) -> String {
+        let dividers = self.img_edit.dividers.iter().map(|d| {
+            let ld = live_divider(*d, &self.list, self.style.dpr);
+            format!("{:?}.{}@{}", ld.divider.layout, ld.divider.left, fmt_bounds(ld.bounds))
+        }).collect::<Vec<_>>().join(" ");
+        let columns = self.img_edit.columns.iter().flat_map(|c| {
+            c.boxes.iter().enumerate().map(|(i, raw)| {
+                let ry = c.rel_ys.get(i).copied().unwrap_or(px(0.0));
+                let bounds = live_image_bounds(c.block, ry, *raw, &self.list, self.style.dpr);
+                format!("{}.{}@{}", c.block, i, fmt_bounds(bounds))
+            })
+        }).collect::<Vec<_>>().join(" ");
+        let marker = self.img_edit.moving.as_ref().and_then(|d| d.marker)
+            .map_or_else(|| "none".into(), |m| fmt_bounds(m.line));
+        format!("dividers=[{dividers}] columns=[{columns}] marker={marker}")
+    }
+}
+
+fn live_image_bounds_inner(
+    block: usize,
+    rel_y: Pixels,
+    orig: Bounds<Pixels>,
+    list: &ListState,
+    sf: f32,
+    track: bool,
+) -> Bounds<Pixels> {
+    let span = if track {
+        list.item_span_snapped(block, sf)
+    } else {
+        list.item_span_snapped_untracked(block, sf)
+    };
+    if let Some((block_y, _)) = span {
+        Bounds::new(point(orig.left(), block_y + rel_y), orig.size)
+    } else {
+        orig
+    }
+}
+
+fn live_image_bounds(
+    block: usize,
+    rel_y: Pixels,
+    orig: Bounds<Pixels>,
+    list: &ListState,
+    sf: f32,
+) -> Bounds<Pixels> {
+    live_image_bounds_inner(block, rel_y, orig, list, sf, true)
+}
+
+fn live_image_bounds_untracked(
+    block: usize,
+    rel_y: Pixels,
+    orig: Bounds<Pixels>,
+    list: &ListState,
+    sf: f32,
+) -> Bounds<Pixels> {
+    live_image_bounds_inner(block, rel_y, orig, list, sf, false)
+}
+
+fn live_shown(mut s: ShownImage, list: &ListState, sf: f32) -> ShownImage {
+    s.bounds = live_image_bounds(s.block, s.rel_y, s.bounds, list, sf);
+    s.caption_bounds = s
+        .caption_bounds
+        .map(|cb| live_image_bounds(s.block, s.caption_rel_y, cb, list, sf));
+    s
+}
+
+fn live_shown_untracked(mut s: ShownImage, list: &ListState, sf: f32) -> ShownImage {
+    s.bounds = live_image_bounds_untracked(s.block, s.rel_y, s.bounds, list, sf);
+    s.caption_bounds = s
+        .caption_bounds
+        .map(|cb| live_image_bounds_untracked(s.block, s.caption_rel_y, cb, list, sf));
+    s
+}
+
+fn live_divider(mut d: ShownDivider, list: &ListState, sf: f32) -> ShownDivider {
+    d.bounds = live_image_bounds(d.divider.block(), d.rel_y, d.bounds, list, sf);
+    d
+}
+
+fn merge_preserved_shown(
+    prev: Vec<ShownImage>,
+    fresh: Vec<ShownImage>,
+    replaced_lines: &HashSet<ImageLine>,
+    doc: &marklore_core::Document,
+) -> Vec<ShownImage> {
+    let mut out = fresh;
+    for s in prev {
+        let line = s.place().line;
+        if replaced_lines.contains(&line) {
+            continue;
+        }
+        if imglayout::document_line(doc, line).is_some_and(|l| s.index < l.images.len()) {
+            out.push(s);
+        }
+    }
+    out.retain(|s| imglayout::document_line(doc, s.place().line).is_some_and(|l| s.index < l.images.len()));
+    out
+}
+
+fn near_image_side(pos: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<bool> {
+    if !bounds.contains(&pos) {
+        return None;
+    }
+    let threshold = (f32::from(bounds.size.width) * 0.2).clamp(24.0, 64.0);
+    if pos.x - bounds.left() < px(threshold) {
+        Some(false)
+    } else if bounds.right() - pos.x < px(threshold) {
+        Some(true)
+    } else {
+        None
+    }
+}
+fn fmt_bounds(b: Bounds<Pixels>) -> String {
+    format!("{:.0},{:.0},{:.0}x{:.0}", f32::from(b.left()), f32::from(b.top()), f32::from(b.size.width), f32::from(b.size.height))
+}
+
+/// How a block's text selection covers its images (`TextBlock` paint).
+pub(crate) struct ImageSel<'a> {
+    pub whole_note: bool,
+    pub selected: Option<&'a std::ops::Range<usize>>,
+    pub same_block_sel: bool,
+    pub has_img_frame: bool,
+}
+
+/// Selection feedback on the images of one block, as Electron: an image
+/// selected alone is picked (outline + tint, or tint under the resize frame),
+/// one inside a wider range is covered with the selection colour.
+pub(crate) fn paint_image_selection(
+    boxes: &[(std::ops::Range<usize>, Bounds<Pixels>)],
+    sel: ImageSel,
+    selection: gpui::Hsla,
+    window: &mut Window,
+) {
+    let accent = crate::theme::palette().accent;
+    let tint = gpui::Hsla { a: 0.12, ..accent };
+    for (range, b) in boxes {
+        let covered = sel.whole_note || sel.selected.is_some_and(|r| r.start < range.end && r.end > range.start);
+        if !covered {
+            continue;
+        }
+        let sole = !sel.whole_note && sel.same_block_sel && sel.selected == Some(range);
+        if sole && !sel.has_img_frame {
+            crate::quoteedit::paint_atom_sel_quad(*b, crate::quoteedit::AtomSelVisual::Picked, accent, tint, window);
+        } else {
+            window.paint_quad(gpui::fill(*b, if sole { tint } else { selection }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_preserved_shown_keeps_unpainted_blocks_and_replaces_painted_lines() {
+        let doc = marklore_core::Document::open("![a](a.png)\n\n![b](b.png)\n");
+        let prev = vec![
+            ShownImage {
+                block: 0,
+                inside: None,
+                index: 0,
+                bounds: Bounds::new(point(px(10.0), px(20.0)), size(px(100.0), px(80.0))),
+                caption_bounds: None,
+                rel_y: px(4.0),
+                caption_rel_y: px(0.0),
+                room: px(600.0),
+                row: false,
+            },
+            ShownImage {
+                block: 1,
+                inside: None,
+                index: 0,
+                bounds: Bounds::new(point(px(10.0), px(120.0)), size(px(100.0), px(80.0))),
+                caption_bounds: None,
+                rel_y: px(6.0),
+                caption_rel_y: px(0.0),
+                room: px(600.0),
+                row: false,
+            },
+        ];
+        let mut replaced = HashSet::new();
+        replaced.insert(ImageLine { block: 0, inside: None });
+        let fresh = vec![ShownImage {
+            block: 0,
+            inside: None,
+            index: 0,
+            bounds: Bounds::new(point(px(10.0), px(30.0)), size(px(100.0), px(80.0))),
+            caption_bounds: None,
+            rel_y: px(5.0),
+            caption_rel_y: px(0.0),
+            room: px(600.0),
+            row: false,
+        }];
+        let mut merged = merge_preserved_shown(prev, fresh, &replaced, &doc);
+        merged.sort_unstable_by_key(|s| s.block);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].rel_y, px(5.0));
+        assert_eq!(merged[1].rel_y, px(6.0));
+    }
+}

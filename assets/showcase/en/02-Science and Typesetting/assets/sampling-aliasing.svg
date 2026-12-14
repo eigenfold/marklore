@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 240" width="640" height="240">
+  <rect width="640" height="240" rx="8" fill="#f5f4f0" stroke="#dcded6" stroke-width="1"/>
+  <rect x="20" y="16" width="290" height="208" rx="6" fill="#fffefa" stroke="#dcded6" stroke-width="1"/>
+  <rect x="330" y="16" width="290" height="208" rx="6" fill="#fffefa" stroke="#dcded6" stroke-width="1"/>
+
+  <text x="165" y="34" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="12" font-weight="600" fill="#246d5d">Theorem met  fs &gt; 2B (no overlap)</text>
+  <line x1="36" y1="184" x2="294" y2="184" stroke="#68716e" stroke-width="1.2"/>
+  <line x1="165" y1="54" x2="165" y2="184" stroke="#dcded6" stroke-width="1" stroke-dasharray="3 3"/>
+  <!-- Baseband triangle centered 165, width +-32 -->
+  <polygon points="133,184 165,84 197,184" fill="#246d5d" fill-opacity="0.20" stroke="#246d5d" stroke-width="2"/>
+  <!-- Left copy at 75 -->
+  <polygon points="43,184 75,84 107,184" fill="#286ba0" fill-opacity="0.14" stroke="#286ba0" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <!-- Right copy at 255 -->
+  <polygon points="223,184 255,84 287,184" fill="#286ba0" fill-opacity="0.14" stroke="#286ba0" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <text x="75" y="202" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="10.5" fill="#68716e">-fs</text>
+  <text x="165" y="202" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="10.5" fill="#242424">0</text>
+  <text x="255" y="202" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="10.5" fill="#68716e">+fs</text>
+  <text x="255" y="74" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="10" fill="#286ba0">Periodic copies</text>
+
+  <text x="475" y="34" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="12" font-weight="600" fill="#b23c36">Undersampled  fs &lt; 2B (folds back)</text>
+  <line x1="346" y1="184" x2="604" y2="184" stroke="#68716e" stroke-width="1.2"/>
+  <line x1="475" y1="54" x2="475" y2="184" stroke="#dcded6" stroke-width="1" stroke-dasharray="3 3"/>
+  <!-- Overlapping baseband & copies -->
+  <polygon points="431,184 475,84 519,184" fill="#246d5d" fill-opacity="0.18" stroke="#246d5d" stroke-width="2"/>
+  <polygon points="367,184 411,84 455,184" fill="#286ba0" fill-opacity="0.12" stroke="#286ba0" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <polygon points="495,184 539,84 583,184" fill="#286ba0" fill-opacity="0.12" stroke="#286ba0" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <!-- Aliasing overlap highlight triangles -->
+  <polygon points="431,184 443,157 455,184" fill="#b23c36" fill-opacity="0.45"/>
+  <polygon points="495,184 507,157 519,184" fill="#b23c36" fill-opacity="0.45"/>
+  <text x="411" y="202" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="10.5" fill="#68716e">-fs</text>
+  <text x="475" y="202" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="10.5" fill="#242424">0</text>
+  <text x="539" y="202" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="10.5" fill="#68716e">+fs</text>
+  <text x="507" y="144" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="10" font-weight="600" fill="#b23c36">Aliasing</text>
+</svg>

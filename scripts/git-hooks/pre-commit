@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Gate pre-commit and pre-merge-commit hook: runs the shared commit-guard kit, then staged arch-check.
+set -euo pipefail
+
+if [[ -n "${GIT_DIR:-}" ]]; then cd "$(git rev-parse --show-toplevel)"; else cd "$(dirname "${BASH_SOURCE[0]}")/../.."; fi
+
+kit="$(git config --get guard.kit 2>/dev/null || true)"
+kit="${kit//$'\r'/}"
+if [[ -n "$kit" ]] && command -v cygpath >/dev/null 2>&1; then
+  kit="$(cygpath -u "$kit" 2>/dev/null || printf '%s' "$kit")"
+fi
+if [[ -z "$kit" || ! -f "$kit" ]]; then
+  echo "ERROR pre-commit: guard.kit is unset or missing ($kit); set git config guard.kit <path>/commit-guard.sh" >&2
+  exit 1
+fi
+
+bash "$kit" --banned-key marklore.bannedPattern --baseline 'scripts/*-baseline.txt'
+
+snap="$(mktemp -d)"
+trap 'rm -rf "$snap"' EXIT
+snap_git="$snap"
+if command -v cygpath >/dev/null 2>&1; then snap_git="$(cygpath -m "$snap")"; fi
+if ! git checkout-index -a -f --prefix="$snap_git/"; then
+  echo "ERROR pre-commit: could not materialize staged snapshot" >&2
+  exit 1
+fi
+if [[ ! -f "$snap/scripts/arch-check.sh" ]]; then
+  echo "ERROR pre-commit: scripts/arch-check.sh missing from staged snapshot" >&2
+  exit 1
+fi
+bash "$snap/scripts/arch-check.sh"

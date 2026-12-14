@@ -1,0 +1,768 @@
+//! Writing a block of the tree as Markdown. Used only for blocks that were
+//! edited or are new (ARCHITECTURE.md L2); untouched blocks keep their own bytes.
+
+use crate::model::{Block, HtmlMark, Inline, LinkRef, ListItem, Marks};
+use crate::read::parse_blocks;
+use crate::refdefs::normalize_label;
+
+/// Characters that would read as markup inside running text.
+const SPECIAL: &[char] = &['\\', '*', '_', '`', '$', '[', ']', '<', '~'];
+
+fn escape(text: &str, escaping: bool) -> String {
+    if !escaping {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if SPECIAL.contains(&c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// True when `rest` (starting with `&`) would be decoded by CommonMark as
+/// an HTML named or numeric character reference on re-read.
+fn starts_with_md_entity(rest: &str) -> bool {
+    let Some(semi) = rest.as_bytes().iter().take(34).position(|&b| b == b';') else {
+        return false;
+    };
+    let body = &rest[1..semi];
+    let syntax_ok = if let Some(num) = body.strip_prefix('#') {
+        if let Some(hex) = num.strip_prefix(['x', 'X']) {
+            !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
+        }
+    } else {
+        !body.is_empty() && body.bytes().all(|b| b.is_ascii_alphanumeric())
+    };
+    if !syntax_ok {
+        return false;
+    }
+    let candidate = &rest[..=semi];
+    let mut text = String::new();
+    for event in pulldown_cmark::Parser::new(candidate) {
+        if let pulldown_cmark::Event::Text(t) = event {
+            text.push_str(&t);
+        }
+    }
+    text != candidate
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WriteMark {
+    Link { dest: String, title: String, ref_close: Option<String> },
+    Strong,
+    Em,
+    Strike,
+    Html(HtmlMark),
+}
+
+impl WriteMark {
+    fn rank(&self) -> u8 {
+        match self {
+            WriteMark::Link { .. } => 0,
+            WriteMark::Strong => 1,
+            WriteMark::Em => 2,
+            WriteMark::Strike => 3,
+            WriteMark::Html(_) => 4,
+        }
+    }
+
+    fn is_html(&self) -> bool {
+        matches!(self, WriteMark::Html(_))
+    }
+
+    fn expels(&self) -> bool {
+        matches!(self, WriteMark::Strong | WriteMark::Em | WriteMark::Strike)
+    }
+
+    fn open_str(&self) -> &str {
+        match self {
+            WriteMark::Link { .. } => "[",
+            WriteMark::Strong => "**",
+            WriteMark::Em => "*",
+            WriteMark::Strike => "~~",
+            WriteMark::Html(h) => &h.open,
+        }
+    }
+
+    fn close_str(&self) -> String {
+        match self {
+            WriteMark::Link { dest, title, ref_close } => {
+                if let Some(close) = ref_close {
+                    return close.clone();
+                }
+                let mut out = String::from("](");
+                if dest.is_empty() || dest.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '(' | ')')) {
+                    out.push('<');
+                    for (i, c) in dest.char_indices() {
+                        match c {
+                            '\n' | '\r' => out.push(' '),
+                            '<' | '>' | '\\' => {
+                                out.push('\\');
+                                out.push(c);
+                            }
+                            '&' if starts_with_md_entity(&dest[i..]) => out.push_str("&amp;"),
+                            _ => out.push(c),
+                        }
+                    }
+                    out.push('>');
+                } else {
+                    for (i, c) in dest.char_indices() {
+                        match c {
+                            '\\' => out.push_str("\\\\"),
+                            '&' if starts_with_md_entity(&dest[i..]) => out.push_str("&amp;"),
+                            _ => out.push(c),
+                        }
+                    }
+                }
+                if !title.is_empty() {
+                    out.push_str(" \"");
+                    for (i, c) in title.char_indices() {
+                        match c {
+                            '\\' => out.push_str("\\\\"),
+                            '"' => out.push_str("\\\""),
+                            '&' if starts_with_md_entity(&title[i..]) => out.push_str("&amp;"),
+                            _ => out.push(c),
+                        }
+                    }
+                    out.push('"');
+                }
+                out.push(')');
+                out
+            }
+            WriteMark::Strong => "**".to_string(),
+            WriteMark::Em => "*".to_string(),
+            WriteMark::Strike => "~~".to_string(),
+            WriteMark::Html(h) => h.close.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum LeafKind<'a> {
+    Text { text: &'a str, src: bool },
+    Code(&'a str),
+    Math(&'a str, crate::model::MathDelim),
+    Raw(&'a str),
+    SoftBreak,
+    HardBreak,
+}
+
+struct FlatLeaf<'a> {
+    kind: LeafKind<'a>,
+    marks: Vec<WriteMark>,
+}
+
+fn flatten_inlines<'a>(
+    inlines: &'a [Inline],
+    enclosing: &[WriteMark],
+    out: &mut Vec<FlatLeaf<'a>>,
+) {
+    let push_fmt = |marks: Marks, base: &[WriteMark]| -> Vec<WriteMark> {
+        let mut m = base.to_vec();
+        if !marks.src {
+            let mut fmt_pos = m
+                .iter()
+                .position(|x| x.is_html())
+                .unwrap_or(m.len());
+            for (has, kind) in [
+                (marks.strong, WriteMark::Strong),
+                (marks.em, WriteMark::Em),
+                (marks.strike, WriteMark::Strike),
+            ] {
+                if has && !m.contains(&kind) {
+                    m.insert(fmt_pos, kind);
+                    fmt_pos += 1;
+                }
+            }
+        }
+        m
+    };
+    for item in inlines {
+        match item {
+            Inline::Text { text, marks } => {
+                out.push(FlatLeaf {
+                    kind: LeafKind::Text { text, src: marks.src },
+                    marks: push_fmt(*marks, enclosing),
+                });
+            }
+            Inline::Code { text, marks } => {
+                out.push(FlatLeaf {
+                    kind: LeafKind::Code(text),
+                    marks: push_fmt(*marks, enclosing),
+                });
+            }
+            Inline::Math { tex, delim } => {
+                out.push(FlatLeaf { kind: LeafKind::Math(tex, *delim), marks: enclosing.to_vec() });
+            }
+            Inline::Raw { source } => {
+                out.push(FlatLeaf { kind: LeafKind::Raw(source), marks: enclosing.to_vec() });
+            }
+            Inline::SoftBreak => {
+                out.push(FlatLeaf { kind: LeafKind::SoftBreak, marks: enclosing.to_vec() });
+            }
+            Inline::HardBreak => {
+                out.push(FlatLeaf { kind: LeafKind::HardBreak, marks: enclosing.to_vec() });
+            }
+            Inline::Link { dest, title, ref_label, children } => {
+                let ref_close = ref_label.as_ref().map(|lr| match lr {
+                    LinkRef::Full(label) => format!("][{label}]"),
+                    LinkRef::Collapsed(label) => {
+                        let inner = write_inlines(children, false);
+                        if normalize_label(&inner) == normalize_label(label) {
+                            "][]".to_string()
+                        } else {
+                            format!("][{label}]")
+                        }
+                    }
+                    LinkRef::Shortcut(label) => {
+                        let inner = write_inlines(children, false);
+                        if normalize_label(&inner) == normalize_label(label) {
+                            "]".to_string()
+                        } else {
+                            format!("][{label}]")
+                        }
+                    }
+                });
+                let mut next = enclosing.to_vec();
+                let link_mark = WriteMark::Link {
+                    dest: dest.clone(),
+                    title: title.clone(),
+                    ref_close,
+                };
+                let insert_at = next.iter().position(|x| x.is_html()).unwrap_or(next.len());
+                next.insert(insert_at, link_mark);
+                flatten_inlines(children, &next, out);
+            }
+            Inline::Html { mark, children } => {
+                let mut next = enclosing.to_vec();
+                let html_mark = WriteMark::Html(mark.clone());
+                if !next.contains(&html_mark) {
+                    next.push(html_mark);
+                }
+                flatten_inlines(children, &next, out);
+            }
+        }
+    }
+}
+
+/// Computes outermost-first mark order for each inline leaf, matching
+/// Electron's `src/rich/inline-writer.js::markOrders`.
+fn mark_orders(leaves: &[FlatLeaf<'_>]) -> Vec<Vec<WriteMark>> {
+    let mut lists: Vec<Vec<WriteMark>> = Vec::with_capacity(leaves.len());
+    for (index, leaf) in leaves.iter().enumerate() {
+        let mut marks = leaf.marks.clone();
+        if matches!(leaf.kind, LeafKind::HardBreak) {
+            marks.retain(|m| {
+                let Some(next) = leaves.get(index + 1) else { return false };
+                next.marks.contains(m)
+                    && match next.kind {
+                        LeafKind::Text { text, .. } => text.chars().any(|c| !c.is_whitespace()),
+                        _ => true,
+                    }
+            });
+        }
+        lists.push(marks);
+    }
+
+    let run_of = |index: usize, mark: &WriteMark| -> (usize, usize) {
+        let mut from = index;
+        let mut to = index;
+        while from > 0 && lists[from - 1].contains(mark) {
+            from -= 1;
+        }
+        while to + 1 < lists.len() && lists[to + 1].contains(mark) {
+            to += 1;
+        }
+        (from, to)
+    };
+
+    let mut orders = Vec::with_capacity(lists.len());
+    let mut before: Vec<WriteMark> = Vec::new();
+    for (index, marks) in lists.iter().enumerate() {
+        let mut info: Vec<(&WriteMark, usize, (usize, usize), Option<usize>)> = marks
+            .iter()
+            .enumerate()
+            .map(|(orig_rank, m)| (m, orig_rank, run_of(index, m), before.iter().position(|b| b == m)))
+            .collect();
+        info.sort_by(|a, b| {
+            let ((af, at), (bf, bt)) = (a.2, b.2);
+            if (af, at) != (bf, bt) {
+                if af <= bf && at >= bt {
+                    return std::cmp::Ordering::Less;
+                }
+                if bf <= af && bt >= at {
+                    return std::cmp::Ordering::Greater;
+                }
+                if a.0.is_html() != b.0.is_html() {
+                    return if a.0.is_html() {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Less
+                    };
+                }
+                return a.0.rank().cmp(&b.0.rank()).then_with(|| bt.cmp(&at));
+            }
+            match (a.3, b.3) {
+                (Some(wa), Some(wb)) => wa.cmp(&wb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.1.cmp(&b.1),
+            }
+        });
+        before = info.into_iter().map(|(m, _, _, _)| m.clone()).collect();
+        orders.push(before.clone());
+    }
+    orders
+}
+
+fn shared_prefix_len(a: &[WriteMark], b: &[WriteMark]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn code_span(text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') { " " } else { "" };
+    format!("{fence}{pad}{text}{pad}{fence}")
+}
+
+/// Escapes Markdown block markers at the start of a paragraph line (already
+/// passed through `escape()`).
+fn escape_line_start(s: &str) -> String {
+    let spaces = s.bytes().take_while(|&b| b == b' ').count();
+    if s.starts_with('\t') {
+        return format!("&#9;{}", &s[1..]);
+    }
+    if spaces >= 4 {
+        return format!("&#32;{}", &s[1..]);
+    }
+    if s.as_bytes().get(spaces) == Some(&b'\t') {
+        return format!("{}&#9;{}", &s[..spaces], &s[spaces + 1..]);
+    }
+    let rest = &s[spaces..];
+    if rest.starts_with(['-', '>', '=']) {
+        return format!("{}\\{rest}", &s[..spaces]);
+    }
+    if rest.starts_with('+') && rest.as_bytes().get(1).is_none_or(|b| matches!(b, b' ' | b'\t')) {
+        return format!("{}\\{rest}", &s[..spaces]);
+    }
+    let hashes = rest.bytes().take(7).take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && rest.as_bytes().get(hashes).is_none_or(|b| matches!(b, b' ' | b'\t')) {
+        return format!("{}\\{rest}", &s[..spaces]);
+    }
+    let digits = rest.bytes().take(10).take_while(|b| b.is_ascii_digit()).count();
+    if (1..=9).contains(&digits)
+        && matches!(rest.as_bytes().get(digits), Some(b'.' | b')'))
+        && rest.as_bytes().get(digits + 1).is_none_or(|b| matches!(b, b' ' | b'\t'))
+    {
+        return format!("{}{}\\{}", &s[..spaces], &rest[..digits], &rest[digits..]);
+    }
+    s.to_string()
+}
+
+pub fn write_inlines(inlines: &[Inline], escaping: bool) -> String {
+    write_inlines_in(inlines, escaping, false, false)
+}
+
+pub(crate) fn write_paragraph_inlines(inlines: &[Inline], escaping: bool) -> String {
+    write_inlines_in(inlines, escaping, false, true)
+}
+
+/// A table cell's inline content as Electron's `cellText` writes it: a pipe
+/// in its text or code escaped (`escapePipes`), line breaks as spaces.
+pub fn write_cell(inlines: &[Inline], escaping: bool) -> String {
+    write_inlines_in(inlines, escaping, true, false).replace('\n', " ")
+}
+
+/// Electron's `escapePipes`: a pipe gets a backslash unless an odd number
+/// of them is already before it.
+pub fn escape_pipes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut slashes = 0usize;
+    for c in text.chars() {
+        if c == '|' && slashes % 2 == 0 {
+            out.push('\\');
+        }
+        slashes = if c == '\\' { slashes + 1 } else { 0 };
+        out.push(c);
+    }
+    out
+}
+
+fn write_inlines_in(inlines: &[Inline], escaping: bool, cell: bool, line_start: bool) -> String {
+    let pipes = |s: String| if cell { escape_pipes(&s) } else { s };
+    let push_pipes = |out: &mut String, s: &str| {
+        if cell && s.contains('|') {
+            out.push_str(&escape_pipes(s));
+        } else {
+            out.push_str(s);
+        }
+    };
+    let mut leaves = Vec::new();
+    flatten_inlines(inlines, &[], &mut leaves);
+    let orders = mark_orders(&leaves);
+    let mut active: Vec<WriteMark> = Vec::new();
+    let mut trailing = String::new();
+    let mut out = String::new();
+    let mut at_line_start = line_start;
+
+    for index in 0..=leaves.len() {
+        let marks: &[WriteMark] = if index < leaves.len() { &orders[index] } else { &[] };
+        let keep = shared_prefix_len(marks, &active);
+        let mut leading = std::mem::take(&mut trailing);
+        let mut gone = false;
+        let mut text_slice = "";
+        let mut text_src = false;
+
+        if let Some(FlatLeaf { kind: LeafKind::Text { text, src }, .. }) = leaves.get(index) {
+            text_slice = text;
+            text_src = *src;
+            if !text_src && marks[keep..].iter().any(WriteMark::expels) {
+                let rest = text_slice.trim_start();
+                let lead_len = text_slice.len() - rest.len();
+                if lead_len > 0 {
+                    leading.push_str(&text_slice[..lead_len]);
+                    text_slice = rest;
+                    if text_slice.is_empty() {
+                        gone = true;
+                    }
+                }
+            }
+            if !gone && !text_src {
+                let next_marks: &[WriteMark] = if index + 1 < leaves.len() { &orders[index + 1] } else { &[] };
+                let stays = shared_prefix_len(marks, next_marks);
+                if marks[stays..].iter().any(WriteMark::expels) {
+                    let rest = text_slice.trim_end();
+                    let trail_len = text_slice.len() - rest.len();
+                    if trail_len > 0 {
+                        trailing = text_slice[rest.len()..].to_string();
+                        text_slice = rest;
+                        if text_slice.is_empty() {
+                            gone = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        while active.len() > keep {
+            let close = active.pop().unwrap().close_str();
+            if !close.is_empty() {
+                at_line_start = false;
+            }
+            push_pipes(&mut out, &close);
+        }
+        if !leading.is_empty() {
+            let mut s = escape(&leading, escaping);
+            if escaping && at_line_start && (s.starts_with("    ") || s.starts_with('\t')) {
+                s = escape_line_start(&s);
+            }
+            out.push_str(&pipes(s));
+            at_line_start = false;
+        }
+        if gone || index == leaves.len() {
+            continue;
+        }
+        while active.len() < marks.len() {
+            let add = marks[active.len()].clone();
+            if !add.open_str().is_empty() {
+                at_line_start = false;
+            }
+            push_pipes(&mut out, add.open_str());
+            active.push(add);
+        }
+        match leaves[index].kind {
+            // An open formula's source is written as it is, its pipes in a
+            // cell too (`math_src` is written raw, past `cellText`'s escaping).
+            LeafKind::Text { .. } if text_src => {
+                out.push_str(text_slice);
+                at_line_start = false;
+            }
+            LeafKind::Text { .. } => {
+                let mut s = escape(text_slice, escaping);
+                if escaping && at_line_start {
+                    s = escape_line_start(&s);
+                }
+                out.push_str(&pipes(s));
+                at_line_start = false;
+            }
+            LeafKind::Code(text) => {
+                out.push_str(&code_span(&pipes(text.to_string())));
+                at_line_start = false;
+            }
+            LeafKind::Math(tex, delim) => {
+                out.push_str(&delim.wrap(tex));
+                at_line_start = false;
+            }
+            LeafKind::Raw(source) => {
+                push_pipes(&mut out, source);
+                at_line_start = false;
+            }
+            LeafKind::SoftBreak => {
+                out.push('\n');
+                at_line_start = line_start;
+            }
+            // Breaks with nothing but breaks after them write nothing
+            // (ProseMirror `hard_break`): `a\` at a block's end reads back
+            // as a literal backslash.
+            LeafKind::HardBreak if leaves[index + 1..].iter().all(|l| matches!(l.kind, LeafKind::HardBreak)) => {}
+            LeafKind::HardBreak => {
+                out.push_str("\\\n");
+                at_line_start = line_start;
+            }
+        }
+    }
+    out
+}
+
+/// Every line after the first indented (blank lines stay blank).
+fn indent_rest(text: &str, indent: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (k, line) in text.split('\n').enumerate() {
+        if k > 0 {
+            out.push('\n');
+            if !line.strip_suffix('\r').unwrap_or(line).is_empty() {
+                out.push_str(indent);
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn write_item(item: &ListItem, marker: &str, tight: bool, escaping: bool) -> String {
+    let mut body = String::new();
+    if let Some(done) = item.task {
+        body.push_str(if done { "[x]" } else { "[ ]" });
+        if !item.task_gap_removed {
+            body.push(' ');
+        }
+    }
+    for (k, b) in item.blocks.iter().enumerate() {
+        // Blocks of one item: a list right under the text in a tight list,
+        // anything else after a blank line (a second paragraph on the next
+        // line would read as the same paragraph), as the Electron editor.
+        if k > 0 {
+            body.push_str(if tight && matches!(b, Block::List { .. }) { "\n" } else { "\n\n" });
+        }
+        body.push_str(&write_with(b, escaping));
+    }
+    format!("{marker}{}", indent_rest(&body, &" ".repeat(marker.len())))
+}
+
+/// One block as Markdown, unindented.
+pub fn write_with(block: &Block, escaping: bool) -> String {
+    match block {
+        Block::Paragraph(inlines) => write_paragraph_inlines(inlines, escaping),
+        Block::Heading { level, content } => {
+            format!("{} {}", "#".repeat(*level as usize), write_inlines(content, escaping))
+        }
+        Block::List { start, marker, tight, items } => {
+            let sep = if *tight { "\n" } else { "\n\n" };
+            let mut out = String::new();
+            // Numbers right-aligned to the widest, as the Electron editor.
+            let width = start.map(|n| (n + items.len().max(1) as u64 - 1).to_string().len()).unwrap_or(0);
+            for (k, item) in items.iter().enumerate() {
+                let marker = match start {
+                    Some(n) => format!("{:>width$}{marker} ", n + k as u64),
+                    None => format!("{marker} "),
+                };
+                if k > 0 {
+                    out.push_str(sep);
+                }
+                out.push_str(&write_item(item, &marker, *tight, escaping));
+            }
+            out
+        }
+        Block::MathDisplay { tex } => format!("$$\n{tex}\n$$"),
+        Block::Quote(children) => crate::quote::serialize_quote(children, escaping),
+        Block::Details { fold, children } => crate::details::serialize(fold, children, escaping),
+        Block::Columns(cols) => crate::columns::serialize_columns(cols, escaping),
+        Block::Raw { source, kind: crate::model::RawKind::Code } => {
+            crate::strip_eol(source).to_string()
+        }
+        Block::Raw { source, kind: crate::model::RawKind::Quote } => {
+            source.split('\0').next().unwrap_or(source).to_string()
+        }
+        Block::Raw { source, .. } => source.clone(),
+    }
+}
+
+/// Whether `text` reads back as exactly `block`.
+pub fn reads_as(text: &str, block: &Block) -> bool {
+    let back = parse_blocks(text);
+    back.len() == 1 && &back[0] == block
+}
+
+/// A block written unescaped when that reads back as it, else escaped
+/// (Electron's `checked`). `None` when neither reads back.
+pub fn checked(block: &Block) -> Option<String> {
+    let plain = write_with(block, false);
+    if reads_as(&plain, block) {
+        return Some(plain);
+    }
+    let escaped = write_with(block, true);
+    reads_as(&escaped, block).then_some(escaped)
+}
+
+/// A new or rewritten block as Markdown.
+pub fn write_block(block: &Block) -> String {
+    if let Block::Quote(children) = block {
+        return crate::quote::write_quote(children);
+    }
+    checked(block).unwrap_or_else(|| write_with(block, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Document;
+    use crate::edit::{Caret, TextPath};
+
+    #[test]
+    fn paste_plain_block_marker_lines_escape_and_reopen_as_paragraphs() {
+        for line in ["- 2", "+ x", "# h", "## h2", "> q", "1. x", "1) x", "---", "    indented", "\ttabbed", "==="] {
+            let mut doc = Document::open("a\n\nb\n");
+            doc.paste_plain(&Caret { path: TextPath::top(0), at: 1 }, &format!("1\n\n{line}"));
+            let saved = doc.save();
+            let reopened = Document::open(&saved);
+            assert!(
+                matches!(reopened.blocks.get(1).map(|e| &e.block), Some(Block::Paragraph(_))),
+                "line={line:?} saved={saved:?} reopened={:?}",
+                reopened.blocks
+            );
+            assert_eq!(reopened.flat(&TextPath::top(1)).unwrap().text, line, "saved={saved:?}");
+        }
+        // Soft-break line starting with `===` or `---` does not become a setext heading.
+        for underline in ["===", "---"] {
+            let p = Block::Paragraph(vec![
+                Inline::Text { text: "foo".into(), marks: Default::default() },
+                Inline::SoftBreak,
+                Inline::Text { text: underline.into(), marks: Default::default() },
+            ]);
+            let saved = write_block(&p);
+            assert!(reads_as(&saved, &p), "underline={underline:?} saved={saved:?}");
+        }
+        // Headings do not escape `- ` after `# `.
+        let h = Block::Heading {
+            level: 2,
+            content: vec![Inline::Text { text: "- item".into(), marks: Default::default() }],
+        };
+        assert_eq!(write_block(&h), "## - item");
+    }
+
+    #[test]
+    fn link_dest_and_title_escape_entity_ampersands_and_keep_plain_ampersands() {
+        let mk_link = |label: &str, dest: &str, title: &str| {
+            Inline::Link {
+                dest: dest.into(),
+                title: title.into(),
+                ref_label: None,
+                children: vec![Inline::Text { text: label.into(), marks: Default::default() }],
+            }
+        };
+
+        // Plain `&` and non-entity `&foo;` stay byte-for-byte unchanged.
+        let plain = Block::Paragraph(vec![
+            mk_link("Plain", "docs/a&b.md", "a&b"),
+            Inline::Text { text: " ".into(), marks: Default::default() },
+            mk_link("Query", "https://example.com/?a=1&b=2&notanentity;=3", "R&D"),
+        ]);
+        assert_eq!(
+            write_block(&plain),
+            "[Plain](docs/a&b.md \"a&b\") [Query](https://example.com/?a=1&b=2&notanentity;=3 \"R&D\")"
+        );
+
+        // Inline links with entity-like `&` in bare dest, angle-bracket dest, and title round-trip.
+        for (dest, title, expected) in [
+            (
+                "docs/x&copy;.md",
+                "T &copy;",
+                "[Draft](docs/x&amp;copy;.md \"T &amp;copy;\")",
+            ),
+            (
+                "docs/x&amp;copy;.md",
+                "T &amp;copy;",
+                "[Draft](docs/x&amp;amp;copy;.md \"T &amp;amp;copy;\")",
+            ),
+            (
+                "docs/x&#169;.md",
+                "T &#169;",
+                "[Draft](docs/x&amp;#169;.md \"T &amp;#169;\")",
+            ),
+            (
+                "docs/x&#xA9;.md",
+                "T &#xA9; a&b",
+                "[Draft](docs/x&amp;#xA9;.md \"T &amp;#xA9; a&b\")",
+            ),
+            (
+                "my dir/x&copy; (1)&#169;.md",
+                "Title &copy; & a&b",
+                "[Draft](<my dir/x&amp;copy; (1)&amp;#169;.md> \"Title &amp;copy; & a&b\")",
+            ),
+        ] {
+            let para = Block::Paragraph(vec![mk_link("Draft", dest, title)]);
+            let saved = write_block(&para);
+            assert_eq!(saved, expected);
+            let reopened = Document::open(&format!("{saved}\n"));
+            let Block::Paragraph(inls) = &reopened.blocks[0].block else {
+                panic!("expected paragraph for {saved:?}");
+            };
+            assert!(
+                matches!(
+                    inls.first(),
+                    Some(Inline::Link { dest: d, title: t, ref_label: None, .. })
+                        if d == dest && t == title
+                ),
+                "saved={saved:?} reopened={inls:?}"
+            );
+        }
+
+        // Reference-style links: copy/paste resolves to inline and round-trips without double-decoding.
+        for (def_dest, def_title, want_dest, want_title, want_plain_amp) in [
+            ("<docs/x&amp;copy;.md>", "\"T &amp;copy;\"", "docs/x&copy;.md", "T &copy;", false),
+            ("<docs/x&amp;amp;copy;.md>", "\"T &amp;amp;copy;\"", "docs/x&amp;copy;.md", "T &amp;copy;", false),
+            ("<docs/x&amp;#169;.md>", "\"T &amp;#169;\"", "docs/x&#169;.md", "T &#169;", false),
+            ("docs/a&b.md", "\"a&b\"", "docs/a&b.md", "a&b", true),
+        ] {
+            let src_md = format!("See [Draft][d].\n\n[d]: {def_dest} {def_title}\n");
+            let src_doc = Document::open(&src_md);
+            let start = src_doc.flat(&TextPath::top(0)).unwrap().text.find("Draft").unwrap();
+            let clip = src_doc.copy_markdown(
+                &Caret { path: TextPath::top(0), at: start },
+                &Caret { path: TextPath::top(0), at: start + "Draft".len() },
+            );
+            if want_plain_amp {
+                assert_eq!(clip, "[Draft](docs/a&b.md \"a&b\")");
+            }
+            let mut dst = Document::open("Here .\n");
+            dst.paste(&Caret { path: TextPath::top(0), at: 5 }, &clip);
+            let saved = dst.save();
+            let reopened = Document::open(&saved);
+            let Block::Paragraph(inls) = &reopened.blocks[0].block else {
+                panic!("expected paragraph");
+            };
+            assert!(
+                inls.iter().any(|i| matches!(
+                    i,
+                    Inline::Link { dest, title, ref_label: None, .. }
+                        if dest == want_dest && title == want_title
+                )),
+                "saved={saved:?} inls={inls:?}"
+            );
+        }
+
+        // Reference-style link edited in place keeps its reference syntax and definition untouched.
+        let mut inplace = Document::open("See [Draft][d].\n\n[d]: <docs/x&amp;copy;.md> \"T &amp;copy;\"\n");
+        inplace.insert_text(&Caret { path: TextPath::top(0), at: 0 }, "Now ");
+        assert_eq!(
+            inplace.save(),
+            "Now See [Draft][d].\n\n[d]: <docs/x&amp;copy;.md> \"T &amp;copy;\"\n"
+        );
+    }
+}

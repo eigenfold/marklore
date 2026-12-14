@@ -1,0 +1,164 @@
+shot @SHOT/n00-light.png
+
+# 1. Lists inside quotes: edit, Enter, Tab/Shift+Tab, lift out, ordered, task checkboxes, arrows
+click-after Bullet one
+type !
+key enter
+type Added bullet
+key tab
+key shift-tab
+key enter
+key enter
+type In quote after list.
+save @OUT/n01.md
+
+click-after Ordered two
+key enter
+type Ordered three
+click-task 0
+click-task 1
+save @OUT/n02.md
+
+caret-after Bullet one!
+key down
+state
+key up
+state
+
+# 2. Code block inside quote: click, type, Enter, blank line, Shift+Enter exit, arrows
+caret-after Quote before code.
+wait 700
+click-code 0 let x = 1;
+type  + 2
+key enter
+key enter
+type let y = 3;
+save @OUT/n03.md
+
+wait 200
+shot @SHOT/n03-code-light.png
+key shift-enter
+state
+type After code in quote.
+save @OUT/n04.md
+key home
+key up
+state
+
+# 3. Table inside quote: scroll into view, click cell, type, Tab, Shift+Tab, Enter add row, right-click menu, arrows
+caret-after Quote before math.
+wait 300
+click-cell 0 1 0 apple
+type s
+key tab
+type 5
+key enter
+key enter
+wait 200
+type 30
+key shift-tab
+type orange
+right-click-table 0 2 1
+menu 这一列居中
+right-click-table 0 1 0
+menu 上方插入行
+right-click-table 0 1 0
+menu 删除这一行
+wait 200
+shot @SHOT/n05-table-light.png
+save @OUT/n05.md
+
+caret-after Quote before table.
+key down
+state
+
+# 4. Display math inside quote: scroll into view, click, edit, Enter newline, Escape close, arrows
+caret-after Outer line.
+wait 300
+click-math 0
+key end
+type  + c^2
+key enter
+type x = 1
+wait 200
+shot @SHOT/n06-math-open-light.png
+key escape
+save @OUT/n06.md
+
+caret-after Quote before math.
+key down
+state
+key escape
+
+# 5. Nested quote with list
+caret-after Outer line.
+key down
+wait 700
+click-after Inner bullet
+type  edited
+key enter
+type Inner middle
+key enter
+key enter
+type Inner after list
+save @OUT/n07.md
+
+# 6. Block input rules inside quotes
+caret-after Rule target one
+wait 700
+key enter
+type - 
+type Quote rule bullet
+caret-after Rule target two
+wait 700
+key enter
+type 1. 
+type Quote rule ordered
+caret-after Rule target three
+wait 700
+key enter
+type - 
+type [ ] 
+type Quote rule task
+caret-after Rule target four
+wait 700
+key enter
+type ```rs 
+type let q = 1;
+caret-after Rule target five
+wait 700
+key enter
+type $$ 
+type E = mc^2
+key escape
+save @OUT/n08.md
+
+# 7. Inline marks, bubble, IME, paste, Ctrl+Z undo, find, dark screenshots
+caret-at Quote intro line.
+wait 300
+extend-after Quote intro
+key ctrl-b
+bubble-state
+bubble-click italic
+caret-after Quote intro line.
+compose zhong
+type 中文
+wait 700
+paste  **pasted**
+save @OUT/n09.md
+
+key ctrl-z
+save @OUT/n10.md
+
+find quote
+wait 200
+shot @SHOT/n11-find-light.png
+find-close
+caret-at Quote intro line.
+wait 700
+theme dark
+shot @SHOT/n12-dark.png
+caret-after Inner after list
+wait 700
+shot @SHOT/n13-dark-table-math.png
+theme light

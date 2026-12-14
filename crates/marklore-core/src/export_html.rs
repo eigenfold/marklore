@@ -1,0 +1,1648 @@
+//! HTML block and inline tag sanitization for standalone export (`export.rs`).
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use pulldown_cmark::{Event, LinkType, Parser, Tag};
+
+use super::{
+    ExportContext, ExportError, ExportReadingStyle, LinkAction, escape_html, read_options,
+    render_columns, render_inline_markdown, split_tags_and_text,
+};
+use crate::export_css::EXPORT_CSS;
+use crate::htmlmark::{HIGHLIGHT_COLORS, TEXT_COLORS, parse_css_color};
+use crate::i18n::{t, t_plural, tf};
+use crate::images::{ImageSpec, parse_img_tag, parse_width};
+use crate::properties::{PropIcon, PropKind, format_date, is_technical, kind_icon, known_property, read_properties};
+use crate::rawview::decode_entities;
+
+#[path = "export_html_tokens.rs"]
+mod html_tokens;
+use html_tokens::{HtmlToken, HtmlTokens};
+
+pub(super) const ALLOWED_HTML_TAGS: &[&str] = &[
+    "span", "mark", "u", "ins", "sub", "sup", "small", "kbd", "b", "i", "strong", "em", "s",
+    "del", "font", "code", "br", "wbr", "a", "details", "summary", "div", "p", "table", "thead",
+    "tbody", "tfoot", "tr", "th", "td", "caption", "colgroup", "col", "ul", "ol", "li", "dl",
+    "dt", "dd", "blockquote", "pre", "hr", "h1", "h2", "h3", "h4", "h5", "h6", "section",
+    "article", "aside", "header", "footer", "nav", "main", "figure", "figcaption", "center",
+    "address", "abbr", "cite", "q", "dfn", "var", "samp", "time", "data", "bdi", "bdo", "ruby",
+    "rt", "rp", "rb", "rtc", "big", "tt", "strike", "label",
+];
+
+pub(super) const FORBIDDEN_TAGS: &[&str] = &[
+    "script", "style", "iframe", "form", "button", "textarea", "select", "video", "audio",
+    "object", "embed", "noscript", "head", "meta", "link", "base", "title",
+];
+
+pub(super) fn tag_name_and_rest(trimmed: &str) -> Option<(bool, String, &str, bool)> {
+    if !trimmed.starts_with('<') || !trimmed.ends_with('>') {
+        return None;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let closing = inner.starts_with('/');
+    let after_slash = inner.strip_prefix('/').unwrap_or(inner).trim_start();
+    let tag_end = after_slash
+        .find(|c: char| c.is_ascii_whitespace() || c == '/')
+        .unwrap_or(after_slash.len());
+    let tag = after_slash[..tag_end].to_ascii_lowercase();
+    if tag.is_empty() {
+        return None;
+    }
+    let self_close = !closing && trimmed.ends_with("/>");
+    let rest = after_slash[tag_end..].trim_end_matches('/').trim();
+    Some((closing, tag, rest, self_close))
+}
+
+pub(super) fn sanitize_checkbox_input(rest: &str) -> Option<String> {
+    let mut is_checkbox = false;
+    let mut is_checked = false;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let n_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = rest[n_start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut val: Option<String> = None;
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let vs = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                val = Some(decode_entities(&rest[vs..i]));
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let vs = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                val = Some(decode_entities(&rest[vs..i]));
+            }
+        }
+        if name == "type" && val.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("checkbox")) {
+            is_checkbox = true;
+        } else if name == "checked" {
+            is_checked = true;
+        }
+    }
+    if !is_checkbox {
+        return None;
+    }
+    let chk = if is_checked { " checked=\"\"" } else { "" };
+    Some(format!(r#"<input type="checkbox" disabled=""{chk}>"#))
+}
+
+pub(super) fn sanitize_inline_html_ctx(raw: &str, ctx: &mut ExportContext<'_>) -> String {
+    sanitize_html_tag(raw, ctx, true)
+}
+
+fn sanitize_html_tag(raw: &str, ctx: &mut ExportContext<'_>, force_open: bool) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+        return String::new();
+    }
+    let Some((closing, tag, rest, self_close)) = tag_name_and_rest(trimmed) else {
+        return escape_html(&decode_entities(raw));
+    };
+    if tag == "input" && !closing {
+        return sanitize_checkbox_input(rest).unwrap_or_default();
+    }
+    if FORBIDDEN_TAGS.contains(&tag.as_str()) || !ALLOWED_HTML_TAGS.contains(&tag.as_str()) {
+        return String::new();
+    }
+    if closing {
+        if tag == "a" && ctx.link_resolver.is_some() && !ctx.raw_link_kept.pop().unwrap_or(true) {
+            return String::new();
+        }
+        return format!("</{tag}>");
+    }
+    let has_link_resolver = ctx.link_resolver.is_some();
+    let (attrs, unwrap_link) = sanitize_tag_attrs_with(
+        &tag,
+        rest,
+        ctx.id_prefix.as_deref(),
+        force_open || !ctx.interactive_folds(),
+        if tag == "a" {
+            match ctx.link_resolver.as_mut() {
+                Some(r) => Some(&mut **r),
+                None => None,
+            }
+        } else {
+            None
+        },
+    );
+    if tag == "a" && has_link_resolver {
+        if unwrap_link {
+            ctx.out_of_set_links += 1;
+            if !self_close {
+                ctx.raw_link_kept.push(false);
+            }
+            return String::new();
+        }
+        if !self_close {
+            ctx.raw_link_kept.push(true);
+        }
+    }
+    let is_void = matches!(tag.as_str(), "br" | "wbr" | "hr" | "col" | "input");
+    if is_void {
+        format!("<{tag}{attrs}>")
+    } else if self_close {
+        format!("<{tag}{attrs}></{tag}>")
+    } else {
+        format!("<{tag}{attrs}>")
+    }
+}
+
+fn sanitize_tag_attrs_with<'r>(
+    tag: &str,
+    attr_str: &str,
+    id_prefix: Option<&str>,
+    force_open: bool,
+    mut link_resolver: Option<&mut (dyn FnMut(&str) -> LinkAction + 'r)>,
+) -> (String, bool) {
+    let mut out = String::new();
+    let mut details_seen_open = false;
+    let mut i = 0;
+    let bytes = attr_str.as_bytes();
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let n_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = attr_str[n_start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut val: Option<String> = None;
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let vs = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                val = Some(decode_entities(&attr_str[vs..i]));
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let vs = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                val = Some(decode_entities(&attr_str[vs..i]));
+            }
+        }
+        if name.is_empty()
+            || name.starts_with("on")
+            || name.starts_with("data-")
+            || matches!(
+                name.as_str(),
+                "srcset" | "autofocus" | "contenteditable" | "formaction" | "form" | "name"
+            )
+        {
+            continue;
+        }
+        let allowed = matches!(
+            name.as_str(),
+            "style"
+                | "class"
+                | "title"
+                | "align"
+                | "color"
+                | "open"
+                | "id"
+                | "colspan"
+                | "rowspan"
+                | "scope"
+                | "headers"
+                | "span"
+                | "width"
+                | "height"
+                | "border"
+                | "cellpadding"
+                | "cellspacing"
+                | "start"
+                | "type"
+                | "reversed"
+                | "value"
+                | "valign"
+                | "dir"
+                | "lang"
+                | "datetime"
+                | "role"
+                | "aria-label"
+                | "aria-hidden"
+                | "aria-level"
+                | "aria-sort"
+        ) || (tag == "a" && matches!(name.as_str(), "href" | "rel"));
+        if !allowed {
+            continue;
+        }
+        if name == "href" {
+            if let Some(ref mut v) = val {
+                if let Some(resolver) = link_resolver.as_deref_mut() {
+                    match resolver(v) {
+                        LinkAction::Keep(new_href) => *v = new_href,
+                        LinkAction::Unwrap => {
+                            return (String::new(), true);
+                        }
+                    }
+                }
+                if !is_safe_href(v) {
+                    continue;
+                }
+            }
+        }
+        if name == "id" {
+            if let (Some(prefix), Some(v)) = (id_prefix, val.as_mut()) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    *v = format!("{prefix}-{t}");
+                }
+            }
+        }
+        if name == "style" {
+            if let Some(ref v) = val {
+                let norm = decorate_inline_style(tag, v);
+                if !norm.is_empty() {
+                    out.push_str(&format!(r#" style="{}""#, escape_html(&norm)));
+                }
+                continue;
+            }
+        }
+        if tag == "details" && name == "open" {
+            details_seen_open = true;
+            continue;
+        }
+        match val {
+            Some(v) => out.push_str(&format!(r#" {name}="{}""#, escape_html(&v))),
+            None => out.push_str(&format!(r#" {name}="""#)),
+        }
+    }
+    if tag == "details" && (force_open || details_seen_open) {
+        out.push_str(r#" open="""#);
+    }
+    (out, false)
+}
+
+pub(super) fn is_safe_href(href: &str) -> bool {
+    let norm: String = href
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .collect();
+    let lower = norm.to_ascii_lowercase();
+    !(lower.starts_with("javascript:") || lower.starts_with("vbscript:") || lower.starts_with("data:"))
+}
+
+/// Keeps web, mail, telephone, and internal-anchor links in PDF export; local
+/// and relative note/file links become plain text (`src/export.js:144`).
+pub(super) fn is_pdf_kept_href(href: &str) -> bool {
+    let h = href.trim_start();
+    h.starts_with('#')
+        || h.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("http:"))
+        || h.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("https:"))
+        || h.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("mailto:"))
+        || h.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("tel:"))
+}
+
+fn extract_attr_ci(tag: &str, target: &str) -> Option<String> {
+    let inner = tag.strip_prefix('<')?.strip_suffix('>')?.trim_end_matches('/');
+    let after_name = inner.split_once(char::is_whitespace)?.1;
+    let bytes = after_name.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let n_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = &after_name[n_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut val: Option<&str> = None;
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let vs = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                val = Some(&after_name[vs..i]);
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let vs = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                val = Some(&after_name[vs..i]);
+            }
+        }
+        if name.eq_ignore_ascii_case(target) {
+            return Some(decode_entities(val.unwrap_or("")));
+        }
+    }
+    None
+}
+
+fn extract_href_attr(tag: &str) -> Option<String> {
+    extract_attr_ci(tag, "href")
+}
+
+pub(super) fn parse_export_img_tag(tag: &str) -> Option<(ImageSpec, Option<String>)> {
+    let spec = parse_img_tag(tag)?;
+    let height = extract_attr_ci(tag, "height").and_then(|raw| {
+        let t = raw.trim();
+        parse_width(t).map(|_| t.to_string())
+    });
+    Some((spec, height))
+}
+
+pub(super) fn is_raw_anchor_open_or_close(raw: &str) -> (bool, bool) {
+    let trimmed = raw.trim();
+    if let Some((closing, tag, _, self_close)) = tag_name_and_rest(trimmed)
+        && tag == "a"
+        && !self_close
+    {
+        return (!closing, closing);
+    }
+    (false, false)
+}
+
+fn is_url_stop(ch: char) -> bool {
+    ch.is_ascii_whitespace()
+        || ch.is_ascii_control()
+        || matches!(ch, '<' | '>' | '"' | '\'' | '`')
+        || matches!(ch, '\u{3000}'..='\u{303F}' | '\u{FF00}'..='\u{FFEF}')
+}
+
+fn trim_url_trailing(url: &str, mut extra_closers: isize) -> &str {
+    let mut end = url.len();
+    while end > 0 {
+        let Some(ch) = url[..end].chars().next_back() else {
+            break;
+        };
+        if matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' | ']' | '}') {
+            end -= ch.len_utf8();
+        } else if ch == ')' && extra_closers > 0 {
+            extra_closers -= 1;
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    &url[..end]
+}
+
+pub(super) fn linkify_bare_urls(text: &str) -> String {
+    if !text.contains("://") {
+        return escape_html(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let rest = &text[pos..];
+        let found = rest.match_indices("http").find_map(|(start, prefix)| {
+            let tail = &rest[start + prefix.len()..];
+            if tail.starts_with("://") {
+                Some((start, 7))
+            } else if tail.starts_with("s://") {
+                Some((start, 8))
+            } else {
+                None
+            }
+        });
+        let Some((rel, scheme_len)) = found else {
+            out.push_str(&escape_html(rest));
+            break;
+        };
+        let abs = pos + rel;
+        let prev_ok = text[..abs]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '/');
+        if !prev_ok {
+            out.push_str(&escape_html(&text[pos..abs + scheme_len]));
+            pos = abs + scheme_len;
+            continue;
+        }
+        let mut end = abs + scheme_len;
+        let mut extra_closers = 0;
+        for ch in text[end..].chars() {
+            if is_url_stop(ch) {
+                break;
+            }
+            extra_closers += match ch {
+                ')' => 1,
+                '(' => -1,
+                _ => 0,
+            };
+            end += ch.len_utf8();
+        }
+        let url = trim_url_trailing(&text[abs..end], extra_closers);
+        if url.len() <= scheme_len {
+            out.push_str(&escape_html(&text[pos..abs + scheme_len]));
+            pos = abs + scheme_len;
+            continue;
+        }
+        out.push_str(&escape_html(&text[pos..abs]));
+        let esc = escape_html(url);
+        out.push_str(&format!(r#"<a href="{esc}" rel="noreferrer">{esc}</a>"#));
+        pos = abs + url.len();
+    }
+    out
+}
+
+/// Strips `<a href="...">...</a>` wrappers for non-web/non-anchor links in
+/// raw HTML blocks and front-matter links when exporting to PDF.
+pub(crate) fn strip_pdf_local_links(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut kept_stack: Vec<bool> = Vec::new();
+    for part in split_tags_and_text(html) {
+        if part.starts_with('<') && part.ends_with('>') {
+            let lower = part.to_ascii_lowercase();
+            if lower == "<a>" || lower.starts_with("<a ") {
+                let drop = extract_href_attr(part).is_some_and(|href| !is_pdf_kept_href(&href));
+                kept_stack.push(!drop);
+                if !drop {
+                    out.push_str(part);
+                }
+                continue;
+            }
+            if lower == "</a>" {
+                if kept_stack.pop().unwrap_or(true) {
+                    out.push_str(part);
+                }
+                continue;
+            }
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+pub(super) fn decorate_inline_style(tag: &str, style: &str) -> String {
+    let mut parts_out = Vec::new();
+    let mut mark_matched = false;
+    for part in style.split(';') {
+        let Some((k, v)) = part.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        let lower_v = val.to_ascii_lowercase();
+        if lower_v.contains("expression") || lower_v.contains("url(") || val.contains('<') {
+            continue;
+        }
+        if tag == "span" && key == "color" {
+            if let Some(c) = parse_css_color(val) {
+                if let Some((idx, (_, light_hex, _))) = TEXT_COLORS
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (_, hex, _))| parse_css_color(hex) == Some(c))
+                {
+                    parts_out.push(format!("color: var(--folio-color-{idx}, {light_hex})"));
+                    continue;
+                }
+            }
+        }
+        if tag == "mark" && (key == "background-color" || key == "background") {
+            if let Some(c) = parse_css_color(val) {
+                if let Some((idx, (_, light_hex, _))) = HIGHLIGHT_COLORS
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (_, hex, _))| parse_css_color(hex) == Some(c))
+                {
+                    parts_out.push(format!(
+                        "background-color: var(--folio-highlight-{idx}, {light_hex})"
+                    ));
+                    mark_matched = true;
+                    continue;
+                }
+            }
+        }
+        parts_out.push(format!("{key}: {val}"));
+    }
+    if mark_matched {
+        parts_out.push("color: var(--folio-highlight-ink, #000000)".to_string());
+    }
+    parts_out.join("; ")
+}
+
+pub(super) fn has_attr_ci(attrs: &str, target: &str) -> bool {
+    let bytes = attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let n_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = &attrs[n_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut has_val = false;
+        if i < bytes.len() && bytes[i] == b'=' {
+            has_val = true;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+        }
+        if has_val && name.eq_ignore_ascii_case(target) {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_anchor_only_inline(html: &str) -> bool {
+    let mut rest = html.trim();
+    if rest.is_empty() {
+        return false;
+    }
+    let mut count = 0usize;
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix("<a") else {
+            return false;
+        };
+        if !after_open.chars().next().is_some_and(char::is_whitespace) {
+            return false;
+        }
+        let Some(token) = HtmlTokens::new(rest).next().filter(|token| token.start == 0) else {
+            return false;
+        };
+        let attrs = &rest[2..token.end - 1];
+        if !has_attr_ci(attrs, "id") && !has_attr_ci(attrs, "name") {
+            return false;
+        }
+        let after_gt = &rest[token.end..];
+        let Some(tail) = after_gt.strip_prefix("</a>") else {
+            return false;
+        };
+        count += 1;
+        rest = tail.trim_start();
+    }
+    count > 0
+}
+
+pub(super) fn ends_with_joinable_details_opener(raw: &str) -> bool {
+    let raw = raw.trim_end();
+    let mut tokens = HtmlTokens::new(raw);
+    let last = std::iter::from_fn(|| tokens.next()).last();
+    // A closer from the next block could swallow otherwise visible content.
+    tokens.can_join_next_block()
+        && last.is_some_and(|token| token.end == raw.len() && token.is_opener("details"))
+}
+
+pub(super) fn starts_with_summary_opener(raw: &str) -> bool {
+    HtmlTokens::new(raw.trim_start())
+        .next()
+        .is_some_and(|token| token.start == 0 && token.is_opener("summary"))
+}
+
+/// Prefixes that the custom fold parser does not interpret.
+pub(super) fn has_legacy_html_prefix(raw: &str) -> bool {
+    const PREFIXES: &[&[u8]] = &[
+        b"<script", b"<style", b"<textarea", b"<title", b"<xmp", b"<plaintext",
+        b"<noscript", b"<iframe", b"<noembed", b"<noframes", b"<!--",
+        b"<details", b"</details", b"<summary", b"</summary",
+    ];
+    raw.match_indices('<').any(|(start, _)| {
+        let tail = &raw.as_bytes()[start..];
+        PREFIXES.iter().any(|prefix| {
+            tail.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
+    })
+}
+
+pub(super) fn accepts_html_block(
+    raw: &str,
+    details_depth: &mut usize,
+    markdown_label: Option<Range<usize>>,
+    validate_summary: impl Fn(&str, bool) -> bool,
+) -> bool {
+    if !has_legacy_html_prefix(raw) {
+        return true;
+    }
+
+    let mut scanner = HtmlTokens::new(raw);
+    let tokens: Vec<_> = std::iter::from_fn(|| scanner.next()).collect();
+    let mut i = 0;
+    let mut text_start = 0;
+    while let Some(token) = tokens.get(i) {
+        if has_legacy_html_prefix(&raw[text_start..token.start]) {
+            return false;
+        }
+        let part = &raw[token.start..token.end];
+        if token.is_opener("details") {
+            let Some(summary) = first_child_summary(raw, &tokens, i) else {
+                return false;
+            };
+            // Only the summary the reader reads as Markdown, whole, gets the Markdown test.
+            let markdown = markdown_label.as_ref() == Some(&(tokens[i + 1].end..tokens[summary.close].start));
+            if !is_unambiguous_tag(part)
+                || !is_unambiguous_tag(&raw[tokens[i + 1].start..tokens[i + 1].end])
+                || !is_unambiguous_tag(&raw[tokens[summary.close].start..tokens[summary.close].end])
+                || !validate_summary(&raw[summary.label], markdown)
+            {
+                return false;
+            }
+            *details_depth += 1;
+            i = summary.close + 1;
+            text_start = tokens[summary.close].end;
+            continue;
+        }
+        if token.tag.is_some_and(|tag| tag.closing && tag.name.eq_ignore_ascii_case("details")) {
+            if *details_depth == 0 || !is_unambiguous_tag(part) {
+                return false;
+            }
+            *details_depth -= 1;
+        } else if has_legacy_html_prefix(part) {
+            return false;
+        }
+        text_start = token.end;
+        i += 1;
+    }
+    !has_legacy_html_prefix(&raw[text_start..])
+}
+
+pub(super) fn render_html_block(
+    raw: &str,
+    state: &mut HtmlBlockState,
+    ctx: &mut ExportContext<'_>,
+) -> Result<String, ExportError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if let Some((align, inner)) = parse_aligned_img_block(trimmed) {
+        let imgs = parse_img_list(inner);
+        if !imgs.is_empty() {
+            let is_row = imgs.len() > 1 && imgs.iter().all(|(s, _)| s.width.is_some());
+            let base = if is_row { "image-row" } else { "image-line" };
+            return crate::export::render_image_group_html(&imgs, is_row, Some(base), Some(align), ctx);
+        }
+    }
+    let imgs = parse_img_list(trimmed);
+    if !imgs.is_empty() {
+        let is_row = imgs.len() > 1 && imgs.iter().all(|(s, _)| s.width.is_some());
+        let base = if is_row { "image-row" } else { "image-line" };
+        return crate::export::render_image_group_html(&imgs, is_row, Some(base), None, ctx);
+    }
+    if let Some(cols) = crate::columns::parse(trimmed) {
+        return render_columns(&cols, ctx);
+    }
+
+    let mut scanner = HtmlTokens::new(trimmed);
+    let tokens: Vec<_> = std::iter::from_fn(|| scanner.next()).collect();
+    let mut out = String::new();
+    let mut text_start = 0;
+    let mut i = 0;
+    while let Some(token) = tokens.get(i) {
+        out.push_str(&escape_html(&decode_entities(&trimmed[text_start..token.start])));
+        text_start = token.end;
+        let Some(tag) = token.tag else {
+            i += 1;
+            continue;
+        };
+        let part = &trimmed[token.start..token.end];
+        let name = tag.name.to_ascii_lowercase();
+        if !tag.closing && name == "img" {
+            if let Some((spec, height)) = parse_export_img_tag(part) {
+                out.push_str(&ctx.resolve_and_render_img_with_height(&spec, height.as_deref())?);
+            }
+            i += 1;
+            continue;
+        }
+
+        if token.is_opener("details")
+            && let Some(summary) = first_child_summary(trimmed, &tokens, i)
+        {
+            let opener = tokens[i + 1];
+            let details = sanitize_html_tag(part, ctx, false);
+            out.push_str("<details data-export-fold=\"\"");
+            out.push_str(&details["<details".len()..]);
+            out.push_str(&trimmed[token.end..opener.start]);
+            out.push_str(&sanitize_inline_html_ctx(&trimmed[opener.start..opener.end], ctx));
+            if let Some(heading) = summary.heading {
+                out.push_str(&sanitize_inline_html_ctx(&trimmed[heading.start..heading.end], ctx));
+            }
+            out.push_str(&render_inline_markdown(&trimmed[summary.label], ctx)?);
+            if let Some(heading) = summary.heading {
+                out.push_str(&format!("</{}>", heading.tag.unwrap().name.to_ascii_lowercase()));
+            }
+            out.push_str("</summary>");
+            text_start = tokens[summary.close].end;
+            i = summary.close + 1;
+            state.open(name);
+            continue;
+        }
+        i += 1;
+        if !tag.self_close && (name == "details" || crate::rawview::is_html_wrapper_container(&name)) {
+            if tag.closing {
+                if !state.close(&name, &mut out) {
+                    continue;
+                }
+            } else {
+                state.open(name);
+            }
+        }
+        out.push_str(&sanitize_inline_html_ctx(part, ctx));
+    }
+    out.push_str(&escape_html(&decode_entities(&trimmed[text_start..])));
+    if out.trim().is_empty() {
+        out.clear();
+    } else if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+struct Summary<'a> {
+    close: usize,
+    label: Range<usize>,
+    heading: Option<HtmlToken<'a>>,
+}
+
+/// A complete first-child summary, with an optional whole-label heading.
+fn first_child_summary<'a>(src: &'a str, tokens: &[HtmlToken<'a>], details: usize) -> Option<Summary<'a>> {
+    let opener = tokens.get(details + 1)?;
+    if !src[tokens[details].end..opener.start].trim().is_empty() || !opener.is_opener("summary") {
+        return None;
+    }
+    let first_label_token = details + 2;
+    let close = first_label_token + tokens[first_label_token..].iter().position(|token| {
+        token.tag.is_some_and(|tag| {
+            tag.name.eq_ignore_ascii_case("summary") || tag.name.eq_ignore_ascii_case("details")
+        })
+    })?;
+    let closer = tokens[close];
+    if !closer.tag.is_some_and(|tag| tag.closing && tag.name.eq_ignore_ascii_case("summary"))
+        || src[opener.end..closer.start].ends_with('\\')
+    {
+        return None;
+    }
+    let label = opener.end..closer.start;
+    if let [first, .., last] = &tokens[first_label_token..close]
+        && let (Some(open), Some(end)) = (first.tag, last.tag)
+        && open.is_heading() && !open.closing && !open.self_close
+        && end.closing && end.name.eq_ignore_ascii_case(open.name)
+        && src[label.start..first.start].trim().is_empty() && src[last.end..label.end].trim().is_empty()
+        && is_unambiguous_tag(&src[first.start..first.end])
+        && is_unambiguous_tag(&src[last.start..last.end])
+        // A same-name tag inside, even in code, would leave the wrapper ambiguous.
+        && !tokens[first_label_token + 1..close - 1].iter()
+            .any(|token| token.tag.is_some_and(|tag| tag.name.eq_ignore_ascii_case(open.name)))
+    {
+        return Some(Summary { close, label: first.end..last.start, heading: Some(*first) });
+    }
+    Some(Summary { close, label, heading: None })
+}
+
+fn is_unambiguous_tag(raw: &str) -> bool {
+    let wrapped = format!("x {raw}");
+    !raw[1..].contains(['`', '<'])
+        && Parser::new(&wrapped).into_offset_iter().any(|(ev, range)| {
+            matches!(ev, Event::InlineHtml(_)) && range == (2..wrapped.len())
+        })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Event visits during `try_columns_parse` boundary resolution, for linear-time tests.
+    static COL_EVENT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_col_event_visits() {
+    COL_EVENT_VISITS.set(0);
+}
+
+#[cfg(test)]
+pub(super) fn col_event_visits() -> usize {
+    COL_EVENT_VISITS.get()
+}
+
+fn count_col_event_visit(n: usize) {
+    #[cfg(test)]
+    COL_EVENT_VISITS.set(COL_EVENT_VISITS.get() + n);
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+struct ColumnEventIndex {
+    html_parent: std::collections::HashMap<usize, usize>,
+    sibling_end: std::collections::HashMap<(usize, usize), (usize, usize)>,
+}
+
+impl ColumnEventIndex {
+    fn build(parse_src: &str, events: &[(Event<'_>, Range<usize>)]) -> Self {
+        count_col_event_visit(events.len());
+        let mut html_parent = std::collections::HashMap::new();
+        let mut sibling_end = std::collections::HashMap::new();
+        let mut stack: Vec<usize> = Vec::new();
+        let src_len = parse_src.len();
+        for (idx, (ev, range)) in events.iter().enumerate() {
+            match ev {
+                Event::Start(_) => {
+                    let parent = stack.last().map_or(0, |&p| p + 1);
+                    if matches!(ev, Event::Start(Tag::HtmlBlock)) {
+                        html_parent.insert(idx, parent);
+                    }
+                    stack.push(idx);
+                }
+                Event::End(_) => {
+                    if let Some(start_idx) = stack.pop() {
+                        let parent = stack.last().map_or(0, |&p| p + 1);
+                        let raw_start = events[start_idx].1.start.min(src_len);
+                        let raw_end = events[start_idx].1.end.min(src_len);
+                        let trimmed = super::trim_line_breaks_end(parse_src, raw_start, raw_end);
+                        if raw_start < trimmed {
+                            sibling_end.insert((parent, trimmed), (idx + 1, raw_end));
+                        }
+                    }
+                }
+                _ => {
+                    let parent = stack.last().map_or(0, |&p| p + 1);
+                    let raw_start = range.start.min(src_len);
+                    let raw_end = range.end.min(src_len);
+                    let trimmed = super::trim_line_breaks_end(parse_src, raw_start, raw_end);
+                    if raw_start < trimmed {
+                        sibling_end.insert((parent, trimmed), (idx + 1, raw_end));
+                    }
+                }
+            }
+        }
+        Self { html_parent, sibling_end }
+    }
+}
+
+/// Shared column-container scanner and lazy sibling-event boundary index for
+/// one prepared document.
+pub(super) struct ColumnEvents<'a> {
+    pub(super) containers: crate::columns::Containers<'a>,
+    indexes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ColumnEventIndex>>,
+}
+
+impl<'a> ColumnEvents<'a> {
+    pub(super) fn new(src: &'a str) -> Self {
+        Self {
+            containers: crate::columns::Containers::new(src),
+            indexes: std::cell::RefCell::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub(super) fn closing_sibling(
+        &self,
+        parse_src: &str,
+        events: &[(Event<'_>, Range<usize>)],
+        scope_end: usize,
+        i: usize,
+        start: usize,
+        end_off: usize,
+    ) -> Option<usize> {
+        count_col_event_visit(1);
+        let key = (events.as_ptr() as usize, events.len());
+        let mut indexes = self.indexes.borrow_mut();
+        let index = indexes
+            .entry(key)
+            .or_insert_with(|| ColumnEventIndex::build(parse_src, events));
+        let &parent = index.html_parent.get(&i)?;
+        let &(next_i, raw_end) = index.sibling_end.get(&(parent, end_off))?;
+        if next_i <= i || next_i > scope_end {
+            return None;
+        }
+        if next_i < scope_end && events[next_i].1.start < end_off {
+            return None;
+        }
+        (super::trim_line_breaks_end(parse_src, start, raw_end) == end_off).then_some(next_i)
+    }
+}
+
+/// Folds whose summary the note reader reads as Markdown, as far as export
+/// can tell without the reader's own grouping, so document-level folds only
+/// (none in a list, quote, footnote or column container): an HtmlBlock event
+/// holding a `<details>`/`<summary>…</summary>` block of its own, paired with
+/// a `</details>` block among the document's blocks (`details::group_spans`),
+/// and the summary label's range in that block. Ending in `</summary>`, such
+/// a block is never joined with the next one.
+pub(super) fn markdown_summary_folds(
+    events: &[(Event<'_>, Range<usize>)],
+    marker: Option<char>,
+    containers: &crate::columns::Containers<'_>,
+) -> Vec<(usize, Range<usize>)> {
+    let (mut depth, mut open, mut paired) = (0usize, Vec::new(), Vec::new());
+    let mut i = 0;
+    while let Some((event, range)) = events.get(i) {
+        match event {
+            Event::Start(Tag::HtmlBlock) if depth == 0 => {
+                let mut end = super::skip_event(events, i);
+                if let Some(len) = containers.len_at(range.start) {
+                    // The reader may read a column container as one block, which
+                    // hides the folds inside it; no fold open before it is relaxed.
+                    open.clear();
+                    while events.get(end).is_some_and(|(_, next)| next.start < range.start + len) {
+                        end = super::skip_event(events, end);
+                    }
+                } else {
+                    let text = super::unmask(&super::raw_html_block(&events[i + 1..end - 1]), marker);
+                    if let Some(label) = reader_summary_label(&text) {
+                        open.push((i, label));
+                    } else if crate::details::is_close(&text) {
+                        paired.extend(open.pop());
+                    }
+                }
+                i = end;
+                continue;
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    paired.sort_unstable_by_key(|fold: &(usize, Range<usize>)| fold.0);
+    paired
+}
+
+/// The summary label range of the fold that HtmlBlock event `block` opens, if the reader reads it as Markdown.
+pub(super) fn markdown_label_at(folds: &[(usize, Range<usize>)], block: usize) -> Option<Range<usize>> {
+    folds.binary_search_by_key(&block, |fold| fold.0).ok().map(|k| folds[k].1.clone())
+}
+
+/// The label range `details::match_open` finds, in linear time: the label
+/// runs from the head to the `</summary>` that only line-end spaces follow,
+/// which can only be the last one.
+fn reader_summary_label(text: &str) -> Option<Range<usize>> {
+    const CLOSE: &[u8] = b"</summary>";
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let start = crate::details::summary_head_len(text)?;
+    let line = text.trim_end_matches([' ', '\t', '\r']);
+    let end = line.len().checked_sub(CLOSE.len()).filter(|&end| end >= start)?;
+    (line.as_bytes()[end..].eq_ignore_ascii_case(CLOSE) && !text[start..].contains('\n')).then_some(start..end)
+}
+
+/// Whether a summary label exports natively. A label the note reader shows
+/// as raw HTML keeps the strict test: an angle bracket only in allowed
+/// inline HTML or in a code span holding no tag. A label it reads as
+/// Markdown (`markdown`) is parsed as Markdown.
+pub(super) fn is_summary_label(src: &str, events: &[(Event<'_>, Range<usize>)], markdown: bool) -> bool {
+    if markdown { is_markdown_summary_label(src, events) } else { is_raw_html_summary_label(src, events) }
+}
+
+fn is_allowed_label_html(src: &str, range: &Range<usize>) -> bool {
+    src.get(range.clone())
+        .filter(|s| !s.contains('`'))
+        .and_then(tag_name_and_rest)
+        .is_some_and(|(_, name, _, _)| {
+            matches!(name.as_str(), "b" | "i" | "em" | "strong" | "code" | "a" | "br" | "span")
+        })
+}
+
+fn is_raw_html_summary_label(src: &str, events: &[(Event<'_>, Range<usize>)]) -> bool {
+    // Require angle openers to belong to allowed inline HTML or be literal
+    // text in a complete code span. Backticks must belong to code.
+    let mut text_start = 0;
+    for (event, range) in events {
+        let valid = match event {
+            Event::InlineMath(_) | Event::DisplayMath(_)
+                if src.get(range.clone()).is_none_or(|s| s.contains('\n')) =>
+            {
+                return false;
+            }
+            Event::InlineHtml(_) => is_allowed_label_html(src, range),
+            Event::Code(_) => src.get(range.clone())
+                .is_some_and(|s| HtmlTokens::new(s).next().is_none()),
+            _ => continue,
+        };
+        if !valid || src.get(text_start..range.start).is_none_or(|s| s.contains(['<', '`'])) {
+            return false;
+        }
+        text_start = range.end;
+    }
+    !src[text_start..].contains(['<', '`'])
+}
+
+fn is_markdown_summary_label(src: &str, events: &[(Event<'_>, Range<usize>)]) -> bool {
+    // Every tag the HTML walk sees must be allowed inline HTML, or literal text
+    // wholly inside a complete code span or an inline link's destination and
+    // title. Elsewhere `<` may only start no tag, and backticks belong to code.
+    let mut tags = Vec::new();
+    let mut code = Vec::new();
+    let mut dests = Vec::new();
+    for (i, (event, range)) in events.iter().enumerate() {
+        match event {
+            Event::InlineMath(_) | Event::DisplayMath(_)
+                if src.get(range.clone()).is_none_or(|s| s.contains('\n')) =>
+            {
+                return false;
+            }
+            Event::InlineHtml(_) if !is_allowed_label_html(src, range) => return false,
+            Event::InlineHtml(_) => tags.push(range.clone()),
+            Event::Code(_) => code.push(range.clone()),
+            Event::Start(Tag::Link { link_type: LinkType::Inline, .. }) => {
+                let dest = link_destination(events, i);
+                if src.get(dest.clone()).is_none_or(|s| s.contains('`')) {
+                    return false;
+                }
+                dests.push(dest);
+            }
+            _ => {}
+        }
+    }
+    let literal_lt = |at: Range<usize>| covers(&tags, &at) || covers(&code, &at) || covers(&dests, &at);
+    let mut walk = HtmlTokens::new(src);
+    std::iter::from_fn(|| walk.next()).all(|token| {
+        let at = token.start..token.end;
+        tags.binary_search_by_key(&at.start, |tag| tag.start).is_ok_and(|k| tags[k] == at)
+            || covers(&code, &at)
+            || covers(&dests, &at)
+    }) && src.match_indices(['<', '`']).all(|(at, mark)| {
+        let at = at..at + 1;
+        if mark == "`" {
+            return covers(&code, &at);
+        }
+        let opens_tag = src[at.end..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
+        !opens_tag || literal_lt(at)
+    })
+}
+
+/// Source after an inline link's text: `](<destination> "title")`.
+fn link_destination(events: &[(Event<'_>, Range<usize>)], start: usize) -> Range<usize> {
+    let link = &events[start].1;
+    let mut text_end = link.start;
+    let mut depth = 0usize;
+    for (event, range) in &events[start + 1..] {
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) if depth == 0 => break,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+        text_end = text_end.max(range.end);
+    }
+    text_end..link.end
+}
+
+/// Whether `inner` lies within one of the sorted, disjoint `ranges`.
+fn covers(ranges: &[Range<usize>], inner: &Range<usize>) -> bool {
+    let k = ranges.partition_point(|range| range.start <= inner.start);
+    k > 0 && inner.end <= ranges[k - 1].end
+}
+
+pub(super) fn restore_raw_html_math(
+    src: &str,
+    masked: crate::mathdelim::MaskedMath,
+) -> (String, HashMap<usize, crate::mathdelim::MathToken>, bool) {
+    let crate::mathdelim::MaskedMath { src: parse_src, mut tokens, .. } = masked;
+    if !src.contains('<') {
+        return (parse_src, tokens, false);
+    }
+    // Keep raw HTML verbatim in the block parser, including line breaks
+    // and quote/list markers. Only the recognized label is parsed as math.
+    let raw_html_blocks: Vec<_> = Parser::new_ext(src, read_options())
+        .into_offset_iter()
+        .filter_map(|(event, range)| matches!(event, Event::Start(Tag::HtmlBlock)).then_some(range))
+        .collect();
+    let mut crosses_raw_html_boundary = false;
+    let mut bytes = parse_src.into_bytes();
+    tokens.retain(|&start, tok| {
+        let block_ix = raw_html_blocks.partition_point(|block| block.end <= start);
+        if let Some(block) = raw_html_blocks.get(block_ix).filter(|block| block.start < tok.end) {
+            crosses_raw_html_boundary |= start < block.start || tok.end > block.end;
+            let range = start..tok.end;
+            bytes[range.clone()].copy_from_slice(&src.as_bytes()[range]);
+            false
+        } else {
+            true
+        }
+    });
+    (String::from_utf8(bytes).expect("complete source spans are UTF-8"), tokens, crosses_raw_html_boundary)
+}
+
+pub(super) fn append_fold_css(css: &mut String, reading_style: ExportReadingStyle) {
+    css.push_str(&EXPORT_CSS.replace(
+        "details:not(.front-matter):not(.fm-more):not(.note-section)",
+        "details[data-export-fold]:not(.front-matter):not(.fm-more):not(.note-section)",
+    ));
+    let native = "details:not([data-export-fold], .front-matter, .fm-more, .note-section)";
+    let padding = if reading_style == ExportReadingStyle::Compact { "10px 14px" } else { "12px 16px" };
+    css.push_str(&format!(
+        "\n{native} {{ padding: {padding}; border: 1px solid #d9ddda; border-radius: 5px; margin: var(--exp-details-m); }}\n\
+         {native} > summary {{ font-weight: 600; }}\n"
+    ));
+}
+
+#[derive(Default)]
+pub(super) struct HtmlBlockState {
+    open: Vec<String>,
+    counts: HashMap<String, usize>,
+}
+
+impl HtmlBlockState {
+    pub(super) fn has_open_wrappers(&self) -> bool {
+        !self.open.is_empty()
+    }
+
+    fn open(&mut self, name: String) {
+        *self.counts.entry(name.clone()).or_default() += 1;
+        self.open.push(name);
+    }
+
+    fn close(&mut self, name: &str, out: &mut String) -> bool {
+        if self.counts.get(name).copied().unwrap_or_default() == 0 {
+            return false;
+        }
+        while let Some(inner) = self.open.pop() {
+            *self.counts.get_mut(&inner).unwrap() -= 1;
+            if inner == name {
+                break;
+            }
+            out.push_str(&format!("</{inner}>"));
+        }
+        true
+    }
+
+    pub(super) fn close_all(self, out: &mut String) {
+        for name in self.open.into_iter().rev() {
+            out.push_str(&format!("</{name}>\n"));
+        }
+    }
+}
+
+pub(crate) fn parse_aligned_img_block(s: &str) -> Option<(&'static str, &str)> {
+    let lower = s.to_ascii_lowercase();
+    let tag = if lower.starts_with("<p ") || lower.starts_with("<p\t") {
+        "p"
+    } else if lower.starts_with("<div ") || lower.starts_with("<div\t") {
+        "div"
+    } else {
+        return None;
+    };
+    let gt = s.find('>')?;
+    let close_tag = format!("</{tag}>");
+    if !lower.ends_with(&close_tag) {
+        return None;
+    }
+    let close_start = s.len().checked_sub(close_tag.len())?;
+    if gt >= close_start {
+        return None;
+    }
+    let open_attrs = s[tag.len() + 1..gt].trim();
+    let after_align = open_attrs
+        .get(..5)
+        .filter(|h| h.eq_ignore_ascii_case("align"))
+        .map(|_| open_attrs[5..].trim_start())?;
+    let after_eq = after_align.strip_prefix('=')?.trim_start();
+    let val = if let Some(rest) = after_eq.strip_prefix('"') {
+        let q_end = rest.find('"')?;
+        if !rest[q_end + 1..].trim().is_empty() {
+            return None;
+        }
+        &rest[..q_end]
+    } else if let Some(rest) = after_eq.strip_prefix('\'') {
+        let q_end = rest.find('\'')?;
+        if !rest[q_end + 1..].trim().is_empty() {
+            return None;
+        }
+        &rest[..q_end]
+    } else if after_eq.chars().any(char::is_whitespace) {
+        return None;
+    } else {
+        after_eq
+    };
+    let align = if val.eq_ignore_ascii_case("left") {
+        "left"
+    } else if val.eq_ignore_ascii_case("right") {
+        "right"
+    } else if val.eq_ignore_ascii_case("center") {
+        "center"
+    } else {
+        return None;
+    };
+    let inner = s[gt + 1..close_start].trim();
+    Some((align, inner))
+}
+
+pub(super) fn parse_img_list(s: &str) -> Vec<(ImageSpec, Option<String>)> {
+    let mut out = Vec::new();
+    let mut rest = s.trim();
+    while !rest.is_empty() {
+        if !rest.starts_with('<') {
+            return Vec::new();
+        }
+        let Some(gt) = rest.find('>') else {
+            return Vec::new();
+        };
+        let tag = &rest[..=gt];
+        let Some(spec) = parse_export_img_tag(tag) else {
+            return Vec::new();
+        };
+        out.push(spec);
+        rest = rest[gt + 1..].trim_start();
+    }
+    out
+}
+
+fn icon_svg(icon: PropIcon) -> &'static str {
+    match icon {
+        PropIcon::Text => r#"<path d="M5 7V5h14v2M12 5v14m-3 0h6"/>"#,
+        PropIcon::Calendar => {
+            r#"<rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4m8-4v4"/>"#
+        }
+        PropIcon::Clock => r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>"#,
+        PropIcon::Tag => {
+            r#"<path d="M3.5 12.5V4.5a1 1 0 0 1 1-1h8l8 8-9 9-8-8Z"/><circle cx="8.5" cy="8.5" r="1.3"/>"#
+        }
+        PropIcon::Notebook => {
+            r#"<path d="M6 3.5h12a1 1 0 0 1 1 1v15a1 1 0 0 1-1 1H6Z"/><path d="M9 3.5v17M4 8h4m-4 4h4m-4 4h4"/>"#
+        }
+        PropIcon::Folder => {
+            r#"<path d="M3 8V5.5A1.5 1.5 0 0 1 4.5 4H9l2 3h8.5A1.5 1.5 0 0 1 21 8.5v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5V8Z"/><path d="M3 10h18"/>"#
+        }
+        PropIcon::ListBullet => r#"<path d="M9 6h12M9 12h12M9 18h12M3 6h1M3 12h1M3 18h1"/>"#,
+        PropIcon::Link => {
+            r#"<path d="m10 14 4-4m-6 2-2 2a4 4 0 0 0 6 6l3-3m1-5 2-2a4 4 0 0 0-6-6L9 7"/>"#
+        }
+        PropIcon::Check => r#"<path d="m5 12 4 4L19 6"/>"#,
+    }
+}
+
+fn prop_icon_html(icon: PropIcon) -> String {
+    format!(
+        r#"<svg class="ui-icon" xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">{}</svg>"#,
+        icon_svg(icon)
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FmTitleMode {
+    ShowAsTitle,
+    KeepAsRow,
+    Omit,
+}
+
+/// `open`: the card and its technical rows start open (PDF and expanded
+/// export); interactive HTML starts them folded.
+pub(crate) fn render_properties_card(yaml: &str, has_leading_h1: bool, open: bool) -> String {
+    render_properties_card_with_title_mode(
+        yaml,
+        if has_leading_h1 { FmTitleMode::KeepAsRow } else { FmTitleMode::ShowAsTitle },
+        open,
+    )
+}
+
+pub(crate) fn render_properties_card_with_title_mode(yaml: &str, mode: FmTitleMode, open: bool) -> String {
+    let all = read_properties(yaml);
+    let title_ix = all.iter().position(|f| {
+        f.key.eq_ignore_ascii_case("title")
+            && !matches!(f.kind, PropKind::List | PropKind::Bool | PropKind::Complex)
+            && !f.text.trim().is_empty()
+    });
+    let fields: Vec<_> = match (title_ix, mode) {
+        (Some(ix), FmTitleMode::ShowAsTitle | FmTitleMode::Omit) => {
+            all.iter().enumerate().filter(|(i, _)| *i != ix).map(|(_, f)| f).collect()
+        }
+        _ => all.iter().collect(),
+    };
+    let page = match (title_ix, mode) {
+        (Some(ix), FmTitleMode::ShowAsTitle) => format!(
+            r#"<div class="fm-title" role="heading" aria-level="1">{}</div>"#,
+            escape_html(&all[ix].text)
+        ),
+        _ => String::new(),
+    };
+
+    if fields.is_empty()
+        || (mode == FmTitleMode::KeepAsRow
+            && fields.len() == 1
+            && title_ix.is_some_and(|ix| std::ptr::eq(fields[0], &all[ix])))
+    {
+        return if page.is_empty() {
+            "<div class=\"fm-none\" hidden=\"\"></div>\n".to_string()
+        } else {
+            format!("{page}\n")
+        };
+    }
+
+    let when = ["created", "date", "modified", "updated"].iter().find_map(|k| {
+        fields
+            .iter()
+            .find(|f| f.key.eq_ignore_ascii_case(k) && !f.text.is_empty())
+    });
+    let mut line = String::new();
+    if let Some(w) = when {
+        let s = if w.kind == PropKind::Date {
+            format_date(&w.text, true)
+        } else {
+            w.text.clone()
+        };
+        line.push_str(&format!(r#"<span class="fm-when">{}</span>"#, escape_html(&s)));
+    }
+    line.push_str(&format!(
+        r#"<span class="fm-count">{}</span>"#,
+        t_plural(fields.len(), "{} 项属性", "{} property", "{} properties")
+    ));
+
+    let shown: Vec<_> = fields.iter().copied().filter(|f| !is_technical(&f.key)).collect();
+    let tools: Vec<_> = fields.iter().copied().filter(|f| is_technical(&f.key)).collect();
+
+    let render_row = |f: &crate::properties::PropertyField| -> String {
+        let (label, icon) = match known_property(&f.key) {
+            Some((lbl, ic)) => (lbl, ic),
+            None => (f.key.as_str(), kind_icon(f.kind)),
+        };
+        let empty = format!(r#"<span class="fm-empty">{}</span>"#, t("空"));
+        let val_html = match f.kind {
+            PropKind::List => {
+                if f.items.is_empty() {
+                    empty
+                } else {
+                    f.items
+                        .iter()
+                        .map(|x| format!(r#"<span class="fm-pill">{}</span>"#, escape_html(x)))
+                        .collect()
+                }
+            }
+            PropKind::Bool => {
+                let on = f.text.eq_ignore_ascii_case("true");
+                let label_yn = if on { t("是") } else { t("否") };
+                let cls = if on { "fm-check fm-check-on" } else { "fm-check" };
+                format!(r#"<span class="{cls}" role="img" aria-label="{label_yn}"></span>"#)
+            }
+            PropKind::Date => escape_html(&format_date(&f.text, false)),
+            PropKind::Url => {
+                let u = escape_html(&f.text);
+                format!(r#"<a href="{u}">{u}</a>"#)
+            }
+            _ => {
+                if f.text.is_empty() {
+                    empty
+                } else if f.key.eq_ignore_ascii_case("notebook")
+                    || f.key.eq_ignore_ascii_case("section")
+                {
+                    format!(r#"<span class="fm-pill">{}</span>"#, escape_html(&f.text))
+                } else {
+                    escape_html(&f.text)
+                }
+            }
+        };
+        format!(
+            r#"<div class="fm-row"><span class="fm-key" title="{}">{}<span>{}</span></span><span class="fm-value">{}</span></div>"#,
+            escape_html(&f.key),
+            prop_icon_html(icon),
+            escape_html(label),
+            val_html
+        )
+    };
+
+    let open_attr = if open { r#" open="""# } else { "" };
+    let mut rows: String = shown.iter().map(|f| render_row(f)).collect();
+    if !tools.is_empty() {
+        let tool_rows: String = tools.iter().map(|f| render_row(f)).collect();
+        rows.push_str(&format!(
+            r#"<details class="fm-more"{open_attr}><summary>{}</summary>{}</details>"#,
+            tf!("另 {} 项", tools.len()),
+            tool_rows
+        ));
+    }
+    format!(
+        "{page}<details class=\"front-matter\"{open_attr}><summary>{line}</summary><div class=\"fm-rows\">{rows}</div></details>\n"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{
+        ExportOptions, NoopHighlighter, PlainFormulaRenderer, export_html_document_using, export_html_legacy,
+        render_markdown_body,
+    };
+
+    fn article_using(
+        md: &str,
+        render: fn(&str, &mut super::ExportContext<'_>) -> Result<String, super::ExportError>,
+    ) -> String {
+        let opts = ExportOptions { name: "sample.md".to_string(), ..Default::default() };
+        let html = export_html_document_using(md, &opts, &mut PlainFormulaRenderer, &NoopHighlighter, &mut (), render)
+            .unwrap()
+            .html;
+        html[html.find("<article>").unwrap()..html.find("</article>").unwrap()].to_string()
+    }
+
+    /// A fold the note reader reads with a Markdown summary: the summary
+    /// line is a block of its own, paired with a `</details>` block.
+    fn markdown_fold(label: &str) -> String {
+        format!("<details>\n<summary>{label}</summary>\n\nBody\n\n</details>\n")
+    }
+
+    /// A fold written as one raw HTML block, whose summary the reader shows as HTML.
+    fn raw_html_fold(label: &str) -> String {
+        format!("<details>\n<summary>{label}</summary>\n<p>Body</p>\n</details>")
+    }
+
+    fn summary_of(label: &str) -> String {
+        let art = article_using(&markdown_fold(label), render_markdown_body);
+        let summary = art
+            .strip_prefix("<article><details data-export-fold=\"\">\n<summary>")
+            .and_then(|rest| rest.strip_suffix("</summary>\n<p>Body</p>\n</details>\n"));
+        summary.unwrap_or_else(|| panic!("not a custom fold: {art}")).to_string()
+    }
+
+    fn assert_legacy(md: &str) {
+        let legacy = article_using(md, export_html_legacy::render_markdown_body);
+        let actual = article_using(md, render_markdown_body);
+        assert_eq!(actual, legacy);
+        assert!(!actual.contains("data-export-fold"), "{actual}");
+    }
+
+    #[test]
+    fn literal_lt_in_markdown_summary_keeps_custom_fold() {
+        assert_eq!(summary_of("x < y"), "x &lt; y");
+        assert_eq!(summary_of("1 <= 2 and `<b>` < 3"), "1 &lt;= 2 and <code>&lt;b&gt;</code> &lt; 3");
+    }
+
+    #[test]
+    fn tag_in_markdown_summary_code_span_keeps_custom_fold() {
+        assert_eq!(summary_of("Use `<b>` for bold"), "Use <code>&lt;b&gt;</code> for bold");
+        assert_eq!(summary_of("Type `<b>this</b>`"), "Type <code>&lt;b&gt;this&lt;/b&gt;</code>");
+        assert_eq!(summary_of("Close with `</p>`"), "Close with <code>&lt;/p&gt;</code>");
+    }
+
+    #[test]
+    fn angle_link_destination_in_markdown_summary_keeps_custom_fold() {
+        let inline = |md: &str| {
+            let body = article_using(md, render_markdown_body);
+            body.strip_prefix("<article><p>").and_then(|rest| rest.strip_suffix("</p>\n")).unwrap().to_string()
+        };
+        let link = inline("[Guide](<team notes.md>)");
+        assert!(link.starts_with("<a href=\"team notes.md\""), "{link}");
+        assert_eq!(summary_of("[Guide](<team notes.md>)"), link);
+        assert_eq!(summary_of("[Guide](<span>)"), inline("[Guide](<span>)"));
+        assert_eq!(summary_of("[Guide](<team notes.md> \"<b>\")"), inline("[Guide](<team notes.md> \"<b>\")"));
+    }
+
+    #[test]
+    fn raw_html_summary_keeps_the_strict_test() {
+        // The reader shows these labels as HTML: backticks stay literal and tags apply.
+        for label in ["Type `<b>this</b>`", "x < y", "Use `<b>` for bold", "[Guide](<team notes.md>)"] {
+            assert_legacy(&format!("<details open>\n<summary>{label}</summary>\n<p>Body</p>\n</details>"));
+            assert_legacy(&raw_html_fold(label));
+        }
+        // A blank line between `<details>` and `<summary>` also leaves the summary HTML.
+        assert_legacy("<details>\n\n<summary>Type `<b>this</b>`</summary>\n\nBody\n\n</details>\n");
+        // Without a `</details>` block of its own, the reader does not pair the fold.
+        assert_legacy("<details>\n<summary>Type `<b>this</b>`</summary>\n\nBody\n\n<p>End</p>\n</details>\n");
+    }
+
+    #[test]
+    fn ambiguous_markdown_summary_still_uses_legacy() {
+        for label in [
+            // A tag that starts inside a code span and ends after it.
+            "`<span title='` here '>x",
+            // A tag opener in plain label text.
+            "x <u>y</u>",
+            // A code span holding the closer of the label's heading wrapper.
+            "<h2>Show `</h2>`</h2>",
+        ] {
+            assert_legacy(&markdown_fold(label));
+        }
+        // Raw HTML the custom fold parser does not interpret.
+        assert_legacy(&format!("{}\n<!-- note -->\n", markdown_fold("x < y")));
+    }
+
+    #[test]
+    fn only_the_summary_the_reader_reads_whole_gets_the_markdown_test() {
+        // The reader reads one fold whose label runs to the last `</summary>`;
+        // export sees two folds, so neither summary is the reader's label.
+        assert_legacy("<details>\n<summary>Outer</summary><details><summary>Use `<b>`</summary>\n\nBody\n\n</details>\n\n</details>\n");
+    }
+
+    #[test]
+    fn only_document_level_folds_get_the_markdown_test() {
+        let label = "[Guide](<team notes.md>)";
+        // The reader reads the column container as one block, so the inner
+        // close does not end the outer fold and its opener stays raw HTML.
+        assert_legacy(&format!("<details open>\n<summary>{label}</summary>\n\n<div class=\"columns\">\n<div class=\"column\">\n\n<details><summary>Inner</summary>\n<p>Body</p>\n\n</details>\n\n</div>\n</div>\n\n</details>\n<p>After</p>\n"));
+        // The reader's quote reparse keeps the tab before `>`, so it does not see the opener.
+        assert_legacy(&format!("-   > <details open>\n\t> <summary>{label}</summary>\n    >\n    > Body\n    >\n    > </details>\n"));
+        assert_legacy(&format!("> <details>\n> <summary>{label}</summary>\n>\n> Body\n>\n> </details>\n"));
+        assert_legacy(&format!("- item\n\n  {}", markdown_fold(label).replace('\n', "\n  ")));
+        let columns = "<div class=\"columns\">\n<div class=\"column\">\n\n";
+        assert_legacy(&format!("{columns}{}\n</div>\n</div>\n", markdown_fold(label)));
+        // A fold after a column container is still read whole.
+        let after = article_using(&format!("{columns}Left\n\n</div>\n</div>\n\n{}", markdown_fold(label)), render_markdown_body);
+        assert!(after.contains("<summary><a href=\"team notes.md\""), "{after}");
+    }
+
+    #[test]
+    fn reader_summary_label_matches_the_reader_in_linear_time() {
+        for text in [
+            "<details>\n<summary>Plan</summary>\n",
+            "<details open>\r\n<summary class=\"x\">Plan</SUMMARY> \t\r\n",
+            "<DETAILS>  <summary>a</summary> b </Summary>",
+            "<details>\n<summary>a</summary> b",
+            "<details>\n<summary>a\nb</summary>",
+            "<details>\n\n<summary>a</summary>",
+            "<details>\n<summary></summary>",
+            "<details>\n<summary>",
+            "<details><summary>",
+        ] {
+            let expected = crate::details::match_open(text).map(|(head, label, _)| head.len()..head.len() + label.len());
+            assert_eq!(super::reader_summary_label(text), expected, "{text:?}");
+        }
+        let text = format!("<details>\n<summary>{}x\n", "</summary>".repeat(250_000));
+        let t0 = std::time::Instant::now();
+        assert_eq!(super::reader_summary_label(&text), None);
+        assert!(t0.elapsed().as_millis() < 250);
+    }
+
+    #[test]
+    fn fold_preflight_is_linear_in_document_size() {
+        use super::super::{ColumnEvents, custom_fold_events, prepare_export_source, read_options};
+        // Math that crosses raw HTML is legacy before any fold scan.
+        let md = format!("\\[\n{}\\]\n", "<!-- x -->\n".repeat(100_000));
+        let prep = prepare_export_source(&md);
+        let columns = ColumnEvents::new(&prep.parse_src);
+        let t0 = std::time::Instant::now();
+        assert!(custom_fold_events(&prep, &crate::refdefs::RefDefs::default(), &columns).is_none());
+        assert!(t0.elapsed().as_millis() < 250, "{:?}", t0.elapsed());
+        // The fold scan itself, over as many top-level HTML blocks, and over
+        // as many column containers.
+        let column = "<div class=\"columns\">\n<div class=\"column\">\n\nLeft\n\n</div>\n</div>\n\n";
+        for src in [md[3..md.len() - 3].to_string(), column.repeat(20_000)] {
+            let events: Vec<_> = pulldown_cmark::Parser::new_ext(&src, read_options()).into_offset_iter().collect();
+            let containers = crate::columns::Containers::new(&src);
+            let t0 = std::time::Instant::now();
+            assert!(super::markdown_summary_folds(&events, None, &containers).is_empty());
+            assert!(t0.elapsed().as_millis() < 500, "{:?}", t0.elapsed());
+        }
+    }
+}

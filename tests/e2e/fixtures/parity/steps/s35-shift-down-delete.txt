@@ -1,0 +1,5 @@
+caret-at 第一步
+key shift-down
+key shift-down
+key delete
+save @OUT/s35-shift-down-delete.md

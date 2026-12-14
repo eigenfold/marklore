@@ -1,0 +1,298 @@
+{
+  "instructions": "Marklore is the owner's Markdown notebook. You can read the notes in the libraries (folders) the owner opened to AI in Marklore, and propose changes: edits to a note (propose_edit) or a new note (propose_note). Nothing changes until the owner previews the proposal in Marklore and accepts it, so do not claim a change is made until get_proposal says it was accepted. Name a note as \"<library>/<path inside it>\", as list_notes and search_notes return it. Edits replace exact text: read_note first and copy old_text from it exactly, with enough around it to occur once. Put related edits to one note in one proposal; list_proposals shows what is still waiting (look before proposing again), and withdraw_proposal takes back one of yours. When the owner rejects an edit, get_proposal may give their reason. The owner also marks passages in Marklore with what they want about each. When they mention their marks, call get_marks; when they say \"this\", \"here\" or \"the selected text\", or refer to the note they are reading, call get_context (the note open in Marklore, the text selected there, and its marks). Make the changes a mark asks for with propose_edit, one proposal per note, passing the ids of the marks it answers; a mark you do not act on, or a question about it, gets a short reply_mark.",
+  "tools": [
+    {
+      "name": "list_libraries",
+      "title": "List libraries",
+      "description": "The libraries (folders of notes) the owner opened to AI in Marklore. Only notes in these can be read or changed.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "list_notes",
+      "title": "List notes",
+      "description": "The notes in the open libraries, or in one library or a folder of one (\"<library>/<folder>\"), by path. At most `limit` (default 200, up to 1000).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "folder": {
+            "type": "string",
+            "description": "A library, or a folder in one: \"<library>/<folder>\"."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "search_notes",
+      "title": "Search notes",
+      "description": "Notes in the open libraries whose name or text holds every word of the query (\"quoted words\" as one phrase; case is ignored), best first, with the lines found.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "read_note",
+      "title": "Read a note",
+      "description": "A note's Markdown text as it is on disk, with its version. Copy old_text for propose_edit from this text.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "note": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "note"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "propose_edit",
+      "title": "Propose edits to a note",
+      "description": "Propose changes to one note: each edit replaces old_text (copied exactly from read_note, occurring once in the note) with new_text; an empty new_text deletes. Up to 50 edits. The whole list is checked now against the note on disk. Nothing changes until the owner accepts it in Marklore, where they preview the note with the changes marked.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "note": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string",
+            "description": "One line for the owner: what and why."
+          },
+          "edits": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {
+              "type": "object",
+              "properties": {
+                "old_text": {
+                  "type": "string"
+                },
+                "new_text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "old_text",
+                "new_text"
+              ]
+            }
+          },
+          "marks": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The ids of the owner's marks on this note that the proposal answers (get_marks); they show as answered in Marklore."
+          }
+        },
+        "required": [
+          "note",
+          "summary",
+          "edits"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "propose_note",
+      "title": "Propose a new note",
+      "description": "Propose a new note \"<library>/<folder>/<name>.md\" in an existing folder of an open library, with its Markdown text. Nothing is written until the owner accepts it in Marklore.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "note": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string",
+            "description": "One line for the owner: what and why."
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "note",
+          "summary",
+          "text"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "list_proposals",
+      "title": "List proposals",
+      "description": "Proposals still waiting for the owner, oldest first, from any AI, each with whether it is yours. Look here before proposing again, so the owner is not asked twice. With include_decided, those decided in the last month follow, newest first.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "include_decided": {
+            "type": "boolean"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "get_proposal",
+      "title": "Check a proposal",
+      "description": "Whether a proposal is still waiting (pending), or was accepted, rejected, withdrawn, failed or lapsed (two weeks without a decision). \"saved\": false means the owner accepted it into a note with unsaved changes of their own, so it is not on disk until they save. The owner may decide an edit proposal edit by edit: \"edit_results\" then gives the decision on each edit (accepted, rejected or pending, in the order of your edits), and the proposal counts as accepted when any edit was. \"edit_reasons\" gives the reason the owner wrote for a rejected edit, if any, and \"owner_note\" their note on the whole proposal.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "withdraw_proposal",
+      "title": "Withdraw a proposal",
+      "description": "Take back one of your own proposals that is still waiting, for example one made with a mistake: it leaves the owner's list. To replace one, withdraw it and propose again.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "get_marks",
+      "title": "Read the owner's marks",
+      "description": "The owner's marks in Marklore: each a passage of a note (quote, with its line) and what the owner wants about it, with its status (open; proposed: a proposal of yours answers it and waits for the owner; replied: you answered it). With note, only that note's. Make the changes asked for with propose_edit, one proposal per note, passing the mark ids; answer a mark you do not act on with reply_mark.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "note": {
+            "type": "string"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "get_context",
+      "title": "What the owner is looking at",
+      "description": "The note open in Marklore now, the text the owner selected in it (if any), and the marks on that note. Call it when the owner says \"this\", \"here\", \"the selected text\", or refers to what they are reading.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "reply_mark",
+      "title": "Answer a mark",
+      "description": "Answer one of the owner's marks (mark_id from get_marks) in a few sentences: a question back, or why you did not change anything. The owner reads it beside the mark in Marklore. Changes themselves go in proposals (propose_edit with the mark ids).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "mark_id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "mark_id",
+          "text"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    }
+  ]
+}

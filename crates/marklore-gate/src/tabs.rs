@@ -1,0 +1,1819 @@
+//! Adapted from Ely's navigation/editor_tabs.rs (EditorTabs::render).
+//! Copyright (c) 2026 Ely GPUI Component contributors. MIT, see THIRD_PARTY.md.
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use gpui::prelude::*;
+use gpui::{AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Entity, EntityId, FocusHandle,
+    GlobalElementId, Hsla, InspectorElementId, LayoutId, MouseButton, Pixels, ScrollHandle, SharedString,
+    StyleRefinement, Subscription, WeakEntity, Window, canvas, container_query, div, linear_color_stop,
+    linear_gradient, point, px};
+
+use marklore_core::i18n::{t, t_plural, tf};
+
+use crate::{ctxmenu::OpenContextMenu, editor::Editor, icons::{self, Icon}, shell::Shell,
+    shell_style::{radius, space, tabs as css, tabular_nums, ui_font},
+    tabbar_ext::{
+        DragSubject, MoveGroupLeft, MoveGroupRight, MoveTabLeft, MoveTabRight, TabActivate,
+        TabNavEnd, TabNavHome, TabNavLeft, TabNavRight, TabStripGlide, TabStripNext,
+        TabStripPrev, TabWheelAction, ToggleGroupChip, TopbarActivate, TopbarEscape,
+        classify_tab_wheel, tab_display_name,
+    }};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TabId(u64);
+
+impl TabId {
+    pub(crate) fn next() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for TabId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+pub(crate) enum TabBody {
+    Editor(Entity<Editor>),
+    Lazy(Box<crate::session::TabState>),
+    Start,
+}
+
+enum TopbarBtn {
+    Open,
+    Save,
+    Export,
+    WidthToggle,
+    Theme,
+    Settings,
+}
+
+#[cfg(feature = "shot")]
+#[derive(Clone, Default)]
+pub(crate) struct TopbarShotBounds {
+    pub open: Option<Bounds<Pixels>>,
+    pub save: Option<Bounds<Pixels>>,
+    pub export: Option<Bounds<Pixels>>,
+    pub width_toggle: Option<Bounds<Pixels>>,
+    pub theme: Option<Bounds<Pixels>>,
+    pub settings: Option<Bounds<Pixels>>,
+    pub wide: bool,
+    pub has_note: bool,
+}
+
+#[cfg(feature = "shot")]
+thread_local! {
+    static TOPBAR_SHOT: RefCell<TopbarShotBounds> = RefCell::new(TopbarShotBounds::default());
+}
+
+#[cfg(feature = "shot")]
+pub(crate) fn shot_topbar_bounds() -> TopbarShotBounds {
+    TOPBAR_SHOT.with(|b| b.borrow().clone())
+}
+
+#[cfg(feature = "shot")]
+fn wrap_topbar_shot_btn(el: AnyElement, btn: TopbarBtn) -> AnyElement {
+    div()
+        .relative()
+        .flex_none()
+        .child(el)
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, _, _| {
+                    TOPBAR_SHOT.with(|cell| {
+                        let mut b = cell.borrow_mut();
+                        match btn {
+                            TopbarBtn::Open => b.open = Some(bounds),
+                            TopbarBtn::Save => b.save = Some(bounds),
+                            TopbarBtn::Export => b.export = Some(bounds),
+                            TopbarBtn::WidthToggle => b.width_toggle = Some(bounds),
+                            TopbarBtn::Theme => b.theme = Some(bounds),
+                            TopbarBtn::Settings => b.settings = Some(bounds),
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .into_any_element()
+}
+
+#[cfg(not(feature = "shot"))]
+fn wrap_topbar_shot_btn(el: AnyElement, _btn: TopbarBtn) -> AnyElement {
+    el
+}
+
+pub(super) struct Tab {
+    pub id: TabId,
+    pub path: PathBuf,
+    pub body: TabBody,
+    pub dirty: bool,
+    pub untitled: bool,
+    pub group_id: Option<String>,
+    pub focus: FocusHandle,
+    pub _observer: Option<Subscription>,
+}
+
+impl Tab {
+    pub(crate) fn editor(&self) -> Option<&Entity<Editor>> {
+        match &self.body {
+            TabBody::Editor(ed) => Some(ed),
+            TabBody::Lazy(_) | TabBody::Start => None,
+        }
+    }
+
+    pub(crate) fn is_lazy(&self) -> bool {
+        matches!(self.body, TabBody::Lazy(_))
+    }
+
+    pub(crate) fn lazy_state(&self) -> Option<&crate::session::TabState> {
+        match &self.body {
+            TabBody::Lazy(st) => Some(st),
+            TabBody::Editor(_) | TabBody::Start => None,
+        }
+    }
+
+    pub(crate) fn is_note_tab(&self) -> bool {
+        !self.is_start()
+    }
+
+    pub(crate) fn editor_id(&self) -> Option<EntityId> {
+        self.editor().map(Entity::entity_id)
+    }
+
+    pub(crate) fn is_start(&self) -> bool {
+        matches!(self.body, TabBody::Start)
+    }
+
+    pub(crate) fn is_generated_folder(&self, cx: &App) -> bool {
+        match &self.body {
+            TabBody::Editor(ed) => ed.read(cx).is_generated_index(),
+            TabBody::Lazy(st) => st.generated,
+            TabBody::Start => false,
+        }
+    }
+
+    pub(crate) fn has_changes(&self, cx: &App) -> bool {
+        match &self.body {
+            TabBody::Editor(ed) => ed.read(cx).has_changes(),
+            TabBody::Lazy(st) => st.has_unsaved_draft(),
+            TabBody::Start => false,
+        }
+    }
+
+    pub(crate) fn is_countable(&self) -> bool {
+        !self.is_start()
+    }
+
+    pub(crate) fn can_group(&self) -> bool {
+        !self.is_start()
+    }
+}
+
+impl crate::tabgroups::GroupedTab for Tab {
+    type Id = TabId;
+    fn tab_id(&self) -> TabId {
+        self.id
+    }
+    fn group_id(&self) -> Option<&str> {
+        self.can_group().then_some(self.group_id.as_deref()).flatten()
+    }
+    fn set_group_id(&mut self, group_id: Option<String>) {
+        if self.can_group() {
+            self.group_id = group_id;
+        } else {
+            self.group_id = None;
+        }
+    }
+}
+
+pub(crate) enum StripEntry {
+    GroupHeader(usize),
+    Tab(usize),
+}
+
+impl Shell {
+    pub(crate) fn strip_entries(&self) -> Vec<StripEntry> {
+        let mut out = Vec::with_capacity(self.tabs.len() + self.tab_groups.len());
+        let mut placed: HashSet<&str> = HashSet::new();
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            if let Some(gid) = tab.group_id.as_deref() {
+                if let Some(g_ix) = self.tab_groups.iter().position(|g| g.id == gid) {
+                    if placed.insert(gid) {
+                        out.push(StripEntry::GroupHeader(g_ix));
+                    }
+                    if !self.tab_groups[g_ix].collapsed {
+                        out.push(StripEntry::Tab(ix));
+                    }
+                    continue;
+                }
+            }
+            out.push(StripEntry::Tab(ix));
+        }
+        out
+    }
+
+    pub(crate) fn strip_index_for_tab(&self, tab_ix: usize) -> Option<usize> {
+        let entries = self.strip_entries();
+        if let Some(pos) = entries
+            .iter()
+            .position(|e| matches!(e, StripEntry::Tab(ix) if *ix == tab_ix))
+        {
+            return Some(pos);
+        }
+        let gid = self.tabs.get(tab_ix)?.group_id.as_deref()?;
+        let g_ix = self.tab_groups.iter().position(|g| g.id == gid)?;
+        entries
+            .iter()
+            .position(|e| matches!(e, StripEntry::GroupHeader(ix) if *ix == g_ix))
+    }
+}
+
+fn title(name: &str, dirty: bool, width: f32) -> String {
+    if width <= css::INITIAL_ONLY {
+        let mut initial = String::from(if dirty { "●" } else { "" });
+        initial.extend(name.trim().chars().take(1));
+        return initial;
+    }
+    let mut shown = name;
+    if width <= css::NARROW {
+        if let Some((stem, ext)) = name.rsplit_once('.') {
+            if ["md", "markdown", "mdown", "mkd", "txt"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+                shown = stem;
+            }
+        }
+    }
+    format!("{}{shown}", if dirty { "● " } else { "" })
+}
+
+fn fade(bg: Hsla) -> gpui::Background {
+    linear_gradient(90., linear_color_stop(bg.opacity(0.), 0.), linear_color_stop(bg, 1.))
+}
+
+type ChipBounds = Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>;
+
+enum StripTravel {
+    Still,
+    Drag(Pixels),
+    Flip { from: Pixels, progress: f32 },
+    Enter { chip: String, bounds: ChipBounds, progress: f32 },
+}
+
+impl StripTravel {
+    fn offset(&self, final_x: Pixels) -> Pixels {
+        match self {
+            Self::Still => px(0.0),
+            Self::Drag(delta) => *delta,
+            Self::Flip { from, progress } => (*from - final_x) * (1.0 - progress),
+            Self::Enter { chip, bounds, progress } => {
+                let start = bounds.borrow().iter().find(|(id, _)| id == chip).map_or(final_x, |(_, b)| b.right());
+                (start - final_x).min(px(0.0)) * (1.0 - progress)
+            }
+        }
+    }
+}
+
+/// Only the face moves in prepaint. Layout, focus and pointer handlers stay
+/// on the enclosing control, where the final flex layout put them.
+struct TabFace {
+    child: AnyElement,
+    offset: Rc<Cell<Pixels>>,
+}
+
+impl TabFace {
+    fn new(child: impl IntoElement, offset: &Rc<Cell<Pixels>>) -> Self {
+        Self { child: child.into_any_element(), offset: offset.clone() }
+    }
+}
+
+impl Element for TabFace {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> { None }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, cx: &mut App) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) {
+        window.with_element_offset(point(self.offset.get(), px(0.0)), |window| self.child.prepaint(window, cx));
+    }
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
+        self.child.paint(window, cx);
+    }
+}
+
+#[derive(IntoElement)]
+struct StripControl<H: Fn(&bool, &mut Window, &mut App) + 'static> {
+    tint: crate::motion::HoverTint<H>,
+    travel: StripTravel,
+    radius: f32,
+    offset: Rc<Cell<Pixels>>,
+    record: Box<dyn FnOnce(Bounds<Pixels>)>,
+    children: Vec<AnyElement>,
+}
+
+impl<H: Fn(&bool, &mut Window, &mut App) + 'static> RenderOnce for StripControl<H> {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (mut control, tint_face) = self.tint.control_with_face(window, cx);
+        let mut face = div().absolute().inset_0().rounded(px(self.radius));
+        if let Some(tint_face) = tint_face {
+            face = face.child(tint_face);
+        } else if !matches!(self.travel, StripTravel::Still) {
+            face.style().background = control.style().background.take();
+        }
+        if !matches!(self.travel, StripTravel::Still) {
+            face = face.border_1();
+            face.style().border_color = control.style().border_color.take();
+            if let StripTravel::Enter { progress, .. } = self.travel {
+                control = control.opacity(progress);
+            }
+        }
+        let face = TabFace::new(face, &self.offset);
+        let offset = self.offset;
+        let travel = self.travel;
+        let record = self.record;
+        let bounds = canvas(move |bounds, _, _| {
+            offset.set(travel.offset(bounds.left()));
+            record(bounds);
+        }, |_, _, _, _| {}).absolute().inset_0();
+        control.child(bounds).child(face).children(self.children)
+    }
+}
+
+fn get_group_focus(shell_ent: &Entity<Shell>, gid: &str, cx: &mut App) -> FocusHandle {
+    if let Some(fh) = shell_ent
+        .read(cx)
+        .tab_ext
+        .group_focuses
+        .borrow()
+        .get(gid)
+        .cloned()
+    {
+        return fh;
+    }
+    let fh = cx.focus_handle().tab_stop(true).tab_index(0);
+    shell_ent
+        .read(cx)
+        .tab_ext
+        .group_focuses
+        .borrow_mut()
+        .insert(gid.to_string(), fh.clone());
+    fh
+}
+
+fn get_topbar_focus(shell_ent: &Entity<Shell>, id: &'static str, enabled: bool, cx: &mut App) -> FocusHandle {
+    let existing = shell_ent
+        .read(cx)
+        .tab_ext
+        .topbar_focuses
+        .borrow()
+        .get(id)
+        .cloned();
+    let fh = match existing {
+        Some(fh) => fh,
+        None => {
+            let fh = cx.focus_handle();
+            shell_ent
+                .read(cx)
+                .tab_ext
+                .topbar_focuses
+                .borrow_mut()
+                .insert(id, fh.clone());
+            fh
+        }
+    };
+    fh.tab_stop(enabled).tab_index(0)
+}
+
+fn group_chip_element(
+    shell_ent: &Entity<Shell>,
+    g_ix: usize,
+    travel: StripTravel,
+    window: &Window,
+    cx: &mut Context<TabStripView>,
+) -> AnyElement {
+    let p = crate::theme::palette();
+    let (
+        gid,
+        color,
+        collapsed,
+        group_name,
+        count,
+        any_dirty,
+        active_name,
+        is_dragged,
+        is_drop_into,
+        bounds_slot,
+    ) = {
+        let shell = shell_ent.read(cx);
+        let group = &shell.tab_groups[g_ix];
+        let gid = group.id.clone();
+        let color = group.color;
+        let collapsed = group.collapsed;
+        let group_name = group.name.clone();
+        let mut count = 0usize;
+        let mut any_dirty = false;
+        let mut active_name = None;
+        for (ix, t) in shell.tabs.iter().enumerate() {
+            if t.group_id.as_deref() == Some(gid.as_str()) {
+                count += 1;
+                if t.dirty {
+                    any_dirty = true;
+                }
+                if shell.active == Some(ix) {
+                    active_name = Some(tab_display_name(t));
+                }
+            }
+        }
+        let is_dragged = shell
+            .tab_ext
+            .drag
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.dragged && matches!(&d.subject, DragSubject::Group(id) if id == &gid));
+        let is_drop_into = shell
+            .tab_ext
+            .drag
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.dragged && d.into_group.as_deref() == Some(gid.as_str()));
+        (
+            gid,
+            color,
+            collapsed,
+            group_name,
+            count,
+            any_dirty,
+            active_name,
+            is_dragged,
+            is_drop_into,
+            shell.tab_ext.group_bounds.clone(),
+        )
+    };
+    let gp = p.group(color);
+
+    let show_counts = crate::settings::current().group_counts;
+    let mut tip = format!("{group_name} · {}", t_plural(count, "{n} 篇", "{n} note", "{n} notes"));
+    if let Some(an) = active_name {
+        tip.push_str(&tf!(" · 当前：{an}", an => an));
+    }
+
+    let tab_font = crate::settings::current().tab_size as f32;
+    let tab_line = tab_font * 1.5;
+    let focus = get_group_focus(shell_ent, &gid, cx);
+    let focused_kb = focus.is_focused(window) && window.last_input_was_keyboard();
+
+    let gid_down = gid.clone();
+    let gid_right = gid.clone();
+    let gid_click = gid.clone();
+    let gid_bounds = gid.clone();
+    let gid_left_act = gid.clone();
+    let gid_right_act = gid.clone();
+    let gid_toggle_act = gid.clone();
+    let gid_menu_act = gid.clone();
+    let offset = Rc::new(Cell::new(px(0.0)));
+
+    let sh_left = shell_ent.clone();
+    let sh_right = shell_ent.clone();
+    let sh_toggle = shell_ent.clone();
+    let sh_menu = shell_ent.clone();
+    let sh_esc = shell_ent.clone();
+    let sh_down = shell_ent.clone();
+    let sh_rclick = shell_ent.clone();
+    let sh_click = shell_ent.clone();
+
+    let mut label_row = div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .text_size(px(tab_font))
+        .line_height(px(tab_line))
+        .font_weight(css::LABEL_WEIGHT)
+        .child(
+            div()
+                .min_w_0()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(group_name),
+        );
+    if collapsed && show_counts {
+        label_row = label_row.child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .font_features(tabular_nums())
+                .child(format!(" · {count}")),
+        );
+    }
+    if any_dirty {
+        label_row = label_row.child(div().flex_none().whitespace_nowrap().child(" ●"));
+    }
+
+    let element = div()
+        .id(SharedString::from(format!("tab-group-{gid}")))
+        .key_context("TabGroupChip")
+        .track_focus(&focus)
+        .on_action(move |_: &MoveGroupLeft, w, cx| {
+            sh_left.update(cx, |s, cx| s.move_group_by_keyboard(&gid_left_act, -1, w, cx));
+        })
+        .on_action(move |_: &MoveGroupRight, w, cx| {
+            sh_right.update(cx, |s, cx| s.move_group_by_keyboard(&gid_right_act, 1, w, cx));
+        })
+        .on_action(move |_: &ToggleGroupChip, w, cx| {
+            sh_toggle.update(cx, |s, cx| s.toggle_group_collapsed(&gid_toggle_act, w, cx));
+        })
+        .on_action(move |_: &OpenContextMenu, w, cx| {
+            cx.stop_propagation();
+            sh_menu.update(cx, |s, cx| s.open_group_menu_by_keyboard(&gid_menu_act, w, cx));
+        })
+        .on_action(cx.listener(|_, _: &TabStripNext, w, cx| {
+            w.focus_next(cx);
+            cx.notify();
+        }))
+        .on_action(cx.listener(|_, _: &TabStripPrev, w, cx| {
+            w.focus_prev(cx);
+            cx.notify();
+        }))
+        .on_action(move |_: &TopbarEscape, w, cx| {
+            cx.stop_propagation();
+            sh_esc.update(cx, |s, cx| s.restore_focus(w, cx));
+        })
+        .flex_none()
+        .relative()
+        .max_w(px(css::GROUP_CHIP_MAX_W))
+        .h(px(css::GROUP_CHIP_H))
+        .ml(px(css::GROUP_CHIP_ML))
+        .px(px(css::GROUP_CHIP_PAD_X))
+        .rounded(px(css::GROUP_CHIP_RADIUS))
+        .border_1()
+        .border_color(p.ink.opacity(0.))
+        .bg(gp.fill)
+        .text_color(gp.ink)
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .when(is_dragged, |d| d.opacity(css::DISABLED_OPACITY))
+        .tooltip(crate::tooltip::Tooltip::text(tip))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |_, ev: &gpui::MouseDownEvent, _, cx| {
+            let preview_view = {
+                let s = sh_down.read(cx);
+                s.begin_group_drag_state(gid_down.clone(), ev.position.x);
+                s.tab_ext.preview_view.clone()
+            };
+            if preview_view.read(cx).is_active() {
+                preview_view.update(cx, |pv, cx| pv.hide(None, cx));
+            }
+            cx.notify();
+        }))
+        .on_mouse_down(MouseButton::Right, move |ev: &gpui::MouseDownEvent, w, cx| {
+            cx.stop_propagation();
+            sh_rclick.update(cx, |s, cx| s.open_group_menu(&gid_right, ev.position, w, cx));
+        })
+        .on_click(move |_, w, cx| {
+            sh_click.update(cx, |s, cx| {
+                if s.finish_tab_drag(true, w, cx) {
+                    return;
+                }
+                s.toggle_group_collapsed(&gid_click, w, cx);
+            });
+        });
+    let mut children = vec![TabFace::new(label_row, &offset).into_any_element()];
+    if focused_kb {
+        children.push(
+            TabFace::new(
+                crate::shell_style::focus::ring(css::GROUP_CHIP_RADIUS, crate::shell_style::focus::Kind::Line),
+                &offset,
+            )
+            .into_any_element(),
+        );
+    }
+    if is_drop_into {
+        children.push(crate::shell_style::frame_2(div().absolute().inset_0().rounded(px(css::GROUP_CHIP_RADIUS)), gp.line)
+            .into_any_element());
+    }
+    StripControl {
+        tint: crate::motion::HoverTint {
+            id: SharedString::from(format!("tab-group-hover-{gid}")).into(),
+            element, idle: gp.fill, hover: gp.fill_hover, pressed: None, text: Some((gp.ink, gp.ink)), text_fade: true,
+            timing: (crate::motion::GROUP_TINT, crate::motion::EASE_GEOMETRY, crate::motion::EASE_OUT),
+            on_hover: |_: &bool, _: &mut Window, _: &mut App| {},
+        },
+        travel,
+        radius: css::GROUP_CHIP_RADIUS,
+        offset,
+        record: Box::new(move |b| {
+            let mut v = bounds_slot.borrow_mut();
+            if let Some(slot) = v.iter_mut().find(|(id, _)| *id == gid_bounds) {
+                slot.1 = b;
+            } else {
+                v.push((gid_bounds, b));
+            }
+        }),
+        children,
+    }.into_any_element()
+}
+
+fn close_tab_with_overlays(s: &mut Shell, id: TabId, w: &mut Window, cx: &mut Context<Shell>) {
+    let Some(ix) = s.index_of_tab(id) else {
+        return;
+    };
+    let menu_focused = s.tab_ext.menu.as_ref().is_some_and(|m| m.focus.is_focused(w));
+    let closing_inactive = s.active != Some(ix);
+    s.close_tab_menu(false, w, cx);
+    s.hide_tab_preview(None, cx);
+    s.close(ix, w, cx);
+    if menu_focused && closing_inactive && s.accepting_input() {
+        s.restore_focus(w, cx);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tab_element(
+    shell_ent: &Entity<Shell>,
+    ix: usize,
+    child_ix: usize,
+    viewport: f32,
+    travel: StripTravel,
+    window: &Window,
+    cx: &mut Context<TabStripView>,
+) -> AnyElement {
+    let p = crate::theme::palette();
+    let (
+        id,
+        id_u64,
+        active,
+        bright,
+        tab_icon,
+        name,
+        dirty,
+        draft_over_cap,
+        focused,
+        tab_kb_focused,
+        tab_focus,
+        scroll,
+        dragged_this,
+        bounds_slot,
+    ) = {
+        let shell = shell_ent.read(cx);
+        let tab = &shell.tabs[ix];
+        let id = tab.id;
+        let id_u64 = id.as_u64();
+        let active = shell.active == Some(ix);
+        // The bright face follows the press immediately. Widths change only on activation.
+        let bright = shell.tab_ext.pressed_tab.get().map_or(active, |pressed| pressed == id);
+        let is_start = tab.is_start();
+        let is_folder = tab.is_generated_folder(cx);
+        let tab_icon = if is_start {
+            Some(Icon::Home)
+        } else if is_folder {
+            Some(Icon::Folder)
+        } else {
+            None
+        };
+        let name = tab_display_name(tab);
+        let dirty = !is_start && !is_folder && tab.dirty;
+        let draft_over_cap = dirty && tab.editor_id().is_some_and(|eid| shell.disk.draft_over_cap.contains(&eid));
+        let focused = tab.focus.contains_focused(window, cx); // CSS :focus-within includes the close button.
+        let tab_kb_focused = tab.focus.is_focused(window) && window.last_input_was_keyboard();
+        let tab_focus = tab.focus.clone().tab_stop(active).tab_index(0);
+        let dragged_this = shell
+            .tab_ext
+            .drag
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.dragged && matches!(d.subject, DragSubject::Tab(tid) if tid == id));
+        (
+            id,
+            id_u64,
+            active,
+            bright,
+            tab_icon,
+            name,
+            dirty,
+            draft_over_cap,
+            focused,
+            tab_kb_focused,
+            tab_focus,
+            shell.tab_scroll.clone(),
+            dragged_this,
+            shell.tab_ext.tab_bounds.clone(),
+        )
+    };
+    let group = format!("tab-{id}");
+    let shell_close = shell_ent.clone();
+    let shell_esc = shell_ent.clone();
+    let sh_close_click = shell_ent.clone();
+    let close_tab = move |_: &gpui::ClickEvent, w: &mut Window, cx: &mut App| {
+        cx.stop_propagation();
+        sh_close_click.update(cx, |s, cx| close_tab_with_overlays(s, id, w, cx));
+    };
+    let content_group = group.clone();
+    let offset = Rc::new(Cell::new(px(0.0)));
+    let content_offset = offset.clone();
+    let icon_color = if bright || focused { p.ink } else { p.muted };
+    let content = container_query(move |size, _, _| {
+        let width = f32::from(size.width);
+        let narrow = width <= css::NARROW;
+        let initial = width <= css::INITIAL_ONLY;
+        let tab_font = crate::settings::current().tab_size as f32;
+        let tab_line = tab_font * 1.5;
+        let initial_font = tab_font + 1.;
+        let initial_line = initial_font * 1.3;
+        let mut label = div().relative().min_w_0().h_full().flex_1().flex().items_center()
+            .overflow_hidden().border_1().border_color(p.ink.opacity(0.))
+            .text_size(px(tab_font)).line_height(px(tab_line))
+            .font_weight(if bright { css::ACTIVE_WEIGHT } else { css::LABEL_WEIGHT });
+        if initial {
+            label = label.justify_center().text_size(px(initial_font)).line_height(px(initial_line));
+        } else {
+            label = label.py(px(css::LABEL_Y))
+                .pl(px(if narrow { css::NARROW_LEFT } else { css::LABEL_LEFT }))
+                .pr(px(if narrow { css::NARROW_RIGHT } else { css::LABEL_RIGHT }));
+        }
+        if let Some(ic) = tab_icon && initial {
+            label = label.child(icons::icon(ic, icons::COMPACT_GLYPH, icon_color).flex_none());
+        } else {
+            if let Some(ic) = tab_icon {
+                label = label.child(
+                    icons::icon(ic, icons::COMPACT_GLYPH, icon_color)
+                        .flex_none()
+                        .mr(px(space::S1)),
+                );
+            }
+            if draft_over_cap {
+                label = label.child(div().flex_none().text_color(p.danger).child(if initial { "⚠" } else { "⚠ " }));
+            }
+            label = label.child(div().min_w_0().whitespace_nowrap().overflow_hidden()
+                .when(!narrow, |d| d.text_ellipsis()).child(title(&name, dirty && !draft_over_cap, width)));
+        }
+        if narrow && !initial {
+            let normal = if bright { p.tab_active } else if focused { p.tab_inactive_hover } else { p.tab_inactive };
+            label = label.child(div().absolute().right_0().top_0().bottom_0().w(px(css::FADE))
+                .bg(fade(normal)).when(!bright && !active, |d|
+                    d.group_hover(content_group.clone(), |s| s.bg(fade(p.tab_inactive_hover)))));
+        }
+        let mut row = div().size_full().flex().items_center().child(TabFace::new(label, &content_offset));
+        if !narrow {
+            // tab-bar.js overflow(): hide an edge-clipped close target but leave its slot.
+            let clipped = scroll.bounds_for_item(child_ix).is_some_and(|b| {
+                let view = scroll.bounds();
+                let left = b.left() + scroll.offset().x + px(css::BORDER);
+                let right = left + size.width - px(css::CLOSE_MARGIN);
+                let close_left = right - px(css::CLOSE);
+                (close_left.min(view.right()) - left.max(view.left())) < px(css::MIN)
+                    || close_left < view.left() || right > view.right()
+            });
+            let slot = div().size(px(css::CLOSE)).mr(px(css::CLOSE_MARGIN)).flex_none();
+            if clipped {
+                row = row.child(slot);
+            } else {
+                let close_group = format!("close-{id}");
+                let shell_close = shell_close.clone();
+                let shell_esc = shell_esc.clone();
+                row = row.child(slot.id(("close-tab", id_u64)).group(close_group.clone())
+                    .key_context("TopbarButton").tab_index(0)
+                    .flex().items_center().justify_center().rounded(px(css::BUTTON_RADIUS))
+                    .border_1().border_color(p.ink.opacity(0.))
+                    .when(!active && !focused, |d| d.opacity(0.).group_hover(content_group, |s| s.opacity(1.)))
+                    .focus(|s| s.opacity(1.))
+                    .focus_visible(move |s| s.opacity(1.).border_color(p.accent))
+                    .on_action(move |_: &TopbarActivate, w, cx| {
+                        cx.stop_propagation();
+                        shell_close.update(cx, |s, cx| close_tab_with_overlays(s, id, w, cx));
+                    })
+                    .on_action(|_: &TabStripNext, w, cx| {
+                        cx.stop_propagation();
+                        w.focus_next(cx);
+                        w.refresh();
+                    })
+                    .on_action(|_: &TabStripPrev, w, cx| {
+                        cx.stop_propagation();
+                        w.focus_prev(cx);
+                        w.refresh();
+                    })
+                    .on_action(move |_: &TopbarEscape, w, cx| {
+                        cx.stop_propagation();
+                        shell_esc.update(cx, |s, cx| s.restore_focus(w, cx));
+                    })
+                    .child(TabFace::new(div().size_full().flex().items_center().justify_center()
+                        .rounded(px(css::BUTTON_RADIUS)).group_hover(close_group.clone(), |s| s.bg(p.hover))
+                        .child(icons::icon(Icon::Close, css::CLOSE_ICON, p.muted)
+                            .group_hover(close_group, |s| s.text_color(p.ink))), &content_offset))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(close_tab));
+            }
+        }
+        row
+    });
+
+    let sh_ml = shell_ent.clone();
+    let sh_mr = shell_ent.clone();
+    let sh_act = shell_ent.clone();
+    let sh_menu = shell_ent.clone();
+    let sh_nl = shell_ent.clone();
+    let sh_nr = shell_ent.clone();
+    let sh_nh = shell_ent.clone();
+    let sh_ne = shell_ent.clone();
+    let sh_esc = shell_ent.clone();
+    let sh_down = shell_ent.clone();
+    let sh_rdown = shell_ent.clone();
+    let sh_up = shell_ent.clone();
+    let sh_uout = shell_ent.clone();
+    let sh_click = shell_ent.clone();
+    let sh_mid = shell_ent.clone();
+    let sh_hov = shell_ent.clone();
+
+    let element = div().id(("tab", id_u64)).group(group).key_context("TabItem").track_focus(&tab_focus)
+        .on_action(move |_: &MoveTabLeft, w, cx| {
+            sh_ml.update(cx, |s, cx| s.move_tab_by_keyboard(id, -1, w, cx));
+        })
+        .on_action(move |_: &MoveTabRight, w, cx| {
+            sh_mr.update(cx, |s, cx| s.move_tab_by_keyboard(id, 1, w, cx));
+        })
+        .on_action(move |_: &TabActivate, w, cx| {
+            cx.stop_propagation();
+            sh_act.update(cx, |s, cx| {
+                if let Some(ix) = s.index_of_tab(id) { s.activate(ix, w, cx); }
+            });
+        })
+        .on_action(move |_: &OpenContextMenu, w, cx| {
+            cx.stop_propagation();
+            sh_menu.update(cx, |s, cx| s.open_tab_menu_by_keyboard(id, w, cx));
+        })
+        .on_action(move |_: &TabNavLeft, w, cx| {
+            sh_nl.update(cx, |s, cx| s.nav_visible_tab(id, -1, w, cx));
+        })
+        .on_action(move |_: &TabNavRight, w, cx| {
+            sh_nr.update(cx, |s, cx| s.nav_visible_tab(id, 1, w, cx));
+        })
+        .on_action(move |_: &TabNavHome, w, cx| {
+            sh_nh.update(cx, |s, cx| s.nav_visible_tab(id, -2, w, cx));
+        })
+        .on_action(move |_: &TabNavEnd, w, cx| {
+            sh_ne.update(cx, |s, cx| s.nav_visible_tab(id, 2, w, cx));
+        })
+        .on_action(cx.listener(|_, _: &TabStripNext, w, cx| {
+            w.focus_next(cx);
+            cx.notify();
+        }))
+        .on_action(cx.listener(|_, _: &TabStripPrev, w, cx| {
+            w.focus_prev(cx);
+            cx.notify();
+        }))
+        .on_action(move |_: &TopbarEscape, w, cx| {
+            cx.stop_propagation();
+            sh_esc.update(cx, |s, cx| s.restore_focus(w, cx));
+        })
+        .flex_initial().flex_basis(px(css::BASIS)).w(px(css::BASIS))
+        .min_w(px(css::min_width(active, viewport)))
+        .h(px(css::HEIGHT)).rounded(px(css::RADIUS)).border_1().cursor_pointer()
+        .border_color(if bright { p.line } else { p.ink.opacity(0.) })
+        .bg(if bright { p.tab_active } else { p.tab_inactive })
+        .text_color(if bright { p.ink } else { p.muted })
+        .when(dragged_this, |d| d.opacity(css::DISABLED_OPACITY))
+        .when(!bright && !active && focused, |d| d.bg(p.tab_inactive_hover).text_color(p.ink))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |_, ev: &gpui::MouseDownEvent, _, cx| {
+            let preview_view = {
+                let s = sh_down.read(cx);
+                s.tab_ext.pressed_tab.set(Some(id));
+                s.begin_tab_drag_state(id, ev.position.x);
+                s.tab_ext.preview_view.clone()
+            };
+            if preview_view.read(cx).is_active() {
+                preview_view.update(cx, |pv, cx| pv.hide(Some(id), cx));
+            }
+            cx.notify();
+        }))
+        .on_mouse_down(MouseButton::Right, move |ev: &gpui::MouseDownEvent, w, cx| {
+            cx.stop_propagation();
+            sh_rdown.update(cx, |s, cx| s.open_tab_menu(id, ev.position, w, cx));
+        })
+        .on_mouse_up(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+            if sh_up.read(cx).tab_ext.pressed_tab.take().is_some() { cx.notify(); }
+        }))
+        .on_mouse_up_out(MouseButton::Left, cx.listener(move |_, _, _, cx| {
+            let slot = &sh_uout.read(cx).tab_ext.pressed_tab;
+            if slot.get() == Some(id) { slot.set(None); cx.notify(); }
+        }))
+        .on_click(move |_, w, cx| {
+            sh_click.update(cx, |s, cx| {
+                if s.finish_tab_drag(true, w, cx) {
+                    return;
+                }
+                if let Some(ix) = s.index_of_tab(id) { s.activate(ix, w, cx); }
+            });
+        })
+        .on_aux_click(move |e: &gpui::ClickEvent, w, cx| {
+            if e.is_middle_click() {
+                cx.stop_propagation();
+                sh_mid.update(cx, |s, cx| close_tab_with_overlays(s, id, w, cx));
+            }
+        })
+        .relative();
+    let hover = move |on: &bool, _: &mut Window, cx: &mut App| {
+        let preview_view = {
+            let s = sh_hov.read(cx);
+            if s.tab_ext.drag.borrow().is_some() {
+                return;
+            }
+            s.tab_ext.preview_view.clone()
+        };
+        preview_view.update(cx, |pv, cx| pv.hover_tab(id, *on, cx));
+    };
+    // One element shape in every state: a press re-renders the tab between mouse
+    // down and up, and a changed shape drops GPUI's pending click (no switch).
+    // The pressed or active tab takes no hover tint; a press shows at once
+    // (its own tween key), as in Electron (tab-bar.css: no transition).
+    let (tween, idle, hover_fill, text) = if bright || active {
+        let fill = if bright { p.tab_active } else { p.tab_inactive };
+        ("tab-still", fill, fill, None)
+    } else {
+        let (idle, ink) = if focused { (p.tab_inactive_hover, p.ink) } else { (p.tab_inactive, p.muted) };
+        ("tab-hover", idle, p.tab_inactive_hover, Some((ink, p.ink)))
+    };
+    let mut children = vec![content.into_any_element()];
+    if tab_kb_focused {
+        children.push(
+            TabFace::new(
+                crate::shell_style::focus::ring(css::RADIUS, crate::shell_style::focus::Kind::Line),
+                &offset,
+            )
+            .into_any_element(),
+        );
+    }
+    StripControl {
+        tint: crate::motion::HoverTint {
+            id: (tween, id_u64).into(), element, idle, hover: hover_fill,
+            pressed: None, text, text_fade: false,
+            timing: (crate::motion::BUTTON_TINT, crate::motion::EASE, crate::motion::EASE),
+            on_hover: hover,
+        },
+        travel,
+        radius: css::RADIUS,
+        offset,
+        record: Box::new(move |b| {
+            let mut v = bounds_slot.borrow_mut();
+            if let Some(slot) = v.iter_mut().find(|(tid, _)| *tid == id) {
+                slot.1 = b;
+            } else {
+                v.push((id, b));
+            }
+        }),
+        children,
+    }.into_any_element()
+}
+
+fn tab_strip_wheel(scroll: ScrollHandle, glide: TabStripGlide, shell_id: EntityId) -> impl IntoElement {
+    let scroll_bounds = scroll.clone();
+    canvas(
+        move |_, window, _| window.insert_hitbox(scroll_bounds.bounds(), gpui::HitboxBehavior::Normal),
+        move |_, hitbox, window, _| {
+            let scroll = scroll;
+            let glide = glide;
+            window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                match classify_tab_wheel(ev.delta) {
+                    Some(TabWheelAction::Browse { delta, smooth }) => {
+                        glide.browse(delta, smooth, &scroll, shell_id, window, cx);
+                        cx.stop_propagation();
+                    }
+                    Some(TabWheelAction::HorizontalDirect { delta }) => {
+                        glide.direct_horizontal(delta, &scroll, shell_id, cx);
+                        cx.stop_propagation();
+                    }
+                    None => {}
+                }
+            });
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_0()
+}
+
+fn browse_button(
+    scroll: ScrollHandle,
+    glide: TabStripGlide,
+    shell_id: EntityId,
+    back: bool,
+    width: f32,
+) -> AnyElement {
+    // Prepaint after the strip so disabled state uses this frame's clamped scroll offset.
+    container_query(move |_, _, _| {
+        let p = crate::theme::palette();
+        let left = -scroll.offset().x;
+        let epsilon = px(css::OVERFLOW_EPSILON);
+        let enabled = if back { left >= epsilon } else { scroll.max_offset().x - left > epsilon };
+        let scroll = scroll.clone();
+        let glide = glide.clone();
+        div().id(if back { "tabs-back" } else { "tabs-forward" })
+            .size_full().flex().items_center().justify_center().rounded(px(css::BUTTON_RADIUS))
+            .child(icons::icon(if back { Icon::ChevronLeft } else { Icon::ChevronRight }, css::NAV_ICON, p.ink))
+            .when(!enabled, |d| d.opacity(css::DISABLED_OPACITY))
+            .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(p.hover))
+                .on_click(move |_, window, cx| {
+                    let step = f32::from(scroll.bounds().size.width) * css::BROWSE_FRACTION;
+                    let delta = if back { -step } else { step };
+                    glide.browse(delta, true, &scroll, shell_id, window, cx);
+                }))
+    }).w(px(width)).h(px(css::NAV_HEIGHT)).flex_none().into_any_element()
+}
+
+fn topbar_kb_wrap_with(
+    fh: FocusHandle,
+    id: &'static str,
+    enabled: bool,
+    el: AnyElement,
+    on_activate: Rc<dyn Fn(&mut Window, &mut App)>,
+    on_next: Rc<dyn Fn(&mut Window, &mut App)>,
+    on_prev: Rc<dyn Fn(&mut Window, &mut App)>,
+    on_escape: Rc<dyn Fn(&mut Window, &mut App)>,
+    window: &Window,
+) -> AnyElement {
+    let focused_kb = enabled && fh.is_focused(window) && window.last_input_was_keyboard();
+    div()
+        .id(SharedString::from(format!("kb-{id}")))
+        .relative()
+        .flex_none()
+        .key_context("TopbarButton")
+        .track_focus(&fh)
+        .on_action(move |_: &TopbarActivate, w, cx| {
+            cx.stop_propagation();
+            if enabled {
+                on_activate(w, cx);
+            }
+        })
+        .on_action(move |_: &TabStripNext, w, cx| {
+            cx.stop_propagation();
+            on_next(w, cx);
+        })
+        .on_action(move |_: &TabStripPrev, w, cx| {
+            cx.stop_propagation();
+            on_prev(w, cx);
+        })
+        .on_action(move |_: &TopbarEscape, w, cx| {
+            cx.stop_propagation();
+            on_escape(w, cx);
+        })
+        .child(el)
+        .when(focused_kb, |d| {
+            d.child(crate::shell_style::focus::ring(radius::SM, crate::shell_style::focus::Kind::Button))
+        })
+        .into_any_element()
+}
+
+fn topbar_kb_wrap(
+    shell: &mut Shell,
+    id: &'static str,
+    enabled: bool,
+    el: AnyElement,
+    on_activate: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+    window: &Window,
+    cx: &mut Context<Shell>,
+) -> AnyElement {
+    let fh = shell.topbar_focus_handle(id, enabled, cx);
+    let sh_act = cx.entity();
+    let sh_next = cx.entity();
+    let sh_prev = cx.entity();
+    let sh_esc = cx.entity();
+    topbar_kb_wrap_with(
+        fh,
+        id,
+        enabled,
+        el,
+        Rc::new(move |w, cx| sh_act.update(cx, |s, cx| on_activate(s, w, cx))),
+        Rc::new(move |w, cx| {
+            w.focus_next(cx);
+            sh_next.update(cx, |s, cx| {
+                s.tab_ext.strip_view.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            });
+        }),
+        Rc::new(move |w, cx| {
+            w.focus_prev(cx);
+            sh_prev.update(cx, |s, cx| {
+                s.tab_ext.strip_view.update(cx, |_, cx| cx.notify());
+                cx.notify();
+            });
+        }),
+        Rc::new(move |w, cx| sh_esc.update(cx, |s, cx| s.restore_focus(w, cx))),
+        window,
+    )
+}
+
+fn history_controls(shell: &mut Shell, window: &Window, cx: &mut Context<Shell>) -> AnyElement {
+    let p = crate::theme::palette();
+    let can_back = shell.can_navigate(-1);
+    let can_fwd = shell.can_navigate(1);
+    let mut btn = |id: &'static str, ic: Icon, tip: &'static str, enabled: bool, dir: i32| {
+        let mut b = icons::standard_icon_box(id, ic, p.ink)
+            .tooltip(crate::tooltip::Tooltip::text(tip));
+        if !enabled {
+            b = b.opacity(css::DISABLED_OPACITY);
+        } else {
+            b = b
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |s, _, w, cx| s.travel_history(dir, w, cx)));
+        }
+        topbar_kb_wrap(shell, id, enabled, b.into_any_element(), move |s, w, cx| s.travel_history(dir, w, cx), window, cx)
+    };
+    let back_el = btn("history-back", Icon::ChevronLeft, t("后退 · Alt+←"), can_back, -1);
+    let fwd_el = btn("history-forward", Icon::ChevronRight, t("前进 · Alt+→"), can_fwd, 1);
+    div()
+        .id("history-controls")
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(0.))
+        .child(back_el)
+        .child(fwd_el)
+        .into_any_element()
+}
+
+pub(crate) fn tab_entry_visible(
+    item_bounds: Option<Bounds<Pixels>>,
+    view_bounds: Bounds<Pixels>,
+    scroll_x: Pixels,
+    overscan: Pixels,
+) -> bool {
+    if view_bounds.size.width <= px(1.0) {
+        return true;
+    }
+    let Some(b) = item_bounds else {
+        return true;
+    };
+    let left = b.left() + scroll_x;
+    let right = b.right() + scroll_x;
+    right >= view_bounds.left() - overscan && left <= view_bounds.right() + overscan
+}
+
+pub struct TabStripView {
+    shell: WeakEntity<Shell>,
+}
+
+impl TabStripView {
+    pub(crate) fn new(shell: WeakEntity<Shell>, cx: &mut Context<Shell>) -> Entity<Self> {
+        let shell_ent = cx.entity();
+        cx.new(|strip_cx| {
+            strip_cx.observe(&shell_ent, |_, _, cx| cx.notify()).detach();
+            Self { shell }
+        })
+    }
+
+    pub(crate) fn update_tab_drag(
+        &mut self,
+        x: Pixels,
+        pressed_left: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(shell) = self.shell.upgrade() else {
+            return;
+        };
+        if !pressed_left {
+            shell.update(cx, |s, cx| {
+                let _ = s.finish_tab_drag(false, window, cx);
+            });
+            return;
+        }
+        let (start_x, was_dragged) = {
+            let s = shell.read(cx);
+            let borrow = s.tab_ext.drag.borrow();
+            let Some(drag) = borrow.as_ref() else {
+                return;
+            };
+            (drag.start_x, drag.dragged)
+        };
+        let became_dragged = !was_dragged && f32::from(x - start_x).abs() > crate::shell_style::tab_preview::DRAG_SLOP;
+        if became_dragged {
+            let preview_view = {
+                let s = shell.read(cx);
+                s.set_tab_drag_fast(true, cx);
+                *s.tab_ext.flip.borrow_mut() = None;
+                s.tab_ext.pressed_tab.set(None);
+                s.tab_ext.preview_view.clone()
+            };
+            if preview_view.read(cx).is_active() {
+                preview_view.update(cx, |pv, cx| pv.hide(None, cx));
+            }
+        }
+        let is_dragged = was_dragged || became_dragged;
+        let s = shell.read(cx);
+        if is_dragged {
+            if let Some(drag) = s.tab_ext.drag.borrow_mut().as_mut() {
+                drag.current_x = x;
+                drag.dragged = true;
+            }
+            s.recompute_tab_drag_target();
+            self.step_tab_drag_autoscroll(window, cx);
+            cx.notify();
+        } else if let Some(drag) = s.tab_ext.drag.borrow_mut().as_mut() {
+            drag.current_x = x;
+        }
+    }
+
+    fn step_tab_drag_autoscroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shell) = self.shell.upgrade() else {
+            return;
+        };
+        let need_schedule = {
+            let s = shell.read(cx);
+            let Some((x, dragged, frame_pending)) = s
+                .tab_ext
+                .drag
+                .borrow()
+                .as_ref()
+                .map(|d| (d.current_x, d.dragged, d.scroll_frame_pending))
+            else {
+                return;
+            };
+            if !dragged {
+                return;
+            }
+            let strip_bounds = s.tab_scroll.bounds();
+            let delta = crate::tabbar_ext::tab_edge_scroll_delta(
+                f32::from(x),
+                f32::from(strip_bounds.left()),
+                f32::from(strip_bounds.right()),
+            );
+            if delta == 0.0 {
+                return;
+            }
+            let before = s.tab_scroll.offset();
+            let max_x = s.tab_scroll.max_offset().x;
+            let next_x = (before.x + px(delta)).clamp(-max_x, px(0.0));
+            if next_x == before.x {
+                return;
+            }
+            s.tab_scroll.set_offset(point(next_x, before.y));
+            s.shift_cached_tab_bounds(next_x - before.x);
+            s.recompute_tab_drag_target();
+            let sched = !frame_pending;
+            if sched {
+                if let Some(drag) = s.tab_ext.drag.borrow_mut().as_mut() {
+                    drag.scroll_frame_pending = true;
+                }
+            }
+            sched
+        };
+        cx.notify();
+        if !need_schedule {
+            return;
+        }
+        let owner = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = owner.update(cx, |strip, cx| {
+                let Some(shell) = strip.shell.upgrade() else {
+                    return;
+                };
+                {
+                    let s = shell.read(cx);
+                    let mut drag_ref = s.tab_ext.drag.borrow_mut();
+                    let Some(drag) = drag_ref.as_mut() else {
+                        return;
+                    };
+                    if !drag.scroll_frame_pending {
+                        return;
+                    }
+                    drag.scroll_frame_pending = false;
+                }
+                strip.step_tab_drag_autoscroll(window, cx);
+            });
+        });
+    }
+}
+
+impl Render for TabStripView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell_ent) = self.shell.upgrade() else {
+            return div().into_any_element();
+        };
+        let viewport = f32::from(window.viewport_size().width);
+        let strip_id = cx.entity_id();
+        let own = crate::winchrome::own_window_controls();
+        let sh_new = shell_ent.clone();
+        let sh_nav = cx.entity();
+        let sh_prev = cx.entity();
+        let sh_next_shell = shell_ent.clone();
+        let sh_prev_shell = shell_ent.clone();
+        let sh_esc = shell_ent.clone();
+        let (
+            fullscreen,
+            slot_strip,
+            tab_scroll,
+            glide,
+            group_bounds,
+            tab_bounds,
+            drop_indicator,
+            new_tab_bounds,
+            minimum,
+            visible_count,
+            has_flip,
+            flip_gen,
+            entries,
+        ) = {
+            let shell = shell_ent.read(cx);
+            shell.tab_ext.glide.note_active_tab(shell.active_tab().map(|t| t.id));
+            let fullscreen = shell.is_fullscreen_ui(window);
+            let slot_strip = shell.win_chrome.bounds.clone();
+            let entries = shell.strip_entries();
+            let mut minimum = 0.0f32;
+            let mut visible_count = 0usize;
+            let mut active_visible = false;
+            for entry in &entries {
+                visible_count += 1;
+                match entry {
+                    StripEntry::GroupHeader(_) => {
+                        minimum += css::GROUP_CHIP_MIN_W + css::GROUP_CHIP_ML;
+                    }
+                    StripEntry::Tab(ix) => {
+                        minimum += css::MIN;
+                        if shell.active == Some(*ix) {
+                            active_visible = true;
+                        }
+                    }
+                }
+            }
+            minimum += visible_count.saturating_sub(1) as f32 * css::GAP;
+            if active_visible {
+                minimum += css::min_width(true, viewport) - css::MIN;
+            }
+            (
+                fullscreen,
+                slot_strip,
+                shell.tab_scroll.clone(),
+                shell.tab_ext.glide.clone(),
+                shell.tab_ext.group_bounds.clone(),
+                shell.tab_ext.tab_bounds.clone(),
+                shell.render_tab_drop_indicator(),
+                shell.tab_ext.new_tab_bounds.clone(),
+                minimum,
+                visible_count,
+                shell.tab_ext.flip.borrow().is_some(),
+                shell.tab_ext.flip_generation.get(),
+                entries,
+            )
+        };
+
+        let (flip_progress, flipping) = if has_flip {
+            crate::motion::enter_progress(
+                ("tab-fold", flip_gen),
+                (crate::motion::TAB_FOLD, crate::motion::EASE_GEOMETRY),
+                window,
+                cx,
+            )
+        } else {
+            (1.0, false)
+        };
+
+        enum PreparedItem {
+            Group {
+                g_ix: usize,
+                travel: StripTravel,
+            },
+            Tab {
+                t_ix: usize,
+                child_ix: usize,
+                travel: StripTravel,
+            },
+            CulledTab,
+        }
+
+        let (prepared, group_lines) = {
+            let shell = shell_ent.read(cx);
+            if !flipping {
+                *shell.tab_ext.flip.borrow_mut() = None;
+            }
+            let flip = shell.tab_ext.flip.borrow().clone();
+            let drag = shell
+                .tab_ext
+                .drag
+                .borrow()
+                .as_ref()
+                .filter(|d| d.dragged)
+                .map(|d| (d.subject.clone(), d.current_x - d.start_x + d.start_scroll_x - shell.tab_scroll.offset().x));
+            let group_lines: Vec<(String, crate::tabgroups::GroupColor, TabId)> =
+                if flip.is_none() && drag.is_none() && !shell.tab_groups.is_empty() {
+                    shell
+                        .tab_groups
+                        .iter()
+                        .filter(|g| !g.collapsed)
+                        .filter_map(|g| {
+                            let last_id = shell
+                                .tabs
+                                .iter()
+                                .rev()
+                                .find(|t| t.group_id.as_deref() == Some(g.id.as_str()))
+                                .map(|t| t.id)?;
+                            Some((g.id.clone(), g.color, last_id))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            let last_group_tabs: HashSet<TabId> = group_lines.iter().map(|(_, _, id)| *id).collect();
+            let view_bounds = shell.tab_scroll.bounds();
+            let scroll_x = shell.tab_scroll.offset().x;
+            let overscan = px(css::BASIS);
+            let mut culled_ids: Vec<TabId> = Vec::new();
+
+            let prepared: Vec<PreparedItem> = entries
+                .into_iter()
+                .enumerate()
+                .map(|(child_ix, entry)| match entry {
+                    StripEntry::GroupHeader(g_ix) => {
+                        let gid = &shell.tab_groups[g_ix].id;
+                        let travel = if let Some((DragSubject::Group(held), delta)) = &drag
+                            && held == gid
+                        {
+                            StripTravel::Drag(*delta)
+                        } else if let Some(&from) = flip.as_ref().and_then(|flip| flip.chips.get(gid)) {
+                            StripTravel::Flip { from, progress: flip_progress }
+                        } else {
+                            StripTravel::Still
+                        };
+                        PreparedItem::Group { g_ix, travel }
+                    }
+                    StripEntry::Tab(t_ix) => {
+                        let tab = &shell.tabs[t_ix];
+                        let id = tab.id;
+                        let active = shell.active == Some(t_ix);
+                        let dragged_this = drag
+                            .as_ref()
+                            .is_some_and(|(subj, _)| matches!(subj, DragSubject::Tab(held) if *held == id));
+                        let focused = tab.focus.contains_focused(window, cx);
+                        let keep_live = active
+                            || dragged_this
+                            || focused
+                            || flip.is_some()
+                            || last_group_tabs.contains(&id)
+                            || tab_entry_visible(
+                                shell.tab_scroll.bounds_for_item(child_ix),
+                                view_bounds,
+                                scroll_x,
+                                overscan,
+                            );
+                        if !keep_live {
+                            culled_ids.push(id);
+                            return PreparedItem::CulledTab;
+                        }
+                        let travel = if let Some((DragSubject::Tab(held), delta)) = &drag
+                            && *held == id
+                        {
+                            StripTravel::Drag(*delta)
+                        } else if let Some(flip) = &flip {
+                            match flip.tabs.get(&id) {
+                                Some(&from) => StripTravel::Flip { from, progress: flip_progress },
+                                None if tab.group_id.as_deref() == Some(flip.group.as_str()) => StripTravel::Enter {
+                                    chip: flip.group.clone(),
+                                    bounds: shell.tab_ext.group_bounds.clone(),
+                                    progress: flip_progress,
+                                },
+                                None => StripTravel::Still,
+                            }
+                        } else {
+                            StripTravel::Still
+                        };
+                        PreparedItem::Tab { t_ix, child_ix, travel }
+                    }
+                })
+                .collect();
+            if !culled_ids.is_empty() {
+                shell
+                    .tab_ext
+                    .tab_bounds
+                    .borrow_mut()
+                    .retain(|(tid, _)| !culled_ids.contains(tid));
+            }
+            (prepared, group_lines)
+        };
+
+        let children: Vec<AnyElement> = prepared
+            .into_iter()
+            .map(|item| match item {
+                PreparedItem::Group { g_ix, travel } => {
+                    group_chip_element(&shell_ent, g_ix, travel, window, cx)
+                }
+                PreparedItem::Tab { t_ix, child_ix, travel } => {
+                    tab_element(&shell_ent, t_ix, child_ix, viewport, travel, window, cx)
+                }
+                PreparedItem::CulledTab => div()
+                    .flex_initial()
+                    .flex_basis(px(css::BASIS))
+                    .w(px(css::BASIS))
+                    .min_w(px(css::min_width(false, viewport)))
+                    .h(px(css::HEIGHT))
+                    .into_any_element(),
+            })
+            .collect();
+        let new_fh = get_topbar_focus(&shell_ent, "new-note", true, cx);
+
+        let sh_leave = shell_ent.clone();
+        let tabs = div().id("note-tabs").flex_initial().min_w_0().h_full().flex().items_center()
+            .gap(px(css::GAP)).overflow_hidden().overflow_x_scroll().track_scroll(&tab_scroll)
+            .on_hover(move |on: &bool, _, cx| {
+                if !*on {
+                    let preview_view = sh_leave.read(cx).tab_ext.preview_view.clone();
+                    preview_view.update(cx, |pv, cx| pv.leave_strip(cx));
+                }
+            })
+            .children(children)
+            .child(tab_strip_wheel(tab_scroll.clone(), glide.clone(), strip_id));
+        let group_lines_el = (!group_lines.is_empty()).then(|| {
+            let tab_scroll = tab_scroll.clone();
+            let lines = canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    let strip_bounds = tab_scroll.bounds();
+                    let g_map = group_bounds.borrow();
+                    let t_map = tab_bounds.borrow();
+                    for (gid, color, last_tab_id) in &group_lines {
+                        let first = g_map.iter().find(|(id, _)| id == gid).map(|(_, b)| *b);
+                        let last = t_map.iter().find(|(tid, _)| *tid == *last_tab_id).map(|(_, b)| *b);
+                        if let (Some(first_b), Some(last_b)) = (first, last) {
+                            let left = (first_b.left() + px(css::GROUP_LINE_INSET)).max(strip_bounds.left());
+                            let right = (last_b.right() - px(css::GROUP_LINE_INSET)).min(strip_bounds.right());
+                            if right > left {
+                                let y = last_b.bottom() + px(css::GROUP_LINE_BOTTOM);
+                                let line_bounds = gpui::Bounds {
+                                    origin: gpui::point(left, y),
+                                    size: gpui::size(right - left, px(css::GROUP_LINE_H)),
+                                };
+                                let gp = crate::theme::palette().group(*color);
+                                window.paint_quad(
+                                    gpui::fill(line_bounds, gp.line).corner_radii(px(css::GROUP_LINE_RADIUS)),
+                                );
+                            }
+                        }
+                    }
+                },
+            )
+            .absolute()
+            .inset_0();
+            if !crate::motion::enabled(cx) {
+                return lines.into_any_element();
+            }
+            crate::motion::fade("tab-group-lines", div().absolute().inset_0().child(lines),
+                crate::motion::GROUP_LINES, cx)
+        });
+        let new_btn = topbar_kb_wrap_with(
+            new_fh,
+            "new-note",
+            true,
+            crate::appshell::new_note_button(self.shell.clone(), new_tab_bounds),
+            Rc::new(move |w, cx| sh_new.update(cx, |s, cx| s.open_start_tab(w, cx))),
+            Rc::new(move |w, cx| {
+                w.focus_next(cx);
+                sh_nav.update(cx, |_, cx| cx.notify());
+                sh_next_shell.update(cx, |_, cx| cx.notify());
+            }),
+            Rc::new(move |w, cx| {
+                w.focus_prev(cx);
+                sh_prev.update(cx, |_, cx| cx.notify());
+                sh_prev_shell.update(cx, |_, cx| cx.notify());
+            }),
+            Rc::new(move |w, cx| sh_esc.update(cx, |s, cx| s.restore_focus(w, cx))),
+            window,
+        );
+        let new_w = crate::icons::STANDARD_BOX + css::GAP;
+        container_query(move |size, _, _| {
+            // Measure the strip without navigation buttons, so they disappear again on resize.
+            let overflow = minimum > f32::from(size.width) - css::SPACER_MIN - new_w + css::OVERFLOW_EPSILON;
+            let nav = css::nav_width(viewport);
+            div().relative().size_full().flex().items_center()
+                .when(overflow, |d| d.pl(px(nav)))
+                .child(div().relative().min_w_0().h_full().flex().items_center()
+                    .child(tabs)
+                    .children(group_lines_el)
+                    .children(drop_indicator)
+                    .child(crate::winchrome::track_bounds(slot_strip.clone(), |b, bounds| {
+                        b.tabs_strip = Some(bounds);
+                    })))
+                .when(overflow, |d| d.child(browse_button(tab_scroll.clone(), glide.clone(), strip_id, false, nav)))
+                .child(div().flex_none().when(visible_count > 0, |d| d.ml(px(css::GAP))).child(new_btn))
+                .child(
+                    div()
+                        .id("topbar-drag-space")
+                        .relative()
+                        .flex_1()
+                        .min_w(px(css::SPACER_MIN))
+                        .h_full()
+                        .when(own && !fullscreen, |d| {
+                            d.window_control_area(gpui::WindowControlArea::Drag)
+                        })
+                        .child(crate::winchrome::track_bounds(slot_strip, |b, bounds| {
+                            b.drag_space = Some(bounds);
+                        })),
+                )
+                .when(overflow, |d| d.child(div().absolute().left_0().top_0().h_full().flex().items_center()
+                    .child(browse_button(tab_scroll, glide, strip_id, true, nav))))
+        })
+        .size_full()
+        .into_any_element()
+    }
+}
+
+pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrome: crate::theme::ChromeColors, cx: &mut Context<Shell>) -> AnyElement {
+    shell.win_chrome.reset_frame();
+    let own = crate::winchrome::own_window_controls();
+    let slot = shell.win_chrome.bounds.clone();
+    let strip_el = shell
+        .tab_ext
+        .strip_view
+        .clone()
+        .cached(StyleRefinement::default().size_full());
+    let has_note = shell.editor().is_some();
+    let cfg = crate::settings::current();
+    #[cfg(feature = "shot")]
+    TOPBAR_SHOT.with(|b| {
+        *b.borrow_mut() = TopbarShotBounds {
+            wide: cfg.wide,
+            has_note,
+            ..TopbarShotBounds::default()
+        };
+    });
+    let open_el = topbar_kb_wrap(
+        shell,
+        "topbar-open",
+        true,
+        wrap_topbar_shot_btn(Shell::open_button(cx), TopbarBtn::Open),
+        |s, w, cx| s.open_files_dialog(w, cx),
+        window,
+        cx,
+    );
+    let mut doc_tools = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(css::GAP))
+        .child(open_el);
+    if has_note {
+        let save_el = topbar_kb_wrap(
+            shell,
+            "topbar-save",
+            true,
+            wrap_topbar_shot_btn(Shell::save_button(cx), TopbarBtn::Save),
+            |s, w, cx| s.save_active(w, cx),
+            window,
+            cx,
+        );
+        let export_el = topbar_kb_wrap(
+            shell,
+            "topbar-export",
+            true,
+            wrap_topbar_shot_btn(
+                Shell::export_button(cx),
+                TopbarBtn::Export,
+            ),
+            |s, w, cx| s.export_from_button(w, cx),
+            window,
+            cx,
+        );
+        doc_tools = doc_tools.child(save_el).child(export_el);
+    }
+    let history_el = cfg
+        .show_history_buttons
+        .then(|| history_controls(shell, window, cx));
+    let width_el = topbar_kb_wrap(
+        shell,
+        "width-toggle",
+        true,
+        wrap_topbar_shot_btn(Shell::width_toggle_button(cfg.wide, cx), TopbarBtn::WidthToggle),
+        |s, w, cx| s.toggle_wide(w, cx),
+        window,
+        cx,
+    );
+    let theme_el = topbar_kb_wrap(
+        shell,
+        "theme-toggle",
+        true,
+        wrap_topbar_shot_btn(Shell::theme_button(cx), TopbarBtn::Theme),
+        |s, w, cx| s.toggle_theme(w, cx),
+        window,
+        cx,
+    );
+    let settings_el = topbar_kb_wrap(
+        shell,
+        "settings-open",
+        true,
+        wrap_topbar_shot_btn(Shell::settings_button(cx), TopbarBtn::Settings),
+        |s, w, cx| s.open_settings(None, w, cx),
+        window,
+        cx,
+    );
+    div().id("app-topbar").relative().h(px(css::BAR_HEIGHT)).flex_none().w_full().flex().items_center().gap(px(css::bar_gap(viewport)))
+        .pl(px(css::bar_padding(viewport)))
+        .pr(px(if own { 0.0 } else { css::bar_padding(viewport) }))
+        .font(ui_font(cx)).bg(chrome.panel).border_b_1().border_color(chrome.line)
+        .children(history_el)
+        .child(doc_tools)
+        .child(div().flex_1().min_w_0().h_full().child(strip_el))
+        .when(has_note, |d| {
+            d.children(crate::modes::mode_switch(shell.editor(), cx).map(|el| {
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(el)
+                    .child(crate::winchrome::track_bounds(slot.clone(), |b, bounds| {
+                        b.mode_switch = Some(bounds);
+                    }))
+            }))
+            .child(div().w(px(css::BORDER)).h(px(css::RULE_HEIGHT)).mx(px(css::RULE_MARGIN)).flex_none().bg(chrome.line))
+        })
+        .children(shell.ai_marks_button(cx))
+        .children(shell.proposals_button(cx))
+        .child(width_el)
+        .child(theme_el)
+        .child(settings_el)
+        .children(crate::winchrome::window_controls(shell, window, cx))
+        .child(crate::winchrome::track_bounds(slot, |b, bounds| {
+            b.topbar = Some(bounds);
+        }))
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{tab_entry_visible, title};
+    use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn labels_follow_electrons_content_box_thresholds() {
+        assert_eq!(title("🍃.field.MD", true, 85.), "● 🍃.field.MD");
+        assert_eq!(title("🍃.field.MD", true, 84.), "● 🍃.field");
+        assert_eq!(title("alpha.beta", false, 33.), "alpha.beta");
+        assert_eq!(title("🍃.field.MD", true, 32.), "●🍃");
+        assert_eq!(title("  中.md", false, 26.), "中");
+    }
+
+    #[test]
+    fn tab_entry_culling_respects_viewport_scroll_and_overscan() {
+        let vp = Bounds::new(point(px(100.0), px(0.0)), size(px(400.0), px(32.0)));
+        let overscan = px(180.0);
+        // Unlaid-out view or item stays visible.
+        assert!(tab_entry_visible(None, vp, px(0.0), overscan));
+        assert!(tab_entry_visible(
+            Some(Bounds::new(point(px(2000.0), px(0.0)), size(px(100.0), px(32.0)))),
+            Bounds::new(point(px(0.0), px(0.0)), size(px(0.0), px(32.0))),
+            px(0.0),
+            overscan,
+        ));
+        // Inside viewport.
+        assert!(tab_entry_visible(
+            Some(Bounds::new(point(px(200.0), px(0.0)), size(px(120.0), px(32.0)))),
+            vp,
+            px(0.0),
+            overscan,
+        ));
+        // Within overscan right of viewport (vp.right = 500, +180 = 680).
+        assert!(tab_entry_visible(
+            Some(Bounds::new(point(px(620.0), px(0.0)), size(px(120.0), px(32.0)))),
+            vp,
+            px(0.0),
+            overscan,
+        ));
+        // Far right past overscan.
+        assert!(!tab_entry_visible(
+            Some(Bounds::new(point(px(700.0), px(0.0)), size(px(120.0), px(32.0)))),
+            vp,
+            px(0.0),
+            overscan,
+        ));
+        // Scrolling right by 400 (scroll_x = -400) brings x=700 into 300..420 (visible!).
+        assert!(tab_entry_visible(
+            Some(Bounds::new(point(px(700.0), px(0.0)), size(px(120.0), px(32.0)))),
+            vp,
+            px(-400.0),
+            overscan,
+        ));
+        // Far left item at x=100..220 scrolled by -500 sits at -400..-280 (past 100 - 180 = -80).
+        assert!(!tab_entry_visible(
+            Some(Bounds::new(point(px(100.0), px(0.0)), size(px(120.0), px(32.0)))),
+            vp,
+            px(-500.0),
+            overscan,
+        ));
+    }
+}

@@ -1,0 +1,2723 @@
+//! Read-only structural views parsed from `Block::Raw` source text for GUI
+//! rendering. Keeps `Block::Raw` untouched in the document tree so files round-trip
+//! byte-for-byte.
+
+use std::ops::Range;
+
+use crate::images::{ImageWidth, parse_width};
+use crate::model::{Block, Inline, Marks, RawKind, normalise_inlines};
+use crate::read;
+
+/// Column or wrapper alignment in a GFM pipe table or HTML wrapper.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Align {
+    #[default]
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+/// Alignment inherited from enclosing HTML wrappers (`<div align="...">`,
+/// `<center>`, `<div style="text-align:...">`, etc.).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct WrapAlign {
+    /// Alignment for text, headings, and table body cells.
+    pub text: Align,
+    /// Alignment for shrink-wrapped block boxes such as tables (`div[align]`
+    /// and `<center>`, matching Chromium's `-webkit-center` / `-webkit-left` / `-webkit-right`).
+    pub block: Align,
+}
+
+/// Parsed GFM pipe table with normalized rows and inline Markdown per cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableView {
+    pub align: Vec<Align>,
+    pub header: Vec<Vec<Inline>>,
+    pub rows: Vec<Vec<Vec<Inline>>>,
+}
+
+/// One visual run inside the supported HTML subset.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HtmlInline {
+    Text {
+        text: String,
+        marks: Marks,
+        sub: bool,
+        sup: bool,
+    },
+    Break,
+    Img {
+        src: String,
+        alt: String,
+        title: Option<String>,
+        width: Option<ImageWidth>,
+    },
+}
+
+/// Block-level nodes inside the supported HTML subset.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HtmlBlock {
+    Flow(Vec<HtmlInline>),
+    Aligned {
+        align: Align,
+        blocks: Vec<HtmlBlock>,
+    },
+    Details {
+        open: bool,
+        summary: Vec<HtmlInline>,
+        body: Vec<HtmlBlock>,
+    },
+    CommentOnly,
+    /// Anything else the sanitized page shows, read into the note's own blocks.
+    Blocks(Vec<Block>),
+}
+
+/// Structured view of a `Block::Raw` for drawing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawView {
+    Table(TableView),
+    Quote(Vec<Block>),
+    Code {
+        lang: Option<String>,
+        code: String,
+    },
+    Rule,
+    Html(Vec<HtmlBlock>),
+    /// Blocks side by side (`columns.rs`): each column's share and blocks.
+    Columns(Vec<(Option<f32>, Vec<Block>)>),
+    /// Front matter rendered as a collapsed property-count summary (e.g. `3 项属性 ›`).
+    FrontMatter(usize),
+    Fallback,
+}
+
+/// Parses a `Block::Raw` into its visual drawing representation.
+/// Unsupported HTML constructs and `RawKind::Other` yield `RawView::Fallback`.
+pub fn parse(kind: RawKind, source: &str) -> RawView {
+    match kind {
+        RawKind::Table => parse_table(source).map_or(RawView::Fallback, RawView::Table),
+        RawKind::Quote => RawView::Quote(parse_quote(source)),
+        RawKind::Code => {
+            let (lang, code) = parse_code(source);
+            RawView::Code { lang, code }
+        }
+        RawKind::Rule => RawView::Rule,
+        RawKind::Html => match crate::columns::parse(source) {
+            Some(cols) => RawView::Columns(cols.iter().map(|c| (c.width, crate::columns::blocks(c))).collect()),
+            None => parse_html_or_table(source),
+        },
+        RawKind::FrontMatter => RawView::FrontMatter(count_frontmatter_keys(source)),
+        RawKind::IndexRun | RawKind::Other => RawView::Fallback,
+    }
+}
+
+/// Counts top-level YAML keys inside front matter (matching Electron `properties.js`).
+fn count_frontmatter_keys(source: &str) -> usize {
+    let norm = source.replace("\r\n", "\n");
+    let mut lines: Vec<&str> = norm.split('\n').collect();
+    if lines
+        .first()
+        .is_some_and(|l| l.starts_with("---") || l.starts_with("+++"))
+    {
+        lines.remove(0);
+    }
+    if lines.last().is_some_and(|l| {
+        let t = l.trim();
+        t == "---" || t == "..." || t == "+++"
+    }) {
+        lines.pop();
+    }
+
+    let mut count = 0usize;
+    for line in lines {
+        if line.trim().is_empty() || line.starts_with([' ', '\t', '#']) {
+            continue;
+        }
+        if is_top_level_yaml_key(line) {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn is_top_level_yaml_key(line: &str) -> bool {
+    let rest = if let Some(after_q) = line.strip_prefix('"') {
+        let Some(end_q) = after_q.find('"') else {
+            return false;
+        };
+        if end_q == 0 {
+            return false;
+        }
+        after_q[end_q + 1..].trim_start_matches([' ', '\t'])
+    } else if let Some(after_q) = line.strip_prefix('\'') {
+        let Some(end_q) = after_q.find('\'') else {
+            return false;
+        };
+        if end_q == 0 {
+            return false;
+        }
+        after_q[end_q + 1..].trim_start_matches([' ', '\t'])
+    } else {
+        let first = line.as_bytes()[0];
+        if matches!(first, b'#' | b':' | b'\'' | b'"') {
+            return false;
+        }
+        if line.starts_with("- ") || line.starts_with("-\t") || line == "-" {
+            return false;
+        }
+        let Some(colon) = line.find(':') else {
+            return false;
+        };
+        if colon == 0 {
+            return false;
+        }
+        &line[colon..]
+    };
+
+    let Some(after_colon) = rest.strip_prefix(':') else {
+        return false;
+    };
+    after_colon.is_empty() || after_colon.starts_with([' ', '\t'])
+}
+
+/// Parses inline Markdown inside a table cell using `marklore_core::read`,
+/// preventing leading list/heading/rule tokens from triggering block structure.
+pub(crate) fn parse_cell_inlines(cell: &str) -> Vec<Inline> {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let wrapped = format!("x {trimmed}");
+    let mut blocks = read::parse_blocks(&wrapped);
+    let Some(Block::Paragraph(mut inlines)) = blocks.drain(..).next() else {
+        return vec![Inline::Text {
+            text: trimmed.to_string(),
+            marks: Marks::default(),
+        }];
+    };
+    if let Some(Inline::Text { text, .. }) = inlines.first_mut() {
+        if let Some(rest) = text.strip_prefix("x ") {
+            *text = rest.to_string();
+        }
+        if text.is_empty() {
+            inlines.remove(0);
+        }
+    }
+    inlines
+}
+
+/// Splits one GFM pipe-table row as Electron reads it: every unescaped `|`
+/// splits cells (inside inline code spans too) except one inside a formula
+/// (`table::math_pipes`, Electron's `folio_math_tables`), while `\|`
+/// unescapes to `|`.
+fn split_pipe_row(line: &str) -> Vec<String> {
+    let s = line.trim();
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let guard = crate::table::math_pipes(&chars);
+    let mut guarded = vec![false; s.len()];
+    for ((at, _), g) in s.char_indices().zip(guard) {
+        guarded[at] = g;
+    }
+    let bytes = s.as_bytes();
+    let has_leading_pipe = bytes[0] == b'|';
+    let mut ended_with_pipe = false;
+    let mut cells: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b'|' {
+                cur.push('|');
+                i += 2;
+            } else {
+                let ch = s[i + 1..].chars().next().expect("valid utf8 boundary");
+                cur.push('\\');
+                cur.push(ch);
+                i += 1 + ch.len_utf8();
+            }
+            continue;
+        }
+        if b == b'|' && !guarded[i] {
+            cells.push(std::mem::take(&mut cur));
+            i += 1;
+            if i == bytes.len() {
+                ended_with_pipe = true;
+            }
+            continue;
+        }
+        let ch = s[i..].chars().next().expect("valid utf8 boundary");
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !ended_with_pipe {
+        cells.push(cur);
+    }
+    if has_leading_pipe && !cells.is_empty() {
+        cells.remove(0);
+    }
+    cells
+}
+
+fn parse_align_cell(cell: &str) -> Option<Align> {
+    let t = cell.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let left = t.starts_with(':');
+    let right = t.ends_with(':');
+    let mid_start = usize::from(left);
+    let mid_end = t.len().saturating_sub(usize::from(right));
+    if mid_end <= mid_start || !t.as_bytes()[mid_start..mid_end].iter().all(|&b| b == b'-') {
+        return None;
+    }
+    Some(match (left, right) {
+        (true, true) => Align::Center,
+        (true, false) => Align::Left,
+        (false, true) => Align::Right,
+        (false, false) => Align::None,
+    })
+}
+
+fn parse_table(source: &str) -> Option<TableView> {
+    let lines: Vec<&str> = source
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.len() < 2 {
+        return None;
+    }
+    let header_raw = split_pipe_row(lines[0]);
+    let delim_raw = split_pipe_row(lines[1]);
+    if delim_raw.is_empty() || header_raw.len() != delim_raw.len() {
+        return None;
+    }
+    let align: Vec<Align> = delim_raw
+        .iter()
+        .map(|c| parse_align_cell(c))
+        .collect::<Option<Vec<_>>>()?;
+
+    let cols = align.len();
+    let header = header_raw.iter().map(|c| parse_cell_inlines(c)).collect();
+    let mut rows = Vec::with_capacity(lines.len().saturating_sub(2));
+    for line in &lines[2..] {
+        let raw_cells = split_pipe_row(line);
+        let mut row = Vec::with_capacity(cols);
+        for c in 0..cols {
+            let cell = raw_cells.get(c).map(|s| parse_cell_inlines(s)).unwrap_or_default();
+            row.push(cell);
+        }
+        rows.push(row);
+    }
+    Some(TableView { align, header, rows })
+}
+
+/// Strips one blockquote prefix layer (`>` plus at most one optional space) per line
+/// and re-parses inner content with `marklore_core::read`.
+fn parse_quote(source: &str) -> Vec<Block> {
+    let source = source.split('\0').next().unwrap_or(source);
+    let mut inner = String::new();
+    for (idx, line) in source.split('\n').enumerate() {
+        if idx > 0 {
+            inner.push('\n');
+        }
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() <= 3 {
+            if let Some(rest) = trimmed.strip_prefix('>') {
+                inner.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+                continue;
+            }
+        }
+        inner.push_str(line);
+    }
+    if inner.trim().is_empty() {
+        return Vec::new();
+    }
+    read::parse_blocks(&inner)
+}
+
+/// Extracts optional info language and normalized body lines for fenced or indented code.
+fn parse_code(source: &str) -> (Option<String>, String) {
+    let norm = source.replace("\r\n", "\n");
+    let lines: Vec<&str> = norm.split('\n').collect();
+    let first = lines.first().copied().unwrap_or("");
+    let indent = first.len() - first.trim_start_matches(' ').len();
+    let after_indent = &first[indent..];
+
+    if indent <= 3 {
+        let fence_ch = after_indent.as_bytes().first().copied();
+        if matches!(fence_ch, Some(b'`') | Some(b'~')) {
+            let ch = fence_ch.unwrap() as char;
+            let fence_len = after_indent.bytes().take_while(|&b| b as char == ch).count();
+            let info = &after_indent[fence_len..];
+            if fence_len >= 3 && (ch == '~' || !info.contains('`')) {
+                let lang = info
+                    .trim()
+                    .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+
+                let mut end = lines.len();
+                if end > 1 {
+                    let last = lines[end - 1];
+                    let li = last.len() - last.trim_start_matches(' ').len();
+                    let lt = &last[li..];
+                    if li <= 3 {
+                        let close_len = lt.bytes().take_while(|&b| b as char == ch).count();
+                        if close_len >= fence_len && lt[close_len..].trim().is_empty() {
+                            end -= 1;
+                        }
+                    }
+                }
+
+                let body: Vec<&str> = lines[1..end]
+                    .iter()
+                    .map(|l| strip_up_to_spaces(l, indent))
+                    .collect();
+                return (lang, body.join("\n"));
+            }
+        }
+    }
+
+    let body: Vec<&str> = lines
+        .iter()
+        .map(|l| {
+            if let Some(rest) = l.strip_prefix('\t') {
+                rest
+            } else {
+                strip_up_to_spaces(l, 4)
+            }
+        })
+        .collect();
+    (None, body.join("\n"))
+}
+
+fn strip_up_to_spaces(s: &str, max_spaces: usize) -> &str {
+    let spaces = s.bytes().take(max_spaces).take_while(|&b| b == b' ').count();
+    &s[spaces..]
+}
+
+/// How rendered text shows an inline raw atom (`Inline::Raw`), as Electron's
+/// Read view shows the HTML markdown-it makes of it after its sanitizer
+/// (`src/markdown.js`: `finishHtml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineAtom {
+    /// `<br>`: a line break.
+    Break,
+    /// A comment, or a tag of an element the sanitizer keeps: nothing shown.
+    Hidden,
+    /// An angle autolink (`<https://…>`, `<a@b.c>`): its text, and where it
+    /// leads when the sanitizer keeps the link (`https`, `http`, `mailto`, `tel`).
+    Autolink { text: String, dest: Option<String> },
+    /// Anything else: shown as source.
+    Source,
+}
+
+/// Elements kept by Electron's sanitizer (DOMPurify's defaults less
+/// `FORBID_TAGS`) whose tags show nothing in running text. Images, inputs and
+/// the other replaced elements are not here: they draw something of their own.
+const KEPT_TAGS: &[&str] = &[
+    "a", "abbr", "acronym", "address", "article", "aside", "b", "bdi", "bdo", "big", "blockquote", "center",
+    "cite", "code", "data", "dd", "del", "details", "dfn", "div", "dl", "dt", "em", "figcaption", "figure",
+    "font", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "i", "ins", "kbd", "label", "li",
+    "main", "mark", "nav", "nobr", "ol", "p", "pre", "q", "rp", "rt", "ruby", "s", "samp", "section", "small",
+    "span", "strike", "strong", "sub", "summary", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "time",
+    "tr", "tt", "u", "ul", "var", "wbr",
+];
+
+pub fn inline_atom(source: &str) -> InlineAtom {
+    let s = source.trim();
+    if s.starts_with("<!--") && s.ends_with("-->") {
+        return InlineAtom::Hidden;
+    }
+    if let Some(inner) = s.strip_prefix('<').and_then(|r| r.strip_suffix('>')) {
+        if let Some(text) = autolink_text(inner) {
+            let lower = text.to_ascii_lowercase();
+            let dest = if !text.contains(':') {
+                Some(format!("mailto:{text}"))
+            } else {
+                ["https:", "http:", "mailto:", "tel:"].iter().any(|p| lower.starts_with(p)).then(|| text.to_string())
+            };
+            return InlineAtom::Autolink { text: text.to_string(), dest };
+        }
+    }
+    let tag = crate::htmlmark::parse_open_tag(s)
+        .or_else(|| crate::htmlmark::parse_close_tag(s))
+        .or_else(|| {
+            let inner = s.strip_prefix('<')?.strip_suffix("/>")?.trim_end();
+            crate::htmlmark::parse_open_tag(&format!("<{inner}>"))
+        });
+    match tag.as_deref() {
+        // A browser reads `</br>` as `<br>` too.
+        Some("br") => InlineAtom::Break,
+        Some(t) if KEPT_TAGS.contains(&t) => InlineAtom::Hidden,
+        _ => InlineAtom::Source,
+    }
+}
+
+/// The text of a CommonMark autolink between its angle brackets: an absolute
+/// URI (scheme of 2-32 characters, no spaces or `<`/`>`) or an email address.
+fn autolink_text(inner: &str) -> Option<&str> {
+    if inner.is_empty() || inner.contains(|c: char| c.is_whitespace() || c.is_control() || c == '<' || c == '>') {
+        return None;
+    }
+    if let Some(colon) = inner.find(':') {
+        let scheme = &inner[..colon];
+        let ok = (2..=32).contains(&scheme.len())
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
+        return ok.then_some(inner);
+    }
+    let (local, domain) = inner.split_once('@')?;
+    let local_ok = !local.is_empty() && local.chars().all(|c| c.is_ascii_alphanumeric() || ".!#$%&'*+/=?^_`{|}~-".contains(c));
+    let domain_ok = !domain.is_empty()
+        && domain.split('.').all(|l| {
+            !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    (local_ok && domain_ok).then_some(inner)
+}
+
+// ---------------------------------------------------------------------------
+// Restricted HTML subset & plain HTML table parser
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Token {
+    Open {
+        name: String,
+        self_close: bool,
+        attrs: Vec<(String, String)>,
+    },
+    Close {
+        name: String,
+    },
+    Comment,
+    Text(String),
+}
+
+fn parse_html_or_table(source: &str) -> RawView {
+    let Some((tokens, spans)) = tokenize_html_with(source, false) else {
+        return RawView::Fallback;
+    };
+    if let Some(table) = try_parse_html_table(source, &tokens, &spans, false) {
+        return RawView::Table(table);
+    }
+    if let Some(blocks) = parse_html_tokens(tokens.clone()) {
+        return RawView::Html(blocks);
+    }
+    // Beyond the subset above: what the sanitized page shows, read into the
+    // note's own blocks; a lone wrapper tag (`<div>`, `</div>`) shows nothing.
+    match Conv::new(source, &tokens, &spans).html_blocks(None) {
+        Some(blocks) if blocks.is_empty() => RawView::Html(vec![HtmlBlock::CommentOnly]),
+        Some(blocks) => RawView::Html(blocks),
+        None => RawView::Fallback,
+    }
+}
+
+/// Parses clipboard HTML (`CF_HTML` fragment or full HTML snippet) into
+/// Marklore blocks, stripping metadata/style wrappers and converting tables to
+/// GFM tables. Returns `None` when nothing convertible is present.
+pub fn parse_clipboard_html(html: &str) -> Option<Vec<Block>> {
+    let (tokens, spans) = tokenize_html_with(html, true)?;
+    let blocks = Conv::for_clipboard(html, &tokens, &spans).blocks(None)?;
+    (!blocks.is_empty()).then_some(blocks)
+}
+
+/// Decodes HTML character references as a browser does in text and in
+/// attribute values: every HTML5 named reference (the table CommonMark
+/// uses, through the Markdown reader) and numeric ones.
+pub fn decode_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let semi = rest.as_bytes().iter().take(34).position(|&b| b == b';');
+        match semi.and_then(|semi| Some((semi, decode_one_entity(&rest[1..semi])?))) {
+            Some((semi, decoded)) => {
+                out.push_str(&decoded);
+                rest = &rest[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_one_entity(entity: &str) -> Option<String> {
+    if let Some(num) = entity.strip_prefix('#') {
+        let code = match num.strip_prefix(['x', 'X']) {
+            Some(hex) if !hex.is_empty() && hex.len() <= 8 => u32::from_str_radix(hex, 16).ok()?,
+            None if !num.is_empty() && num.len() <= 9 && num.bytes().all(|b| b.is_ascii_digit()) => num.parse().ok()?,
+            _ => return None,
+        };
+        let ch = char::from_u32(code).filter(|&c| c != '\0').unwrap_or('\u{FFFD}');
+        return Some(ch.to_string());
+    }
+    if entity.is_empty() || !entity.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let reference = format!("&{entity};");
+    let mut text = String::new();
+    for event in pulldown_cmark::Parser::new(&reference) {
+        if let pulldown_cmark::Event::Text(t) = event {
+            text.push_str(&t);
+        }
+    }
+    (text != reference && !text.is_empty()).then_some(text)
+}
+
+fn visit_attrs<'a>(
+    s: &'a str,
+    mut f: impl FnMut(&'a str, Option<&'a str>) -> bool,
+) -> Option<bool> {
+    let s = s.trim();
+    let bytes = s.as_bytes();
+    // A trailing slash can end a name but stays in an unquoted value.
+    let name_limit = s.strip_suffix('/').map_or(bytes.len(), |s| s.trim_end().len());
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= name_limit {
+            return Some(i < bytes.len());
+        }
+        let name_start = i;
+        while i < name_limit && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let name = &s[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut val = None;
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let vstart = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                val = Some(&s[vstart..i]);
+                i += 1;
+            } else {
+                let vstart = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                val = Some(&s[vstart..i]);
+            }
+        }
+        if !name.is_empty() && f(name, val) {
+            break;
+        }
+    }
+    Some(false)
+}
+
+fn parse_attrs(s: &str) -> Option<(Vec<(String, String)>, bool)> {
+    let mut attrs = Vec::new();
+    let self_close = visit_attrs(s, |name, val| {
+        attrs.push((name.to_ascii_lowercase(), val.map(decode_entities).unwrap_or_default()));
+        false
+    })?;
+    Some((attrs, self_close))
+}
+
+/// Extracts the non-empty `id` (preferred) or `name` attribute value from a
+/// tag's attribute list.
+pub(crate) fn anchor_attr_value(attrs: &str) -> Option<&str> {
+    let mut id_val = None;
+    let mut name_val = None;
+    let _ = visit_attrs(attrs, |name, val| {
+        let Some(v) = val.map(str::trim).filter(|v| !v.is_empty()) else {
+            return false;
+        };
+        if name.eq_ignore_ascii_case("id") && id_val.is_none() {
+            id_val = Some(v);
+            return true;
+        }
+        if name.eq_ignore_ascii_case("name") && name_val.is_none() {
+            name_val = Some(v);
+        }
+        false
+    });
+    id_val.or(name_val)
+}
+
+/// Returns `true` when any HTML open tag in `s` carries an `id` or `name`
+/// attribute equal to `anchor` (supporting quoted `>`, spaces around `=`,
+/// and running in single-pass O(n) time even on unclosed tags).
+pub fn html_has_explicit_anchor(s: &str, anchor: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = s[i..].find('<') else {
+            break;
+        };
+        i += rel;
+        if starts_open_tag(bytes, i) {
+            let Some((gt, _, attrs)) = read_open_tag_header(s, i) else {
+                break;
+            };
+            let mut matched = false;
+            let _ = visit_attrs(attrs, |name, val| {
+                if (name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name"))
+                    && val == Some(anchor)
+                {
+                    matched = true;
+                    return true;
+                }
+                false
+            });
+            if matched {
+                return true;
+            }
+            i = gt + 1;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn starts_open_tag(bytes: &[u8], lt: usize) -> bool {
+    bytes.get(lt + 1).is_some_and(u8::is_ascii_alphabetic)
+}
+
+fn read_open_tag_header(src: &str, lt: usize) -> Option<(usize, &str, &str)> {
+    let gt = find_tag_end(src, lt + 1)?;
+    let inner = src[lt + 1..gt].trim();
+    let name_end = inner.find(|c: char| c.is_ascii_whitespace() || c == '/').unwrap_or(inner.len());
+    Some((gt, &inner[..name_end], &inner[name_end..]))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TAG_END_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn find_tag_end(s: &str, start: usize) -> Option<usize> {
+    #[cfg(test)]
+    TAG_END_SCANS.set(TAG_END_SCANS.get() + 1);
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_close_tag_end(src: &str, from: usize, name: &str) -> usize {
+    let lower = src[from..].to_ascii_lowercase();
+    let needle = format!("</{name}");
+    if let Some(rel) = lower.find(&needle) {
+        let after = from + rel + needle.len();
+        if let Some(gt) = src[after..].find('>') {
+            return after + gt + 1;
+        }
+    }
+    src.len()
+}
+
+/// The tokens of `src` and the source range of each.
+fn tokenize_html_with(src: &str, clipboard: bool) -> Option<(Vec<Token>, Vec<Range<usize>>)> {
+    let mut tokens = Vec::new();
+    let mut spans = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        // A `<` not starting a tag (`a < b`) is text, as a browser reads it.
+        let tag_start = bytes[i] == b'<'
+            && (starts_open_tag(bytes, i) || matches!(bytes.get(i + 1), Some(b'/' | b'!' | b'?')));
+        if tag_start {
+            if src[i..].starts_with("<!--") {
+                let end = src[i + 4..].find("-->")?;
+                tokens.push(Token::Comment);
+                spans.push(i..i + 4 + end + 3);
+                i += 4 + end + 3;
+                continue;
+            }
+            if src[i..].starts_with("<!") || src[i..].starts_with("<?") {
+                if clipboard {
+                    let gt = find_tag_end(src, i + 2)?;
+                    i = gt + 1;
+                    continue;
+                }
+                return None;
+            }
+            let (gt, token) = if bytes[i + 1] == b'/' {
+                let gt = find_tag_end(src, i + 1)?;
+                let name = src[i + 2..gt].trim().to_ascii_lowercase();
+                if name.is_empty() || name.contains(char::is_whitespace) || (!clipboard && !is_allowed_tag(&name)) {
+                    if clipboard {
+                        i = gt + 1;
+                        continue;
+                    }
+                    return None;
+                }
+                (gt, Token::Close { name })
+            } else {
+                let (gt, name, attrs) = read_open_tag_header(src, i)?;
+                let name = name.to_ascii_lowercase();
+                if !clipboard && !is_allowed_tag(&name) {
+                    if clipboard {
+                        i = gt + 1;
+                        continue;
+                    }
+                    return None;
+                }
+                let (attrs, self_close) = parse_attrs(attrs)?;
+                if clipboard && matches!(name.as_str(), "style" | "script" | "head" | "title" | "noscript") {
+                    i = if self_close { gt + 1 } else { find_close_tag_end(src, gt + 1, &name) };
+                    continue;
+                }
+                if clipboard && matches!(name.as_str(), "meta" | "link" | "base") {
+                    i = gt + 1;
+                    continue;
+                }
+                (gt, Token::Open { name, self_close, attrs })
+            };
+            tokens.push(token);
+            spans.push(i..gt + 1);
+            i = gt + 1;
+        } else {
+            let from = i + src[i..].chars().next().map_or(1, char::len_utf8);
+            let next_lt = src[from..].find('<').map(|p| from + p).unwrap_or(src.len());
+            tokens.push(Token::Text(decode_entities(&src[i..next_lt])));
+            spans.push(i..next_lt);
+            i = next_lt;
+        }
+    }
+    Some((tokens, spans))
+}
+
+fn is_inline_tag(name: &str) -> bool {
+    matches!(name, "br" | "b" | "strong" | "i" | "em" | "sub" | "sup" | "span" | "img")
+}
+
+/// Tags the sanitizer keeps that are read here; any other makes the block
+/// show its source.
+fn is_allowed_tag(name: &str) -> bool {
+    is_inline_tag(name) || KEPT_TAGS.contains(&name) || matches!(name, "hr" | "input" | "caption" | "col" | "colgroup")
+}
+
+#[derive(Clone, Copy)]
+struct HtmlStyle {
+    marks: Marks,
+    sub: bool,
+    sup: bool,
+}
+
+fn collapse_html_ws(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_ws = false;
+    for ch in text.chars() {
+        if ch.is_ascii_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn push_html_text(run: &mut Vec<HtmlInline>, raw: &str, style: HtmlStyle) {
+    let collapsed = collapse_html_ws(raw);
+    if collapsed.is_empty() {
+        return;
+    }
+    let slice = if run.is_empty() || matches!(run.last(), Some(HtmlInline::Break)) {
+        collapsed.trim_start_matches(' ')
+    } else if matches!(run.last(), Some(HtmlInline::Text { text, .. }) if text.ends_with(' ')) {
+        collapsed.trim_start_matches(' ')
+    } else {
+        collapsed.as_str()
+    };
+    if slice.is_empty() {
+        return;
+    }
+    if let Some(HtmlInline::Text { text, marks, sub, sup }) = run.last_mut() {
+        if *marks == style.marks && *sub == style.sub && *sup == style.sup {
+            text.push_str(slice);
+            return;
+        }
+    }
+    run.push(HtmlInline::Text {
+        text: slice.to_string(),
+        marks: style.marks,
+        sub: style.sub,
+        sup: style.sup,
+    });
+}
+
+fn trim_flow_trailing(flow: &mut Vec<HtmlInline>) {
+    while let Some(last) = flow.last_mut() {
+        match last {
+            HtmlInline::Text { text, .. } => {
+                let t = text.trim_end_matches(' ');
+                if t.is_empty() {
+                    flow.pop();
+                } else {
+                    if t.len() < text.len() {
+                        text.truncate(t.len());
+                    }
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+}
+
+fn flush_flow(blocks: &mut Vec<HtmlBlock>, flow: &mut Vec<HtmlInline>) {
+    trim_flow_trailing(flow);
+    if !flow.is_empty() {
+        blocks.push(HtmlBlock::Flow(std::mem::take(flow)));
+    }
+}
+
+struct HtmlParser {
+    tokens: Vec<Token>,
+    pos: usize,
+    saw_comment: bool,
+}
+
+impl HtmlParser {
+    fn parse_inline_element(
+        &mut self,
+        name: &str,
+        self_close: bool,
+        attrs: Vec<(String, String)>,
+        style: HtmlStyle,
+        flow: &mut Vec<HtmlInline>,
+    ) -> Option<()> {
+        match name {
+            "br" => flow.push(HtmlInline::Break),
+            "img" => {
+                let mut src = String::new();
+                let mut alt = String::new();
+                let mut title: Option<String> = None;
+                let mut width: Option<ImageWidth> = None;
+                for (k, v) in attrs {
+                    match k.as_str() {
+                        "src" => src = v,
+                        "alt" => alt = v.trim().to_string(),
+                        "title" => {
+                            if !v.is_empty() {
+                                title = Some(v);
+                            }
+                        }
+                        "width" => width = parse_width(&v),
+                        _ => {}
+                    }
+                }
+                flow.push(HtmlInline::Img {
+                    src,
+                    alt,
+                    title,
+                    width,
+                });
+            }
+            "b" | "strong" | "i" | "em" | "sub" | "sup" | "span" => {
+                if name == "span" && attrs.iter().any(|(k, _)| k == "style") {
+                    return None;
+                }
+                if self_close {
+                    return Some(());
+                }
+                let mut next_style = style;
+                match name {
+                    "b" | "strong" => next_style.marks.strong = true,
+                    "i" | "em" => next_style.marks.em = true,
+                    "sub" => next_style.sub = true,
+                    "sup" => next_style.sup = true,
+                    _ => {}
+                }
+                self.parse_inline_tag(name, next_style, flow)?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn parse_blocks(
+        &mut self,
+        stop_tag: Option<&str>,
+        style: HtmlStyle,
+    ) -> Option<Vec<HtmlBlock>> {
+        let mut blocks = Vec::new();
+        let mut flow = Vec::new();
+
+        while self.pos < self.tokens.len() {
+            match self.tokens[self.pos].clone() {
+                Token::Close { name } => {
+                    if stop_tag == Some(name.as_str()) {
+                        self.pos += 1;
+                        flush_flow(&mut blocks, &mut flow);
+                        return Some(blocks);
+                    }
+                    return None;
+                }
+                Token::Comment => {
+                    self.saw_comment = true;
+                    self.pos += 1;
+                }
+                Token::Text(t) => {
+                    self.pos += 1;
+                    push_html_text(&mut flow, &t, style);
+                }
+                Token::Open { name, self_close, attrs } => {
+                    self.pos += 1;
+                    match name.as_str() {
+                        "br" => {
+                            if !flow.is_empty() {
+                                flow.push(HtmlInline::Break);
+                            }
+                        }
+                        "img" | "b" | "strong" | "i" | "em" | "sub" | "sup" | "span" => {
+                            self.parse_inline_element(&name, self_close, attrs, style, &mut flow)?;
+                        }
+                        "div" | "p" | "center" => {
+                            flush_flow(&mut blocks, &mut flow);
+                            if !self_close {
+                                let align = element_wrap_align(&name, &attrs).map(|w| w.text);
+                                let inner = self.parse_blocks(Some(&name), style)?;
+                                match align {
+                                    Some(a) => blocks.push(HtmlBlock::Aligned {
+                                        align: if a == Align::None { Align::Left } else { a },
+                                        blocks: inner,
+                                    }),
+                                    None => blocks.extend(inner),
+                                }
+                            }
+                        }
+                        "details" => {
+                            flush_flow(&mut blocks, &mut flow);
+                            blocks.push(self.parse_details_elem(self_close, &attrs, style)?);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+
+        if stop_tag.is_some() {
+            return None;
+        }
+        flush_flow(&mut blocks, &mut flow);
+        Some(blocks)
+    }
+
+    fn parse_details_elem(
+        &mut self,
+        self_close: bool,
+        attrs: &[(String, String)],
+        style: HtmlStyle,
+    ) -> Option<HtmlBlock> {
+        if self_close {
+            return Some(HtmlBlock::Details {
+                open: false,
+                summary: vec![HtmlInline::Text {
+                    text: "Details".to_string(),
+                    marks: Marks::default(),
+                    sub: false,
+                    sup: false,
+                }],
+                body: Vec::new(),
+            });
+        }
+        let open = attrs.iter().any(|(k, _)| k == "open");
+        let (summary, body) = self.parse_details(style)?;
+        Some(HtmlBlock::Details { open, summary, body })
+    }
+
+    fn parse_inline_tag(
+        &mut self,
+        tag: &str,
+        style: HtmlStyle,
+        flow: &mut Vec<HtmlInline>,
+    ) -> Option<()> {
+        while self.pos < self.tokens.len() {
+            match self.tokens[self.pos].clone() {
+                Token::Close { name } => {
+                    if name == tag {
+                        self.pos += 1;
+                        return Some(());
+                    }
+                    return None;
+                }
+                Token::Comment => {
+                    self.saw_comment = true;
+                    self.pos += 1;
+                }
+                Token::Text(t) => {
+                    self.pos += 1;
+                    push_html_text(flow, &t, style);
+                }
+                Token::Open { name, self_close, attrs } => {
+                    self.pos += 1;
+                    self.parse_inline_element(&name, self_close, attrs, style, flow)?;
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_details(&mut self, style: HtmlStyle) -> Option<(Vec<HtmlInline>, Vec<HtmlBlock>)> {
+        let mut summary: Option<Vec<HtmlInline>> = None;
+        let mut body_blocks = Vec::new();
+        let mut flow = Vec::new();
+
+        while self.pos < self.tokens.len() {
+            match self.tokens[self.pos].clone() {
+                Token::Close { name } if name == "details" => {
+                    self.pos += 1;
+                    flush_flow(&mut body_blocks, &mut flow);
+                    let sum = summary.unwrap_or_else(|| {
+                        vec![HtmlInline::Text {
+                            text: "Details".to_string(),
+                            marks: Marks::default(),
+                            sub: false,
+                            sup: false,
+                        }]
+                    });
+                    return Some((sum, body_blocks));
+                }
+                Token::Close { .. } => return None,
+                Token::Comment => {
+                    self.saw_comment = true;
+                    self.pos += 1;
+                }
+                Token::Text(t) => {
+                    self.pos += 1;
+                    push_html_text(&mut flow, &t, style);
+                }
+                Token::Open { name, self_close, attrs } => {
+                    self.pos += 1;
+                    match name.as_str() {
+                        "summary" => {
+                            if summary.is_some() {
+                                return None;
+                            }
+                            let mut sflow = Vec::new();
+                            if !self_close {
+                                self.parse_inline_tag("summary", style, &mut sflow)?;
+                                trim_flow_trailing(&mut sflow);
+                            }
+                            summary = Some(sflow);
+                        }
+                        "div" | "p" | "center" => {
+                            flush_flow(&mut body_blocks, &mut flow);
+                            if !self_close {
+                                let inner = self.parse_blocks(Some(&name), style)?;
+                                if name == "center" {
+                                    body_blocks.push(HtmlBlock::Aligned {
+                                        align: Align::Center,
+                                        blocks: inner,
+                                    });
+                                } else {
+                                    body_blocks.extend(inner);
+                                }
+                            }
+                        }
+                        "details" => {
+                            flush_flow(&mut body_blocks, &mut flow);
+                            body_blocks.push(self.parse_details_elem(self_close, &attrs, style)?);
+                        }
+                        _ => self.parse_inline_element(&name, self_close, attrs, style, &mut flow)?,
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+fn parse_html_tokens(tokens: Vec<Token>) -> Option<Vec<HtmlBlock>> {
+    let mut parser = HtmlParser {
+        tokens,
+        pos: 0,
+        saw_comment: false,
+    };
+    let blocks = parser.parse_blocks(
+        None,
+        HtmlStyle {
+            marks: Marks::default(),
+            sub: false,
+            sup: false,
+        },
+    )?;
+    if blocks.is_empty() && parser.saw_comment {
+        return Some(vec![HtmlBlock::CommentOnly]);
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    Some(blocks)
+}
+
+/// A standalone `<table>` (`<caption>` aside; `<thead>`/`<tbody>`/`<tfoot>`,
+/// `<tr>`, `<th>`/`<td>`) whose cells hold inline HTML, as a `TableView`.
+fn try_parse_html_table(src: &str, tokens: &[Token], spans: &[Range<usize>], clipboard: bool) -> Option<TableView> {
+    let skip_blank = |p: &mut usize| {
+        while matches!(tokens.get(*p), Some(Token::Comment)) || matches!(tokens.get(*p), Some(Token::Text(t)) if t.trim().is_empty()) {
+            *p += 1;
+        }
+    };
+    let mut p = 0usize;
+    skip_blank(&mut p);
+    if !matches!(tokens.get(p), Some(Token::Open { name, self_close: false, .. }) if name == "table") {
+        return None;
+    }
+    let mut conv = if clipboard {
+        Conv::for_clipboard(src, tokens, spans)
+    } else {
+        Conv::new(src, tokens, spans)
+    };
+    conv.pos = p + 1;
+    let mut header_row: Option<Vec<Vec<Inline>>> = None;
+    let mut body_rows: Vec<Vec<Vec<Inline>>> = Vec::new();
+    loop {
+        skip_blank(&mut conv.pos);
+        match tokens.get(conv.pos)? {
+            Token::Close { name } if name == "table" => break,
+            Token::Open { name, .. } if matches!(name.as_str(), "thead" | "tbody" | "tfoot") => conv.pos += 1,
+            Token::Close { name } if matches!(name.as_str(), "thead" | "tbody" | "tfoot") => conv.pos += 1,
+            Token::Open { name, self_close, .. } if clipboard && name == "colgroup" => {
+                conv.pos += 1;
+                if !self_close {
+                    while let Some(tok) = tokens.get(conv.pos) {
+                        conv.pos += 1;
+                        if matches!(tok, Token::Close { name } if name == "colgroup") {
+                            break;
+                        }
+                    }
+                }
+            }
+            Token::Open { name, .. } | Token::Close { name } if clipboard && name == "col" => conv.pos += 1,
+            Token::Open { name, self_close: false, .. } if name == "tr" => {
+                conv.pos += 1;
+                let (cells, all_th) = parse_html_tr(&mut conv)?;
+                if all_th && header_row.is_none() && body_rows.is_empty() {
+                    header_row = Some(cells);
+                } else {
+                    body_rows.push(cells);
+                }
+            }
+            _ => return None,
+        }
+    }
+    conv.pos += 1;
+    skip_blank(&mut conv.pos);
+    if conv.pos < tokens.len() {
+        return None;
+    }
+    let ncols = header_row.iter().chain(&body_rows).map(Vec::len).max().filter(|&n| n > 0)?;
+    let mut header = header_row.unwrap_or_default();
+    if !header.is_empty() {
+        header.resize_with(ncols, Vec::new);
+    }
+    for row in &mut body_rows {
+        row.resize_with(ncols, Vec::new);
+    }
+    Some(TableView { align: vec![Align::None; ncols], header, rows: body_rows })
+}
+
+/// The cells of a `<tr>` (its start tag read), and whether all are `<th>`.
+fn parse_html_tr(conv: &mut Conv) -> Option<(Vec<Vec<Inline>>, bool)> {
+    let mut cells = Vec::new();
+    let mut all_th = true;
+    loop {
+        match conv.tokens.get(conv.pos)? {
+            Token::Comment => conv.pos += 1,
+            Token::Text(t) if t.trim().is_empty() => conv.pos += 1,
+            Token::Close { name } if name == "tr" => {
+                conv.pos += 1;
+                let all_th = !cells.is_empty() && all_th;
+                return Some((cells, all_th));
+            }
+            Token::Open { name, self_close, .. } if name == "th" || name == "td" => {
+                let (name, self_close) = (name.clone(), *self_close);
+                conv.pos += 1;
+                all_th &= name == "th";
+                let mut cell = Vec::new();
+                if !self_close {
+                    conv.inlines(&name, Marks::default(), &mut cell)?;
+                }
+                cells.push(tidy(cell));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Elements that make blocks of their own on the page.
+fn is_html_block(name: &str) -> bool {
+    matches!(
+        name,
+        "p" | "div" | "section" | "article" | "aside" | "header" | "footer" | "main" | "nav" | "address" | "center"
+            | "hgroup" | "figure" | "figcaption" | "dl" | "dt" | "dd" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "ul"
+            | "ol" | "li" | "blockquote" | "pre" | "table" | "details" | "summary" | "hr"
+    )
+}
+
+/// Whether the sanitizer keeps `href` as a link (`ALLOWED_URI_REGEXP` in
+/// `src/markdown.js`: `http(s)`, `mailto`, `tel`, a drive path, or no scheme).
+fn uri_allowed(href: &str) -> bool {
+    let h: String = href.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect::<String>().to_ascii_lowercase();
+    let b = h.as_bytes();
+    if b.is_empty() || ["https:", "http:", "mailto:", "tel:"].iter().any(|p| h.starts_with(p)) {
+        return !b.is_empty();
+    }
+    if !b[0].is_ascii_lowercase() || (b.len() > 2 && b[1] == b':' && matches!(b[2], b'/' | b'\\')) {
+        return true;
+    }
+    let n = b.iter().take_while(|c| c.is_ascii_lowercase() || matches!(c, b'+' | b'.' | b'-')).count();
+    n == b.len() || b[n] != b':'
+}
+
+fn attr<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+/// Parses the effective `text-align` value from an inline CSS `style` attribute.
+/// Returns `None` when no `text-align` declaration is present (or it is `inherit`).
+fn parse_style_text_align(style: &str) -> Option<Align> {
+    let mut found = None;
+    for decl in style.split(';') {
+        let Some((k, v)) = decl.split_once(':') else { continue };
+        if !k.trim().eq_ignore_ascii_case("text-align") {
+            continue;
+        }
+        let mut val = v.trim();
+        if let Some(prefix) = val.strip_suffix("!important").or_else(|| {
+            let n = val.len();
+            (n >= 10 && val[n - 10..].eq_ignore_ascii_case("!important")).then(|| &val[..n - 10])
+        }) {
+            val = prefix.trim();
+        }
+        match val.to_ascii_lowercase().as_str() {
+            "left" | "start" => found = Some(Align::Left),
+            "center" => found = Some(Align::Center),
+            "right" | "end" => found = Some(Align::Right),
+            "justify" | "initial" | "unset" => found = Some(Align::None),
+            "inherit" => found = None,
+            _ => {}
+        }
+    }
+    found
+}
+
+fn parse_attr_align(val: &str, allow_middle: bool) -> Option<Align> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "left" => Some(Align::Left),
+        "center" => Some(Align::Center),
+        "middle" if allow_middle => Some(Align::Center),
+        "right" => Some(Align::Right),
+        "justify" => Some(Align::None),
+        _ => None,
+    }
+}
+
+/// Alignment honoured by Electron/Chromium on an HTML element:
+/// - `style="text-align: left|start|center|right|end|justify|initial|unset"` on any block wrapper
+/// - `<center>` (presentational `-webkit-center`)
+/// - `align="left|center|middle|right|justify"` on `div` (presentational `-webkit-*`)
+/// - `align="left|center|right|justify"` on `p` and `h1`..`h6` (text-align only)
+fn element_wrap_align(name: &str, attrs: &[(String, String)]) -> Option<WrapAlign> {
+    if let Some(sa) = attr(attrs, "style").and_then(parse_style_text_align) {
+        return Some(WrapAlign { text: sa, block: Align::None });
+    }
+    if name == "center" {
+        return Some(WrapAlign { text: Align::Center, block: Align::Center });
+    }
+    if name == "div" {
+        return attr(attrs, "align")
+            .and_then(|v| parse_attr_align(v, true))
+            .map(|a| WrapAlign { text: a, block: a });
+    }
+    if matches!(name, "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+        return attr(attrs, "align")
+            .and_then(|v| parse_attr_align(v, false))
+            .map(|a| WrapAlign { text: a, block: Align::None });
+    }
+    None
+}
+
+/// HTML block container tags that stay open across blank lines in HTML5 / Electron
+/// (`<p>` is excluded because HTML5 implicitly closes `<p>` before any block element).
+pub fn is_html_wrapper_container(name: &str) -> bool {
+    matches!(
+        name,
+        "div" | "center" | "section" | "article" | "aside" | "header" | "footer" | "main" | "nav" | "figure"
+    )
+}
+
+/// Advances an open HTML wrapper stack across one `RawKind::Html` block's tags.
+pub fn advance_html_wrapper_stack(source: &str, stack: &mut Vec<(String, WrapAlign)>, base: WrapAlign) {
+    if crate::columns::is_columns(source) || crate::imglayout::is_html_image_line(source) {
+        return;
+    }
+    let Some((tokens, _)) = tokenize_html_with(source, false) else {
+        return;
+    };
+    for tok in tokens {
+        match tok {
+            Token::Open { name, self_close: false, attrs } if is_html_wrapper_container(&name) => {
+                let parent = stack.last().map_or(base, |(_, a)| *a);
+                let next = element_wrap_align(&name, &attrs).unwrap_or(parent);
+                stack.push((name, next));
+            }
+            Token::Close { name } if is_html_wrapper_container(&name) => {
+                if let Some(pos) = stack.iter().rposition(|(t, _)| t == &name) {
+                    stack.truncate(pos);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Computes the inherited HTML wrapper alignment entering each block in `blocks`.
+pub fn block_wrapper_aligns(blocks: &[Block], inherited: WrapAlign) -> Vec<WrapAlign> {
+    if !blocks.iter().any(|b| matches!(b, Block::Raw { kind: RawKind::Html, .. })) {
+        return vec![inherited; blocks.len()];
+    }
+    let mut stack: Vec<(String, WrapAlign)> = Vec::new();
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        out.push(stack.last().map_or(inherited, |(_, a)| *a));
+        if let Block::Raw { kind: RawKind::Html, source } = block {
+            advance_html_wrapper_stack(source, &mut stack, inherited);
+        }
+    }
+    out
+}
+
+/// Computes the inherited HTML wrapper alignment entering each top-level [`crate::doc::Entry`].
+pub fn entry_wrapper_aligns(entries: &[crate::doc::Entry]) -> Vec<WrapAlign> {
+    let base = WrapAlign::default();
+    if !entries.iter().any(|e| matches!(e.block, Block::Raw { kind: RawKind::Html, .. })) {
+        return vec![base; entries.len()];
+    }
+    let mut stack: Vec<(String, WrapAlign)> = Vec::new();
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        out.push(stack.last().map_or(base, |(_, a)| *a));
+        if let Block::Raw { kind: RawKind::Html, source } = &entry.block {
+            advance_html_wrapper_stack(source, &mut stack, base);
+        }
+    }
+    out
+}
+
+/// Spaces as the page shows them: none at the start of a line or after
+/// another space, none at the end.
+fn tidy(mut inlines: Vec<Inline>) -> Vec<Inline> {
+    fn squeeze(v: &mut [Inline], space_before: &mut bool) {
+        for i in v {
+            match i {
+                Inline::Text { text, .. } => {
+                    if *space_before {
+                        *text = text.trim_start_matches(' ').to_string();
+                    }
+                    if !text.is_empty() {
+                        *space_before = text.ends_with(' ');
+                    }
+                }
+                Inline::HardBreak => *space_before = true,
+                Inline::Link { children, .. } | Inline::Html { children, .. } => squeeze(children, space_before),
+                _ => *space_before = false,
+            }
+        }
+    }
+    fn trim_end(v: &mut [Inline]) -> bool {
+        match v.last_mut() {
+            Some(Inline::Text { text, .. }) => {
+                text.truncate(text.trim_end_matches(' ').len());
+                !text.is_empty() || { let n = v.len(); trim_end(&mut v[..n - 1]) }
+            }
+            Some(Inline::Link { children, .. } | Inline::Html { children, .. }) => trim_end(children),
+            _ => true,
+        }
+    }
+    squeeze(&mut inlines, &mut true);
+    trim_end(&mut inlines);
+    normalise_inlines(&mut inlines);
+    inlines
+}
+
+fn flush_para(out: &mut Vec<Block>, run: &mut Vec<Inline>) {
+    let inlines = tidy(std::mem::take(run));
+    if !inlines.is_empty() {
+        out.push(Block::Paragraph(inlines));
+    }
+}
+
+/// Reads sanitized HTML into the note's own blocks and inlines, as the page
+/// lays it out (the subset `HtmlParser` does not draw). An element read
+/// nowhere here makes it `None`; end tags are forgiven as a browser does
+/// (an element left open ends with its parent, a stray end tag is dropped).
+fn table_view_to_block(tv: TableView) -> Block {
+    let ncols = tv.align.len();
+    let to_cell = |inl: Vec<Inline>, align: Align, header: bool| {
+        let plain = crate::write::write_cell(&inl, false);
+        let text = if crate::cell::cell_inlines(&plain) == inl {
+            plain
+        } else {
+            crate::write::write_cell(&inl, true)
+        };
+        crate::table::Cell { text, align, header }
+    };
+    let mut rows = Vec::new();
+    let mut body = tv.rows.into_iter();
+    if !tv.header.is_empty() {
+        rows.push(tv.header.into_iter().zip(&tv.align).map(|(c, &a)| to_cell(c, a, true)).collect());
+    } else if let Some(first) = body.next() {
+        rows.push(first.into_iter().zip(&tv.align).map(|(c, &a)| to_cell(c, a, true)).collect());
+    } else {
+        rows.push((0..ncols).map(|i| crate::table::Cell { text: String::new(), align: tv.align[i], header: true }).collect());
+    }
+    for row in body {
+        rows.push(row.into_iter().zip(&tv.align).map(|(c, &a)| to_cell(c, a, false)).collect());
+    }
+    let table = crate::table::Table { padded: false, rows };
+    Block::Raw { source: crate::table::write_table(None, &table), kind: RawKind::Table }
+}
+
+struct Conv<'a> {
+    src: &'a str,
+    tokens: &'a [Token],
+    spans: &'a [Range<usize>],
+    pos: usize,
+    /// Elements open around `pos`.
+    open: Vec<String>,
+    clipboard: bool,
+}
+
+impl<'a> Conv<'a> {
+    fn new(src: &'a str, tokens: &'a [Token], spans: &'a [Range<usize>]) -> Self {
+        Self { src, tokens, spans, pos: 0, open: Vec::new(), clipboard: false }
+    }
+
+    fn for_clipboard(src: &'a str, tokens: &'a [Token], spans: &'a [Range<usize>]) -> Self {
+        Self { src, tokens, spans, pos: 0, open: Vec::new(), clipboard: true }
+    }
+
+    /// At the end tag `name`: whether it ends the element being read (taken
+    /// when it is `stop`, left for the parent it belongs to otherwise).
+    fn ends(&mut self, name: &str, stop: Option<&str>) -> bool {
+        if stop == Some(name) {
+            self.pos += 1;
+            return true;
+        }
+        if self.open.iter().any(|o| o == name) {
+            return true;
+        }
+        self.pos += 1;
+        false
+    }
+
+    /// Blocks up to the end of `stop` (or of the source).
+    fn blocks(&mut self, stop: Option<&str>) -> Option<Vec<Block>> {
+        self.open.extend(stop.map(String::from));
+        let (mut out, mut run) = (Vec::new(), Vec::new());
+        let done = loop {
+            match self.tokens.get(self.pos) {
+                None => break Some(()),
+                Some(Token::Close { name }) => {
+                    if self.ends(&name.clone(), stop) {
+                        break Some(());
+                    }
+                }
+                // `<li>` ends the item before it.
+                Some(Token::Open { name, .. }) if name == "li" && stop == Some("li") => break Some(()),
+                Some(Token::Open { name, self_close, attrs })
+                    if is_html_block(name) || (self.clipboard && matches!(name.as_str(), "html" | "body")) =>
+                {
+                    let (name, self_close, attrs) = (name.clone(), *self_close, attrs.clone());
+                    flush_para(&mut out, &mut run);
+                    self.pos += 1;
+                    if self.block(&name, self_close, &attrs, &mut out).is_none() {
+                        break None;
+                    }
+                }
+                Some(_) => {
+                    if self.inline(&mut run, Marks::default()).is_none() {
+                        break None;
+                    }
+                }
+            }
+        };
+        if stop.is_some() {
+            self.open.pop();
+        }
+        done?;
+        flush_para(&mut out, &mut run);
+        Some(out)
+    }
+
+    /// Blocks up to the end of `stop`, preserving `HtmlBlock::Aligned` wrappers.
+    fn html_blocks(&mut self, stop: Option<&str>) -> Option<Vec<HtmlBlock>> {
+        self.open.extend(stop.map(String::from));
+        let mut out: Vec<HtmlBlock> = Vec::new();
+        let mut pending: Vec<Block> = Vec::new();
+        let mut run: Vec<Inline> = Vec::new();
+        let flush_pending = |out: &mut Vec<HtmlBlock>, pending: &mut Vec<Block>, run: &mut Vec<Inline>| {
+            flush_para(pending, run);
+            if !pending.is_empty() {
+                out.push(HtmlBlock::Blocks(std::mem::take(pending)));
+            }
+        };
+        let done = loop {
+            match self.tokens.get(self.pos) {
+                None => break Some(()),
+                Some(Token::Close { name }) => {
+                    if self.ends(&name.clone(), stop) {
+                        break Some(());
+                    }
+                }
+                Some(Token::Open { name, .. }) if name == "li" && stop == Some("li") => break Some(()),
+                Some(Token::Open { name, self_close, attrs }) if is_html_block(name) => {
+                    let (name, self_close, attrs) = (name.clone(), *self_close, attrs.clone());
+                    let aligned = (!self_close).then(|| element_wrap_align(&name, &attrs)).flatten();
+                    if let Some(wa) = aligned {
+                        flush_pending(&mut out, &mut pending, &mut run);
+                        self.pos += 1;
+                        let eff = if wa.text == Align::None { Align::Left } else { wa.text };
+                        let inner = if is_html_wrapper_container(&name) || name == "p" {
+                            match self.html_blocks(Some(&name)) {
+                                Some(v) => v,
+                                None => break None,
+                            }
+                        } else {
+                            let mut h = Vec::new();
+                            if self.block(&name, false, &attrs, &mut h).is_none() {
+                                break None;
+                            }
+                            if h.is_empty() { Vec::new() } else { vec![HtmlBlock::Blocks(h)] }
+                        };
+                        if !inner.is_empty() {
+                            out.push(HtmlBlock::Aligned { align: eff, blocks: inner });
+                        }
+                    } else {
+                        flush_para(&mut pending, &mut run);
+                        self.pos += 1;
+                        if self.block(&name, self_close, &attrs, &mut pending).is_none() {
+                            break None;
+                        }
+                    }
+                }
+                Some(_) => {
+                    if self.inline(&mut run, Marks::default()).is_none() {
+                        break None;
+                    }
+                }
+            }
+        };
+        if stop.is_some() {
+            self.open.pop();
+        }
+        done?;
+        flush_pending(&mut out, &mut pending, &mut run);
+        Some(out)
+    }
+
+    /// The block element `name`, its start tag read.
+    fn block(&mut self, name: &str, self_close: bool, attrs: &[(String, String)], out: &mut Vec<Block>) -> Option<()> {
+        match name {
+            "hr" => out.push(Block::Raw { source: "---".into(), kind: RawKind::Rule }),
+            _ if self_close => {}
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                let mut content = Vec::new();
+                self.inlines(name, Marks::default(), &mut content)?;
+                out.push(Block::Heading { level: name.as_bytes()[1] - b'0', content: tidy(content) });
+            }
+            "ul" | "ol" => out.push(self.list(name, attrs)?),
+            "blockquote" => out.push(Block::Quote(self.blocks(Some(name))?)),
+            "pre" => out.push(self.pre()),
+            "table" => out.push(self.table()?),
+            "details" => {
+                let mut summary = Vec::new();
+                while matches!(self.tokens.get(self.pos), Some(Token::Comment)) || matches!(self.tokens.get(self.pos), Some(Token::Text(t)) if t.trim().is_empty()) {
+                    self.pos += 1;
+                }
+                if matches!(self.tokens.get(self.pos), Some(Token::Open { name, self_close: false, .. }) if name == "summary") {
+                    self.pos += 1;
+                    self.inlines("summary", Marks::default(), &mut summary)?;
+                }
+                let summary = match tidy(summary) {
+                    s if s.is_empty() => vec![Inline::Text { text: "Details".into(), marks: Marks::default() }],
+                    s => s,
+                };
+                let mut children = vec![Block::Paragraph(summary)];
+                children.extend(self.blocks(Some("details"))?);
+                let open = attr(attrs, "open").is_some();
+                let fold = crate::details::Fold { head: String::new(), tail: String::new(), close: String::new(), open, folded: !open };
+                out.push(Block::Details { fold, children });
+            }
+            _ => out.extend(self.blocks(Some(name))?),
+        }
+        Some(())
+    }
+
+    /// A list, its start tag read: its items (a leading checkbox makes a task).
+    fn list(&mut self, name: &str, attrs: &[(String, String)]) -> Option<Block> {
+        self.open.push(name.to_string());
+        let mut items = Vec::new();
+        let done = loop {
+            match self.tokens.get(self.pos) {
+                None => break Some(()),
+                Some(Token::Close { name: n }) => {
+                    if self.ends(&n.clone(), Some(name)) {
+                        break Some(());
+                    }
+                }
+                Some(Token::Open { name: n, .. }) if n == "li" => {
+                    self.pos += 1;
+                    while matches!(self.tokens.get(self.pos), Some(Token::Text(t)) if t.trim().is_empty()) {
+                        self.pos += 1;
+                    }
+                    let task = match self.tokens.get(self.pos) {
+                        Some(Token::Open { name, attrs, .. }) if name == "input" && attr(attrs, "type").is_some_and(|t| t.eq_ignore_ascii_case("checkbox")) => {
+                            self.pos += 1;
+                            Some(attr(attrs, "checked").is_some())
+                        }
+                        _ => None,
+                    };
+                    match self.blocks(Some("li")) {
+                        Some(blocks) => items.push(crate::model::ListItem::new(task, blocks)),
+                        None => break None,
+                    }
+                }
+                Some(Token::Comment) => self.pos += 1,
+                Some(Token::Text(t)) if t.trim().is_empty() => self.pos += 1,
+                Some(_) => break None,
+            }
+        };
+        self.open.pop();
+        done?;
+        let start = (name == "ol").then(|| attr(attrs, "start").and_then(|s| s.trim().parse().ok()).unwrap_or(1));
+        Some(Block::List { start, marker: if start.is_some() { '.' } else { '-' }, tight: true, items })
+    }
+
+    /// Preformatted text, its start tag read, as a code block (language from
+    /// `<code class="language-…">`).
+    fn pre(&mut self) -> Block {
+        let (mut text, mut lang, mut depth) = (String::new(), String::new(), 0usize);
+        while let Some(tok) = self.tokens.get(self.pos) {
+            self.pos += 1;
+            match tok {
+                Token::Text(t) => text.push_str(t),
+                Token::Open { name, attrs, .. } => match name.as_str() {
+                    "br" => text.push('\n'),
+                    "pre" => depth += 1,
+                    "code" if lang.is_empty() => {
+                        let class = attr(attrs, "class").unwrap_or("");
+                        lang = class.split_whitespace().find_map(|c| c.strip_prefix("language-")).unwrap_or("").to_string();
+                    }
+                    _ => {}
+                },
+                Token::Close { name } if name == "pre" => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        let norm;
+        let text_norm = if text.contains('\r') {
+            norm = text.replace("\r\n", "\n");
+            norm.as_str()
+        } else {
+            text.as_str()
+        };
+        let text = text_norm.strip_prefix('\n').unwrap_or(text_norm);
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+        let fence = "`".repeat((longest + 1).max(3));
+        Block::Raw { source: format!("{fence}{lang}\n{text}\n{fence}"), kind: RawKind::Code }
+    }
+
+    /// A table, its start tag read: kept as its own HTML, drawn as a table.
+    fn table(&mut self) -> Option<Block> {
+        let from = self.spans[self.pos - 1].start;
+        let mut depth = 0usize;
+        while let Some(tok) = self.tokens.get(self.pos) {
+            self.pos += 1;
+            match tok {
+                Token::Open { name, self_close: false, .. } if name == "table" => depth += 1,
+                Token::Close { name } if name == "table" && depth > 0 => depth -= 1,
+                Token::Close { name } if name == "table" => {
+                    let source = &self.src[from..self.spans[self.pos - 1].end];
+                    let (tokens, spans) = tokenize_html_with(source, self.clipboard)?;
+                    let tv = try_parse_html_table(source, &tokens, &spans, self.clipboard)?;
+                    if self.clipboard {
+                        return Some(table_view_to_block(tv));
+                    }
+                    return Some(Block::Raw { source: source.to_string(), kind: RawKind::Html });
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Inline content up to the end of `stop`.
+    fn inlines(&mut self, stop: &str, marks: Marks, out: &mut Vec<Inline>) -> Option<()> {
+        self.open.push(stop.to_string());
+        let done = loop {
+            match self.tokens.get(self.pos) {
+                None => break Some(()),
+                Some(Token::Close { name }) => {
+                    if self.ends(&name.clone(), Some(stop)) {
+                        break Some(());
+                    }
+                }
+                Some(_) => {
+                    if self.inline(out, marks).is_none() {
+                        break None;
+                    }
+                }
+            }
+        };
+        self.open.pop();
+        done
+    }
+
+    /// One inline token at `pos`, with the content of an element it starts.
+    fn inline(&mut self, out: &mut Vec<Inline>, marks: Marks) -> Option<()> {
+        let span = self.spans[self.pos].clone();
+        let tok = self.tokens[self.pos].clone();
+        self.pos += 1;
+        let Token::Open { name, self_close, attrs } = tok else {
+            if let Token::Text(t) = tok {
+                out.push(Inline::Text { text: collapse_html_ws(&t), marks });
+            }
+            return Some(());
+        };
+        let mut m = marks;
+        let mut inner = Vec::new();
+        match name.as_str() {
+            "br" => out.push(Inline::HardBreak),
+            "img" => out.push(Inline::Raw { source: self.src[span].to_string() }),
+            "wbr" | "col" => {}
+            _ if self_close => {}
+            "b" | "strong" | "i" | "em" | "cite" | "dfn" | "var" | "s" | "del" | "strike" => {
+                match name.as_str() {
+                    "b" if self.clipboard => {
+                        if crate::htmlmark::parse_safe_style(&self.src[span]).bold != Some(false) {
+                            m.strong = true;
+                        }
+                    }
+                    "b" | "strong" => m.strong = true,
+                    "s" | "del" | "strike" => m.strike = true,
+                    _ => m.em = true,
+                }
+                self.inlines(&name, m, out)?;
+            }
+            "code" | "samp" | "tt" => {
+                self.inlines(&name, m, &mut inner)?;
+                out.push(Inline::Code { text: crate::model::plain(&inner), marks: m });
+            }
+            "a" => {
+                self.inlines("a", m, &mut inner)?;
+                match attr(&attrs, "href").filter(|h| uri_allowed(h)) {
+                    Some(dest) => out.push(Inline::Link {
+                        dest: dest.to_string(),
+                        title: attr(&attrs, "title").unwrap_or("").to_string(),
+                        ref_label: None,
+                        children: inner,
+                    }),
+                    None => out.extend(inner),
+                }
+            }
+            "q" => {
+                out.push(Inline::Text { text: "\u{201c}".into(), marks: m }); // i18n-ignore: HTML <q> typographic quote
+                self.inlines("q", m, out)?;
+                out.push(Inline::Text { text: "\u{201d}".into(), marks: m }); // i18n-ignore: HTML <q> typographic quote
+            }
+            t if crate::htmlmark::is_html_mark_tag(t) => {
+                if self.clipboard {
+                    let safe = crate::htmlmark::parse_safe_style(&self.src[span]);
+                    if let Some(b) = safe.bold {
+                        m.strong = b;
+                    }
+                    if let Some(it) = safe.italic {
+                        m.em = it;
+                    }
+                    if let Some(st) = safe.strike {
+                        m.strike = st;
+                    }
+                    self.inlines(&name, m, out)?;
+                } else {
+                    self.inlines(&name, m, &mut inner)?;
+                    let mark = crate::htmlmark::HtmlMark { open: self.src[span].to_string(), close: format!("</{name}>"), tag: name };
+                    out.push(Inline::Html { mark, children: inner });
+                }
+            }
+            // Blocks met inside running text (a cell, a heading): their
+            // content on a line of its own.
+            t if is_html_block(t) && !matches!(t, "table" | "ul" | "ol" | "pre" | "details" | "hr") => {
+                if out.iter().any(|i| !matches!(i, Inline::Text { text, .. } if text.trim().is_empty())) {
+                    out.push(Inline::HardBreak);
+                }
+                self.inlines(&name, m, out)?;
+            }
+            t if KEPT_TAGS.contains(&t) && !is_html_block(t) => self.inlines(&name, m, out)?,
+            _ if self.clipboard => self.inlines(&name, m, out)?,
+            _ => return None,
+        }
+        Some(())
+    }
+}
+
+/// Visual role of a selectable text run extracted from a raw HTML block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HtmlSlotKind {
+    Flow { align: Align },
+    Summary,
+    Heading(u8),
+    TableCell { row: usize, col: usize, header: bool },
+    Code,
+    ListItem,
+    Quote,
+}
+
+/// One selectable text run inside a `RawKind::Html` block, in visual pre-order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HtmlTextSlot {
+    pub flat: crate::edit::Flat,
+    pub kind: HtmlSlotKind,
+    /// Enclosing `<details>` folds `(detail_index, default_open)` from outer to inner.
+    pub enclosing_details: Vec<(usize, bool)>,
+    /// Set on `<summary>` slots: `(detail_index, default_open)`.
+    pub details_summary: Option<(usize, bool)>,
+}
+
+/// Whether an [`HtmlInline`] flow contains only images and whitespace (no selectable text).
+pub fn html_flow_is_pure_images(flow: &[HtmlInline]) -> bool {
+    let mut has_img = false;
+    for node in flow {
+        match node {
+            HtmlInline::Img { .. } => has_img = true,
+            HtmlInline::Text { text, .. } if text.trim().is_empty() => {}
+            _ => return false,
+        }
+    }
+    has_img
+}
+
+fn html_img_tag(src: &str, alt: &str, title: Option<&str>, width: Option<ImageWidth>) -> String {
+    let mut out = format!(r#"<img src="{}" alt="{}""#, crate::export::escape_html(src), crate::export::escape_html(alt));
+    if let Some(t) = title.filter(|t| !t.is_empty()) {
+        out.push_str(&format!(r#" title="{}""#, crate::export::escape_html(t)));
+    }
+    if let Some(w) = width {
+        let w_str = match w {
+            ImageWidth::Percent(p) => format!("{p}%"),
+            ImageWidth::Pixels(px) => format!("{px}"),
+        };
+        out.push_str(&format!(r#" width="{w_str}""#));
+    }
+    out.push('>');
+    out
+}
+
+/// Converts an [`HtmlInline`] flow to [`Inline`] nodes preserving `sub`/`sup` and inline images.
+pub fn html_flow_to_inlines_rich(flow: &[HtmlInline]) -> Vec<Inline> {
+    let mut out = Vec::new();
+    for node in flow {
+        match node {
+            HtmlInline::Text { text, marks, sub, sup } => {
+                let mut item = Inline::Text { text: text.clone(), marks: *marks };
+                if *sup {
+                    item = Inline::Html {
+                        mark: crate::htmlmark::HtmlMark { open: "<sup>".into(), close: "</sup>".into(), tag: "sup".into() },
+                        children: vec![item],
+                    };
+                }
+                if *sub {
+                    item = Inline::Html {
+                        mark: crate::htmlmark::HtmlMark { open: "<sub>".into(), close: "</sub>".into(), tag: "sub".into() },
+                        children: vec![item],
+                    };
+                }
+                out.push(item);
+            }
+            HtmlInline::Break => out.push(Inline::HardBreak),
+            HtmlInline::Img { src, alt, title, width } => {
+                out.push(Inline::Raw { source: html_img_tag(src, alt, title.as_deref(), *width) });
+            }
+        }
+    }
+    out
+}
+
+struct SlotCollector {
+    slots: Vec<HtmlTextSlot>,
+    detail_index: usize,
+    details_stack: Vec<(usize, bool)>,
+}
+
+impl SlotCollector {
+    fn push_slot(&mut self, flat: crate::edit::Flat, kind: HtmlSlotKind, details_summary: Option<(usize, bool)>) {
+        self.slots.push(HtmlTextSlot {
+            flat,
+            kind,
+            enclosing_details: self.details_stack.clone(),
+            details_summary,
+        });
+    }
+
+    fn collect_html_blocks(&mut self, blocks: &[HtmlBlock], align: Align, depth: usize) {
+        for block in blocks {
+            match block {
+                HtmlBlock::CommentOnly => {}
+                HtmlBlock::Flow(flow) => {
+                    if !html_flow_is_pure_images(flow) {
+                        let inlines = html_flow_to_inlines_rich(flow);
+                        self.push_slot(crate::edit::Flat::from_inlines(&inlines), HtmlSlotKind::Flow { align }, None);
+                    }
+                }
+                HtmlBlock::Aligned { align: inner_align, blocks: inner } => {
+                    self.collect_html_blocks(inner, *inner_align, depth);
+                }
+                HtmlBlock::Details { open, summary, body } => {
+                    let my_ix = self.detail_index;
+                    self.detail_index += 1;
+                    let sum_flow = if summary.is_empty() {
+                        vec![HtmlInline::Text {
+                            text: "Details".to_string(),
+                            marks: Marks::default(),
+                            sub: false,
+                            sup: false,
+                        }]
+                    } else {
+                        summary.clone()
+                    };
+                    let inlines = html_flow_to_inlines_rich(&sum_flow);
+                    self.push_slot(crate::edit::Flat::from_inlines(&inlines), HtmlSlotKind::Summary, Some((my_ix, *open)));
+                    self.details_stack.push((my_ix, *open));
+                    self.collect_html_blocks(body, Align::None, depth);
+                    self.details_stack.pop();
+                }
+                HtmlBlock::Blocks(inner) => {
+                    for b in inner {
+                        self.collect_block(b, HtmlSlotKind::Flow { align }, depth);
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_table(&mut self, tv: &TableView) {
+        if !tv.header.is_empty() {
+            for (col, cell) in tv.header.iter().enumerate() {
+                self.push_slot(crate::edit::Flat::from_inlines(cell), HtmlSlotKind::TableCell { row: 0, col, header: true }, None);
+            }
+        }
+        for (r, row) in tv.rows.iter().enumerate() {
+            for (col, cell) in row.iter().enumerate() {
+                self.push_slot(crate::edit::Flat::from_inlines(cell), HtmlSlotKind::TableCell { row: r + 1, col, header: false }, None);
+            }
+        }
+    }
+
+    fn collect_block(&mut self, block: &Block, para_kind: HtmlSlotKind, depth: usize) {
+        match block {
+            Block::Paragraph(inl) => {
+                if !crate::images::is_image_line(inl) {
+                    self.push_slot(crate::edit::Flat::from_inlines(inl), para_kind, None);
+                }
+            }
+            Block::Heading { level, content } => {
+                self.push_slot(crate::edit::Flat::from_inlines(content), HtmlSlotKind::Heading(*level), None);
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    for b in &item.blocks {
+                        self.collect_block(b, HtmlSlotKind::ListItem, depth);
+                    }
+                }
+            }
+            Block::Quote(children) => {
+                for b in children {
+                    self.collect_block(b, HtmlSlotKind::Quote, depth + 1);
+                }
+            }
+            Block::Details { fold, children } => {
+                let my_ix = self.detail_index;
+                self.detail_index += 1;
+                let (first, rest) = children.split_first().map_or((None, &[][..]), |(f, r)| (Some(f), r));
+                if let Some(sum_block) = first {
+                    let flat = match sum_block {
+                        Block::Paragraph(inl) | Block::Heading { content: inl, .. } => crate::edit::Flat::from_inlines(inl),
+                        _ => crate::edit::Flat::default(),
+                    };
+                    self.push_slot(flat, HtmlSlotKind::Summary, Some((my_ix, fold.open)));
+                }
+                self.details_stack.push((my_ix, fold.open));
+                for b in rest {
+                    self.collect_block(b, HtmlSlotKind::Flow { align: Align::None }, depth);
+                }
+                self.details_stack.pop();
+            }
+            Block::Columns(cols) => {
+                for c in cols {
+                    for b in &c.blocks {
+                        self.collect_block(b, HtmlSlotKind::Flow { align: Align::None }, depth);
+                    }
+                }
+            }
+            Block::MathDisplay { tex } => {
+                self.push_slot(crate::edit::Flat::from_code(tex), HtmlSlotKind::Code, None);
+            }
+            Block::Raw { kind, source } => {
+                if depth >= 8 && matches!(kind, RawKind::Quote | RawKind::Html) {
+                    self.push_slot(crate::edit::Flat::from_code(source), HtmlSlotKind::Code, None);
+                    return;
+                }
+                self.collect_raw(*kind, source, depth + 1);
+            }
+        }
+    }
+
+    fn collect_raw(&mut self, kind: RawKind, source: &str, depth: usize) {
+        match parse(kind, source) {
+            RawView::Html(blocks) => self.collect_html_blocks(&blocks, Align::None, depth),
+            RawView::Table(tv) => self.collect_table(&tv),
+            RawView::Quote(blocks) => {
+                for b in &blocks {
+                    self.collect_block(b, HtmlSlotKind::Quote, depth);
+                }
+            }
+            RawView::Code { code, .. } => {
+                self.push_slot(crate::edit::Flat::from_code(&code), HtmlSlotKind::Code, None);
+            }
+            RawView::Columns(cols) => {
+                for (_, bs) in &cols {
+                    for b in bs {
+                        self.collect_block(b, HtmlSlotKind::Flow { align: Align::None }, depth);
+                    }
+                }
+            }
+            RawView::Fallback => {
+                self.push_slot(crate::edit::Flat::from_code(source), HtmlSlotKind::Code, None);
+            }
+            RawView::Rule | RawView::FrontMatter(_) => {}
+        }
+    }
+}
+
+/// Extracts all selectable text slots inside a `RawKind::Html` block in visual pre-order.
+pub fn html_text_slots(source: &str) -> Vec<HtmlTextSlot> {
+    let mut c = SlotCollector { slots: Vec::new(), detail_index: 0, details_stack: Vec::new() };
+    c.collect_raw(RawKind::Html, source, 1);
+    c.slots
+}
+
+/// Bounded thread-local cache of [`html_text_slots`] keyed by raw HTML source.
+pub fn html_text_slots_cached(source: &str) -> std::sync::Arc<Vec<HtmlTextSlot>> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    thread_local! {
+        static CACHE: RefCell<HashMap<String, Arc<Vec<HtmlTextSlot>>>> = RefCell::new(HashMap::new());
+    }
+    CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if let Some(hit) = map.get(source) {
+            return Arc::clone(hit);
+        }
+        if map.len() >= 256 {
+            map.clear();
+        }
+        let arc = Arc::new(html_text_slots(source));
+        map.insert(source.to_string(), Arc::clone(&arc));
+        arc
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_splits_strictly_by_gfm_pipes_and_keeps_escapes_and_ragged_rows() {
+        let src = "| Feature | Alignment | Inline & Escapes | Score |\n\
+                   | :--- | :---: | :--- | ---: |\n\
+                   | **Bold** & *Em* | Centered `a|b` | Escaped \\| pipe and $E = mc^2$ | 100 |\n\
+                   | `$a|b$` | only |";
+        let RawView::Table(t) = parse(RawKind::Table, src) else {
+            panic!("expected Table");
+        };
+        assert_eq!(
+            t.align,
+            vec![Align::Left, Align::Center, Align::Left, Align::Right]
+        );
+        assert_eq!(t.header.len(), 4);
+        assert_eq!(t.rows.len(), 2);
+
+        // `Centered \`a|b\`` splits into `Centered \`a` and `b\`` per GFM table extension.
+        assert_eq!(crate::model::plain(&t.rows[0][1]), "Centered `a");
+        assert_eq!(crate::model::plain(&t.rows[0][2]), "b`");
+        assert!(crate::model::plain(&t.rows[0][3]).contains("Escaped | pipe"));
+
+        // Pipe inside `$...$` splits as well per GFM table extension.
+        assert_eq!(crate::model::plain(&t.rows[1][0]), "`$a");
+        assert_eq!(crate::model::plain(&t.rows[1][1]), "b$`");
+        assert_eq!(crate::model::plain(&t.rows[1][2]), "only");
+        assert!(t.rows[1][3].is_empty());
+    }
+
+    #[test]
+    fn quote_strips_prefix_and_keeps_formatting_and_nested_blocks() {
+        let src = "> Hello **world** and $e^x$\n>\n> > Nested quote";
+        let RawView::Quote(blocks) = parse(RawKind::Quote, src) else {
+            panic!("expected Quote");
+        };
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(blocks[0], Block::Paragraph(_)));
+        assert!(matches!(blocks[1], Block::Quote(_)));
+    }
+
+    #[test]
+    fn code_fenced_and_indented_and_check_doc_open() {
+        let fenced = "```rust\nfn main() {}\n```";
+        assert_eq!(
+            parse(RawKind::Code, fenced),
+            RawView::Code {
+                lang: Some("rust".to_string()),
+                code: "fn main() {}".to_string(),
+            }
+        );
+        let indented = "    // Indented code block (4 spaces)\n    let x = 42;";
+        assert_eq!(
+            parse(RawKind::Code, indented),
+            RawView::Code {
+                lang: None,
+                code: "// Indented code block (4 spaces)\nlet x = 42;".to_string(),
+            }
+        );
+        // A note opened with indented code keeps it a code block, also after a
+        // paragraph and a blank line, and saves it byte for byte.
+        let src = "text\n\n    // Indented code block\n    let x = 42;\n";
+        let doc = crate::Document::open(src);
+        assert!(matches!(doc.blocks[1].block, Block::Raw { kind: RawKind::Code, .. }));
+        assert_eq!(doc.save(), src);
+        let doc = crate::Document::open("    // Indented code block\n    let x = 42;\n");
+        assert!(matches!(doc.blocks[0].block, Block::Raw { kind: RawKind::Code, .. }));
+        let parsed = crate::read::parse_blocks("    // Indented code block\n    let x = 42;\n");
+        assert!(matches!(
+            parsed.as_slice(),
+            [Block::Raw { kind: RawKind::Code, .. }]
+        ));
+    }
+
+    #[test]
+    fn rule_and_frontmatter_key_count() {
+        assert_eq!(parse(RawKind::Rule, "---"), RawView::Rule);
+        let fm = "---\ntitle: Note\nauthor: Marklore\n# comment\ntags:\n  - a\n  - b\n---";
+        assert_eq!(parse(RawKind::FrontMatter, fm), RawView::FrontMatter(3));
+        assert_eq!(
+            parse(RawKind::FrontMatter, "---\n---"),
+            RawView::FrontMatter(0)
+        );
+    }
+
+    #[test]
+    fn html_subset_tables_entities_comments_and_fallback() {
+        let comment = "<!-- hidden note -->";
+        assert_eq!(
+            parse(RawKind::Html, comment),
+            RawView::Html(vec![HtmlBlock::CommentOnly])
+        );
+
+        let subset = "<p>H<sub>2</sub>O &amp; <b>10 &lt; 20</b>&#65;<br><img src=\"x.png\" alt=\"Dia &quot;1&quot;\"></p>";
+        let RawView::Html(blocks) = parse(RawKind::Html, subset) else {
+            panic!("expected Html");
+        };
+        assert_eq!(blocks.len(), 1);
+        let HtmlBlock::Flow(inlines) = &blocks[0] else {
+            panic!("expected Flow");
+        };
+        assert!(matches!(
+            &inlines[1],
+            HtmlInline::Text { text, sub: true, .. } if text == "2"
+        ));
+        assert!(matches!(
+            inlines.last(),
+            Some(HtmlInline::Img { src, alt, .. }) if src == "x.png" && alt == "Dia \"1\""
+        ));
+
+        let aligned = "<p align=\"right\"><img src=\"a.png\" alt=\"hi\" width=\"40%\"></p>";
+        let RawView::Html(ablocks) = parse(RawKind::Html, aligned) else {
+            panic!("expected Aligned Html");
+        };
+        assert!(matches!(
+            ablocks.as_slice(),
+            [HtmlBlock::Aligned { align: Align::Right, blocks }]
+            if matches!(blocks.as_slice(), [HtmlBlock::Flow(flow)] if matches!(flow.as_slice(), [HtmlInline::Img { src, width: Some(ImageWidth::Percent(w)), .. }] if src == "a.png" && (*w - 40.0).abs() < 0.01))
+        ));
+
+        let details = "<details open><summary>More <i>info</i></summary><div>Line 1</div></details>";
+        let RawView::Html(dblocks) = parse(RawKind::Html, details) else {
+            panic!("expected Details Html");
+        };
+        assert!(matches!(
+            &dblocks[0],
+            HtmlBlock::Details { open: true, summary, body }
+            if summary.len() == 2 && body.len() == 1
+        ));
+
+        let closed_html = "<details><summary>Closed</summary><ul><li>One</li></ul></details>";
+        let RawView::Html(cblocks) = parse(RawKind::Html, closed_html) else {
+            panic!("expected Html");
+        };
+        let [HtmlBlock::Blocks(inner)] = cblocks.as_slice() else { panic!("expected Blocks") };
+        let [Block::Details { fold, .. }] = inner.as_slice() else { panic!("expected Details") };
+        assert!(!fold.open && fold.folded, "HTML <details> without open must start folded");
+
+        let open_html = "<details open><summary>Open</summary><ul><li>One</li></ul></details>";
+        let RawView::Html(oblocks) = parse(RawKind::Html, open_html) else {
+            panic!("expected Html");
+        };
+        let [HtmlBlock::Blocks(oinner)] = oblocks.as_slice() else { panic!("expected Blocks") };
+        let [Block::Details { fold: ofold, .. }] = oinner.as_slice() else { panic!("expected Details") };
+        assert!(ofold.open && !ofold.folded, "HTML <details open> must start open");
+
+        let simple_html_table = "<table><tr><td>Unsupported HTML table falls back to raw source</td></tr></table>";
+        let RawView::Table(ht) = parse(RawKind::Html, simple_html_table) else {
+            panic!("expected simple HTML table");
+        };
+        assert!(ht.header.is_empty());
+        assert_eq!(ht.rows.len(), 1);
+        assert_eq!(
+            crate::model::plain(&ht.rows[0][0]),
+            "Unsupported HTML table falls back to raw source"
+        );
+
+        let unsupported = "<svg width=\"10\" height=\"10\"></svg>";
+        assert_eq!(parse(RawKind::Html, unsupported), RawView::Fallback);
+        assert_eq!(parse(RawKind::Other, "misc"), RawView::Fallback);
+    }
+
+    #[test]
+    fn inline_atoms_render_as_the_sanitized_html_shows_them() {
+        use InlineAtom::*;
+        assert_eq!(inline_atom("<br>"), Break);
+        assert_eq!(inline_atom("<BR />"), Break);
+        assert_eq!(inline_atom("</br>"), Break);
+        assert_eq!(inline_atom("<!--hidden-->"), Hidden);
+        assert_eq!(inline_atom("<abbr title=\"x\">"), Hidden);
+        assert_eq!(inline_atom("</cite>"), Hidden);
+        assert_eq!(inline_atom("<wbr>"), Hidden);
+        let link = |t: &str, d: Option<&str>| Autolink { text: t.into(), dest: d.map(Into::into) };
+        assert_eq!(inline_atom("<https://example.org>"), link("https://example.org", Some("https://example.org")));
+        assert_eq!(inline_atom("<a@b.org>"), link("a@b.org", Some("mailto:a@b.org")));
+        // The sanitizer drops a link it does not allow; its text stays.
+        assert_eq!(inline_atom("<javascript:alert(1)>"), link("javascript:alert(1)", None));
+        assert_eq!(inline_atom("<ftp://x.org>"), link("ftp://x.org", None));
+        // Forbidden, replaced or unknown elements keep their source.
+        for s in ["<script>", "<iframe src=x>", "<input type=checkbox>", "<foo-bar>", "<not a tag"] {
+            assert_eq!(inline_atom(s), Source, "{s}");
+        }
+        // As read: `A<br>B <https://example.org> <!--hidden-->`.
+        let blocks = crate::read::parse_blocks("A<br>B <https://example.org> <!--hidden-->");
+        let Block::Paragraph(inl) = &blocks[0] else { panic!() };
+        let atoms: Vec<_> = inl.iter().filter_map(|i| match i {
+            Inline::Raw { source } => Some(inline_atom(source)),
+            _ => None,
+        }).collect();
+        assert_eq!(atoms, vec![Break, link("https://example.org", Some("https://example.org")), Hidden]);
+    }
+
+    fn html_blocks(src: &str) -> Vec<Block> {
+        match parse(RawKind::Html, src) {
+            RawView::Html(v) => match v.as_slice() {
+                [HtmlBlock::Blocks(b)] => b.clone(),
+                other => panic!("{src}: {other:?}"),
+            },
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn html_beyond_the_subset_reads_into_blocks_as_the_page_shows_it() {
+        let strong = Marks { strong: true, ..Marks::default() };
+        let b = html_blocks("<ul><li><strong>Area</strong></li>\n<li><input type=\"checkbox\" checked> done</ul>");
+        let [Block::List { start: None, items, .. }] = b.as_slice() else { panic!("{b:?}") };
+        assert_eq!(items[0].blocks, vec![Block::Paragraph(vec![Inline::Text { text: "Area".into(), marks: strong }])]);
+        assert_eq!(items[1].task, Some(true));
+        let b = html_blocks("<h2>Area &copy; <u>x</u></h2>\n<ol start=\"3\"><li>a<li>b</ol><blockquote><p>q</p></blockquote><hr><pre><code class=\"language-rs\">a &lt; b\n```\n</code></pre>");
+        assert!(matches!(&b[0], Block::Heading { level: 2, content } if crate::model::plain(content) == "Area © x"
+            && matches!(&content[1], Inline::Html { mark, .. } if mark.tag == "u")));
+        assert!(matches!(&b[1], Block::List { start: Some(3), items, .. } if items.len() == 2));
+        assert!(matches!(&b[2], Block::Quote(q) if q.len() == 1));
+        assert!(matches!(&b[3], Block::Raw { kind: RawKind::Rule, .. }));
+        assert_eq!(b[4], Block::Raw { source: "````rs\na < b\n```\n````".into(), kind: RawKind::Code });
+        // Figures: the image, then its caption; entities decoded in text and attributes.
+        let b = html_blocks("<figure><img src=\"a.png\" alt=\"Area &copy;\"><figcaption>Area &copy;&#x1F600;</figcaption></figure>");
+        assert!(matches!(&b[0], Block::Paragraph(p) if matches!(&p[..], [Inline::Raw { source }]
+            if crate::images::parse_inline_image(source).is_some_and(|s| s.alt == "Area ©"))));
+        assert_eq!(crate::model::plain(match &b[1] { Block::Paragraph(p) => p, _ => panic!() }), "Area ©😀");
+        // Links the sanitizer keeps; others keep only their text.
+        let b = html_blocks("<p><a href=\"notes/a.md\">A</a> <a href=\"javascript:x\">B</a> <code>c</code></p>");
+        let Block::Paragraph(p) = &b[0] else { panic!() };
+        assert!(matches!(&p[0], Inline::Link { dest, .. } if dest == "notes/a.md"));
+        assert!(matches!(&p[1], Inline::Text { text, .. } if text == " B "));
+        assert!(matches!(&p[2], Inline::Code { text, .. } if text == "c"));
+        // A wrapper split around Markdown shows nothing of itself.
+        assert_eq!(parse(RawKind::Html, "<div align=\"center\">"), RawView::Html(vec![HtmlBlock::CommentOnly]));
+        assert_eq!(parse(RawKind::Html, "</div>"), RawView::Html(vec![HtmlBlock::CommentOnly]));
+        // Elements read nowhere keep the source look.
+        for src in ["<iframe src=\"x\"></iframe>", "<p><input type=\"text\"></p>", "<script>x</script>", "<div><custom-el>x</custom-el></div>"] {
+            assert_eq!(parse(RawKind::Html, src), RawView::Fallback, "{src}");
+        }
+    }
+
+    #[test]
+    fn html_cells_keep_images_links_and_marks() {
+        let RawView::Table(t) = parse(RawKind::Html, "<table><tr><th>A</th></tr><tr><td><img src=\"a.png\" alt=\"Plot\"><br><a href=\"b.md\">b</a> <mark>m</mark></td></tr></table>") else {
+            panic!()
+        };
+        let cell = &t.rows[0][0];
+        assert!(matches!(&cell[0], Inline::Raw { source } if source == "<img src=\"a.png\" alt=\"Plot\">"));
+        assert!(matches!(&cell[1], Inline::HardBreak));
+        assert!(matches!(&cell[2], Inline::Link { dest, .. } if dest == "b.md"));
+        assert!(matches!(&cell[4], Inline::Html { mark, .. } if mark.tag == "mark"));
+    }
+
+    #[test]
+    fn every_table_the_reader_finds_lays_out_as_cells() {
+        // `parse_table` has fallbacks; no table the reader finds reaches them.
+        fn tables(blocks: &[Block], out: &mut Vec<String>) {
+            for b in blocks {
+                match b {
+                    Block::Raw { kind: RawKind::Table, source } => out.push(source.clone()),
+                    Block::Quote(c) | Block::Details { children: c, .. } => tables(c, out),
+                    Block::List { items, .. } => items.iter().for_each(|i| tables(&i.blocks, out)),
+                    _ => {}
+                }
+            }
+        }
+        let inputs = [
+            "a|b\n-|-\nc|d\n",
+            "| a | b |\n|:-|-:|\n| `x|y` | z |\n",
+            "|a|\n|-|\n",
+            "a | b\n--- | ---\n| c\n",
+            "a | b\n- | -\nc | d | e\n",
+            "| $a|b$ | c |\n| - | - |\n| 1 | 2 |\n",
+            "a \\| b | c\n- | -\nx | y\n",
+            "| a |\n| :-: |\nlazy line\n",
+            "- | a | b |\n  | - | - |\n  | 1 | 2 |\n",
+            "> | a | b |\n> | - | - |\n> | 1 | 2 |\n",
+            "1. x\n\n   | a | b |\n   |---|---|\n   | 1 | 2 |\n",
+            "| a | b |\n|---|---|\n\t| 1 | 2 |\n",
+            "| 甲 | 乙 |\n| -- | -- |\n| ｜ | 丙 |\n",
+            "<details>\n<summary>S</summary>\n\n| a |\n| - |\n| 1 |\n\n</details>\n",
+            "|a|b|\n|-|-|\n|1|2|\n||\n",
+        ];
+        for src in inputs {
+            let mut found = Vec::new();
+            tables(&read::parse_blocks(src), &mut found);
+            assert!(!found.is_empty(), "no table in {src:?}");
+            for t in found {
+                assert!(parse_table(&t).is_some(), "{t:?} from {src:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn entities_and_sanitizer_links() {
+        assert_eq!(decode_entities("a &amp; &copy;&AMP;&NotEqualTilde;&#65;&#x41;&#0;&nope; &"), "a & ©&\u{2242}\u{338}AA\u{FFFD}&nope; &");
+        for ok in ["https://x", "HTTP://x", "mailto:a", "tel:1", "notes/a.md", "#h", "c:\\x", "./a:b", "a.md"] {
+            assert!(uri_allowed(ok), "{ok}");
+        }
+        for bad in ["javascript:x", "java\nscript:x", "data:text/html,x", "file:///x", "vbscript:x", ""] {
+            assert!(!uri_allowed(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_raw_blocks_produced_by_read_parse_blocks() {
+        let doc = "---\ntitle: Doc\nauthor: Gate\ntags: [a, b]\n---\n\n\
+                   | Col A | Col B |\n| :--- | ---: |\n| **ok** | two \\| pipes |\n\n\
+                   > Quote **line**\n\n\
+                   ```txt\nhello\n```\n\n\
+                   ---\n\n\
+                   <!-- note -->\n\n\
+                   <div><span>hi</span> &amp; <img src=\"a.png\" alt=\"alt\"></div>\n";
+        let blocks = crate::read::parse_blocks(doc);
+        let kinds: Vec<_> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Raw { kind, source } => Some((*kind, parse(*kind, source))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds.len(), 6);
+        assert!(matches!(kinds[0], (RawKind::FrontMatter, RawView::FrontMatter(3))));
+        assert!(matches!(kinds[1], (RawKind::Table, RawView::Table(_))));
+        assert!(matches!(kinds[2], (RawKind::Code, RawView::Code { lang: Some(_), .. })));
+        assert!(matches!(kinds[3], (RawKind::Rule, RawView::Rule)));
+        assert!(matches!(kinds[4], (RawKind::Html, RawView::Html(ref v)) if v == &[HtmlBlock::CommentOnly]));
+        assert!(matches!(kinds[5], (RawKind::Html, RawView::Html(_))));
+    }
+
+    #[test]
+    fn parse_clipboard_html_handles_rich_fragments_wrappers_and_tables() {
+        let b = parse_clipboard_html("<strong>x</strong>").unwrap();
+        assert_eq!(b, vec![Block::Paragraph(vec![Inline::Text { text: "x".into(), marks: Marks { strong: true, ..Default::default() } }])]);
+
+        let b = parse_clipboard_html("<!DOCTYPE html><html><head><style>b{}</style></head><body><span>plain</span> and <a href=\"https://example.com\">link</a></body></html>").unwrap();
+        assert_eq!(crate::write::write_block(&b[0]), "plain and [link](https://example.com)");
+
+        let b = parse_clipboard_html("<table><tr><th>H</th></tr><tr><td><b>v</b></td></tr></table>").unwrap();
+        assert!(matches!(&b[0], Block::Raw { kind: RawKind::Table, source } if source.contains("| H |") && source.contains("| **v** |")));
+    }
+
+    #[test]
+    fn parse_clipboard_html_strips_vscode_word_chrome_and_gdocs_wrappers() {
+        let write_all = |blocks: &[Block]| {
+            blocks.iter().map(crate::write::write_block).collect::<Vec<_>>().join("\n\n")
+        };
+
+        // VS Code span soup
+        let vscode = r#"<div style="color: #d4d4d4;background-color: #1e1e1e;font-family: Consolas, monospace;font-weight: normal;white-space: pre;"><div><span style="color: #569cd6;">fn</span><span style="color: #d4d4d4;"> </span><span style="color: #dcdcaa;">main</span><span style="color: #d4d4d4;">() {}</span></div></div>"#;
+        let md = write_all(&parse_clipboard_html(vscode).unwrap());
+        assert_eq!(md, "fn main() {}");
+
+        // Word fragment + table with colgroup and <p> inside <td>
+        let word = r##"<p class="MsoNormal"><span style="font-size:11.0pt;color:#1F497D">Hello </span><span style="font-weight:bold;color:rgb(0,0,0)">Word</span> <font face="Calibri" color="#0000ff">text</font></p><table><colgroup><col></colgroup><tr><td><p><span style="color:rgb(0,0,0)">Cell</span></p></td></tr></table>"##;
+        let blocks = parse_clipboard_html(word).unwrap();
+        let md = write_all(&blocks);
+        assert!(!md.contains("<span") && !md.contains("<font") && !md.contains("<br"), "word: {md}");
+        assert!(md.contains("Hello **Word** text"), "word: {md}");
+        assert!(md.contains("| Cell |"), "word table: {md}");
+
+        // Chrome / ChatGPT selection
+        let chrome = r#"<h2><span style="color:rgb(13,13,13)">Title</span></h2><p><span style="color:rgb(13,13,13);background-color:rgb(255,255,255)">Plain</span> <strong style="color:rgb(13,13,13)">bold</strong> <em style="color:#222">ital</em> <code style="background:rgb(240,240,240)">x</code> <a href="https://example.com"><span style="color:blue">link</span></a></p><ul><li><span style="color:#111">item</span></li></ul>"#;
+        let md = write_all(&parse_clipboard_html(chrome).unwrap());
+        assert!(!md.contains("<span") && !md.contains("<font"), "chrome: {md}");
+        assert_eq!(
+            md,
+            "## Title\n\nPlain **bold** *ital* `x` [link](https://example.com)\n\n- item"
+        );
+
+        // Google Docs <b style="font-weight:normal">
+        let gdocs = r#"<b style="font-weight:normal" id="docs-internal-guid-1"><span style="font-style:italic">note</span></b>"#;
+        let md = write_all(&parse_clipboard_html(gdocs).unwrap());
+        assert_eq!(md, "*note*");
+    }
+
+    #[test]
+    fn html_text_slots_cover_details_containers_spans_center_and_tables() {
+        let tight = "<details open>\n<summary>Sum</summary>\nBody line\n</details>";
+        let slots = html_text_slots(tight);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].flat.text, "Sum");
+        assert_eq!(slots[0].kind, HtmlSlotKind::Summary);
+        assert_eq!(slots[0].details_summary, Some((0, true)));
+        assert_eq!(slots[1].flat.text, "Body line");
+        assert_eq!(slots[1].enclosing_details, vec![(0, true)]);
+        assert_eq!(slots[1].details_summary, None);
+
+        let closed_nested = "<details><summary>Outer</summary><details open><summary>Inner</summary>Text</details></details>";
+        let slots = html_text_slots(closed_nested);
+        assert_eq!(slots.len(), 3);
+        assert_eq!(slots[0].details_summary, Some((0, false)));
+        assert_eq!(slots[1].details_summary, Some((1, true)));
+        assert_eq!(slots[1].enclosing_details, vec![(0, false)]);
+        assert_eq!(slots[2].enclosing_details, vec![(0, false), (1, true)]);
+
+        let styled = "<div><span style=\"color:#c00\">Red</span> plain</div>";
+        let slots = html_text_slots(styled);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].flat.text, "Red plain");
+        assert!(!slots[0].flat.html_marks.is_empty());
+
+        let centered = "<center>Middle</center>";
+        let slots = html_text_slots(centered);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].kind, HtmlSlotKind::Flow { align: Align::Center });
+        assert_eq!(slots[0].flat.text, "Middle");
+
+        let tbl = "<table><thead><tr><th>H1</th><th>H2</th></tr></thead><tbody><tr><td>C1</td><td>C2</td></tr></tbody></table>";
+        let slots = html_text_slots(tbl);
+        assert_eq!(slots.len(), 4);
+        assert_eq!(slots[0].kind, HtmlSlotKind::TableCell { row: 0, col: 0, header: true });
+        assert_eq!(slots[3].kind, HtmlSlotKind::TableCell { row: 1, col: 1, header: false });
+
+        assert!(html_text_slots("<!-- only comment -->").is_empty());
+        assert!(html_text_slots("<p><img src=\"a.png\" alt=\"alt\"></p>").is_empty());
+    }
+
+    #[test]
+    fn html_wrapper_context_across_blank_lines_nested_unclosed_and_attrs() {
+        let center_both = WrapAlign { text: Align::Center, block: Align::Center };
+        let right_both = WrapAlign { text: Align::Right, block: Align::Right };
+        let left_both = WrapAlign { text: Align::Left, block: Align::Left };
+        let none = WrapAlign::default();
+
+        // Sample note: <div align="center"> around Markdown blocks across blank lines.
+        let sample = "<div align=\"center\">\n\n**Area**\n\n![logo](logo.png)\n\n</div>\n";
+        let doc = crate::doc::Document::open(sample);
+        assert_eq!(entry_wrapper_aligns(&doc.blocks), vec![none, center_both, center_both, center_both]);
+        // Byte-for-byte round-trip of unedited note.
+        assert_eq!(doc.save(), sample);
+        // Editing the inner paragraph keeps the wrapper lines intact.
+        let mut edited = crate::doc::Document::open(sample);
+        let caret = crate::edit::Caret { path: crate::edit::TextPath::top(1), at: 4 };
+        edited.insert_text(&caret, " 51");
+        assert_eq!(
+            edited.save(),
+            "<div align=\"center\">\n\n**Area 51**\n\n![logo](logo.png)\n\n</div>\n"
+        );
+
+        // Nested wrappers, plain inner <div>, <div align="left">, and <center>.
+        let nested = concat!(
+            "<div align=\"center\">\n\n",
+            "Outer1\n\n",
+            "<div>\n\n",
+            "PlainInner\n\n",
+            "</div>\n\n",
+            "<div align=\"right\">\n\n",
+            "RightInner\n\n",
+            "<div align=\"left\">\n\n",
+            "LeftInner\n\n",
+            "</div>\n\n",
+            "BackRight\n\n",
+            "</div>\n\n",
+            "Outer2\n\n",
+            "</div>\n\n",
+            "After\n",
+        );
+        let blocks = crate::read::parse_blocks(nested);
+        let aligns = block_wrapper_aligns(&blocks, none);
+        assert_eq!(
+            aligns,
+            vec![
+                none,        // <div align="center">
+                center_both, // Outer1
+                center_both, // <div>
+                center_both, // PlainInner
+                center_both, // </div>
+                center_both, // <div align="right">
+                right_both,  // RightInner
+                right_both,  // <div align="left">
+                left_both,   // LeftInner
+                left_both,   // </div>
+                right_both,  // BackRight
+                right_both,  // </div>
+                center_both, // Outer2
+                center_both, // </div>
+                none,        // After
+            ]
+        );
+
+        // Unclosed wrapper applies to the end of the note (matching HTML5 / Electron).
+        let unclosed = "<center>\n\nFirst\n\nSecond\n";
+        let blocks = crate::read::parse_blocks(unclosed);
+        assert_eq!(block_wrapper_aligns(&blocks, none), vec![none, center_both, center_both]);
+
+        // style="text-align:..." sets text alignment without block-box centering; overrides align="...".
+        let styled = concat!(
+            "<div style=\"text-align: center\">\n\nP1\n\n</div>\n\n",
+            "<section style=\"color: red; text-align: right !important\">\n\nP2\n\n</section>\n\n",
+            "<section align=\"center\">\n\nP3\n\n</section>\n\n",
+            "<div align=\"center\" style=\"text-align: left\">\n\nP4\n\n</div>\n",
+        );
+        let blocks = crate::read::parse_blocks(styled);
+        let aligns = block_wrapper_aligns(&blocks, none);
+        assert_eq!(aligns[1], WrapAlign { text: Align::Center, block: Align::None });
+        assert_eq!(aligns[4], WrapAlign { text: Align::Right, block: Align::None });
+        assert_eq!(aligns[7], none); // HTML5 ignores align on <section>
+        assert_eq!(aligns[10], WrapAlign { text: Align::Left, block: Align::None });
+
+        // <p align="center"> auto-closes before block elements across blank lines (HTML5),
+        // while single-block <p style="text-align:..."> and <div align="center"><h1>...</h1></div> work.
+        let p_across = "<p align=\"center\">\n\nPara\n\n</p>\n";
+        let blocks = crate::read::parse_blocks(p_across);
+        assert_eq!(block_wrapper_aligns(&blocks, none), vec![none, none, none]);
+
+        let single_p = parse(RawKind::Html, "<p style=\"text-align: right\">Hi</p>");
+        assert!(matches!(single_p, RawView::Html(ref v) if matches!(v.as_slice(), [HtmlBlock::Aligned { align: Align::Right, .. }])));
+
+        let single_h = parse(RawKind::Html, "<div align=\"center\"><h1>Title</h1></div>");
+        assert!(matches!(single_h, RawView::Html(ref v) if matches!(v.as_slice(), [HtmlBlock::Aligned { align: Align::Center, .. }])));
+
+        // Multi-tag HTML block opening two nested wrappers without a blank line between them.
+        let multi = "<div align=\"center\">\n<div align=\"right\">\n\nInner\n\n</div>\n</div>\n\nAfter\n";
+        let blocks = crate::read::parse_blocks(multi);
+        assert_eq!(block_wrapper_aligns(&blocks, none), vec![none, right_both, right_both, none]);
+    }
+
+    #[test]
+    fn html_explicit_anchor_handles_quoted_gt_spaces_and_unclosed_tags() {
+        assert!(html_has_explicit_anchor("<div title=\"a > b\" id=\"spot\">body</div>", "spot"));
+        assert!(html_has_explicit_anchor("<div id = \"spot\">Target</div>", "spot"));
+        assert!(html_has_explicit_anchor("<a name = 'spot' />", "spot"));
+        assert!(!html_has_explicit_anchor("<div data-id=\"spot\">Target</div>", "spot"));
+        assert!(!html_has_explicit_anchor("<div title=\"id='spot'\">Target</div>", "spot"));
+        // Many unclosed open tags without `>` finish in a single linear pass.
+        let unclosed = "<div ".repeat(20_000);
+        TAG_END_SCANS.set(0);
+        assert!(!html_has_explicit_anchor(&unclosed, "spot"));
+        assert_eq!(TAG_END_SCANS.get(), 1);
+    }
+
+    #[test]
+    fn self_closing_slash_must_be_outside_an_attribute_value() {
+        let (tokens, _) = tokenize_html_with("Body <a id=spot/></a>", true).unwrap();
+        assert_eq!(
+            tokens[1],
+            Token::Open { name: "a".into(), self_close: false, attrs: vec![("id".into(), "spot/".into())] }
+        );
+        for attrs in ["id=spot /", "id='spot'/"] {
+            assert_eq!(parse_attrs(attrs), Some((vec![("id".into(), "spot".into())], true)));
+        }
+    }
+}

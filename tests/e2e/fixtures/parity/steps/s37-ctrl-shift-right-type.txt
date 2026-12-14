@@ -1,0 +1,4 @@
+caret-at 最后一项
+key ctrl-shift-right
+type W
+save @OUT/s37-ctrl-shift-right-type.md

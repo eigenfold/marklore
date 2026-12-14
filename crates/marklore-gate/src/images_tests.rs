@@ -1,0 +1,1017 @@
+#[cfg(test)]
+mod suite {
+    use super::super::*;
+
+    impl InlineImageLayout {
+        pub(crate) fn test_image(width: Pixels, height: Pixels) -> Self {
+            Self {
+                pending: None,
+                loaded_key: None,
+                block_ix: 0,
+                visual: ImageVisual::Loading(ShapedLine::default()),
+                box_w: width,
+                box_h: height,
+                margin_top: px(0.0),
+                margin_bottom: px(0.0),
+                caption: None,
+            }
+        }
+    }
+
+    fn test_store(target: WakeTarget, max_parsed_svgs: Option<usize>) -> ImageStore {
+        ImageStore {
+            owner: ImageOwner::Editor(WeakEntity::new_invalid()),
+            rev: 0,
+            raster_queue: RasterQueue::default(),
+            upgrading: HashMap::new(),
+            cache: RefCell::new(ImageCache::new(target, max_parsed_svgs, VARIANT_BUDGET_BYTES)),
+            defer_svg_raster: std::cell::Cell::new(false),
+            svg_raster_deferred: std::cell::Cell::new(false),
+            #[cfg(feature = "shot")]
+            svg_rasters: (0, 0),
+        }
+    }
+
+    #[test]
+    fn svg_viewbox_sets_layout_dimensions_at_one_x() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><rect width="200" height="100" fill="white"/></svg>"#;
+        let (content, meta) = svg_content(&renderer, bytes, true).expect("valid SVG");
+        assert_eq!(meta.display_size(None, 680.0, 800.0), (200.0, 100.0));
+        assert_eq!(meta.display_size(None, 100.0, 800.0), (100.0, 50.0));
+        assert_eq!(meta.display_size(Some(ImageWidth::Percent(100.0)), 680.0, 800.0), (680.0, 340.0));
+        assert_eq!(meta.display_size(Some(ImageWidth::Percent(100.0)), 680.0, 300.0), (420.0, 210.0));
+
+        let ImageContent::Svg { tree: svg, .. } = content else { panic!("expected parsed SVG") };
+        let legacy = renderer.render_parsed(&svg, SvgSize::ScaleFactor(1.0)).expect("legacy raster");
+        assert_eq!(legacy.size(0), size(DevicePixels(400), DevicePixels(200)));
+        for width in [200, 300] {
+            let pixels = size(DevicePixels(width), DevicePixels(width / 2));
+            let raster = renderer.render_parsed(&svg, SvgSize::ExactSize(pixels)).expect("sized raster");
+            assert_eq!(raster.size(0), pixels);
+        }
+    }
+
+    #[test]
+    fn drawing_bounds_snap_position_and_size_at_device_scale() {
+        let bounds = Bounds { origin: point(px(10.42), px(20.3)), size: size(px(200.42), px(100.3)) };
+        let scale = 1.5;
+        let snapped = snap_image_bounds(bounds, scale);
+        assert_eq!(snapped.origin, point(px(16.0 / scale), px(30.0 / scale)));
+        assert_eq!(device_size(snapped.size, scale), size(DevicePixels(301), DevicePixels(150)));
+    }
+
+    #[test]
+    fn downsampling_filters_colors_at_edges_without_a_transparent_halo() {
+        let natural = size(DevicePixels(12), DevicePixels(12));
+        assert!(needs_downsampling(natural, size(DevicePixels(5), DevicePixels(5))));
+        assert!(!needs_downsampling(natural, size(DevicePixels(6), DevicePixels(6))));
+
+        let frame = image::RgbaImage::from_fn(12, 12, |x, y| {
+            if (x + y) % 2 == 0 {
+                image::Rgba([0, 0, 255, 255])
+            } else {
+                image::Rgba([255, 0, 0, 0])
+            }
+        });
+        let tiny = downsample(&RenderImage::new(vec![image::Frame::new(frame)]), 2, 2).unwrap();
+        assert_eq!(tiny.size(0), size(DevicePixels(2), DevicePixels(2)));
+        for pixel in tiny.as_bytes(0).unwrap().chunks_exact(4) {
+            assert_eq!(&pixel[..3], &[0, 0, 255]);
+            assert!((120..=135).contains(&pixel[3]));
+        }
+    }
+
+    #[test]
+    fn target_relative_image_resolution_and_grants() {
+        let base = std::env::temp_dir().join(format!("marklore-preview-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("lib");
+        let sub = lib.join("sub");
+        let assets = sub.join("assets");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target_note = sub.join("target.md");
+        let svg_path = sub.join("diagram.svg");
+        let png_path = assets.join("photo.png");
+        let ext_path = outside.join("ext.png");
+        std::fs::write(&target_note, "# Target").unwrap();
+        std::fs::write(&svg_path, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"/>").unwrap();
+        std::fs::write(&png_path, [0u8; 8]).unwrap();
+        std::fs::write(&ext_path, [0u8; 8]).unwrap();
+
+        let grants = ImageGrants::default();
+
+        let svg_local = resolve_local_for_note(&target_note, Some(&lib), "diagram.svg")
+            .unwrap_or_else(|_| panic!("expected local svg"));
+        assert_eq!(svg_local.note_dir.as_deref(), Some(sub.as_path()));
+        let svg_info = svg_local.info(&grants).expect("svg info");
+        assert!(svg_info.authorized, "relative svg in target folder must be authorized");
+
+        let sub_local = resolve_local_for_note(&target_note, Some(&lib), "assets/photo.png")
+            .unwrap_or_else(|_| panic!("expected local sub png"));
+        let sub_info = sub_local.info(&grants).expect("sub png info");
+        assert!(sub_info.authorized, "subfolder png under target folder must be authorized");
+
+        let ext_local = resolve_local_for_note(&target_note, Some(&lib), "../../outside/ext.png")
+            .unwrap_or_else(|_| panic!("expected local outside png"));
+        let ext_info = ext_local.info(&grants).expect("outside png info");
+        assert!(!ext_info.authorized, "outside-library png must require grant before authorization");
+
+        let mut granted = ImageGrants::default();
+        granted.files.insert(ext_info.path.clone());
+        assert!(ext_local.info(&granted).expect("granted info").authorized);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preview_store_bounds_parsed_svgs_lru_and_drops_expired_notes() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></svg>"#;
+        let mut store = test_store(WakeTarget::Preview, Some(2));
+
+        let insert_svg = |store: &mut ImageStore, id: u64, owner_key: &str| {
+            let (image, meta) = svg_content(&renderer, svg_bytes, false).expect("valid SVG");
+            let key = ImageKey::SvgDataHash(id);
+            {
+                let mut c = store.cache.borrow_mut();
+                c.clock += 1;
+                let last_used = c.clock;
+                c.entries.insert(
+                    key.clone(),
+                    Entry::Loaded {
+                        image,
+                        meta,
+                        bytes: 0,
+                        last_used,
+                        painted_frame: 0,
+                        decoded_max_dim: 0,
+                    },
+                );
+                c.active_preview_key = Some(owner_key.to_string());
+                c.record_preview_owner(&key);
+                c.evict_over_budget_with(Some(&key), &store.raster_queue, |_| {});
+            }
+            key
+        };
+
+        let rev_a = "live|/tmp/note_a.md|1|0|160|0";
+        let rev_b = "live|/tmp/note_b.md|1|0|160|0";
+        let rev_c = "live|/tmp/note_c.md|1|0|160|0";
+
+        let k1 = insert_svg(&mut store, 1, rev_a);
+        let k2 = insert_svg(&mut store, 2, rev_b);
+        store.cache.borrow_mut().active_preview_key = Some(rev_a.to_string());
+        store.touch_in_block(&k1, 0);
+        let k3 = insert_svg(&mut store, 3, rev_c);
+
+        assert_eq!(store.parsed_svg_count(), 2);
+        assert!(matches!(store.peek(&k1), ImageLookup::Loaded(_, _)));
+        assert!(matches!(store.peek(&k2), ImageLookup::Unloaded(Some(_))));
+        assert!(matches!(store.peek(&k3), ImageLookup::Loaded(_, _)));
+
+        // Re-load k2 shared with rev_b and rev_c, then expire rev_a.
+        let (img2, meta2) = svg_content(&renderer, svg_bytes, false).expect("valid SVG");
+        {
+            let mut c = store.cache.borrow_mut();
+            c.clock += 1;
+            let lu2 = c.clock;
+            c.entries.insert(
+                k2.clone(),
+                Entry::Loaded { image: img2, meta: meta2, bytes: 0, last_used: lu2, painted_frame: 0, decoded_max_dim: 0 },
+            );
+            c.active_preview_key = Some(rev_c.to_string());
+            c.record_preview_owner(&k2);
+        }
+
+        let mut active = HashSet::new();
+        active.insert(rev_b.to_string());
+        active.insert(rev_c.to_string());
+        store.sync_preview_owners_with(Some(rev_c), &active, |_| {});
+
+        assert!(matches!(store.peek(&k1), ImageLookup::Unloaded(None)));
+        assert!(matches!(store.peek(&k2), ImageLookup::Loaded(_, _)));
+        assert!(matches!(store.peek(&k3), ImageLookup::Loaded(_, _)));
+    }
+
+    #[test]
+    fn preview_store_releases_stale_revision_images_for_same_note_path() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></svg>"#;
+        let mut store = test_store(WakeTarget::Preview, Some(4));
+
+        // Two revisions of the SAME note path carry distinct PreviewBundle keys.
+        let rev1 = "live|/tmp/same.md|1|0|160|0";
+        let rev2 = "live|/tmp/same.md|2|0|160|0";
+
+        let frame = image::RgbaImage::from_fn(16, 16, |_, _| image::Rgba([220, 40, 40, 255]));
+        let raster_old = Arc::new(RenderImage::new(vec![image::Frame::new(frame.clone())]));
+        let raster_shared = Arc::new(RenderImage::new(vec![image::Frame::new(frame)]));
+        let k_old = ImageKey::DataHash(1001);
+        let k_shared = ImageKey::DataHash(1002);
+        let k_svg_old = ImageKey::SvgDataHash(1003);
+        let (svg_img, svg_meta) = svg_content(&renderer, svg_bytes, false).expect("svg");
+
+        {
+            let mut c = store.cache.borrow_mut();
+            let b_old = estimate_render_bytes(&raster_old);
+            let b_shared = estimate_render_bytes(&raster_shared);
+            c.entries.insert(
+                k_old.clone(),
+                Entry::Loaded {
+                    image: ImageContent::Raster(raster_old, None),
+                    meta: ImageMeta::Raster { nat_w: 16, nat_h: 16, density: 1.0 },
+                    bytes: b_old,
+                    last_used: 1,
+                    painted_frame: 1,
+                    decoded_max_dim: 16,
+                },
+            );
+            c.entries.insert(
+                k_shared.clone(),
+                Entry::Loaded {
+                    image: ImageContent::Raster(raster_shared, None),
+                    meta: ImageMeta::Raster { nat_w: 16, nat_h: 16, density: 1.0 },
+                    bytes: b_shared,
+                    last_used: 2,
+                    painted_frame: 1,
+                    decoded_max_dim: 16,
+                },
+            );
+            c.entries.insert(
+                k_svg_old.clone(),
+                Entry::Loaded {
+                    image: svg_img,
+                    meta: svg_meta,
+                    bytes: 0,
+                    last_used: 3,
+                    painted_frame: 1,
+                    decoded_max_dim: 0,
+                },
+            );
+            c.decoded_bytes = b_old + b_shared;
+            c.active_preview_key = Some(rev1.to_string());
+            c.record_preview_owner(&k_old);
+            c.record_preview_owner(&k_shared);
+            c.record_preview_owner(&k_svg_old);
+            c.active_preview_key = Some(rev2.to_string());
+            c.record_preview_owner(&k_shared);
+        }
+
+        // Dropping rev1 while rev2 of the same note path stays active releases rev1-only images
+        // (and their decoded bytes) while keeping images owned by rev2.
+        let mut dropped = 0usize;
+        let active = HashSet::from([rev2.to_string()]);
+        store.sync_preview_owners_with(Some(rev2), &active, |_| dropped += 1);
+
+        assert_eq!(dropped, 1);
+        assert!(matches!(store.peek(&k_old), ImageLookup::Unloaded(None)));
+        assert!(matches!(store.peek(&k_svg_old), ImageLookup::Unloaded(None)));
+        assert!(matches!(store.peek(&k_shared), ImageLookup::Loaded(_, _)));
+        assert_eq!(store.cache.borrow().decoded_bytes, 16 * 16 * 4);
+
+        // Replacing rev2 with rev3 (before rev3 renders) releases rev2's image too so rev3 reloads fresh.
+        let rev3 = "live|/tmp/same.md|3|0|160|0";
+        store.sync_preview_owners_with(Some(rev3), &HashSet::from([rev3.to_string()]), |_| dropped += 1);
+        assert_eq!(dropped, 2);
+        assert!(matches!(store.peek(&k_shared), ImageLookup::Unloaded(None)));
+        assert_eq!(store.cache.borrow().decoded_bytes, 0);
+    }
+
+    #[test]
+    fn evicted_svg_keeps_bitmap_until_its_file_changes_and_reparses_only_when_size_missing() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></svg>"#;
+        let mut store = test_store(WakeTarget::Preview, Some(2));
+
+        let rev = "live|/tmp/icons.md|1|0|160|0";
+        let insert_svg = |store: &mut ImageStore, id: u64, with_bitmap: bool| {
+            let (image, meta) = svg_content(&renderer, svg_bytes, false).expect("valid SVG");
+            let key = ImageKey::SvgDataHash(id);
+            let mut c = store.cache.borrow_mut();
+            if with_bitmap {
+                let bmp = renderer
+                    .render_parsed(
+                        match &image {
+                            ImageContent::Svg { tree, .. } => tree,
+                            _ => unreachable!(),
+                        },
+                        SvgSize::ExactSize(size(DevicePixels(32), DevicePixels(32))),
+                    )
+                    .expect("bitmap");
+                c.bitmaps.insert(VariantPicture::Svg(key.clone()), (32, 32), bmp, 32 * 32 * 4);
+            }
+            c.clock += 1;
+            let last_used = c.clock;
+            c.entries.insert(
+                key.clone(),
+                Entry::Loaded {
+                    image,
+                    meta,
+                    bytes: 0,
+                    last_used,
+                    painted_frame: 0,
+                    decoded_max_dim: 0,
+                },
+            );
+            c.active_preview_key = Some(rev.to_string());
+            c.record_preview_owner(&key);
+            c.evict_over_budget_with(Some(&key), &store.raster_queue, |_| {});
+            key
+        };
+
+        // k1 has no bitmap yet, k2 has a (32, 32) bitmap; inserting k3 must prefer evicting k2.
+        let k1 = insert_svg(&mut store, 1, false);
+        let k2 = insert_svg(&mut store, 2, true);
+        let k3 = insert_svg(&mut store, 3, false);
+
+        assert_eq!(store.parsed_svg_count(), 2);
+        {
+            let c = store.cache.borrow();
+            assert!(matches!(c.entries.get(&k1), Some(Entry::Loaded { .. })));
+            assert!(matches!(c.entries.get(&k2), Some(Entry::Evicted { .. })));
+            assert!(matches!(c.entries.get(&k3), Some(Entry::Loaded { .. })));
+            assert!(c.bitmaps.has_picture(&VariantPicture::Svg(k2.clone())));
+        }
+        assert!(matches!(store.peek(&k2), ImageLookup::Loaded(PaintSource::Svg(_), _)));
+
+        assert!(matches!(store.resolve_svg_bitmap(&k2, (32, 32), 0), SvgBitmapAction::Hit(_)));
+        assert!(matches!(
+            store.resolve_svg_bitmap(&k2, (64, 64), 0),
+            SvgBitmapAction::Reparse { stand_in: Some(_) }
+        ));
+
+        // The reparse reads the same bytes: the bitmap stays. Changed bytes drop it and its failed sizes.
+        let pic2 = VariantPicture::Svg(k2.clone());
+        let prior = {
+            let mut c = store.cache.borrow_mut();
+            let Some(&Entry::Evicted { meta: prior }) = c.entries.get(&k2) else { panic!("evicted") };
+            c.failed_variants.insert((pic2.clone(), (64, 64)));
+            prior
+        };
+        let (_, same) = svg_content(&renderer, svg_bytes, false).expect("valid SVG");
+        {
+            let mut c = store.cache.borrow_mut();
+            ImageStore::forget_changed_svg_in(&mut c, &k2, Some(prior), Some(same), |_| {});
+            assert!(c.bitmaps.has_picture(&pic2) && c.failed_variants.contains(&(pic2.clone(), (64, 64))));
+        }
+        let blue = String::from_utf8_lossy(svg_bytes).replace("red", "blue");
+        let (_, changed) = svg_content(&renderer, blue.as_bytes(), false).expect("valid SVG");
+        {
+            let mut c = store.cache.borrow_mut();
+            ImageStore::forget_changed_svg_in(&mut c, &k2, Some(prior), Some(changed), |_| {});
+            assert!(!c.bitmaps.has_picture(&pic2) && c.failed_variants.is_empty());
+        }
+
+        store.sync_preview_owners_with(None, &HashSet::new(), |_| {});
+        assert!(matches!(store.peek(&k2), ImageLookup::Unloaded(None)));
+        assert!(!store.cache.borrow().bitmaps.has_picture(&VariantPicture::Svg(k2)));
+    }
+
+    #[test]
+    fn failed_svg_reparse_drops_cached_bitmaps_and_failed_sizes() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let red = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></svg>"#;
+        let blue = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="blue"/></svg>"#;
+        let mut store = test_store(WakeTarget::Preview, Some(2));
+
+        let key = ImageKey::SvgDataHash(7);
+        let pic = VariantPicture::Svg(key.clone());
+        let (red_img, red_meta) = svg_content(&renderer, red, false).expect("valid SVG");
+        let bmp = renderer
+            .render_parsed(
+                match &red_img {
+                    ImageContent::Svg { tree, .. } => tree,
+                    _ => unreachable!(),
+                },
+                SvgSize::ExactSize(size(DevicePixels(32), DevicePixels(32))),
+            )
+            .expect("bitmap");
+        {
+            let mut c = store.cache.borrow_mut();
+            c.bitmaps.insert(pic.clone(), (32, 32), bmp, 32 * 32 * 4);
+            c.failed_variants.insert((pic.clone(), (64, 64)));
+            c.entries.insert(key.clone(), Entry::Evicted { meta: red_meta });
+
+            c.entries.insert(
+                key.clone(),
+                Entry::Loading {
+                    waiters: HashSet::from([0]),
+                    meta: Some(red_meta),
+                    _task: Task::ready(()),
+                },
+            );
+        }
+        store.apply_load(key.clone(), Err(LoadFailure::from("unreadable".to_string())), |_| {});
+        assert!(matches!(store.peek(&key), ImageLookup::Failed(_)));
+        {
+            let mut c = store.cache.borrow_mut();
+            assert!(!c.bitmaps.has_picture(&pic));
+            assert!(c.failed_variants.is_empty());
+
+            c.entries.remove(&key);
+            c.entries.insert(
+                key.clone(),
+                Entry::Loading {
+                    waiters: HashSet::from([0]),
+                    meta: None,
+                    _task: Task::ready(()),
+                },
+            );
+        }
+        let (blue_img, blue_meta) = svg_content(&renderer, blue, false).expect("valid SVG");
+        store.apply_load(key.clone(), Ok((blue_img, blue_meta, 0)), |_| {});
+        assert!(matches!(
+            store.resolve_svg_bitmap(&key, (32, 32), 0),
+            SvgBitmapAction::Rasterize { stand_in: None, .. }
+        ));
+    }
+
+    #[test]
+    fn bounded_decode_preserves_natural_meta_and_release_bitmaps_frees_memory() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let large = image::RgbaImage::from_fn(2400, 1200, |x, y| {
+            image::Rgba([(x % 255) as u8, (y % 255) as u8, 64, 255])
+        });
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(large)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        let (content, meta, decoded_max_dim) = decode_local_raster(
+            renderer,
+            png_bytes,
+            DecodeTarget::DeviceDim(640),
+            DECODED_BUDGET_BYTES,
+        )
+        .expect("decode");
+        assert_eq!(decoded_max_dim, 640);
+        match (&content, meta) {
+            (ImageContent::Raster(img, _), ImageMeta::Raster { nat_w, nat_h, density }) => {
+                assert_eq!((nat_w, nat_h), (2400, 1200));
+                assert_eq!(density, 1.0);
+                assert_eq!(img.size(0), size(DevicePixels(640), DevicePixels(320)));
+            }
+            _ => panic!("expected raster"),
+        }
+        assert_eq!(meta.display_size(None, 1200.0, 900.0), (1200.0, 600.0));
+
+        let mut store = test_store(WakeTarget::Main, MAIN_PARSED_SVG_CAP);
+        let key = ImageKey::DataHash(99);
+        store.cache.borrow_mut().entries.insert(
+            key.clone(),
+            Entry::Loading {
+                waiters: HashSet::new(),
+                meta: None,
+                _task: Task::ready(()),
+            },
+        );
+        store.apply_load(key.clone(), Ok((content, meta, decoded_max_dim)), |_| {});
+        assert_eq!(store.cache.borrow().decoded_bytes, 640 * 320 * 4);
+        assert!(matches!(
+            store.peek(&key),
+            ImageLookup::Loaded(PaintSource::Raster, _)
+        ));
+
+        // Simulate releasing bitmaps when switching tab away (without App via direct field release).
+        {
+            let mut c = store.cache.borrow_mut();
+            if let Some(Entry::Loaded { image: ImageContent::Raster(..), meta, .. }) = c.entries.get_mut(&key) {
+                let m = *meta;
+                *c.entries.get_mut(&key).unwrap() = Entry::Evicted { meta: m };
+                c.decoded_bytes = 0;
+            }
+        }
+        assert!(matches!(store.peek(&key), ImageLookup::Unloaded(Some(m)) if m.display_size(None, 1200.0, 900.0) == (1200.0, 600.0)));
+    }
+
+    #[test]
+    fn onscreen_svgs_and_variants_exceed_cap_without_thrash_and_evict_when_offscreen() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let svg_bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></svg>"#;
+        let mut store = test_store(WakeTarget::Main, Some(2));
+
+        store.begin_paint_frame(1);
+        for id in 1..=4u64 {
+            let key = ImageKey::SvgDataHash(id);
+            let (image, meta) = svg_content(&renderer, svg_bytes, false).expect("valid SVG");
+            store.cache.borrow_mut().entries.insert(
+                key.clone(),
+                Entry::Loading {
+                    waiters: HashSet::from([id as usize]),
+                    meta: None,
+                    _task: Task::ready(()),
+                },
+            );
+            store.apply_load(key.clone(), Ok((image, meta, 0)), |_| {});
+            store.touch_in_block(&key, id as usize);
+        }
+        let dropped = store.finish_paint_frame(1, Some(1..5));
+        assert!(dropped.is_empty());
+        assert_eq!(store.parsed_svg_count(), 4);
+        assert_eq!(store.thrash_count(), 0);
+
+        // Next frame still keeps all 4 (within 2 frames). Scroll away to block 10..12.
+        store.begin_paint_frame(2);
+        let _ = store.finish_paint_frame(1, Some(10..12));
+        assert_eq!(store.parsed_svg_count(), 4);
+
+        // Frame after that: blocks 1..4 have been off-screen for 2 frames -> trimmed to cap 2.
+        store.begin_paint_frame(2);
+        let _ = store.finish_paint_frame(1, Some(10..12));
+        assert_eq!(store.parsed_svg_count(), 2);
+        assert_eq!(store.thrash_count(), 0);
+    }
+
+    #[test]
+    fn target_decode_max_dim_follows_displayed_device_size_for_portrait_and_unsized() {
+        // Portrait 1000x3000 displayed unsized in col=800, vh=1000 -> disp=(200, 600).
+        // At scale=2.0, displayed device size is (400, 1200); max_dim must follow height (1200), not width (400).
+        let portrait = DecodeTarget::Display {
+            explicit_width: None,
+            col_w: 800.0,
+            viewport_h: 1000.0,
+            scale: 2.0,
+        };
+        assert_eq!(target_decode_max_dim(1000, 3000, 1.0, portrait), 1200);
+
+        // Large display > GPU limit clamps cleanly at MAX_GPU_TEXTURE_DIM (4096).
+        let huge = DecodeTarget::Display {
+            explicit_width: Some(ImageWidth::Percent(100.0)),
+            col_w: 1600.0,
+            viewport_h: 1000.0,
+            scale: 3.5,
+        };
+        assert_eq!(target_decode_max_dim(6000, 4000, 1.0, huge), MAX_GPU_TEXTURE_DIM);
+    }
+
+    #[test]
+    fn raster_upgrade_monotonic_when_display_grows() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let large = image::RgbaImage::from_fn(2400, 1200, |x, y| {
+            image::Rgba([(x % 255) as u8, (y % 255) as u8, 96, 255])
+        });
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(large)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        let (c1, m1, d1) = decode_local_raster(
+            renderer.clone(),
+            png_bytes.clone(),
+            DecodeTarget::DeviceDim(640),
+            DECODED_BUDGET_BYTES,
+        )
+        .expect("decode 640");
+        assert_eq!(d1, 640);
+        let mut store = test_store(WakeTarget::Main, MAIN_PARSED_SVG_CAP);
+        let key = ImageKey::DataHash(777);
+        store.cache.borrow_mut().entries.insert(
+            key.clone(),
+            Entry::Loading {
+                waiters: HashSet::from([1]),
+                meta: None,
+                _task: Task::ready(()),
+            },
+        );
+        store.apply_load(key.clone(), Ok((c1, m1, d1)), |_| {});
+
+        // Grow displayed size to 1600x800: wants 1600 > 640.
+        let (want_w, want_h, want_max) = raster_want_dims(size(DevicePixels(1600), DevicePixels(800)), 2400, 1200);
+        assert_eq!((want_w, want_h, want_max), (1600, 800, 1600));
+        let up = decode_local_raster(
+            renderer.clone(),
+            png_bytes.clone(),
+            DecodeTarget::DeviceDim(want_max),
+            DECODED_BUDGET_BYTES,
+        )
+        .map_err(Into::into);
+        assert!(store.apply_upgrade(&key, true, up, |_| {}));
+        match store.cache.borrow().entries.get(&key) {
+            Some(Entry::Loaded { image: ImageContent::Raster(img, _), decoded_max_dim, .. }) => {
+                assert_eq!(*decoded_max_dim, 1600);
+                assert_eq!(img.size(0), size(DevicePixels(1600), DevicePixels(800)));
+            }
+            _ => panic!("expected upgraded raster"),
+        }
+
+        // Monotonic: smaller target never downgrades.
+        let down = decode_local_raster(
+            renderer,
+            png_bytes,
+            DecodeTarget::DeviceDim(400),
+            DECODED_BUDGET_BYTES,
+        )
+        .map_err(Into::into);
+        assert!(!store.apply_upgrade(&key, true, down, |_| {}));
+        match store.cache.borrow().entries.get(&key) {
+            Some(Entry::Loaded { decoded_max_dim, .. }) => assert_eq!(*decoded_max_dim, 1600),
+            _ => panic!("expected raster"),
+        }
+    }
+
+    #[test]
+    fn evicted_entry_rerequested_after_screen_change_is_not_thrash() {
+        let store = test_store(WakeTarget::Main, Some(1));
+        store.begin_paint_frame(10);
+        {
+            let mut c = store.cache.borrow_mut();
+            let (frame, epoch) = (c.paint_frame, c.screen_epoch);
+            c.evicted_entries.insert(ImageKey::DataHash(1), (frame, epoch));
+            // Same frame / same screen: re-requesting an evicted entry is thrash.
+            c.note_entry_miss(&ImageKey::DataHash(1), "test");
+            assert_eq!(c.entry_thrash, 1);
+
+            c.evicted_entries.insert(ImageKey::DataHash(2), (frame, epoch));
+        }
+        // Advancing frame + screen_sig (prepaint on next scroll frame) clears same-screen epoch -> not thrash.
+        store.begin_paint_frame(20);
+        {
+            let mut c = store.cache.borrow_mut();
+            c.note_entry_miss(&ImageKey::DataHash(2), "test");
+            assert_eq!(c.entry_thrash, 1);
+        }
+    }
+
+    fn make_test_gif(width: u16, height: u16, frames: &[(u16, u8)], netscape_loop: Option<u16>) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GIF89a");
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.push(0x80); // 2-entry GCT
+        out.push(0);
+        out.push(0);
+        out.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+        if let Some(loop_count) = netscape_loop {
+            out.extend_from_slice(&[0x21, 0xFF, 11]);
+            out.extend_from_slice(b"NETSCAPE2.0");
+            out.extend_from_slice(&[3, 1]);
+            out.extend_from_slice(&loop_count.to_le_bytes());
+            out.push(0);
+        }
+        // LZW minimal uncompressed stream for `width * height` pixels of color `color_ix`:
+        // For LZW min_code_size=2, clear=4, end=5. Emit [4, color_ix..., 5] in chunks of <= 126 symbols.
+        for &(delay_cs, color_ix) in frames {
+            out.extend_from_slice(&[0x21, 0xF9, 4, 0]);
+            out.extend_from_slice(&delay_cs.to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.push(0x2C);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&width.to_le_bytes());
+            out.extend_from_slice(&height.to_le_bytes());
+            out.push(0);
+            out.push(2); // LZW min code size = 2 (3-bit codes)
+            let mut bits = 0u32;
+            let mut nbits = 0u8;
+            let mut bytes = Vec::new();
+            let mut push_code = |code: u8, bytes: &mut Vec<u8>| {
+                bits |= (code as u32) << nbits;
+                nbits += 3;
+                while nbits >= 8 {
+                    bytes.push((bits & 0xFF) as u8);
+                    bits >>= 8;
+                    nbits -= 8;
+                }
+            };
+            let total_px = (width as usize) * (height as usize);
+            push_code(4, &mut bytes);
+            let mut run = 0usize;
+            for _ in 0..total_px {
+                if run >= 2 {
+                    push_code(4, &mut bytes);
+                    run = 0;
+                }
+                push_code(color_ix & 1, &mut bytes);
+                run += 1;
+            }
+            push_code(5, &mut bytes);
+            if nbits > 0 {
+                bytes.push(bits as u8);
+            }
+            for chunk in bytes.chunks(255) {
+                out.push(chunk.len() as u8);
+                out.extend_from_slice(chunk);
+            }
+            out.push(0);
+        }
+        out.push(0x3B);
+        out
+    }
+
+    #[test]
+    fn parse_gif_repeat_handles_infinite_finite_and_absent() {
+        let inf = make_test_gif(2, 2, &[(10, 0)], Some(0));
+        assert_eq!(crate::images::imgdecode::parse_gif_repeat(&inf), gpui::ImageRepeat::Infinite);
+
+        let finite = make_test_gif(2, 2, &[(10, 0)], Some(3));
+        assert_eq!(crate::images::imgdecode::parse_gif_repeat(&finite), gpui::ImageRepeat::Finite(4));
+
+        let once = make_test_gif(2, 2, &[(10, 0)], None);
+        assert_eq!(crate::images::imgdecode::parse_gif_repeat(&once), gpui::ImageRepeat::Finite(1));
+    }
+
+    #[test]
+    fn gif_delay_normalization_and_frame_schedule() {
+        use std::time::Duration;
+        assert_eq!(gpui::normalize_gif_delay(Duration::from_millis(0)), Duration::from_millis(100));
+        assert_eq!(gpui::normalize_gif_delay(Duration::from_millis(10)), Duration::from_millis(100));
+        assert_eq!(gpui::normalize_gif_delay(Duration::from_millis(11)), Duration::from_millis(11));
+        assert_eq!(gpui::normalize_gif_delay(Duration::from_millis(20)), Duration::from_millis(20));
+
+        let delays = [Duration::from_millis(100), Duration::from_millis(200), Duration::from_millis(50)];
+        assert_eq!(
+            gpui::image_frame_at(&delays, gpui::ImageRepeat::Infinite, Duration::from_millis(0)),
+            (0, Some(Duration::from_millis(100)))
+        );
+        assert_eq!(
+            gpui::image_frame_at(&delays, gpui::ImageRepeat::Infinite, Duration::from_millis(100)),
+            (1, Some(Duration::from_millis(200)))
+        );
+        assert_eq!(
+            gpui::image_frame_at(&delays, gpui::ImageRepeat::Infinite, Duration::from_millis(350)),
+            (0, Some(Duration::from_millis(100)))
+        );
+        assert_eq!(
+            gpui::image_frame_at(&delays, gpui::ImageRepeat::Finite(1), Duration::from_millis(300)),
+            (2, None)
+        );
+        assert_eq!(
+            gpui::image_frame_at(&delays, gpui::ImageRepeat::Finite(2), Duration::from_millis(350)),
+            (0, Some(Duration::from_millis(100)))
+        );
+        assert_eq!(
+            gpui::image_frame_at(&delays, gpui::ImageRepeat::Finite(2), Duration::from_millis(650)),
+            (2, None)
+        );
+        assert_eq!(
+            gpui::image_frame_at(&delays[..1], gpui::ImageRepeat::Infinite, Duration::from_millis(50)),
+            (0, None)
+        );
+    }
+
+    #[test]
+    fn gif_decode_normalizes_delays_and_caps_over_budget_to_frame_zero() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let gif3 = make_test_gif(4, 4, &[(0, 0), (1, 1), (5, 0)], Some(0));
+        let (content, meta, _) = decode_local_raster(
+            renderer.clone(),
+            gif3,
+            DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
+            DECODED_BUDGET_BYTES,
+        )
+        .expect("decode 3-frame gif");
+        assert_eq!(meta.display_size(None, 680.0, 800.0), (4.0, 4.0));
+        match content {
+            ImageContent::Raster(img, Some(anim)) => {
+                assert_eq!(img.frame_count(), 3);
+                assert_eq!(anim.repeat, gpui::ImageRepeat::Infinite);
+                assert_eq!(
+                    &*anim.delays,
+                    &[
+                        std::time::Duration::from_millis(100),
+                        std::time::Duration::from_millis(100),
+                        std::time::Duration::from_millis(50),
+                    ]
+                );
+            }
+            _ => panic!("expected animated gif"),
+        }
+
+        // 60 frames of 640x360 = 55,296,000 B > DECODED_BUDGET_BYTES (16 MiB) -> frame 0 only.
+        let frames60: Vec<(u16, u8)> = (0..60).map(|i| (10, (i & 1) as u8)).collect();
+        let gif60 = make_test_gif(640, 360, &frames60, Some(0));
+        let (content, _, _) = decode_local_raster(
+            renderer,
+            gif60,
+            DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
+            DECODED_BUDGET_BYTES,
+        )
+        .expect("decode 60-frame gif");
+        match content {
+            ImageContent::Raster(img, anim) => {
+                assert_eq!(img.frame_count(), 1);
+                assert!(anim.is_none());
+                assert_eq!(estimate_render_bytes(&img), 640 * 360 * 4);
+                assert!(estimate_render_bytes(&img) <= DECODED_BUDGET_BYTES);
+            }
+            _ => panic!("expected frame 0 raster"),
+        }
+    }
+
+    #[test]
+    fn apply_load_demotes_animated_gif_when_store_budget_is_full() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        // 12 frames of 640x360 = 11,059,200 B (< 16 MiB each, > 16 MiB combined).
+        let frames12: Vec<(u16, u8)> = (0..12).map(|i| (10, (i & 1) as u8)).collect();
+        let gif12 = make_test_gif(640, 360, &frames12, Some(0));
+        let res1 = decode_local_raster(
+            renderer.clone(),
+            gif12.clone(),
+            DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
+            DECODED_BUDGET_BYTES,
+        )
+        .expect("gif1");
+        let res2 = decode_local_raster(
+            renderer,
+            gif12,
+            DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
+            DECODED_BUDGET_BYTES,
+        )
+        .expect("gif2");
+
+        let mut store = test_store(WakeTarget::Main, MAIN_PARSED_SVG_CAP);
+        store.begin_paint_frame(1);
+        let k1 = ImageKey::DataHash(101);
+        let k2 = ImageKey::DataHash(102);
+        for (k, r) in [(&k1, res1), (&k2, res2)] {
+            store.cache.borrow_mut().entries.insert(
+                k.clone(),
+                Entry::Loading {
+                    waiters: HashSet::from([0]),
+                    meta: None,
+                    _task: Task::ready(()),
+                },
+            );
+            store.apply_load(k.clone(), Ok(r), |_| {});
+        }
+        assert!(store.cache.borrow().decoded_bytes <= DECODED_BUDGET_BYTES);
+        match store.cache.borrow().entries.get(&k2) {
+            Some(Entry::Loaded { image: ImageContent::Raster(img, anim), .. }) => {
+                assert_eq!(img.frame_count(), 1);
+                assert!(anim.is_none());
+            }
+            _ => panic!("expected k2 demoted to frame 0"),
+        }
+    }
+
+    fn make_raw_gif(width: u16, height: u16, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GIF89a");
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.push(0x80); // 2-entry GCT
+        out.push(0);
+        out.push(0);
+        out.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn gif_hostile_65535_and_20000x50_rejected_without_oom_or_hang() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+
+        // 65535x65535 header would attempt ~16 GiB without decoder limits.
+        let t0 = std::time::Instant::now();
+        let hostile_huge = make_raw_gif(u16::MAX, u16::MAX, &[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x4C, 0x01, 0, 0x3B]);
+        let res = decode_local_raster(
+            renderer.clone(),
+            hostile_huge,
+            DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
+            DECODED_BUDGET_BYTES,
+        );
+        assert!(res.is_err(), "65535x65535 GIF must be rejected");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+
+        // 20000x50 two-frame GIF exceeds MAX_GPU_TEXTURE_DIM (4096) even though 2 frames are 8 MB.
+        let t1 = std::time::Instant::now();
+        let two_frames = make_test_gif(1, 1, &[(10, 0), (10, 1)], Some(0));
+        let mut hostile_wide = make_raw_gif(20000, 50, &two_frames[19..]);
+        hostile_wide[10] = 0x80;
+        let res_wide = decode_local_raster(
+            renderer,
+            hostile_wide,
+            DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
+            DECODED_BUDGET_BYTES,
+        );
+        assert!(res_wide.is_err(), "20000x50 GIF over texture limit must be rejected");
+        assert!(t1.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn gif_frame_zero_over_budget_is_rejected() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        // 64x64 frame 0 = 16,384 B > tiny 4,096 B budget.
+        let gif = make_test_gif(64, 64, &[(10, 1)], None);
+        let res = decode_local_raster(
+            renderer,
+            gif,
+            DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
+            4096,
+        );
+        assert!(res.is_err(), "frame 0 exceeding decoded budget must be rejected");
+    }
+
+    #[test]
+    fn gif_many_frames_are_capped_and_hold_last_frame() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let frames: Vec<(u16, u8)> = (0..700).map(|i| (5, (i & 1) as u8)).collect();
+        let gif = make_test_gif(1, 1, &frames, Some(0));
+        let t0 = std::time::Instant::now();
+        let (content, _, _) = decode_local_raster(
+            renderer,
+            gif,
+            DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
+            DECODED_BUDGET_BYTES,
+        )
+        .expect("1x1 700-frame gif should decode up to cap");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        match content {
+            ImageContent::Raster(img, Some(anim)) => {
+                assert_eq!(img.frame_count(), 512);
+                assert_eq!(anim.delays.len(), 512);
+                assert_eq!(anim.repeat, gpui::ImageRepeat::Finite(1));
+            }
+            _ => panic!("expected capped animated gif"),
+        }
+    }
+
+    #[test]
+    fn gif_truncated_frame_breaks_and_shows_decoded_prefix() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        // Build a 3-frame 2x2 GIF and truncate in the middle of frame 3's LZW stream.
+        let full3 = make_test_gif(2, 2, &[(10, 0), (10, 1), (10, 0)], Some(0));
+        let mut trunc3 = full3[..full3.len() - 4].to_vec();
+        // Corrupt the remaining LZW data byte before EOF so frame 3 fails decoding.
+        if let Some(last) = trunc3.last_mut() {
+            *last ^= 0xFF;
+        }
+        let (content, _, _) = decode_local_raster(
+            renderer.clone(),
+            trunc3,
+            DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
+            DECODED_BUDGET_BYTES,
+        )
+        .expect("should keep valid prefix frames before decode error");
+        match content {
+            ImageContent::Raster(img, Some(anim)) => {
+                assert_eq!(img.frame_count(), 2);
+                assert_eq!(anim.repeat, gpui::ImageRepeat::Finite(1));
+            }
+            _ => panic!("expected 2-frame stopped gif"),
+        }
+
+        // Truncated frame 0 must fail cleanly instead of panicking.
+        let trunc0 = make_raw_gif(4, 4, &[0x2C, 0, 0, 0, 0, 4, 0, 4, 0, 0, 2, 2, 0xFF]);
+        assert!(
+            decode_local_raster(
+                renderer,
+                trunc0,
+                DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
+                DECODED_BUDGET_BYTES,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn gif_multiframe_downsamples_like_stills() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let gif = make_test_gif(400, 100, &[(10, 0), (10, 1)], Some(0));
+        let (content, meta, decoded_max_dim) = decode_local_raster(
+            renderer,
+            gif,
+            DecodeTarget::DeviceDim(100),
+            DECODED_BUDGET_BYTES,
+        )
+        .expect("multiframe downsample");
+        assert_eq!(meta.display_size(None, 680.0, 800.0), (400.0, 100.0));
+        assert_eq!(decoded_max_dim, 100);
+        match content {
+            ImageContent::Raster(img, Some(anim)) => {
+                assert_eq!(img.frame_count(), 2);
+                assert_eq!(img.size(0), size(DevicePixels(100), DevicePixels(25)));
+                assert_eq!(img.size(1), size(DevicePixels(100), DevicePixels(25)));
+                assert_eq!(anim.delays.len(), 2);
+            }
+            _ => panic!("expected downsampled animated gif"),
+        }
+    }
+
+    #[cfg(feature = "fast")]
+    #[test]
+    fn dynamic_texture_version_wraps_without_setting_anim_flag() {
+        for (input, expected) in [
+            (0x7FFF_FFFE, 0x7FFF_FFFF),
+            (0x7FFF_FFFF, 1),
+            (0x8000_0000, 1),
+            (u32::MAX, 1),
+        ] {
+            let next = gpui::next_dynamic_texture_version(input);
+            assert_eq!(next, expected);
+            assert!(!gpui::has_image_anim_pad_flag(next));
+        }
+    }
+
+    #[test]
+    fn defer_svg_raster_tracks_and_clears_deferred_flag() {
+        let store = test_store(WakeTarget::Main, MAIN_PARSED_SVG_CAP);
+        assert!(!store.set_defer_svg_raster(true));
+        store.svg_raster_deferred.set(true);
+        assert!(store.set_defer_svg_raster(false));
+        assert!(!store.set_defer_svg_raster(false));
+    }
+}

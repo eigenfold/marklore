@@ -1,0 +1,5 @@
+caret-after 打字：设
+key right
+key delete
+key delete
+save @OUT/s47-formula-delete-twice.md

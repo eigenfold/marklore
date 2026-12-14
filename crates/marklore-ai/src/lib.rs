@@ -1,0 +1,14 @@
+//! The gate's AI data and MCP protocol, independent of the window.
+
+pub mod anchors;
+mod channel;
+pub mod claude_cli;
+pub mod connect;
+pub mod edits;
+mod library;
+pub mod mcp;
+pub mod marks;
+pub mod review;
+pub mod runs;
+pub mod store;
+mod tools;

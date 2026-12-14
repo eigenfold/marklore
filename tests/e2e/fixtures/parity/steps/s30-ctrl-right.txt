@@ -1,0 +1,5 @@
+caret-at 中文和公式混排
+key ctrl-right
+key ctrl-right
+type R
+save @OUT/s30-ctrl-right.md

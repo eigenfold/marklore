@@ -1,0 +1,275 @@
+//! The editable tree (ARCHITECTURE.md L1). Editing changes these values; it never
+//! applies a keystroke to Markdown source. Equality is structural: an
+//! untouched block compares equal to the block as it was read, which is how
+//! saving knows to write its original bytes (L2).
+
+pub use crate::htmlmark::HtmlMark;
+
+/// Inline formatting carried by a run of text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Marks {
+    pub strong: bool,
+    pub em: bool,
+    pub strike: bool,
+    /// Inline code in the flat editing buffer. Read and written as `Inline::Code`.
+    pub code: bool,
+    /// The source of an inline formula open for editing (PLAN L6): written
+    /// as it is, never escaped; never read from a file.
+    pub src: bool,
+}
+
+/// Opening/closing delimiter style of an inline formula.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum MathDelim {
+    #[default]
+    Dollar,
+    DoubleDollar,
+    Paren,
+    Bracket,
+    Env,
+}
+
+impl MathDelim {
+    pub fn is_display(self) -> bool {
+        matches!(self, Self::DoubleDollar | Self::Bracket | Self::Env)
+    }
+
+    pub fn wrap(self, tex: &str) -> String {
+        match self {
+            Self::Dollar => format!("${tex}$"),
+            Self::DoubleDollar => format!("$${tex}$$"),
+            Self::Paren => format!("\\({tex}\\)"),
+            Self::Bracket => format!("\\[{tex}\\]"),
+            Self::Env => tex.to_string(),
+        }
+    }
+}
+
+/// Authored reference style and label of a Markdown reference link.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LinkRef {
+    Full(String),
+    Collapsed(String),
+    Shortcut(String),
+}
+
+impl LinkRef {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Full(l) | Self::Collapsed(l) | Self::Shortcut(l) => l.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inline {
+    Text { text: String, marks: Marks },
+    /// An inline formula: one unit for caret and selection (L6).
+    Math { tex: String, delim: MathDelim },
+    Code { text: String, marks: Marks },
+    /// A link around inline content.
+    Link {
+        dest: String,
+        title: String,
+        ref_label: Option<LinkRef>,
+        children: Vec<Inline>,
+    },
+    /// A paired inline HTML formatting mark (`<span style="color: …">`,
+    /// `<mark>`, `<u>`, `<sub>`…).
+    Html { mark: HtmlMark, children: Vec<Inline> },
+    /// Inline HTML, an image, an autolink or anything else the prototype does
+    /// not edit: kept verbatim and shown as source.
+    Raw { source: String },
+    SoftBreak,
+    HardBreak,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListItem {
+    /// `Some(checked)` for a task item.
+    pub task: Option<bool>,
+    /// Backspace can delete the separator without deleting the checkbox.
+    pub(crate) task_gap_removed: bool,
+    pub blocks: Vec<Block>,
+}
+
+impl ListItem {
+    pub fn new(task: Option<bool>, blocks: Vec<Block>) -> Self {
+        Self { task, task_gap_removed: false, blocks }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Block {
+    Paragraph(Vec<Inline>),
+    Heading { level: u8, content: Vec<Inline> },
+    /// `start` is `Some(n)` for an ordered list.
+    /// `marker` is how its items are marked: `-`, `*` or `+` for a bullet
+    /// list, `.` or `)` after the numbers of an ordered one (lists differing
+    /// in it are two lists, as in CommonMark and the Electron editor).
+    List { start: Option<u64>, marker: char, tight: bool, items: Vec<ListItem> },
+    /// A `$$…$$` formula on lines of its own.
+    MathDisplay { tex: String },
+    /// A blockquote container holding inner blocks (up to `MAX_QUOTE_DEPTH`).
+    Quote(Vec<Block>),
+    /// A `<details>` fold (`details.rs`): `children[0]` is its summary
+    /// line (a paragraph), the rest its blocks.
+    Details { fold: crate::details::Fold, children: Vec<Block> },
+    /// Side-by-side layout columns (`columns.rs`): `<div class="columns">`.
+    Columns(Vec<ColumnBlock>),
+    /// Anything the prototype does not edit (tables, code, HTML,
+    /// front matter, rules, deep quotes): kept byte for byte and shown as source.
+    Raw { source: String, kind: RawKind },
+}
+
+/// One column in a `<div class="columns">` container (`columns.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnBlock {
+    pub width: Option<String>,
+    pub blocks: Vec<Block>,
+}
+
+impl ColumnBlock {
+    pub fn width_share(&self) -> Option<f32> {
+        self.width
+            .as_deref()?
+            .strip_suffix('%')?
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawKind {
+    FrontMatter,
+    Html,
+    Code,
+    Table,
+    Quote,
+    Rule,
+    IndexRun,
+    Other,
+}
+
+impl Inline {
+    pub fn math(tex: impl Into<String>) -> Self {
+        Self::Math { tex: tex.into(), delim: MathDelim::Dollar }
+    }
+}
+
+impl Block {
+    pub fn empty_paragraph() -> Block {
+        Block::Paragraph(Vec::new())
+    }
+}
+
+/// Plain text of inline content, with formulas as their TeX between `$`.
+pub fn plain(inlines: &[Inline]) -> String {
+    let mut out = String::new();
+    for i in inlines {
+        match i {
+            Inline::Text { text, .. } | Inline::Code { text, .. } => out.push_str(text),
+            Inline::Math { tex, .. } => {
+                out.push('$');
+                out.push_str(tex);
+                out.push('$');
+            }
+            Inline::Link { children, .. } | Inline::Html { children, .. } => out.push_str(&plain(children)),
+            Inline::Raw { source } => out.push_str(source),
+            Inline::SoftBreak | Inline::HardBreak => out.push('\n'),
+        }
+    }
+    out
+}
+
+/// Inline content as a plain label (Electron `plainTitle`): code text and bare
+/// TeX kept, links as their text, images and HTML left out, `==` marks
+/// dropped, whitespace collapsed.
+pub fn label_text(inlines: &[Inline]) -> String {
+    fn push(inlines: &[Inline], out: &mut String) {
+        for i in inlines {
+            match i {
+                Inline::Text { text, .. } => out.push_str(&text.replace("==", "")),
+                Inline::Code { text, .. } => out.push_str(text),
+                Inline::Math { tex, .. } => out.push_str(tex.trim()),
+                Inline::Link { children, .. } | Inline::Html { children, .. } => push(children, out),
+                Inline::Raw { source } if !source.starts_with(['!', '<']) => out.push_str(source),
+                Inline::Raw { .. } => {}
+                Inline::SoftBreak | Inline::HardBreak => out.push(' '),
+            }
+        }
+    }
+    let mut out = String::new();
+    push(inlines, &mut out);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn push_normalised_html(out: &mut Vec<Inline>, mark: HtmlMark, mut children: Vec<Inline>) {
+    normalise_inlines(&mut children);
+    if children.is_empty() {
+        return;
+    }
+    // Flatten same-mark nesting if constructed directly.
+    let mut flattened = Vec::with_capacity(children.len());
+    for c in children {
+        match c {
+            Inline::Html { mark: inner_m, children: inner_c } if inner_m == mark => {
+                flattened.extend(inner_c);
+            }
+            other => flattened.push(other),
+        }
+    }
+    if flattened.iter().any(|c| matches!(c, Inline::Link { .. })) {
+        let mut buf = Vec::new();
+        for c in flattened {
+            match c {
+                Inline::Link { dest, title, ref_label, children: lc } => {
+                    if !buf.is_empty() {
+                        push_normalised_html(out, mark.clone(), std::mem::take(&mut buf));
+                    }
+                    let mut wrapped = Vec::new();
+                    push_normalised_html(&mut wrapped, mark.clone(), lc);
+                    if !wrapped.is_empty() {
+                        out.push(Inline::Link { dest, title, ref_label, children: wrapped });
+                    }
+                }
+                other => buf.push(other),
+            }
+        }
+        if !buf.is_empty() {
+            push_normalised_html(out, mark, buf);
+        }
+        return;
+    }
+    match out.last_mut() {
+        Some(Inline::Html { mark: prev_m, children: prev_c }) if *prev_m == mark => {
+            prev_c.extend(flattened);
+            normalise_inlines(prev_c);
+        }
+        _ => out.push(Inline::Html { mark, children: flattened }),
+    }
+}
+
+/// Joins neighbouring text runs with the same marks, so two trees that read
+/// the same compare equal however the text was cut while editing.
+pub fn normalise_inlines(inlines: &mut Vec<Inline>) {
+    let mut out: Vec<Inline> = Vec::with_capacity(inlines.len());
+    for i in inlines.drain(..) {
+        match (out.last_mut(), i) {
+            (Some(Inline::Text { text: a, marks: ma }), Inline::Text { text: b, marks: mb }) if *ma == mb => a.push_str(&b),
+            (_, Inline::Text { text, .. }) if text.is_empty() => {}
+            (_, Inline::Link { dest, title, ref_label, mut children }) => {
+                normalise_inlines(&mut children);
+                if !children.is_empty() {
+                    out.push(Inline::Link { dest, title, ref_label, children });
+                }
+            }
+            (_, Inline::Html { mark, children }) => {
+                push_normalised_html(&mut out, mark, children);
+            }
+            (_, other) => out.push(other),
+        }
+    }
+    *inlines = out;
+}

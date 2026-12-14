@@ -1,0 +1,15 @@
+# arch_audit baseline: shrink-only (cargo test -p marklore-core --test arch_audit -- --ignored update_arch_audit_baseline)
+allow:crates/marklore-gate/src/export.rs 1
+allow:crates/marklore-gate/src/images.rs 1
+allow:crates/marklore-gate/src/main.rs 6
+pat:frontmatter:crates/marklore-core/src/breadcrumb.rs 2
+pat:frontmatter:crates/marklore-core/src/export.rs 2
+pat:frontmatter:crates/marklore-core/src/index_list.rs 6
+pat:frontmatter:crates/marklore-core/src/library.rs 2
+pat:frontmatter:crates/marklore-core/src/preview_scan.rs 2
+pat:frontmatter:crates/marklore-core/src/rawview.rs 2
+pat:frontmatter:crates/marklore-core/src/treeops/naming.rs 2
+pat:frontmatter:crates/marklore-gate/src/indexview/actions.rs 2
+pat:lock-retry:crates/marklore-ai/src/store.rs 1
+pat:lock-retry:crates/marklore-gate-migrate/src/guard.rs 1
+pat:lock-retry:crates/marklore-gate/src/session.rs 1

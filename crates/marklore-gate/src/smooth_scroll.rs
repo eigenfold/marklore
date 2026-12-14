@@ -1,0 +1,1296 @@
+// Copyright (c) 2026 1keep contributors (gpui-motion, MIT OR Apache-2.0)
+// Copyright (c) 2026 Ely GPUI Component contributors (Ely-GPUI-Components, MIT)
+// Copy-adapted from gpui-motion/integrations/gpui-kit/src/scroll_native.rs
+// and Ely-GPUI-Components/crates/ely-core/src/layout/scroll.rs.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+//! Smooth scrolling for `ListState`, stepped once per frame as Electron's
+//! reader does (`src/smooth-scroll.js`, setting "触控板、滚轮与滚动条"):
+//! wheel notches, PageUp/PageDown, scrollbar track clicks and large caret
+//! reveals glide on a critically damped spring (tau 70 ms), so a series of
+//! notches merges into one even glide; precision-touchpad input, which
+//! arrives about every 8 ms out of step with the display, is collected and
+//! followed by exponential smoothing (tau 34 ms), so each frame moves by an
+//! even amount instead of by one input in some frames and two in others.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use gpui::prelude::*;
+use gpui::{
+    App, Bounds, DispatchPhase, Div, ElementId, EntityId, ListState, Pixels, ScrollHandle,
+    Stateful, WeakEntity, Window, point, px,
+};
+
+use crate::editor::Editor;
+use crate::scrollbar::{estimated_metrics, scroll_to_estimated};
+
+/// How a glide follows its target, as Electron's `MOTION` table.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Motion {
+    /// Exponential smoothing, tau 34 ms: dense touchpad input.
+    Touchpad,
+    /// Critically damped spring, tau 70 ms: sparse jumps (wheel notches,
+    /// pages, track clicks, far caret jumps) with the speed kept across them.
+    Wheel,
+    /// Exponential smoothing, tau 34 ms: the caret moved past the edge of
+    /// the view (arrows, typing). Electron jumps there at once; the gate
+    /// follows it as it follows the touchpad.
+    Caret,
+    /// Critically damped spring, tau 30 ms: the page follows a dragged
+    /// scrollbar thumb (Electron's `scrollbar` motion).
+    Drag,
+}
+
+impl Motion {
+    fn tau_ms(self) -> f64 {
+        match self {
+            Motion::Touchpad | Motion::Caret => 34.0,
+            Motion::Wheel => 70.0,
+            Motion::Drag => 30.0,
+        }
+    }
+}
+
+/// Minimal shift along the vertical axis to bring `[target_top, target_bottom]`
+/// inside `[view_top + margin, view_bottom - margin]`, adapted from Ely's
+/// `bring_into_view`.
+pub(crate) fn bring_into_view_shift(
+    target_top: Pixels,
+    target_bottom: Pixels,
+    view_top: Pixels,
+    view_bottom: Pixels,
+    margin: Pixels,
+) -> Pixels {
+    let first = view_top + margin;
+    let last = view_bottom - margin;
+    if last <= first {
+        return Pixels::ZERO;
+    }
+    if target_top < first {
+        target_top - first
+    } else if target_bottom > last {
+        (target_bottom - last).min(target_top - first)
+    } else {
+        Pixels::ZERO
+    }
+}
+
+/// Change the padding folded into item zero without moving a scrolled line.
+/// Items after it already anchor by item and offset, so their offsets stay put.
+pub(crate) fn set_first_item_inset(list: &ListState, inset: &mut Pixels, next: Pixels) {
+    if *inset == next {
+        return;
+    }
+    let delta = next - std::mem::replace(inset, next);
+    if list.item_count() == 0 {
+        return;
+    }
+    let mut top = list.logical_scroll_top();
+    list.remeasure_items(0..1);
+    if top.item_ix == 0 && top.offset_in_item > px(0.0) {
+        top.offset_in_item = (top.offset_in_item + delta).max(px(0.0));
+        list.scroll_to(top);
+    }
+}
+
+/// One glide, in pixels from where it started (the list holds the absolute
+/// position; each frame moves it by the change of `current`).
+struct State {
+    active: bool,
+    pending_reveal: bool,
+    /// Current glide belongs to an outline jump (must not merge with user scrolls).
+    outline: bool,
+    /// Monotonic counter incremented on cancel or new start.
+    epoch: u64,
+    /// A frame callback is queued (`Window::on_next_frame`).
+    scheduled: bool,
+    motion: Motion,
+    current: f64,
+    target: f64,
+    /// px per ms.
+    velocity: f64,
+    /// When the last frame's callback ran.
+    last: Option<Instant>,
+    /// When each frame of the current glide ran, for the log line at its end.
+    frames: Vec<Instant>,
+    /// How many refreshes each frame stepped (frame clock), for the log.
+    steps: [u32; 3],
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            active: false,
+            pending_reveal: false,
+            outline: false,
+            epoch: 0,
+            scheduled: false,
+            motion: Motion::Wheel,
+            current: 0.0,
+            target: 0.0,
+            velocity: 0.0,
+            last: None,
+            frames: Vec::new(),
+            steps: [0; 3],
+        }
+    }
+
+    fn stop(&mut self) {
+        self.active = false;
+        self.pending_reveal = false;
+        self.outline = false;
+        self.velocity = 0.0;
+        self.current = 0.0;
+        self.target = 0.0;
+        self.last = None;
+    }
+
+    /// Moves the target by `delta` (`min_delta..=max_delta` from where the
+    /// list is now), as Electron's `by`: a glide under way keeps its speed.
+    fn by(&mut self, delta: f64, motion: Motion, min_delta: f64, max_delta: f64) {
+        if !self.active {
+            self.active = true;
+            self.current = 0.0;
+            self.target = 0.0;
+            self.velocity = 0.0;
+            self.last = None;
+            self.frames.clear();
+            self.steps = [0; 3];
+            present_samples();
+        }
+        let left = self.target - self.current;
+        // A caret shift is measured from where the list is now, not from the
+        // glide's target: a held arrow key re-aims the glide under way (the
+        // farther of the two in one direction) rather than adding to it.
+        let wanted = if motion == Motion::Caret && self.motion == Motion::Caret {
+            if left * delta > 0.0 && left.abs() >= delta.abs() { left } else { delta }
+        } else if motion == Motion::Drag {
+            // The thumb gives where the page should be: a new aim, from
+            // where the list is now.
+            delta
+        } else {
+            left + delta
+        };
+        self.motion = motion;
+        let remaining = wanted.clamp(min_delta, max_delta.max(min_delta));
+        self.target = self.current + remaining;
+    }
+
+    /// The time since the last frame, in whole refreshes of `period_ms`:
+    /// frame callbacks run a few milliseconds early or late, frames reach the
+    /// screen one refresh apart (Electron steps by `requestAnimationFrame`'s
+    /// frame times, which are). The first frame counts as one refresh.
+    fn frame_dt(&mut self, now: Instant, period_ms: f64) -> f64 {
+        let refreshes = frame_step_refreshes(&mut self.last, now, period_ms);
+        self.steps[(refreshes as usize - 1).min(2)] += 1;
+        (refreshes * period_ms).min(64.0)
+    }
+
+    /// Electron's step: the exact critically damped spring, or exponential
+    /// smoothing, over `dt` ms. Returns false once at rest on the target.
+    fn step(&mut self, dt: f64) -> bool {
+        let before = self.current;
+        let tau = self.motion.tau_ms();
+        match self.motion {
+            Motion::Wheel | Motion::Drag => {
+                let w = 1.0 / tau;
+                let e = self.current - self.target;
+                let decay = (-w * dt).exp();
+                let drive = self.velocity + w * e;
+                self.current = self.target + (e + drive * dt) * decay;
+                self.velocity = (self.velocity - w * drive * dt) * decay;
+            }
+            Motion::Touchpad | Motion::Caret => {
+                self.current += (self.target - self.current) * (1.0 - (-dt / tau).exp());
+                self.velocity = if dt > 0.0 { (self.current - before) / dt } else { 0.0 };
+            }
+        }
+        if (self.target - self.current).abs() < 0.25 && self.velocity.abs() < 0.02 {
+            self.current = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
+        true
+    }
+}
+
+/// Drives the glide from frame callbacks, outside rendering: each frame
+/// moves the list as its own wheel listener would
+/// ([`ListState::scroll_by_as_wheel`]), so gpui-fast takes the frame for one
+/// that only scrolled and composites the rows its scroll layer holds instead
+/// of rendering and painting them again. (Requesting animation frames from
+/// the editor's paint marks the editor as animating, which keeps the list
+/// off its layer: every glide frame then repainted the whole note.)
+pub struct SmoothScroller {
+    inner: RefCell<State>,
+    list: ListState,
+    editor: Option<WeakEntity<Editor>>,
+    view_id: Option<EntityId>,
+    prefetch: RefCell<crate::scroll_prefetch::ScrollPrefetch>,
+}
+
+static STARTUP_SETTLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Defers the post-first-frame background pre-shape pass while startup settle
+/// is running so it does not contend with Frame 0 font/math layout.
+pub(crate) fn set_startup_settling(active: bool) {
+    STARTUP_SETTLING.store(active, std::sync::atomic::Ordering::Release);
+}
+
+impl SmoothScroller {
+    pub fn new(list: ListState, editor: WeakEntity<Editor>) -> Self {
+        Self {
+            inner: RefCell::new(State::new()),
+            list,
+            editor: Some(editor),
+            view_id: None,
+            prefetch: RefCell::new(crate::scroll_prefetch::ScrollPrefetch::default()),
+        }
+    }
+
+    pub fn for_view(list: ListState, view_id: EntityId) -> Self {
+        Self {
+            inner: RefCell::new(State::new()),
+            list,
+            editor: None,
+            view_id: Some(view_id),
+            prefetch: RefCell::new(crate::scroll_prefetch::ScrollPrefetch::default()),
+        }
+    }
+
+    pub(crate) fn scrolled_view_id(&self) -> Option<EntityId> {
+        self.editor.as_ref().map(|e| e.entity_id()).or(self.view_id)
+    }
+
+    #[cfg_attr(not(feature = "shot"), allow(dead_code))]
+    pub fn is_animating(&self) -> bool {
+        self.inner.borrow().active
+    }
+
+    /// A glide following the caret is under way (the next arrow key carries
+    /// it on rather than stopping it).
+    pub fn following_caret(&self) -> bool {
+        let s = self.inner.borrow();
+        s.active && s.motion == Motion::Caret
+    }
+
+    /// Monotonic glide generation, bumped on every cancel or new scroll start.
+    pub fn generation(&self) -> u64 {
+        self.inner.borrow().epoch
+    }
+
+    fn defer_prefetch(self: &Rc<Self>, down: bool, epoch: u64, window: &Window, cx: &mut App) {
+        if self.editor.is_none() {
+            return;
+        }
+        let me = self.clone();
+        let shaper = window.text_system().background_shaper();
+        let preraster = window.glyph_preraster_hint();
+        cx.defer(move |cx| {
+            if me.inner.borrow().epoch == epoch
+                && let Some(editor) = &me.editor
+            {
+                me.prefetch
+                    .borrow_mut()
+                    .prefetch_ahead(&me.list, editor, down, &shaper, preraster, cx);
+            }
+        });
+    }
+
+    /// Triggers a one-time off-thread pre-shape and pre-raster pass after the
+    /// first frame of a note paints, so early wheel scroll frames avoid cold
+    /// glyph and code-block stalls without running during typing or startup.
+    pub(crate) fn warm_ahead_if_idle(self: &Rc<Self>, window: &mut Window) {
+        if self.editor.is_none()
+            || self.inner.borrow().active
+            || STARTUP_SETTLING.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        if !self.prefetch.borrow_mut().mark_initial_warm_once() {
+            return;
+        }
+        let me = self.clone();
+        window.on_next_frame(move |window, cx| {
+            if me.inner.borrow().active {
+                return;
+            }
+            if let Some(ed_weak) = &me.editor {
+                let shaper = window.text_system().background_shaper();
+                let hint = window.glyph_preraster_hint();
+                me.prefetch
+                    .borrow_mut()
+                    .prefetch_ahead(&me.list, ed_weak, true, &shaper, hint, cx);
+            }
+        });
+    }
+
+    pub fn cancel(&self) {
+        let mut s = self.inner.borrow_mut();
+        s.epoch = s.epoch.wrapping_add(1);
+        s.stop();
+        drop(s);
+        self.prefetch.borrow_mut().cancel();
+        self.list.pause_idle_measure(false);
+    }
+
+    /// Starts or extends a spring glide by `delta` pixels (`> 0`: down):
+    /// wheel notches, pages, track clicks.
+    pub fn scroll_by(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
+        self.start(delta, Motion::Wheel, false, window, cx);
+    }
+
+    /// Starts an isolated glide for an outline jump: short jumps keep the
+    /// normal wheel spring; far jumps use the faster `Drag` spring so they
+    /// settle quickly before final heading alignment.
+    pub fn scroll_for_outline(self: &Rc<Self>, delta: f32, fast: bool, window: &mut Window, cx: &mut App) {
+        let motion = if fast { Motion::Drag } else { Motion::Wheel };
+        self.start_inner(delta, motion, false, true, window, cx);
+    }
+
+    /// Follows precision-touchpad input by `delta` pixels, smoothed.
+    pub fn scroll_by_touchpad(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
+        self.start(delta, Motion::Touchpad, false, window, cx);
+    }
+
+    /// Smoothly reveals a far-off caret jump (`> 0`: down) and asks for a
+    /// final caret-in-view clamp when the glide settles. Callable from paint.
+    pub fn scroll_by_reveal(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
+        self.start(delta, Motion::Wheel, true, window, cx);
+    }
+
+    /// Moves the page toward a dragged thumb's place, `delta` pixels from
+    /// where the list is now, with Electron's scrollbar spring.
+    pub fn scroll_to_drag(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
+        self.start(delta, Motion::Drag, false, window, cx);
+    }
+
+    /// Follows the caret past the edge of the view by `delta` pixels
+    /// (`> 0`: down), smoothed, then asks for the caret-in-view clamp.
+    /// Callable from paint.
+    pub fn scroll_by_caret(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
+        self.start(delta, Motion::Caret, true, window, cx);
+    }
+
+    fn start(self: &Rc<Self>, delta: f32, motion: Motion, reveal: bool, window: &mut Window, cx: &mut App) {
+        self.start_inner(delta, motion, reveal, false, window, cx);
+    }
+
+    fn start_inner(
+        self: &Rc<Self>,
+        delta: f32,
+        motion: Motion,
+        reveal: bool,
+        outline: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        {
+            let mut s = self.inner.borrow_mut();
+            s.epoch = s.epoch.wrapping_add(1);
+            if !outline && s.outline && (!delta.is_finite() || delta == 0.0) {
+                s.stop();
+                drop(s);
+                self.list.pause_idle_measure(false);
+                return;
+            }
+        }
+        if delta == 0.0 || !delta.is_finite() {
+            return;
+        }
+        let (est_offset, est_content, view) = estimated_metrics(&self.list);
+        let max_scroll = f32::from((est_content - view).max(px(0.0)));
+        let (min_delta, max_delta, clamped) = clamp_delta(f32::from(est_offset), max_scroll, delta);
+        if clamped == 0.0 && (!self.inner.borrow().active || self.inner.borrow().outline) {
+            if self.inner.borrow().outline {
+                self.inner.borrow_mut().stop();
+                self.list.pause_idle_measure(false);
+            }
+            return;
+        }
+        if is_instant(motion, cx) {
+            self.cancel();
+            apply_scroll_step(&self.list, clamped);
+            let epoch = self.inner.borrow().epoch;
+            self.defer_prefetch(clamped > 0.0, epoch, window, cx);
+            if reveal
+                && let Some(editor) = self.editor.as_ref().and_then(WeakEntity::upgrade)
+            {
+                // Deferred: this can run while the editor paints.
+                cx.defer(move |cx| editor.update(cx, |e, cx| {
+                    if !e.dragging {
+                        e.reveal = 2;
+                        cx.notify();
+                    }
+                }));
+            }
+            if let Some(view) = self.scrolled_view_id() {
+                cx.notify(view);
+            } else {
+                window.refresh();
+            }
+            return;
+        }
+        let mut s = self.inner.borrow_mut();
+        if outline || s.outline {
+            s.stop();
+        }
+        s.outline = outline;
+        s.pending_reveal |= reveal;
+        // Bounds are from where the list is now, which `current` stands for.
+        s.by(f64::from(delta), motion, f64::from(min_delta), f64::from(max_delta));
+        let epoch = s.epoch;
+        if !s.scheduled {
+            s.scheduled = true;
+            drop(s);
+            // Glide frames only move the page; blocks not yet measured wait.
+            self.list.pause_idle_measure(true);
+            self.schedule(window);
+        } else {
+            drop(s);
+        }
+        self.defer_prefetch(clamped > 0.0, epoch, window, cx);
+    }
+
+    fn schedule(self: &Rc<Self>, window: &mut Window) {
+        let me = self.clone();
+        window.on_next_frame(move |window, cx| me.tick(window, cx));
+    }
+
+    /// One frame of the glide: steps the motion by the frame's time and
+    /// moves the list by the difference.
+    fn tick(self: &Rc<Self>, window: &mut Window, cx: &mut App) {
+        let mut s = self.inner.borrow_mut();
+        s.scheduled = false;
+        if !s.active {
+            return;
+        }
+        let now = Instant::now();
+        s.frames.push(now);
+        let dt = s.frame_dt(now, refresh_period_ms());
+        let prev = s.current;
+        let animating = s.step(dt);
+        let step_px = (s.current - prev) as f32;
+        let reveal = if animating {
+            s.scheduled = true;
+            false
+        } else {
+            let reveal = s.pending_reveal;
+            let frames = std::mem::take(&mut s.frames);
+            let steps = s.steps;
+            let motion = s.motion;
+            s.stop();
+            log_glide(&frames, steps, motion);
+            reveal
+        };
+        drop(s);
+        let editor = match &self.editor {
+            Some(weak) => match weak.upgrade() {
+                Some(ed) => Some(ed),
+                None => return,
+            },
+            None => None,
+        };
+        let Some(view) = editor.as_ref().map(|e| e.entity_id()).or(self.view_id) else {
+            return;
+        };
+        if step_px.abs() >= 400.0 {
+            apply_scroll_step(&self.list, step_px);
+            cx.notify(view);
+        } else if step_px != 0.0 {
+            if !animating && editor.as_ref().is_some_and(|e| e.read(cx).has_outline_target()) {
+                self.list.scroll_by(px(step_px));
+                cx.notify(view);
+            } else {
+                self.list.scroll_by_as_wheel(px(step_px), view, window, cx);
+            }
+        }
+        if step_px != 0.0
+            && let Some(ed_weak) = &self.editor
+        {
+            let shaper = window.text_system().background_shaper();
+            let preraster = window.glyph_preraster_hint();
+            self.prefetch
+                .borrow_mut()
+                .prefetch_ahead(&self.list, ed_weak, step_px > 0.0, &shaper, preraster, cx);
+        }
+        if animating {
+            self.schedule(window);
+        } else {
+            self.list.pause_idle_measure(false);
+            if self.list.idle_unmeasured() > 0 || self.list.has_idle_lookahead() {
+                cx.notify(view);
+            }
+            if reveal {
+                if let Some(editor) = &editor {
+                    editor.update(cx, |e, cx| {
+                        if !e.dragging {
+                            e.reveal = 2;
+                            cx.notify();
+                        }
+                    });
+                }
+            } else if editor.as_ref().is_some_and(|e| e.read(cx).sel().is_some() || e.read(cx).has_outline_target()) {
+                cx.notify(view);
+            }
+        }
+    }
+}
+
+fn apply_scroll_step(list: &ListState, step_px: f32) {
+    if step_px.abs() < 400.0 {
+        list.scroll_by(px(step_px));
+    } else {
+        let (est_offset, est_content, view) = estimated_metrics(list);
+        let max_scroll = (est_content - view).max(px(0.0));
+        let next = (est_offset + px(step_px)).max(px(0.0));
+        if step_px > 0.0 && next >= max_scroll {
+            scroll_to_estimated(list, px(f32::MAX));
+        } else {
+            scroll_to_estimated(list, next);
+        }
+    }
+}
+
+/// The vertical part of a wheel or touchpad event in pixels (`> 0`: down) and
+/// how to follow it, if vertical dominates: `ScrollDelta::Lines` are wheel
+/// notches (the gate's Windows platform reports a precision touchpad's
+/// deltas, which are not whole notches, as `Pixels`, as Electron's `isNotch`
+/// tells them apart).
+pub(crate) fn wheel_dy(delta: gpui::ScrollDelta) -> Option<(f32, Motion)> {
+    let motion = match delta {
+        gpui::ScrollDelta::Lines(_) => Motion::Wheel,
+        gpui::ScrollDelta::Pixels(_) => Motion::Touchpad,
+    };
+    // Chromium scrolls 100 px a notch (3 lines) on Windows.
+    let pd = delta.pixel_delta(px(100.0 / 3.0));
+    let (dx, dy) = (f32::from(pd.x), f32::from(pd.y));
+    (dy != 0.0 && dy.abs() >= dx.abs()).then_some((-dy, motion))
+}
+
+/// The note zoom step for a wheel event with Ctrl held: 10 % a mouse-wheel
+/// notch, as Electron's `zoom-changed`. A touchpad (`Pixels`: a pinch, or two
+/// fingers moving while Ctrl is held) zooms nothing, as Electron's page, whose
+/// pinch zoom is off.
+pub(crate) fn ctrl_wheel_zoom(delta: gpui::ScrollDelta) -> Option<i16> {
+    match delta {
+        gpui::ScrollDelta::Lines(l) if l.y != 0.0 => Some(if l.y > 0.0 { 10 } else { -10 }),
+        _ => None,
+    }
+}
+
+/// Phase-aware handler helper so `DispatchPhase::Capture` filters cleanly.
+pub(crate) fn is_capture(phase: DispatchPhase) -> bool {
+    phase == DispatchPhase::Capture
+}
+
+/// Returns whether `motion` should jump immediately given `smooth_scroll` and OS reduced motion.
+pub(crate) fn is_instant(motion: Motion, cx: &App) -> bool {
+    let mode = crate::settings::current().smooth_scroll;
+    is_instant_for(mode, cx.reduce_motion(), motion)
+}
+
+fn is_instant_for(
+    mode: crate::settings::SmoothScrollMode,
+    reduce_motion: bool,
+    motion: Motion,
+) -> bool {
+    reduce_motion
+        || matches!(mode, crate::settings::SmoothScrollMode::Off)
+        || (matches!(mode, crate::settings::SmoothScrollMode::Touchpad)
+            && matches!(motion, Motion::Wheel | Motion::Drag))
+}
+
+fn clamp_delta(offset: f32, max_scroll: f32, delta: f32) -> (f32, f32, f32) {
+    let min_delta = -offset;
+    let max_delta = (max_scroll - offset).max(0.0);
+    let clamped = delta.clamp(min_delta, max_delta);
+    (min_delta, max_delta, clamped)
+}
+
+pub(crate) fn frame_step_refreshes(last: &mut Option<Instant>, now: Instant, period_ms: f64) -> f64 {
+    let refreshes = match *last {
+        None => 1.0,
+        Some(prev) => ((now - prev).as_secs_f64() * 1000.0 / period_ms).round().max(1.0),
+    };
+    *last = Some(now);
+    refreshes
+}
+
+pub(crate) fn frame_step_dt(last: &mut Option<Instant>, now: Instant, period_ms: f64) -> f64 {
+    (frame_step_refreshes(last, now, period_ms) * period_ms).min(64.0)
+}
+
+pub(crate) fn external_scroll_changed(scroll_top: f32, last_placed: f32) -> bool {
+    (scroll_top - last_placed).abs() > 0.5
+}
+
+pub(crate) type OnScrollHook = Rc<dyn Fn(&mut Window, &mut App)>;
+
+#[derive(Clone)]
+enum ScrollTarget {
+    Handle(ScrollHandle),
+    List(ListState),
+    Scroller(ListState, Rc<SmoothScroller>),
+}
+
+impl ScrollTarget {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        match self {
+            Self::Handle(handle) => handle.bounds(),
+            Self::List(list) | Self::Scroller(list, _) => list.viewport_bounds(),
+        }
+    }
+}
+
+/// Shared wheel smoother for non-reader scroll surfaces (`ScrollHandle`, `UniformList`, `ListState`).
+struct PanelScroller {
+    state: State,
+    target: ScrollTarget,
+    view_id: Option<EntityId>,
+    last_placed: Option<f32>,
+}
+
+impl PanelScroller {
+    fn new(target: ScrollTarget) -> Self {
+        Self {
+            state: State::new(),
+            target,
+            view_id: None,
+            last_placed: None,
+        }
+    }
+
+    fn on_wheel(
+        &mut self,
+        ev: &gpui::ScrollEvent,
+        view_id: EntityId,
+        target: ScrollTarget,
+        weak: WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        if ev.modifiers.control {
+            return false;
+        }
+        let Some((delta, motion)) = wheel_dy(ev.delta) else {
+            return false;
+        };
+        if !delta.is_finite() || delta == 0.0 {
+            return false;
+        }
+        self.target = target;
+        self.view_id = Some(view_id);
+
+        match &self.target {
+            ScrollTarget::Scroller(list, smooth) => {
+                let (est_offset, est_content, view) = estimated_metrics(list);
+                let max_scroll = f32::from((est_content - view).max(px(0.0)));
+                let (_, _, clamped) = clamp_delta(f32::from(est_offset), max_scroll, delta);
+                if clamped == 0.0 && !smooth.is_animating() {
+                    return false;
+                }
+                match motion {
+                    Motion::Wheel => smooth.scroll_by(delta, window, cx),
+                    _ => smooth.scroll_by_touchpad(delta, window, cx),
+                }
+                true
+            }
+            ScrollTarget::Handle(handle) => {
+                let cur = handle.offset();
+                let max_y = f32::from(handle.max_offset().y).max(0.0);
+                let scroll_top = (-f32::from(cur.y)).clamp(0.0, max_y);
+                let (min_delta, max_delta, clamped) = clamp_delta(scroll_top, max_y, delta);
+                if clamped == 0.0 && !self.state.active {
+                    return false;
+                }
+                if is_instant(motion, cx) {
+                    self.state.stop();
+                    self.last_placed = None;
+                    let next = (scroll_top + clamped).clamp(0.0, max_y);
+                    handle.set_offset(point(cur.x, px(-next)));
+                    cx.notify(view_id);
+                    return true;
+                }
+                if self.state.active
+                    && self.last_placed.is_some_and(|p| external_scroll_changed(scroll_top, p))
+                {
+                    self.state.stop();
+                }
+                self.state
+                    .by(f64::from(delta), motion, f64::from(min_delta), f64::from(max_delta));
+                self.last_placed = Some(scroll_top);
+                if !self.state.scheduled {
+                    self.state.scheduled = true;
+                    schedule_panel_tick(weak, window);
+                }
+                true
+            }
+            ScrollTarget::List(list) => {
+                let (est_offset, est_content, view) = estimated_metrics(list);
+                let max_scroll = f32::from((est_content - view).max(px(0.0)));
+                let (min_delta, max_delta, clamped) =
+                    clamp_delta(f32::from(est_offset), max_scroll, delta);
+                if clamped == 0.0 && !self.state.active {
+                    return false;
+                }
+                if is_instant(motion, cx) {
+                    self.state.stop();
+                    self.last_placed = None;
+                    apply_scroll_step(list, clamped);
+                    cx.notify(view_id);
+                    return true;
+                }
+                self.state
+                    .by(f64::from(delta), motion, f64::from(min_delta), f64::from(max_delta));
+                if !self.state.scheduled {
+                    self.state.scheduled = true;
+                    schedule_panel_tick(weak, window);
+                }
+                true
+            }
+        }
+    }
+
+    fn tick(weak: WeakEntity<Self>, window: &mut Window, cx: &mut App) {
+        let Some(entity) = weak.upgrade() else {
+            return;
+        };
+        let step = entity.update(cx, |this, cx| {
+            this.state.scheduled = false;
+            if !this.state.active {
+                return None;
+            }
+            let handle_pos = if let ScrollTarget::Handle(handle) = &this.target {
+                let cur = handle.offset();
+                let max_y = f32::from(handle.max_offset().y).max(0.0);
+                let scroll_top = (-f32::from(cur.y)).clamp(0.0, max_y);
+                if this.last_placed.is_some_and(|p| external_scroll_changed(scroll_top, p)) {
+                    this.state.stop();
+                    this.last_placed = None;
+                    return None;
+                }
+                Some((scroll_top, max_y))
+            } else {
+                None
+            };
+
+            let (step_px, mut animating) = if is_instant(this.state.motion, cx) {
+                let rem = (this.state.target - this.state.current) as f32;
+                (rem, false)
+            } else {
+                let dt = this.state.frame_dt(Instant::now(), refresh_period_ms());
+                let prev = this.state.current;
+                let anim = this.state.step(dt);
+                ((this.state.current - prev) as f32, anim)
+            };
+
+            if let Some((scroll_top, max_y)) = handle_pos {
+                let next_top = (scroll_top + step_px).clamp(0.0, max_y);
+                if (next_top - scroll_top).abs() < 1e-4 && (next_top <= 0.0 || next_top >= max_y) {
+                    animating = false;
+                }
+                this.last_placed = animating.then_some(next_top);
+            } else {
+                this.last_placed = None;
+            }
+
+            if animating {
+                this.state.scheduled = true;
+            } else {
+                this.state.stop();
+                this.last_placed = None;
+            }
+            Some((step_px, animating, this.target.clone(), this.view_id))
+        });
+
+        let Some((step_px, animating, target, view_id)) = step else {
+            return;
+        };
+        match target {
+            ScrollTarget::Handle(handle) => {
+                let cur = handle.offset();
+                let max_y = f32::from(handle.max_offset().y).max(0.0);
+                let scroll_top = (-f32::from(cur.y)).clamp(0.0, max_y);
+                let next_top = (scroll_top + step_px).clamp(0.0, max_y);
+                if (next_top - scroll_top).abs() > 0.0 {
+                    handle.set_offset(point(cur.x, px(-next_top)));
+                    if let Some(v) = view_id {
+                        cx.notify(v);
+                    } else {
+                        window.refresh();
+                    }
+                }
+            }
+            ScrollTarget::List(list) => {
+                if step_px.abs() >= 400.0 {
+                    apply_scroll_step(&list, step_px);
+                    if let Some(v) = view_id {
+                        cx.notify(v);
+                    } else {
+                        window.refresh();
+                    }
+                } else if step_px != 0.0 {
+                    if let Some(v) = view_id {
+                        list.scroll_by_as_wheel(px(step_px), v, window, cx);
+                    } else {
+                        list.scroll_by(px(step_px));
+                        window.refresh();
+                    }
+                }
+            }
+            ScrollTarget::Scroller(_, _) => {}
+        }
+        if animating {
+            schedule_panel_tick(weak, window);
+        }
+    }
+}
+
+fn schedule_panel_tick(weak: WeakEntity<PanelScroller>, window: &mut Window) {
+    window.on_next_frame(move |window, cx| PanelScroller::tick(weak, window, cx));
+}
+
+#[derive(IntoElement)]
+pub(crate) struct SmoothWheel {
+    id: ElementId,
+    target: ScrollTarget,
+    on_scroll: Option<OnScrollHook>,
+}
+
+impl RenderOnce for SmoothWheel {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let target_init = self.target.clone();
+        let state = window.use_keyed_state((self.id, "panel-smooth"), cx, |_, _| {
+            PanelScroller::new(target_init)
+        });
+        let target_bounds = self.target.clone();
+        let target_paint = self.target;
+        let on_scroll = self.on_scroll;
+        gpui::canvas(
+            move |_, window, _| {
+                let bounds = target_bounds.viewport_bounds();
+                window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
+            },
+            move |_, hitbox, window, _| {
+                let view_id = window.current_view();
+                let weak = state.downgrade();
+                let target = target_paint;
+                let on_scroll = on_scroll;
+                window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
+                        return;
+                    }
+                    let handled = weak
+                        .update(cx, |s, cx| {
+                            s.on_wheel(ev, view_id, target.clone(), weak.clone(), window, cx)
+                        })
+                        .unwrap_or(false);
+                    if handled {
+                        cx.stop_propagation();
+                        if let Some(cb) = &on_scroll {
+                            cb(window, cx);
+                        }
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_0()
+    }
+}
+
+#[derive(IntoElement)]
+pub(crate) struct SmoothScrollDiv {
+    id: ElementId,
+    inner: Stateful<Div>,
+}
+
+impl RenderOnce for SmoothScrollDiv {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let handle = window
+            .use_keyed_state((self.id.clone(), "smooth-handle"), cx, |_, _| {
+                ScrollHandle::new()
+            })
+            .read(cx)
+            .clone();
+        self.inner
+            .track_scroll(&handle)
+            .child(wheel_for_handle(self.id, handle, None))
+    }
+}
+
+pub(crate) fn wheel_for_handle(
+    id: impl Into<ElementId>,
+    handle: ScrollHandle,
+    on_scroll: Option<OnScrollHook>,
+) -> SmoothWheel {
+    SmoothWheel {
+        id: id.into(),
+        target: ScrollTarget::Handle(handle),
+        on_scroll,
+    }
+}
+
+pub(crate) fn wheel_for_list(
+    id: impl Into<ElementId>,
+    list: ListState,
+    on_scroll: Option<OnScrollHook>,
+) -> SmoothWheel {
+    SmoothWheel {
+        id: id.into(),
+        target: ScrollTarget::List(list),
+        on_scroll,
+    }
+}
+
+pub(crate) fn wheel_for_scroller(
+    id: impl Into<ElementId>,
+    list: ListState,
+    scroller: Rc<SmoothScroller>,
+    on_scroll: Option<OnScrollHook>,
+) -> SmoothWheel {
+    SmoothWheel {
+        id: id.into(),
+        target: ScrollTarget::Scroller(list, scroller),
+        on_scroll,
+    }
+}
+
+pub(crate) fn smooth_div(id: impl Into<ElementId>, inner: Stateful<Div>) -> SmoothScrollDiv {
+    SmoothScrollDiv {
+        id: id.into(),
+        inner,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Motion, State, bring_into_view_shift, ctrl_wheel_zoom, wheel_dy};
+    use gpui::{ScrollDelta, point, px};
+
+    #[test]
+    fn ctrl_wheel_zooms_on_notches_only() {
+        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(0.0, 1.0))), Some(10));
+        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(0.0, -1.0))), Some(-10));
+        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Lines(point(1.0, 0.0))), None);
+        // A touchpad with Ctrl held: pinch or a two-finger move.
+        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Pixels(point(px(0.0), px(3.0)))), None);
+        assert_eq!(ctrl_wheel_zoom(ScrollDelta::Pixels(point(px(0.0), px(-40.0)))), None);
+    }
+
+    const FRAME: f64 = 1000.0 / 60.0;
+
+    #[test]
+    fn spring_is_electrons_exact_step() {
+        // From rest toward 100 px a critically damped spring covers
+        // 1 - (1 + t/tau) e^(-t/tau) of the way, whatever the frame times.
+        let mut s = State::new();
+        s.by(100.0, Motion::Wheel, -1e4, 1e4);
+        let mut t = 0.0;
+        for dt in [FRAME, FRAME, 2.0 * FRAME, FRAME, 3.0 * FRAME] {
+            s.step(dt);
+            t += dt;
+            let x = t / 70.0;
+            let exact = 100.0 * (1.0 - (1.0 + x) * (-x).exp());
+            assert!((s.current - exact).abs() < 1e-9, "{t} ms: {} vs {exact}", s.current);
+        }
+    }
+
+    #[test]
+    fn notches_keep_the_speed_and_converge() {
+        let mut s = State::new();
+        s.by(100.0, Motion::Wheel, -1e4, 1e4);
+        for _ in 0..5 {
+            s.step(FRAME);
+        }
+        let v = s.velocity;
+        s.by(100.0, Motion::Wheel, -1e4, 1e4);
+        assert_eq!(s.velocity, v);
+        let mut frames = 0;
+        while s.step(FRAME) {
+            frames += 1;
+            assert!(frames < 200);
+        }
+        assert_eq!(s.current, 200.0);
+    }
+
+    #[test]
+    fn touchpad_is_smoothed_evenly() {
+        // Inputs every 8 ms on a 60 Hz display: two in some frames, one in
+        // others. Steadily fed, the frame steps settle to the input's pace.
+        let mut s = State::new();
+        let mut steps = Vec::new();
+        let mut t_in = 0.0;
+        for frame in 1..=60 {
+            let t = frame as f64 * FRAME;
+            while t_in + 8.0 <= t {
+                t_in += 8.0;
+                s.by(2.0, Motion::Touchpad, -1e4, 1e4);
+            }
+            let before = s.current;
+            s.step(FRAME);
+            steps.push(s.current - before);
+        }
+        let tail = &steps[30..];
+        let (lo, hi) = tail.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+        // Raw input moves 2 or 4 px a frame; smoothed it stays near 4.17.
+        assert!(hi - lo < 1.0, "frame steps {lo:.2}..{hi:.2}");
+    }
+
+    #[test]
+    fn caret_follow_is_smooth_and_exact() {
+        // One line past the edge: spread over frames, never past the line.
+        let mut s = State::new();
+        s.by(32.4, Motion::Caret, -1e4, 1e4);
+        let mut last = 0.0;
+        let mut frames = 0;
+        while s.step(FRAME) {
+            assert!(s.current > last && s.current <= 32.4);
+            last = s.current;
+            frames += 1;
+        }
+        assert_eq!(s.current, 32.4);
+        assert!((4..30).contains(&frames), "{frames} frames");
+    }
+
+    #[test]
+    fn held_arrow_reaims_the_caret_glide() {
+        // Shifts are measured from where the list is: a nearer one in the
+        // same direction keeps the target, a farther one moves it there.
+        let mut s = State::new();
+        s.by(30.0, Motion::Caret, -1e4, 1e4);
+        s.step(FRAME);
+        let at = s.current;
+        s.by(10.0, Motion::Caret, -1e4, 1e4);
+        assert_eq!(s.target, 30.0);
+        s.by(50.0, Motion::Caret, -1e4, 1e4);
+        assert_eq!(s.target, at + 50.0);
+        s.by(-5.0, Motion::Caret, -1e4, 1e4);
+        assert_eq!(s.target, at - 5.0);
+        // Over a held key the motion never stalls.
+        let mut s = State::new();
+        let mut last = 0.0;
+        for frame in 0..60 {
+            if frame % 2 == 0 {
+                // Each repeat puts the caret a 24 px line farther down.
+                let shift = 24.0 * (frame / 2 + 1) as f64 - s.current;
+                s.by(shift, Motion::Caret, -1e4, 1e4);
+            }
+            s.step(FRAME);
+            assert!(s.current > last, "frame {frame} stood still");
+            last = s.current;
+        }
+    }
+
+    #[test]
+    fn drag_reaims_and_springs_fast() {
+        // Each move gives the page's new aim from where it is now; the
+        // spring (tau 30) keeps its speed and lands without overshoot.
+        let mut s = State::new();
+        s.by(300.0, Motion::Drag, -1e4, 1e4);
+        s.step(FRAME);
+        let at = s.current;
+        s.by(400.0 - at, Motion::Drag, -1e4, 1e4);
+        assert_eq!(s.target, 400.0);
+        let mut frames = 1;
+        while s.step(FRAME) {
+            assert!(s.current <= 400.0 + 1e-9);
+            frames += 1;
+        }
+        assert!(frames < 20, "{frames} frames");
+    }
+
+    #[test]
+    fn frame_clock_counts_whole_refreshes() {
+        use std::time::{Duration, Instant};
+        let mut s = State::new();
+        let t0 = Instant::now();
+        assert_eq!(s.frame_dt(t0, FRAME), FRAME);
+        let late = t0 + Duration::from_micros(19_400);
+        assert_eq!(s.frame_dt(late, FRAME), FRAME);
+        let skipped = late + Duration::from_micros(32_000);
+        assert_eq!(s.frame_dt(skipped, FRAME), 2.0 * FRAME);
+    }
+
+    #[test]
+    fn bring_into_view_shift_matches_bounds() {
+        let (vt, vb, m) = (px(100.0), px(700.0), px(12.0));
+        assert_eq!(bring_into_view_shift(px(200.0), px(224.0), vt, vb, m), px(0.0));
+        assert_eq!(bring_into_view_shift(px(90.0), px(114.0), vt, vb, m), px(-22.0));
+        assert_eq!(bring_into_view_shift(px(680.0), px(704.0), vt, vb, m), px(16.0));
+    }
+
+    #[test]
+    fn wheel_notches_spring_and_touchpad_pixels_smooth() {
+        let (notch, m) = wheel_dy(ScrollDelta::Lines(point(0.0, -3.0))).unwrap();
+        assert!((notch - 100.0).abs() < 0.01, "{notch}");
+        assert_eq!(m, Motion::Wheel);
+        assert_eq!(wheel_dy(ScrollDelta::Lines(point(5.0, -1.0))), None);
+        assert_eq!(wheel_dy(ScrollDelta::Pixels(point(px(0.0), px(-6.0)))), Some((6.0, Motion::Touchpad)));
+    }
+
+    #[test]
+    fn outline_drag_settles_far_jump_fast_and_does_not_merge() {
+        let mut s = State::new();
+        s.outline = true;
+        s.by(180_000.0, Motion::Drag, -1e6, 1e6);
+        let mut frames = 0;
+        while s.step(FRAME) {
+            frames += 1;
+            assert!(frames < 100, "stuck");
+        }
+        let elapsed_ms = frames as f64 * FRAME;
+        assert!(elapsed_ms < 550.0, "far jump took {elapsed_ms:.1} ms ({frames} frames)");
+        assert_eq!(s.current, 180_000.0);
+
+        // Interrupting an active outline glide with a new scroll must stop first
+        // rather than summing remaining `left` onto the new delta.
+        let mut s = State::new();
+        s.outline = true;
+        s.epoch = s.epoch.wrapping_add(1);
+        s.by(50_000.0, Motion::Drag, -1e6, 1e6);
+        s.step(FRAME);
+        assert!(s.target - s.current > 40_000.0);
+        // Simulate user scroll / new outline jump cancelling the prior outline glide:
+        s.epoch = s.epoch.wrapping_add(1);
+        s.stop();
+        assert!(!s.outline);
+        s.by(120.0, Motion::Wheel, -1e6, 1e6);
+        assert_eq!(s.target, 120.0);
+        assert_eq!(s.epoch, 2);
+    }
+
+    #[test]
+    fn panel_scroll_policy_respects_mode_and_reduced_motion() {
+        use super::{clamp_delta, external_scroll_changed, is_instant_for};
+        use crate::settings::SmoothScrollMode;
+
+        assert!(is_instant_for(SmoothScrollMode::Off, false, Motion::Wheel));
+        assert!(is_instant_for(SmoothScrollMode::Off, false, Motion::Touchpad));
+        assert!(is_instant_for(SmoothScrollMode::Touchpad, false, Motion::Wheel));
+        assert!(!is_instant_for(SmoothScrollMode::Touchpad, false, Motion::Touchpad));
+        assert!(!is_instant_for(SmoothScrollMode::All, false, Motion::Wheel));
+        assert!(!is_instant_for(SmoothScrollMode::All, false, Motion::Touchpad));
+        assert!(is_instant_for(SmoothScrollMode::All, true, Motion::Wheel));
+        assert!(is_instant_for(SmoothScrollMode::All, true, Motion::Touchpad));
+
+        // At top/bottom boundaries with no active glide, clamped delta is 0 so wheel chains out.
+        assert_eq!(clamp_delta(0.0, 200.0, -50.0).2, 0.0);
+        assert_eq!(clamp_delta(200.0, 200.0, 50.0).2, 0.0);
+        assert_eq!(clamp_delta(50.0, 200.0, 200.0).2, 150.0);
+
+        // External scroll (e.g., keyboard paging or scroll_to_item) > 0.5 px cancels glide.
+        assert!(!external_scroll_changed(40.2, 40.0));
+        assert!(external_scroll_changed(68.0, 40.0));
+    }
+}
+
+/// One line in `marklore-gate.log` per finished glide (the first 30 of a
+/// session): how many frames it drew, the time between them, how many
+/// refreshes each frame stepped, and how the presents reached the screen.
+fn log_glide(frames: &[Instant], steps: [u32; 3], motion: Motion) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static LOGGED: AtomicUsize = AtomicUsize::new(0);
+    if frames.len() < 3 || LOGGED.fetch_add(1, Ordering::Relaxed) >= 30 {
+        return;
+    }
+    let shown = present_summary(present_samples());
+    let mut gaps: Vec<f64> = frames.windows(2).map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0).collect();
+    let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
+    gaps.sort_by(f64::total_cmp);
+    let pick = |q: f64| gaps[((gaps.len() - 1) as f64 * q).round() as usize];
+    crate::log(&format!(
+        "glide ({motion:?}): {} frames over {:.0} ms; frame gap ms mean {mean:.1} median {:.1} p95 {:.1} max {:.1}; refresh {:.2} ms, frames stepped 1/2/3+ refreshes: {}/{}/{}; {shown}",
+        frames.len(),
+        (frames[frames.len() - 1] - frames[0]).as_secs_f64() * 1000.0,
+        pick(0.5),
+        pick(0.95),
+        pick(1.0),
+        refresh_period_ms(),
+        steps[0],
+        steps[1],
+        steps[2],
+    ));
+}
+
+/// The display's refresh period in ms (DWM on Windows), else 60 Hz.
+pub(crate) fn refresh_period_ms() -> f64 {
+    crate::motion::refresh_period().as_secs_f64() * 1000.0
+}
+
+/// The swap chain's present samples since the last call (Windows, gpui-fast).
+#[cfg(all(windows, feature = "fast"))]
+pub(crate) fn present_samples() -> Vec<gpui_fast_windows::present_stats::PresentSample> {
+    gpui_fast_windows::present_stats::take()
+}
+
+#[cfg(not(all(windows, feature = "fast")))]
+pub(crate) fn present_samples() -> Vec<()> {
+    Vec::new()
+}
+
+/// How the glide's presents reached the screen: frames shown, refreshes they
+/// spanned (more refreshes than frames: a frame stayed up twice, a stutter),
+/// and how many presents were queued behind the one on screen. Frames shown
+/// before the glide are left out (the gap after them is idle time).
+#[cfg(all(windows, feature = "fast"))]
+pub(crate) fn present_summary(samples: Vec<gpui_fast_windows::present_stats::PresentSample>) -> String {
+    // Only frames presented during the glide (the first sample's own present
+    // onwards): earlier ones were shown before it, after the idle time.
+    let first_own = samples.first().map_or(0, |s| s.last_present_count);
+    let ok: Vec<_> = samples
+        .iter()
+        .filter(|s| s.ok && s.shown_refresh != 0 && s.shown_present_count.wrapping_sub(first_own) < u32::MAX / 2)
+        .collect();
+    if ok.len() < 2 {
+        return format!("present stats unavailable ({} presents)", samples.len());
+    }
+    let (first, last) = (ok[0], ok[ok.len() - 1]);
+    let frames = last.shown_present_count.wrapping_sub(first.shown_present_count);
+    let refreshes = last.shown_refresh.wrapping_sub(first.shown_refresh);
+    // Refresh steps between consecutive shown presents: 1 is smooth.
+    let mut longest = 0u32;
+    let mut held = 0u32;
+    for w in ok.windows(2) {
+        let dp = w[1].shown_present_count.wrapping_sub(w[0].shown_present_count);
+        let dr = w[1].shown_refresh.wrapping_sub(w[0].shown_refresh);
+        if dp > 0 && dr > dp {
+            held += dr - dp;
+            longest = longest.max(dr / dp.max(1));
+        }
+    }
+    let queued: Vec<u32> = ok.iter().map(|s| s.last_present_count.wrapping_sub(s.shown_present_count)).collect();
+    let q_max = queued.iter().copied().max().unwrap_or(0);
+    let q_mean = queued.iter().map(|&q| q as f64).sum::<f64>() / queued.len() as f64;
+    format!(
+        "present sync {}: shown {frames} frames over {refreshes} refreshes ({held} refreshes held a frame again, longest step {longest}); queued behind screen mean {q_mean:.1} max {q_max}",
+        gpui_fast_windows::present_stats::sync_interval()
+    )
+}
+
+#[cfg(not(all(windows, feature = "fast")))]
+pub(crate) fn present_summary(_: Vec<()>) -> String {
+    String::new()
+}

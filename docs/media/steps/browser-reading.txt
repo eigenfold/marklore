@@ -1,0 +1,49 @@
+resize 1280x800
+settings-set theme light
+settings-set language zh
+settings-set typeface serif
+settings-set library-placement left
+settings-set outline-placement hidden
+settings-set history-buttons visible
+open-tree 01-快速上手/欢迎使用 Marklore.md
+open-tree 01-快速上手/链接与反向链接.md
+open-tree 02-理工与排版/频谱估计与窗函数.md
+open-tree 02-理工与排版/卷积定理.md
+open-tree 03-AI与设置/与 AI 协作审阅.md
+library-idle
+backlinks-wait
+group-new 1 入门 green
+group-assign 2 入门
+group-new 3 频谱理论 blue
+group-assign 4 频谱理论
+group-new 5 AI审阅 amber
+group-toggle 入门
+open-tree 02-理工与排版/频谱估计与窗函数.md
+mode read
+wait-images
+scroll-pixels -120
+wait 350
+shot frames/browser-reading/f00.png
+
+preview-trigger-trace 卷积定理
+wait 200
+shot frames/browser-reading/f01.png
+
+peek-drag-header 205 140 6
+peek-resize-edge w 145 0 4
+peek-resize-edge n 0 110 4
+wait 200
+shot frames/browser-reading/f02.png
+
+open-backlinks 2
+wait 200
+shot frames/browser-reading/f03.png
+
+follow-backlink 0
+mode read
+wait 350
+shot frames/browser-reading/f04.png
+
+mouse-nav back
+wait 350
+shot frames/browser-reading/f05.png

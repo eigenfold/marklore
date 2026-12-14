@@ -1,0 +1,2325 @@
+//! Notes and folders changed by other programs (Electron's library watcher,
+//! `checkDisk` and the conflict bar of `src/document-sync.js`). The folder
+//! watcher (`watch.rs`) hands the window a batch of changes; then:
+//!
+//! - the library tree lists the changed folders again, keeping what is
+//!   expanded and selected;
+//! - the backlinks index (and the library search that follows it) reads the
+//!   changed notes again;
+//! - each open note whose file changed is read: unchanged, nothing happens;
+//!   a note without unsaved edits takes the new text where it was being
+//!   read; a note with unsaved edits keeps them and shows the conflict bar
+//!   ("磁盘有新版本，你的未保存内容已保留。"), whose buttons load the disk's
+//!   version (after a confirmation), save the edits via Save As, or hide
+//!   the bar and keep editing. A note deleted on disk keeps its text in
+//!   its text in the tab. A note renamed or moved by another program is
+//!   followed to its new name (Electron leaves its tab on the old path).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use gpui::prelude::*;
+use gpui::{AnyElement, App, Context, Entity, EntityId, FocusHandle, KeyBinding, MouseButton, Task, Window, actions, div, px};
+use marklore_core::backlinks::{is_index_name, is_note_file, is_within, same_path, skipped_name};
+use marklore_core::i18n::{t, tf};
+
+use crate::editor::Editor;
+use crate::shell::Shell;
+use crate::watch::{Action, Batch, Inbox, TargetExpect, TargetRule, Watcher};
+
+actions!(
+    conflict_bar,
+    [
+        ConflictActivate,
+        ConflictNext,
+        ConflictPrev,
+        ConflictStepLeft,
+        ConflictStepRight,
+        ConflictEscape
+    ]
+);
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    let c = Some("ConflictButton");
+    cx.bind_keys([
+        KeyBinding::new("enter", ConflictActivate, c),
+        KeyBinding::new("space", ConflictActivate, c),
+        KeyBinding::new("tab", ConflictNext, c),
+        KeyBinding::new("shift-tab", ConflictPrev, c),
+        KeyBinding::new("right", ConflictStepRight, c),
+        KeyBinding::new("left", ConflictStepLeft, c),
+        KeyBinding::new("escape", ConflictEscape, c),
+    ]);
+}
+
+const FOCUS_CHECK_THROTTLE_MS: u64 = 1000;
+pub(crate) const FOCUS_CHECK_THROTTLE: std::time::Duration =
+    std::time::Duration::from_millis(FOCUS_CHECK_THROTTLE_MS);
+
+/// What the window keeps about the disk.
+#[derive(Default)]
+pub struct DiskState {
+    watcher: Option<Watcher>,
+    /// Open notes changed on disk while they had unsaved edits.
+    pub(crate) conflicts: HashMap<EntityId, Conflict>,
+    /// Open notes whose file is gone (reported once).
+    missing: HashSet<EntityId>,
+    _task: Option<Task<()>>,
+    /// Batches handled so far (scripts wait for them).
+    pub(crate) batches: u64,
+    /// Focus-triggered disk checks completed so far.
+    pub(crate) focus_checks: u64,
+    focus_check_in_flight: bool,
+    last_focus_check: Option<std::time::Instant>,
+    /// Whether the session is written as the window changes (never in scripted runs).
+    pub(crate) session_on: bool,
+    pub(crate) session_written: String,
+    /// The window is closing (a save question is open): the session is not
+    /// written again, so notes closed on the way out stay in it.
+    pub(crate) closing: bool,
+    pub(crate) _session_task: Option<Task<()>>,
+    /// Debounced session save after edits/dirty state changes.
+    pub(crate) session_debounce: Option<Task<()>>,
+    /// Open dirty tabs whose draft exceeded the 64 MB session cap.
+    pub(crate) draft_over_cap: HashSet<EntityId>,
+    /// Snapshot of the session captured when window close begins, updated as
+    /// individual dirty tabs are saved or discarded so resolved drafts do not
+    /// reappear on restart.
+    pub(crate) closing_session: Option<crate::session::Session>,
+    /// Unified quit confirmation / session-write-failure dialog (`session.rs`).
+    pub(crate) quit_prompt: Option<crate::session::QuitPrompt>,
+    conflict_focuses: std::cell::RefCell<Option<[FocusHandle; 3]>>,
+    /// Active off-UI `Ctrl+R` / conflict-load disk reads per tab editor.
+    manual_refresh_tasks: HashMap<EntityId, Task<()>>,
+    /// Completed manual disk refreshes (for scripts).
+    pub(crate) manual_refreshes: u64,
+}
+
+impl DiskState {
+    pub(crate) fn conflict_handles(&self, cx: &App) -> [FocusHandle; 3] {
+        let mut slot = self.conflict_focuses.borrow_mut();
+        slot.get_or_insert_with(|| {
+            [
+                cx.focus_handle().tab_stop(true).tab_index(0),
+                cx.focus_handle().tab_stop(true).tab_index(0),
+                cx.focus_handle().tab_stop(true).tab_index(0),
+            ]
+        })
+        .clone()
+    }
+    pub(crate) fn begin_focus_check(&mut self, now: std::time::Instant) -> bool {
+        if self.focus_check_in_flight {
+            return false;
+        }
+        if let Some(last) = self.last_focus_check
+            && now.saturating_duration_since(last) < FOCUS_CHECK_THROTTLE
+        {
+            return false;
+        }
+        self.focus_check_in_flight = true;
+        self.last_focus_check = Some(now);
+        true
+    }
+
+    pub(crate) fn end_focus_check(&mut self) {
+        self.focus_check_in_flight = false;
+    }
+}
+
+/// The disk's newer version of a note with unsaved edits.
+pub struct Conflict {
+    pub disk: String,
+    /// "继续编辑" hides the bar until the disk changes again.
+    pub hidden: bool,
+}
+
+/// What a batch of changes asks of the window.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    /// Folders the tree lists again (`relist_all`: every listed folder).
+    pub relist: BTreeSet<PathBuf>,
+    pub relist_all: bool,
+    /// Notes the backlinks index reads again (`index_rescan`: compare every note).
+    pub notes: Vec<PathBuf>,
+    pub index_rescan: bool,
+    /// Open notes (tab indexes) read again.
+    pub check: BTreeSet<usize>,
+    /// Open notes renamed or moved by another program: their new paths.
+    pub moved: Vec<(usize, PathBuf)>,
+    /// Non-hidden renames within the library roots, for repair suggestions.
+    pub renames: Vec<(PathBuf, PathBuf)>,
+    /// Folders whose own index changed, inside a library folder: their
+    /// heading is their name in the folder above, which lists again only if
+    /// that row changed (#T301).
+    pub headings: BTreeSet<PathBuf>,
+    /// Entries created, deleted or renamed (both names of a rename), in
+    /// hidden folders and outside the library too: the cached badges of
+    /// missing index entries that counted one of them, at any distance, are
+    /// checked again (#T330, #T335, #T349).
+    pub structural: Vec<PathBuf>,
+    /// Entries created, deleted or renamed in the library that may be
+    /// folders: a look off the UI thread finds whether one is a folder or
+    /// held indexed notes, and then the index compares every note (#T352).
+    pub unsure: Vec<PathBuf>,
+}
+
+/// Whether `p` lies in a hidden or software folder of `root`, or is such an
+/// entry (`.git`, `node_modules`, our own `.marklore-*.tmp` saves): those
+/// changes are not the library's.
+fn hidden(root: &Path, p: &Path) -> bool {
+    let depth = p.components().count().saturating_sub(root.components().count());
+    let parts: Vec<_> = p.components().collect();
+    parts[parts.len() - depth..].iter().any(|c| skipped_name(&c.as_os_str().to_string_lossy()))
+}
+
+/// Electron's rules for a batch (`library-watch.mjs`): a created, deleted or
+/// renamed entry lists its folder again, and so does an edited folder index
+/// (its order); notes are read again for the index, and something that may
+/// be a folder renamed or deleted makes the index look at every note: a
+/// name without an extension at once, any other after a look off the UI
+/// thread (`unsure`).
+pub fn plan(batch: &Batch, roots: &[PathBuf], tabs: &[PathBuf]) -> Plan {
+    let mut out = Plan::default();
+    if batch.rescan {
+        out.relist_all = true;
+        out.index_rescan = true;
+        out.check = (0..tabs.len()).collect();
+    }
+    for (f, t) in &batch.renames {
+        if roots.iter().any(|r| is_within(r, f) && !hidden(r, f))
+            && roots.iter().any(|r| is_within(r, t) && !hidden(r, t))
+        {
+            out.renames.push((f.clone(), t.clone()));
+        }
+    }
+    for c in &batch.changes {
+        let name = c.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if c.action != Action::Modified {
+            out.structural.push(c.path.clone());
+        }
+        if let Some(root) = roots.iter().find(|r| is_within(r, &c.path)) {
+            if !hidden(root, &c.path) {
+                if c.action != Action::Modified || is_index_name(&name) {
+                    if let Some(parent) = c.path.parent() {
+                        out.relist.insert(parent.to_path_buf());
+                        // A folder's index heading is its name in its parent's list.
+                        if is_index_name(&name) && parent.parent().is_some_and(|g| is_within(root, g)) {
+                            out.headings.insert(parent.to_path_buf());
+                        }
+                    }
+                }
+                if c.action != Action::Modified && !is_note_file(&name) && Path::new(&name).extension().is_none() {
+                    out.index_rescan = true;
+                } else {
+                    if c.action != Action::Modified && !out.unsure.contains(&c.path) {
+                        out.unsure.push(c.path.clone());
+                    }
+                    if is_note_file(&name) && !out.notes.contains(&c.path) {
+                        out.notes.push(c.path.clone());
+                    }
+                }
+            }
+        }
+        for (i, t) in tabs.iter().enumerate() {
+            // A folder deleted or renamed takes the notes in it along.
+            if same_path(t, &c.path) || (c.action != Action::Modified && is_within(&c.path, t)) {
+                out.check.insert(i);
+            }
+        }
+    }
+    for (i, t) in tabs.iter().enumerate() {
+        let mut p = t.clone();
+        for (f, to) in &batch.renames {
+            if same_path(&p, f) {
+                p = to.clone();
+            } else if is_within(f, &p) {
+                let depth = p.components().count() - f.components().count();
+                let parts: Vec<_> = p.components().collect();
+                p = parts[parts.len() - depth..].iter().fold(to.clone(), |acc, c| acc.join(c));
+            }
+        }
+        if p != *t {
+            out.moved.push((i, p));
+            out.check.insert(i);
+        }
+    }
+    out
+}
+
+/// Computes folder and note invalidations for open index views directly from
+/// watcher events, regardless of library roots or search exclusions.
+pub fn index_changes_for_batch(
+    batch: &Batch,
+    index_folders: &[PathBuf],
+) -> Vec<crate::backlinks::LibraryChange> {
+    if index_folders.is_empty() {
+        return Vec::new();
+    }
+    if batch.rescan {
+        return vec![crate::backlinks::LibraryChange::All];
+    }
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut notes: Vec<PathBuf> = Vec::new();
+    for c in &batch.changes {
+        if c.action != Action::Modified
+            && index_folders.iter().any(|f| is_within(&c.path, f))
+        {
+            return vec![crate::backlinks::LibraryChange::All];
+        }
+        if !index_folders
+            .iter()
+            .any(|f| is_within(f, &c.path) && !hidden(f, &c.path))
+        {
+            continue;
+        }
+        let name = c
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if c.action != Action::Modified || is_index_name(&name) {
+            if let Some(parent) = c.path.parent() {
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+        if is_note_file(&name) && !notes.contains(&c.path) {
+            notes.push(c.path.clone());
+        }
+    }
+    let mut out = Vec::new();
+    if !dirs.is_empty() {
+        out.push(crate::backlinks::LibraryChange::Folders(
+            dirs.into_iter().collect(),
+        ));
+    }
+    if !notes.is_empty() {
+        out.push(crate::backlinks::LibraryChange::Notes(notes));
+    }
+    out
+}
+
+/// A note's file as read again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Disk {
+    Text(String),
+    Missing,
+    Error(String),
+}
+
+pub fn read_disk(path: &Path) -> Disk {
+    match marklore_core::library::read_text_capped(path) {
+        Ok(t) => Disk::Text(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Disk::Missing,
+        Err(e) => Disk::Error(e.to_string()),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// The disk has what the note was opened or saved with.
+    Unchanged,
+    /// No unsaved edits: the disk's text replaces the note.
+    Reload,
+    /// Unsaved edits: they stay, and the conflict bar offers the disk's text.
+    Conflict,
+    /// The file is gone: the tab keeps the text.
+    Missing,
+    Unreadable(String),
+}
+
+/// Pure check for whether an editor has unsaved edits or an uncommitted inline
+/// editor / IME composition that external auto-reload must not overwrite.
+pub(crate) fn is_sync_dirty(
+    dirty: bool,
+    ime: bool,
+    prop_editing: bool,
+    math_pop: bool,
+    block_edit: bool,
+    source_ime: bool,
+    source_pending: bool,
+) -> bool {
+    dirty || ime || prop_editing || math_pop || block_edit || source_ime || source_pending
+}
+
+/// Non-blocking O(1) dirty check used by external disk sync (`apply_disk_inner`)
+/// so a big note's AST is never serialized on the UI thread and active inline
+/// editors are preserved as conflicts instead of being wiped.
+pub(crate) fn editor_dirty_for_sync(e: &Editor, cx: &App) -> bool {
+    is_sync_dirty(
+        e.dirty,
+        e.marked.is_some(),
+        e.prop_card.editing.is_some(),
+        e.math_pop.is_some(),
+        e.index_view.as_ref().is_some_and(|ix| ix.title_edit.is_some()),
+        e.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some()),
+        e.modes.source_pending,
+    )
+}
+
+/// Electron's `runCheckDisk`: `base` is the text the note was last read or
+/// saved with, `has_changes` whether it has unsaved edits.
+pub fn decide(disk: &Disk, base: &str, has_changes: bool) -> Decision {
+    match disk {
+        Disk::Missing => Decision::Missing,
+        Disk::Error(e) => Decision::Unreadable(e.clone()),
+        Disk::Text(t) if t == base => Decision::Unchanged,
+        Disk::Text(_) if has_changes => Decision::Conflict,
+        Disk::Text(_) => Decision::Reload,
+    }
+}
+
+/// Toast message shown for an explicit `Ctrl+R` or tab-menu refresh (`src/document-sync.js`).
+pub fn manual_refresh_toast(decision: &Decision, file_name: &str) -> Option<String> {
+    match decision {
+        Decision::Unchanged => Some(t("已是磁盘最新版本").into()),
+        Decision::Reload => Some(t("已从磁盘刷新").into()),
+        Decision::Conflict => None,
+        Decision::Missing => Some(tf!("保留当前内容：{file_name} 已不在磁盘上", file_name => file_name)),
+        Decision::Unreadable(e) => Some(tf!("保留当前内容：{e}", e => e)),
+    }
+}
+
+/// Toast message for a disk check (`src/document-sync.js:140-162`).
+/// Manual refreshes (`Ctrl+R` and tab menu `"刷新文件"`) show their toast even
+/// when the target tab is inactive; background checks toast only on the active tab.
+pub fn disk_refresh_toast(
+    decision: &Decision,
+    file_name: &str,
+    manual: bool,
+    active: bool,
+    first_missing: bool,
+) -> Option<String> {
+    if manual {
+        return manual_refresh_toast(decision, file_name);
+    }
+    if !active {
+        return None;
+    }
+    match decision {
+        Decision::Missing if first_missing => Some(tf!("保留当前内容：{file_name} 已不在磁盘上", file_name => file_name)),
+        Decision::Unreadable(e) => Some(tf!("保留当前内容：{e}", e => e)),
+        _ => None,
+    }
+}
+
+/// Computes the set of `(folder, recursive)` watcher entries for the library
+/// roots and any open tabs outside those roots (including loaded subfolders of
+/// standalone index views).
+pub fn desired_disk_watches(
+    roots: &[PathBuf],
+    tabs: &[(PathBuf, bool, Vec<PathBuf>)],
+) -> BTreeSet<(PathBuf, bool)> {
+    let mut want: BTreeSet<(PathBuf, bool)> = roots.iter().map(|r| (r.clone(), true)).collect();
+    for (path, is_index, subfolders) in tabs {
+        if !roots.iter().any(|r| is_within(r, path)) {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                want.insert((parent.to_path_buf(), false));
+            }
+        }
+        if *is_index {
+            for sub in subfolders {
+                if !sub.as_os_str().is_empty() && !roots.iter().any(|r| is_within(r, sub)) {
+                    want.insert((sub.clone(), false));
+                }
+            }
+        }
+    }
+    want
+}
+
+/// Folders listed in the tree outside the library are watched each alone,
+/// at most this many, so an edit to a listed subfolder's index reaches its
+/// badge (#T356).
+const MAX_OUTSIDE_WATCHES: usize = 32;
+
+fn watch_key(path: &Path) -> String {
+    marklore_core::backlinks::path_key(path).trim_end_matches('/').to_string()
+}
+
+/// Whether a target path key is covered by a watched folder in `watched`:
+/// recursive watches skip hidden/ignored segments and paths traversing a
+/// symlinked directory (`via_link`); non-recursive watches cover direct
+/// non-hidden children only (#T358, #T368).
+fn target_covered(watched: &[(String, bool)], key: &str, via_link: bool) -> bool {
+    watched.iter().any(|(w, recursive)| {
+        let Some(rest) = key.strip_prefix(w.as_str()).and_then(|r| r.strip_prefix('/')) else { return false };
+        if *recursive {
+            !via_link && !rest.split('/').any(skipped_name)
+        } else {
+            !rest.contains('/') && !skipped_name(rest)
+        }
+    })
+}
+
+/// Whether a library watch covers a directory listed by the tree, which does
+/// not follow links when listing directories.
+pub(crate) fn library_watch_coverage(roots: &[PathBuf]) -> impl Fn(&Path) -> bool {
+    let watched: Vec<_> = roots.iter().map(|root| (watch_key(root), true)).collect();
+    move |folder| {
+        let key = watch_key(folder);
+        watched.iter().any(|(root, _)| root == &key) || target_covered(&watched, &key, false)
+    }
+}
+
+/// The paths of `targets` that no folder of `want` reports, keyed by
+/// `(path, rule)` with each caller's newest observation generation per outcome
+/// so disagreeing or fresher checks are never overwritten (#T358, #T368).
+pub fn uncovered_targets<'a>(
+    want: &BTreeSet<(PathBuf, bool)>,
+    targets: impl Iterator<Item = (&'a Path, TargetRule, bool, u64, bool)>,
+) -> BTreeMap<(PathBuf, TargetRule), TargetExpect> {
+    let watched: Vec<(String, bool)> = want.iter().map(|(w, recursive)| (watch_key(w), *recursive)).collect();
+    let mut out: BTreeMap<(PathBuf, TargetRule), TargetExpect> = BTreeMap::new();
+    for (path, rule, exists, obs_gen, via_link) in targets {
+        let k = watch_key(path);
+        if !target_covered(&watched, &k, via_link) {
+            out.entry((path.to_path_buf(), rule)).or_default().observe(exists, obs_gen);
+        }
+    }
+    out
+}
+
+/// The folders a batch lists again outside the library, in the folder the
+/// tree shows for a note open there (`outside`): an entry's folder when it
+/// is created, deleted or renamed, or is that folder's index; and, for an
+/// index, the folder above, whose row shows its heading (#T356). Any change
+/// right in `outside` lists it again (a note's title is its row).
+fn outside_relist(outside: &Path, roots: &[PathBuf], changes: &[crate::watch::Change]) -> BTreeSet<PathBuf> {
+    let mut out = BTreeSet::new();
+    for c in changes {
+        if same_path(&c.path, outside)
+            || !is_within(outside, &c.path)
+            || hidden(outside, &c.path)
+            || roots.iter().any(|r| is_within(r, &c.path))
+        {
+            continue;
+        }
+        let Some(parent) = c.path.parent() else { continue };
+        let index = c.path.file_name().is_some_and(|n| is_index_name(&n.to_string_lossy()));
+        if same_path(parent, outside) || c.action != Action::Modified || index {
+            out.insert(parent.to_path_buf());
+        }
+        if index && let Some(above) = parent.parent().filter(|a| is_within(outside, a)) {
+            out.insert(above.to_path_buf());
+        }
+    }
+    out
+}
+
+/// A folder's row in the folder above, as the tree lists it now: an edit
+/// of the folder's index lists the folder above again only when this row
+/// changes (#T301), not each sibling for every index edit.
+struct ParentRow {
+    parent: PathBuf,
+    folder: PathBuf,
+    /// Whether the index above lists the folder: only then its row shows a
+    /// page count (#T320).
+    listed: bool,
+    label: String,
+    page_count: Option<usize>,
+    /// Its index badge while the folder is closed (None: it is open, and its
+    /// own listing shows the badge).
+    index: Option<Option<(String, usize)>>,
+}
+
+impl ParentRow {
+    fn shown(tree: &crate::tree::Tree, folder: &Path, relisted: &BTreeSet<PathBuf>) -> Option<Self> {
+        let parent = folder.parent()?;
+        if relisted.iter().any(|f| same_path(f, parent)) {
+            return None;
+        }
+        let (entries, ..) = tree.cached_folder_snapshot(parent)?;
+        let entry = entries.iter().find(|e| e.directory && same_path(&e.path, folder))?;
+        let index = tree
+            .cached_folder_snapshot(folder)
+            .is_none()
+            .then(|| tree.folder_index_info(folder).map(|(name, missing)| (name.to_string(), missing)));
+        Some(Self {
+            parent: parent.to_path_buf(),
+            folder: folder.to_path_buf(),
+            listed: tree.folder_listed_in(parent, folder),
+            label: entry.label.clone(),
+            page_count: entry.page_count,
+            index,
+        })
+    }
+
+    /// Reads the folder's index once (off the UI thread): whether its row
+    /// differs, compared as the listing above would show it.
+    fn changed(&self) -> bool {
+        let now = marklore_core::library::folder_row_meta(&self.folder, self.listed);
+        now.label != self.label
+            || now.page_count != self.page_count
+            || self.index.as_ref().is_some_and(|shown| *shown != now.index)
+    }
+}
+
+/// What a batch's structural changes ask of the cached badges of missing
+/// index entries (#T335): the folders to list again now, which were
+/// themselves renamed, replaced or deleted, and the badges to look at first,
+/// which list again only if one of their entries came or went. Folders
+/// listed again by the batch itself are left out.
+fn split_badge_work(
+    work: crate::tree::BadgeWork,
+    relisted: &BTreeSet<PathBuf>,
+) -> (Vec<PathBuf>, Vec<crate::tree::BadgeCheck>) {
+    let skip = |f: &Path| relisted.iter().any(|r| same_path(r, f));
+    let now = work.relist.into_iter().filter(|f| !skip(f)).collect();
+    let look = work.looks.into_iter().filter(|c| !skip(&c.folder)).collect();
+    (now, look)
+}
+
+/// Whether one of `paths` is a folder, or held notes the index knows (a
+/// folder deleted or renamed away): a look at each path and one pass over
+/// the index's notes, off the UI thread (#T352). The paths are looked at
+/// before the index is locked, so a slow disk never holds up its writers.
+fn folder_changed(paths: &[PathBuf], store: &std::sync::RwLock<marklore_index::store::Store>) -> bool {
+    if paths.iter().any(|p| p.is_dir()) {
+        return true;
+    }
+    let store = store.read().unwrap_or_else(|e| e.into_inner());
+    held_indexed_notes(paths, store.notes.values().map(|n| n.path.as_str()))
+}
+
+/// Whether one of `paths` held notes the index knows.
+fn held_indexed_notes<'a>(paths: &[PathBuf], notes: impl Iterator<Item = &'a str>) -> bool {
+    let keys: HashSet<String> =
+        paths.iter().map(|p| marklore_core::backlinks::path_key(p).trim_end_matches('/').to_string()).collect();
+    notes.into_iter().any(|note| {
+        let key = marklore_core::backlinks::path_key(Path::new(note));
+        // Strictly under one of the paths: an ancestor of the note.
+        let mut k = key.as_str();
+        while let Some(i) = k.rfind('/') {
+            k = &k[..i];
+            if keys.contains(k) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+impl Shell {
+    /// What listings and probes that landed ask for again (#T352).
+    /// The folders listed and the entries counted may have changed: what is
+    /// watched and polled follows them (#T356, #T358).
+    pub(crate) fn recheck_badges(&mut self, again: crate::tree::Rechecks, cx: &mut Context<Self>) {
+        self.follow_disk(cx);
+        if again.is_empty() {
+            return;
+        }
+        if !again.relist.is_empty()
+            && let Some(tree) = self.tree.as_mut()
+        {
+            tree.relist(Some(again.relist), cx);
+        }
+        self.refresh_parent_rows(Vec::new(), again.looks, cx);
+    }
+
+    /// Looks off the UI thread at entries a batch created, deleted or
+    /// renamed that may be folders: if one is, the index compares every
+    /// note, and what was cached for the notes in it is read again.
+    fn check_unsure(&mut self, unsure: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(lib) = self.library_index.clone() else { return };
+        let store = lib.read(cx).store();
+        let look = cx.background_executor().spawn(async move { folder_changed(&unsure, &store) });
+        cx.spawn(async move |this, cx| {
+            if !look.await {
+                return;
+            }
+            let _ = this.update(cx, |shell, cx| {
+                if let Some(lib) = shell.library_index.clone() {
+                    lib.update(cx, |l, cx| l.disk_changed(None, cx));
+                }
+                shell.note_peek().clone().update(cx, |pk, cx| pk.on_disk_changed(None, cx));
+                crate::breadcrumb::invalidate_breadcrumb_cache(None);
+                if let Some(ed) = shell.editor().cloned() {
+                    crate::breadcrumb::refresh_active_breadcrumb_if_stale(&ed, shell.roots(), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Lists again the folders above `rows` whose row an index edit changed,
+    /// and the folders of `badges` one of whose entries came or went.
+    fn refresh_parent_rows(&mut self, rows: Vec<ParentRow>, badges: Vec<crate::tree::BadgeCheck>, cx: &mut Context<Self>) {
+        if rows.is_empty() && badges.is_empty() {
+            return;
+        }
+        let read = cx.background_executor().spawn(async move {
+            let mut parents: Vec<PathBuf> = Vec::new();
+            for row in rows {
+                if !parents.iter().any(|p| same_path(p, &row.parent)) && row.changed() {
+                    parents.push(row.parent);
+                }
+            }
+            for check in badges {
+                if !parents.iter().any(|p| same_path(p, &check.folder)) && check.stale() {
+                    parents.push(check.folder);
+                }
+            }
+            parents
+        });
+        cx.spawn(async move |this, cx| {
+            let parents = read.await;
+            if parents.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |shell, cx| {
+                if let Some(tree) = shell.tree.as_mut() {
+                    tree.relist(Some(parents), cx);
+                }
+            });
+        })
+        .detach();
+    }
+    /// Starts following the library and the open notes' folders.
+    pub(crate) fn start_disk_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (watcher, inbox): (Watcher, Inbox) = Watcher::new();
+        self.disk.watcher = Some(watcher);
+        self.follow_disk(cx);
+        self.disk._task = Some(cx.spawn_in(window, async move |this, cx| {
+            while let Some(batch) = inbox.next().await {
+                if this.update_in(cx, |shell, window, cx| shell.on_disk_batch(batch, window, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn roots(&self) -> Vec<PathBuf> {
+        self.tree.iter().flat_map(|tree| tree.roots.paths()).map(Path::to_owned).collect()
+    }
+
+    /// The library recursively, and the folder of each note open outside it
+    /// plus any loaded subfolders of open standalone index views, and the
+    /// folders the tree lists outside the library (#T356). Link targets
+    /// that none of these report, which the tree's badges or an index
+    /// page's marks checked, are looked at one by one (#T358).
+    /// Applies structural changes to cached tree badges (relisting
+    /// `extra_folders` plus directly hit badges and probing dependent badges)
+    /// and open index views. Shared by `on_disk_batch` and poll-to-watch
+    /// handoff (#T335, #T368).
+    fn apply_structural_refresh(
+        &mut self,
+        structural: &[PathBuf],
+        extra_folders: BTreeSet<PathBuf>,
+        relist_all: bool,
+        parent_rows: Vec<ParentRow>,
+        ix_changes: &[crate::backlinks::LibraryChange],
+        cx: &mut Context<Self>,
+    ) {
+        let mut badge_looks = Vec::new();
+        if let Some(tree) = self.tree.as_mut() {
+            if relist_all {
+                tree.relist(None, cx);
+            } else {
+                // Before this batch's listings start: those under way now
+                // look at the change when they land.
+                let (now, look) = split_badge_work(tree.badge_work(structural), &extra_folders);
+                badge_looks = look;
+                let folders: Vec<PathBuf> = extra_folders.into_iter().chain(now).collect();
+                if !folders.is_empty() {
+                    tree.relist(Some(folders), cx);
+                }
+            }
+        }
+        self.refresh_parent_rows(parent_rows, badge_looks, cx);
+        if !ix_changes.is_empty() || !structural.is_empty() {
+            for tab in &self.tabs {
+                if !tab.untitled && let Some(ed) = tab.editor() && ed.read(cx).is_index_view() {
+                    let ch = ix_changes.to_vec();
+                    ed.update(cx, |e, cx| {
+                        if !ch.is_empty() {
+                            e.invalidate_index_from_changes(&ch, cx);
+                        }
+                        // A link to a folder elsewhere is checked where the change is.
+                        e.recheck_index_link_targets(structural, cx);
+                    });
+                }
+            }
+        }
+    }
+
+    pub(crate) fn follow_disk(&mut self, cx: &mut Context<Self>) {
+        if self.disk.watcher.is_none() {
+            return;
+        }
+        let roots = self.roots();
+        let tabs: Vec<(PathBuf, bool, Vec<PathBuf>)> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.untitled)
+            .filter_map(|t| {
+                let ed = t.editor()?.read(cx);
+                let watch_path = if ed.is_generated_index() {
+                    t.path.join("_")
+                } else {
+                    t.path.clone()
+                };
+                Some((
+                    watch_path,
+                    ed.is_index_view(),
+                    ed.loaded_index_subfolders(),
+                ))
+            })
+            .collect();
+        let mut want = desired_disk_watches(&roots, &tabs);
+        let index_targets: Vec<(PathBuf, TargetRule, bool, u64)> = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.editor())
+            .flat_map(|e| e.read(cx).index_link_targets())
+            .collect();
+        if let Some(tree) = &self.tree
+            && let Some(outside) = &tree.outside
+        {
+            let covered = library_watch_coverage(&roots);
+            if !covered(outside) {
+                want.insert((outside.clone(), false));
+            }
+            want.extend(
+                tree.outside_watched_folders(outside, MAX_OUTSIDE_WATCHES, covered)
+                    .into_iter()
+                    .map(|f| (f, false)),
+            );
+        }
+        let all_targets: Vec<(&Path, TargetRule, bool, u64, bool)> = index_targets
+            .iter()
+            .map(|(p, rule, was, obs_gen)| (p.as_path(), rule.clone(), *was, *obs_gen, false))
+            .chain(
+                self.tree
+                    .iter()
+                    .flat_map(|t| t.badge_targets())
+                    .map(|(p, was, via, obs_gen)| (p, TargetRule::Badge, was, obs_gen, via)),
+            )
+            .collect();
+        let polled = uncovered_targets(&want, all_targets.iter().map(|(p, r, w, g, v)| (*p, r.clone(), *w, *g, *v)));
+        let dropped = if let Some(w) = self.disk.watcher.as_mut() {
+            w.follow(&want);
+            w.poll_targets(polled)
+        } else {
+            Vec::new()
+        };
+        if dropped.is_empty() {
+            return;
+        }
+        // Targets moving from polling into a watched folder may have changed
+        // before the new directory watch took its baseline: recheck once (#T368).
+        let watched: Vec<(String, bool)> = want.iter().map(|(w, rec)| (watch_key(w), *rec)).collect();
+        let still_covered: HashSet<String> = all_targets
+            .iter()
+            .filter(|(p, _, _, _, via)| target_covered(&watched, &watch_key(p), *via))
+            .map(|(p, _, _, _, _)| watch_key(p))
+            .collect();
+        let handoff: Vec<PathBuf> = dropped.into_iter().filter(|p| still_covered.contains(&watch_key(p))).collect();
+        if !handoff.is_empty() {
+            self.apply_structural_refresh(&handoff, BTreeSet::new(), false, Vec::new(), &[], cx);
+        }
+    }
+
+    fn on_disk_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+        let roots = self.roots();
+        let paths: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                if t.editor().is_some() && !t.is_generated_folder(cx) {
+                    t.path.clone()
+                } else {
+                    PathBuf::new()
+                }
+            })
+            .collect();
+        let plan = plan(&batch, &roots, &paths);
+        let mut moved_pairs = Vec::new();
+        let mut root_changed = false;
+        for (ix, to) in &plan.moved {
+            let next_root = self.library_root_for(to).map(Path::to_owned);
+            let tab = &mut self.tabs[*ix];
+            if let Some(ed) = tab.editor().cloned() {
+                moved_pairs.push((tab.path.clone(), to.clone()));
+                tab.path = to.clone();
+                let to = to.clone();
+                ed.update(cx, |e, cx| {
+                    if e.library_root != next_root {
+                        root_changed = true;
+                    }
+                    e.set_file_path(to, cx);
+                });
+            }
+        }
+        if !moved_pairs.is_empty() {
+            self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(&moved_pairs, cx));
+            if root_changed {
+                self.sync_library_services(cx);
+            }
+            self.follow_active_tree(cx);
+            self.recent_moved(&moved_pairs);
+            self.follow_disk(cx);
+        }
+        let mut extra_folders = BTreeSet::new();
+        let mut parent_rows = Vec::new();
+        if !plan.relist_all && let Some(tree) = self.tree.as_ref() {
+            extra_folders = plan.relist.clone();
+            if let Some(outside) = &tree.outside {
+                extra_folders.extend(outside_relist(outside, &roots, &batch.changes));
+            }
+            parent_rows = plan
+                .headings
+                .iter()
+                .filter_map(|folder| ParentRow::shown(tree, folder, &extra_folders))
+                .collect();
+        }
+        let index_folders: Vec<PathBuf> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.untitled && t.editor().is_some_and(|e| e.read(cx).is_index_view()))
+            .filter_map(|t| {
+                if t.is_generated_folder(cx) {
+                    Some(t.path.clone())
+                } else {
+                    t.path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                }
+            })
+            .collect();
+        let ix_changes = index_changes_for_batch(&batch, &index_folders);
+        self.apply_structural_refresh(&plan.structural, extra_folders, plan.relist_all, parent_rows, &ix_changes, cx);
+        if let Some(lib) = self.library_index.clone() {
+            if !plan.renames.is_empty() {
+                let renames = plan.renames.clone();
+                self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(&renames, cx));
+                lib.update(cx, |l, _| l.record_renames(&renames));
+            }
+            if plan.index_rescan {
+                lib.update(cx, |l, cx| l.disk_changed(None, cx));
+            } else {
+                if !plan.notes.is_empty() {
+                    let notes = plan.notes.clone();
+                    lib.update(cx, |l, cx| l.disk_changed(Some(notes), cx));
+                }
+                if !plan.unsure.is_empty() {
+                    self.check_unsure(plan.unsure.clone(), cx);
+                }
+            }
+            if plan.relist_all {
+                lib.update(cx, |l, cx| l.on_folders_changed(None, cx));
+            } else if !plan.relist.is_empty() {
+                let dirs: Vec<PathBuf> = plan.relist.iter().cloned().collect();
+                lib.update(cx, |l, cx| l.on_folders_changed(Some(dirs), cx));
+            }
+        }
+        if plan.relist_all || plan.index_rescan {
+            self.note_peek().clone().update(cx, |pk, cx| pk.on_disk_changed(None, cx));
+        } else if !plan.notes.is_empty() || !plan.relist.is_empty() {
+            let mut changed: Vec<PathBuf> = plan.notes.clone();
+            changed.extend(plan.relist.iter().cloned());
+            self.note_peek().clone().update(cx, |pk, cx| pk.on_disk_changed(Some(&changed), cx));
+        }
+        let mut bc_changed = false;
+        if plan.relist_all || plan.index_rescan {
+            crate::breadcrumb::invalidate_breadcrumb_cache(None);
+            bc_changed = true;
+        } else if !plan.relist.is_empty() || !plan.notes.is_empty() || !moved_pairs.is_empty() {
+            let mut paths: Vec<PathBuf> = plan.relist.iter().cloned().collect();
+            paths.extend(plan.notes.iter().cloned());
+            for (from, to) in &moved_pairs {
+                paths.push(from.clone());
+                paths.push(to.clone());
+            }
+            crate::breadcrumb::invalidate_breadcrumb_cache(Some(&paths));
+            bc_changed = true;
+        }
+        if bc_changed && let Some(ed) = self.editor().cloned() {
+            crate::breadcrumb::refresh_active_breadcrumb_if_stale(&ed, roots.clone(), cx);
+        }
+        let check: Vec<(EntityId, PathBuf)> = plan
+            .check
+            .iter()
+            .filter_map(|&i| self.tabs.get(i))
+            .filter_map(|t| t.editor_id().map(|id| (id, t.path.clone())))
+            .collect();
+        let had_moves = !moved_pairs.is_empty();
+        if check.is_empty() && !had_moves {
+            self.disk.batches += 1;
+            return;
+        }
+        let ai_store = had_moves.then(|| self.ai_marks.store().clone());
+        let read = cx.background_executor().spawn(async move {
+            let ai_err = ai_store
+                .and_then(|s| crate::treedialogs::sync_ai_moves(&s, &moved_pairs, &roots));
+            let disks = check.into_iter().map(|(id, p)| (id, read_disk(&p))).collect::<Vec<_>>();
+            (ai_err, disks)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (ai_err, results) = read.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                for (id, disk) in results {
+                    shell.apply_disk(id, disk, window, cx);
+                }
+                if let Some(err) = ai_err {
+                    shell.show_toast(err, false, cx);
+                }
+                if had_moves {
+                    shell.refresh_ai_marks(window, cx);
+                }
+                shell.disk.batches += 1;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Checks external changes on disk for all open notes when the window gains
+    /// focus, throttled by `FOCUS_CHECK_THROTTLE` (`src/app.js:3577`).
+    pub(crate) fn check_disk_on_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.tree_ops_busy() {
+            return false;
+        }
+        let check: Vec<(EntityId, PathBuf)> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.untitled && !t.is_generated_folder(cx))
+            .filter_map(|t| t.editor_id().map(|id| (id, t.path.clone())))
+            .collect();
+        if check.is_empty() || !self.disk.begin_focus_check(std::time::Instant::now()) {
+            return false;
+        }
+        let read = cx.background_executor().spawn(async move {
+            check
+                .into_iter()
+                .map(|(id, p)| {
+                    let disk = read_disk(&p);
+                    (id, p, disk)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let results = read.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.disk.end_focus_check();
+                if shell.tree_ops_busy() {
+                    return;
+                }
+                for (id, path, disk) in results {
+                    if shell
+                        .index_of(id)
+                        .is_some_and(|ix| same_path(&shell.tabs[ix].path, &path))
+                    {
+                        shell.apply_disk(id, disk, window, cx);
+                    }
+                }
+                shell.disk.focus_checks += 1;
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// Checks external changes on disk for the active note right now (`Ctrl+R`).
+    pub(crate) fn refresh_active_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.active else { return };
+        self.refresh_tab_disk(ix, window, cx);
+    }
+
+    /// Checks external changes on disk for tab `ix` (`Ctrl+R` and tab menu `"刷新文件"`),
+    /// reading the file off the UI thread and keeping only the latest request per tab.
+    pub(crate) fn refresh_tab_disk(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else { return };
+        if tab.untitled {
+            return;
+        }
+        if let Some(ed) = tab.editor().cloned()
+            && ed.read(cx).is_generated_index()
+        {
+            ed.update(cx, |e, cx| e.reload_generated_folder(cx));
+            self.show_toast(t("已重新读取目录"), false, cx);
+            return;
+        }
+        let Some(id) = tab.editor_id() else { return };
+        let path = tab.path.clone();
+        let read = cx.background_executor().spawn(async move { read_disk(&path) });
+        let expected_path = tab.path.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let disk = read.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.disk.manual_refresh_tasks.remove(&id);
+                if shell
+                    .index_of(id)
+                    .is_some_and(|cur| same_path(&shell.tabs[cur].path, &expected_path))
+                {
+                    shell.disk.manual_refreshes += 1;
+                    shell.apply_disk_inner(id, disk, true, window, cx);
+                }
+            });
+        });
+        self.disk.manual_refresh_tasks.insert(id, task);
+    }
+
+    fn apply_disk(&mut self, id: EntityId, disk: Disk, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_disk_inner(id, disk, false, window, cx);
+    }
+
+    fn apply_disk_inner(&mut self, id: EntityId, disk: Disk, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.index_of(id) else { return };
+        let Some(ed) = self.tabs[ix].editor().cloned() else { return };
+        let active = self.active == Some(ix);
+        let (base, changed) = {
+            let e = ed.read(cx);
+            (e.saved_text().clone(), editor_dirty_for_sync(e, cx))
+        };
+        if !matches!(disk, Disk::Missing) {
+            self.disk.missing.remove(&id);
+        }
+        let decision = decide(&disk, &base, changed);
+        let name = self.tabs[ix].path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let first_missing = matches!(decision, Decision::Missing) && !manual && self.disk.missing.insert(id);
+        let toast = disk_refresh_toast(&decision, &name, manual, active, first_missing);
+        match decision {
+            Decision::Unchanged => {
+                self.disk.conflicts.remove(&id);
+            }
+            Decision::Reload => {
+                let Disk::Text(text) = disk else { return };
+                reload_keeping_place(&ed, text, window, cx);
+                self.disk.conflicts.remove(&id);
+                if active {
+                    // The outline follows the note's new headings.
+                    let items = ed.read(cx).outline_items.clone();
+                    self.outline_view.update(cx, |ov, cx| ov.set_items(items, false, cx));
+                }
+            }
+            Decision::Conflict => {
+                let Disk::Text(text) = disk else { return };
+                let same = self.disk.conflicts.get(&id).is_some_and(|c| c.disk == text);
+                if manual || !same {
+                    self.disk.conflicts.insert(id, Conflict { disk: text, hidden: false });
+                }
+            }
+            Decision::Missing | Decision::Unreadable(_) => {}
+        }
+        if let Some(msg) = toast {
+            self.show_toast(msg, false, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn active_conflict(&self) -> Option<(EntityId, &Conflict)> {
+        let ed = self.editor()?;
+        let id = ed.entity_id();
+        self.disk.conflicts.get(&id).map(|c| (id, c))
+    }
+
+    /// "加载磁盘版本": after a confirmation (it drops the unsaved edits).
+    pub(crate) fn conflict_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self.editor().cloned() else { return };
+        let id = ed.entity_id();
+        if !self.disk.conflicts.contains_key(&id) {
+            return;
+        }
+        let weak = cx.weak_entity();
+        let weak_ed = ed.downgrade();
+        let cancel_ed = ed.downgrade();
+        let dlg = crate::dialog::ModalDialog {
+            title: t("加载磁盘版本？").into(),
+            message: t("放弃当前未保存修改，加载磁盘版本？建议先另存副本。").into(),
+            buttons: vec![
+                crate::dialog::DialogButton {
+                    id: "conflict-cancel".into(),
+                    label: t("取消").into(),
+                    tone: crate::dialog::ButtonTone::Secondary,
+                    on_press: std::rc::Rc::new(move |window, cx| {
+                        let _ = cancel_ed.update(cx, |e, cx| e.close_dialog(window, cx));
+                    }),
+                },
+                crate::dialog::DialogButton {
+                    id: "conflict-load".into(),
+                    label: t("加载磁盘版本").into(),
+                    tone: crate::dialog::ButtonTone::Danger,
+                    on_press: std::rc::Rc::new(move |window, cx| {
+                        let _ = weak_ed.update(cx, |e, cx| e.close_dialog(window, cx));
+                        let _ = weak.update(cx, |shell, cx| shell.load_conflict(id, window, cx));
+                    }),
+                },
+            ],
+            default_ix: 0,
+            cancel_ix: 0,
+        };
+        ed.update(cx, |e, cx| e.open_dialog(dlg, window, cx));
+    }
+
+    fn load_conflict(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.index_of(id) else { return };
+        let path = self.tabs[ix].path.clone();
+        let Some(c) = self.disk.conflicts.remove(&id) else { return };
+        // Read off the UI thread; if gone or unreadable, fall back to the
+        // cached conflict copy (`c.disk`) as Electron does.
+        let expected_path = path.clone();
+        let read = cx.background_executor().spawn(async move { read_disk(&path) });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let disk = read.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.disk.manual_refresh_tasks.remove(&id);
+                let Some(ix) = shell.index_of(id) else { return };
+                if !same_path(&shell.tabs[ix].path, &expected_path) {
+                    return;
+                }
+                let Some(ed) = shell.tabs[ix].editor().cloned() else { return };
+                let text = match disk {
+                    Disk::Text(fresh) => fresh,
+                    _ => c.disk,
+                };
+                reload_keeping_place(&ed, text, window, cx);
+                shell.restore_focus(window, cx);
+                cx.notify();
+            });
+        });
+        self.disk.manual_refresh_tasks.insert(id, task);
+    }
+
+    /// "另存我的副本": opens Save As prefilled with the note's folder and name,
+    /// as Electron's `save(true, doc)` (`src/document-sync.js:187-189`).
+    pub(crate) fn conflict_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_l3_modal(cx) || self.tree_dialog.is_some() {
+            return;
+        }
+        let Some(ix) = self.active else { return };
+        let Some(ed) = self.tabs[ix].editor() else { return };
+        if !self.disk.conflicts.contains_key(&ed.entity_id()) {
+            return;
+        }
+        self.save_as_dialog(ix, None, window, cx);
+    }
+
+    /// "继续编辑": the bar goes until the disk changes again.
+    pub(crate) fn conflict_keep(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self.editor() else { return };
+        if let Some(c) = self.disk.conflicts.get_mut(&ed.entity_id()) {
+            c.hidden = true;
+            self.show_toast(t("保留编辑；原文件仍有冲突，保存时会再次检查。"), false, cx);
+            self.restore_focus(window, cx);
+        }
+    }
+
+    /// The conflict bar above the active note (Electron's `#conflict`), drawn
+    /// as docked chrome: a `panel` strip with a `line` under it, the message
+    /// and three buttons.
+    pub(crate) fn conflict_bar(&self, insets: crate::shell_style::ChromeInsets, cx: &Context<Self>) -> Option<AnyElement> {
+        use crate::shell_style::{layout, radius, space, typography};
+        let (_, c) = self.active_conflict()?;
+        if c.hidden {
+            return None;
+        }
+        let p = crate::theme::palette();
+        let sm = typography::CHROME_SM;
+        let md = typography::CHROME_MD;
+        let left_clear = insets.left_toggle_clear.max(space::S3);
+        let right_clear = insets.right_toggle_clear.max(space::S3);
+        let handles = self.disk.conflict_handles(cx);
+        let button = |idx: usize, id: &'static str, label: &'static str, primary: bool, f: fn(&mut Shell, &mut Window, &mut Context<Shell>)| {
+            let (bg, border, hover) = if primary { (p.paper, p.line, p.hover) } else { (gpui::transparent_black(), gpui::transparent_black(), p.hover) };
+            let handle = handles[idx].clone();
+            let prev_handle = handles[(idx + 2) % 3].clone();
+            let next_handle = handles[(idx + 1) % 3].clone();
+            div()
+                .id(gpui::SharedString::from(format!("kb-{id}")))
+                .flex_none()
+                .key_context("ConflictButton")
+                .track_focus(&handle)
+                .p(px(space::INSET_HAIR + crate::shell_style::focus::RING_W))
+                .rounded(px(radius::SM + crate::shell_style::focus::OUTSET))
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .focus_visible(move |s| s.border_color(p.accent))
+                .on_action(cx.listener(move |s, _: &ConflictActivate, w, cx| {
+                    cx.stop_propagation();
+                    f(s, w, cx);
+                }))
+                .on_action(cx.listener(|_, _: &ConflictNext, w, cx| {
+                    cx.stop_propagation();
+                    w.focus_next(cx);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|_, _: &ConflictPrev, w, cx| {
+                    cx.stop_propagation();
+                    w.focus_prev(cx);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(move |_, _: &ConflictStepRight, w, cx| {
+                    cx.stop_propagation();
+                    w.focus(&next_handle, cx);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(move |_, _: &ConflictStepLeft, w, cx| {
+                    cx.stop_propagation();
+                    w.focus(&prev_handle, cx);
+                    cx.notify();
+                }))
+                .on_action(cx.listener(|s, _: &ConflictEscape, w, cx| {
+                    cx.stop_propagation();
+                    s.restore_focus(w, cx);
+                }))
+                .child(
+                    div()
+                        .id(id)
+                        .h(px(layout::ROW_H))
+                        .px(px(space::S3))
+                        .rounded(px(radius::SM))
+                        .bg(bg)
+                        .border_1()
+                        .border_color(border)
+                        .text_size(px(sm.size))
+                        .line_height(px(sm.line_height))
+                        .text_color(if primary { p.ink } else { p.muted })
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover).text_color(p.ink))
+                        .active(move |s| s.bg(p.pressed))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |s, _, w, cx| {
+                            cx.stop_propagation();
+                            f(s, w, cx);
+                        }))
+                        .child(label),
+                )
+        };
+        Some(
+            div()
+                .id("conflict-bar")
+                .relative()
+                .font(crate::shell_style::ui_font(cx))
+                .when(cfg!(feature = "shot"), |d| {
+                    #[cfg(feature = "shot")]
+                    {
+                        d.child(crate::chromefont::probe("conflict-bar"))
+                    }
+                    #[cfg(not(feature = "shot"))]
+                    d
+                })
+                .flex_none()
+                .w_full()
+                .min_h(px(layout::TOPBAR_H))
+                .pl(px(left_clear))
+                .pr(px(right_clear))
+                .py(px(space::S1))
+                .gap(px(space::S2))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .bg(p.panel)
+                .border_b_1()
+                .border_color(p.line)
+                .child(crate::icons::icon(crate::icons::Icon::Refresh, crate::icons::STANDARD_GLYPH, p.danger).flex_none())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(space::S6 * 8.0))
+                        .text_size(px(md.size))
+                        .line_height(px(md.line_height))
+                        .text_color(p.ink)
+                        .child(t("磁盘有新版本，你的未保存内容已保留。")),
+                )
+                .child(button(0, "conflict-load", t("加载磁盘版本"), true, Shell::conflict_load))
+                .child(button(1, "conflict-copy", t("另存我的副本"), true, Shell::conflict_copy))
+                .child(button(2, "conflict-keep", t("继续编辑"), false, Shell::conflict_keep))
+                .into_any_element(),
+        )
+    }
+}
+
+/// Applies the already-read disk text into a note without re-reading the file
+/// on the UI thread, preserving the reading position (`Electron's loadFromDisk`).
+fn reload_keeping_place(ed: &Entity<Editor>, text: String, window: &mut Window, cx: &mut Context<Shell>) {
+    ed.update(cx, |e, cx| {
+        let anchor = e.nav_anchor(None);
+        let source_top = e.modes.source.as_ref().map(|s| s.read(cx).top_offset());
+        e.undo.clear();
+        if let Some(src) = e.modes.source.clone() {
+            src.update(cx, |s, cx| s.set_text(text.clone(), cx));
+        }
+        e.apply_document_text(text, false, cx);
+        if !e.is_index_view() {
+            let block_counts: HashMap<usize, usize> = e
+                .backlinks
+                .targets
+                .iter()
+                .map(|t| (t.block_ix, t.own_count))
+                .collect();
+            let mode = crate::settings::current().outline_anchors.to_core();
+            e.outline_items = std::rc::Rc::new(marklore_core::outline::extract_outline_with_anchors(
+                &e.doc,
+                mode,
+                &block_counts,
+            ));
+            e.outline_dirty = true;
+        }
+        match (source_top, e.modes.source.clone()) {
+            (Some(top), Some(src)) => src.update(cx, |s, cx| {
+                s.show_offset(top);
+                cx.notify();
+            }),
+            _ => e.restore_nav_anchor_preserving_folds(&anchor, window, cx),
+        }
+    });
+}
+
+/// Script steps (`script.rs`): `disk-state`, `conflict load|copy|keep`, `shell-toast`, `focus-check-disk`.
+#[cfg(feature = "shot")]
+pub(crate) fn try_step(
+    handle: &crate::script::ActiveWindow,
+    cmd: &str,
+    arg: &str,
+    cx: &mut gpui::App,
+) -> Option<Result<String, String>> {
+    match cmd {
+        "disk-state" | "conflict" | "conflict-focus" | "shell-toast" | "focus-check-disk" => {
+            Some(script_step(&handle.0, cmd, arg, cx))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(feature = "shot")]
+fn script_step(shell: &gpui::WindowHandle<Shell>, cmd: &str, arg: &str, cx: &mut gpui::App) -> Result<String, String> {
+    match cmd {
+        "disk-state" => shell
+            .read(cx)
+            .map(|s| {
+                let Some(ix) = s.active else { return "no active note".to_string() };
+                let tab = &s.tabs[ix];
+                let Some(ed) = tab.editor() else {
+                    return format!("tabs={} active=start", s.tabs.len());
+                };
+                let e = ed.read(cx);
+                let ed_id = ed.entity_id();
+                let conflict = match s.disk.conflicts.get(&ed_id) {
+                    Some(c) if c.hidden => "hidden",
+                    Some(_) => "shown",
+                    None => "none",
+                };
+                let text = e.file_text();
+                let head: String = text.chars().take(60).collect::<String>().replace('\n', "⏎");
+                let watched = s.disk.watcher.as_ref().map(|w| w.watched().len()).unwrap_or(0);
+                format!(
+                    "tabs={} active={:?} dirty={} conflict={conflict} missing={} batches={} refreshes={} watched={watched} text={head:?}",
+                    s.tabs.len(),
+                    tab.path.file_name().unwrap_or_default(),
+                    editor_dirty_for_sync(e, cx),
+                    s.disk.missing.contains(&ed_id),
+                    s.disk.batches,
+                    s.disk.manual_refreshes,
+                )
+            })
+            .map_err(|e| e.to_string()),
+        "conflict" => shell
+            .update(cx, |s, window, cx| match arg.trim() {
+                "load" => Ok(s.conflict_load(window, cx)),
+                "copy" => Ok(s.conflict_copy(window, cx)),
+                "keep" => Ok(s.conflict_keep(window, cx)),
+                other => Err(format!("expected load, copy or keep, got {other:?}")),
+            })
+            .map_err(|e| e.to_string())?
+            .map(|()| String::new()),
+        "conflict-focus" => shell
+            .update(cx, |s, window, cx| {
+                if s.active_conflict().is_none_or(|(_, c)| c.hidden) {
+                    return Ok("hidden".to_string());
+                }
+                let handles = s.disk.conflict_handles(cx);
+                let arg = arg.trim().to_ascii_lowercase();
+                if !arg.is_empty() && arg != "state" {
+                    let ix = match arg.as_str() {
+                        "load" | "0" => 0,
+                        "copy" | "1" => 1,
+                        "keep" | "2" => 2,
+                        _ => return Err(format!("expected load, copy, keep or state, got {arg:?}")),
+                    };
+                    window.focus(&handles[ix], cx);
+                    cx.notify();
+                }
+                let cur = handles
+                    .iter()
+                    .position(|h| h.is_focused(window))
+                    .map(|i| ["load", "copy", "keep"][i])
+                    .unwrap_or("none");
+                Ok(format!("focus={cur} kb={}", window.last_input_was_keyboard()))
+            })
+            .map_err(|e| e.to_string())?,
+        "shell-toast" => shell
+            .read(cx)
+            .map(|s| s.toast.as_ref().map(|t| t.message.clone()).unwrap_or_else(|| "none".into()))
+            .map_err(|e| e.to_string()),
+        "focus-check-disk" => shell
+            .update(cx, |s, window, cx| {
+                let started = s.check_disk_on_focus(window, cx);
+                format!(
+                    "{} focus_checks={}",
+                    if started { "started" } else { "throttled" },
+                    s.disk.focus_checks
+                )
+            })
+            .map_err(|e| e.to_string()),
+        _ => Err(format!("unknown step {cmd:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::watch::Change;
+
+    fn ch(p: &str, action: Action) -> Change {
+        Change { path: PathBuf::from(p), action }
+    }
+
+    fn batch(changes: Vec<Change>) -> Batch {
+        let mut pending = None;
+        let (changes, renames) = crate::watch::pair_watcher_renames(changes, &mut pending);
+        Batch { changes, renames, rescan: false }
+    }
+
+    #[test]
+    fn decide_follows_electron_check_disk() {
+        let t = |s: &str| Disk::Text(s.into());
+        assert_eq!(decide(&t("a"), "a", false), Decision::Unchanged);
+        assert_eq!(decide(&t("a"), "a", true), Decision::Unchanged);
+        assert_eq!(decide(&t("b"), "a", false), Decision::Reload);
+        assert_eq!(decide(&t("b"), "a", true), Decision::Conflict);
+        assert_eq!(decide(&Disk::Missing, "a", true), Decision::Missing);
+        assert_eq!(decide(&Disk::Missing, "a", false), Decision::Missing);
+        assert_eq!(decide(&Disk::Error("x".into()), "a", false), Decision::Unreadable("x".into()));
+    }
+
+    #[test]
+    fn a_saved_note_lists_its_folder_and_is_read_again() {
+        let roots = vec![PathBuf::from("/lib")];
+        let tabs = vec![PathBuf::from("/lib/a.md"), PathBuf::from("/lib/sub/b.md")];
+        // Another program's save: a temporary file renamed over the note.
+        let p = plan(
+            &batch(vec![
+                ch("/lib/.tmp123", Action::Added),
+                ch("/lib/.tmp123", Action::Modified),
+                ch("/lib/a.md", Action::Removed),
+                ch("/lib/.tmp123", Action::RenamedFrom),
+                ch("/lib/a.md", Action::RenamedTo),
+            ]),
+            &roots,
+            &tabs,
+        );
+        assert_eq!(p.relist, BTreeSet::from([PathBuf::from("/lib")]));
+        assert_eq!(p.notes, vec![PathBuf::from("/lib/a.md")]);
+        assert_eq!(p.check, BTreeSet::from([0]));
+        assert!(p.moved.is_empty() && !p.index_rescan && !p.relist_all);
+        // An edit in place leaves the tree alone.
+        let p = plan(&batch(vec![ch("/lib/sub/b.md", Action::Modified)]), &roots, &tabs);
+        assert!(p.relist.is_empty());
+        assert_eq!(p.check, BTreeSet::from([1]));
+    }
+
+    #[test]
+    fn an_index_edit_lists_the_folder_above_again_only_when_its_row_changed() {
+        let dir = std::env::temp_dir().join(format!("marklore-extsync-parent-row-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.md"), "# A\n").unwrap();
+        std::fs::write(sub.join("_目录.md"), "# Part One\n\n- [A](a.md)\n").unwrap();
+        let listed_row = |listed, label: &str, page_count, index| ParentRow {
+            parent: dir.clone(),
+            folder: sub.clone(),
+            listed,
+            label: label.into(),
+            page_count,
+            index,
+        };
+        let row = |label: &str, page_count, index| listed_row(true, label, page_count, index);
+        let badge = Some(Some(("_目录.md".to_string(), 0)));
+        // A folder the index above leaves out shows no count: an edit that
+        // keeps its heading and badge leaves the folder above alone (#T320).
+        assert!(!listed_row(false, "Part One", None, badge.clone()).changed());
+        assert!(listed_row(false, "Part One", Some(1), badge.clone()).changed());
+        assert!(listed_row(false, "Old Name", None, None).changed());
+        // The edit kept the heading, count and badge: siblings stay as listed.
+        assert!(!row("Part One", Some(1), badge.clone()).changed());
+        // An open folder's badge comes from its own listing.
+        assert!(!row("Part One", Some(1), None).changed());
+        assert!(row("Old Name", Some(1), badge.clone()).changed());
+        assert!(row("Part One", Some(2), badge.clone()).changed());
+        // A new missing entry changes the closed folder's badge.
+        std::fs::write(sub.join("_目录.md"), "# Part One\n\n- [A](a.md)\n- [Gone](gone.md)\n").unwrap();
+        assert!(row("Part One", Some(2), badge).changed());
+        // No heading any more: the disk name.
+        std::fs::write(sub.join("_目录.md"), "- [A](a.md)\n").unwrap();
+        assert!(!row("sub", Some(1), None).changed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structural_changes_ask_for_badge_checks_wherever_they_are() {
+        // Created, deleted and renamed entries (both names) are checked
+        // against the cached badges; an edit in place is not (#T335). An
+        // atomic save names the index it replaced: the badges that counted
+        // it look at it, and read no index (#T338). Hidden folders and
+        // folders outside the library count too: an index may link there
+        // (review folders5 #6, #T349).
+        let roots = vec![PathBuf::from("/lib")];
+        let p = plan(
+            &batch(vec![
+                ch("/lib/P/sub/x.md", Action::Added),
+                ch("/lib/P/old", Action::RenamedFrom),
+                ch("/lib/P/new", Action::RenamedTo),
+                ch("/lib/P/sub/b.md", Action::Modified),
+                ch("/lib/P/sub/.marklore-1.tmp", Action::RenamedFrom),
+                ch("/lib/P/sub/SUMMARY.md", Action::RenamedTo),
+                ch("/lib/.drafts/x.md", Action::Added),
+                ch("/else/y.md", Action::Removed),
+            ]),
+            &roots,
+            &[],
+        );
+        let want: Vec<PathBuf> = [
+            "/lib/P/sub/x.md",
+            "/lib/P/old",
+            "/lib/P/new",
+            "/lib/P/sub/.marklore-1.tmp",
+            "/lib/P/sub/SUMMARY.md",
+            "/lib/.drafts/x.md",
+            "/else/y.md",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        assert_eq!(p.structural, want);
+        // Neither the hidden nor the outside entry is the library's.
+        assert!(!p.relist.contains(&PathBuf::from("/lib/.drafts")) && !p.notes.contains(&PathBuf::from("/else/y.md")));
+        let p = plan(&batch(vec![ch("/lib/P/sub/SUMMARY.md", Action::Modified)]), &roots, &[]);
+        assert!(p.structural.is_empty() && p.headings.contains(&PathBuf::from("/lib/P/sub")));
+        // A badge whose folder this batch lists anyway is left alone; a
+        // folder itself renamed lists again now; the rest are looked at first.
+        let check = |f: &str| crate::tree::BadgeCheck::for_test(PathBuf::from(f));
+        let relisted = BTreeSet::from([PathBuf::from("/lib/P/sub")]);
+        let work = crate::tree::BadgeWork {
+            relist: vec![PathBuf::from("/lib/P/sub"), PathBuf::from("/lib/Q")],
+            looks: vec![check("/lib/P/sub"), check("/lib/P")],
+        };
+        let (now, look) = split_badge_work(work, &relisted);
+        assert_eq!(now, vec![PathBuf::from("/lib/Q")]);
+        assert_eq!(look.iter().map(|c| c.folder.clone()).collect::<Vec<_>>(), vec![PathBuf::from("/lib/P")]);
+    }
+
+    #[test]
+    fn hidden_folders_and_other_files_are_not_the_librarys() {
+        let roots = vec![PathBuf::from("/lib")];
+        let p = plan(
+            &batch(vec![ch("/lib/.git/index", Action::Modified), ch("/lib/node_modules/x/y.md", Action::Added)]),
+            &roots,
+            &[],
+        );
+        // Only the cached badges look at it.
+        assert_eq!(p, Plan { structural: vec![PathBuf::from("/lib/node_modules/x/y.md")], ..Plan::default() });
+        // An index file's edit is its folder's order, and its heading is the
+        // folder's name in the folder above; the root's own index stays inside.
+        // The folder above lists again only if that row changes (#T301).
+        let p = plan(&batch(vec![ch("/lib/sub/_目录.md", Action::Modified)]), &roots, &[]);
+        assert_eq!(p.relist, BTreeSet::from([PathBuf::from("/lib/sub")]));
+        assert_eq!(p.headings, BTreeSet::from([PathBuf::from("/lib/sub")]));
+        let p = plan(&batch(vec![ch("/lib/_目录.md", Action::Modified)]), &roots, &[]);
+        assert_eq!(p.relist, BTreeSet::from([PathBuf::from("/lib")]));
+        assert!(p.headings.is_empty());
+        // An image added: its folder only.
+        let p = plan(&batch(vec![ch("/lib/pic.png", Action::Added)]), &roots, &[]);
+        assert!(p.notes.is_empty() && !p.index_rescan && p.relist.len() == 1);
+        // Outside the library: only open notes count.
+        let p = plan(&batch(vec![ch("/else/n.md", Action::Modified)]), &roots, &[PathBuf::from("/else/n.md")]);
+        assert!(p.relist.is_empty() && p.notes.is_empty());
+        assert_eq!(p.check, BTreeSet::from([0]));
+    }
+
+    #[test]
+    fn renames_by_other_programs_move_open_notes() {
+        let roots = vec![PathBuf::from("/lib")];
+        let tabs = vec![PathBuf::from("/lib/a.md"), PathBuf::from("/lib/d/c.md"), PathBuf::from("/lib/z.md")];
+        let p = plan(
+            &batch(vec![
+                ch("/lib/a.md", Action::RenamedFrom),
+                ch("/lib/b.md", Action::RenamedTo),
+                ch("/lib/d", Action::RenamedFrom),
+                ch("/lib/e", Action::RenamedTo),
+                ch("/lib/z.md", Action::Removed),
+            ]),
+            &roots,
+            &tabs,
+        );
+        assert_eq!(p.moved, vec![(0, PathBuf::from("/lib/b.md")), (1, PathBuf::from("/lib/e/c.md"))]);
+        assert_eq!(p.check, BTreeSet::from([0, 1, 2]));
+        // The folder renamed: every note's place is looked at again.
+        assert!(p.index_rescan);
+        assert_eq!(p.notes, vec![PathBuf::from("/lib/a.md"), PathBuf::from("/lib/b.md"), PathBuf::from("/lib/z.md")]);
+    }
+
+    #[test]
+    fn a_lost_batch_looks_at_everything() {
+        let p = plan(&Batch { changes: vec![], renames: vec![], rescan: true }, &[PathBuf::from("/lib")], &[PathBuf::from("/x.md"), PathBuf::from("/y.md")]);
+        assert!(p.relist_all && p.index_rescan);
+        assert_eq!(p.check, BTreeSet::from([0, 1]));
+    }
+
+    struct OwnedTempDir(PathBuf);
+
+    impl OwnedTempDir {
+        fn create_in(parent: &Path, prefix: &str, start_seq: &std::sync::atomic::AtomicU64) -> Self {
+            let pid = std::process::id();
+            loop {
+                let seq = start_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let dir = parent.join(format!("{prefix}-{pid}-{seq}"));
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => return Self(dir),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create temp dir failed: {e}"),
+                }
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for OwnedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn owned_temp_dir_skips_preexisting_directory_without_deleting_it() {
+        static PARENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let parent = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-owned-parent", &PARENT_SEQ);
+        let occupied = parent.path().join(format!("slot-{}-0", std::process::id()));
+        std::fs::create_dir(&occupied).unwrap();
+        let sentinel = occupied.join("keep.txt");
+        std::fs::write(&sentinel, "keep").unwrap();
+
+        let child_seq = std::sync::atomic::AtomicU64::new(0);
+        let owned = OwnedTempDir::create_in(parent.path(), "slot", &child_seq);
+        assert_ne!(owned.path(), occupied);
+        assert!(owned.path().is_dir());
+        let owned_path = owned.path().to_path_buf();
+        drop(owned);
+
+        assert!(!owned_path.exists());
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep");
+    }
+
+    #[test]
+    fn manual_refresh_toast_matches_electron_messages() {
+        assert_eq!(manual_refresh_toast(&Decision::Unchanged, "a.md").as_deref(), Some("已是磁盘最新版本"));
+        assert_eq!(manual_refresh_toast(&Decision::Reload, "a.md").as_deref(), Some("已从磁盘刷新"));
+        assert_eq!(manual_refresh_toast(&Decision::Conflict, "a.md"), None);
+        assert_eq!(
+            manual_refresh_toast(&Decision::Missing, "a.md").as_deref(),
+            Some("保留当前内容：a.md 已不在磁盘上")
+        );
+        assert_eq!(
+            manual_refresh_toast(&Decision::Unreadable("io".into()), "a.md").as_deref(),
+            Some("保留当前内容：io")
+        );
+    }
+
+    #[test]
+    fn index_changes_for_batch_covers_standalone_and_excluded_paths() {
+        use crate::backlinks::LibraryChange;
+        let standalone = PathBuf::from("/standalone");
+        let excluded_root = PathBuf::from("/lib");
+        let open_folders = vec![standalone.clone(), excluded_root.clone()];
+
+        // Creating a sibling in a standalone folder outside library roots still emits folder + note invalidations.
+        let b1 = batch(vec![ch("/standalone/New.md", Action::Added)]);
+        assert_eq!(
+            index_changes_for_batch(&b1, &open_folders),
+            vec![
+                LibraryChange::Folders(vec![standalone.clone()]),
+                LibraryChange::Notes(vec![PathBuf::from("/standalone/New.md")]),
+            ]
+        );
+
+        // Editing a sibling note in an excluded subfolder still emits a note invalidation for excerpt refresh.
+        let b2 = batch(vec![ch("/lib/excluded/Note.md", Action::Modified)]);
+        assert_eq!(
+            index_changes_for_batch(&b2, &open_folders),
+            vec![LibraryChange::Notes(vec![PathBuf::from("/lib/excluded/Note.md")])]
+        );
+
+        // Temp atomic save files and .git changes are ignored.
+        let b3 = batch(vec![
+            ch("/standalone/.marklore-new-1-0.tmp", Action::Added),
+            ch("/lib/.git/index", Action::Modified),
+        ]);
+        assert!(index_changes_for_batch(&b3, &open_folders).is_empty());
+    }
+
+    #[test]
+    fn desired_disk_watches_tracks_standalone_index_subfolders_and_releases_on_close() {
+        let roots = vec![PathBuf::from("/lib")];
+        let sub = PathBuf::from("/standalone/Sub");
+        let idx = PathBuf::from("/standalone/_目录.md");
+        let note_in_lib = PathBuf::from("/lib/Note.md");
+
+        let with_sub = desired_disk_watches(
+            &roots,
+            &[
+                (idx.clone(), true, vec![sub.clone()]),
+                (note_in_lib.clone(), false, Vec::new()),
+            ],
+        );
+        assert!(with_sub.contains(&(PathBuf::from("/lib"), true)));
+        assert!(with_sub.contains(&(PathBuf::from("/standalone"), false)));
+        assert!(with_sub.contains(&(sub.clone(), false)));
+
+        // When index view leaves rich/edit mode (e.g. Source) or tab closes, subfolder watch is released.
+        let left_index = desired_disk_watches(&roots, &[(idx.clone(), false, vec![sub.clone()])]);
+        assert!(!left_index.contains(&(sub.clone(), false)));
+
+        let closed = desired_disk_watches(&roots, &[(note_in_lib, false, Vec::new())]);
+        assert!(!closed.contains(&(PathBuf::from("/standalone"), false)));
+        assert!(!closed.contains(&(sub, false)));
+    }
+
+    #[test]
+    fn link_targets_no_watched_folder_reports_are_polled() {
+        // Review folders6 #3 (#T358).
+        let want = BTreeSet::from([(PathBuf::from("/lib"), true), (PathBuf::from("/out"), false)]);
+        let targets = [
+            ("/LIB/a/n.md", true),
+            ("/lib/.drafts/n.md", false),
+            ("/lib/a/node_modules", false),
+            ("/out/m.md", true),
+            ("/out/.m.md", false),
+            ("/out/sub/m.md", false),
+            ("/library/m.md", true),
+            ("/elsewhere/m.md", false),
+        ];
+        let polled = uncovered_targets(
+            &want,
+            targets.iter().map(|(p, was)| (Path::new(*p), TargetRule::Badge, *was, 1, false)),
+        );
+        let expect: BTreeMap<(PathBuf, TargetRule), TargetExpect> = [
+            ("/lib/.drafts/n.md", false),
+            ("/lib/a/node_modules", false),
+            ("/out/.m.md", false),
+            ("/out/sub/m.md", false),
+            ("/library/m.md", true),
+            ("/elsewhere/m.md", false),
+        ]
+        .into_iter()
+        .map(|(p, was)| ((PathBuf::from(p), TargetRule::Badge), TargetExpect::from_obs(was, 1)))
+        .collect();
+        assert_eq!(polled, expect);
+    }
+
+    #[test]
+    fn an_index_edited_in_a_listed_folder_outside_the_library_lists_it_and_its_parent() {
+        // Review folders6 #4 (#T356).
+        let roots = vec![PathBuf::from("/lib")];
+        let out = Path::new("/out");
+        let c = |p: &str, action| crate::watch::Change { path: PathBuf::from(p), action };
+        let set = |ps: &[&str]| ps.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
+        // Right in the folder: as before, whatever the change.
+        assert_eq!(outside_relist(out, &roots, &[c("/out/n.md", Action::Modified)]), set(&["/out"]));
+        // A listed subfolder's own index: the subfolder and the folder above.
+        assert_eq!(outside_relist(out, &roots, &[c("/out/sub/SUMMARY.md", Action::Modified)]), set(&["/out", "/out/sub"]));
+        assert_eq!(
+            outside_relist(out, &roots, &[c("/out/sub/deep/_目录.md", Action::Added)]),
+            set(&["/out/sub", "/out/sub/deep"])
+        );
+        // An entry created deeper: its folder; a note edited there: nothing.
+        assert_eq!(outside_relist(out, &roots, &[c("/out/sub/x.md", Action::Added)]), set(&["/out/sub"]));
+        assert!(outside_relist(out, &roots, &[c("/out/sub/x.md", Action::Modified)]).is_empty());
+        // Hidden, the folder itself, elsewhere, or in the library: not here.
+        let none = [
+            c("/out/.git/SUMMARY.md", Action::Modified),
+            c("/out", Action::Modified),
+            c("/other/SUMMARY.md", Action::Modified),
+        ];
+        assert!(outside_relist(out, &roots, &none).is_empty());
+        assert!(outside_relist(Path::new("/"), &roots, &[c("/lib/a/SUMMARY.md", Action::Modified)]).is_empty());
+    }
+
+    #[test]
+    fn removing_or_renaming_dotted_folder_with_indexed_descendants_rescans() {
+        // The batch is planned without a look at the disk: an entry with an
+        // extension may be a folder, which is found off the UI thread
+        // (review folders5 #3, #T352).
+        let roots = vec![PathBuf::from("/lib")];
+        let notes = ["/lib/v1.2/doc.md", "/lib/dir.md/inner.md", "/lib/v1.20.md"];
+        for (path, action) in [("/lib/v1.2", Action::Removed), ("/lib/v1.2", Action::RenamedFrom), ("/lib/dir.md", Action::Removed)] {
+            let p = plan(&batch(vec![ch(path, action)]), &roots, &[]);
+            assert!(!p.index_rescan);
+            assert_eq!(p.unsure, vec![PathBuf::from(path)]);
+            assert!(held_indexed_notes(&p.unsure, notes.into_iter()));
+        }
+        // A file that held no notes, and an edit in place, are not folders.
+        let p = plan(&batch(vec![ch("/lib/pic.png", Action::Removed)]), &roots, &[]);
+        assert!(!p.index_rescan && !held_indexed_notes(&p.unsure, notes.into_iter()));
+        assert!(!held_indexed_notes(&[PathBuf::from("/lib/v1.20.md")], notes.into_iter()));
+        let p = plan(&batch(vec![ch("/lib/v1.20.md", Action::Modified)]), &roots, &[]);
+        assert!(p.unsure.is_empty());
+        // A folder there now (created or renamed in), looked at on disk.
+        let dir = std::env::temp_dir().join(format!("marklore-extsync-unsure-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("v2.0")).unwrap();
+        let store = std::sync::RwLock::default();
+        assert!(folder_changed(&[dir.join("v2.0")], &store));
+        assert!(!folder_changed(&[dir.join("v2.0.md")], &store));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_is_found_without_waiting_for_the_index_lock() {
+        // Review folders6 #5: the look at the disk comes before the lock, so
+        // a write to the index under way does not wait on the disk, and a
+        // folder found needs no lock at all.
+        let dir = std::env::temp_dir().join(format!("marklore-extsync-lock-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("v3.0")).unwrap();
+        let store = std::sync::Arc::new(std::sync::RwLock::<marklore_index::store::Store>::default());
+        let writing = store.write().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (look_store, paths) = (store.clone(), vec![dir.join("v3.0")]);
+        let look = std::thread::spawn(move || tx.send(folder_changed(&paths, &look_store)).unwrap());
+        let found = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(writing);
+        look.join().unwrap();
+        assert_eq!(found, Ok(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_check_throttles_and_deduplicates_in_flight() {
+        let mut disk = DiskState::default();
+        let t0 = std::time::Instant::now();
+        assert!(disk.begin_focus_check(t0));
+        // Second call while still in flight is rejected even after throttle window.
+        assert!(!disk.begin_focus_check(t0 + FOCUS_CHECK_THROTTLE * 2));
+        disk.end_focus_check();
+        // Within throttle window after start, still rejected.
+        assert!(!disk.begin_focus_check(t0 + FOCUS_CHECK_THROTTLE / 2));
+        // Once throttle elapsed and not in flight, allowed again.
+        assert!(disk.begin_focus_check(t0 + FOCUS_CHECK_THROTTLE));
+    }
+
+    #[test]
+    fn plan_records_non_hidden_library_renames_and_ignores_temp_saves() {
+        let roots = vec![PathBuf::from("/lib")];
+        let p = plan(
+            &batch(vec![
+                ch("/lib/.tmp123", Action::RenamedFrom),
+                ch("/lib/a.md", Action::RenamedTo),
+                ch("/lib/old.md", Action::RenamedFrom),
+                ch("/lib/sub/new.md", Action::RenamedTo),
+                ch("/lib/dir1", Action::RenamedFrom),
+                ch("/lib/dir2", Action::RenamedTo),
+            ]),
+            &roots,
+            &[],
+        );
+        assert_eq!(
+            p.renames,
+            vec![
+                (PathBuf::from("/lib/old.md"), PathBuf::from("/lib/sub/new.md")),
+                (PathBuf::from("/lib/dir1"), PathBuf::from("/lib/dir2")),
+            ]
+        );
+    }
+
+    #[test]
+    fn disk_refresh_toast_shows_manual_toast_on_inactive_tabs() {
+        assert_eq!(
+            disk_refresh_toast(&Decision::Unchanged, "a.md", true, false, false).as_deref(),
+            Some("已是磁盘最新版本")
+        );
+        assert_eq!(
+            disk_refresh_toast(&Decision::Reload, "a.md", true, false, false).as_deref(),
+            Some("已从磁盘刷新")
+        );
+        assert_eq!(
+            disk_refresh_toast(&Decision::Missing, "a.md", true, false, false).as_deref(),
+            Some("保留当前内容：a.md 已不在磁盘上")
+        );
+        assert_eq!(
+            disk_refresh_toast(&Decision::Unreadable("io".into()), "a.md", true, false, false).as_deref(),
+            Some("保留当前内容：io")
+        );
+        assert_eq!(
+            disk_refresh_toast(&Decision::Conflict, "a.md", true, false, false),
+            None
+        );
+
+        assert_eq!(disk_refresh_toast(&Decision::Reload, "a.md", false, false, false), None);
+        assert_eq!(disk_refresh_toast(&Decision::Missing, "a.md", false, false, true), None);
+        assert_eq!(disk_refresh_toast(&Decision::Unreadable("io".into()), "a.md", false, false, false), None);
+        assert_eq!(
+            disk_refresh_toast(&Decision::Missing, "a.md", false, true, true).as_deref(),
+            Some("保留当前内容：a.md 已不在磁盘上")
+        );
+        assert_eq!(disk_refresh_toast(&Decision::Missing, "a.md", false, true, false), None);
+    }
+
+    #[test]
+    fn sync_dirty_flags_uncommitted_inline_edits_and_ime() {
+        assert!(!is_sync_dirty(false, false, false, false, false, false, false));
+        assert!(is_sync_dirty(true, false, false, false, false, false, false));
+        assert!(is_sync_dirty(false, true, false, false, false, false, false));
+        assert!(is_sync_dirty(false, false, true, false, false, false, false));
+        assert!(is_sync_dirty(false, false, false, true, false, false, false));
+        assert!(is_sync_dirty(false, false, false, false, true, false, false));
+        assert!(is_sync_dirty(false, false, false, false, false, true, false));
+        assert!(is_sync_dirty(false, false, false, false, false, false, true));
+    }
+
+    #[test]
+    fn uncovered_targets_preserves_disagreeing_observations() {
+        // Review folders7 #2 (#T368): two observers checking the same uncovered
+        // target with opposite results must not let the second overwrite the first.
+        let want = BTreeSet::new();
+        let p = PathBuf::from("/outside/x.md");
+        let polled = uncovered_targets(
+            &want,
+            [
+                (p.as_path(), TargetRule::Badge, false, 1, false),
+                (p.as_path(), TargetRule::Badge, true, 2, false),
+            ]
+            .into_iter(),
+        );
+        let mut known = HashMap::new();
+        assert_eq!(
+            crate::watch::target_changes(&mut known, &polled, |_, _| (true, false)),
+            vec![crate::watch::Change { path: p.clone(), action: Action::Added }]
+        );
+        let polled_rev = uncovered_targets(
+            &want,
+            [
+                (p.as_path(), TargetRule::Badge, true, 1, false),
+                (p.as_path(), TargetRule::Badge, false, 2, false),
+            ]
+            .into_iter(),
+        );
+        let mut known_rev = HashMap::new();
+        assert_eq!(
+            crate::watch::target_changes(&mut known_rev, &polled_rev, |_, _| (false, false)),
+            vec![crate::watch::Change { path: p, action: Action::Removed }]
+        );
+    }
+
+    #[test]
+    fn plan_uses_per_watcher_renames_so_interleaved_streams_do_not_misroute_tabs() {
+        // Review folders8 #1 (#T368): interleaved RenamedFrom/RenamedTo across
+        // two watchers must not move a tab for B.md onto A-new.md.
+        let mut pa = None;
+        let mut pb = None;
+        let (c1, r1) = crate::watch::pair_watcher_renames(vec![ch("/lib/a.md", Action::RenamedFrom)], &mut pa);
+        let (c2, r2) = crate::watch::pair_watcher_renames(vec![ch("/lib/b.md", Action::RenamedFrom)], &mut pb);
+        let (c3, r3) = crate::watch::pair_watcher_renames(vec![ch("/lib/a-new.md", Action::RenamedTo)], &mut pa);
+        let mut co = crate::watch::Coalescer::new(crate::watch::QUIET, crate::watch::MAX_WAIT);
+        let now = std::time::Instant::now();
+        for (cs, rs) in [(c1, r1), (c2, r2), (c3, r3)] {
+            co.push_events(cs, rs, now);
+        }
+        let b = co.take().unwrap();
+        let p = plan(&b, &[PathBuf::from("/lib")], &[PathBuf::from("/lib/a.md"), PathBuf::from("/lib/b.md")]);
+        assert_eq!(p.moved, vec![(0, PathBuf::from("/lib/a-new.md"))]);
+        assert_eq!(p.renames, vec![(PathBuf::from("/lib/a.md"), PathBuf::from("/lib/a-new.md"))]);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn outside_parent_of_folded_library_root_does_not_add_duplicate_nonrecursive_watch() {
+        // Review folders8 #1 (#T368): opening a note in the parent of a folded
+        // library root with an index must keep only the recursive watch on that
+        // library root, never a duplicate non-recursive badge watch.
+        let dir = std::env::temp_dir().join(format!("marklore-extsync-f8-1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parent = dir.join("parent");
+        let lib = parent.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(lib.join("SUMMARY.md"), "# Lib\n\n- [A](a.md)\n").unwrap();
+        std::fs::write(lib.join("a.md"), "# A\n").unwrap();
+        let note = parent.join("note.md");
+        std::fs::write(&note, "# Parent Note\n").unwrap();
+
+        let lib_canon = lib.canonicalize().unwrap_or(lib.clone());
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            dir.join("settings.json"),
+            Some(vec![lib_canon.clone()]),
+            true,
+        );
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.tree.as_mut().unwrap().toggle_top(&lib_canon, cx);
+                s.open_paths(vec![note.clone()], w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let watched = shell
+            .update(&mut cx, |s, _, _| s.disk.watcher.as_ref().unwrap().watched())
+            .unwrap();
+        assert!(
+            watched.iter().any(|(p, rec)| *rec && same_path(p, &lib_canon)),
+            "library root should keep its recursive watch: {watched:?}"
+        );
+        assert!(
+            !watched.iter().any(|(p, rec)| !rec && same_path(p, &lib_canon)),
+            "library root must not also get a non-recursive badge watch: {watched:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn cached_folder_skipped_by_recursive_polling_keeps_direct_watch() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-skipped-folder", &SEQ);
+        let parent = dir.path().canonicalize().unwrap();
+        let lib = parent.join("lib");
+        let skipped = lib.join("__pycache__");
+        std::fs::create_dir_all(&skipped).unwrap();
+        let inside_note = skipped.join("inside.md");
+        let outside_note = parent.join("outside.md");
+        std::fs::write(&inside_note, "# Inside\n").unwrap();
+        std::fs::write(&outside_note, "# Outside\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            parent.join("settings.json"),
+            Some(vec![lib.clone()]),
+            true,
+        );
+        // Opening the inside note expands its folder in the tree.
+        shell
+            .update(&mut cx, |s, w, cx| s.open_paths(vec![inside_note.clone()], w, cx))
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, w, cx| s.open_paths(vec![outside_note.clone()], w, cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        shell
+            .update(&mut cx, |s, _, _| {
+                assert_eq!(s.active_path(), Some(outside_note.as_path()));
+                assert!(s.tabs.iter().any(|t| same_path(&t.path, &inside_note)));
+                let cached = s.tree.as_ref().unwrap().cached_folders_under(&parent);
+                assert!(cached.iter().any(|p| same_path(p, &skipped)), "{cached:?}");
+                let watched = s.disk.watcher.as_ref().unwrap().watched();
+                assert!(
+                    watched.iter().any(|(p, recursive)| *recursive && same_path(p, &lib)),
+                    "library root should keep its recursive watch: {watched:?}"
+                );
+                assert!(
+                    !watched.iter().any(|(p, recursive)| !recursive && same_path(p, &lib)),
+                    "library root must not get a duplicate non-recursive watch: {watched:?}"
+                );
+                assert!(
+                    watched.iter().any(|(p, recursive)| !recursive && same_path(p, &skipped)),
+                    "cached folder skipped by recursive polling should keep a direct watch: {watched:?}"
+                );
+            })
+            .unwrap();
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn never_expanded_outside_subfolder_with_badge_is_watched() {
+        // Review folders7 #1 (#T368): an outside folder lists a collapsed
+        // subfolder with SUMMARY.md; that subfolder must be watched so editing
+        // its index updates the displayed badge.
+        let dir = std::env::temp_dir().join(format!("marklore-extsync-f7-1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        let sub = out.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let note = out.join("note.md");
+        std::fs::write(&note, "# Note\n").unwrap();
+        std::fs::write(sub.join("SUMMARY.md"), "# Sub\n\n- [A](a.md)\n").unwrap();
+        std::fs::write(sub.join("a.md"), "# A\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(Vec::new()), true);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![note.clone()], w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let sub_canon = sub.canonicalize().unwrap_or(sub.clone());
+        let watched = shell
+            .update(&mut cx, |s, _, _| s.disk.watcher.as_ref().unwrap().watched())
+            .unwrap();
+        assert!(
+            watched.iter().any(|(p, rec)| !rec && same_path(p, &sub_canon)),
+            "never-expanded outside subfolder with badge should be watched: {watched:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn poll_to_watch_handoff_rechecks_newly_covered_target() {
+        // Review folders7 #3 (#T368): create an uncovered target, then open
+        // another note in its folder (in the background so `tree.outside` does
+        // not trigger `refresh_all`) before the next poll; the handoff from
+        // target polling to a directory watch must recheck the affected badge.
+        let dir = std::env::temp_dir().join(format!("marklore-extsync-f7-3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(lib.join("SUMMARY.md"), "# Lib\n\n- [Target](../outside/target.md)\n").unwrap();
+        let lib_note = lib.join("note.md");
+        std::fs::write(&lib_note, "# Note\n").unwrap();
+        let other = outside.join("other.md");
+        std::fs::write(&other, "# Other\n").unwrap();
+
+        let lib_canon = lib.canonicalize().unwrap_or(lib.clone());
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![lib_canon.clone()]), true);
+        // Open a library note and a Start tab so `open_paths_inner(..., true, ...)`
+        // adds `outside/other.md` in the background without resetting the tree.
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![lib_note.clone()], w, cx);
+                s.open_start_tab(w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let (missing_before, polled_before) = shell
+            .update(&mut cx, |s, _, _| {
+                (
+                    s.tree.as_ref().unwrap().missing_count_for_folder(&lib_canon),
+                    s.disk.watcher.as_ref().unwrap().polled_targets(),
+                )
+            })
+            .unwrap();
+        assert_eq!(missing_before, 1);
+        assert!(
+            polled_before.iter().any(|p| p.file_name().and_then(|n| n.to_str()) == Some("target.md")),
+            "expected target.md to be polled before opening outside/other.md: {polled_before:?}"
+        );
+
+        // Create target.md before the next 2.5s poll, then open outside/other.md
+        // in the background so `outside` becomes a watched directory and
+        // `target.md` leaves polling without a tree-wide refresh.
+        std::fs::write(outside.join("target.md"), "# Target\n").unwrap();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths_inner(vec![other.clone()], true, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let (missing_after, polled_after) = shell
+            .update(&mut cx, |s, _, _| {
+                (
+                    s.tree.as_ref().unwrap().missing_count_for_folder(&lib_canon),
+                    s.disk.watcher.as_ref().unwrap().polled_targets(),
+                )
+            })
+            .unwrap();
+        assert!(
+            !polled_after.iter().any(|p| p.file_name().and_then(|n| n.to_str()) == Some("target.md")),
+            "target.md should leave polling once outside is watched: {polled_after:?}"
+        );
+        assert_eq!(missing_after, 0, "handoff from polling to dir watch should recheck target.md");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(unix, feature = "shot"))]
+    #[test]
+    fn symlinked_dir_under_recursive_watch_stays_polled() {
+        // Review folders7 #4 (#T368): a recursive watch on `lib` does not
+        // descend through symlink `lib/shared -> outside`, so a badge target
+        // through `shared` must remain in the polled target set.
+        let dir = std::env::temp_dir().join(format!("marklore-extsync-f7-4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, lib.join("shared")).unwrap();
+        std::fs::write(lib.join("SUMMARY.md"), "# Lib\n\n- [N](shared/n.md)\n").unwrap();
+
+        let lib_canon = lib.canonicalize().unwrap_or(lib.clone());
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![lib_canon.clone()]), true);
+
+        let polled = shell
+            .update(&mut cx, |s, _, _| s.disk.watcher.as_ref().unwrap().polled_targets())
+            .unwrap();
+        assert!(
+            polled.iter().any(|p| same_path(p, &lib_canon.join("shared").join("n.md"))),
+            "target through symlinked dir under recursive watch should stay polled: {polled:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn closing_last_outside_tab_stops_outside_watches_and_target_polling() {
+        // Review folders7 #6 (#T368): with no library roots, closing the last
+        // outside tab clears the outside tree and must stop watching and polling
+        // its badges.
+        let dir = std::env::temp_dir().join(format!("marklore-extsync-f7-6-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let note = out.join("note.md");
+        std::fs::write(&note, "# Note\n").unwrap();
+        std::fs::write(out.join("SUMMARY.md"), "# Out\n\n- [Missing](../elsewhere/missing.md)\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(Vec::new()), true);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![note.clone()], w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let (watched_before, polled_before) = shell
+            .update(&mut cx, |s, _, _| {
+                let w = s.disk.watcher.as_ref().unwrap();
+                (w.watched(), w.polled_targets())
+            })
+            .unwrap();
+        assert!(!watched_before.is_empty(), "outside dir should be watched while tab is open");
+        assert!(!polled_before.is_empty(), "uncovered outside badge target should be polled while tab is open");
+
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.remove(0, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let (watched_after, polled_after) = shell
+            .update(&mut cx, |s, _, _| {
+                let w = s.disk.watcher.as_ref().unwrap();
+                (w.watched(), w.polled_targets())
+            })
+            .unwrap();
+        assert!(watched_after.is_empty(), "outside dir watches should stop after closing last tab: {watched_after:?}");
+        assert!(polled_after.is_empty(), "outside badge polling should stop after closing last tab: {polled_after:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

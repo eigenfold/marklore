@@ -1,0 +1,19 @@
+refresh off
+frames 5
+open-file __DIR__/b.md
+frames 10
+tab-state
+hover-at 190 20
+frames 5
+mouse-down-at 190 20
+frames 5
+mouse-up
+frames 5
+tab-state
+hover-at 370 20
+frames 5
+mouse-down-at 370 20
+frames 5
+mouse-up
+frames 5
+tab-state

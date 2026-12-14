@@ -1,0 +1,200 @@
+﻿# Static verification for the NSIS installer, script safety, and packaged
+# release assets. Never executes the built setup or uninstaller.
+# Usage:
+#   powershell -ExecutionPolicy Bypass -File scripts\check-installer.ps1 [-OutDir <dir>] [-LogPath <path>]
+param(
+    [string]$OutDir = "",
+    [string]$LogPath = ""
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path $PSScriptRoot -Parent
+if (-not $OutDir) { $OutDir = Join-Path $root "target\dist" }
+$OutDir = [IO.Path]::GetFullPath($OutDir)
+if (-not $LogPath) { $LogPath = Join-Path (Split-Path $OutDir -Parent) "makensis-v4.log" }
+$LogPath = [IO.Path]::GetFullPath($LogPath)
+
+$cargoToml = [IO.File]::ReadAllText((Join-Path $root "Cargo.toml"))
+$pkgMatch = [regex]::Match($cargoToml, '\[workspace\.package\]([\s\S]*?)(?:\r?\n\[|\z)')
+if (-not $pkgMatch.Success) { throw "Missing [workspace.package] in Cargo.toml" }
+$verMatch = [regex]::Match($pkgMatch.Groups[1].Value, '(?m)^version\s*=\s*"([^"]+)"')
+if (-not $verMatch.Success) { throw "Missing version in [workspace.package]" }
+$version = $verMatch.Groups[1].Value
+
+$failed = 0
+$results = New-Object System.Collections.Generic.List[string]
+function Check([string]$name, [bool]$ok, [string]$detail = "") {
+    if ($ok) {
+        $script:results.Add("PASS  $name")
+    } else {
+        $script:failed++
+        $msg = if ($detail) { "FAIL  $name ($detail)" } else { "FAIL  $name" }
+        $script:results.Add($msg)
+    }
+}
+
+# 1. makensis /V4 log and compiled setup checks
+$hasLog = Test-Path -LiteralPath $LogPath
+Check "makensis /V4 log exists" $hasLog $LogPath
+if ($hasLog) {
+    $logText = [IO.File]::ReadAllText($LogPath)
+    $logLines = $logText -split "`r?`n"
+    $warnLines = @($logLines | Where-Object { $_ -match '(?i)^\s*warning:' -or ($_ -match '(?i)\b(\d+)\s+warnings?:' -and $Matches[1] -ne '0') })
+    Check "makensis 0 warnings" ($warnLines.Count -eq 0) ($warnLines -join "; ")
+    Check "makensis output setup exe" ($logText -match [regex]::Escape("Marklore-Setup-v$version-x64.exe"))
+    Check "Unicode installer" ($logText -match '(?m)^Unicode:\s+true\r?$')
+    Check "InstallDir is per-user Marklore Preview" ($logText -match [regex]::Escape('InstallDir: "$LOCALAPPDATA\Programs\Marklore Preview"'))
+    Check "English and SimpChinese languages" (($logText -match 'MUI_LANGUAGE.*English' -or $logText -match '2 language tables') -and ($logText -match '2 language tables'))
+
+    $uninstKey = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\MarklorePreview'
+    foreach ($valName in @('DisplayName', 'DisplayVersion', 'Publisher', 'DisplayIcon', 'InstallLocation', 'EstimatedSize', 'UninstallString', 'QuietUninstallString')) {
+        Check "Uninstall key writes $valName" ($logText -match [regex]::Escape("$uninstKey\$valName="))
+    }
+    Check "Uninstaller deletes own Uninstall key" ($logText -match [regex]::Escape("DeleteRegKey: $uninstKey"))
+
+    foreach ($installedFile in @('Marklore.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt')) {
+        Check "Installer packs $installedFile" ($logText -match ('->"' + [regex]::Escape($installedFile) + '"'))
+        Check "Uninstaller deletes $installedFile" ($logText -match [regex]::Escape("Delete: `"`$INSTDIR\$installedFile`""))
+    }
+    Check "Uninstaller executable written and deleted" (($logText -match [regex]::Escape('WriteUninstaller: "$INSTDIR\Uninstall Marklore.exe"')) -and ($logText -match [regex]::Escape('Delete: "$INSTDIR\Uninstall Marklore.exe"')))
+    Check "Start menu shortcut created and deleted" (($logText -match [regex]::Escape('CreateShortcut: "$SMPROGRAMS\Marklore Preview.lnk"')) -and ($logText -match [regex]::Escape('Delete: "$SMPROGRAMS\Marklore Preview.lnk"')))
+    Check "Uninstaller removes only empty INSTDIR" ($logText -match '(?m)^RMDir:\s+"\$INSTDIR"\r?$')
+    Check "Marklore.Other uninstall removes .diff/.patch Capabilities" (($logText -match [regex]::Escape('DeleteRegValue: HKCU\Software\Marklore\Capabilities\FileAssociations\.diff')) -and ($logText -match [regex]::Escape('DeleteRegValue: HKCU\Software\Marklore\Capabilities\FileAssociations\.patch')))
+}
+
+# 2. NSIS script static safety audit (associations guard + no $APPDATA/data deletion)
+$nsiFiles = Get-ChildItem (Join-Path $root "installer") -File | Where-Object { $_.Extension -in @('.nsi', '.nsh') }
+Check "installer NSIS files present" ($nsiFiles.Count -ge 2)
+
+$assocText = [IO.File]::ReadAllText((Join-Path $root "installer\associations.nsh"))
+$hasForgetMacro = ($assocText -match '!macro\s+markloreForgetIfOurs\s+VALUE[\s\S]*?StrCpy\s+\$R8\s+''"\$INSTDIR\\Marklore\.exe"''[\s\S]*?StrLen\s+\$R9\s+\$R8[\s\S]*?StrCpy\s+\$R7\s+"\$\{VALUE\}"\s+\$R9')
+Check "markloreForgetIfOurs checks `"`$INSTDIR\Marklore.exe`" prefix" $hasForgetMacro
+
+$hasQuitPipe = ($assocText -match '!macro\s+markloreEnsureNotRunning[\s\S]*?--quit[\s\S]*?Start-Process')
+Check "markloreEnsureNotRunning requests --quit for GUI instances" $hasQuitPipe
+$hasMcpForceKill = ($assocText -match '!macro\s+markloreEnsureNotRunning[\s\S]*?--mcp[\s\S]*?/F')
+Check "markloreEnsureNotRunning force-closes --mcp processes" $hasMcpForceKill
+$hasOtherCapDelete = ($assocText -match 'Marklore\.Other\\shell\\open\\command[\s\S]*?DeleteRegValue\s+HKCU\s+"Software\\Marklore\\Capabilities\\FileAssociations"\s+"\.diff"[\s\S]*?DeleteRegValue\s+HKCU\s+"Software\\Marklore\\Capabilities\\FileAssociations"\s+"\.patch"')
+Check "Marklore.Other uninstall deletes .diff/.patch Capabilities values" $hasOtherCapDelete
+
+$nsiText = [IO.File]::ReadAllText((Join-Path $root "installer\marklore.nsi"))
+Check "RequestExecutionLevel user" ($nsiText -match '(?m)^RequestExecutionLevel\s+user\r?$')
+
+$unguardedRegDeletes = New-Object System.Collections.Generic.List[string]
+$unsafePaths = New-Object System.Collections.Generic.List[string]
+foreach ($f in $nsiFiles) {
+    $lines = [IO.File]::ReadAllLines($f.FullName)
+    $ifStack = New-Object System.Collections.Generic.Stack[string]
+    $armedForget = $false
+    for ($idx = 0; $idx -lt $lines.Count; $idx++) {
+        $line = $lines[$idx].Trim()
+        if ($line -eq '' -or $line.StartsWith(';')) { continue }
+        if ($line -match '^(?:Delete|RMDir)\b') {
+            if ($line -match '(?i)\$APPDATA|Marklore-Electron|[/\\]data\b|RMDir\s+/r') {
+                $unsafePaths.Add("$($f.Name):$($idx+1): $line")
+            }
+        }
+        if ($line -match '^!insertmacro\s+markloreForgetIfOurs\b') {
+            $armedForget = $true
+            continue
+        }
+        if ($line -match '^\$\{If\}\s+(.+)$') {
+            $cond = $Matches[1].Trim()
+            if ($armedForget -and $cond -eq '$R7 == $R8') {
+                $ifStack.Push('OUR_GUARD')
+            } else {
+                $ifStack.Push('OTHER')
+            }
+            $armedForget = $false
+            continue
+        }
+        if ($line -match '^\$\{EndIf\}\b') {
+            if ($ifStack.Count -gt 0) { [void]$ifStack.Pop() }
+            continue
+        }
+        if ($line -match '^(?:DeleteRegKey|DeleteRegValue)\b') {
+            $isOwnUninstall = ($line -match 'HKCU\s+"\$\{UNINST_KEY\}"')
+            $insideOurGuard = ($ifStack.ToArray() -contains 'OUR_GUARD')
+            if (-not ($isOwnUninstall -or $insideOurGuard)) {
+                $unguardedRegDeletes.Add("$($f.Name):$($idx+1): $line")
+            }
+        }
+        $armedForget = $false
+    }
+}
+Check "Every DeleteRegKey/DeleteRegValue guarded by `"`$INSTDIR\Marklore.exe`" or own Uninstall key" ($unguardedRegDeletes.Count -eq 0) ($unguardedRegDeletes -join "; ")
+Check "No `$APPDATA, Marklore-Electron, data\, or RMDir /r deletions" ($unsafePaths.Count -eq 0) ($unsafePaths -join "; ")
+
+# 3. Release assets, portable zip, and SHA256SUMS audit
+$rawName = "Marklore-v$version-win-x64.exe"
+$setupName = "Marklore-Setup-v$version-x64.exe"
+$zipName = "Marklore-v$version-win-x64-portable.zip"
+$sumsName = "SHA256SUMS-v$version.txt"
+$electronZipName = "Marklore-v$version-win-x64.zip"
+
+$actualFiles = @(Get-ChildItem -LiteralPath $OutDir -File | Select-Object -ExpandProperty Name | Sort-Object)
+$expectedFiles = @($rawName, $setupName, $zipName, $sumsName) | Sort-Object
+Check "Exactly 4 expected release assets in OutDir" (($actualFiles -join '|') -eq ($expectedFiles -join '|')) ($actualFiles -join ', ')
+Check "Electron zip name not reused" (-not (Test-Path -LiteralPath (Join-Path $OutDir $electronZipName)))
+
+$setupPath = Join-Path $OutDir $setupName
+if (Test-Path -LiteralPath $setupPath) {
+    $setupBytes = [IO.File]::ReadAllBytes($setupPath)
+    $zhNeedle = [Text.Encoding]::Unicode.GetBytes("安装程序")
+    $hasZh = $false
+    for ($i = 0; $i -le $setupBytes.Length - $zhNeedle.Length; $i++) {
+        if ($setupBytes[$i] -eq $zhNeedle[0]) {
+            $ok = $true
+            for ($j = 1; $j -lt $zhNeedle.Length; $j++) {
+                if ($setupBytes[$i + $j] -ne $zhNeedle[$j]) { $ok = $false; break }
+            }
+            if ($ok) { $hasZh = $true; break }
+        }
+    }
+    Check "Setup binary contains UTF-16LE Chinese UI/version strings" $hasZh
+}
+
+$zipPath = Join-Path $OutDir $zipName
+if (Test-Path -LiteralPath $zipPath) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+    try {
+        $entryNames = @($zip.Entries | Select-Object -ExpandProperty FullName | Sort-Object)
+        $expectedEntries = @('LICENSE', 'Marklore.exe', 'README.txt', 'THIRD-PARTY-NOTICES.txt')
+        $allNonEmpty = @($zip.Entries | Where-Object { $_.Length -le 0 }).Count -eq 0
+        Check "Portable zip contains exact 4 non-empty files" (($entryNames -join '|') -eq ($expectedEntries -join '|') -and $allNonEmpty) ($entryNames -join ', ')
+    }
+    finally {
+        $zip.Dispose()
+    }
+}
+
+$sumsPath = Join-Path $OutDir $sumsName
+if (Test-Path -LiteralPath $sumsPath) {
+    $sumLines = @([IO.File]::ReadAllLines($sumsPath) | Where-Object { $_.Trim() -ne '' })
+    $parsed = @{}
+    $badLines = 0
+    foreach ($line in $sumLines) {
+        if ($line -match '^([0-9a-f]{64})\s{2}(.+)$') {
+            $parsed[$Matches[2]] = $Matches[1]
+        } else {
+            $badLines++
+        }
+    }
+    Check "SHA256SUMS covers exe, setup, and portable zip cleanly" ($badLines -eq 0 -and $parsed.Count -eq 3 -and $parsed.ContainsKey($rawName) -and $parsed.ContainsKey($setupName) -and $parsed.ContainsKey($zipName))
+    $hashMismatches = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $parsed.Keys) {
+        $p = Join-Path $OutDir $k
+        if (-not (Test-Path -LiteralPath $p)) {
+            $hashMismatches.Add("$k (missing)")
+        } else {
+            $actualHash = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $parsed[$k]) { $hashMismatches.Add($k) }
+        }
+    }
+    Check "All SHA256SUMS hashes match disk files" ($hashMismatches.Count -eq 0) ($hashMismatches -join ', ')
+}
+
+$results
+Write-Host ("summary: {0} passed, {1} failed" -f ($results.Count - $failed), $failed)
+if ($failed -gt 0) { exit 1 }

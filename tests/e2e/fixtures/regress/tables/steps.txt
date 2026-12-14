@@ -1,0 +1,53 @@
+resize 1150x620
+wait 300
+shot @SHOT/before.png
+tables
+caret-after Intro paragraph.
+key down
+state
+right-click-table 0 1 0
+ctx-state
+shot @SHOT/menu-in-table.png
+menu 上方插入行
+state
+save @OUT/t01.md
+right-click-table 0 2 1
+menu 下方插入行
+save @OUT/t02.md
+right-click-table 1 1 0
+menu 左侧插入列
+save @OUT/t03.md
+right-click-table 1 0 2
+menu 右侧插入列
+save @OUT/t04.md
+right-click-table 1 1 1
+menu 这一列左对齐
+save @OUT/t05.md
+right-click-table 1 2 2
+menu 这一列居中
+save @OUT/t06.md
+right-click-table 0 0 0
+menu 这一列右对齐
+save @OUT/t07.md
+right-click-table 0 2 1
+menu 删除这一行
+save @OUT/t08.md
+right-click-table 1 1 3
+menu 删除这一列
+save @OUT/t09.md
+shot @SHOT/edited.png
+right-click-table 0 1 1
+menu 删除表格
+state
+save @OUT/t10.md
+right-click Middle paragraph.
+ctx-state
+shot @SHOT/menu-outside.png
+menu 插入表格
+state
+save @OUT/t11.md
+shot @SHOT/after.png
+key ctrl-z
+save @OUT/u10.md
+key ctrl-z
+save @OUT/u09.md

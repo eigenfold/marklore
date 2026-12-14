@@ -1,0 +1,1188 @@
+//! Where each top-level block sits: its section depth (indented 18 px per
+//! level) and the space above it. Ported from the Electron editor, not
+//! measured by eye: `computeEntries` in `src/rich/sections.js` and the gap
+//! rules of `src/rich/rich.css` with the variables of `src/style.css`
+//! (default reading style). CSS margins collapse: the space between two
+//! blocks is the larger of the first's bottom and the second's top margin.
+
+use gpui::{Pixels, px};
+use marklore_core::model::{Block, Inline, RawKind};
+
+/// Heading sizes, `--h1-scale` … `--h6-scale`.
+pub const HEAD_SCALE: [f32; 6] = [1.85, 1.5, 1.25, 1.1, 1.0, 0.95];
+pub const HEAD_SCALE_COMPACT: [f32; 6] = [1.6, 1.32, 1.15, 1.05, 1.0, 0.94];
+
+pub fn head_scale() -> [f32; 6] {
+    match crate::settings::current().reading_style {
+        crate::settings::ReadingStyle::Compact => HEAD_SCALE_COMPACT,
+        _ => HEAD_SCALE,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sig {
+    Head(u8),
+    FrontMatter,
+    Anchor,
+    Body,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MtKind {
+    None,
+    Zero,
+    Normal,
+    NestedFirst,
+    AfterEmpty,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    sig: Sig,
+    depth: usize,
+    head_level: u8,
+    mt_kind: MtKind,
+    sec_first: bool,
+    sec_last: bool,
+}
+
+/// A top-level block's place: indent and the space above it, in px.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Place {
+    pub indent: f32,
+    pub space_above: f32,
+    /// A title (the note's single leading `#`), not a section heading.
+    #[allow(dead_code)]
+    pub title: bool,
+    /// Only link targets (`<a id=…></a>`): no height, a small `#` hanging
+    /// left of the next block (Electron's `p.anchor-only`).
+    pub anchor: bool,
+    /// A thematic break that ends a top-level section after at least one
+    /// other block: the section's guide line turns into it (Electron's
+    /// `.prose > .note-section > .section-body > hr:nth-last-child(…)`).
+    pub rule_join: bool,
+    /// Inherited alignment from enclosing multi-block HTML wrappers.
+    pub wrap_align: marklore_core::rawview::WrapAlign,
+}
+
+fn apply_wrap_aligns(blocks: &[marklore_core::Entry], places: &mut [Place]) {
+    for (place, align) in places.iter_mut().zip(marklore_core::rawview::entry_wrapper_aligns(blocks)) {
+        place.wrap_align = align;
+    }
+}
+
+/// `isAnchorOnlyNode`: a block holding nothing but `<a id=…></a>` anchors.
+pub(crate) fn is_anchor(b: &Block) -> bool {
+    match b {
+        Block::Raw { source, kind: RawKind::Html } => {
+            let s = source.trim();
+            s.starts_with("<a ") && s.ends_with("</a>") && !s[3..s.len() - 4].contains('<')
+        }
+        Block::Paragraph(inl) => {
+            let mut anchors = 0;
+            for i in inl {
+                match i {
+                    Inline::Raw { source } if source.starts_with("<a ") || source == "</a>" => anchors += 1,
+                    Inline::Text { text, .. } if text.trim().is_empty() => {}
+                    _ => return false,
+                }
+            }
+            anchors > 0
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockShape {
+    Heading(u8),
+    FrontMatter,
+    Anchor,
+    ImagePara,
+    Paragraph,
+    List { starts_math: bool, ends_math: bool },
+    MathDisplay,
+    Quote,
+    Details,
+    RawTable,
+    RawCode,
+    RawQuote,
+    RawRule,
+    RawHtmlColumns,
+    RawHtmlImage,
+    RawHtmlOther,
+    RawOther,
+}
+
+impl BlockShape {
+    fn of(b: &Block) -> Self {
+        match b {
+            Block::Heading { level, .. } => Self::Heading(*level),
+            Block::Raw { kind: RawKind::FrontMatter, .. } => Self::FrontMatter,
+            b if is_anchor(b) => Self::Anchor,
+            Block::Paragraph(inl) => {
+                if marklore_core::images::is_image_line(inl) {
+                    Self::ImagePara
+                } else {
+                    Self::Paragraph
+                }
+            }
+            Block::List { items, .. } => {
+                let starts_math = items
+                    .first()
+                    .and_then(|it| it.blocks.first())
+                    .is_some_and(|b| matches!(b, Block::MathDisplay { .. }));
+                let ends_math = items
+                    .last()
+                    .and_then(|it| it.blocks.last())
+                    .is_some_and(|b| matches!(b, Block::MathDisplay { .. }));
+                Self::List { starts_math, ends_math }
+            }
+            Block::MathDisplay { .. } => Self::MathDisplay,
+            Block::Quote(_) => Self::Quote,
+            Block::Details { .. } => Self::Details,
+            Block::Columns(_) => Self::RawHtmlColumns,
+            Block::Raw { kind, source } => match kind {
+                RawKind::Table => Self::RawTable,
+                RawKind::Code => Self::RawCode,
+                RawKind::Quote => Self::RawQuote,
+                RawKind::Rule => Self::RawRule,
+                RawKind::Html => {
+                    if marklore_core::columns::is_columns(source) {
+                        Self::RawHtmlColumns
+                    } else if is_html_image_block(source) {
+                        Self::RawHtmlImage
+                    } else {
+                        Self::RawHtmlOther
+                    }
+                }
+                RawKind::FrontMatter => Self::FrontMatter,
+                RawKind::IndexRun | RawKind::Other => Self::RawOther,
+            },
+        }
+    }
+
+    fn sig(self) -> Sig {
+        match self {
+            Self::Heading(level) => Sig::Head(level),
+            Self::FrontMatter => Sig::FrontMatter,
+            Self::Anchor => Sig::Anchor,
+            _ => Sig::Body,
+        }
+    }
+}
+
+fn title_index(sigs: &[Sig]) -> Option<usize> {
+    let h1 = sigs.iter().filter(|s| **s == Sig::Head(1)).count();
+    let first = sigs.iter().position(|s| !matches!(s, Sig::FrontMatter | Sig::Anchor))?;
+    (h1 == 1 && sigs[first] == Sig::Head(1)).then_some(first)
+}
+
+struct Open {
+    level: u8,
+    children: usize,
+    last_body: Option<usize>,
+    last_child_was_section: bool,
+}
+
+fn entries_from_shapes(shapes: &[BlockShape]) -> Vec<Entry> {
+    let sigs: Vec<Sig> = shapes.iter().map(|s| s.sig()).collect();
+    let title = title_index(&sigs);
+    let mut e: Vec<Entry> = sigs
+        .iter()
+        .map(|&sig| Entry { sig, depth: 0, head_level: 0, mt_kind: MtKind::None, sec_first: false, sec_last: false })
+        .collect();
+    let mut stack: Vec<Open> = Vec::new();
+    let mut seen_real = false;
+    let mut pending: Vec<usize> = Vec::new();
+    let flush = |e: &mut Vec<Entry>, pending: &mut Vec<usize>, depth: usize| {
+        for &i in pending.iter() {
+            e[i].depth = depth;
+        }
+        pending.clear();
+    };
+    for i in 0..e.len() {
+        match e[i].sig {
+            Sig::Anchor => pending.push(i),
+            _ if Some(i) == title => {
+                flush(&mut e, &mut pending, 0);
+                seen_real = true;
+            }
+            Sig::Head(level) => {
+                let mut closed_empty = 0;
+                while stack.last().is_some_and(|o| o.level >= level) {
+                    let o = stack.pop().unwrap();
+                    if !o.last_child_was_section {
+                        if let Some(b) = o.last_body {
+                            e[b].sec_last = true;
+                        }
+                    }
+                    if o.children == 0 {
+                        closed_empty = o.level;
+                    }
+                }
+                e[i].depth = stack.len();
+                let d = if stack.is_empty() { 0 } else { stack.len() - 1 };
+                flush(&mut e, &mut pending, d);
+                if let Some(parent) = stack.last() {
+                    if parent.children == 0 {
+                        e[i].mt_kind = MtKind::NestedFirst;
+                        e[i].head_level = parent.level;
+                    }
+                }
+                if e[i].mt_kind == MtKind::None {
+                    e[i].mt_kind = if closed_empty > 0 {
+                        e[i].head_level = closed_empty;
+                        MtKind::AfterEmpty
+                    } else if !seen_real {
+                        MtKind::Zero
+                    } else {
+                        MtKind::Normal
+                    };
+                }
+                if let Some(parent) = stack.last_mut() {
+                    parent.children += 1;
+                    parent.last_child_was_section = true;
+                }
+                stack.push(Open { level, children: 0, last_body: None, last_child_was_section: false });
+                seen_real = true;
+            }
+            Sig::FrontMatter => flush(&mut e, &mut pending, 0),
+            Sig::Body if !stack.is_empty() => {
+                let depth = stack.len() - 1;
+                flush(&mut e, &mut pending, depth);
+                let top = stack.last_mut().unwrap();
+                e[i].depth = depth;
+                if top.children == 0 {
+                    e[i].sec_first = true;
+                    e[i].head_level = top.level;
+                }
+                top.children += 1;
+                top.last_child_was_section = false;
+                top.last_body = Some(i);
+                seen_real = true;
+            }
+            Sig::Body => {
+                flush(&mut e, &mut pending, 0);
+                seen_real = true;
+            }
+        }
+    }
+    let d = if stack.is_empty() { 0 } else { stack.len() - 1 };
+    flush(&mut e, &mut pending, d);
+    while let Some(o) = stack.pop() {
+        if !o.last_child_was_section {
+            if let Some(b) = o.last_body {
+                e[b].sec_last = true;
+            }
+        }
+    }
+    if let Some(t) = title {
+        e[t].mt_kind = MtKind::None;
+    }
+    e
+}
+
+pub(crate) fn is_html_image_block(source: &str) -> bool {
+    use marklore_core::rawview::{RawView, parse};
+    matches!(parse(RawKind::Html, source), RawView::Html(ref blocks) if only_images(blocks))
+}
+
+/// Whether HTML blocks hold only lines of images (each an image line or row).
+pub(crate) fn only_images(blocks: &[marklore_core::rawview::HtmlBlock]) -> bool {
+    use marklore_core::rawview::{HtmlBlock, HtmlInline};
+    let mut count = 0usize;
+    for b in blocks {
+        match b {
+            HtmlBlock::CommentOnly => {}
+            HtmlBlock::Aligned { blocks, .. } => {
+                if !only_images(blocks) {
+                    return false;
+                }
+                count += 1;
+            }
+            HtmlBlock::Flow(flow) => {
+                let mut has_img = false;
+                for item in flow {
+                    match item {
+                        HtmlInline::Img { .. } => has_img = true,
+                        HtmlInline::Text { text, .. } if text.trim().is_empty() => {}
+                        _ => return false,
+                    }
+                }
+                if !has_img {
+                    return false;
+                }
+                count += 1;
+            }
+            HtmlBlock::Details { .. } | HtmlBlock::Blocks(_) => return false,
+        }
+    }
+    count > 0
+}
+
+/// Top and bottom margins of a block (px), from `rich.css`.
+fn margins_for_shape(shape: BlockShape, e: &Entry, n: f32) -> (f32, f32) {
+    let reading_style = crate::settings::current().reading_style;
+    let scales = head_scale();
+    let scale = |l: u8| scales[(l.clamp(1, 6) - 1) as usize];
+    let gap_scale = match reading_style {
+        crate::settings::ReadingStyle::Relaxed => 1.15,
+        _ => 1.0,
+    };
+    let compact = matches!(reading_style, crate::settings::ReadingStyle::Compact);
+    // `--rich-head-mb` of the heading a first body block sits under.
+    let head_mb = if e.head_level > 0 {
+        if compact {
+            0.45 * n
+        } else {
+            0.65 * scale(e.head_level) * n * gap_scale
+        }
+    } else {
+        0.0
+    };
+    let first = |gap: f32| if e.sec_first { head_mb + gap } else { gap };
+    let (mt, mb) = match shape {
+        BlockShape::Anchor => (0.0, 0.0),
+        BlockShape::Heading(level) => {
+            let fs = scale(level) * n;
+            if compact {
+                match e.mt_kind {
+                    MtKind::None => (0.0, 0.95 * n),
+                    MtKind::Zero => (0.0, 0.45 * n),
+                    MtKind::Normal | MtKind::AfterEmpty => (1.55 * n, 0.45 * n),
+                    MtKind::NestedFirst => (head_mb + 0.95 * n, 0.45 * n),
+                }
+            } else {
+                match e.mt_kind {
+                    MtKind::None => (0.0, 0.7 * fs * gap_scale),
+                    MtKind::Zero => (0.0, 0.65 * fs * gap_scale),
+                    MtKind::Normal | MtKind::AfterEmpty => (1.6 * n * gap_scale, 0.65 * fs * gap_scale),
+                    MtKind::NestedFirst => (head_mb + 0.8 * n * gap_scale, 0.65 * fs * gap_scale),
+                }
+            }
+        }
+        BlockShape::ImagePara | BlockShape::RawHtmlImage => {
+            let g = if compact { 0.95 * n } else { crate::images::IMG_GAP_Y * gap_scale };
+            (first(g), g)
+        }
+        BlockShape::Paragraph | BlockShape::FrontMatter | BlockShape::RawOther => {
+            (0.0, if compact { 0.95 * n } else { n * gap_scale })
+        }
+        BlockShape::List { starts_math, ends_math } => {
+            let (base_mt, base_mb) = if compact {
+                (0.95 * n, 0.95 * n)
+            } else {
+                (0.75 * n * gap_scale, n * gap_scale)
+            };
+            let math_g = reading_style.math_gap_em() * n;
+            let mt = if starts_math { base_mt.max(math_g) } else { base_mt };
+            let mb = if ends_math { base_mb.max(math_g) } else { base_mb };
+            (first(mt), mb)
+        }
+        BlockShape::MathDisplay => {
+            let g = reading_style.math_gap_em() * n;
+            (first(g), g)
+        }
+        BlockShape::Quote | BlockShape::RawQuote => {
+            let g = if compact { 0.95 * n } else { 1.3 * n * gap_scale };
+            (first(g), g)
+        }
+        BlockShape::Details => {
+            (0.0, if compact { 0.95 * n } else { n * gap_scale })
+        }
+        BlockShape::RawTable => {
+            let g = if compact { 0.95 * n } else { 1.4 * n * gap_scale };
+            (first(g), g)
+        }
+        BlockShape::RawCode => {
+            let g = if compact { 0.95 * n } else { 1.25 * n * gap_scale };
+            (first(g), g)
+        }
+        BlockShape::RawRule => {
+            let g = if compact { 0.95 * n } else { 2.0 * n * gap_scale };
+            (first(g), g)
+        }
+        // `.columns`: `margin: var(--gap-col-y) 0` (1em).
+        BlockShape::RawHtmlColumns => {
+            let g = if compact { 0.95 * n } else { n * gap_scale };
+            (first(g), g)
+        }
+        BlockShape::RawHtmlOther => (0.0, 0.0),
+    };
+    (mt, if e.sec_last { 0.0 } else { mb })
+}
+
+/// Gap between consecutive blocks inside one list item (`editor.rs` & `linkpreview.rs`).
+pub fn list_child_gap(prev: &Block, cur: &Block, rs: crate::settings::ReadingStyle, n: f32) -> f32 {
+    let base = if matches!(cur, Block::List { .. }) {
+        rs.list_item_gap_em() * n
+    } else {
+        rs.list_para_gap_em() * n
+    };
+    let prev_math = matches!(prev, Block::MathDisplay { .. });
+    let cur_math = matches!(cur, Block::MathDisplay { .. });
+    if prev_math && cur_math {
+        (rs.math_pair_gap_em() * n).max(base)
+    } else if prev_math || cur_math {
+        (rs.math_gap_em() * n).max(base)
+    } else {
+        base
+    }
+}
+
+/// Gap between adjacent list items (`editor.rs` & `linkpreview.rs`), giving
+/// display formulas at item edges the same breathing room as top-level math.
+pub fn list_item_gap(
+    prev: &marklore_core::model::ListItem,
+    cur: &marklore_core::model::ListItem,
+    rs: crate::settings::ReadingStyle,
+    n: f32,
+) -> f32 {
+    let base = rs.list_item_gap_em() * n;
+    let prev_math = matches!(prev.blocks.last(), Some(Block::MathDisplay { .. }));
+    let cur_math = matches!(cur.blocks.first(), Some(Block::MathDisplay { .. }));
+    if prev_math && cur_math {
+        (rs.math_pair_gap_em() * n).max(base)
+    } else if prev_math || cur_math {
+        (rs.math_gap_em() * n).max(base)
+    } else {
+        base
+    }
+}
+
+fn place_at(i: usize, shapes: &[BlockShape], e: &Entry, margins: &[(f32, f32)], pair_gap: f32) -> Place {
+    let shape = shapes[i];
+    let space_above = if i == 0 {
+        0.0
+    } else if shapes[i - 1] == BlockShape::MathDisplay && shape == BlockShape::MathDisplay {
+        pair_gap
+    } else {
+        margins[i - 1].1.max(margins[i].0)
+    };
+    Place {
+        indent: 18.0 * e.depth as f32,
+        space_above,
+        title: matches!(shape, BlockShape::Heading(_)) && e.mt_kind == MtKind::None,
+        anchor: e.sig == Sig::Anchor,
+        rule_join: e.depth == 0
+            && e.sec_last
+            && !e.sec_first
+            && shape == BlockShape::RawRule,
+        wrap_align: marklore_core::rawview::WrapAlign::default(),
+    }
+}
+
+fn compute_from_shapes(shapes: Vec<BlockShape>, n: f32) -> (Vec<BlockShape>, Vec<Entry>, Vec<(f32, f32)>, Vec<Place>) {
+    let entries = entries_from_shapes(&shapes);
+    let margins: Vec<(f32, f32)> = shapes.iter().zip(&entries).map(|(&s, e)| margins_for_shape(s, e, n)).collect();
+    let pair_gap = crate::settings::current().reading_style.math_pair_gap_em() * n;
+    let places: Vec<Place> = (0..shapes.len())
+        .map(|i| place_at(i, &shapes, &entries[i], &margins, pair_gap))
+        .collect();
+    (shapes, entries, margins, places)
+}
+
+/// The place of every top-level block, for body text of `n` px.
+pub fn places(blocks: &[&Block], n: f32) -> Vec<Place> {
+    let shapes: Vec<BlockShape> = blocks.iter().map(|b| BlockShape::of(b)).collect();
+    compute_from_shapes(shapes, n).3
+}
+
+/// Span of top-level blocks replaced by one edit (`lo..old_hi` -> `lo..new_hi`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EditTouch {
+    pub(crate) lo: usize,
+    pub(crate) old_hi: usize,
+    pub(crate) new_hi: usize,
+    pub(crate) rev: u64,
+}
+
+/// Incremental cache of block shapes, section entries, and margins so edits that
+/// keep the touched blocks' shape/signature avoid a full-document walk.
+#[derive(Default)]
+pub(crate) struct PlacesCache {
+    shapes: Vec<BlockShape>,
+    entries: Vec<Entry>,
+    margins: Vec<(f32, f32)>,
+    size_bits: u32,
+    settings_rev: u64,
+}
+
+impl PlacesCache {
+    pub(crate) fn init(
+        blocks: &[marklore_core::Entry],
+        font_px: f32,
+        settings_rev: u64,
+    ) -> (Self, Vec<Place>) {
+        let shapes: Vec<BlockShape> = blocks.iter().map(|e| BlockShape::of(&e.block)).collect();
+        let (shapes, entries, margins, mut places) = compute_from_shapes(shapes, font_px);
+        apply_wrap_aligns(blocks, &mut places);
+        (
+            Self {
+                shapes,
+                entries,
+                margins,
+                size_bits: font_px.to_bits(),
+                settings_rev,
+            },
+            places,
+        )
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.shapes.clear();
+        self.entries.clear();
+        self.margins.clear();
+        self.settings_rev = 0;
+    }
+
+    pub(crate) fn matches(&self, font_px: f32, settings_rev: u64, block_len: usize) -> bool {
+        self.size_bits == font_px.to_bits()
+            && self.settings_rev == settings_rev
+            && self.shapes.len() == block_len
+    }
+
+    /// Updates `places` for `blocks` and returns top-level indices whose
+    /// `indent` or `space_above` changed (for list remeasurement).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync(
+        &mut self,
+        blocks: &[marklore_core::Entry],
+        font_px: f32,
+        settings_rev: u64,
+        touch: Option<EditTouch>,
+        prev_rev: u64,
+        doc_rev: u64,
+        places: &mut Vec<Place>,
+    ) -> Vec<usize> {
+        let size_bits = font_px.to_bits();
+        if prev_rev == doc_rev
+            && self.size_bits == size_bits
+            && self.settings_rev == settings_rev
+            && places.len() == blocks.len()
+        {
+            return Vec::new();
+        }
+
+        if prev_rev > 0
+            && prev_rev.wrapping_add(1) == doc_rev
+            && self.size_bits == size_bits
+            && self.settings_rev == settings_rev
+            && places.len() == self.shapes.len()
+            && self.entries.len() == self.shapes.len()
+            && self.margins.len() == self.shapes.len()
+            && let Some(t) = touch
+            && t.rev == doc_rev
+            && t.lo < t.old_hi
+            && t.lo < t.new_hi
+            && t.old_hi <= self.shapes.len()
+            && t.new_hi <= blocks.len()
+            && self.shapes.len() - (t.old_hi - t.lo) + (t.new_hi - t.lo) == blocks.len()
+            && !(t.lo..t.old_hi).any(|i| self.shapes[i] == BlockShape::RawHtmlOther)
+            && !(t.lo..t.new_hi).any(|i| matches!(blocks[i].block, Block::Raw { kind: RawKind::Html, .. }))
+        {
+            if t.old_hi == t.new_hi && blocks.len() == self.shapes.len() {
+                let mut all_eq = true;
+                let mut same_sig = true;
+                for i in t.lo..t.new_hi {
+                    let ns = BlockShape::of(&blocks[i].block);
+                    if ns != self.shapes[i] {
+                        all_eq = false;
+                        if ns.sig() != self.shapes[i].sig() {
+                            same_sig = false;
+                            break;
+                        }
+                    }
+                }
+                if all_eq {
+                    return Vec::new();
+                }
+                if same_sig {
+                    for i in t.lo..t.new_hi {
+                        let ns = BlockShape::of(&blocks[i].block);
+                        self.shapes[i] = ns;
+                        self.margins[i] = margins_for_shape(ns, &self.entries[i], font_px);
+                    }
+                    let pair_gap = crate::settings::current().reading_style.math_pair_gap_em() * font_px;
+                    let mut changed = Vec::new();
+                    let check_hi = (t.new_hi + 1).min(blocks.len());
+                    for i in t.lo..check_hi {
+                        let mut next_p = place_at(i, &self.shapes, &self.entries[i], &self.margins, pair_gap);
+                        next_p.wrap_align = places[i].wrap_align;
+                        if places[i].indent != next_p.indent
+                            || places[i].space_above != next_p.space_above
+                        {
+                            changed.push(i);
+                        }
+                        places[i] = next_p;
+                    }
+                    return changed;
+                }
+            } else if self.shapes[t.lo..t.old_hi]
+                .iter()
+                .all(|s| s.sig() == Sig::Body)
+            {
+                let new_shapes: Vec<BlockShape> = (t.lo..t.new_hi)
+                    .map(|i| BlockShape::of(&blocks[i].block))
+                    .collect();
+                if new_shapes.iter().all(|s| s.sig() == Sig::Body) {
+                    let first_entry = self.entries[t.lo];
+                    let was_last = self.entries[t.old_hi - 1].sec_last;
+                    let old_place_lo = places[t.lo];
+                    let old_place_after = places.get(t.old_hi).copied();
+                    let new_entries: Vec<Entry> = (0..new_shapes.len())
+                        .map(|k| Entry {
+                            sig: Sig::Body,
+                            depth: first_entry.depth,
+                            head_level: if k == 0 { first_entry.head_level } else { 0 },
+                            mt_kind: MtKind::None,
+                            sec_first: k == 0 && first_entry.sec_first,
+                            sec_last: k + 1 == new_shapes.len() && was_last,
+                        })
+                        .collect();
+                    let new_margins: Vec<(f32, f32)> = new_shapes
+                        .iter()
+                        .zip(&new_entries)
+                        .map(|(&s, e)| margins_for_shape(s, e, font_px))
+                        .collect();
+                    self.shapes.splice(t.lo..t.old_hi, new_shapes);
+                    self.entries.splice(t.lo..t.old_hi, new_entries);
+                    self.margins.splice(t.lo..t.old_hi, new_margins);
+                    places.splice(
+                        t.lo..t.old_hi,
+                        std::iter::repeat_n(Place::default(), t.new_hi - t.lo),
+                    );
+                    let pair_gap = crate::settings::current().reading_style.math_pair_gap_em() * font_px;
+                    for i in t.lo..t.new_hi {
+                        let mut next_p = place_at(i, &self.shapes, &self.entries[i], &self.margins, pair_gap);
+                        next_p.wrap_align = old_place_lo.wrap_align;
+                        places[i] = next_p;
+                    }
+                    let mut changed = Vec::new();
+                    if old_place_lo.indent != places[t.lo].indent
+                        || old_place_lo.space_above != places[t.lo].space_above
+                    {
+                        changed.push(t.lo);
+                    }
+                    if t.new_hi < blocks.len() {
+                        let mut next_p = place_at(
+                            t.new_hi,
+                            &self.shapes,
+                            &self.entries[t.new_hi],
+                            &self.margins,
+                            pair_gap,
+                        );
+                        next_p.wrap_align = old_place_after.map(|op| op.wrap_align).unwrap_or_default();
+                        if old_place_after.is_some_and(|op| {
+                            op.indent != next_p.indent || op.space_above != next_p.space_above
+                        }) {
+                            changed.push(t.new_hi);
+                        }
+                        places[t.new_hi] = next_p;
+                    }
+                    return changed;
+                }
+            }
+        }
+
+        let shapes: Vec<BlockShape> = blocks.iter().map(|e| BlockShape::of(&e.block)).collect();
+        let (shapes, entries, margins, mut new_places) = compute_from_shapes(shapes, font_px);
+        apply_wrap_aligns(blocks, &mut new_places);
+        let mut changed = Vec::new();
+        if !places.is_empty() {
+            let aligned = touch.filter(|t| {
+                t.rev == doc_rev
+                    && prev_rev.wrapping_add(1) == doc_rev
+                    && places.len() >= t.old_hi
+                    && places.len() - (t.old_hi - t.lo) + (t.new_hi - t.lo) == new_places.len()
+            });
+            for (i, p) in new_places.iter().enumerate() {
+                let old = match aligned {
+                    Some(t) if i >= t.lo && i < t.new_hi && t.old_hi != t.new_hi => continue,
+                    Some(t) if i >= t.new_hi => places.get(i + t.old_hi - t.new_hi),
+                    _ => places.get(i),
+                };
+                if old.is_none_or(|o| o.indent != p.indent || o.space_above != p.space_above || o.wrap_align != p.wrap_align) {
+                    changed.push(i);
+                }
+            }
+        }
+        *places = new_places;
+        self.shapes = shapes;
+        self.entries = entries;
+        self.margins = margins;
+        self.size_bits = size_bits;
+        self.settings_rev = settings_rev;
+        changed
+    }
+}
+
+/// Fast O(1)-per-block initial height estimate for `ListState::with_item_height_hints`
+/// so the scrollbar thumb starts near its true size and position before idle layout
+/// measures every block.
+pub(crate) fn estimate_block_heights(
+    blocks: &[&Block],
+    places: &[Place],
+    font_px: f32,
+    line_height: f32,
+    col_w: f32,
+    editable: bool,
+) -> Vec<Pixels> {
+    let n = blocks.len();
+    let scales = head_scale();
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(ix, block)| {
+            let place = places.get(ix).copied().unwrap_or_default();
+            if place.anchor {
+                return px(0.0);
+            }
+            let eff_w = (col_w - place.indent).max(120.0);
+            let body = estimate_block_body(block, font_px, line_height, eff_w, &scales);
+            let top_inset = if ix == 0 { 28.0 } else { 0.0 };
+            let bottom_pad = if editable && ix + 1 == n { 120.0 } else { 0.0 };
+            px((place.space_above + top_inset + body + bottom_pad).max(0.0))
+        })
+        .collect()
+}
+
+pub(crate) fn block_height_hint(
+    block: &Block,
+    font_px: f32,
+    line_height: f32,
+    eff_w: f32,
+) -> f32 {
+    let scales = head_scale();
+    estimate_block_body(block, font_px, line_height, eff_w, &scales)
+}
+
+fn estimate_block_body(
+    block: &Block,
+    font_px: f32,
+    line_height: f32,
+    eff_w: f32,
+    scales: &[f32; 6],
+) -> f32 {
+    match block {
+        Block::Paragraph(inlines) => {
+            if marklore_core::images::is_image_line(inlines) {
+                48.0
+            } else {
+                estimate_inlines_height(inlines, font_px, line_height, eff_w)
+            }
+        }
+        Block::Heading { level, content } => {
+            let h_fs = font_px * scales[((*level).clamp(1, 6) - 1) as usize];
+            estimate_inlines_height(content, h_fs, 1.3, eff_w)
+        }
+        Block::List { items, .. } => {
+            let inner_w = (eff_w - 1.6 * font_px).max(120.0);
+            let mut total = 0.0;
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    total += 0.25 * font_px;
+                }
+                if item.blocks.is_empty() {
+                    total += font_px * line_height;
+                } else {
+                    for (j, b) in item.blocks.iter().enumerate() {
+                        if j > 0 {
+                            total += 0.35 * font_px;
+                        }
+                        total += estimate_block_body(b, font_px, line_height, inner_w, scales);
+                    }
+                }
+            }
+            total.max(font_px * line_height)
+        }
+        Block::Quote(children) => {
+            let inner_w = (eff_w - 16.0).max(120.0);
+            let mut total = 0.5 * font_px;
+            for (j, b) in children.iter().enumerate() {
+                if j > 0 {
+                    total += 0.5 * font_px;
+                }
+                total += estimate_block_body(b, font_px, line_height, inner_w, scales);
+            }
+            total.max(font_px * line_height)
+        }
+        Block::Details { fold, children } => {
+            let inner_w = (eff_w - crate::detailsedit::DETAILS_INSET).max(80.0);
+            let summary = children
+                .first()
+                .map_or(font_px * line_height, |b| estimate_block_body(b, font_px, line_height, inner_w, scales));
+            if fold.folded || children.len() <= 1 {
+                summary
+            } else {
+                let mut total = summary;
+                for b in &children[1..] {
+                    total += font_px + estimate_block_body(b, font_px, line_height, inner_w, scales);
+                }
+                total
+            }
+        }
+        Block::MathDisplay { tex } => {
+            let rows = tex.matches("\\\\").count() as f32;
+            font_px * 2.4 + rows * (font_px * 1.4)
+        }
+        Block::Columns(cols) => {
+            let shares: Vec<Option<f32>> = cols.iter().map(|c| c.width_share()).collect();
+            let (widths, stacked) = marklore_core::columns::widths(&shares, eff_w);
+            let heights: Vec<f32> = cols.iter().zip(widths).map(|(c, cw)| {
+                c.blocks.iter().map(|b| estimate_block_body(b, font_px, line_height, cw, scales)).sum::<f32>()
+            }).collect();
+            if stacked { heights.into_iter().sum::<f32>() } else { heights.into_iter().fold(0.0f32, f32::max) }.max(font_px * line_height)
+        }
+        Block::Raw { kind, source } => match kind {
+            RawKind::FrontMatter => 40.0,
+            RawKind::Rule => font_px * 1.5,
+            RawKind::Code => {
+                if source.trim_start().starts_with("```mermaid") {
+                    240.0
+                } else {
+                    let lines = source.lines().count().saturating_sub(2).max(1) as f32;
+                    lines * (font_px * 0.85 * 1.5) + font_px * 1.2
+                }
+            }
+            RawKind::Table => {
+                let non_empty = source.lines().filter(|l| !l.trim().is_empty()).count();
+                let rows = non_empty.saturating_sub(1).max(1) as f32;
+                rows * (font_px * 2.1) + font_px * 0.5
+            }
+            RawKind::Html => {
+                if is_html_image_block(source) {
+                    48.0
+                } else if source.trim().starts_with("<!--") {
+                    0.0
+                } else {
+                    source.lines().count().max(1) as f32 * font_px * line_height
+                }
+            }
+            RawKind::Quote | RawKind::IndexRun | RawKind::Other => {
+                source.lines().count().max(1) as f32 * (font_px * 0.85 * 1.5) + font_px * 0.5
+            }
+        },
+    }
+}
+
+fn estimate_inlines_height(inlines: &[Inline], fs: f32, line_height: f32, eff_w: f32) -> f32 {
+    let cap_em = (eff_w / fs.max(1.0)).max(1.0);
+    let mut lines = 1usize;
+    let mut line_em = 0.0f32;
+    estimate_inlines_walk(inlines, cap_em, &mut lines, &mut line_em);
+    lines as f32 * fs * line_height
+}
+
+fn estimate_inlines_walk(
+    inlines: &[Inline],
+    cap_em: f32,
+    lines: &mut usize,
+    line_em: &mut f32,
+) {
+    let push_em = |em: f32, lines: &mut usize, line_em: &mut f32| {
+        if *line_em > 0.0 && *line_em + em > cap_em {
+            let extra = ((*line_em + em) / cap_em).floor() as usize;
+            *lines += extra.max(1);
+            *line_em = (*line_em + em) % cap_em;
+        } else if em > cap_em {
+            let extra = (em / cap_em).floor() as usize;
+            *lines += extra;
+            *line_em = em % cap_em;
+        } else {
+            *line_em += em;
+        }
+    };
+    for inl in inlines {
+        match inl {
+            Inline::Text { text, .. } => {
+                let em: f32 = text
+                    .chars()
+                    .map(|c| if c >= '\u{2E80}' { 1.0 } else { 0.52 })
+                    .sum();
+                push_em(em, lines, line_em);
+            }
+            Inline::Code { text, .. } => {
+                let em: f32 = text
+                    .chars()
+                    .map(|c| if c >= '\u{2E80}' { 1.0 } else { 0.58 })
+                    .sum();
+                push_em(em, lines, line_em);
+            }
+            Inline::Math { tex, .. } => {
+                let em = tex.chars().count() as f32 * 0.55 + 0.5;
+                push_em(em, lines, line_em);
+            }
+            Inline::Link { children, .. } | Inline::Html { children, .. } => {
+                estimate_inlines_walk(children, cap_em, lines, line_em);
+            }
+            Inline::Raw { source } => {
+                let em = source.chars().count() as f32 * 0.52;
+                push_em(em, lines, line_em);
+            }
+            Inline::SoftBreak | Inline::HardBreak => {
+                *lines += 1;
+                *line_em = 0.0;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{estimate_block_heights, list_child_gap, list_item_gap, places};
+    use marklore_core::details::Fold;
+    use marklore_core::model::{Block, Inline, ListItem, Marks, RawKind};
+
+    fn para(text: &str) -> Block {
+        Block::Paragraph(vec![Inline::Text {
+            text: text.to_string(),
+            marks: Marks::default(),
+        }])
+    }
+
+    #[test]
+    fn only_a_break_ending_a_top_level_section_joins_its_rail() {
+        let h = |level: u8| Block::Heading {
+            level,
+            content: vec![Inline::Text { text: "H".to_string(), marks: Marks::default() }],
+        };
+        let rule = || Block::Raw { source: "---".to_string(), kind: RawKind::Rule };
+        let blocks = [
+            rule(),        // 0: before any section
+            h(2),          // 1
+            para("a"),     // 2
+            rule(),        // 3: mid-section
+            para("b"),     // 4
+            h(3),          // 5
+            para("c"),     // 6
+            rule(),        // 7: ends a nested section
+            h(2),          // 8
+            para("d"),     // 9
+            rule(),        // 10: ends a top-level section
+            h(2),          // 11
+            rule(),        // 12: the section's only block
+        ];
+        let refs: Vec<&Block> = blocks.iter().collect();
+        let joined: Vec<usize> = places(&refs, 16.0).iter().enumerate()
+            .filter(|(_, p)| p.rule_join).map(|(i, _)| i).collect();
+        assert_eq!(joined, vec![10]);
+    }
+
+    #[test]
+    fn height_estimates_scale_across_block_kinds() {
+        let short_h = Block::Heading {
+            level: 2,
+            content: vec![Inline::Text {
+                text: "Heading".to_string(),
+                marks: Marks::default(),
+            }],
+        };
+        let long_p = para(&"word ".repeat(120));
+        let mut code_src = String::from("```rust\n");
+        for i in 0..35 {
+            code_src.push_str(&format!("let x_{i} = {i};\n"));
+        }
+        code_src.push_str("```");
+        let code = Block::Raw { kind: RawKind::Code, source: code_src };
+
+        let mut table_src = String::from("| A | B |\n| :--- | :--- |\n");
+        for i in 0..12 {
+            table_src.push_str(&format!("| r{i} | v{i} |\n"));
+        }
+        let table = Block::Raw { kind: RawKind::Table, source: table_src };
+        let math = Block::MathDisplay {
+            tex: "a = b \\\\ c = d \\\\ e = f".to_string(),
+        };
+        let list = Block::List {
+            start: None,
+            marker: '-',
+            tight: true,
+            items: (0..4).map(|i| ListItem::new(None, vec![para(&format!("item {i}"))])).collect(),
+        };
+        let folded = Block::Details {
+            fold: Fold {
+                head: "<details><summary>".into(),
+                tail: "</summary>".into(),
+                close: "</details>".into(),
+                open: false,
+                folded: true,
+            },
+            children: vec![para("summary"), long_p.clone()],
+        };
+        let open = Block::Details {
+            fold: Fold {
+                head: "<details open><summary>".into(),
+                tail: "</summary>".into(),
+                close: "</details>".into(),
+                open: true,
+                folded: false,
+            },
+            children: vec![para("summary"), long_p.clone()],
+        };
+
+        let blocks = [&short_h, &long_p, &code, &table, &math, &list, &folded, &open];
+        let p = places(&blocks, 16.0);
+        let h = estimate_block_heights(&blocks, &p, 16.0, 1.7, 680.0, true);
+        assert_eq!(h.len(), blocks.len());
+        assert!(h[0] < h[1], "short heading {:?} < long para {:?}", h[0], h[1]);
+        assert!(h[2] > h[1], "35-line code {:?} > long para {:?}", h[2], h[1]);
+        assert!(h[3] > h[0] * 3.0, "13-row table {:?} should be tall", h[3]);
+        assert!(h[4] > gpui::px(60.0), "3-row display math {:?}", h[4]);
+        assert!(h[5] > gpui::px(90.0), "4-item list {:?}", h[5]);
+        assert!(h[7] > h[6], "open details {:?} > folded {:?}", h[7], h[6]);
+    }
+
+    #[test]
+    fn places_cache_sync_matches_full_recompute() {
+        use super::{EditTouch, PlacesCache};
+        use marklore_core::doc::Document;
+
+        let check_sync = |cache: &mut PlacesCache,
+                          places: &mut Vec<super::Place>,
+                          doc: &Document,
+                          font_px: f32,
+                          srev: u64,
+                          touch: Option<EditTouch>,
+                          prev_rev: u64,
+                          doc_rev: u64| {
+            let changed = cache.sync(&doc.blocks, font_px, srev, touch, prev_rev, doc_rev, places);
+            let refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+            let full = super::places(&refs, font_px);
+            assert_eq!(places.len(), full.len());
+            for (i, (a, b)) in places.iter().zip(full.iter()).enumerate() {
+                assert_eq!(
+                    (a.indent, a.space_above, a.title, a.anchor, a.rule_join),
+                    (b.indent, b.space_above, b.title, b.anchor, b.rule_join),
+                    "mismatch at block {i}"
+                );
+            }
+            changed
+        };
+
+        let mut doc = Document::open("# Title\n\n## Sec\n\nFirst para.\n\nSecond para.\n\nThird para.\n");
+        let (mut cache, mut pl) = PlacesCache::init(&doc.blocks, 16.0, 1);
+
+        // 1. Plain paragraph edit -> no-op fast path.
+        doc.blocks[2].block = para("First para edited.");
+        let ch = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 2, old_hi: 3, new_hi: 3, rev: 2 }), 1, 2);
+        assert!(ch.is_empty());
+
+        // 2. Paragraph -> image paragraph (same Sig::Body, different margins).
+        doc.blocks[2].block = Block::Paragraph(vec![Inline::Raw {
+            source: "![alt](img.png)".to_string(),
+        }]);
+        let ch = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 2, old_hi: 3, new_hi: 3, rev: 3 }), 2, 3);
+        assert!(!ch.is_empty());
+
+        // 3. Last body block -> Rule at end of top-level section (`rule_join` + neighbor).
+        doc.blocks[4].block = Block::Raw {
+            source: "---".to_string(),
+            kind: RawKind::Rule,
+        };
+        let ch = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 4, old_hi: 5, new_hi: 5, rev: 4 }), 3, 4);
+        assert!(!ch.is_empty());
+
+        // 4. Paragraph -> Heading (Sig change fallback).
+        doc.blocks[3].block = Block::Heading {
+            level: 3,
+            content: vec![Inline::Text { text: "Sub".to_string(), marks: Marks::default() }],
+        };
+        let _ = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 3, old_hi: 4, new_hi: 4, rev: 5 }), 4, 5);
+
+        // 5. Heading level change.
+        doc.blocks[3].block = Block::Heading {
+            level: 2,
+            content: vec![Inline::Text { text: "Sub".to_string(), marks: Marks::default() }],
+        };
+        let _ = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 3, old_hi: 4, new_hi: 4, rev: 6 }), 5, 6);
+
+        // 6. Anchor toggle.
+        doc.blocks[2].block = Block::Raw {
+            source: "<a id=\"x\"></a>".to_string(),
+            kind: RawKind::Html,
+        };
+        let _ = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 2, old_hi: 3, new_hi: 3, rev: 7 }), 6, 7);
+
+        // 7. Splice body blocks (Enter split + 20-block paste) inside section and at EOF.
+        doc.blocks[2].block = para("Normal");
+        let _ = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 2, old_hi: 3, new_hi: 3, rev: 8 }), 7, 8);
+        doc.blocks.splice(2..3, (0..21).map(|k| marklore_core::Entry { block: para(&format!("P{k}")), origin: None }));
+        let ch = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 2, old_hi: 3, new_hi: 23, rev: 9 }), 8, 9);
+        assert!(ch.is_empty());
+        let last_ix = doc.blocks.len() - 1;
+        doc.blocks.splice(last_ix..last_ix + 1, [
+            marklore_core::Entry { block: para("Last A"), origin: None },
+            marklore_core::Entry { block: para("Last B"), origin: None },
+        ]);
+        let ch = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: last_ix, old_hi: last_ix + 1, new_hi: last_ix + 2, rev: 10 }), 9, 10);
+        assert_eq!(ch, vec![last_ix]);
+        let end_ix = doc.blocks.len() - 1;
+        doc.blocks.splice(end_ix..end_ix + 1, [
+            marklore_core::Entry { block: para("Last B1"), origin: None },
+            marklore_core::Entry { block: para("Last B2"), origin: None },
+        ]);
+        let ch = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: end_ix, old_hi: end_ix + 1, new_hi: end_ix + 2, rev: 11 }), 10, 11);
+        assert!(ch.is_empty());
+
+        // 8. Font size change.
+        let _ = check_sync(&mut cache, &mut pl, &doc, 20.0, 1, None, 11, 11);
+
+        // 9. Settings rev change.
+        let _ = check_sync(&mut cache, &mut pl, &doc, 20.0, 2, None, 11, 11);
+
+        // 10. Consecutive MathDisplay pair sync.
+        doc.blocks[2].block = Block::MathDisplay { tex: "x=1".into() };
+        let _ = check_sync(&mut cache, &mut pl, &doc, 16.0, 2, Some(EditTouch { lo: 2, old_hi: 3, new_hi: 3, rev: 12 }), 11, 12);
+        doc.blocks[3].block = Block::MathDisplay { tex: "y=2".into() };
+        let ch = check_sync(&mut cache, &mut pl, &doc, 16.0, 2, Some(EditTouch { lo: 3, old_hi: 4, new_hi: 4, rev: 13 }), 12, 13);
+        assert!(!ch.is_empty());
+    }
+
+    #[test]
+    fn display_math_spacing_is_uniform_across_paragraphs_lists_and_pairs() {
+        let p1 = para("before");
+        let m1 = Block::MathDisplay { tex: "x=1".into() };
+        let m2 = Block::MathDisplay { tex: "y=2".into() };
+        let p2 = para("after");
+        let list_with_math = Block::List {
+            start: None,
+            marker: '-',
+            tight: false,
+            items: vec![
+                ListItem::new(None, vec![para("item1"), m1.clone(), para("item1-after")]),
+                ListItem::new(None, vec![para("item2"), m2.clone()]),
+                ListItem::new(None, vec![para("item3"), m1.clone()]),
+            ],
+        };
+        let rs = crate::settings::current().reading_style;
+        let blocks = [&p1, &m1, &m2, &p2, &list_with_math, &p2];
+        let pl = places(&blocks, 16.0);
+        assert!((pl[1].space_above - rs.math_gap_em() * 16.0).abs() < 1e-4);
+        assert!((pl[2].space_above - rs.math_pair_gap_em() * 16.0).abs() < 1e-4);
+        assert!((pl[3].space_above - rs.math_gap_em() * 16.0).abs() < 1e-4);
+        assert!((pl[5].space_above - rs.math_gap_em() * 16.0).abs() < 1e-4);
+        if let Block::List { items, .. } = &list_with_math {
+            assert!((list_child_gap(&items[0].blocks[0], &items[0].blocks[1], rs, 16.0) - rs.math_gap_em() * 16.0).abs() < 1e-4);
+            assert!((list_child_gap(&items[0].blocks[1], &items[0].blocks[2], rs, 16.0) - rs.math_gap_em() * 16.0).abs() < 1e-4);
+            assert!((list_item_gap(&items[1], &items[2], rs, 16.0) - rs.math_gap_em() * 16.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn large_hinted_list_reports_zero_idle_unmeasured_unless_unknown_spliced() {
+        use gpui::{ListAlignment, ListState, px};
+        let small = ListState::new(12, ListAlignment::Top, px(0.))
+            .measure_in_idle_frames()
+            .with_item_height_hints(std::iter::repeat_n(px(20.), 12));
+        assert_eq!(small.idle_unmeasured(), 12);
+
+        let large = ListState::new(300, ListAlignment::Top, px(0.))
+            .measure_in_idle_frames()
+            .with_item_height_hints(std::iter::repeat_n(px(20.), 300));
+        assert_eq!(large.idle_unmeasured(), 0);
+        large.splice(10..11, 2);
+        assert_eq!(large.idle_unmeasured(), 2);
+    }
+}

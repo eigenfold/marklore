@@ -1,0 +1,3 @@
+# Limit 3: core write passed by bare name (e.g. `.map(save_note)`), including
+# aliases and multi-line argument lists, while keeping local variables clean.
+core-write:crates/marklore-gate/src/fx_bare.rs 5

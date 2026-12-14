@@ -1,0 +1,4 @@
+click-formula 设
+type +1
+key end
+save @OUT/s53-formula-click-opens.md

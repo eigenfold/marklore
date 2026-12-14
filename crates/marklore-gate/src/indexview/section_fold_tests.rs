@@ -1,0 +1,69 @@
+//! Section folds on an index page, driven through the editor (#T327).
+
+use std::path::PathBuf;
+
+use gpui::{ListOffset, px};
+
+use crate::editor::state_tests::test_editor;
+use crate::motion::{self, FoldKey};
+use crate::sectionfold::Level;
+
+use super::IndexSlot;
+
+const NOTE: &str = "Intro\n\n# A\n\n## A1\n\na1\n\na2\n\n# B\n\n## B1\n\nb1\n\nb2\n\n# C\n\n## C1\n\nc1\n\nc2\n";
+
+/// The list row of each block, as the index page last built it.
+fn rows(ed: &crate::editor::Editor) -> Vec<usize> {
+    ed.index_view.as_ref().map(|ix| ix.block_to_first_item.clone()).unwrap_or_default()
+}
+
+#[test]
+fn a_level_of_section_folds_moves_from_the_rebuilt_rows() {
+    gpui::TestAppContext::single().update(|cx| {
+        let ed = test_editor(PathBuf::from("Folder").join("index.md"), NOTE, cx);
+        ed.update(cx, |ed, cx| {
+            ed.index_view = Some(super::IndexViewState::new());
+            assert!(ed.modes.is_read() && ed.is_index_view());
+            ed.hidden_blocks();
+            super::load::sync_index_view(ed, cx);
+            let before = rows(ed);
+            assert!(
+                ed.index_view.as_ref().unwrap().slots.iter().take(before.len()).all(|s| matches!(s, IndexSlot::Prose { .. })),
+                "every block of the note is a prose row"
+            );
+
+            let owner = cx.entity_id();
+            let map = ed.sections();
+            let moving: Vec<(String, usize)> = map
+                .list
+                .iter()
+                .filter(|s| s.level == 2)
+                .map(|s| (s.key.clone(), s.head))
+                .collect();
+            assert_eq!(moving.len(), 3);
+            for (key, _) in &moving {
+                motion::fold_record_open_height(owner, ed.doc_rev, FoldKey::Section(key.clone()), 80.0);
+            }
+            // The view's top is section B's heading, so B1 is the row it stays put on.
+            let b_head = map.list.iter().find(|s| s.level == 1 && s.head > moving[0].1).unwrap().head;
+            ed.list.scroll_to(ListOffset { item_ix: before[b_head], offset_in_item: px(0.0) });
+
+            assert!(ed.fold_section_level(Level::Collapse, cx));
+            ed.hidden_blocks();
+            super::load::sync_index_view(ed, cx);
+            let after = rows(ed);
+
+            for (key, head) in &moving {
+                let (row, settle, _) = motion::fold_rows(owner, &FoldKey::Section(key.clone())).expect("section is moving");
+                assert_eq!(row, after[*head], "{key} moves from its rebuilt row");
+                assert_eq!(settle, after[*head]..after[*head] + 1);
+            }
+            let (_, _, anchor) = motion::fold_rows(owner, &FoldKey::Section(moving[1].0.clone())).unwrap();
+            assert_eq!(anchor, Some(after[moving[1].1]), "the view stays put on B1's rebuilt row");
+            // The folds above B1 and C1 took rows away: the rows did move.
+            assert!(after[moving[1].1] < before[moving[1].1]);
+            assert!(after[moving[2].1] < before[moving[2].1]);
+            motion::fold_finish_all(owner, false);
+        });
+    });
+}

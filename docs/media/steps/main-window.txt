@@ -1,0 +1,15 @@
+resize 1280x800
+settings-set theme light
+settings-set language zh
+settings-set typeface serif
+settings-set library-placement left
+settings-set outline-placement right
+settings-set outline-anchors all
+open-tree 02-理工与排版/频谱估计与窗函数.md
+mode read
+library-idle
+backlinks-wait
+wait-images
+scroll-pixels -168
+wait 400
+shot out/main-window.png

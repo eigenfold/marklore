@@ -1,0 +1,1248 @@
+//! Pure image parsing, source resolution, pixel density reading, and Electron-matching
+//! display sizing for `marklore-core` (no GUI dependency).
+
+use std::path::{Component, Path, PathBuf};
+
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+use crate::i18n::t;
+use crate::model::Inline;
+use crate::read::options;
+
+/// Maximum bytes read from the start of an image file to inspect its pixel density.
+pub const DENSITY_BYTES: usize = 256 * 1024;
+
+pub const MAX_LOCAL_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Default, Clone)]
+pub struct ImageGrants {
+    pub files: std::collections::HashSet<PathBuf>,
+    pub directories: std::collections::HashSet<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LocalImageInfo {
+    pub path: PathBuf,
+    pub authorized: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LocalImageError {
+    Missing,
+    Extension,
+    FileTypeOrSize,
+    Io(std::io::ErrorKind),
+}
+
+impl From<std::io::Error> for LocalImageError {
+    fn from(error: std::io::Error) -> Self {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => Self::Missing,
+            kind => Self::Io(kind),
+        }
+    }
+}
+
+/// Inspects a local image without reading its contents. Grants contain canonical
+/// paths. The note and library roots may still need symlink resolution.
+pub fn local_image_info<'a>(
+    path: &Path,
+    roots: impl IntoIterator<Item = &'a Path>,
+    grants: &ImageGrants,
+) -> Result<LocalImageInfo, LocalImageError> {
+    let path = path.canonicalize()?;
+    if !path.extension().and_then(|ext| ext.to_str()).is_some_and(allowed_extension) {
+        return Err(LocalImageError::Extension);
+    }
+    let meta = path.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_LOCAL_IMAGE_BYTES {
+        return Err(LocalImageError::FileTypeOrSize);
+    }
+    let authorized = grants.files.contains(&path)
+        || grants.directories.iter().any(|root| path.starts_with(root))
+        || roots.into_iter().filter_map(|root| root.canonicalize().ok())
+            .any(|root| path.starts_with(root));
+    Ok(LocalImageInfo { path, authorized })
+}
+
+/// Minimum longer-side display size (CSS px) before an icon keeps its 1x pixel size.
+pub const SMALLEST_DENSITY_PX: f32 = 48.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ImageWidth {
+    Percent(f32),
+    Pixels(f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageSpec {
+    pub src: String,
+    pub alt: String,
+    pub title: Option<String>,
+    pub width: Option<ImageWidth>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DataMime {
+    Png,
+    Jpeg,
+    Gif,
+    Webp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    Local(PathBuf),
+    DataUri { mime: DataMime, bytes: Vec<u8> },
+    RemoteDisabled { url: String },
+    Invalid { reason: &'static str },
+}
+
+/// Parses an HTML/image `width` value: `"60%"`, `"49.5%"`, `"300"`, or `"300px"`.
+pub fn parse_width(s: &str) -> Option<ImageWidth> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(pct) = t.strip_suffix('%') {
+        let v: f32 = pct.trim().parse().ok()?;
+        return (v.is_finite() && v > 0.0 && v <= 1000.0).then_some(ImageWidth::Percent(v));
+    }
+    let num = t
+        .strip_suffix("px")
+        .or_else(|| t.strip_suffix("PX"))
+        .unwrap_or(t)
+        .trim();
+    let v: f32 = num.parse().ok()?;
+    (v.is_finite() && v > 0.0).then_some(ImageWidth::Pixels(v))
+}
+
+/// Parses a standalone `<img ...>` / `<img ... />` tag into an `ImageSpec`.
+pub fn parse_img_tag(source: &str) -> Option<ImageSpec> {
+    let trimmed = source.trim();
+    if trimmed.len() < 5 || !trimmed.starts_with('<') || !trimmed.ends_with('>') {
+        return None;
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    let rest = inner
+        .strip_prefix("img")
+        .or_else(|| inner.strip_prefix("IMG"))
+        .or_else(|| {
+            (inner.len() >= 3 && inner[..3].eq_ignore_ascii_case("img")).then(|| &inner[3..])
+        })?;
+    if !rest.is_empty() && !rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '/') {
+        return None;
+    }
+    let mut body = rest.trim();
+    if let Some(stripped) = body.strip_suffix('/') {
+        body = stripped.trim_end();
+    }
+
+    let mut src: Option<String> = None;
+    let mut alt = String::new();
+    let mut title: Option<String> = None;
+    let mut width: Option<ImageWidth> = None;
+
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            if matches!(bytes[i], b'<' | b'>' | b'"' | b'\'') {
+                return None;
+            }
+            i += 1;
+        }
+        let name = body[name_start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut val = String::new();
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let quote = bytes[i];
+                i += 1;
+                let vstart = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                val = crate::rawview::decode_entities(&body[vstart..i]);
+                i += 1;
+            } else {
+                let vstart = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    if matches!(bytes[i], b'<' | b'>' | b'"' | b'\'' | b'`') {
+                        return None;
+                    }
+                    i += 1;
+                }
+                val = crate::rawview::decode_entities(&body[vstart..i]);
+            }
+        }
+        match name.as_str() {
+            "src" => src = Some(val),
+            "alt" => alt = val,
+            "title" => {
+                if !val.is_empty() {
+                    title = Some(val);
+                }
+            }
+            "width" => width = parse_width(&val),
+            _ => {}
+        }
+    }
+
+    let src = src?;
+    (!src.trim().is_empty()).then_some(ImageSpec {
+        src,
+        alt,
+        title,
+        width,
+    })
+}
+
+/// Parses an inline image raw token (`![alt](url)` or `<img ...>`).
+pub fn parse_inline_image(source: &str) -> Option<ImageSpec> {
+    let trimmed = source.trim();
+    if trimmed.starts_with("![") {
+        let events: Vec<(Event, _)> = if crate::read::has_active_ref_defs() {
+            let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
+                crate::read::lookup_active_ref_def(&broken.reference)
+                    .map(|(dest, title)| (dest.into(), title.into()))
+            };
+            Parser::new_with_broken_link_callback(trimmed, options(), Some(&mut cb))
+                .into_offset_iter()
+                .collect()
+        } else {
+            Parser::new_ext(trimmed, options()).into_offset_iter().collect()
+        };
+        let mut idx = 0usize;
+        if matches!(events.first(), Some((Event::Start(Tag::Paragraph), _))) {
+            idx = 1;
+        }
+        let (Event::Start(Tag::Image { dest_url, title, .. }), img_range) = events.get(idx)? else {
+            return None;
+        };
+        if img_range.start != 0 || img_range.end != trimmed.len() {
+            return None;
+        }
+        let mut alt = String::new();
+        let mut j = idx + 1;
+        let mut depth = 1usize;
+        while j < events.len() && depth > 0 {
+            match &events[j].0 {
+                Event::Start(_) => depth += 1,
+                Event::End(TagEnd::Image) => {
+                    depth -= 1;
+                }
+                Event::End(_) => depth = depth.saturating_sub(1),
+                Event::Text(t) | Event::Code(t) => alt.push_str(t),
+                Event::SoftBreak | Event::HardBreak => alt.push(' '),
+                _ => {}
+            }
+            j += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+        let title_str = title.to_string();
+        return Some(ImageSpec {
+            src: dest_url.to_string(),
+            alt,
+            title: (!title_str.is_empty()).then_some(title_str),
+            width: None,
+        });
+    }
+    if trimmed.starts_with('<') {
+        return parse_img_tag(trimmed);
+    }
+    None
+}
+
+pub(crate) fn is_ref_image_syntax(source: &str) -> bool {
+    let s = source.trim();
+    let Some(rest) = s.strip_prefix("![") else { return false };
+    if !rest.ends_with(']') {
+        return false;
+    }
+    let b = rest.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 1usize;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i = if i + 1 < b.len() && b[i + 1].is_ascii_punctuation() { i + 2 } else { i + 1 };
+            continue;
+        }
+        if b[i] == b'[' {
+            depth += 1;
+        } else if b[i] == b']' {
+            depth -= 1;
+            if depth == 0 {
+                let tail = &rest[i + 1..];
+                if tail.is_empty() || tail == "[]" {
+                    return true;
+                }
+                if let Some(inner) = tail.strip_prefix('[').and_then(|t| t.strip_suffix(']')) {
+                    return !inner.is_empty() && !inner.contains('[');
+                }
+                return false;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether `Inline::Raw { source }` represents an inline Markdown or HTML image.
+pub fn is_image_raw(source: &str) -> bool {
+    parse_inline_image(source).is_some() || is_ref_image_syntax(source)
+}
+
+/// Whether `inlines` is a paragraph of images only (matching Electron `imageLine`).
+pub fn is_image_line(inlines: &[Inline]) -> bool {
+    let mut images = 0usize;
+    for item in inlines {
+        match item {
+            Inline::Raw { source } if is_image_raw(source) => images += 1,
+            Inline::SoftBreak => {}
+            Inline::Text { text, .. } if text.trim().is_empty() => {}
+            _ => return false,
+        }
+    }
+    images > 0
+}
+
+/// Whether `inlines` is a side-by-side image row (matching Electron `lineClass`: 2+ images, all with explicit `width`).
+pub fn is_image_row(inlines: &[Inline]) -> bool {
+    let mut count = 0usize;
+    for item in inlines {
+        match item {
+            Inline::Raw { source } => {
+                let Some(spec) = parse_inline_image(source) else {
+                    return false;
+                };
+                if spec.width.is_none() {
+                    return false;
+                }
+                count += 1;
+            }
+            Inline::SoftBreak => {}
+            Inline::Text { text, .. } if text.trim().is_empty() => {}
+            _ => return false,
+        }
+    }
+    count > 1
+}
+
+/// Best-effort UTF-8 percent decoding (keeps malformed `%` sequences literal).
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                let start = i;
+                let mut seq = vec![(hi << 4) | lo];
+                i += 3;
+                while i + 2 < bytes.len() && bytes[i] == b'%' {
+                    if let (Some(h2), Some(l2)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                        seq.push((h2 << 4) | l2);
+                        i += 3;
+                    } else {
+                        break;
+                    }
+                }
+                match std::str::from_utf8(&seq) {
+                    Ok(valid) => out.extend_from_slice(valid.as_bytes()),
+                    Err(_) => out.extend_from_slice(&bytes[start..i]),
+                }
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            vals.push(0);
+            continue;
+        }
+        if pad > 0 {
+            return None;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    if vals.len() % 4 != 0 || pad > 2 || vals.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    for (idx, chunk) in vals.chunks_exact(4).enumerate() {
+        let last = idx + 1 == vals.len() / 4;
+        let n = ((chunk[0] as u32) << 18)
+            | ((chunk[1] as u32) << 12)
+            | ((chunk[2] as u32) << 6)
+            | (chunk[3] as u32);
+        out.push(((n >> 16) & 0xff) as u8);
+        if !last || pad < 2 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if !last || pad == 0 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn parse_data_uri(src: &str) -> Option<ImageSource> {
+    if !has_prefix_ci(src, "data:") {
+        return None;
+    }
+    let rest = &src[5..];
+    let comma = rest.find(',')?;
+    let meta = rest[..comma].trim().to_ascii_lowercase();
+    let payload = &rest[comma + 1..];
+    let mime = match meta.as_str() {
+        "image/png;base64" => DataMime::Png,
+        "image/jpeg;base64" | "image/jpg;base64" => DataMime::Jpeg,
+        "image/gif;base64" => DataMime::Gif,
+        "image/webp;base64" => DataMime::Webp,
+        _ => {
+            return Some(ImageSource::Invalid {
+                reason: t("不支持的图片类型"),
+            });
+        }
+    };
+    match decode_base64(payload) {
+        Some(bytes) => Some(ImageSource::DataUri { mime, bytes }),
+        None => Some(ImageSource::Invalid {
+            reason: t("图片解码失败，请检查文件内容或同步状态。"),
+        }),
+    }
+}
+
+/// Decodes an SVG data URL for note display. Image export uses its own MIME allowlist.
+pub fn decode_svg_data_uri(src: &str) -> Option<Result<Vec<u8>, &'static str>> {
+    let src = image_src_inner(src);
+    if !has_prefix_ci(src, "data:image/svg+xml") {
+        return None;
+    }
+    let (meta, payload) = src[5..].split_once(',')?;
+    if !meta.split(';').next()?.eq_ignore_ascii_case("image/svg+xml") {
+        return None;
+    }
+    if src.len() > 8192 {
+        return Some(Err(t("无效图片路径")));
+    }
+    let payload = percent_decode(payload);
+    if meta.rsplit(';').next()?.eq_ignore_ascii_case("base64") {
+        Some(decode_base64(&payload).ok_or_else(|| t("无效的 SVG data URI")))
+    } else {
+        Some(Ok(payload.into_bytes()))
+    }
+}
+
+fn has_prefix_ci(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn has_uri_scheme(s: &str) -> bool {
+    let Some(colon) = s.find(':') else {
+        return false;
+    };
+    if colon == 0 {
+        return false;
+    }
+    let scheme = s[..colon].as_bytes();
+    scheme[0].is_ascii_alphabetic()
+        && scheme[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+}
+
+fn supported_image_ext(path: &str) -> bool {
+    let Some(dot) = path.rfind('.') else {
+        return false;
+    };
+    let ext = &path[dot + 1..];
+    // Strip query/fragment if any remained.
+    let ext = ext.split(['?', '#']).next().unwrap_or(ext);
+    allowed_extension(ext)
+}
+
+fn allowed_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif" | "svg"
+    )
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn image_src_inner(raw_src: &str) -> &str {
+    let trimmed = raw_src.trim();
+    trimmed
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(trimmed)
+        .trim()
+}
+
+/// Resolves an image `src` relative to `note_path`, matching Electron's
+/// `desktop/files.mjs` (`resolve` + `imageInfo`) and `src/markdown.js` rules.
+pub fn resolve_image_source(note_path: &Path, raw_src: &str) -> ImageSource {
+    resolve_image_source_inner(note_path, raw_src, true)
+}
+
+/// The editor checks the extension after resolving symlinks on the filesystem.
+pub fn resolve_editor_image_source(note_path: &Path, raw_src: &str) -> ImageSource {
+    resolve_image_source_inner(note_path, raw_src, false)
+}
+
+fn resolve_image_source_inner(note_path: &Path, raw_src: &str, check_extension: bool) -> ImageSource {
+    let inner = image_src_inner(raw_src);
+    if inner.is_empty() || inner.len() > 8192 {
+        return ImageSource::Invalid {
+            reason: t("无效图片路径"),
+        };
+    }
+
+    if let Some(data) = parse_data_uri(inner) {
+        return data;
+    }
+
+    if has_prefix_ci(inner, "http:")
+        || has_prefix_ci(inner, "https:")
+        || has_prefix_ci(inner, "javascript:")
+        || has_prefix_ci(inner, "blob:")
+    {
+        return ImageSource::RemoteDisabled {
+            url: inner.to_string(),
+        };
+    }
+
+    let mut decoded = percent_decode(inner);
+    if decoded.starts_with('<') && decoded.ends_with('>') && decoded.len() >= 2 {
+        decoded = decoded[1..decoded.len() - 1].to_string();
+    }
+
+    if has_prefix_ci(&decoded, "file:") {
+        let mut after = &decoded[5..];
+        if has_prefix_ci(after, "//localhost/") {
+            after = &after["//localhost".len()..];
+        } else if let Some(rest) = after.strip_prefix("//") {
+            if !rest.starts_with('/') && !has_windows_drive_prefix(rest) {
+                return ImageSource::Invalid {
+                    reason: t("暂不支持网络共享路径，请使用本机磁盘文件"),
+                };
+            }
+            after = rest;
+        }
+        let stripped_slashes = after.trim_start_matches('/');
+        if has_windows_drive_prefix(stripped_slashes) {
+            decoded = stripped_slashes.to_string();
+        } else {
+            decoded = after.to_string();
+        }
+    }
+
+    if decoded.starts_with("\\\\") || decoded.starts_with("//") {
+        return ImageSource::Invalid {
+            reason: t("暂不支持网络共享路径，请使用本机磁盘文件"),
+        };
+    }
+
+    if has_uri_scheme(&decoded) && !has_windows_drive_prefix(&decoded) {
+        return ImageSource::Invalid {
+            reason: t("不支持此链接协议"),
+        };
+    }
+
+    if check_extension && !supported_image_ext(&decoded) {
+        return ImageSource::Invalid {
+            reason: t("不支持的图片类型"),
+        };
+    }
+
+    let is_abs = has_windows_drive_prefix(&decoded) || decoded.starts_with('/');
+    let joined = if is_abs {
+        PathBuf::from(&decoded)
+    } else {
+        let base = note_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        base.join(&decoded)
+    };
+
+    ImageSource::Local(normalize_lexical(&joined))
+}
+
+// ---------------------------------------------------------------------------
+// Pixel density inspection (exact port of desktop/image-density.mjs)
+// ---------------------------------------------------------------------------
+
+/// Dots per inch as a display factor (`1.0`..=`4.0`), matching `densityFactor`.
+pub fn density_factor(x: f32, y: f32) -> f32 {
+    if !(x > 0.0 && y > 0.0) || (x - y).abs() > 1.0 {
+        return 1.0;
+    }
+    if x < 50.0 || x > 1200.0 || x <= 120.0 {
+        return 1.0;
+    }
+    for base in [72.0_f32, 96.0_f32] {
+        let f = x / base;
+        let whole = f.round();
+        if whole >= 2.0 && (f - whole).abs() < 0.05 {
+            return whole.min(4.0);
+        }
+    }
+    (((x / 96.0) * 4.0).round() / 4.0).clamp(1.0, 4.0)
+}
+
+fn clamp_factor(x: f32, y: f32) -> f32 {
+    density_factor(x, y).clamp(1.0, 4.0)
+}
+
+fn shown_density(factor: f32, width: u32, height: u32) -> f32 {
+    let longest = width.max(height) as f32;
+    if factor > 0.0 && (longest / factor) < SMALLEST_DENSITY_PX {
+        1.0
+    } else {
+        factor
+    }
+}
+
+fn u16_at(b: &[u8], at: usize, little: bool) -> u16 {
+    if little {
+        u16::from_le_bytes([b[at], b[at + 1]])
+    } else {
+        u16::from_be_bytes([b[at], b[at + 1]])
+    }
+}
+
+fn u32_at(b: &[u8], at: usize, little: bool) -> u32 {
+    if little {
+        u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+    } else {
+        u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+    }
+}
+
+fn png_density(b: &[u8]) -> f32 {
+    if b.len() < 24 {
+        return 1.0;
+    }
+    let width = u32_at(b, 16, false);
+    let height = u32_at(b, 20, false);
+    let mut at = 8usize;
+    while at + 8 <= b.len() {
+        let length = u32_at(b, at, false) as usize;
+        let kind = &b[at + 4..at + 8];
+        if kind == b"IDAT" || kind == b"IEND" {
+            break;
+        }
+        if kind == b"pHYs" && length == 9 && at + 17 <= b.len() {
+            if b[at + 16] != 1 {
+                return 1.0;
+            }
+            let x_dpi = u32_at(b, at + 8, false) as f32 * 0.0254;
+            let y_dpi = u32_at(b, at + 12, false) as f32 * 0.0254;
+            return shown_density(clamp_factor(x_dpi, y_dpi), width, height);
+        }
+        let Some(next) = at.checked_add(12).and_then(|n| n.checked_add(length)) else {
+            break;
+        };
+        at = next;
+    }
+    1.0
+}
+
+fn exif_density(b: &[u8]) -> Option<f32> {
+    if b.len() < 8 {
+        return None;
+    }
+    let little = match (b[0], b[1]) {
+        (b'I', b'I') => true,
+        (b'M', b'M') => false,
+        _ => return None,
+    };
+    if u16_at(b, 2, little) != 42 {
+        return None;
+    }
+    let ifd = u32_at(b, 4, little) as usize;
+    if ifd + 2 > b.len() {
+        return None;
+    }
+    let count = u16_at(b, ifd, little) as usize;
+    let mut x: Option<f32> = None;
+    let mut y: Option<f32> = None;
+    let mut unit: u16 = 2;
+    for i in 0..count {
+        let entry = ifd + 2 + i * 12;
+        if entry + 12 > b.len() {
+            break;
+        }
+        let tag = u16_at(b, entry, little);
+        let rational = || -> Option<f32> {
+            let at = u32_at(b, entry + 8, little) as usize;
+            if at + 8 > b.len() {
+                return None;
+            }
+            let denom = u32_at(b, at + 4, little);
+            (denom > 0).then(|| u32_at(b, at, little) as f32 / denom as f32)
+        };
+        match tag {
+            0x011a => x = rational(),
+            0x011b => y = rational(),
+            0x0128 => unit = u16_at(b, entry + 8, little),
+            _ => {}
+        }
+    }
+    let x = x?;
+    let scale = match unit {
+        3 => 2.54_f32,
+        2 => 1.0_f32,
+        _ => return Some(1.0),
+    };
+    Some(clamp_factor(x * scale, y.unwrap_or(x) * scale))
+}
+
+fn jpeg_density(b: &[u8]) -> f32 {
+    let mut jfif: Option<f32> = None;
+    let mut exif: Option<f32> = None;
+    let mut dims: Option<(u32, u32)> = None;
+    let mut at = 2usize;
+    while at + 4 <= b.len() {
+        if b[at] != 0xff {
+            break;
+        }
+        let marker = b[at + 1];
+        if marker == 0xda || marker == 0xd9 {
+            break;
+        }
+        if (0xc0..=0xcf).contains(&marker)
+            && !matches!(marker, 0xc4 | 0xc8 | 0xcc)
+            && at + 9 <= b.len()
+        {
+            dims = Some((u16_at(b, at + 7, false) as u32, u16_at(b, at + 5, false) as u32));
+        }
+        let length = u16_at(b, at + 2, false) as usize;
+        if length < 2 {
+            break;
+        }
+        let data = at + 4;
+        let end = (at + 2 + length).min(b.len());
+        if marker == 0xe0 && data + 12 <= end && &b[data..data + 5] == b"JFIF\0" {
+            let unit = b[data + 7];
+            let scale = match unit {
+                1 => Some(1.0_f32),
+                2 => Some(2.54_f32),
+                _ => None,
+            };
+            if let Some(s) = scale {
+                jfif = Some(clamp_factor(
+                    u16_at(b, data + 8, false) as f32 * s,
+                    u16_at(b, data + 10, false) as f32 * s,
+                ));
+            }
+        } else if marker == 0xe1 && data + 14 <= end && &b[data..data + 6] == b"Exif\0\0" {
+            if exif.is_none() {
+                exif = exif_density(&b[data + 6..end]);
+            }
+        }
+        at = at + 2 + length;
+    }
+    let factor = exif.or(jfif).unwrap_or(1.0);
+    match dims {
+        Some((w, h)) => shown_density(factor, w, h),
+        None => factor,
+    }
+}
+
+/// Reads the display density factor (`1.0`..=`4.0`) recorded in the leading bytes of a PNG or JPEG.
+pub fn image_density(bytes: &[u8]) -> f32 {
+    if bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47]) {
+        return png_density(bytes);
+    }
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        return jpeg_density(bytes);
+    }
+    1.0
+}
+
+// ---------------------------------------------------------------------------
+// Display sizing (matching src/style.css + src/image-layout.css + image-density.js)
+// ---------------------------------------------------------------------------
+
+/// Computes `(width, height)` in CSS pixels matching Electron's layout rules:
+/// - Explicit `width`: `Percent(p)` of `column_width`, or `Pixels(px)` capped to `column_width`;
+///   height follows the image's aspect ratio (ignoring density and `--image-max-height`).
+/// - Unsized: starts at `(nat_w / density, nat_h / density)`, caps width to `column_width` and
+///   height to `min(0.70 * viewport_height, 600.0)` while preserving aspect ratio (never upscales).
+pub fn compute_display_size(
+    nat_w: u32,
+    nat_h: u32,
+    density: f32,
+    explicit_width: Option<ImageWidth>,
+    column_width: f32,
+    viewport_height: f32,
+) -> (f32, f32) {
+    if nat_w == 0 || nat_h == 0 || column_width <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let nw = nat_w as f32;
+    let nh = nat_h as f32;
+    let aspect = nw / nh;
+
+    if let Some(ew) = explicit_width {
+        let target_w = match ew {
+            ImageWidth::Percent(pct) => (column_width * pct / 100.0).min(column_width),
+            ImageWidth::Pixels(px) => px.min(column_width),
+        }
+        .max(1.0);
+        return (target_w, (target_w / aspect).max(1.0));
+    }
+
+    let d = if density.is_finite() && density >= 1.0 {
+        density
+    } else {
+        1.0
+    };
+    let mut w = nw / d;
+    let mut h = nh / d;
+
+    if w > column_width {
+        w = column_width;
+        h = w / aspect;
+    }
+    let max_h = max_image_height(viewport_height);
+    if h > max_h && max_h > 0.0 {
+        h = max_h;
+        w = h * aspect;
+    }
+    (w.max(1.0), h.max(1.0))
+}
+
+/// Resolves an SVG's 1× dimensions or an explicit width within both layout caps.
+pub fn compute_svg_display_size(
+    natural: (f32, f32),
+    explicit_width: Option<ImageWidth>,
+    column_width: f32,
+    viewport_height: f32,
+) -> (f32, f32) {
+    if column_width <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let (nw, nh) = natural;
+    let width = match explicit_width {
+        Some(ImageWidth::Percent(pct)) => column_width * pct / 100.0,
+        Some(ImageWidth::Pixels(width)) => width,
+        None => nw,
+    }.min(column_width);
+    let aspect = nw / nh;
+    let height = width / aspect;
+    let max_height = max_image_height(viewport_height);
+    if height > max_height {
+        ((max_height * aspect).max(1.0), max_height.max(1.0))
+    } else {
+        (width.max(1.0), height.max(1.0))
+    }
+}
+
+fn max_image_height(viewport_height: f32) -> f32 {
+    if viewport_height > 0.0 {
+        (viewport_height * 0.70).min(600.0)
+    } else {
+        600.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_image_checks_canonical_roots_file_grants_type_and_size() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../target/local-image-check-{}", std::process::id()
+        )));
+        let library = fixture.0.join("library");
+        let notes = fixture.0.join("notes");
+        let outside = fixture.0.join("library-other");
+        for dir in [&library, &notes, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let inside = library.join("valid.PNG");
+        let sibling = notes.join("sibling.webp");
+        let granted = outside.join("grant.jpg");
+        let neighbor = outside.join("neighbor.avif");
+        let wrong = library.join("wrong.txt");
+        let large = library.join("large.png");
+        let dir_as_file = library.join("directory.svg");
+        for path in [&inside, &sibling, &granted, &neighbor, &wrong] {
+            std::fs::File::create(path).unwrap();
+        }
+        let large_file = std::fs::File::create(&large).unwrap();
+        large_file.set_len(MAX_LOCAL_IMAGE_BYTES).unwrap();
+        std::fs::create_dir(&dir_as_file).unwrap();
+
+        let roots = [library.as_path(), notes.as_path()];
+        let mut grants = ImageGrants::default();
+        let info = |path: &Path, grants: &ImageGrants| local_image_info(path, roots, grants);
+        assert!(info(&inside, &grants).unwrap().authorized);
+        assert!(info(&sibling, &grants).unwrap().authorized);
+        assert!(!info(&granted, &grants).unwrap().authorized);
+        assert_eq!(info(&wrong, &grants), Err(LocalImageError::Extension));
+        assert!(info(&large, &grants).unwrap().authorized);
+        large_file.set_len(MAX_LOCAL_IMAGE_BYTES + 1).unwrap();
+        assert_eq!(info(&large, &grants), Err(LocalImageError::FileTypeOrSize));
+        assert_eq!(info(&dir_as_file, &grants), Err(LocalImageError::FileTypeOrSize));
+        assert_eq!(info(&library.join("missing.png"), &grants), Err(LocalImageError::Missing));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let escape = library.join("escape.png");
+            symlink(granted.canonicalize().unwrap(), &escape).unwrap();
+            assert!(!info(&escape, &grants).unwrap().authorized);
+            let alias = notes.join("alias");
+            symlink(inside.canonicalize().unwrap(), &alias).unwrap();
+            assert_eq!(info(&alias, &grants), info(&inside, &grants));
+            let misleading = notes.join("bad.png");
+            symlink(wrong.canonicalize().unwrap(), &misleading).unwrap();
+            assert_eq!(info(&misleading, &grants), Err(LocalImageError::Extension));
+        }
+
+        grants.files.insert(granted.canonicalize().unwrap());
+        assert!(info(&granted, &grants).unwrap().authorized);
+        assert!(!info(&neighbor, &grants).unwrap().authorized);
+        grants.files.clear();
+        grants.directories.insert(outside.canonicalize().unwrap());
+        assert!(info(&granted, &grants).unwrap().authorized);
+        assert!(info(&neighbor, &grants).unwrap().authorized);
+    }
+
+    #[test]
+    fn decodes_svg_data_uris_for_notes() {
+        assert_eq!(decode_svg_data_uri("data:image/svg+xml;base64,PHN2Zy8+"), Some(Ok(b"<svg/>".to_vec())));
+        assert_eq!(decode_svg_data_uri("data:image/svg+xml;charset=UTF-8,%3Csvg%2F%3E"), Some(Ok(b"<svg/>".to_vec())));
+        assert!(matches!(decode_svg_data_uri("data:image/svg+xml;base64,!!"), Some(Err(_))));
+        assert_eq!(decode_svg_data_uri("data:image/png;base64,PHN2Zy8+"), None);
+    }
+
+    fn make_png_with_phys(width: u32, height: u32, ppm_x: u32, ppm_y: u32, unit: u8) -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        // IHDR (13 bytes)
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&[8, 2, 0, 0, 0]);
+        out.extend_from_slice(&0u32.to_be_bytes()); // CRC placeholder
+        // pHYs (9 bytes)
+        out.extend_from_slice(&9u32.to_be_bytes());
+        out.extend_from_slice(b"pHYs");
+        out.extend_from_slice(&ppm_x.to_be_bytes());
+        out.extend_from_slice(&ppm_y.to_be_bytes());
+        out.push(unit);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out
+    }
+
+    fn make_jpeg_jfif(width: u16, height: u16, unit: u8, x_den: u16, y_den: u16) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8];
+        // APP0 JFIF
+        out.extend_from_slice(&[0xff, 0xe0]);
+        out.extend_from_slice(&16u16.to_be_bytes());
+        out.extend_from_slice(b"JFIF\0");
+        out.extend_from_slice(&[1, 1, unit]);
+        out.extend_from_slice(&x_den.to_be_bytes());
+        out.extend_from_slice(&y_den.to_be_bytes());
+        out.extend_from_slice(&[0, 0]);
+        // SOF0
+        out.extend_from_slice(&[0xff, 0xc0]);
+        out.extend_from_slice(&11u16.to_be_bytes());
+        out.push(8);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[1, 1, 0x11, 0]);
+        out.extend_from_slice(&[0xff, 0xd9]);
+        out
+    }
+
+    fn make_jpeg_exif(width: u16, height: u16, dpi: u32) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8];
+        // APP1 Exif (little-endian TIFF)
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0 with 3 entries: XRes (0x011a), YRes (0x011b), ResUnit (0x0128)
+        let ifd_start = tiff.len();
+        let data_offset = (ifd_start + 2 + 3 * 12 + 4) as u32;
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        // XRes
+        tiff.extend_from_slice(&0x011au16.to_le_bytes());
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&data_offset.to_le_bytes());
+        // YRes
+        tiff.extend_from_slice(&0x011bu16.to_le_bytes());
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&(data_offset + 8).to_le_bytes());
+        // ResUnit = 2 (inches)
+        tiff.extend_from_slice(&0x0128u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&2u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        // Rational values
+        tiff.extend_from_slice(&dpi.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&dpi.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+
+        let app1_len = (2 + 6 + tiff.len()) as u16;
+        out.extend_from_slice(&[0xff, 0xe1]);
+        out.extend_from_slice(&app1_len.to_be_bytes());
+        out.extend_from_slice(b"Exif\0\0");
+        out.extend_from_slice(&tiff);
+        // SOF0
+        out.extend_from_slice(&[0xff, 0xc0]);
+        out.extend_from_slice(&11u16.to_be_bytes());
+        out.push(8);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[1, 1, 0x11, 0]);
+        out.extend_from_slice(&[0xff, 0xd9]);
+        out
+    }
+
+    #[test]
+    fn resolves_relative_encoded_spaces_absolute_file_and_remote_paths() {
+        let note = Path::new("/vault/notes/sub/doc.md");
+        assert_eq!(
+            resolve_image_source(note, "pic.png"),
+            ImageSource::Local(PathBuf::from("/vault/notes/sub/pic.png"))
+        );
+        assert_eq!(
+            resolve_image_source(note, "../assets/my%20photo.JPG"),
+            ImageSource::Local(PathBuf::from("/vault/notes/assets/my photo.JPG"))
+        );
+        assert_eq!(
+            resolve_image_source(note, "<dir with spaces/a%20b.webp>"),
+            ImageSource::Local(PathBuf::from("/vault/notes/sub/dir with spaces/a b.webp"))
+        );
+        assert_eq!(
+            resolve_image_source(note, "%E4%B8%AD%E6%96%87.png"),
+            ImageSource::Local(PathBuf::from("/vault/notes/sub/中文.png"))
+        );
+        assert_eq!(
+            resolve_image_source(note, "100%.png"),
+            ImageSource::Local(PathBuf::from("/vault/notes/sub/100%.png"))
+        );
+        assert_eq!(
+            resolve_image_source(note, "file:///tmp/shot.png"),
+            ImageSource::Local(PathBuf::from("/tmp/shot.png"))
+        );
+        assert_eq!(
+            resolve_image_source(note, "file:///C:/Users/demo/img%201.png"),
+            ImageSource::Local(PathBuf::from("C:/Users/demo/img 1.png"))
+        );
+        assert_eq!(
+            resolve_image_source(note, "C:/Abs/Path/test.jpeg"),
+            ImageSource::Local(PathBuf::from("C:/Abs/Path/test.jpeg"))
+        );
+        assert!(matches!(
+            resolve_image_source(note, "https://example.com/a.png"),
+            ImageSource::RemoteDisabled { .. }
+        ));
+        assert!(matches!(
+            resolve_image_source(note, "http://example.com/a.png"),
+            ImageSource::RemoteDisabled { .. }
+        ));
+        assert!(matches!(
+            resolve_image_source(note, "//server/share/a.png"),
+            ImageSource::Invalid { .. }
+        ));
+        assert!(matches!(
+            resolve_image_source(note, "ftp://example.com/a.png"),
+            ImageSource::Invalid { .. }
+        ));
+        assert!(matches!(
+            resolve_image_source(note, "notes.txt"),
+            ImageSource::Invalid { .. }
+        ));
+        // Tiny 1x1 PNG data URI
+        let data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+        assert!(matches!(
+            resolve_image_source(note, data_url),
+            ImageSource::DataUri { mime: DataMime::Png, .. }
+        ));
+    }
+
+    #[test]
+    fn reads_png_and_jpeg_density_and_respects_icon_floor() {
+        // 144 dpi => 5669 px/m => 2x
+        let p2x = make_png_with_phys(800, 600, 5669, 5669, 1);
+        assert_eq!(image_density(&p2x), 2.0);
+        // 192 dpi => 7559 px/m => 2x (for 96 base)
+        let p192 = make_png_with_phys(800, 600, 7559, 7559, 1);
+        assert_eq!(image_density(&p192), 2.0);
+        // 96 dpi => 3780 px/m => 1x
+        let p1x = make_png_with_phys(800, 600, 3780, 3780, 1);
+        assert_eq!(image_density(&p1x), 1.0);
+        // Small icon (64x64 at 2x -> 32 < 48) stays 1x
+        let icon = make_png_with_phys(64, 64, 5669, 5669, 1);
+        assert_eq!(image_density(&icon), 1.0);
+        // JPEG JFIF 144 dpi => 2x
+        let j2x = make_jpeg_jfif(1000, 500, 1, 144, 144);
+        assert_eq!(image_density(&j2x), 2.0);
+        // JPEG EXIF 216 dpi => 3x (72*3), 288 dpi => 4x (72*4)
+        let ex3x = make_jpeg_exif(1200, 900, 216);
+        assert_eq!(image_density(&ex3x), 3.0);
+        let ex4x = make_jpeg_exif(1200, 900, 288);
+        assert_eq!(image_density(&ex4x), 4.0);
+    }
+
+    #[test]
+    fn computes_display_size_matching_electron_rules() {
+        // Small PNG: never upscaled
+        assert_eq!(compute_display_size(120, 80, 1.0, None, 680.0, 780.0), (120.0, 80.0));
+        // Large JPEG: capped at column width (680) keeping 3:2 aspect
+        let (w, h) = compute_display_size(2400, 1600, 1.0, None, 680.0, 780.0);
+        assert!((w - 680.0).abs() < 0.01 && (h - 680.0 * 1600.0 / 2400.0).abs() < 0.1);
+        // Tall screenshot: capped at min(70vh, 600) = 546 for vh=780
+        let (w, h) = compute_display_size(400, 1200, 1.0, None, 680.0, 780.0);
+        assert!((h - 546.0).abs() < 0.01 && (w - 182.0).abs() < 0.1);
+        // High-DPI 2x screenshot: 1000x600 @2x => 500x300
+        assert_eq!(compute_display_size(1000, 600, 2.0, None, 680.0, 780.0), (500.0, 300.0));
+        // Explicit percentage width ignores density and max-height
+        assert_eq!(
+            compute_display_size(400, 800, 2.0, Some(ImageWidth::Percent(50.0)), 680.0, 780.0),
+            (340.0, 680.0)
+        );
+        // Explicit pixel width capped at column width
+        assert_eq!(
+            compute_display_size(400, 200, 1.0, Some(ImageWidth::Pixels(200.0)), 680.0, 780.0),
+            (200.0, 100.0)
+        );
+    }
+
+    #[test]
+    fn parses_markdown_and_html_images_and_image_rows() {
+        let md = parse_inline_image("![alt *text*](<my dir/img.png> \"hi\")").unwrap();
+        assert_eq!(md.src, "my dir/img.png");
+        assert_eq!(md.alt, "alt text");
+        assert_eq!(md.title.as_deref(), Some("hi"));
+        assert_eq!(md.width, None);
+
+        let html = parse_inline_image("<img src=\"a.png\" alt=\"A &amp; B\" width=\"49%\" />").unwrap();
+        assert_eq!(html.src, "a.png");
+        assert_eq!(html.alt, "A & B");
+        assert_eq!(html.width, Some(ImageWidth::Percent(49.0)));
+
+        let row = vec![
+            Inline::Raw { source: "<img src=\"a.png\" width=\"49%\">".into() },
+            Inline::Text { text: " ".into(), marks: Default::default() },
+            Inline::Raw { source: "<img src=\"b.png\" width=\"49%\">".into() },
+        ];
+        assert!(is_image_line(&row));
+        assert!(is_image_row(&row));
+
+        let plain_two = vec![
+            Inline::Raw { source: "![a](a.png)".into() },
+            Inline::Text { text: " ".into(), marks: Default::default() },
+            Inline::Raw { source: "![b](b.png)".into() },
+        ];
+        assert!(is_image_line(&plain_two));
+        assert!(!is_image_row(&plain_two));
+    }
+}

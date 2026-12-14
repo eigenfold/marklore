@@ -1,0 +1,145 @@
+set-now 2026-11-26 12:34
+# 1. Plain paragraph (no front matter) -> shot light & dark
+right-click Plain intro
+ctx-state
+shot @SHOT/menu-noprops-light.png
+theme dark
+shot @SHOT/menu-noprops-dark.png
+theme light
+key escape
+ctx-state
+
+# 2. Link menu: external site -> 编辑链接 / 打开链接 / 移除链接 + 添加链接…
+right-click external site
+ctx-state
+shot @SHOT/menu-link-light.png
+theme dark
+shot @SHOT/menu-link-dark.png
+theme light
+menu 打开链接
+dialog-state
+dialog-press 取消
+dialog-state
+
+# Note link -> opens target.md in a tab, then close tab back to run-note.md
+right-click target note
+ctx-state
+menu 打开链接
+tab-state
+tab-close
+tab-state
+
+# Edit external link href -> save x01.md
+right-click external site
+menu 编辑链接
+linkbox-state
+type https://example.org/updated
+key enter
+save @OUT/x01.md
+
+# Remove external link -> save x02.md
+right-click external site
+menu 移除链接
+save @OUT/x02.md
+
+# Add link over selection -> save x03.md
+caret-at plainphrase
+extend-after plainphrase
+right-click plainphrase
+ctx-state
+menu 添加链接…
+linkbox-state
+type https://added.test
+key enter
+save @OUT/x03.md
+
+# 3. Copy link to here (duplicate heading + CJK heading + explicit anchor paragraph)
+right-click-after Alpha
+ctx-state
+# Click the second Alpha heading directly via caret-at? Wait: "Alpha" matches first Alpha; let's target "中文 标题!" and "anchored paragraph"
+right-click 中文 标题!
+ctx-state
+menu 复制指向这里的链接
+clipboard
+toast-state
+
+right-click anchored paragraph
+ctx-state
+menu 复制指向这里的链接
+clipboard
+toast-state
+
+# 4. Table menu entries -> save x04..x14
+right-click-table 0 1 0
+ctx-state
+shot @SHOT/menu-table-light.png
+theme dark
+shot @SHOT/menu-table-dark.png
+theme light
+menu 上方插入行
+save @OUT/x04.md
+right-click-table 0 2 1
+menu 下方插入行
+save @OUT/x05.md
+right-click-table 0 1 0
+menu 左侧插入列
+save @OUT/x06.md
+right-click-table 0 0 3
+menu 右侧插入列
+save @OUT/x07.md
+right-click-table 0 1 1
+menu 这一列左对齐
+save @OUT/x08.md
+right-click-table 0 2 2
+menu 这一列居中
+save @OUT/x09.md
+right-click-table 0 0 0
+menu 这一列右对齐
+save @OUT/x10.md
+right-click-table 0 2 1
+menu 删除这一行
+save @OUT/x11.md
+right-click-table 0 1 3
+menu 删除这一列
+save @OUT/x12.md
+right-click-table 0 1 1
+menu 删除表格
+save @OUT/x13.md
+right-click End paragraph.
+ctx-state
+menu 插入表格
+save @OUT/x14.md
+
+# 5. Properties: 添加属性 -> Esc cancel (x15.md) -> 添加属性 -> commit (x16.md) -> 添加默认属性 (x17.md)
+right-click Plain intro
+menu 添加属性
+prop-state
+key escape
+prop-state
+save @OUT/x15.md
+
+right-click Plain intro
+menu 添加属性
+prop-state
+shot @SHOT/first-prop-light.png
+type author
+key tab
+type Alice
+key enter
+prop-state
+save @OUT/x16.md
+
+right-click Plain intro
+ctx-state
+menu 添加默认属性
+prop-state
+shot @SHOT/props-added-light.png
+theme dark
+shot @SHOT/props-added-dark.png
+theme light
+save @OUT/x17.md
+
+# Verify both property entries are now hidden when all default properties exist
+right-click Plain intro
+ctx-state
+key escape

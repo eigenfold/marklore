@@ -1,0 +1,105 @@
+refresh off
+frames 5
+settings-page appearance
+frames 10
+hover-at 822 96
+frames 3
+shot appearance.png
+settings-group appearance-advanced open
+frames 5
+scroll-at 600 400 -240
+frames 15
+shot appearance-advanced-open.png
+settings-group appearance-advanced close
+settings-page reading
+frames 10
+hover-at 822 96
+frames 3
+shot reading.png
+settings-group reading-fonts open
+settings-group reading-advanced open
+frames 5
+scroll-at 600 400 -480
+frames 15
+shot reading-advanced-open.png
+settings-group reading-fonts close
+settings-group reading-advanced close
+settings-page editing
+frames 10
+hover-at 822 96
+frames 3
+shot editing.png
+settings-set edit-split true
+settings-set rich-edit false
+frames 5
+shot editing-rich-off.png
+settings-set rich-edit true
+settings-set edit-split false
+settings-page navigation
+frames 10
+hover-at 822 96
+frames 3
+shot navigation.png
+settings-page ai
+frames 10
+hover-at 822 96
+frames 3
+shot ai.png
+settings-page system
+frames 10
+hover-at 822 96
+frames 3
+shot system.png
+settings-set theme dark
+frames 5
+settings-page appearance
+frames 10
+hover-at 822 96
+frames 3
+shot appearance-dark.png
+settings-group appearance-advanced open
+frames 5
+scroll-at 600 400 -240
+frames 15
+shot appearance-advanced-open-dark.png
+settings-group appearance-advanced close
+settings-page reading
+frames 10
+hover-at 822 96
+frames 3
+shot reading-dark.png
+settings-group reading-fonts open
+settings-group reading-advanced open
+frames 5
+scroll-at 600 400 -480
+frames 15
+shot reading-advanced-open-dark.png
+settings-group reading-fonts close
+settings-group reading-advanced close
+settings-page editing
+frames 10
+hover-at 822 96
+frames 3
+shot editing-dark.png
+settings-set edit-split true
+settings-set rich-edit false
+frames 5
+shot editing-rich-off-dark.png
+settings-set rich-edit true
+settings-set edit-split false
+settings-page navigation
+frames 10
+hover-at 822 96
+frames 3
+shot navigation-dark.png
+settings-page ai
+frames 10
+hover-at 822 96
+frames 3
+shot ai-dark.png
+settings-page system
+frames 10
+hover-at 822 96
+frames 3
+shot system-dark.png
+settings-close

@@ -1,0 +1,6 @@
+caret-at ，则导数为
+key backspace
+key backspace
+wait 700
+key ctrl-z
+save @OUT/s56-formula-delete-undo.md

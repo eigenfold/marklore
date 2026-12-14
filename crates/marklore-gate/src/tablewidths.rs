@@ -1,0 +1,372 @@
+//! A drawn table's column widths, by Electron's rules (`src/table-layout.js`
+//! `optimizeTable`, `src/tables.css`), measured with the window's own text
+//! layout (`marklore_core::tablewidths` holds the arithmetic).
+//!
+//! Cells are padded `0.62em 1em` (`0.45em 0.8em` in the compact style:
+//! `--pad-table-cell`); a header cell keeps room at its end for the sort
+//! button (`#rich .table-scroll th`: `max(18px, 1.15em) + 8px`). A table
+//! whose columns fit at their natural width takes the browser's own layout:
+//! that width, or the whole column with "full width" (`table-width`). One
+//! that does not fit gets Electron's reading widths when it lays the table
+//! out itself (at most 12 columns, no images), else the browser's layout
+//! between the columns' narrowest and natural widths.
+
+use gpui::{App, Pixels, Window, px};
+use marklore_core::Inline;
+use marklore_core::edit::Flat;
+use marklore_core::tablesort::cell_text;
+use marklore_core::tablewidths::{
+    WidthOption, auto_layout, choose_column_widths, readable_cell_min, reading_step, sample_rows,
+    width_choices,
+};
+
+use crate::images::ImageContext;
+use crate::textblock::{
+    Formulas, TextStyle, layout_unwrapped_with_footnotes, layout_with_footnotes,
+};
+
+/// A table's cell padding and column widths.
+pub(crate) struct Columns {
+    pub pad_x: Pixels,
+    pub pad_y: Pixels,
+    /// A header cell's padding at its end (room for the sort button).
+    pub pad_end: Pixels,
+    pub boxes: Vec<Pixels>,
+}
+
+/// `--pad-table-cell`: `(vertical, horizontal)` in ems.
+fn cell_padding() -> (f32, f32) {
+    match crate::settings::current().reading_style {
+        crate::settings::ReadingStyle::Compact => (0.45, 0.8),
+        _ => (0.62, 1.0),
+    }
+}
+
+/// The room a header cell keeps at its end for the sort button
+/// (`padding-inline-end: calc(max(18px, 1.15em) + 8px)`).
+pub(crate) fn header_end_pad(style: &TextStyle) -> Pixels {
+    px((1.15 * f32::from(style.size)).max(18.0) + 8.0)
+}
+
+/// What one cell measures: its natural width (no wrapping), its narrowest
+/// (its longest unbreakable piece), its widest inline object, and its text length.
+struct Measure {
+    natural: f32,
+    narrowest: f32,
+    atomic: f32,
+    length: usize,
+}
+
+/// One cell's content, kept to measure it again at other widths.
+enum Content {
+    Runs(gpui::SharedString, Vec<gpui::TextRun>),
+    Rich(Flat),
+    Empty,
+}
+
+fn content(inlines: &[Inline], style: &TextStyle, caret_cells: bool) -> Content {
+    if inlines.is_empty() {
+        Content::Empty
+    } else if caret_cells || crate::rawdraw::needs_rich_layout(inlines) {
+        Content::Rich(Flat::from_inlines(inlines))
+    } else {
+        let (text, runs) = crate::rawdraw::inlines_to_runs(inlines, style);
+        if text.is_empty() { Content::Empty } else { Content::Runs(text, runs) }
+    }
+}
+
+fn measure(
+    inlines: &[Inline],
+    content: &Content,
+    style: &TextStyle,
+    image_room: Pixels,
+    images: Option<(&ImageContext, &App)>,
+    formulas: &Formulas,
+    window: &mut Window,
+) -> Measure {
+    let length = cell_text(inlines).encode_utf16().count();
+    match content {
+        Content::Empty => Measure { natural: 0.0, narrowest: 0.0, atomic: 0.0, length },
+        Content::Runs(text, runs) => {
+            let Ok(lines) = window.text_system().shape_text(text.clone(), style.size, runs, None, None) else {
+                return Measure { natural: 0.0, narrowest: 0.0, atomic: 0.0, length };
+            };
+            let (mut natural, mut narrowest) = (0.0f32, 0.0f32);
+            for line in &lines {
+                natural = natural.max(f32::from(line.unwrapped_layout.width));
+                // The pieces between line break opportunities (UAX #14, as
+                // the window wraps), trailing spaces left out.
+                thread_local! {
+                    static LINE_SEGMENTER: icu_segmenter::LineSegmenterBorrowed<'static> =
+                        icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default());
+                }
+                let s = line.text.as_ref();
+                let mut from = 0;
+                LINE_SEGMENTER.with(|seg| {
+                    for to in seg.segment_str(s) {
+                        if to <= from {
+                            continue;
+                        }
+                        let end = from + s[from..to].trim_end_matches([' ', '\n']).len();
+                        let w = line.unwrapped_layout.x_for_index(end) - line.unwrapped_layout.x_for_index(from);
+                        narrowest = narrowest.max(f32::from(w));
+                        from = to;
+                    }
+                });
+            }
+            Measure { natural, narrowest, atomic: 0.0, length }
+        }
+        Content::Rich(flat) => {
+            let layout = crate::rawdraw::with_active_footnotes(|fns| {
+                layout_unwrapped_with_footnotes(flat, style, image_room, formulas, images, fns, window)
+            });
+            let (natural, narrowest, atomic) = layout.intrinsic_widths(flat);
+            Measure { natural: f32::from(natural), narrowest: f32::from(narrowest), atomic: f32::from(atomic), length }
+        }
+    }
+}
+
+/// The height of a cell's text laid out `width` wide.
+fn height(content: &Content, style: &TextStyle, width: f32, formulas: &Formulas, window: &mut Window) -> f32 {
+    let line = f32::from(style.size) * style.line_height;
+    match content {
+        Content::Empty => line,
+        Content::Runs(text, runs) => {
+            let wrap = (width > 0.0).then(|| px(width.max(1.0)));
+            match window.text_system().shape_text(text.clone(), style.size, runs, wrap, None) {
+                Ok(lines) => lines.iter().map(|l| l.wrap_boundaries.len() + 1).sum::<usize>() as f32 * line,
+                Err(_) => line,
+            }
+        }
+        Content::Rich(flat) => {
+            let width = if width > 0.0 { px(width.max(1.0)) } else { Pixels::MAX };
+            let h = crate::rawdraw::with_active_footnotes(|fns| {
+                layout_with_footnotes(flat, style, width, formulas, fns, window).height
+            });
+            f32::from(h).max(line)
+        }
+    }
+}
+
+pub(crate) fn holds_image(inlines: &[Inline]) -> bool {
+    inlines.iter().any(|i| match i {
+        Inline::Raw { source } => {
+            let s = source.trim_start().to_ascii_lowercase();
+            s.starts_with("![") || s.starts_with("<img")
+        }
+        Inline::Link { children, .. } | Inline::Html { children, .. } => holds_image(children),
+        _ => false,
+    })
+}
+
+/// The columns of a table with `header` and `rows` (each row's cells, the
+/// header's count of columns `ncols`), drawn in a frame whose columns may
+/// take `max_table_w` and whose box takes `outer` (borders included, the
+/// width Electron's `available` is taken from).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn columns(
+    header: &[Vec<Inline>],
+    rows: &[Vec<Vec<Inline>>],
+    ncols: usize,
+    max_table_w: Pixels,
+    outer: Pixels,
+    full: bool,
+    caret_cells: bool,
+    has_images: bool,
+    images: Option<(&ImageContext, &App)>,
+    cell_style: &TextStyle,
+    header_style: &TextStyle,
+    formulas: &Formulas,
+    window: &mut Window,
+) -> Columns {
+    // Device-pixel rounding adapted from `gpui-kit` (`crates/base/src/text/node.rs:4284`, Apache-2.0).
+    let scale = window.scale_factor();
+    let device_ceil = |w: f32| (w * scale).ceil() / scale;
+    let em = f32::from(cell_style.size);
+    let (pad_y_em, pad_x_em) = cell_padding();
+    let pad_x = device_ceil(em * pad_x_em);
+    let pad_y = device_ceil(em * pad_y_em);
+    let pad_end = device_ceil(f32::from(header_end_pad(cell_style)));
+    let empty: Vec<Inline> = Vec::new();
+    // Row 0 is the header.
+    let cell = |r: usize, c: usize| -> &Vec<Inline> {
+        if r == 0 { header.get(c).unwrap_or(&empty) } else { rows[r - 1].get(c).unwrap_or(&empty) }
+    };
+    let style_of = |r: usize| if r == 0 { header_style } else { cell_style };
+    let grid = crate::settings::current().table_style == crate::settings::TableStyle::Grid;
+    let pads = |r: usize, c: usize| {
+        let border = if grid && c + 1 < ncols { 1.0 } else { 0.0 };
+        let end = if r == 0 { pad_end } else { pad_x };
+        pad_x + end + border
+    };
+    let nrows = rows.len() + 1;
+    let contents: Vec<Vec<Content>> =
+        (0..nrows).map(|r| (0..ncols).map(|c| content(cell(r, c), style_of(r), caret_cells)).collect()).collect();
+    let measures: Vec<Vec<Measure>> = (0..nrows)
+        .map(|r| {
+            (0..ncols).map(|c| {
+                let image_room = max_table_w - px(pads(r, c));
+                measure(cell(r, c), &contents[r][c], style_of(r), image_room, images, formulas, window)
+            }).collect()
+        })
+        .collect();
+
+    // Keep each column at least as wide as its longest unbreakable word/atom
+    // (CSS min-content, floored at 2.5em) and give CJK text cells a readable
+    // 4em floor (capped at natural width) so narrow panes scroll instead of
+    // stacking ideographs one per line.
+    let min_content = |r: usize, c: usize| -> f32 {
+        let m = &measures[r][c];
+        readable_cell_min(
+            f64::from(m.narrowest),
+            f64::from(m.atomic),
+            f64::from(m.natural),
+            f64::from(em),
+        ) as f32
+    };
+    let min_box = 2.5 * em;
+    let native_min: Vec<f32> = (0..ncols)
+        .map(|c| {
+            (0..nrows)
+                .map(|r| device_ceil(min_content(r, c)) + pads(r, c))
+                .fold(min_box, f32::max)
+                + 1.0 / scale
+        })
+        .collect();
+    let natural_box: Vec<f32> = (0..ncols)
+        .map(|c| {
+            (0..nrows)
+                .map(|r| device_ceil(measures[r][c].natural) + pads(r, c))
+                .fold(min_box, f32::max)
+                + 1.0 / scale
+        })
+        .enumerate()
+        .map(|(c, w)| w.max(native_min[c]))
+        .collect();
+    let width = f32::from(max_table_w);
+    let to_f64 = |v: &[f32]| v.iter().map(|&x| f64::from(x)).collect::<Vec<f64>>();
+    let native: Vec<f32> =
+        auto_layout(&to_f64(&native_min), &to_f64(&natural_box), f64::from(width), full).into_iter().map(|w| w as f32).collect();
+    let done = |boxes: Vec<f32>| Columns { pad_x: px(pad_x), pad_y: px(pad_y), pad_end: px(pad_end), boxes: boxes.into_iter().map(px).collect() };
+
+    // Electron's reading widths (`optimizeTable`).
+    let available = (f32::from(outer) - 4.0).floor();
+    if ncols == 0 || ncols > 12 || available < 100.0 || has_images {
+        return done(native);
+    }
+    let samples: Vec<Vec<usize>> = (0..ncols)
+        .map(|c| sample_rows(&(0..nrows).map(|r| measures[r][c].length).collect::<Vec<_>>()))
+        .collect();
+    if samples.iter().enumerate().map(|(c, rs)| rs.iter().map(|&r| measures[r][c].length).sum::<usize>()).sum::<usize>() > 50000 {
+        return done(native);
+    }
+    let minimum: Vec<f64> = (0..ncols)
+        .map(|c| {
+            samples[c]
+                .iter()
+                .map(|&r| f64::from(min_content(r, c) + pads(r, c)) + 2.0)
+                .fold(f64::from(native_min[c]), f64::max)
+        })
+        .collect();
+    let natural: Vec<f64> = (0..ncols)
+        .map(|c| {
+            samples[c]
+                .iter()
+                .map(|&r| f64::from(measures[r][c].natural + pads(r, c)) + 2.0)
+                .fold(0.0, f64::max)
+                .max(minimum[c])
+        })
+        .collect();
+    let available = f64::from(available);
+    if natural.iter().sum::<f64>() <= available {
+        return done(native);
+    }
+    let fill = |widths: &[f64]| -> Vec<f32> {
+        let sum: f64 = widths.iter().sum();
+        widths.iter().map(|w| (w / sum * f64::from(width)) as f32).collect()
+    };
+    if minimum.iter().sum::<f64>() > available {
+        // Electron gives the narrowest widths and lets the table scroll sideways.
+        return done(overflow_widths(&minimum, &native_min));
+    }
+    let step = reading_step(available);
+    let choices = width_choices(&minimum, &natural, &to_f64(&native), available, step);
+    let line = |r: usize| f32::from(style_of(r).size) * style_of(r).line_height;
+    let mut options: Vec<Vec<WidthOption>> = Vec::with_capacity(ncols);
+    for c in 0..ncols {
+        let bases: Vec<f32> = samples[c].iter().map(|&r| height(&contents[r][c], style_of(r), 0.0, formulas, window)).collect();
+        let mut list = Vec::with_capacity(choices[c].len());
+        for &w in &choices[c] {
+            let cost: u32 = samples[c]
+                .iter()
+                .zip(&bases)
+                .map(|(&r, &base)| {
+                    let h = height(&contents[r][c], style_of(r), w as f32 - pads(r, c), formulas, window);
+                    ((h - base) / line(r)).round().max(0.0) as u32
+                })
+                .sum();
+            list.push(WidthOption { width: w, cost });
+        }
+        options.push(list);
+    }
+    let Some(chosen) = choose_column_widths(&options, available, step) else { return done(native) };
+    let reading = fill(&chosen);
+    // Not a taller table than the browser's own layout for fewer breaks.
+    let table_height = |boxes: &[f32], window: &mut Window| -> f32 {
+        (0..nrows)
+            .map(|r| (0..ncols).map(|c| height(&contents[r][c], style_of(r), boxes[c] - pads(r, c), formulas, window)).fold(0.0, f32::max))
+            .sum()
+    };
+    if table_height(&reading, window) > table_height(&native, window) + 2.0 {
+        return done(native);
+    }
+    done(reading)
+}
+
+fn overflow_widths(minimum: &[f64], native_min: &[f32]) -> Vec<f32> {
+    minimum
+        .iter()
+        .zip(native_min)
+        .map(|(&w, &lo)| (w as f32).max(lo))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overflow_widths;
+    use marklore_core::tablewidths::auto_layout;
+
+    #[test]
+    fn overflowing_table_keeps_readable_minimum_widths() {
+        let got = overflow_widths(&[90.0, 45.0, 120.0], &[60.0, 55.0, 100.0]);
+        assert_eq!(got, vec![90.0, 55.0, 120.0]);
+        assert!(got.iter().sum::<f32>() > 200.0);
+    }
+
+    #[test]
+    fn auto_layout_never_goes_below_min_content_and_overflows() {
+        let mins = [110.0, 140.0, 160.0, 120.0, 180.0];
+        let naturals = [110.0, 140.0, 180.0, 130.0, 260.0];
+        let got = auto_layout(&mins, &naturals, 576.0, false);
+        assert_eq!(got, mins);
+        assert!(got.iter().sum::<f64>() > 576.0);
+    }
+
+    #[test]
+    fn line_segmenter_breaks_cjk_per_character_but_keeps_ascii_words_whole() {
+        let seg = icu_segmenter::LineSegmenter::new_for_non_complex_scripts(Default::default());
+        let en: Vec<&str> = {
+            let s = "Rectangular Window";
+            let cuts: Vec<usize> = seg.segment_str(s).collect();
+            cuts.windows(2).map(|w| &s[w[0]..w[1]]).collect()
+        };
+        assert_eq!(en, vec!["Rectangular ", "Window"]);
+
+        let zh: Vec<&str> = {
+            let s = "窗函数对比";
+            let cuts: Vec<usize> = seg.segment_str(s).collect();
+            cuts.windows(2).map(|w| &s[w[0]..w[1]]).collect()
+        };
+        assert_eq!(zh, vec!["窗", "函", "数", "对", "比"]);
+    }
+}

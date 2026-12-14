@@ -1,0 +1,2352 @@
+//! The start page's table of contents (Electron `src/start-contents.js`):
+//! with a library open, each library folder is one row wrapping what the
+//! folder's index (`_目录.md`, `SUMMARY.md`) lists, in its order and nesting,
+//! drawn with the index view's shared row chrome (`indexrow.rs`). Pages the
+//! index leaves out come under "未列入目录"; a folder without an index lists
+//! its notes and subfolders. Read-only. Folders are read when first opened,
+//! off the UI thread, never all at once; folds are remembered
+//! (`marklore-gate.start-folds`, beside the session; not in scripted runs).
+
+#[cfg(feature = "shot")]
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use gpui::prelude::*;
+#[cfg(feature = "shot")]
+use gpui::{Bounds, Pixels, canvas};
+use gpui::{
+    AnyElement, App, Context, FocusHandle, ListAlignment, ListState, MouseButton, SharedString,
+    WeakEntity, Window, div, list, px,
+};
+use marklore_core::library;
+use marklore_core::treeops;
+
+use crate::indexrow;
+use crate::shell::Shell;
+use crate::shell_style::{index_page as ix_css, radius, space, start as css, typography, ui_font};
+
+/// Read again when shown after this long (the library changes on disk).
+const FRESH_SECS: u64 = 2;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Kind {
+    /// A folder: read when opened; a click opens its index page.
+    Folder(PathBuf),
+    /// A note, or a page an index links deeper ("a/b.md").
+    Note(PathBuf),
+    /// An index entry whose page is not there.
+    Missing,
+    /// The pages an index leaves out.
+    Group,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Node {
+    pub kind: Kind,
+    pub title: String,
+    pub children: Vec<Node>,
+}
+
+impl Node {
+    fn key(&self, parent: &str) -> String {
+        match &self.kind {
+            Kind::Folder(p) => format!("folder:{}", lower(p)),
+            Kind::Note(p) => format!("note:{}", lower(p)),
+            Kind::Missing => format!("missing:{parent}:{}", self.title),
+            Kind::Group => format!("group:{parent}"),
+        }
+    }
+}
+
+fn lower(p: &Path) -> String {
+    crate::ai_settings::plain(p).replace('\\', "/").to_lowercase()
+}
+
+fn note_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    [".md", ".markdown", ".mdown", ".mkd", ".txt"].iter().any(|e| lower.ends_with(e))
+}
+
+fn title_for(name: &str) -> String {
+    for ext in [".md", ".markdown", ".mdown", ".mkd", ".txt"] {
+        if name.len() > ext.len() && name.to_lowercase().ends_with(ext) {
+            return name[..name.len() - ext.len()].to_string();
+        }
+    }
+    name.to_string()
+}
+
+/// A link of an index that goes deeper than a direct child ("a/b.md"):
+/// its path under the folder; None for a site, an anchor or a way out.
+fn deeper_path(folder: &Path, href: &str) -> Option<PathBuf> {
+    let trimmed = href.trim();
+    let target = match trimmed.strip_prefix('<') {
+        Some(rest) => rest.split('>').next()?,
+        None => trimmed.split_whitespace().next()?,
+    };
+    let target = target.split(['#', '?']).next()?;
+    if target.is_empty() || target.starts_with(['/', '\\']) {
+        return None;
+    }
+    if let Some(colon) = target.find(':') {
+        let scheme = &target[..colon];
+        if scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+        {
+            return None;
+        }
+    }
+    let decoded = treeops::percent_decode(target).unwrap_or_else(|| target.to_string());
+    let parts: Vec<&str> = decoded.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
+    if parts.is_empty() || parts.contains(&"..") || !note_name(parts[parts.len() - 1]) {
+        return None;
+    }
+    Some(parts.iter().fold(folder.to_path_buf(), |p, part| p.join(part)))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FolderData {
+    pub heading: Option<String>,
+    pub rows: Vec<Node>,
+}
+
+/// The rows and optional index heading of one folder (Electron `folderRows`).
+pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
+    let entries = library::list(folder, folder)?;
+    let items: Vec<&library::Entry> = entries
+        .iter()
+        .filter(|e| !treeops::is_index_name(&e.name) && (e.directory || note_name(&e.name)))
+        .collect();
+    let as_node = |e: &library::Entry, title: Option<&str>| {
+        let title = title.filter(|t| !t.trim().is_empty()).map(str::to_string);
+        if e.directory {
+            // A folder goes by its own index heading (else its disk name),
+            // never by the entry text that lists it.
+            Node { kind: Kind::Folder(e.path.clone()), title: e.label.clone(), children: Vec::new() }
+        } else {
+            let own = if e.label != e.name { e.label.clone() } else { title_for(&e.name) };
+            Node { kind: Kind::Note(e.path.clone()), title: title.unwrap_or(own), children: Vec::new() }
+        }
+    };
+    let by_name: HashMap<String, usize> = items.iter().enumerate().map(|(i, e)| (e.name.to_lowercase(), i)).collect();
+    let mut listed = vec![false; items.len()];
+    let mut rows = Vec::new();
+    let text = treeops::find_index_file(folder).and_then(|p| std::fs::read_to_string(p).ok());
+    let heading = text
+        .as_deref()
+        .and_then(treeops::leading_heading)
+        .map(|h| h.title)
+        .filter(|t| !t.trim().is_empty());
+    if let Some(text) = &text {
+        let index = treeops::parse_index(text);
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); index.entries.len()];
+        let mut roots = Vec::new();
+        for (i, e) in index.entries.iter().enumerate() {
+            match e.parent {
+                Some(p) => children[p].push(i),
+                None => roots.push(i),
+            }
+        }
+        fn build(
+            i: usize, index: &treeops::ParsedIndex, children: &[Vec<usize>], folder: &Path,
+            items: &[&library::Entry], by_name: &HashMap<String, usize>, listed: &mut [bool],
+            as_node: &dyn Fn(&library::Entry, Option<&str>) -> Node,
+        ) -> Node {
+            let entry = &index.entries[i];
+            let kids: Vec<Node> = children[i]
+                .iter()
+                .map(|&c| build(c, index, children, folder, items, by_name, listed, as_node))
+                .collect();
+            let title = unescape(&entry.text);
+            let hit = treeops::child_name(&entry.href).and_then(|n| by_name.get(&n.to_lowercase()).copied());
+            if let Some(ix) = hit {
+                listed[ix] = true;
+                let mut node = as_node(items[ix], Some(&title));
+                node.children = kids;
+                return node;
+            }
+            // A folder deeper than a direct child (`a/b/_目录.md`) goes by its
+            // own heading, else its disk name; a missing one keeps the entry text.
+            if let Some((dir, name)) = library::linked_folder(folder, &entry.href) {
+                return Node { kind: Kind::Folder(dir), title: name, children: kids };
+            }
+            match deeper_path(folder, &entry.href).filter(|p| p.is_file()) {
+                Some(path) => Node { kind: Kind::Note(path), title, children: kids },
+                None => Node { kind: Kind::Missing, title, children: kids },
+            }
+        }
+        for i in roots {
+            rows.push(build(i, &index, &children, folder, &items, &by_name, &mut listed, &as_node));
+        }
+    }
+    // `library::list` already puts folders first, then names in order.
+    let rest: Vec<Node> = items.iter().zip(&listed).filter(|(_, l)| !**l).map(|(e, _)| as_node(e, None)).collect();
+    if text.is_none() {
+        rows.extend(rest);
+    } else if !rest.is_empty() {
+        rows.push(Node { kind: Kind::Group, title: "未列入目录".into(), children: rest }); // i18n-key
+    }
+    Ok(FolderData { heading, rows })
+}
+
+/// The rows of one folder (Electron `folderRows`).
+#[cfg(test)]
+pub(crate) fn folder_rows(folder: &Path) -> std::io::Result<Vec<Node>> {
+    folder_data(folder).map(|d| d.rows)
+}
+
+fn unescape(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    let mut chars = label.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(n @ ('\\' | '[' | ']')) => out.push(n),
+                Some(n) => {
+                    out.push('\\');
+                    out.push(n);
+                }
+                None => out.push('\\'),
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+enum Loaded {
+    Loading,
+    Ready { heading: Option<String>, rows: Rc<Vec<Node>>, at: Instant },
+    Failed,
+}
+
+/// What a click on a row asks the shell for.
+#[derive(Clone)]
+pub(crate) enum Open {
+    Note(PathBuf),
+    Folder(PathBuf),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FlatRow {
+    pub id_path: String,
+    pub fold_key: String,
+    pub level: usize,
+    pub kind: Kind,
+    pub title: String,
+    pub expandable: bool,
+    pub closed: bool,
+    pub ancestor_rails: Vec<(usize, String)>,
+    pub top_pad: f32,
+}
+
+#[cfg(feature = "shot")]
+#[derive(Default)]
+struct StartShotBounds {
+    rows: HashMap<String, Bounds<Pixels>>,
+    twisties: HashMap<String, Bounds<Pixels>>,
+    rails: HashMap<String, Bounds<Pixels>>,
+}
+
+#[derive(Default)]
+struct FoldWriter {
+    latest: AtomicU64,
+    io: Mutex<()>,
+}
+
+impl FoldWriter {
+    fn next_seq(&self) -> u64 {
+        self.latest.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn write_if_latest(&self, seq: u64, path: &Path, text: &str) -> std::io::Result<bool> {
+        let _guard = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        if self.latest.load(Ordering::Acquire) != seq {
+            return Ok(false);
+        }
+        crate::settings::write_atomic(path, text.as_bytes())?;
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartAction {
+    OpenFile,
+    OpenFolder,
+    NewNote,
+    OpenShowcase,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StartFocus {
+    Action(StartAction),
+    ClearRecent,
+    Recent(usize),
+    Row(String),
+}
+
+impl StartFocus {
+    fn id_str(&self) -> String {
+        match self {
+            Self::Action(StartAction::OpenFile) => "action:open".to_string(),
+            Self::Action(StartAction::OpenFolder) => "action:folder".to_string(),
+            Self::Action(StartAction::NewNote) => "action:new".to_string(),
+            Self::Action(StartAction::OpenShowcase) => "action:showcase".to_string(),
+            Self::ClearRecent => "recent:clear".to_string(),
+            Self::Recent(i) => format!("recent:{i}"),
+            Self::Row(fk) => format!("row:{fk}"),
+        }
+    }
+}
+
+pub(crate) fn start_focus_order(library: bool, recent_len: usize, rows: &[FlatRow]) -> Vec<StartFocus> {
+    let mut order = Vec::with_capacity(4 + usize::from(recent_len > 0) + recent_len + rows.len());
+    order.push(StartFocus::Action(StartAction::OpenFile));
+    order.push(StartFocus::Action(StartAction::OpenFolder));
+    order.push(StartFocus::Action(StartAction::NewNote));
+    if !library {
+        order.push(StartFocus::Action(StartAction::OpenShowcase));
+    }
+    if recent_len > 0 {
+        order.push(StartFocus::ClearRecent);
+    }
+    for i in 0..recent_len {
+        order.push(StartFocus::Recent(i));
+    }
+    for r in rows {
+        order.push(StartFocus::Row(r.fold_key.clone()));
+    }
+    order
+}
+
+pub(crate) fn step_start_tab(
+    order: &[StartFocus],
+    current: Option<&StartFocus>,
+    back: bool,
+) -> Option<StartFocus> {
+    use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
+    let cur = current.and_then(|c| order.iter().position(|x| x == c));
+    step_list_cursor(cur, ListStep::By(if back { -1 } else { 1 }), order.len(), |_| true, ListEdge::Wrap)
+        .map(|ix| order[ix].clone())
+}
+
+pub(crate) fn step_start_arrow(
+    current: Option<&StartFocus>,
+    key: &str,
+    library: bool,
+    recent_len: usize,
+    rows: &[FlatRow],
+) -> Option<StartFocus> {
+    let actions: &[StartAction] = if library {
+        &[
+            StartAction::OpenFile,
+            StartAction::OpenFolder,
+            StartAction::NewNote,
+        ]
+    } else {
+        &[
+            StartAction::OpenFile,
+            StartAction::OpenFolder,
+            StartAction::NewNote,
+            StartAction::OpenShowcase,
+        ]
+    };
+    let last_action = *actions.last().expect("non-empty actions");
+    match current {
+        None => match key {
+            "down" => {
+                if recent_len > 0 {
+                    Some(StartFocus::Recent(0))
+                } else if let Some(first) = rows.first() {
+                    Some(StartFocus::Row(first.fold_key.clone()))
+                } else {
+                    Some(StartFocus::Action(StartAction::OpenFile))
+                }
+            }
+            "up" => {
+                if let Some(last) = rows.last() {
+                    Some(StartFocus::Row(last.fold_key.clone()))
+                } else if recent_len > 0 {
+                    Some(StartFocus::Recent(recent_len - 1))
+                } else {
+                    Some(StartFocus::Action(last_action))
+                }
+            }
+            _ => None,
+        },
+        Some(StartFocus::Action(a)) => {
+            let ix = actions.iter().position(|x| x == a).unwrap_or(0);
+            if library {
+                match key {
+                    "left" => Some(StartFocus::Action(actions[ix.saturating_sub(1)])),
+                    "right" => Some(StartFocus::Action(actions[(ix + 1).min(actions.len() - 1)])),
+                    _ => None,
+                }
+            } else {
+                match key {
+                    "up" => Some(StartFocus::Action(actions[ix.saturating_sub(1)])),
+                    "down" => {
+                        if ix + 1 < actions.len() {
+                            Some(StartFocus::Action(actions[ix + 1]))
+                        } else if recent_len > 0 {
+                            Some(StartFocus::Recent(0))
+                        } else {
+                            Some(StartFocus::Action(actions[ix]))
+                        }
+                    }
+                    _ => None,
+                }
+            }
+        }
+        Some(StartFocus::ClearRecent) => match key {
+            "down" => (recent_len > 0).then_some(StartFocus::Recent(0)),
+            "up" => {
+                if !library {
+                    Some(StartFocus::Action(last_action))
+                } else {
+                    Some(StartFocus::ClearRecent)
+                }
+            }
+            _ => None,
+        },
+        Some(StartFocus::Recent(i)) => {
+            if recent_len == 0 {
+                return None;
+            }
+            match key {
+                "up" => {
+                    if *i > 0 {
+                        Some(StartFocus::Recent(i - 1))
+                    } else if !library {
+                        Some(StartFocus::Action(last_action))
+                    } else {
+                        Some(StartFocus::Recent(0))
+                    }
+                }
+                "down" => Some(StartFocus::Recent((*i + 1).min(recent_len - 1))),
+                _ => None,
+            }
+        }
+        Some(StartFocus::Row(fk)) => {
+            use crate::ctxmenu::{ListEdge, ListStep};
+            use crate::indexrow::HorizontalStep;
+            let h = HierarchyList::from_rows(project_start_rows(rows, false));
+            match key {
+                "up" | "down" => h
+                    .step_cursor(h.index_of_id(fk), ListStep::By(if key == "down" { 1 } else { -1 }), ListEdge::Clamp)
+                    .and_then(|i| h.row(i))
+                    .map(|r| StartFocus::Row(r.id.clone())),
+                "left" | "right" => match h.step_horizontal(h.index_of_id(fk)?, key == "right", false) {
+                    HorizontalStep::Focus(next) => Some(StartFocus::Row(h.row(next)?.id.clone())),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+    }
+}
+
+use crate::indexrow::{Disclosure, HierarchyList, HierarchyRow, RowRole};
+
+fn project_start_rows(rows: &[FlatRow], with_header: bool) -> Vec<HierarchyRow> {
+    with_header
+        .then(|| HierarchyRow::meta("", "start:header", 0, RowRole::Passive))
+        .into_iter()
+        .chain(rows.iter().map(|r| {
+            HierarchyRow::node(
+                r.fold_key.clone(),
+                format!("{}:{}", r.id_path, r.fold_key),
+                r.level.saturating_sub(1),
+                Disclosure::from_state(r.expandable, r.closed),
+                Some(r.fold_key.clone()),
+                if r.kind == Kind::Group { RowRole::Group } else { RowRole::Item },
+            )
+        }))
+        .collect()
+}
+
+fn extract_start_descendants(rows: &[FlatRow], key: &str) -> Option<(usize, Vec<FlatRow>)> {
+    let h = HierarchyList::from_rows(project_start_rows(rows, false));
+    let (anchor_ix, range) = h.descendant_range_by_fold_key(key)?;
+    Some((anchor_ix, rows[range].to_vec()))
+}
+
+pub(crate) struct StartContents {
+    focus: FocusHandle,
+    kb_focus: Option<StartFocus>,
+    roots: Vec<PathBuf>,
+    recent_shown: Vec<PathBuf>,
+    shell_weak: Option<WeakEntity<Shell>>,
+    folds: HashMap<String, bool>,
+    fold_writer: Arc<FoldWriter>,
+    loaded: HashMap<PathBuf, Loaded>,
+    flat_rows: Vec<FlatRow>,
+    hierarchy: HierarchyList,
+    rows_dirty: bool,
+    list_initialized: bool,
+    list: ListState,
+    smooth: Rc<crate::smooth_scroll::SmoothScroller>,
+    scrollbar: Rc<crate::scrollbar::Scrollbar>,
+    /// Hidden since last drawn: folders shown again are read again.
+    stale: bool,
+    hover: Option<String>,
+    on_open: Option<Rc<dyn Fn(Open, bool, &mut Window, &mut App)>>,
+    fold_clips: HashMap<crate::motion::FoldKey, Vec<FlatRow>>,
+    pending_expand_key: Option<String>,
+    fold_rev: u64,
+    last_had_library: Option<bool>,
+    cached_vp_h: f32,
+    #[cfg(feature = "shot")]
+    shot_bounds: Rc<RefCell<StartShotBounds>>,
+}
+
+fn folds_path() -> PathBuf {
+    crate::desktop::data_path("marklore-gate.start-folds")
+}
+
+fn merge_folder_children(nested: &[Node], loaded: &[Node]) -> Vec<Node> {
+    let mut all = nested.to_vec();
+    all.extend(
+        loaded
+            .iter()
+            .filter(|r| !nested.iter().any(|c| c.kind == r.kind))
+            .cloned(),
+    );
+    all
+}
+
+fn flatten_subtree(
+    node: &Node,
+    level: usize,
+    parent_key: &str,
+    id_path: String,
+    top_pad: f32,
+    _ancestor_rails: &[(usize, String)],
+    folds: &HashMap<String, bool>,
+    get_folder: &mut dyn FnMut(&Path) -> Option<(Option<String>, Rc<Vec<Node>>)>,
+    out: &mut Vec<FlatRow>,
+) {
+    let start = out.len();
+    let key = node.key(parent_key);
+    let lazy = matches!(node.kind, Kind::Folder(_));
+    let closed = folds.get(&key).copied().unwrap_or(level >= 2);
+    let mut heading_override = None;
+    let children: Option<Vec<Node>> = if lazy && !closed {
+        if let Kind::Folder(folder) = &node.kind
+            && let Some((heading, rows)) = get_folder(folder)
+        {
+            if level == 1 {
+                heading_override = heading;
+            }
+            Some(merge_folder_children(&node.children, &rows))
+        } else {
+            None
+        }
+    } else if !node.children.is_empty() {
+        Some(node.children.clone())
+    } else {
+        None
+    };
+    let expandable = if lazy {
+        children.as_ref().is_none_or(|c| !c.is_empty())
+    } else {
+        !node.children.is_empty()
+    };
+    out.push(FlatRow {
+        id_path: id_path.clone(),
+        fold_key: key.clone(),
+        level,
+        kind: node.kind.clone(),
+        title: heading_override.unwrap_or_else(|| node.title.clone()),
+        expandable,
+        closed,
+        ancestor_rails: Vec::new(),
+        top_pad,
+    });
+    if expandable && !closed
+        && let Some(kids) = children
+    {
+        for (i, child) in kids.iter().enumerate() {
+            flatten_subtree(child, level + 1, &key, format!("{id_path}.{i}"), space::S0, &[], folds, get_folder, out);
+        }
+    }
+    if level == 1 {
+        let h = HierarchyList::from_rows(project_start_rows(&out[start..], false));
+        for (i, row) in out[start..].iter_mut().enumerate() {
+            row.ancestor_rails = h.ancestor_rails(i);
+        }
+    }
+}
+
+impl StartContents {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let folds = if crate::appshell::scripted() {
+            HashMap::new()
+        } else {
+            std::fs::read_to_string(folds_path())
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        };
+        let list = ListState::new(1, ListAlignment::Top, px(crate::scrollbar::OVERDRAW))
+            .measure_in_idle_frames();
+        let hierarchy = HierarchyList::default();
+        let smooth = Rc::new(crate::smooth_scroll::SmoothScroller::for_view(
+            list.clone(),
+            cx.entity_id(),
+        ));
+        Self {
+            focus: cx.focus_handle(),
+            kb_focus: None,
+            roots: Vec::new(),
+            recent_shown: Vec::new(),
+            shell_weak: None,
+            folds,
+            fold_writer: Arc::default(),
+            loaded: HashMap::new(),
+            flat_rows: Vec::new(),
+            hierarchy,
+            rows_dirty: true,
+            list_initialized: false,
+            list,
+            smooth,
+            scrollbar: Rc::new(crate::scrollbar::Scrollbar::default()),
+            stale: false,
+            hover: None,
+            on_open: None,
+            fold_clips: HashMap::new(),
+            pending_expand_key: None,
+            fold_rev: 0,
+            last_had_library: None,
+            cached_vp_h: crate::motion::FOLD_SHORT_PX,
+            #[cfg(feature = "shot")]
+            shot_bounds: Rc::new(RefCell::new(StartShotBounds::default())),
+        }
+    }
+
+    /// The shell's contents list; a click on a page opens it in the shell.
+    pub(crate) fn entity(cx: &mut Context<crate::shell::Shell>) -> gpui::Entity<Self> {
+        let shell = cx.weak_entity();
+        cx.new(|cx| {
+            let mut s = Self::new(cx);
+            s.shell_weak = Some(shell.clone());
+            s.on_open = Some(Rc::new(move |open, keep_start, window, cx| {
+                let _ = shell.update(cx, |sh, cx| sh.open_start_entry(open, keep_start, window, cx));
+            }));
+            s
+        })
+    }
+
+    /// Updates the start page's roots and recent notes (called from `Shell::start_page`).
+    pub(crate) fn sync_page(
+        &mut self,
+        roots: Vec<PathBuf>,
+        recent: Vec<PathBuf>,
+        shell: WeakEntity<Shell>,
+    ) {
+        if roots != self.roots {
+            self.roots = roots;
+            self.loaded.retain(|k, _| self.roots.iter().any(|r| k.starts_with(r)));
+            self.fold_clips.clear();
+            self.pending_expand_key = None;
+            self.fold_rev = self.fold_rev.wrapping_add(1);
+            self.rows_dirty = true;
+        }
+        if recent != self.recent_shown {
+            self.recent_shown = recent;
+            self.rows_dirty = true;
+        }
+        self.sanitize_kb_focus();
+        self.shell_weak = Some(shell);
+    }
+
+    fn sanitize_kb_focus(&mut self) {
+        let valid = match &self.kb_focus {
+            None => true,
+            Some(StartFocus::Action(StartAction::OpenShowcase)) => self.roots.is_empty(),
+            Some(StartFocus::Action(_)) => true,
+            Some(StartFocus::ClearRecent) => !self.recent_shown.is_empty(),
+            Some(StartFocus::Recent(i)) => *i < self.recent_shown.len(),
+            Some(StartFocus::Row(fk)) => {
+                !self.roots.is_empty() && self.flat_rows.iter().any(|r| r.fold_key == *fk)
+            }
+        };
+        if !valid {
+            self.kb_focus = None;
+        }
+    }
+
+    pub(crate) fn clear_kb_focus(&mut self, cx: &mut Context<Self>) {
+        if self.kb_focus.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn reveal_kb_focus(&self) {
+        match &self.kb_focus {
+            Some(StartFocus::Action(_)) | Some(StartFocus::ClearRecent) | Some(StartFocus::Recent(_)) => {
+                self.hierarchy.reveal_index(0);
+            }
+            Some(StartFocus::Row(fk)) => {
+                self.hierarchy.reveal_id(fk);
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn handle_key_event(
+        &mut self,
+        ev: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = ev.keystroke.key.as_str();
+        let mods = &ev.keystroke.modifiers;
+        if mods.alt {
+            return false;
+        }
+        if matches!(key, "enter" | "space") && !mods.shift {
+            let Some(target) = self.kb_focus.clone() else {
+                return false;
+            };
+            let keep = mods.control || mods.platform;
+            self.activate_kb_focus(&target, keep, window, cx);
+            return true;
+        }
+        if mods.control || mods.platform {
+            return false;
+        }
+        if key == "tab" {
+            let order = start_focus_order(!self.roots.is_empty(), self.recent_shown.len(), &self.flat_rows);
+            if let Some(next) = step_start_tab(&order, self.kb_focus.as_ref(), mods.shift) {
+                self.kb_focus = Some(next);
+                self.reveal_kb_focus();
+                cx.notify();
+            }
+            return true;
+        }
+        if mods.shift {
+            return false;
+        }
+        if matches!(key, "up" | "down" | "left" | "right") {
+            if matches!(key, "left" | "right")
+                && let Some(StartFocus::Row(fk)) = &self.kb_focus
+                && let Some(ix) = self.hierarchy.index_of_id(fk)
+            {
+                match self.hierarchy.step_horizontal(ix, key == "right", false) {
+                    indexrow::HorizontalStep::Open(_) => {
+                        self.set_closed(fk.clone(), false, cx);
+                        return true;
+                    }
+                    indexrow::HorizontalStep::Close(_) => {
+                        self.set_closed(fk.clone(), true, cx);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            let library = !self.roots.is_empty();
+            if let Some(next) = step_start_arrow(
+                self.kb_focus.as_ref(),
+                key,
+                library,
+                self.recent_shown.len(),
+                &self.flat_rows,
+            ) {
+                self.kb_focus = Some(next);
+                self.reveal_kb_focus();
+                cx.notify();
+            }
+            return true;
+        }
+        self.handle_key_scroll(key, window, cx)
+    }
+
+    fn activate_kb_focus(
+        &mut self,
+        target: &StartFocus,
+        keep: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            StartFocus::Action(act) => {
+                let Some(sh) = self.shell_weak.clone() else { return };
+                let act = *act;
+                window.defer(cx, move |w, cx| {
+                    let _ = sh.update(cx, |s, cx| match act {
+                        StartAction::OpenFile => s.open_files_dialog(w, cx),
+                        StartAction::OpenFolder => s.open_folder_dialog(w, cx),
+                        StartAction::NewNote => s.new_note_with(keep, w, cx),
+                        StartAction::OpenShowcase => s.open_showcase(w, cx),
+                    });
+                });
+            }
+            StartFocus::ClearRecent => {
+                let Some(sh) = self.shell_weak.clone() else { return };
+                self.kb_focus = None;
+                window.defer(cx, move |_, cx| {
+                    let _ = sh.update(cx, |s, cx| s.clear_recent(cx));
+                });
+                cx.notify();
+            }
+            StartFocus::Recent(i) => {
+                let Some(sh) = self.shell_weak.clone() else { return };
+                let ix = *i;
+                window.defer(cx, move |w, cx| {
+                    let _ = sh.update(cx, |s, cx| s.open_recent_with(ix, keep, w, cx));
+                });
+            }
+            StartFocus::Row(fk) => {
+                let Some(row) = self.flat_rows.iter().find(|r| r.fold_key == *fk).cloned() else {
+                    return;
+                };
+                match row.kind {
+                    Kind::Note(p) => {
+                        if let Some(f) = self.on_open.clone() {
+                            window.defer(cx, move |w, cx| f(Open::Note(p), keep, w, cx));
+                        }
+                    }
+                    Kind::Folder(p) => {
+                        if let Some(f) = self.on_open.clone() {
+                            window.defer(cx, move |w, cx| f(Open::Folder(p), keep, w, cx));
+                        }
+                    }
+                    Kind::Group if row.expandable => {
+                        self.set_closed(row.fold_key, !row.closed, cx);
+                    }
+                    Kind::Group | Kind::Missing => {}
+                }
+            }
+        }
+    }
+
+    /// The start page left the window: what is shown next time is read again.
+    pub(crate) fn hidden(&mut self) {
+        self.stale = true;
+    }
+
+    pub(crate) fn page_scroll(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let view = f32::from(self.list.viewport_bounds().size.height);
+        if view <= 0.0 {
+            return;
+        }
+        let step = view * 0.875;
+        self.smooth
+            .clone()
+            .scroll_by(if down { step } else { -step }, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn scroll_edge(&mut self, end: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        self.smooth.cancel();
+        if end {
+            self.list.scroll_to_end();
+        } else {
+            self.list.scroll_to(gpui::ListOffset::default());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_key_scroll(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match key {
+            "pageup" => self.page_scroll(false, window, cx),
+            "pagedown" => self.page_scroll(true, window, cx),
+            "home" => self.scroll_edge(false, window, cx),
+            "end" => self.scroll_edge(true, window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    fn start_viewport_h(&self) -> f32 {
+        let h = f32::from(self.list.viewport_bounds().size.height);
+        if h > 1.0 { h.max(crate::motion::FOLD_SHORT_PX) } else { self.cached_vp_h }
+    }
+
+    fn measure_descendants_h(&self, desc: &[FlatRow], row_start_ix: usize) -> f32 {
+        desc.iter()
+            .enumerate()
+            .map(|(i, row)| {
+                self.list
+                    .item_span(row_start_ix + 1 + i)
+                    .map(|(_, h)| f32::from(h))
+                    .filter(|&h| h > 0.5)
+                    .unwrap_or(ix_css::ROW_MIN_H + row.top_pad)
+            })
+            .sum()
+    }
+
+    fn finish_fold_motions(&mut self, save_for_reversal: bool, cx: &mut Context<Self>) {
+        let (ranges, _) = crate::motion::fold_finish_all(cx.entity_id(), save_for_reversal);
+        if !self.fold_clips.is_empty() || self.pending_expand_key.is_some() {
+            self.fold_clips.clear();
+            self.pending_expand_key = None;
+            self.rows_dirty = true;
+        }
+        let count = self.list.item_count();
+        for r in &ranges {
+            let lo = r.start.min(count);
+            let hi = r.end.min(count);
+            if lo < hi {
+                self.list.remeasure_items(lo..hi);
+            }
+        }
+        if !ranges.is_empty() || self.rows_dirty {
+            cx.notify();
+        }
+    }
+
+    fn set_closed(&mut self, key: String, closed: bool, cx: &mut Context<Self>) {
+        let animate = crate::motion::enabled(cx);
+        let owner = cx.entity_id();
+        let anim_key = crate::motion::FoldKey::StartGroup(key.clone());
+        let already_animating = self.fold_clips.contains_key(&anim_key);
+        let collapse_snap = if !already_animating && closed && animate {
+            extract_start_descendants(&self.flat_rows, &key).map(|(anchor_ix, desc)| {
+                let open_h = self.measure_descendants_h(&desc, anchor_ix + 1);
+                (anchor_ix, desc, open_h)
+            })
+        } else {
+            None
+        };
+
+        self.folds.insert(key.clone(), closed);
+        self.rows_dirty = true;
+
+        let fctx = indexrow::FoldMotionCtx {
+            owner,
+            rev: self.fold_rev,
+            mode: 0,
+            viewport_h: self.start_viewport_h(),
+            animate,
+        };
+        let snap = collapse_snap.map(|(a, d, h)| (a + 1, d, Some(h)));
+        self.pending_expand_key = (!already_animating && snap.is_none() && !closed && animate).then(|| key.clone());
+        let anchor_item = self.hierarchy.index_of_id(&key).unwrap_or(1);
+        fctx.finish_toggle(&mut self.fold_clips, anim_key, already_animating, anchor_item, snap, closed);
+
+        if !crate::appshell::scripted() {
+            let text = serde_json::to_string(&self.folds).unwrap_or_default();
+            let path = folds_path();
+            let writer = self.fold_writer.clone();
+            let seq = writer.next_seq();
+            cx.background_executor().spawn(async move {
+                let _ = writer.write_if_latest(seq, &path, &text);
+            }).detach();
+        }
+        cx.notify();
+    }
+
+    /// The heading and rows of an open folder, read in the background the first
+    /// time (and again once shown after a while).
+    fn folder_entry(&mut self, folder: &Path, cx: &mut Context<Self>) -> Option<(Option<String>, Rc<Vec<Node>>)> {
+        let (cached, read) = match self.loaded.get(folder) {
+            Some(Loaded::Ready { heading, rows, at }) => (
+                Some((heading.clone(), rows.clone())),
+                self.stale && at.elapsed().as_secs() >= FRESH_SECS,
+            ),
+            Some(Loaded::Loading) => (None, false),
+            Some(Loaded::Failed) => (None, self.stale),
+            None => (None, true),
+        };
+        if read {
+            if cached.is_none() {
+                self.loaded.insert(folder.to_path_buf(), Loaded::Loading);
+            }
+            let path = folder.to_path_buf();
+            cx.spawn(async move |this, cx| {
+                let read = path.clone();
+                let result = cx.background_executor().spawn(async move { folder_data(&read) }).await;
+                let _ = this.update(cx, |s, cx| {
+                    let next = match result {
+                        Ok(data) => {
+                            let same = matches!(
+                                s.loaded.get(&path),
+                                Some(Loaded::Ready { heading: old_h, rows: old_r, .. })
+                                    if *old_h == data.heading && **old_r == data.rows
+                            );
+                            let at = Instant::now();
+                            if same {
+                                if let Some(Loaded::Ready { at: old, .. }) = s.loaded.get_mut(&path) {
+                                    *old = at;
+                                }
+                                return;
+                            }
+                            Loaded::Ready {
+                                heading: data.heading,
+                                rows: Rc::new(data.rows),
+                                at,
+                            }
+                        }
+                        Err(e) => {
+                            crate::log(&format!("start contents: {}: {e}", path.display()));
+                            Loaded::Failed
+                        }
+                    };
+                    s.loaded.insert(path, next);
+                    s.rows_dirty = true;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cached
+    }
+
+    fn collect_flat_rows(&mut self, cx: &mut Context<Self>) -> Vec<FlatRow> {
+        let roots = self.roots.clone();
+        let folds = self.folds.clone();
+        let mut out = Vec::new();
+        for (i, root) in roots.iter().enumerate() {
+            let name = root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| crate::ai_settings::plain(root));
+            let node = Node {
+                kind: Kind::Folder(root.clone()),
+                title: name,
+                children: Vec::new(),
+            };
+            let top_pad = if i > 0 { space::S2 } else { space::S0 };
+            flatten_subtree(
+                &node,
+                1,
+                "",
+                i.to_string(),
+                top_pad,
+                &[],
+                &folds,
+                &mut |folder| self.folder_entry(folder, cx),
+                &mut out,
+            );
+        }
+        out
+    }
+
+    fn sync_list(&mut self, cx: &mut Context<Self>) {
+        let library = !self.roots.is_empty();
+        if !self.rows_dirty && self.list_initialized {
+            if self.stale && library {
+                let _ = self.collect_flat_rows(cx);
+            }
+            return;
+        }
+        let mut next_rows = if library {
+            self.collect_flat_rows(cx)
+        } else {
+            Vec::new()
+        };
+        let owner = cx.entity_id();
+        let animate = crate::motion::enabled(cx);
+        self.fold_clips
+            .retain(|k, _| crate::motion::fold_state(owner, k).is_some());
+        let mut fold_started_anchor = None;
+        if let Some(pend) = self.pending_expand_key.clone() {
+            if !animate {
+                self.pending_expand_key = None;
+            } else {
+                let waiting_load = self.roots.iter().any(|r| {
+                    matches!(self.loaded.get(r), Some(Loaded::Loading))
+                }) || self.loaded.values().any(|l| matches!(l, Loaded::Loading));
+                if let Some((anchor_ix, desc)) = extract_start_descendants(&next_rows, &pend)
+                    && !desc.is_empty()
+                {
+                    self.pending_expand_key = None;
+                    next_rows.drain(anchor_ix + 1..anchor_ix + 1 + desc.len());
+                    let open_h: f32 = desc.iter().map(|r| ix_css::ROW_MIN_H + r.top_pad).sum();
+                    let anchor_item = anchor_ix + 1;
+                    let fctx = indexrow::FoldMotionCtx {
+                        owner,
+                        rev: self.fold_rev,
+                        mode: 0,
+                        viewport_h: self.start_viewport_h(),
+                        animate: true,
+                    };
+                    if fctx.start(
+                        &mut self.fold_clips,
+                        crate::motion::FoldKey::StartGroup(pend),
+                        anchor_item,
+                        desc,
+                        Some(open_h),
+                        true,
+                    ) {
+                        fold_started_anchor = Some(anchor_item);
+                    }
+                } else if !waiting_load {
+                    self.pending_expand_key = None;
+                }
+            }
+        }
+        indexrow::drain_fold_clips(&mut next_rows, &mut self.fold_clips, |rows, key| {
+            let crate::motion::FoldKey::StartGroup(fk) = key else { return None };
+            HierarchyList::from_rows(project_start_rows(rows, false))
+                .descendant_range_by_fold_key(fk)
+                .map(|(_, r)| r)
+        });
+        self.flat_rows = next_rows;
+        let total = 1 + self.flat_rows.len();
+        let restored_top = self.list_initialized.then(|| self.list.logical_scroll_top());
+        let next_h_rows = project_start_rows(&self.flat_rows, true);
+        let can_splice = self.list_initialized && self.last_had_library == Some(library);
+        let anchors: Vec<usize> = fold_started_anchor.into_iter().collect();
+        let recent_len = self.recent_shown.len();
+        let flat_rows_ref = &self.flat_rows;
+        let rebuilt = self.hierarchy.sync_variable_list(
+            &mut self.list,
+            Some(&self.scrollbar),
+            next_h_rows,
+            || {
+                let recent_h = if recent_len == 0 {
+                    space::S0
+                } else {
+                    css::SECTION_GAP
+                        + css::ROW_H
+                        + (recent_len as f32) * (css::ROW_H + css::LIST_GAP)
+                };
+                let slot0_h = if library {
+                    css::LIB_TOP
+                        + typography::CHROME_LG.line_height
+                        + css::SECTION_GAP
+                        + css::LIB_ACTION_H
+                        + recent_h
+                        + css::SECTION_GAP
+                        + typography::CHROME_SM.line_height
+                        + css::CONTENTS_HEAD_GAP
+                } else {
+                    css::TOP
+                        + typography::CHROME_LG.line_height
+                        + css::SECTION_GAP
+                        + (css::ACTION_H * 4.0)
+                        + (css::LIST_GAP * 3.0)
+                        + recent_h
+                        + css::SECTION_GAP
+                };
+                let mut hints = Vec::with_capacity(total);
+                hints.push(px(slot0_h));
+                let last_ix = flat_rows_ref.len().saturating_sub(1);
+                for (i, row) in flat_rows_ref.iter().enumerate() {
+                    let bottom = if i == last_ix { css::SECTION_GAP } else { space::S0 };
+                    hints.push(px(ix_css::ROW_MIN_H + row.top_pad + bottom));
+                }
+                hints
+            },
+            can_splice,
+            restored_top,
+            &anchors,
+        );
+        if rebuilt {
+            self.smooth = Rc::new(crate::smooth_scroll::SmoothScroller::for_view(
+                self.list.clone(),
+                cx.entity_id(),
+            ));
+        }
+        self.last_had_library = Some(library);
+        self.list_initialized = true;
+        self.rows_dirty = false;
+        self.sanitize_kb_focus();
+    }
+
+    fn render_flat_row(&self, this: &WeakEntity<Self>, row: &FlatRow, cx: &App) -> AnyElement {
+        let p = crate::theme::palette();
+        let is_group = row.kind == Kind::Group;
+        let is_missing = row.kind == Kind::Missing;
+        let is_folder = matches!(row.kind, Kind::Folder(_));
+        let look = indexrow::row_look(row.level, is_missing, is_group, 1.0, p);
+        let id_base = format!("start-ix:{}", row.id_path);
+        let lit = self.hover.as_deref() == Some(row.fold_key.as_str());
+        let focused = matches!(&self.kb_focus, Some(StartFocus::Row(fk)) if fk == &row.fold_key);
+
+        let fk = row.fold_key.clone();
+        let fk_h = row.fold_key.clone();
+        let closed = row.closed;
+        let tw_hover = this.clone();
+        let tw_click = this.clone();
+        #[cfg(feature = "shot")]
+        let twisty_bounds: Option<Box<dyn Fn(Bounds<Pixels>)>> = {
+            let map = self.shot_bounds.clone();
+            let title = row.title.clone();
+            Some(Box::new(move |bounds| {
+                map.borrow_mut().twisties.entry(title.clone()).or_insert(bounds);
+            }))
+        };
+        let twisty = indexrow::render_twisty(
+            SharedString::from(format!("{id_base}:twisty")),
+            SharedString::from(format!("{id_base}:arrow")),
+            SharedString::from(format!("{id_base}:twg")),
+            row.expandable,
+            closed,
+            lit,
+            look.line_height,
+            false,
+            1.0,
+            p,
+            move |on, _, cx| {
+                let _ = tw_hover.update(cx, |s, cx| s.set_hover(&fk_h, on, cx));
+            },
+            move |_, cx| {
+                let _ = tw_click.update(cx, |s, cx| {
+                    s.kb_focus = None;
+                    s.set_closed(fk.clone(), !closed, cx);
+                });
+            },
+            #[cfg(feature = "shot")]
+            twisty_bounds,
+        );
+
+        let folder_icon_el = is_folder.then(|| indexrow::render_folder_icon(look.line_height, 1.0, p));
+
+        let clickable = !matches!(row.kind, Kind::Missing | Kind::Group);
+        let tip = match &row.kind {
+            Kind::Folder(p) | Kind::Note(p) => Some(crate::ai_settings::plain(p)),
+            _ => None,
+        };
+        let display_title = if is_group {
+            marklore_core::i18n::t("未列入目录").to_string()
+        } else {
+            row.title.clone()
+        };
+        let title_el = indexrow::render_title(
+            SharedString::from(format!("{id_base}:title")),
+            display_title,
+            &look,
+            clickable,
+            tip,
+            p,
+            cx,
+        );
+        let missing_tag_el = is_missing.then(|| indexrow::render_missing_tag(1.0, p, cx));
+        let center_line = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_baseline()
+            .gap(px(space::S2))
+            .child(title_el)
+            .children(missing_tag_el);
+
+        let open_kind = match &row.kind {
+            Kind::Folder(p) => Some(Open::Folder(p.clone())),
+            Kind::Note(p) => Some(Open::Note(p.clone())),
+            _ => None,
+        };
+        let open_mid = open_kind.clone();
+        let on_open = self.on_open.clone();
+        let on_open_mid = on_open.clone();
+        let fold_key = row.fold_key.clone();
+        let expandable = row.expandable;
+        let click_this = this.clone();
+
+        #[cfg_attr(not(feature = "shot"), allow(unused_mut))]
+        let mut row_div = indexrow::row_shell(
+            SharedString::from(format!("{id_base}:row")),
+            SharedString::from(format!("{id_base}:grp")),
+            false,
+            ix_css::ROW_PAD_Y,
+            gpui::transparent_black(),
+            focused.then_some(p.hover),
+            clickable || (is_group && expandable),
+            1.0,
+            p,
+        )
+        .when(focused, |d| {
+            d.child(
+                crate::shell_style::focus::ring(radius::SM, crate::shell_style::focus::Kind::Row),
+            )
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |ev: &gpui::ClickEvent, window, cx| {
+            let _ = click_this.update(cx, |s, cx| s.clear_kb_focus(cx));
+            let keep = ev.modifiers().control || ev.modifiers().platform;
+            match &open_kind {
+                Some(Open::Note(p)) => {
+                    if let Some(f) = &on_open {
+                        f(Open::Note(p.clone()), keep, window, cx);
+                    }
+                }
+                Some(Open::Folder(p)) => {
+                    if let Some(f) = &on_open {
+                        f(Open::Folder(p.clone()), keep, window, cx);
+                    }
+                }
+                // A group has no page of its own: its title/row folds it.
+                None if expandable => {
+                    let _ = click_this.update(cx, |s, cx| s.set_closed(fold_key.clone(), !closed, cx));
+                }
+                None => {}
+            }
+        })
+        .on_aux_click(move |ev: &gpui::ClickEvent, window, cx| {
+            if ev.is_middle_click()
+                && let Some(kind) = &open_mid
+                && let Some(f) = &on_open_mid
+            {
+                cx.stop_propagation();
+                f(kind.clone(), true, window, cx);
+            }
+        })
+        .child(twisty)
+        .children(folder_icon_el)
+        .child(center_line);
+
+        #[cfg(feature = "shot")]
+        {
+            let map = self.shot_bounds.clone();
+            let title = row.title.clone();
+            row_div = row_div.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, _, _| {
+                        map.borrow_mut().rows.entry(title.clone()).or_insert(bounds);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+
+        let this_hover = this.clone();
+        let this_click = this.clone();
+        #[cfg(feature = "shot")]
+        let rail_bounds: Option<Rc<dyn Fn(String, Bounds<Pixels>)>> = {
+            let map = self.shot_bounds.clone();
+            Some(Rc::new(move |rkey, bounds| {
+                map.borrow_mut().rails.entry(rkey).or_insert(bounds);
+            }))
+        };
+        let rails = indexrow::render_ancestor_rails(
+            "start-ix:rail",
+            &row.id_path,
+            &row.ancestor_rails,
+            self.hover.as_deref(),
+            1.0,
+            p,
+            move |fk_h, on, _, cx| {
+                let _ = this_hover.update(cx, |s, cx| s.set_hover(&fk_h, on, cx));
+            },
+            move |fk, _, cx| {
+                let _ = this_click.update(cx, |s, cx| s.set_closed(fk, true, cx));
+            },
+            #[cfg(feature = "shot")]
+            rail_bounds,
+        );
+
+        indexrow::wrap_row_with_rails(
+            row_div.into_any_element(),
+            rails,
+            row.level,
+            row.top_pad,
+            None,
+            1.0,
+        )
+    }
+
+    fn set_hover(&mut self, key: &str, on: bool, cx: &mut Context<Self>) {
+        let next = on.then(|| key.to_string());
+        if on || self.hover.as_deref() == Some(key) {
+            if self.hover != next {
+                self.hover = next;
+                cx.notify();
+            }
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn script_state(&self) -> String {
+        let (offset, content, view) = crate::scrollbar::estimated_metrics(&self.list);
+        let thumb = self.scrollbar.snapshot().map_or_else(
+            || "none".to_string(),
+            |(top, h, f, _)| format!("{:.1},{:.1},{:.3}", f32::from(top), f32::from(h), f),
+        );
+        let loading = self
+            .loaded
+            .values()
+            .filter(|v| matches!(v, Loaded::Loading))
+            .count();
+        let loaded = self
+            .loaded
+            .values()
+            .filter(|v| matches!(v, Loaded::Ready { .. }))
+            .count();
+        let first = self.flat_rows.first().map_or("-", |r| r.title.as_str());
+        let last = self.flat_rows.last().map_or("-", |r| r.title.as_str());
+        let vp = self.list.viewport_bounds();
+        let last_visible = if self.flat_rows.is_empty() {
+            false
+        } else {
+            self.list
+                .bounds_for_item(self.flat_rows.len())
+                .is_some_and(|b| {
+                    b.size.height > px(0.0)
+                        && b.top() >= vp.top() - px(1.0)
+                        && b.bottom() <= vp.bottom() + px(1.0)
+                })
+        };
+        format!(
+            "rows={} loading={loading} loaded={loaded} offset={:.1} content={:.1} view={:.1} thumb={thumb} first={first} last={last} last_visible={last_visible} folds={}",
+            self.flat_rows.len(),
+            f32::from(offset),
+            f32::from(content),
+            f32::from(view),
+            self.folds.len(),
+        )
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn script_focus(&self) -> String {
+        match &self.kb_focus {
+            Some(StartFocus::Row(fk)) => {
+                if let Some(r) = self.flat_rows.iter().find(|r| r.fold_key == *fk) {
+                    format!("row:{}", r.title)
+                } else {
+                    StartFocus::Row(fk.clone()).id_str()
+                }
+            }
+            Some(f) => f.id_str(),
+            None => "none".to_string(),
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn script_bounds(&self, arg: &str) -> Result<String, String> {
+        let (kind, target) = arg
+            .trim()
+            .split_once(' ')
+            .ok_or("expected <row|twisty|rail> <title>")?;
+        let target = target.trim();
+        let b = self.shot_bounds.borrow();
+        let bounds = match kind {
+            "row" => b
+                .rows
+                .get(target)
+                .copied()
+                .ok_or_else(|| format!("row {target:?} not painted"))?,
+            "twisty" => b
+                .twisties
+                .get(target)
+                .copied()
+                .ok_or_else(|| format!("twisty {target:?} not painted"))?,
+            "rail" => {
+                let fk = self
+                    .flat_rows
+                    .iter()
+                    .find(|r| r.title == target)
+                    .map(|r| r.fold_key.as_str())
+                    .unwrap_or(target);
+                b.rails
+                    .get(fk)
+                    .copied()
+                    .ok_or_else(|| format!("rail {target:?} not painted"))?
+            }
+            _ => return Err(format!("unknown start-bounds kind {kind:?}")),
+        };
+        Ok(format!(
+            "center=({:.1},{:.1}) rect=({:.1},{:.1},{:.1},{:.1})",
+            f32::from(bounds.center().x),
+            f32::from(bounds.center().y),
+            f32::from(bounds.origin.x),
+            f32::from(bounds.origin.y),
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        ))
+    }
+}
+
+impl Render for StartContents {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.cached_vp_h = self.start_viewport_h();
+        let owner = cx.entity_id();
+        let scroll_top_ix = if crate::motion::fold_has_active(owner) {
+            self.list.logical_scroll_top().item_ix
+        } else {
+            0
+        };
+        let step = crate::motion::fold_step(owner, self.fold_rev, 0, scroll_top_ix, window, cx);
+        if step.scroll_adjust.abs() > 0.01 {
+            self.list.scroll_by(px(step.scroll_adjust));
+        }
+        let count = self.list.item_count();
+        for r in step.remeasure {
+            let lo = r.start.min(count);
+            let hi = r.end.min(count);
+            if lo < hi {
+                self.list.remeasure_items(lo..hi);
+            }
+        }
+        if !step.settled.is_empty() {
+            let mut dirty = false;
+            for k in &step.settled {
+                if self.fold_clips.remove(k).is_some() {
+                    dirty = true;
+                }
+            }
+            if dirty {
+                self.rows_dirty = true;
+            }
+        }
+        if self.rows_dirty || self.stale || !self.list_initialized {
+            self.sync_list(cx);
+        }
+        self.stale = false;
+        #[cfg(feature = "shot")]
+        {
+            let mut b = self.shot_bounds.borrow_mut();
+            b.rows.clear();
+            b.twisties.clear();
+            b.rails.clear();
+        }
+        let p = crate::theme::palette();
+        let entity = cx.entity();
+        let list_entity = entity.clone();
+        let weak = entity.downgrade();
+        let shell_weak = self.shell_weak.clone();
+        let recent = self.recent_shown.clone();
+        let library = !self.roots.is_empty();
+
+        div()
+            .id("start-page")
+            .key_context("StartPage")
+            .track_focus(&self.focus)
+            .relative()
+            .size_full()
+            .bg(p.paper)
+            .font(ui_font(cx))
+            .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| {
+                w.focus(&s.focus, cx);
+                s.clear_kb_focus(cx);
+            }))
+            .on_key_down(cx.listener(|s, ev: &gpui::KeyDownEvent, w, cx| {
+                if s.handle_key_event(ev, w, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|s, _: &crate::appshell::StartPageUp, w, cx| s.page_scroll(false, w, cx)))
+            .on_action(cx.listener(|s, _: &crate::appshell::StartPageDown, w, cx| s.page_scroll(true, w, cx)))
+            .on_action(cx.listener(|s, _: &crate::appshell::StartHome, w, cx| s.scroll_edge(false, w, cx)))
+            .on_action(cx.listener(|s, _: &crate::appshell::StartEnd, w, cx| s.scroll_edge(true, w, cx)))
+            .when(cfg!(feature = "shot"), |d| {
+                #[cfg(feature = "shot")]
+                {
+                    d.child(crate::chromefont::probe("start-page"))
+                }
+                #[cfg(not(feature = "shot"))]
+                d
+            })
+            .child(
+                list(self.list.clone(), move |ix, _, cx| {
+                    let sc = list_entity.read(cx);
+                    if ix == 0 {
+                        let header = match &shell_weak {
+                            Some(sh) => Shell::render_start_header(
+                                sh.clone(),
+                                &recent,
+                                library,
+                                sc.kb_focus.as_ref(),
+                            ),
+                            None => div().into_any_element(),
+                        };
+                        return div()
+                            .w_full()
+                            .flex()
+                            .justify_center()
+                            .child(header)
+                            .into_any_element();
+                    }
+                    let row_ix = ix - 1;
+                    let Some(row) = sc.flat_rows.get(row_ix) else {
+                        return div().into_any_element();
+                    };
+                    let is_last = row_ix + 1 == sc.flat_rows.len();
+                    let row_el = sc.render_flat_row(&weak, row, cx);
+                    let key = crate::motion::FoldKey::StartGroup(row.fold_key.clone());
+                    let fold_clip = sc.fold_clips.get(&key).and_then(|children| {
+                        indexrow::render_fold_clip(
+                            owner,
+                            key,
+                            children.len(),
+                            sc.cached_vp_h,
+                            |i| ix_css::ROW_MIN_H + children[i].top_pad,
+                            |i| sc.render_flat_row(&weak, &children[i], cx),
+                        )
+                    });
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(css::LIB_WIDTH))
+                                .max_w_full()
+                                .px(px(css::SIDE))
+                                .when(is_last && fold_clip.is_none(), |d| d.pb(px(css::SECTION_GAP)))
+                                .child(row_el)
+                                .children(fold_clip),
+                        )
+                        .into_any_element()
+                })
+                .size_full(),
+            )
+            .child({
+                let guard = entity.clone();
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        if crate::motion::fold_has_active(guard.entity_id()) {
+                            let g_mouse = guard.clone();
+                            window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, cx| {
+                                if phase == gpui::DispatchPhase::Capture {
+                                    g_mouse.update(cx, |s, cx| s.finish_fold_motions(true, cx));
+                                }
+                            });
+                            let g_wheel = guard.clone();
+                            window.on_mouse_event(move |_: &gpui::ScrollEvent, phase, _, cx| {
+                                if phase == gpui::DispatchPhase::Capture {
+                                    g_wheel.update(cx, |s, cx| s.finish_fold_motions(false, cx));
+                                }
+                            });
+                            let g_key = guard.clone();
+                            window.on_key_event(move |_: &gpui::KeyDownEvent, phase, _, cx| {
+                                if phase == gpui::DispatchPhase::Capture {
+                                    g_key.update(cx, |s, cx| s.finish_fold_motions(false, cx));
+                                }
+                            });
+                        }
+                    },
+                )
+                .absolute()
+                .size_0()
+            })
+            .child(crate::smooth_scroll::wheel_for_scroller(
+                "start-page-smooth",
+                self.list.clone(),
+                self.smooth.clone(),
+                None,
+            ))
+            .child(self.scrollbar.render(
+                self.list.clone(),
+                p.ink,
+                self.smooth.clone(),
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn path(&self) -> &Path { &self.0 }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn fixture(name: &str) -> Fixture {
+        let dir = Fixture(std::env::temp_dir().join(format!("marklore-start-{name}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("_目录.md"),
+            "# Course\n\n- [Real numbers](Real.md)\n  - [Sequences](Seq.md)\n- [Part 2](Part2/_目录.md)\n- [Deep](Part2/Series.md)\n- [Gone](Gone.md)\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("Real.md"), "# Real\n").unwrap();
+        std::fs::write(root.join("Seq.md"), "x\n").unwrap();
+        std::fs::write(root.join("Extra.md"), "# Extra page\n").unwrap();
+        std::fs::create_dir(root.join("Part2")).unwrap();
+        std::fs::write(root.join("Part2").join("Series.md"), "# Series\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn rows_follow_the_index_then_the_unlisted_group() {
+        let dir = fixture("index");
+        let data = folder_data(dir.path()).unwrap();
+        assert_eq!(data.heading.as_deref(), Some("Course"));
+        let rows = data.rows;
+        let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+        // A folder without its own index heading goes by its disk name, not the entry text.
+        assert_eq!(titles, ["Real numbers", "Part2", "Deep", "Gone", "未列入目录"]);
+        assert_eq!(rows[0].children.len(), 1);
+        assert_eq!(rows[0].children[0].title, "Sequences");
+        assert!(matches!(rows[1].kind, Kind::Folder(_)));
+        assert!(matches!(&rows[2].kind, Kind::Note(p) if p.ends_with("Series.md")));
+        assert_eq!(rows[3].kind, Kind::Missing);
+        assert_eq!(rows[4].kind, Kind::Group);
+        assert_eq!(rows[4].children.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Extra page"]);
+    }
+
+    #[test]
+    fn a_listed_folder_goes_by_its_own_index_heading() {
+        let dir = fixture("own-heading");
+        std::fs::write(dir.path().join("Part2").join("_目录.md"), "# Second Part\n\n- [Series](Series.md)\n").unwrap();
+        let rows = folder_data(dir.path()).unwrap().rows;
+        let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["Real numbers", "Second Part", "Deep", "Gone", "未列入目录"]);
+        assert!(matches!(&rows[1].kind, Kind::Folder(p) if p.ends_with("Part2")));
+    }
+
+    #[test]
+    fn a_folder_linked_deeper_goes_by_its_own_heading_else_its_disk_name() {
+        let dir = fixture("deeper-folder");
+        let root = dir.path();
+        let b = root.join("Part2").join("B");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(root.join("Part2").join("C")).unwrap();
+        std::fs::write(b.join("_目录.md"), "# Own Heading\n").unwrap();
+        std::fs::write(
+            root.join("_目录.md"),
+            "- [Alias](Part2/B/_目录.md)\n  - [Real](Real.md)\n- [Other](<Part2/C/>)\n- [Gone](Part2/Gone/_目录.md)\n",
+        )
+        .unwrap();
+        let rows = folder_data(root).unwrap().rows;
+        let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(&titles[..3], ["Own Heading", "C", "Gone"]);
+        assert!(matches!(&rows[0].kind, Kind::Folder(p) if *p == b));
+        assert_eq!(rows[0].children.len(), 1);
+        assert!(matches!(rows[2].kind, Kind::Missing));
+    }
+
+    #[test]
+    fn a_folder_without_index_lists_its_entries() {
+        let dir = fixture("plain");
+        let rows = folder_rows(&dir.path().join("Part2")).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Series");
+    }
+
+    #[test]
+    fn flatten_uses_root_heading_keeps_closed_subfolders_lazy_and_builds_rails() {
+        let dir = fixture("flatten");
+        let root_path = dir.path().to_path_buf();
+        let part2_path = root_path.join("Part2");
+        let root_node = Node {
+            kind: Kind::Folder(root_path.clone()),
+            title: "fallback".into(),
+            children: Vec::new(),
+        };
+        let root_data = folder_data(&root_path).unwrap();
+        let mut loaded_calls = Vec::new();
+        let folds = HashMap::new();
+        let mut flat = Vec::new();
+        flatten_subtree(
+            &root_node,
+            1,
+            "",
+            "0".into(),
+            0.0,
+            &[],
+            &folds,
+            &mut |folder| {
+                loaded_calls.push(folder.to_path_buf());
+                if folder == root_path {
+                    Some((root_data.heading.clone(), Rc::new(root_data.rows.clone())))
+                } else {
+                    None
+                }
+            },
+            &mut flat,
+        );
+        // Only root (level 1) is open by default; Part2 (level 2) stays lazy and is never requested.
+        assert_eq!(loaded_calls, vec![root_path.clone()]);
+        assert_eq!(flat[0].title, "Course");
+        assert_eq!(flat[0].level, 1);
+        assert!(!flat[0].closed);
+        assert!(flat[0].ancestor_rails.is_empty());
+
+        let part2_row = flat.iter().find(|r| r.title == "Part2").unwrap();
+        assert_eq!(part2_row.level, 2);
+        assert!(part2_row.closed);
+        assert_eq!(part2_row.ancestor_rails, vec![(0, format!("folder:{}", lower(&root_path)))]);
+
+        // Unfolding Real numbers adds level-3 nested page with two ancestor rails.
+        let real_key = format!("note:{}", lower(&root_path.join("Real.md")));
+        let mut open_folds = HashMap::new();
+        open_folds.insert(real_key.clone(), false);
+        let mut flat_open = Vec::new();
+        flatten_subtree(
+            &root_node,
+            1,
+            "",
+            "0".into(),
+            0.0,
+            &[],
+            &open_folds,
+            &mut |folder| {
+                if folder == root_path {
+                    Some((root_data.heading.clone(), Rc::new(root_data.rows.clone())))
+                } else {
+                    assert_ne!(folder, part2_path, "closed subfolder must stay lazy");
+                    None
+                }
+            },
+            &mut flat_open,
+        );
+        let seq_row = flat_open.iter().find(|r| r.title == "Sequences").unwrap();
+        assert_eq!(seq_row.level, 3);
+        assert_eq!(
+            seq_row.ancestor_rails,
+            vec![(0, format!("folder:{}", lower(&root_path))), (1, real_key)]
+        );
+    }
+
+    #[test]
+    fn deeper_paths_stay_inside() {
+        let f = Path::new("F");
+        assert_eq!(deeper_path(f, "a/b.md"), Some(PathBuf::from("F").join("a").join("b.md")));
+        assert_eq!(deeper_path(f, "<a b/c.md>"), Some(PathBuf::from("F").join("a b").join("c.md")));
+        assert_eq!(deeper_path(f, "../x.md"), None);
+        assert_eq!(deeper_path(f, "https://x.org/a.md"), None);
+        assert_eq!(deeper_path(f, "/a.md"), None);
+        assert_eq!(deeper_path(f, "a/b"), None);
+    }
+
+    #[test]
+    fn fold_writer_drops_superseded_snapshots_and_serializes_latest() {
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = loop {
+            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("marklore-folds-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&p) {
+                Ok(()) => break Fixture(p),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create temp dir failed: {e}"),
+            }
+        };
+        let path = dir.path().join("marklore-gate.start-folds");
+        let writer = Arc::new(FoldWriter::default());
+
+        // Superseded snapshot does not overwrite the newer one, before or after the newer write.
+        let s1 = writer.next_seq();
+        let s2 = writer.next_seq();
+        assert!(!writer.write_if_latest(s1, &path, "{\"a\":true}").unwrap());
+        assert!(!path.exists());
+        assert!(writer.write_if_latest(s2, &path, "{\"a\":true,\"b\":false}").unwrap());
+        assert!(!writer.write_if_latest(s1, &path, "{\"a\":true}").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":true,\"b\":false}");
+
+        // Concurrent older writer waiting on the IO mutex drops out once a newer seq is issued.
+        let s3 = writer.next_seq();
+        let guard = writer.io.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w1 = writer.clone();
+        let p1 = path.clone();
+        let h1 = std::thread::spawn(move || {
+            let _ = tx.send(());
+            w1.write_if_latest(s3, &p1, "{\"stale\":true}").unwrap()
+        });
+        rx.recv().unwrap();
+        let s4 = writer.next_seq();
+        drop(guard);
+        let w2 = writer.clone();
+        let p2 = path.clone();
+        let h2 = std::thread::spawn(move || w2.write_if_latest(s4, &p2, "{\"latest\":false}").unwrap());
+        assert!(!h1.join().unwrap());
+        assert!(h2.join().unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"latest\":false}");
+    }
+
+    fn test_row(title: &str, fold_key: &str, level: usize, expandable: bool, closed: bool) -> FlatRow {
+        FlatRow {
+            id_path: fold_key.to_string(),
+            fold_key: fold_key.to_string(),
+            level,
+            kind: Kind::Note(PathBuf::from(format!("{title}.md"))),
+            title: title.to_string(),
+            expandable,
+            closed,
+            ancestor_rails: Vec::new(),
+            top_pad: 0.0,
+        }
+    }
+
+    #[test]
+    fn start_tab_and_arrow_navigation_cover_actions_recent_and_contents() {
+        let rows = vec![
+            test_row("Root", "folder:/kb", 1, true, false),
+            test_row("Alpha", "note:/kb/alpha.md", 2, false, false),
+            test_row("Closed", "folder:/kb/closed", 2, true, true),
+        ];
+        let order = start_focus_order(true, 2, &rows);
+        assert_eq!(
+            order,
+            vec![
+                StartFocus::Action(StartAction::OpenFile),
+                StartFocus::Action(StartAction::OpenFolder),
+                StartFocus::Action(StartAction::NewNote),
+                StartFocus::ClearRecent,
+                StartFocus::Recent(0),
+                StartFocus::Recent(1),
+                StartFocus::Row("folder:/kb".into()),
+                StartFocus::Row("note:/kb/alpha.md".into()),
+                StartFocus::Row("folder:/kb/closed".into()),
+            ]
+        );
+        let no_lib_order = start_focus_order(false, 1, &[]);
+        assert_eq!(
+            no_lib_order,
+            vec![
+                StartFocus::Action(StartAction::OpenFile),
+                StartFocus::Action(StartAction::OpenFolder),
+                StartFocus::Action(StartAction::NewNote),
+                StartFocus::Action(StartAction::OpenShowcase),
+                StartFocus::ClearRecent,
+                StartFocus::Recent(0),
+            ]
+        );
+        assert_eq!(
+            start_focus_order(false, 0, &[]),
+            vec![
+                StartFocus::Action(StartAction::OpenFile),
+                StartFocus::Action(StartAction::OpenFolder),
+                StartFocus::Action(StartAction::NewNote),
+                StartFocus::Action(StartAction::OpenShowcase),
+            ]
+        );
+        // Tab from None -> first; Shift+Tab from first -> last; Tab from last -> first.
+        let f0 = step_start_tab(&order, None, false).unwrap();
+        assert_eq!(f0, StartFocus::Action(StartAction::OpenFile));
+        assert_eq!(
+            step_start_tab(&order, Some(&StartFocus::Action(StartAction::NewNote)), false).unwrap(),
+            StartFocus::ClearRecent
+        );
+        assert_eq!(
+            step_start_tab(&order, Some(&StartFocus::ClearRecent), false).unwrap(),
+            StartFocus::Recent(0)
+        );
+        assert_eq!(
+            step_start_tab(&order, Some(&StartFocus::Recent(0)), true).unwrap(),
+            StartFocus::ClearRecent
+        );
+        assert_eq!(
+            step_start_tab(&order, Some(&f0), true).unwrap(),
+            StartFocus::Row("folder:/kb/closed".into())
+        );
+        assert_eq!(
+            step_start_tab(&order, Some(&StartFocus::Row("folder:/kb/closed".into())), false).unwrap(),
+            f0
+        );
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::ClearRecent), "down", false, 2, &[]),
+            Some(StartFocus::Recent(0))
+        );
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::ClearRecent), "up", false, 2, &[]),
+            Some(StartFocus::Action(StartAction::OpenShowcase))
+        );
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::ClearRecent), "up", true, 2, &rows),
+            Some(StartFocus::ClearRecent)
+        );
+
+        // Arrows in recent list stay within recent list when library is open.
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Recent(0)), "down", true, 2, &rows),
+            Some(StartFocus::Recent(1))
+        );
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Recent(1)), "down", true, 2, &rows),
+            Some(StartFocus::Recent(1))
+        );
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Recent(0)), "up", true, 2, &rows),
+            Some(StartFocus::Recent(0))
+        );
+
+        // Arrows in contents rows: down/up, right into open child, left to parent.
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Row("folder:/kb".into())), "right", true, 2, &rows),
+            Some(StartFocus::Row("note:/kb/alpha.md".into()))
+        );
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Row("note:/kb/alpha.md".into())), "left", true, 2, &rows),
+            Some(StartFocus::Row("folder:/kb".into()))
+        );
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Row("note:/kb/alpha.md".into())), "down", true, 2, &rows),
+            Some(StartFocus::Row("folder:/kb/closed".into()))
+        );
+
+        // Without library: arrows move vertically across all 4 actions and recent list.
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Action(StartAction::NewNote)), "down", false, 2, &[]),
+            Some(StartFocus::Action(StartAction::OpenShowcase))
+        );
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Action(StartAction::OpenShowcase)), "down", false, 2, &[]),
+            Some(StartFocus::Recent(0))
+        );
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Recent(0)), "up", false, 2, &[]),
+            Some(StartFocus::Action(StartAction::OpenShowcase))
+        );
+        assert_eq!(
+            step_start_arrow(None, "up", false, 0, &[]),
+            Some(StartFocus::Action(StartAction::OpenShowcase))
+        );
+    }
+
+    #[test]
+    fn characterize_start_tab_empty_single_absent_and_missing_stop() {
+        let empty: [StartFocus; 0] = [];
+        assert_eq!(step_start_tab(&empty, None, false), None);
+        assert_eq!(step_start_tab(&empty, Some(&StartFocus::ClearRecent), true), None);
+
+        let single = [StartFocus::ClearRecent];
+        assert_eq!(step_start_tab(&single, None, false), Some(StartFocus::ClearRecent));
+        assert_eq!(step_start_tab(&single, None, true), Some(StartFocus::ClearRecent));
+        assert_eq!(
+            step_start_tab(&single, Some(&StartFocus::ClearRecent), false),
+            Some(StartFocus::ClearRecent)
+        );
+        assert_eq!(
+            step_start_tab(&single, Some(&StartFocus::ClearRecent), true),
+            Some(StartFocus::ClearRecent)
+        );
+        assert_eq!(
+            step_start_tab(&single, Some(&StartFocus::Recent(9)), false),
+            Some(StartFocus::ClearRecent)
+        );
+
+        let order = start_focus_order(false, 0, &[]);
+        assert_eq!(
+            step_start_tab(&order, None, true),
+            Some(StartFocus::Action(StartAction::OpenShowcase))
+        );
+        assert_eq!(
+            step_start_tab(&order, Some(&StartFocus::Row("gone".into())), false),
+            Some(StartFocus::Action(StartAction::OpenFile))
+        );
+        assert_eq!(
+            step_start_tab(&order, Some(&StartFocus::Row("gone".into())), true),
+            Some(StartFocus::Action(StartAction::OpenShowcase))
+        );
+    }
+
+    #[test]
+    fn pin_start_merge_order_expand_collapse_visibility_and_arrow_clamps() {
+        let dir = Fixture(
+            std::env::temp_dir().join(format!("marklore-start-merge-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(dir.path());
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("Topic")).unwrap();
+        std::fs::create_dir_all(root.join("Plain").join("SubDir")).unwrap();
+        std::fs::create_dir_all(root.join("ZedDir")).unwrap();
+
+        std::fs::write(
+            root.join("_目录.md"),
+            "# Main\n\n- [Topic](Topic/_目录.md)\n  - [Inline](Topic/Inline.md)\n- [Plain](Plain/)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Topic").join("_目录.md"),
+            "# Topic Head\n\n- [Inline](Inline.md)\n- [Own](Own.md)\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("Topic").join("Inline.md"), "# Inline\n").unwrap();
+        std::fs::write(root.join("Topic").join("Own.md"), "# Own\n").unwrap();
+        std::fs::write(root.join("Topic").join("Extra.md"), "# Extra\n").unwrap();
+        std::fs::write(root.join("Plain").join("b.md"), "# B\n").unwrap();
+        std::fs::write(root.join("Plain").join("a.md"), "# A\n").unwrap();
+        std::fs::write(root.join("Unlisted.md"), "# Unlisted\n").unwrap();
+
+        let root_data = folder_data(root).unwrap();
+        let topic_data = folder_data(&root.join("Topic")).unwrap();
+        let plain_data = folder_data(&root.join("Plain")).unwrap();
+
+        let root_node = Node {
+            kind: Kind::Folder(root.to_path_buf()),
+            title: "fallback".into(),
+            children: Vec::new(),
+        };
+        let run_flatten = |folds: &HashMap<String, bool>| -> Vec<FlatRow> {
+            let mut out = Vec::new();
+            flatten_subtree(
+                &root_node,
+                1,
+                "",
+                "0".into(),
+                0.0,
+                &[],
+                folds,
+                &mut |folder| {
+                    if folder == root {
+                        Some((root_data.heading.clone(), Rc::new(root_data.rows.clone())))
+                    } else if folder == root.join("Topic") {
+                        Some((topic_data.heading.clone(), Rc::new(topic_data.rows.clone())))
+                    } else if folder == root.join("Plain") {
+                        Some((plain_data.heading.clone(), Rc::new(plain_data.rows.clone())))
+                    } else {
+                        None
+                    }
+                },
+                &mut out,
+            );
+            out
+        };
+
+        // Default folds: level-1 root open; level-2 groups/folders closed.
+        let mut folds = HashMap::new();
+        let base_rows = run_flatten(&folds);
+        assert_eq!(
+            base_rows
+                .iter()
+                .map(|r| (r.title.as_str(), r.level, r.closed))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Main", 1, false),
+                ("Topic Head", 2, true),
+                ("Plain", 2, true),
+                ("未列入目录", 2, true),
+            ]
+        );
+
+        // Expand Topic, Plain, and root unlisted group: inline child merges ahead of Topic's index without duplicate,
+        // Plain (no index) lists subfolders before sorted notes, and root unlisted group lists folder before note.
+        let topic_key = format!("folder:{}", lower(&root.join("Topic")));
+        let plain_key = format!("folder:{}", lower(&root.join("Plain")));
+        let root_key = format!("folder:{}", lower(root));
+        let unlisted_key = format!("group:{root_key}");
+        folds.insert(topic_key.clone(), false);
+        folds.insert(plain_key.clone(), false);
+        folds.insert(unlisted_key.clone(), false);
+        let open_rows = run_flatten(&folds);
+        assert_eq!(
+            open_rows
+                .iter()
+                .map(|r| (r.title.as_str(), r.level, r.expandable, r.closed))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Main", 1, true, false),
+                ("Topic Head", 2, true, false),
+                ("Inline", 3, false, true),
+                ("Own", 3, false, true),
+                ("未列入目录", 3, true, true),
+                ("Plain", 2, true, false),
+                ("SubDir", 3, true, true),
+                ("A", 3, false, true),
+                ("B", 3, false, true),
+                ("未列入目录", 2, true, false),
+                ("ZedDir", 3, true, true),
+                ("Unlisted", 3, false, true),
+            ]
+        );
+
+        // Collapsing level-1 root stays lazy (uses node's own folder title) and hides all descendants;
+        // re-expanding restores the heading and open child groups.
+        folds.insert(root_key.clone(), true);
+        let collapsed_root = run_flatten(&folds);
+        assert_eq!(collapsed_root.len(), 1);
+        assert_eq!((collapsed_root[0].title.as_str(), collapsed_root[0].closed), ("fallback", true));
+        folds.insert(root_key.clone(), false);
+        assert_eq!(run_flatten(&folds).len(), open_rows.len());
+
+        // Arrow traversal clamps at first and last contents row (never crossing into Recent/Action or wrapping).
+        let first_fk = open_rows.first().unwrap().fold_key.clone();
+        let last_fk = open_rows.last().unwrap().fold_key.clone();
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Row(first_fk.clone())), "up", true, 2, &open_rows),
+            Some(StartFocus::Row(first_fk.clone()))
+        );
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Row(last_fk.clone())), "down", true, 2, &open_rows),
+            Some(StartFocus::Row(last_fk))
+        );
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Row(first_fk)), "left", true, 2, &open_rows),
+            None
+        );
+        let own_fk = open_rows.iter().find(|r| r.title == "Own").unwrap().fold_key.clone();
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Row(own_fk.clone())), "left", true, 2, &open_rows),
+            Some(StartFocus::Row(topic_key))
+        );
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Row(own_fk)), "right", true, 2, &open_rows),
+            None
+        );
+        let subdir_fk = open_rows.iter().find(|r| r.title == "SubDir").unwrap().fold_key.clone();
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Row(plain_key)), "right", true, 2, &open_rows),
+            Some(StartFocus::Row(subdir_fk.clone()))
+        );
+        assert_eq!(
+            step_start_arrow(Some(&StartFocus::Row(subdir_fk)), "right", true, 2, &open_rows),
+            None
+        );
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn pin_start_live_keys_offscreen_reveal_fold_scroll_anchor_and_depth_indent() {
+        use gpui::{ListOffset, size};
+
+        let dir = Fixture(
+            std::env::temp_dir().join(format!("marklore-start-live-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(dir.path());
+        let root = dir.path();
+        std::fs::create_dir_all(root).unwrap();
+        let mut idx = String::from(
+            "# Live Root\n\n- [GroupA](a.md)\n  - [Child1](a1.md)\n    - [Deep1](a1_deep.md)\n",
+        );
+        std::fs::write(root.join("a.md"), "# GroupA\n").unwrap();
+        std::fs::write(root.join("a1.md"), "# Child1\n").unwrap();
+        std::fs::write(root.join("a1_deep.md"), "# Deep1\n").unwrap();
+        for k in 2..=6usize {
+            idx.push_str(&format!("  - [Child{k}](a{k}.md)\n"));
+            std::fs::write(root.join(format!("a{k}.md")), format!("# Child{k}\n")).unwrap();
+        }
+        for n in 1..=20usize {
+            idx.push_str(&format!("- [Note{n:02}](n{n:02}.md)\n"));
+            std::fs::write(root.join(format!("n{n:02}.md")), format!("# Note{n:02}\n")).unwrap();
+        }
+        std::fs::write(root.join("_目录.md"), idx).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let root_path = root.to_path_buf();
+        let recent_note = root.join("a.md");
+        let (sc, vcx) = cx.add_window_view(move |window, cx| {
+            let mut s = StartContents::new(cx);
+            s.folds.clear();
+            s.roots = vec![root_path];
+            s.recent_shown = vec![recent_note];
+            window.focus(&s.focus, cx);
+            s
+        });
+        vcx.simulate_resize(size(px(900.0), px(260.0)));
+        vcx.run_until_parked();
+
+        // Tab crosses Action -> ClearRecent -> Recent -> first contents Row.
+        let mut tab_stops = Vec::new();
+        for _ in 0..6 {
+            vcx.simulate_keystrokes("tab");
+            vcx.run_until_parked();
+            tab_stops.push(vcx.update(|_, cx| sc.read(cx).script_focus()));
+        }
+        assert_eq!(
+            tab_stops,
+            vec![
+                "action:open",
+                "action:folder",
+                "action:new",
+                "recent:clear",
+                "recent:0",
+                "row:Live Root",
+            ]
+        );
+
+        // Step down to GroupA, expand GroupA and Child1 via Right arrow, and verify painted indentation per depth.
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| sc.read(cx).script_focus()), "row:GroupA");
+        // Right expands GroupA, second Right enters Child1, third Right expands Child1, fourth Right enters Deep1.
+        for expected in ["row:GroupA", "row:Child1", "row:Child1", "row:Deep1"] {
+            vcx.simulate_keystrokes("right");
+            vcx.run_until_parked();
+            assert_eq!(vcx.update(|_, cx| sc.read(cx).script_focus()), expected);
+        }
+        vcx.update(|_, cx| {
+            let s = sc.read(cx);
+            let b = s.shot_bounds.borrow();
+            let x1 = f32::from(b.rows.get("Live Root").expect("L1 painted").origin.x);
+            let x2 = f32::from(b.rows.get("GroupA").expect("L2 painted").origin.x);
+            let x3 = f32::from(b.rows.get("Child1").expect("L3 painted").origin.x);
+            let x4 = f32::from(b.rows.get("Deep1").expect("L4 painted").origin.x);
+            assert!(((x2 - x1) - ix_css::INDENT_STEP).abs() < 0.5);
+            assert!(((x3 - x2) - ix_css::INDENT_STEP).abs() < 0.5);
+            assert!(((x4 - x3) - ix_css::INDENT_STEP).abs() < 0.5);
+
+            let root_fk = s.flat_rows[0].fold_key.clone();
+            let group_fk = s.flat_rows.iter().find(|r| r.title == "GroupA").unwrap().fold_key.clone();
+            let tw1 = f32::from(b.twisties.get("Live Root").expect("L1 twisty painted").center().x);
+            let tw2 = f32::from(b.twisties.get("GroupA").expect("L2 twisty painted").center().x);
+            let r0 = f32::from(b.rails.get(&root_fk).expect("rail 0 painted").center().x);
+            let r1 = f32::from(b.rails.get(&group_fk).expect("rail 1 painted").center().x);
+            assert!((r0 - tw1).abs() <= 1.0, "rail 0 ({r0}) aligns under L1 twisty ({tw1})");
+            assert!((r1 - tw2).abs() <= 1.0, "rail 1 ({r1}) aligns under L2 twisty ({tw2})");
+            assert!(((r1 - r0) - ix_css::INDENT_STEP).abs() < 0.5);
+        });
+
+        // Collapse Child1 and GroupA via Left arrow.
+        for expected in ["row:Child1", "row:Child1", "row:GroupA", "row:GroupA"] {
+            vcx.simulate_keystrokes("left");
+            vcx.run_until_parked();
+            assert_eq!(vcx.update(|_, cx| sc.read(cx).script_focus()), expected);
+        }
+        assert!(vcx.update(|_, cx| !sc.read(cx).flat_rows.iter().any(|r| r.title == "Child1")));
+
+        // Stepping Down off screen reveals the last row into the 260px viewport and clamps at the end.
+        for _ in 0..25 {
+            vcx.simulate_keystrokes("down");
+        }
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let s = sc.read(cx);
+            assert_eq!(s.script_focus(), "row:Note20");
+            assert!(s.list.logical_scroll_top().item_ix > 0);
+            assert!(s.script_state().contains("last_visible=true"), "state={}", s.script_state());
+        });
+
+        // Tab from last row wraps to action:open and reveals the header slot (item 0).
+        vcx.simulate_keystrokes("tab");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let s = sc.read(cx);
+            assert_eq!(s.script_focus(), "action:open");
+            assert_eq!(s.list.logical_scroll_top().item_ix, 0);
+        });
+
+        // Scroll anchoring when a fold opens above the viewport: scroll to Note10 (item 12),
+        // then expand GroupA (item 2, above viewport) and verify Note10 stays anchored at the top.
+        let group_a_fk = vcx.update(|_, cx| {
+            sc.update(cx, |s, cx| {
+                s.list.scroll_to(ListOffset { item_ix: 12, offset_in_item: px(0.0) });
+                cx.notify();
+                s.flat_rows.iter().find(|r| r.title == "GroupA").unwrap().fold_key.clone()
+            })
+        });
+        vcx.run_until_parked();
+        let (anchor_title, anchor_y_before) = vcx.update(|_, cx| {
+            let s = sc.read(cx);
+            let top = s.list.logical_scroll_top();
+            assert_eq!(top.item_ix, 12);
+            let title = s.flat_rows[top.item_ix - 1].title.clone();
+            let y = f32::from(s.shot_bounds.borrow().rows.get(&title).expect("anchor row painted").origin.y);
+            (title, y)
+        });
+        assert_eq!(anchor_title, "Note10");
+
+        vcx.update(|_, cx| sc.update(cx, |s, cx| s.set_closed(group_a_fk, false, cx)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let s = sc.read(cx);
+            let top = s.list.logical_scroll_top();
+            // GroupA opened 6 level-3 children (Child1..Child6; Deep1 stays closed under Child1).
+            assert_eq!(top.item_ix, 12 + 6);
+            assert_eq!(s.flat_rows[top.item_ix - 1].title, anchor_title);
+            let y_after = f32::from(
+                s.shot_bounds
+                    .borrow()
+                    .rows
+                    .get(&anchor_title)
+                    .expect("anchor row still painted")
+                    .origin.y,
+            );
+            assert!(
+                (y_after - anchor_y_before).abs() < 1.0,
+                "anchor y drifted: before={anchor_y_before} after={y_after}"
+            );
+        });
+    }
+}

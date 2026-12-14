@@ -1,0 +1,1329 @@
+# English UI translations (UTF-8 TSV: zh\ten, sorted by UTF-8 key).
+# Escape \t, \n, \r, \\ in keys/values. Compiled into a static sorted table by build.rs.
+ · 当前：{an}	 · Current: {an}
+ 列 {col} |	 Column {col} |
+ 提议修改：	 proposes: 
+ 提议新建这篇笔记：	 proposes this new note: 
+ 的提议与笔记当前内容对不上：	's proposal no longer fits the note: 
+$ 块级	$ Block
+**定义：**其中 这样标点收尾、紧接中文的写法也显示为粗体；其他严格遵循 CommonMark 的软件仍显示星号	Bold closed after punctuation and followed by CJK text shows as bold too; apps that follow CommonMark strictly still show the stars
++{} 更多	+{} more
+AI 助手	AI assistant
+AI 助手通过 MCP 读取开启的笔记库并提出修改；修改需在 Marklore 中预览并接受才会写入。同时受“导航与文件 → 不参与搜索的文件夹”过滤	AI assistants read enabled libraries over MCP and suggest edits; edits are written only after you review and accept them in Marklore. Also filtered by “Navigation & files → Folders left out of search”
+AI 可以读取的笔记库	Libraries AI may read
+AI 回复了	The AI replied
+AI 提了修改，等你审阅	The AI proposed a change for you to review
+AI 提议	AI proposals
+AI 提议（{count}）	AI proposals ({count})
+AI：	AI: 
+Arial / 微软雅黑	Arial / Microsoft YaHei
+COM STA 初始化失败（{}）	COM STA initialization failed ({})
+COM 初始化失败（{}）	COM initialization failed ({})
+Cambria / 宋体	Cambria / SimSun
+Claude Code 在后台处理这些标记，结果作为提议等你审阅；会用到你的 Claude 用量	Claude Code works on these marks in the background; what it changes comes as proposals for you to review. It uses your Claude usage.
+Claude Code 没有登录或登录已过期：在终端里运行一次 claude 并登录，再试	Claude Code isn't signed in, or its sign-in ran out: run claude once in a terminal, sign in, and try again
+Ctrl+Enter 完成 · Esc 取消	Ctrl+Enter to finish · Esc to cancel
+Ctrl+点击 在新标签页打开	Ctrl+click to open in new tab
+Ctrl+点击 在浏览器中打开	Ctrl+click to open in browser
+Ctrl+点击 打开目录页	Ctrl+click to open index page
+Ctrl+点击 用系统默认程序打开	Ctrl+click to open in default app
+Ctrl+点击 跳转到标题	Ctrl+click to jump to heading
+Diff / Patch 文件	Diff / Patch file
+Enter 或 $ 完成 · Esc 取消	Enter or $ to finish · Esc to cancel
+F2 返回 · Esc 关闭	F2 to return · Esc to close
+F2 进入 · Esc 关闭	F2 to enter · Esc to close
+F2 进入 · 拖动标题栏移动	F2 to enter · Drag titlebar to move
+HTML 文件夹	HTML folder
+H{level} → 正文	H{level} → Normal text
+Inter + 思源黑体（默认）	Inter + Noto Sans SC (default)
+JetBrains Mono（默认）	JetBrains Mono (default)
+Literata + 思源宋体	Literata + Noto Serif SC
+MARKDOWN · 行 {line}, 列 {col}	MARKDOWN · Line {line}, Col {col}
+Markdown 文件关联	Markdown files
+Markdown 文档	Markdown document
+Marklore 关闭时中断	Interrupted when Marklore closed
+Marklore 字体	Marklore fonts
+Marklore 已在运行	Marklore is already running
+Marklore 示例 2	Marklore Sample 2
+SVG 图片不得写入独立媒体文件	SVG images cannot be written as standalone media files
+ShellExecuteW 错误码 {rc}	ShellExecuteW error code {rc}
+Source Serif + 思源宋体	Source Serif + Noto Serif SC
+Windows 启动管理	Windows startup apps
+ZIP 中央目录偏移超过 4 GB 上限	ZIP central directory offset exceeds the 4 GB limit
+ZIP 中央目录超过 4 GB 上限	ZIP central directory exceeds the 4 GB limit
+ZIP 单文件超过 4 GB 上限	ZIP file entry exceeds the 4 GB limit
+ZIP 压缩数据超过 4 GB 上限	Compressed ZIP data exceeds the 4 GB limit
+ZIP 文件体积超出上限	ZIP file size exceeds limit
+ZIP 文件体积超过 1 GB 上限	ZIP file size exceeds the 1 GB limit
+ZIP 文件偏移超过 4 GB 上限	ZIP file offset exceeds the 4 GB limit
+ZIP 条目数量超过上限	ZIP entry count exceeds limit
+ZIP 条目路径为空	ZIP entry path is empty
+ZIP 条目路径过长	ZIP entry path is too long
+https://… 或 chapter.md#标题	https://… or chapter.md#heading
+v{CURRENT}，v{ready} 已下载；重新启动后生效	v{CURRENT}; v{ready} downloaded, restart to apply
+v{CURRENT}，已是最新版本	v{CURRENT}, up to date
+v{CURRENT}，有新版本 v{latest}，请从发布页下载	v{CURRENT}; v{latest} is out, download it from the release page
+v{CURRENT}，有新版本 v{latest}；更新后自动重新打开	v{CURRENT}; v{latest} is out, and Marklore reopens after updating
+v{version} 已下载，重新启动后生效	v{version} downloaded; restart to apply
+{alt_title}（远程图片默认禁用）	{alt_title} (remote images are disabled by default)
+{author} 提议修改《{name}》	{author} proposes changes to {name}
+{author} 提议新建《{name}》	{author} proposes a new note: {name}
+{client}（后台）	{client} (background)
+{cols} 列 × {rows} 行	{cols} columns × {rows} rows
+{count} 个文件未能更新：{names}	{count} file(s) not updated: {names}
+{count} 块	{count} blocks
+{count} 页	{count} pages
+{count} 项不存在，打开目录页修复	{count} missing; open the index page to repair
+{err}；原文件已保留在临时路径：{path}	{err}; original file kept at temporary path: {path}
+{ext}：{owner}	{ext}: {owner}
+{e}；发现上次未完成改名的临时文件：{items}	{e}; found temporary file(s) from an unfinished rename: {items}
+{group_name} · {count} 篇	{group_name} · {count} notes
+{idx_name} 有未保存的修改，请先保存，再调整目录	{idx_name} has unsaved changes. Save it first, then change the index.
+{label} · {hex} · 左键应用，右键或 ↓ 选色	{label} · {hex} · Click to apply, right-click or ↓ to choose a color
+{lbl}：{msg}	{lbl}: {msg}
+{name} · 下载 ({sz})	{name} · Download ({sz})
+{name} · 下载中 {pct}%	{name} · Downloading {pct}%
+{name} · 失败，重试	{name} · Failed, retry
+{name} 刚被其他程序修改，请重试	{name} was just changed by another program. Please try again.
+{name} 刚被移动或删除，请重试	{name} was just moved or deleted. Please try again.
+{name}：{e}	{name}: {e}
+{name}：{owner}	{name}: {owner}
+{name}：不支持的文件类型	{name}: unsupported file type
+{name}：不是普通文件	{name}: not a regular file
+{name}：文件不存在	{name}: file not found
+{prompt}\n\n无法将旧版数据目录：\n{marklore}\n移至：\n{electron}\n\n原因：{error}	{prompt}\n\nCouldn't move the older data folder:\n{marklore}\nto:\n{electron}\n\nReason: {error}
+{rel}（{reason}）	{rel} ({reason})
+{tab_name} 有未保存的修改，请先保存或关闭	{tab_name} has unsaved changes; save or close it first
+{tmp_s} (原文件名：{name})	{tmp_s} (original: {name})
+{what}（{code}）	{what} ({code})
+{what}（空指针）	{what} (null pointer)
+{} · 已删除	{} · Deleted
+{} · 新文件	{} · New file
+{} 个文件回滚失败（{}）	{} file(s) failed to roll back ({})
+{} 个文件已有新内容未覆盖（{}）	{} file(s) had newer changes and were kept ({})
+{} 个文件的内容另存在（{}）	{} file(s) kept elsewhere ({})
+{} 个移动回滚失败（{}）	{} move(s) failed to roll back ({})
+{} 处	{}
+{} 有未保存的修改，请先保存，再调整目录	{} has unsaved changes. Save it first, then change the index.
+{} 篇笔记中有链接会随之改变：	Links in {} note(s) would change with it:
+{} 篇笔记会改变：	{} notes will change:
+{} 项属性	{} properties
+{}: 文件夹不存在	{}: folder does not exist
+{}\n\n目录授权仅用于图片，不授予其他文件的读取权限。可选择仅在本次运行中加载此图片。	{}\n\nFolder access applies only to images, not other files. You can also load this image for this session only.
+{}（Ctrl+单击打开，双击改标题）\n{}	{} (Ctrl+click to open, double-click to edit title)\n{}
+{}（暂不支持网络共享路径图片）	{} (network share image paths are not supported)
+{}（未授权访问图片）	{} (image not authorized)
+{}（远程图片默认禁用）	{} (remote images are disabled by default)
+{}：{}	{}: {}
+“{existing_name}”已有改动，无法直接覆盖。可以直接打开现有文件夹，或在同目录下新建副本“{copy_name}”。	“{existing_name}” has been edited and cannot be overwritten. Open the existing folder, or create a new copy “{copy_name}” alongside it.
+“{existing_name}”由其他版本（{found}）创建。为保留原有内容，可以直接打开现有文件夹，或新建副本“{copy_name}”。	“{existing_name}” was created by another version ({found}). Open it to keep its contents, or create a new copy “{copy_name}”.
+“{file_name}”已存在。\n要替换它吗？	“{file_name}” already exists.\nDo you want to replace it?
+“{name}”不是文件夹	“{name}” is not a folder
+“{name}”不是文本文件，未保存	“{name}” is not a text file; not saved
+“{name}”刚被其他程序修改，未保存	“{name}” was just changed by another program; not saved
+“{name}”已创建，但未加入目录	“{name}” was created but not added to the index
+“{name}”已存在，未保存	“{name}” already exists; not saved
+“{name}”已存在，请带上 .{ext} 后缀再选择覆盖	“{name}” already exists; include the .{ext} extension to overwrite it
+“{name}”改名为“{to}”	“{name}” renamed to “{to}”
+“{name}”无法保存：{e}	Could not save “{name}”: {e}
+“{name}”无法创建：{e}	Could not create “{name}”: {e}
+“{name}”是链接或只读文件，未保存	“{name}” is a link or read-only; not saved
+“{name}”移到“{to}”	“{name}” moved to “{to}”
+“{name}”：{e}	“{name}”: {e}
+“{}”不存在	“{}” is missing
+“{}”不是普通文件，未改写	“{}” is not a regular file; not rewritten
+“{}”已存在，未覆盖	“{}” already exists; not overwritten
+“{}”已有修改或已被替换，未移入回收站	“{}” was modified or replaced; not moved to Recycle Bin
+“{}”未列入目录，请先把它拖进目录	“{}” is not in the index; drag it into the index first
+● 未保存	● Unsaved
+⚠ 未保存 · 恢复数据过大	⚠ Unsaved · Recovery data too large
+上一个（Shift+Enter）	Previous (Shift+Enter)
+上一处修改	Previous change
+上一条	Previous
+上一条提议	Previous proposal
+上方插入行	Insert row above
+上移	Move up
+上级文件夹已不参与搜索	Parent folder left out of search
+上面没有可作为上级的笔记	There is no note above to go under
+下一个（Enter）	Next (Enter)
+下一处修改	Next change
+下一条	Next
+下一条提议	Next proposal
+下方插入行	Insert row below
+下次启动时可能无法恢复标签页和阅读位置。	Tabs and reading positions may not be restored at next start.
+下移	Move down
+下载	Download
+下载 ({sz})	Download ({sz})
+下载中 {pct}%	Downloading {pct}%
+下载中 {progress}%	Downloading {progress}%
+下载失败	Download failed
+下载的字体大小不符，已删除	The downloaded font has the wrong size and was deleted
+下载的字体校验不符，已删除	The downloaded font failed its checksum and was deleted
+下载的文件校验不符，已放弃更新	The download doesn't match its checksum; the update was cancelled
+不从笔记启动程序、脚本或快捷方式；请在文件夹中自行打开。	Programs, scripts and shortcuts are not launched from notes. Open them from their folder yourself.
+不参与搜索	not searched
+不参与搜索和反向链接	Leave out of search & backlinks
+不参与搜索的文件夹	Folders left out of search
+不可链接	Not linkable
+不在笔记库中	not in the library
+不存在	Missing
+不存在的位置 #{frag}	Missing place #{frag}
+不支持二进制文件或 UTF-16BE，请转换为 UTF-8	Binary files and UTF-16BE are not supported; convert to UTF-8
+不支持打开网络路径	Opening network paths is not supported
+不支持此链接协议	Unsupported link protocol
+不支持的图片类型	Unsupported image type
+不支持的导出样式	Unsupported export style
+不支持的注册表根键：{key}	Unsupported registry root key: {key}
+不能删除笔记库根目录	Cannot delete the library root folder
+不能导出到包含已打开笔记的文件夹	Cannot export into a folder containing open notes
+不能把文件夹移到它自己里面	A folder cannot move into itself
+不能移动到这个文件夹	Cannot move to this folder
+不能覆盖已打开的笔记	Can't overwrite an open note
+中性灰	Neutral gray
+中文旁的粗体与斜体	Bold and italic beside CJK text
+临时导出条目类型不受支持	Unsupported temporary export entry type
+为“{folder_name}”建立目录？	Start an index for “{folder_name}”?
+主题	Theme
+主题与界面	Theme & interface
+交给 AI	Give to the AI
+交给后台 AI（{waiting} 条）	Hand to a background AI ({waiting})
+仅 Windows 可用	Windows only
+仅 Windows 打包版可用	Only in the packaged Windows app
+仅 Windows 支持启动应用设置	Startup app settings are only available on Windows
+仅 Windows 支持开机启动	Startup at sign-in is only available on Windows
+仅 Windows 支持文件关联	File associations are only available on Windows
+仅 Windows 支持默认应用设置	Default app settings are only available on Windows
+仅块级弹框（行内就地）	Block popup, inline direct
+仅当前笔记	Current note only
+仅支持 Markdown 或文本文件	Only Markdown and text files are supported
+仅支持在笔记库内创建页面	Pages can only be created inside the library
+仅改动	Changes only
+仅本次加载	Load once
+仅触控板	Touchpad only
+仍然退出	Quit anyway
+从 GitHub 发布页下载新版本，校验后替换程序	Download new releases from GitHub, verify, and replace the app
+从目录中移除	Remove from index
+代码	Code
+代码与表格	Code & tables
+代码块	Code block
+代码字体	Code font
+以引用复制	Copy as quote
+任务列表	Task list
+任务状态变更	Task status changed
+作者	Author
+你：	You: 
+侧栏与标签	Sidebars & tabs
+便携	Portable
+便携模式	Portable mode
+保存	Save
+保存 Ctrl+S	Save Ctrl+S
+保存 ZIP 文件失败：{}	Failed to save ZIP file: {}
+保存会话失败：{error}	Failed to save session: {error}
+保存修改？	Save changes?
+保存失败：{}	Save failed: {}
+保存失败：{}：{}	Save failed: {}: {}
+保存失败：无效路径	Save failed: invalid path
+保存对话框失败（{}）	Save dialog failed ({})
+保存对话框线程异常	Save dialog thread failed
+保存导出文件夹失败：{}	Failed to save export folder: {}
+保存时更新修改时间	Update the modified time on save
+保存标记	Save mark
+保存设置失败：{e}	Failed to save settings: {e}
+保留当前内容：{e}	Kept the current contents: {e}
+保留当前内容：{file_name} 已不在磁盘上	Kept the current contents: {file_name} is no longer on disk
+保留折叠交互	Keep interactive folds
+保留标题和折叠块的展开与收起交互，并沿用当前折叠状态；取消勾选则全部展开为静态正文	Keep heading and details fold controls with their current state; uncheck to expand everything as static prose
+保留编辑；原文件仍有冲突，保存时会再次检查。	Edits kept. The file still has a conflict and will be checked again when you save.
+修复不存在的条目…	Repair missing entries…
+修复了“{name}”中指向“{to}”的链接	Repaired links to “{to}” in “{name}”
+修复目录中不存在的条目	Repair missing index entries
+修复这一项	Repair this one
+修复链接…	Repair link…
+修改后	After
+修改时间	Modified
+停止	Stop
+像翻页一样一次只显示一篇笔记，目录和笔记间链接自动切页；打印时仍输出全部笔记，浏览器页内查找仅搜索当前篇	Shows one note at a time like pages; the outline and note links switch pages automatically. Printing includes all notes; browser find searches only the current note.
+允许笔记加载此本地图片？	Allow the note to load this local image?
+先选中要标记的文字	Select the text to mark first
+全字匹配	Match whole word
+全屏 · F11	Full screen · F11
+全文	Whole note
+全选	Select all
+全部拒绝	Reject all
+全部拒绝并说明…	Reject all and say why…
+全部拒绝的选项	More ways to reject all
+全部接受	Accept all
+全部替换	Replace all
+全部替换（Ctrl+Alt+Enter）	Replace all (Ctrl+Alt+Enter)
+全部笔记	All notes
+公式块	Formula block
+公式编辑方式	Formula editing
+共 {} 篇笔记	{} notes
+共 {} 篇笔记，仅显示前 {} 篇	{} notes; showing the first {}
+关	Off
+关联文件刚被修改，请重试	A linked file was just changed. Please try again.
+关闭	Close
+关闭 (Esc)	Close (Esc)
+关闭{label}	Close {label}
+关闭“在渲染后的正文里编辑”时源码栏始终显示；当前保留已存选项	The source pane is always shown when “Edit the note as it reads” is off; your saved choice is kept
+关闭其他标签	Close other tabs
+关闭分组	Close group
+关闭右侧标签	Close tabs to the right
+关闭提议	Dismiss
+关闭时只在悬停提示中显示	When off, the count is in the tooltip only
+关闭标签	Close tab
+关闭窗口后留在后台	Keep running in the background when closed
+关闭窗口后留在托盘	Stay in the tray when the window closes
+关闭链接预览	Close link preview
+关闭（Esc）	Close (Esc)
+其他	Other
+其他 AI 助手	Other AI assistants
+其他应用	another app
+其他格式：diff / patch	Other formats: diff / patch
+其他笔记	Other notes
+其他笔记中的链接随之更新；改写前每个文件都会备份，可用“撤销上次改名/移动”一并恢复。	Links in other notes follow. Every file is backed up before it is rewritten; “Undo last rename or move” restores them all.
+写入 ZIP 文件失败：{}	Failed to write ZIP file: {}
+写入临时示例文件失败：{e}	Failed to write temporary sample file: {e}
+写入全部修改并结束审阅	Write all the changes and end the review
+写入导出文件失败：{}	Failed to write export file: {}
+写入标题失败	Failed to write title
+写入注册表值失败（{set_rc}）：{key}	Failed to write registry value ({set_rc}): {key}
+写入注册表键失败（{rc}）：{key}	Failed to write registry key ({rc}): {key}
+决定前进、后退按钮和 Alt+← / → 是在全部打开过的笔记间跳转，还是只在当前笔记内跳转	Choose whether Back/Forward buttons and Alt+← / → jump across all opened notes or stay within the current note
+分割线	Divider
+分区	Section
+分类	Category
+分组	Group
+切换{label}	Toggle {label}
+切换为宽版	Switch to wide layout
+切换为窄版	Switch to narrow layout
+切换便携模式失败：{error}	Failed to switch portable mode: {error}
+切换同级条目	Switch sibling entry
+切换文件夹浏览	Toggle folder browser
+切换本文目录	Toggle outline
+切换深浅主题	Toggle light/dark theme
+划选文字即可高亮、标色和加粗；Alt+双击跳到源码	Select text to highlight, color or bold it; Alt+double-click opens the source
+列对齐	Column alignment
+列数	Columns
+创建	Create
+创建临时示例文件失败：{e}	Failed to create temporary sample file: {e}
+创建文件失败	Failed to create file
+创建文件夹失败	Failed to create folder
+创建时间	Created
+创建笔记失败：{}	Failed to create note: {}
+创建跳转列表失败	Failed to create jump list
+创建跳转列表集合失败	Failed to create jump list collection
+创建跳转列表项失败	Failed to create jump list item
+删除	Delete
+删除线	Strikethrough
+删除表格	Delete table
+删除这一列	Delete column
+删除这一行	Delete row
+删除这条标记	Delete this mark
+别名	Aliases
+刷新 ZIP 文件失败：{}	Failed to flush ZIP file: {}
+刷新文件	Reload file
+刷新文件树	Refresh file tree
+前往下载	Download
+前进 / 后退按钮	Back / Forward buttons
+前进 / 后退范围	Back / Forward scope
+前进 · Alt+→	Forward · Alt+→
+剪切	Cut
+剪贴板图片无效或超过 32 MB	The clipboard image is invalid or larger than 32 MB
+加上标题	heading added
+加入“打开方式”，不更改默认应用	Adds Marklore to “Open with” without changing the default app
+加入目录	Add to index
+加入笔记库	Add to library
+加入锚点并复制	Add anchor and copy
+加粗	Bold
+加载磁盘版本	Load disk version
+加载磁盘版本？	Load disk version?
+助手连接	Assistant connections
+包括子文件夹	Include subfolders
+包括未列入目录的笔记 ({})	Include unlisted notes ({})
+区分大小写	Match case
+单击图标查看全部	Click icon to view all
+单张导出图片上限为 20 MB	Each exported image is limited to 20 MB
+单张导出图片上限为 20 MB：{}	Each exported image is limited to 20 MB: {}
+压缩 ZIP 条目失败：{}	Failed to compress ZIP entry: {}
+原位置已不存在，显示开头	Original spot no longer exists; showing the start
+原位置已变动，已定位到最近小节	Original spot moved; jumped to nearest section
+原始大小	Original size
+原文	Before
+原笔记已删除或移动	Original note was deleted or moved
+原连接的 Marklore 现在不可用（已移动、删除，或所在磁盘未接入）：{command}\n改连会替换这项连接，磁盘接回后也不恢复；新会话起改用当前 Marklore\n设置文件：{file}	The connected Marklore is unavailable (moved, deleted, or its drive is disconnected): {command}\nSwitching replaces this connection and won't restore it if the drive returns; new sessions will use this Marklore\nSettings file: {file}
+原连接的 Marklore 现在不可用；改连会替换它，新会话起生效	The connected Marklore is unavailable; switching replaces it for new sessions
+发布中缺少 {name}	The release has no {name}
+发现上次未完成改名的临时文件（未覆盖已有文件）：{}	Found temporary file(s) from an unfinished rename (existing files kept): {}
+取消	Cancel
+取消分组（保留标签）	Ungroup (keep tabs)
+取消固定	Unpin
+取消折叠块	Remove fold
+取消西文搭配	Unpair
+另 {} 项	{} more
+另存我的副本	Save my copy as…
+只改名	Rename only
+只改笔记已有的 modified 或 updated，沿用它原来的写法；不添加	Only a modified or updated the note already has, written as before; never added
+只改行高、段距和标题大小；栏宽在下面单独设置	Changes line height, spacing, and heading scale only; column width is set below
+只是不再列出，文件不会删除	Only no longer listed; no file is deleted
+只移动	Move only
+只能在笔记库中新建笔记	Notes can be created only in the library
+可以改为指向：	Point it to:
+右侧	Right
+右侧插入列	Insert column right
+右键或 ↓ 选色	Right-click or ↓ to choose color
+同名的文件	Same name
+同时移动 {} 个子页	Also move its {} child page(s)
+同步 AI 标记失败：{}	Failed to sync AI marks: {}
+名字都已统一，没有要改的。	All names agree already; nothing to change.
+名称	Name
+名称不能为空	The name cannot be empty
+名称只能包含文字、数字、- 和 _	Use only letters, digits, - and _
+名称无效：不能为空，不能以点开头，也不能含有 \\ / : * ? " < > |	Invalid name: it cannot be empty, start with a dot, or contain \\ / : * ? " < > |
+名称无效：只能包含单个文件或文件夹名	Invalid name: must be a single file or folder name
+名称无效：资料库不显示“{name}”	Invalid name: “{name}” is hidden from the library
+后台 AI 处理完了：提了 {} 条修改	The background AI is done: {} proposals
+后台 AI 已停止	The background AI was stopped
+后台 AI 正在处理	A background AI is working on it
+后台 AI 正在处理 {} 条标记…	A background AI is working on {} marks…
+后台 AI 正在处理标记	A background AI is already working on marks
+后台 AI 正在处理这条标记	A background AI is working on this mark
+后台 AI 没有完成：{}	The background AI didn't finish: {}
+后台 AI 没能启动：{error}	The background AI couldn't start: {error}
+后台 AI 没能启动：找不到 Marklore 的程序或数据目录	The background AI couldn't start: Marklore's app or data folder wasn't found
+后台与启动	Background & startup
+后台保留标签与草稿	Tabs and drafts stay open in the background
+后退 · Alt+←	Back · Alt+←
+否	No
+含表头	with header
+启动时检查更新	Check for updates at startup
+启动管理	Startup apps
+启动项指向其他版本	Startup points to another copy
+启动项指向其他版本，请更新路径	Startup points to another copy; please update the path
+启动默认应用选择器失败（{rc}）	Failed to launch default app picker ({rc})
+回到笔记；已做的决定会保留	Back to the note; your decisions are kept
+固定预览	Pin preview
+固定（默认）	Fixed (680 px, default)
+图注	Caption
+图注：显示在图片下方的说明文字；留空则不显示	Caption: text shown below the image; leave empty to hide
+图片	Image
+图片不是普通文件或超过 64 MB	The image is not a regular file or is larger than 64 MB
+图片位于当前授权目录之外。	The image is outside the folders Marklore has access to.
+图片合计超过 64 MB	The images exceed 64 MB in total
+图片地址	Image address
+图片地址：本地路径或网址	Image address: local path or URL
+图片已复制到 assets；笔记已切换或修改，未插入到其他位置。请重新插入。	The images were copied to assets, but the note was switched or changed, so nothing was inserted elsewhere. Insert them again.
+图片目录位于笔记文件夹之外	The image folder is outside the note folder
+图片类型不支持或超过 32 MB	The image type is unsupported or the image is larger than 32 MB
+图片解码失败，请检查文件内容或同步状态。	The image could not be decoded. Check the file contents or sync status.
+图片路径已改变，请重试。	The image path changed. Please try again.
+图表语法错误：{}	Diagram syntax error: {}
+图表超过 50,000 字符，请缩小后查看	The diagram is over 50,000 characters. Shorten it to view it
+圆体	Rounded
+在 Marklore 里新建的笔记按下面的模板写好属性	Notes made in Marklore get the default properties below
+在 Windows 设置中查看或启用开机启动项	View or enable startup items in Windows Settings
+在“文档”中创建或打开示例笔记库，体验全部功能	Create or open a sample library in Documents to try all features
+在你的 AI 对话里说：	Tell your AI in its chat:
+在文件夹中显示	Show in folder
+在正文旁同时显示 Markdown 源码，两边同步	Show the Markdown source beside the note, kept in step both ways
+在渲染后的正文里编辑	Edit the note as it reads
+在源码中查找（正则、区分大小写、替换）	Find in source (regex, match case, replace)
+在笔记与目录页上方显示所属笔记库与层级路径	Show the library path above notes and index views
+在笔记中查找	Find in note
+在笔记库中右键文件夹即可排除，适合实验输出、数据等不放笔记的文件夹	Right-click a folder in the library to leave it out; useful for experiment output, data and other folders without notes
+在系统浏览器打开外部链接？	Open external link in the system browser?
+在资源管理器中显示	Show in File Explorer
+在资源管理器中显示目录文件	Show index in Explorer
+地址	Address
+块级公式	Display math
+复制	Copy
+复制 MCP 服务器的 JSON 配置，按对应 AI 助手的说明添加	Copy the MCP server JSON configuration and add it following your AI assistant's instructions
+复制代码	Copy code
+复制指向这里的链接	Copy link to here
+复制目录链接	Copy index link
+复制路径	Copy path
+复制这句话	Copy this sentence
+复制配置	Copy setup
+复制链接	Copy link
+外观与布局	Appearance & layout
+大纲与历史	Outline & history
+子页不能一起移动：{reason}	Child pages cannot go along: {reason}
+子页刚被修改，请重试	Child pages were just changed. Please try again.
+字体下载	Font downloads
+字体服务器没有提供这个文件	The font server does not have this file
+字号	Text size
+字面输入（自动转义）	Literal typing (escape symbols)
+存放设置、会话、备份与字体等程序数据	Stores settings, sessions, backups, fonts, and other app data
+安装版不支持；需要随身携带请使用 zip 版	Not in the installed version; use the zip version to carry it with you
+宋体	Chinese serif
+宋体笔画较细，中文比所选浓度重 100，与西文一致	Song strokes are thinner, so Chinese is set 100 heavier than the chosen weight to match the Latin text
+完全退出	Quit app
+完成	Done
+完成 ZIP 压缩失败：{}	Failed to finish ZIP compression: {}
+完成后删除此公式 · Esc 取消	Deletes this math on confirm · Esc to cancel
+定义、定理等用锚点标出的位置，以及被引用的次数	Definitions, theorems and other anchored places, with how often they are linked
+审阅	Review
+审阅 AI 提议时不能标记	Marks can't be added while reviewing a proposal
+导出	Export
+导出 HTML…	Export HTML…
+导出 PDF	Export PDF
+导出 PDF 时自动展开所有折叠块与标题章节，避免纸面遗漏内容；取消勾选则保留当前折叠状态	Automatically expand all details blocks and folded headings in PDF so nothing is hidden on paper; uncheck to keep the current folded state
+导出 PDF…	Export PDF…
+导出 ZIP 压缩包	Export ZIP archive
+导出 ZIP…	Export ZIP…
+导出“{}”	Export “{}”
+导出内容包含符号链接或联接点，已中止	Export aborted: source contains a symlink or junction
+导出内容总体积超过 1 GB 上限，请减少所选笔记数量后重试	Total export size exceeds the 1 GB limit; select fewer notes and try again
+导出内容过大（上限 96 MB）	The export content is too large (limit 96 MB)
+导出内容过大（上限 96 MB），请减少所选笔记数量后重试	Export content is too large (limit 96 MB); select fewer notes and try again
+导出分组…	Export group…
+导出图片数量超过上限（500 张）	Too many images to export (limit 500)
+导出图片过大	An export image is too large
+导出图片过大：{}	Export image is too large: {}
+导出多篇…	Export multiple…
+导出多篇笔记	Export multiple notes
+导出失败：{}	Export failed: {}
+导出排版超过 {} 秒，请减少所选笔记后重试	Export layout took over {} seconds; select fewer notes and try again
+导出文件夹…	Export folder…
+导出此页及子页…	Export with subpages…
+导出独立 HTML	Export standalone HTML
+导出目标不是可替换的普通文件	The export target is not a regular file that can be replaced
+导出目标包含符号链接或联接点，已中止	Export aborted: destination contains a symlink or junction
+导出目标在导出期间已存在，已中止	Export aborted: destination already existed during export
+导出目标存在同名文件或文件夹冲突	Export destination has a file or folder name conflict
+导出目标必须使用 .html 扩展名	The export target must have a .html extension
+导出目标必须使用 .zip 扩展名	The export target must have a .zip extension
+导出目标必须是普通文件夹	Export destination must be a regular folder
+导出目标文件夹包含 Markdown 笔记，请选择空白文件夹或新建子文件夹	Destination folder contains Markdown notes; choose an empty folder or create a subfolder
+导出目标文件夹在导出期间变为非空，已中止	Export aborted: destination folder became non-empty during export
+导出笔记	Exported notes
+导出结果过大（上限 96 MB）	The export result is too large (limit 96 MB)
+导航与文件	Navigation & files
+将图片和字体嵌入单个 HTML 文件便于分享；取消勾选则导出为包含共享资源文件夹的网页目录	Embed images and fonts into one standalone HTML file for sharing; uncheck to export an HTML folder with shared assets
+将在这一段上方加入锚点，保存本笔记后，其他笔记中的链接即可跳到这里。	An anchor is added above this paragraph; once this note is saved, links from other notes lead here.
+将正文字体、字号、正文浓度、排版风格和正文栏宽恢复为默认	Reset body font, text size, weight, reading style, and column width to defaults
+尚未添加文件夹	No folders added yet
+尚未添加笔记库	No library folders yet
+就地编辑	Inline editing
+居中	Center
+展开 · {lines} 行	Expand · {lines} lines
+展开一层（Alt+Shift+]）	Expand one level (Alt+Shift+])
+展开一层（下一层有 {count} 项，请分别展开）	Expand one level (next level has {count} items; expand sections individually)
+展开一层（下一层有 {count} 项，请到子目录里展开）	Expand one level (next level has {count} items; open in a subfolder)
+展开全部	Expand all
+展开全部折叠内容	Expand all folded content
+展开分组	Expand group
+展开完整代码	Expand full code
+属性	Properties
+属性 title“{}”	title property “{}”
+属性值	Property value
+属性名	Property name
+左侧	Left
+左侧插入列	Insert column left
+已下载 {ready}/{total}	Downloaded {ready}/{total}
+已下载 · {size}	Downloaded · {size}
+已从磁盘刷新	Reloaded from disk
+已关闭	Off
+已写入草稿，但未能保存	Added to the draft, but it couldn't be saved
+已决定 {done} / {count}	Decided {done} / {count}
+已创建《{note_name}》	Created {note_name}
+已加入锚点并复制链接；保存本笔记后链接生效	Anchor added and link copied; it works once this note is saved
+已取消导出	Export cancelled
+已启用	Enabled
+已在最上一层	Already at the top level
+已在这个文件夹中	It is already in this folder
+已复制	Copied
+已复制 MCP 配置（JSON）	MCP configuration (JSON) copied
+已复制代码	Code copied
+已复制指向“{label}”的链接	Copied a link to “{label}”
+已复制指向“{}”的链接	Copied a link to “{}”
+已复制文件路径	File path copied
+已复制，粘贴到 AI 的对话里	Copied: paste it into the AI's chat
+已存为标记，{} 条待处理	Mark saved; {} waiting
+已完成 → 待办	Done → To-do
+已导出 {note_count} 篇笔记到 HTML 文件夹“{name}”	Exported {note_count} note(s) to HTML folder “{name}”
+已导出 {}	Exported {}
+已导出；{} 项内容无法完整嵌入：{}	Exported; {} item(s) could not be fully embedded: {}
+已开启。数据位于程序旁的 data 文件夹\n切换后会重启	Enabled. Data is kept in the data folder next to the app\nRestarts when toggled
+已开启；可从“打开”、拖入或文件夹中打开	On; open them with Open, by dropping them, or from a folder
+已恢复上次未完成改名的文件：{}	Recovered unfinished rename(s): {}
+已拒绝	Rejected
+已拒绝这条提议	Proposal rejected
+已接受	Accepted
+已接受 {accepted} 处并保存，拒绝 {rejected} 处	Accepted {accepted} and saved, rejected {rejected}
+已接受 {accepted} 处，写入草稿，按 Ctrl+S 保存	Accepted {accepted} into the draft; press Ctrl+S to save
+已撤销上次改名/移动	Last rename or move undone
+已撤销上次改名/移动；{} 个文件之后又有修改，未还原：{}	Last rename or move undone; {} file(s) changed since were left as they are: {}
+已改名为“{to_display}”	Renamed to “{to_display}”
+已改名，{total} 篇笔记中的链接已更新	Renamed. Links updated in {total} note(s)
+已断开 {}	{} disconnected
+已新建“{target_name}”	Created “{target_name}”
+已新建“{}”	Created “{}”
+已是磁盘最新版本	Already the latest version on disk
+已更新 {total} 篇笔记	{total} notes updated
+已更新到 v{}	Updated to v{}
+已更新文件关联	File associations updated
+已有同名文件或文件夹“{name}”，未覆盖	A file or folder named “{name}” already exists; not overwritten
+已有同名的文件或文件夹	A file or folder with this name already exists
+已注册	Registered
+已注册文件关联	File associations registered
+已由环境变量 MARKLORE_DATA_DIR 指定数据目录，暂不可切换便携模式	Data folder is set by MARKLORE_DATA_DIR; portable mode cannot be toggled
+已移到“{to_name}”	Moved to “{to_name}”
+已移到“{to_name}”，{total} 篇笔记中的链接已更新	Moved to “{to_name}”. Links updated in {total} note(s)
+已移到“{to}”，但原来的“{from}”未能删除：{e}	Moved to “{to}”, but the original “{from}” could not be deleted: {e}
+已移除指向“{target_name}”的链接	Removed the links to “{target_name}”
+已移除指向“{}”的链接	Removed the links to “{}”
+已统一 {changed} 篇笔记的名字，更新了 {total} 个文件	Names of {changed} notes unified; {total} files updated
+已被系统禁用，可在启动管理中启用	Disabled by Windows; enable it in Startup apps
+已被系统禁用，请在启动管理中启用	Disabled by Windows; enable in Startup apps
+已连接 {}，新开的会话即可使用 Marklore	{} connected; new sessions can use Marklore
+已连接 · 断开	Connected · Disconnect
+已连接另一份 Marklore；改连后另一份将断开	Connected to another Marklore; switching disconnects it
+已连接（{} 个会话）· 断开	Connected ({}) · Disconnect
+已连接，1 个会话正在使用 Marklore\n设置文件：{file}	Connected, 1 session using Marklore\nSettings file: {file}
+已连接，{count} 个会话正在使用 Marklore\n设置文件：{file}	Connected, {count} sessions using Marklore\nSettings file: {file}
+已连接，新开的会话即可使用 Marklore\n设置文件：{file}	Connected; new sessions can use Marklore\nSettings file: {file}
+已选 {sel} / {total} 篇 · 约 {size}	Selected {sel} / {total} · ~{size}
+已重命名。{affected_len} 篇笔记中的链接仍指向旧名称	Renamed. Links in {affected_len} notes still use the old name
+已重新读取目录	Reloaded folder contents
+已阻止启动此文件	Opening this file was blocked
+平滑滚动	Smooth scrolling
+并排到前一块	Beside the block before
+应用	Apply
+建立 _目录.md	Create index file
+开始编辑跳转列表失败	Failed to begin jump list
+开机启动	Start at login
+开机启动到托盘	Start in the tray at sign-in
+开源字体与组件许可声明	Open-source font and component licenses
+引用	Quote
+引用了这里（{}）	Linked here ({})
+引用链接刚被修改，请重试	Referencing links were just changed. Please try again.
+引用链接已变化，请重新确认	Referencing links changed; please confirm again
+弹框编辑保持正文排版不变并实时预览；就地编辑直接在正文里展开公式源码	Popover keeps prose layout intact with live preview; inline expands formula source directly in the text
+弹框编辑（默认）	Popover (default)
+当前“本文目录”已隐藏，在“外观与布局”中显示后生效；当前保留已存选项	Outline is hidden; show it in Appearance & layout to apply. Your saved choice is kept
+当前分组没有可导出的笔记	No notes to export in this group
+当前平台不支持安全覆盖，未保存	Safe overwrite is not supported on this platform; not saved
+当前平台不支持移到回收站	Moving to the Recycle Bin is not supported on this platform
+当前平台暂不支持打开本地附件	Opening local attachments is not supported on this platform
+当前文件系统不支持无覆盖重命名文件夹	This filesystem does not support renaming folders without overwriting
+当前版本不支持便携模式	Portable mode is not supported in this build
+当前程序：{}	Current app: {}
+当前窗口	Current window
+当前笔记	Current note
+当前笔记中无此标题	Heading not found in this note
+当前编辑草稿 · 未保存	Current draft · unsaved
+当前连接的是另一份 Marklore：{command}\n改连后将改为连接当前 Marklore，不再连接另一份\n设置文件：{file}	Connected to another Marklore: {command}\nSwitching connects this Marklore instead and disconnects the other\nSettings file: {file}
+当前顶栏已开启宽栏，正文宽度以宽栏为准	Wide mode is on in the toolbar and sets the column width
+待办 → 已完成	To-do → Done
+微软雅黑（系统）	Microsoft YaHei (system)
+思源宋体	Noto Serif SC
+思源黑体	Noto Sans SC
+恢复	Restore
+恢复参与搜索和反向链接	Include in search & backlinks
+恢复数据未能写入	Recovery data could not be written
+恢复数据过大	Recovery data is too large
+恢复草稿已写入本机，下次启动时恢复；原文件不会自动覆盖。	Recovery drafts are stored on this computer and restored at next start. The original files are not overwritten automatically.
+恢复默认排版	Reset default typography
+恢复默认颜色	Restore default color
+悬停时显示	On hover
+悬停（克制，默认）	Hover (restrained, default)
+想让 AI 做什么…（Ctrl+Enter 保存）	What should the AI do here?… (Ctrl+Enter saves)
+所在的文件夹不存在	Its folder does not exist
+所有锚点	All anchors
+所见即所得编辑、源码栏与新笔记属性模板	Rich editing, split source pane, and default note properties
+打出的 Markdown 符号按原样显示，写入文件时自动加反斜杠；关闭时像 Typora，打完 **粗体** 就变粗	Typed Markdown symbols stay as typed and are escaped with backslashes in the file; when off, as in Typora, **bold** turns bold once closed
+打包为 .zip 压缩包	Package as .zip archive
+打包为单个文件（嵌入图片与字体）	Pack into a single file (embed images & fonts)
+打开	Open
+打开 .diff / .patch（统一 diff），只读查看；不进笔记库	Open .diff / .patch files (unified diffs) to read; kept out of the library
+打开 Marklore	Open Marklore
+打开 ↗	Open ↗
+打开一篇笔记，或选择一个文件夹。	Open a note, or choose a folder.
+打开对话框失败（{}）	File dialog failed ({})
+打开对话框线程异常	Open dialog thread failed
+打开数据目录失败：{e}	Failed to open data folder: {e}
+打开文件	Open file
+打开文件 Ctrl+O	Open file Ctrl+O
+打开文件夹	Open folder
+打开此目录	Open this folder's contents
+打开现有	Open existing
+打开目录	Open contents
+打开目录（{name}）	Open index ({name})
+打开示例库	Open sample library
+打开系统设置失败（{rc}）	Failed to open system settings ({rc})
+打开链接	Open link
+托盘当前不可用	Tray is currently unavailable
+找不到 AI 助手的设置位置	Cannot find AI assistant settings
+找不到“{idx_name}”	Cannot find “{idx_name}”
+找不到可用的 PDF 导出浏览器	No browser available for PDF export
+找不到图片文件，请检查路径或同步状态。	Image file not found. Check the path or sync status.
+找不到图片：{}	Image not found: {}
+找不到或不支持的图片：{}	Image not found or unsupported: {}
+把“{name}”移到“{to}”	Move “{name}” to “{to}”
+把“{name}”移到回收站？	Move “{name}” to the Recycle Bin?
+把“{shown}”改名为“{to}”	Rename “{shown}” to “{to}”
+把“{source_name}”移动到…	Move “{source_name}” to…
+把文件夹“{name}”及其中的全部内容移到回收站？	Move the folder “{name}” and everything in it to the Recycle Bin?
+折叠一层（Alt+Shift+[，Shift+点击全部折叠）	Collapse one level (Alt+Shift+[; Shift+click collapses all)
+折叠全部	Collapse all
+折叠分组	Collapse group
+折叠块	Fold block
+折叠的分组显示标签数	Folded groups show their tab count
+拒绝全部修改并结束审阅	Reject all the changes and end the review
+拒绝打开不受支持的链接协议	Refused to open unsupported link protocol
+拒绝这处	Reject this
+拒绝这处并说明…	Reject this and say why…
+拒绝这处的选项	More ways to reject this change
+指针停留片刻才打开；按着鼠标或刚选过文字时不打开	Opens once the pointer rests; not while a button is held or just after selecting
+按住 Ctrl 悬停	Hover with Ctrl held
+按字数	By line length
+按需从 Marklore 的发布页下载，校验后存在数据文件夹；删除即释放磁盘	Downloaded on request from Marklore's release page, checked, and kept in the data folder; delete to free the space
+换行	Wrap
+授权加载图片…	Allow loading image…
+授权范围	Authorized scope
+排版风格	Reading style
+排除目录、目录页摘要、大纲引用点与历史导航	Excluded folders, index excerpts, outline anchors, and reading history
+接受这处	Accept this
+接着对 AI 说…（Ctrl+Enter 确定）	Go on… (Ctrl+Enter sends)
+接着问；之前的问答会一起交给 AI	Ask further; what was said so far goes to the AI with it
+描述	Description
+提交审阅结果失败：{}	Failed to submit review: {}
+提交属性失败	Failed to commit properties
+提交跳转列表失败	Failed to commit jump list
+插入	Insert
+插入内容	Insert content
+插入图片	Insert image
+插入图片（复制到笔记旁的 assets 文件夹）	Insert image (copied to the assets folder next to the note)
+插入脚注	Insert footnote
+插入表格	Insert table
+插入链接	Insert link
+插入链接到当前笔记	Insert link into current note
+搜索文件名和笔记内容（Ctrl+Shift+F）	Search file names and note text (Ctrl+Shift+F)
+搜索笔记…	Search notes…
+搜索笔记或文件夹…	Search notes or folders…
+搜索设置	Search settings
+撤销	Undo
+撤销上次改名/移动	Undo last rename or move
+撤销便携模式切换失败：{error}	Failed to cancel portable mode switch: {error}
+收到 {} 条 AI 提议	{} AI proposals arrived
+收起	Collapse
+收起长代码	Collapse long code
+改为指向…	Point to…
+改为指向所选	Point to selected
+改写前每个文件都会备份，可用“撤销上次改名/移动”一并恢复。	Each file is backed up before it is rewritten; “Undo last rename or move” puts them all back.
+改名无法重做	Renames cannot be redone
+改标题	Edit title
+改连这一份	Switch here
+放大图表	Zoom in
+放大图表 (+)	Zoom in (+)
+放大预览字号	Increase preview text size
+放弃修改	Discard changes
+放弃当前未保存修改，加载磁盘版本？建议先另存副本。	Discard your unsaved changes and load the disk version? Saving a copy first is recommended.
+数据目录	Data folder
+数据目录 %APPDATA%\\Marklore 里已有其他程序的文件，本次使用程序所在文件夹。	The data folder %APPDATA%\\Marklore already contains files from another app; using the program folder for this session.
+数据目录已存在其他程序的文件，安装版 Marklore 不会写入该目录或程序安装目录：\n{marklore}\n\n请移走或清空该文件夹后再启动 Marklore。	The data folder already contains files from another app. Installed Marklore will not write to it or to the installation folder:\n{marklore}\n\nMove or empty that folder, then start Marklore again.
+数据随程序放在旁边的 data 文件夹；切换后重启	Keep data in a data folder next to the app; restarts when toggled
+整篇笔记	The whole note
+文件不是 UTF-8 文本	The file is not UTF-8 text
+文件位于所选文件夹之外	The file is outside the selected folder
+文件关联与数据	File associations & data
+文件名 {from} → {to}	file name {from} → {to}
+文件名“{child_name}”与标题不同，点击统一名字	The file name “{child_name}” differs from the title; click to unify them
+文件名、目录条目和标题统一为笔记的标题	Make file names, index entries and titles the note's heading
+文件在写入前变化	The file changed before writing
+文件夹	Folders
+文件夹“{name_for_msg}”里没有目录文件	The folder “{name_for_msg}” has no index file
+文件夹与本文目录当前均已隐藏，显示任一侧栏后生效	Folders and outline are both hidden; applies once a sidebar is shown
+文件夹与目录字号	Folder and outline text size
+文件夹在检查后有变化，请重新统一名字	The folder changed after it was checked; unify its names again
+文件夹浏览	Folder browser
+文件夹目录页摘要	Folder index excerpts
+文件已变动，已定位到匹配内容	File changed; jumped to matching content
+文件正在保存，请完成后再关闭	A file is saving. Close after it finishes
+文件正在保存，请完成后再切换便携模式	A file is saving; switch portable mode after it finishes
+文件正在保存，请完成后再重新启动	A file is saving; restart after it finishes
+文件状态已变化，请重试	The file state changed. Please try again.
+文件过大	The file is too large
+文件过大（上限 128 MB）	The file is too large (limit 128 MB)
+文件过大（上限 32 MB）或不是普通文件	The file is too large (limit 32 MB) or not a regular file
+文字	Text
+文字样式	Text style
+文字渲染	Text rendering
+文字颜色	Text color
+文字高亮	Highlight
+斜体	Italic
+断开	Disconnect
+新建分组	New group
+新建分组…	New group…
+新建副本	New copy
+新建子页	New child page
+新建文件夹	New folder
+新建标签页 Ctrl+T	New tab Ctrl+T
+新建笔记	New note
+新建这篇笔记	Create this note
+新建页面	New page
+新文件夹名称	New folder name
+新笔记自带属性	New notes start with properties
+新页面名称	New page name
+无序列表	Bulleted list
+无效临时目录	Invalid temporary folder
+无效图片路径	Invalid image path
+无效搜索	Invalid search
+无效操作	Invalid action
+无效更新信息	Invalid update information
+无效的 PDF 导出结果	Invalid PDF export output
+无效的 SVG data URI	Invalid SVG data URI
+无效的导出目录	Invalid export directory
+无效的导出路径	Invalid export path
+无效的更新页面链接	Invalid update page URL
+无效的目录文件名：{index_name}	Invalid index filename: {index_name}
+无效的目标路径	Invalid target path
+无效程序路径	Invalid program path
+无效路径	Invalid path
+无效链接	Invalid link
+无法保存撤销记录，未改动任何文件：{e}	Could not save undo record; no files were changed: {e}
+无法关闭 PDF 排版进程	Cannot close PDF layout process
+无法写入图片：{e}	Could not write image: {e}
+无法写入导出文件：{}	Cannot write export file: {}
+无法准备导出目录：{}	Cannot prepare export directory: {}
+无法创建临时 ZIP 文件：{}	Cannot create temporary ZIP file: {}
+无法创建临时导出文件：{}	Cannot create temporary export file: {}
+无法创建临时导出目录	Cannot create temporary export directory
+无法创建临时导出目录：{}	Cannot create temporary export directory: {}
+无法创建图片目录：{e}	Could not create image folder: {e}
+无法创建备份文件夹，未改动任何文件：{e}	Could not create backup folder; no files were changed: {e}
+无法创建导出子目录：{}	Cannot create export subfolder: {}
+无法创建导出目录：{}	Cannot create export directory: {}
+无法创建或访问用户数据目录。\n安装版 Marklore 不会将数据写入程序安装目录。\n\n原因：{error}	Couldn't create or access the user data folder.\nInstalled Marklore will not write data to the installation folder.\n\nReason: {error}
+无法创建或访问用户数据目录：\n{path}。\n安装版 Marklore 不会将数据写入程序安装目录。\n\n原因：{error}	Couldn't create or access the user data folder:\n{path}\nInstalled Marklore will not write data to the installation folder.\n\nReason: {error}
+无法创建示例笔记库：{message}	Could not create the sample library: {message}
+无法创建示例笔记库：目标文件夹为只读或没有写入权限。	Could not create the sample library: the target folder is read-only or not writable.
+无法创建示例笔记库：磁盘空间不足。	Could not create the sample library: not enough disk space.
+无法创建重命名临时记录	Could not create temporary rename record
+无法启动保存对话框线程：{}	Cannot start save dialog thread: {}
+无法备份“{name}”，未保存：{e}	Could not back up “{name}”; not saved: {e}
+无法备份“{name}”，未改写：{e}	Could not back up “{name}”; not rewritten: {e}
+无法备份“{name}”，未改动：{e}	Could not back up “{name}”; not changed: {e}
+无法备份“{name}”：{e}	Could not back up “{name}”: {e}
+无法定位“文档”文件夹，无法创建示例笔记库。	Could not find the Documents folder to create the sample library.
+无法应用提议：{}	Could not apply proposal: {}
+无法打开 {name}：{err}	Can't open {name}: {err}
+无法打开保存对话框（{}）	Couldn't open save dialog ({})
+无法打开导出对话框（{}）	Cannot open export dialog ({})
+无法打开文件对话框（{}）	Couldn't open file dialog ({})
+无法撤销：“{name}”在改名后又有修改，未改动任何文件	Cannot undo: “{name}” was modified after renaming; no files were changed
+无法撤销：“{name}”已不在磁盘上，未改动任何文件	Cannot undo: “{name}” is no longer on disk; no files were changed
+无法撤销：“{name}”已被修改或替换	Cannot undo: “{name}” has been modified or replaced
+无法撤销：“{name}”已被修改或替换，未改动任何文件	Cannot undo: “{name}” has been modified or replaced; no files were changed
+无法撤销：“{name}”已被移动、改名或占用	Cannot undo: “{name}” has been moved, renamed or taken since
+无法撤销：“{name}”的内容无法还原	Cannot undo: the contents of “{name}” could not be restored
+无法撤销：“{name}”的备份内容不一致，未改动任何文件	Cannot undo: the backup for “{name}” does not match; no files were changed
+无法撤销：“{name}”的备份已丢失，未改动任何文件	Cannot undo: the backup for “{name}” is missing; no files were changed
+无法撤销：还原“{failed_name}”失败（{err}），已回滚，请重试	Cannot undo: failed to restore “{failed_name}” ({err}); rolled back, please try again
+无法撤销：还原“{failed_name}”失败（{err}）；回滚未完成（{details}），已保留撤销记录	Cannot undo: failed to restore “{failed_name}” ({err}); rollback incomplete ({details}), undo record kept
+无法新建：{}	Cannot create: {}
+无法检查导出文件：{}	Cannot inspect export file: {}
+无法检查导出目标：{}	Cannot inspect export target: {}
+无法生成唯一的图片文件名	Could not generate a unique image file name
+无法确认“{}”的文件对象身份，已保留在原位置	Could not verify the file identity of “{}”; left in place
+无法确认“{}”的文件对象身份，未改写	Could not verify the file identity of “{}”; not rewritten
+无法确认已保存文件的身份，未自动改名	Could not verify the saved file's identity; not renamed automatically
+无法移到回收站 (code={rc})	Could not move to the Recycle Bin (code={rc})
+无法记住此图片目录：{error}	Could not remember this image folder: {error}
+无法访问 ZIP 导出目录：{}	Cannot access ZIP export directory: {}
+无法访问导出目录：{}	Cannot access export directory: {}
+无法访问目标文件夹：{}	Cannot access destination folder: {}
+无法读取 {name} 的设置文件：{file}	Can't read {name}'s settings file: {file}
+无法读取 {name} 的设置文件：{file}\n请修复该文件后再连接	Can't read {name}'s settings file: {file}\nFix the file before connecting
+无法读取临时导出目录：{}	Cannot read temporary export directory: {}
+无法读取剪贴板图片，或图片尺寸过大	Can't read the clipboard image, or its dimensions are too large
+无法读取图片：{}	Cannot read image: {}
+无法读取导出目录：{}	Cannot read export directory: {}
+无法读取文件夹	Cannot read folder
+无法读取目标文件夹：{}	Cannot read destination folder: {}
+无法读取笔记：{}	Cannot read note: {}
+无法读取设置	Can't read settings
+无法读取设置文件，请先检查文件格式	Settings file can't be read; check its format first
+无法迁移指向其他位置的数据链接	Cannot migrate symbolic links pointing elsewhere
+无法连接字体服务器，正文暂用系统字体	Cannot reach the font server; system fonts for now
+无法连接更新服务器（{code}）	Cannot reach the update server ({code})
+无法预览：{e}	Cannot preview: {e}
+无法预览：不支持的链接	Cannot preview: unsupported link
+无法预览：链接的笔记不存在	Cannot preview: linked note does not exist
+无结果	No results
+无表头	no header
+日期	Date
+是	Yes
+显示在标题下方	Below the title
+显示文字	Display text
+显示更多（还有 {hidden} 处）	Show more ({hidden} more)
+显示替换	Show replace
+显示路径导航	Show breadcrumb
+暂不支持网络共享路径图片：{}	Network share image paths are not supported: {}
+暂不支持网络共享路径，请使用本机磁盘文件	Network share paths are not supported yet; use a file on a local disk
+暂无标题	No headings
+暂无笔记或子文件夹	No notes or subfolders
+暂无页面	No pages yet
+更新	Update
+更新 {} 篇笔记的链接	Update links in {} note(s)
+更新到 v{}	Update to v{}
+更新服务器返回 {status}	The update server answered {status}
+更新说明	Changelog
+更新路径	Update path
+替代文字	Alt text
+替代文字：图片无法显示时显示，供读屏软件朗读；阅读时不显示在图片下方	Alt text: shown if the image cannot load and read by screen readers; not shown below the image
+替换	Replace
+替换为	Replace with
+替换导出目标失败：{}	Failed to replace export target: {}
+替换当前（Enter）	Replace (Enter)
+最多同时打开 100 个标签页，请先关闭一些笔记。	You can have at most 100 tabs open. Close some notes first.
+最大化	Maximize
+最小化	Minimize
+最近打开	Recent
+最近改名到这里	Recently renamed here
+有一张图片无法嵌入（未保存的笔记）	An image could not be embedded (unsaved note)
+有一张图片无法嵌入（远程图片不联网下载）	An image could not be embedded (remote images are not downloaded)
+有序列表	Numbered list
+有新版本 v{version}：设置 → 系统与更新 → 版本	v{version} is out: Settings → System & updates → Version
+有未保存修改的笔记不改：{}	Notes with unsaved changes are left as they are: {}
+有未保存的笔记	You have unsaved notes
+服务器：{command} {args}	Server: {command} {args}
+未下载，暂用系统字体	Not downloaded; system fonts for now
+未保存的笔记	Unsaved note
+未保存的草稿不会在下次启动时恢复。建议取消，先保存笔记。	Unsaved drafts won't be restored at next start. Cancel and save your notes first.
+未列入目录	Not in the index
+未列入目录 · {count}	Not in index · {count}
+未启用	Not enabled
+未命名.md	Untitled.md
+未找到数据目录	Data folder not found
+未找到的字体	Not found
+未找到锚点：{anchor}	Anchor not found: {anchor}
+未授权的文件	File not authorized
+未授权的文件夹	Folder not authorized
+未授权的目录文件	Index file not authorized
+未授权访问图片：{}	Image not authorized: {}
+未改动任何文件，但之前的撤销记录无法恢复：{e}	No files were changed, but the previous undo record could not be restored: {e}
+未改名为“{to_display}”	Not renamed to “{to_display}”
+未注册	Not registered
+未知字体	Unknown font
+未知错误	Unknown error
+未能更新到 v{}；可从发布页下载安装	Couldn't update to v{}; you can download it from the release page
+未能更新开机启动项	Failed to update the startup entry
+未读取到用户默认项	user default not found
+未连接\n连接后，{name} 新开的会话即可使用 Marklore\n设置文件：{file}	Not connected\nOnce connected, new {name} sessions can use Marklore\nSettings file: {file}
+未连接，本机未检测到 {name}\n仍可写入配置，安装后新开的会话即可使用\n设置文件：{file}	Not connected; {name} wasn't found on this computer\nYou can still write the config so new sessions use it after installation\nSettings file: {file}
+本文目录	Outline
+本笔记	This note
+来源	Source
+来源：{}	Source: {}
+松开以打开笔记或插入图片	Drop to open notes or insert images
+松绿	Pine green
+柔和卡片	Soft cards
+查找	Find
+查询属性存储失败（{}）	Failed to query property store ({})
+标准 400	Standard 400
+标准（默认）	Standard (default)
+标签	Tags
+标签页字号	Tab text size
+标记	Marks
+标记的文字太长，请选短一些	The selection is too long for a mark; select less
+标记给 AI…	Mark for AI…
+标记（{count} 条待处理）	Marks ({count} waiting)
+标记（{count} 条待处理；AI 有回复）	Marks ({count} waiting; the AI replied)
+标题	Heading
+标题 1	Heading 1
+标题 2	Heading 2
+标题 3	Heading 3
+标题 4	Heading 4
+标题 5	Heading 5
+标题 6	Heading 6
+校验文件中没有 {}	The checksum file doesn't list {}
+格式	Format
+桃色	Peach
+检查临时导出文件失败：{}	Failed to inspect temporary export file: {}
+检查导出目标失败：{}	Failed to inspect export destination: {}
+检查更新	Check for updates
+检查更新、托盘驻留、开机启动与文件关联	Updates, tray behaviour, startup, and file associations
+检测到旧版 Marklore（Electron）的个人数据目录，但备份目录已存在，无法自动迁移：\n{marklore}\n{electron}\n\n为避免覆盖数据，两个文件夹均未改动。请手动处理后再启动 Marklore。	Found a personal data folder from an older Marklore (Electron), but the backup folder already exists so it cannot be migrated automatically:\n{marklore}\n{electron}\n\nNeither folder was changed to avoid overwriting data. Resolve this manually, then start Marklore again.
+楷体·手写	Kai & handwriting
+橙色	Orange
+次像素	Subpixel
+正则有误	Invalid regex
+正则表达式	Regular expression
+正在下载 v{latest}… {progress}%	Downloading v{latest}… {progress}%
+正在加载目录…	Loading index…
+正在取消…	Cancelling…
+正在后台扫描文件夹…	Scanning folder in background…
+正在导出 {done} / {total}…	Exporting {done} / {total}…
+正在导出…	Exporting…
+正在导出，请稍候	Exporting, please wait
+正在扫描笔记…	Scanning notes…
+正在插入图片…	Inserting image…
+正在插入图片，请稍后。	Inserting images, please wait.
+正在查找…	Searching…
+正在检查…	Checking…
+正在笔记库中查找同名文件…	Searching the library for a file with the same name…
+正在读取…	Loading…
+正在读取笔记库（已读 {read} 篇），结果会继续更新	Still reading the library ({read} notes so far); results will update
+正在读取系统字体…	Reading system fonts…
+正在迁移数据，完成后重启 Marklore	Migrating data; Marklore will restart when done
+正文	Normal text
+正文 → H{level}	Normal text → H{level}
+正文字体	Body font
+正文字体、字号、排版风格、表格与划选	Body font, text size, reading style, tables, and selection bar
+正文排版	Prose typography
+正文栏宽	Column width
+正文浓度	Text weight
+正文编辑	Prose editing
+此文件夹为空	This folder is empty
+此文件类型暂不直接启动，请在文件夹中打开。	This file type can't be opened directly yet. Open it from its folder.
+段落	Paragraph
+段落样式	Paragraph style
+段落结构	Paragraph structure
+每次可插入 1–20 张图片	You can insert 1–20 images at a time
+每次显示一篇	One note at a time
+每次最多拖入 100 个文件	You can drop up to 100 files at a time
+每篇另起一页	Start each note on a new page
+每行一项“名称: 值”；{title} 为文件名，{date}、{time}、{datetime} 为当时的日期和时间。右键笔记“添加默认属性”也用它，已有的属性不变	One “name: value” per line; {title} is the file name, {date}, {time} and {datetime} the date and time then. “Add default properties” in a note's right-click menu uses it too, keeping the properties it has
+没有匹配的笔记	No matching notes
+没有匹配的笔记或文件夹	No matching notes or folders
+没有可导出的笔记	No note to export
+没有可撤销的改名或移动	There is no rename or move to undo
+没有可移动到的文件夹	No folder to move to
+没有找到 Claude Code：先安装它，并登录一次	Claude Code wasn't found: install it and sign in once
+没有找到匹配的设置	No matching settings
+没有找到锚点	Anchor not found
+没有找到锚点：{anchor}	Anchor not found: {anchor}
+没有排除的文件夹	No folders left out
+没有要交给 AI 的标记	There are no marks to hand to the AI
+注册	Register
+注册指向其他版本	Registered to another version
+浅深外观颜色、界面字体、侧栏位置与字号	Light or dark appearance, interface font, and sidebar placement & sizes
+浅色	Light
+浓 550	Heavy 550
+深色	Dark
+添加属性	Add property
+添加跳转列表分类失败	Failed to add jump list category
+添加跳转列表项失败	Failed to add jump list item
+添加链接…	Add link…
+添加默认属性	Add default properties
+清空	Clear
+清空跳转列表失败	Failed to clear jump list
+清除记录	Clear history
+清除高亮	Clear highlight
+渲染	Rendered
+源文件已被修改或替换，未自动改名	The source file was modified or replaced; not renamed automatically
+源文件已被修改或替换，请重试	The source file was modified or replaced. Please try again.
+源码	Source
+源码 · Ctrl+3	Source · Ctrl+3
+灰度	Grayscale
+灰色	Gray
+点击“更新路径”可将开机启动改为当前 Marklore	Click “Update path” to point startup to this copy of Marklore
+点击修改代码语言	Click to change the code language
+点击切换：升序 → 降序 → 原始顺序	Click to cycle: ascending → descending → original order
+点击跳转到脚注	Click to jump to footnote
+版本	Version
+版本与更新	Version & updates
+独立 HTML	Standalone HTML
+玫瑰	Rose
+环境变量	Environment variable
+理由：{r}	Reason: {r}
+琥珀	Amber
+用“打开文件夹”加入笔记库后，可以搜索笔记内容	Add a folder with Open folder to search inside your notes
+用户数据目录	User data folder
+用逗号分隔	Separate with commas
+界面字体	Interface font
+界面语言	Language
+界面颜色	Interface color
+登录 Windows 后在托盘启动 Marklore	Start Marklore in the tray when signing in to Windows
+目录	Outline
+目录 · {count} 项	Contents · {count}
+目录中的引用点	Anchors in the outline
+目录中的条目都存在	Every entry in the index exists
+目录中的这一项指向 {rel}，那里没有文件。	This index entry points to {rel}, where there is no file.
+目录条目“{}”	index entry “{}”
+目录正在更新，请稍后再试。	The index is updating; try again in a moment.
+目录页中每个条目的首句摘要显示在标题下方，或仅在悬停和键盘选中时显示	Show each entry's first sentence below the title, or only on hover and keyboard focus
+目标不在笔记库中，或已不存在	The target is not in the library, or no longer exists
+目标位置不是文件夹。	The target location is not a folder.
+目标位置已有同名文件夹“{existing_name}”，但不是当前版本的 Marklore 示例库。可以直接打开该文件夹，或新建副本“{copy_name}”。	A folder named “{existing_name}” already exists there, but it isn't the current Marklore sample library. Open it, or create a new copy “{copy_name}”.
+目标已在其他标签页打开，请切换到该标签页保存，或选择其他文件名。	The target is already open in another tab. Switch to that tab to save, or choose another file name.
+目标文件不存在	Target file does not exist
+目标文件在导出期间改变，请另选文件名	The target file changed during export; choose another file name
+目标文件夹中已有“{}”	The destination already has “{}”
+目标路径无效	Invalid target path
+看一下 Marklore 的标记	Check the Marklore marks
+看完了，去掉这条标记	Done with it: remove the mark
+确定	OK
+确认另存为	Confirm Save As
+磁盘有新版本，你的未保存内容已保留。	A newer version is on disk. Your unsaved changes were kept.
+示例库已存在	Sample library already exists
+示例笔记库	Sample library
+示例笔记库文件夹已存在，未覆盖现有文件。	The sample library folder already exists; existing files were not overwritten.
+离线 Markdown 笔记阅读与编辑	Offline Markdown note reader and editor
+离线：无法连接字体服务器，正文暂用系统字体	Offline: cannot reach the font server; system fonts for now
+移入分组 · {}	Move to group · {}
+移出分组	Remove from group
+移出并排	Take out of the row
+移出目录	Remove from index
+移出目录（不删除文件）	Remove from index (keeps the file)
+移出笔记库	Remove from library
+移到回收站	Move to Recycle Bin
+移到这里	Move here
+移动	Move
+移动到…	Move to…
+移除	Remove
+移除图片	Remove image
+移除链接	Remove link
+程序所在文件夹	Program folder
+程序所在文件夹不可写入，请从发布页下载	The program's folder can't be written to; download from the release page
+程序所在文件夹不可写入，请从发布页下载（{e}）	The program's folder can't be written to; download from the release page ({e})
+程序目录中已有 data 文件夹	The program folder already has a data folder
+空	Empty
+空表头 · 阅读时隐藏	Empty header · hidden when reading
+立即更新	Update now
+立即重启	Restart now
+笔记	Note
+笔记名称须以 .md 结尾	A note's name must end in .md
+笔记属性	Note properties
+笔记已变化，请重试	The note changed; try again
+笔记已改变，请关闭此窗口后重新插入。	The note has changed. Close this window and insert again.
+笔记库	Library
+笔记库与目录页	Library & index pages
+笔记库中没有找到同名或刚改名的文件。	No file of the same name, or just renamed, was found in the library.
+笔记有未保存的修改：接受的修改写入草稿，按 Ctrl+S 一起保存	The note has unsaved changes: accepted changes go into the draft; Ctrl+S saves them together
+笔记本	Notebook
+笔记的名字是它开头的一级标题；没有标题的笔记取目录条目或文件名作为标题。文件名、目录条目和属性 title 都改为这个名字。	A note's name is its leading level-1 heading; a note without one gets its index entry or file name as its heading. File names, index entries and the title property all become that name.
+笔记较多（{note_count} 篇），生成和排版可能需要更长时间	Many notes ({note_count}); building and laying out may take longer
+笔记较多（{note_count} 篇），生成文件夹可能需要更长时间	Many notes ({note_count}); building the folder may take longer
+第 {line_no} 行	Line {line_no}
+第 {} / {} 处	Change {} of {}
+第 {} 处	Change {}
+第 {} 处修改的原文已改变	the text of change {} has changed since
+等 AI 处理	Waiting for the AI
+等宽	Monospace
+筛选文件夹	Filter folders
+简洁横线	Simple rules
+管理授权读取的笔记库与 MCP 助手连接	Authorize notebook folders and connect MCP assistants
+粉色	Pink
+粗体	Bold
+粘贴	Paste
+粘贴图片	Pasted image
+系统不支持按文件对象安全移入回收站，“{name}”已保留在原位置，如需移除请手动删除	This system cannot safely move “{name}” to the Recycle Bin by file identity; it was left in place for manual removal
+系统与更新	System & updates
+系统与更新设置…	System & updates settings…
+系统字体	System fonts
+系统字体非可变字体，细微浓度不明显	System fonts are static; fine weight steps need a built-in font
+系统未返回 AppData 目录	Windows did not return an AppData folder
+紧凑	Compact
+紫灰	Violet gray
+紫色	Purple
+红色	Red
+纸张大小	Paper size
+细 300	Light 300
+经典网格	Classic grid
+统一“{folder_name}”中的名字	Unify names in “{folder_name}”
+统一“{note}”的名字	Unify the names of “{note}”
+统一了“{name}”中的名字	Unified names in “{name}”
+统一名字	Unify names
+统一名字…	Unify names…
+继续编辑	Keep editing
+绿色	Green
+编辑	Edit
+编辑 · Ctrl+2	Edit · Ctrl+2
+编辑分组	Edit group
+编辑分组…	Edit group…
+编辑历史	Edit history
+编辑模式显示源码栏	Show the source pane in Edit mode
+编辑模式里直接在排好版的笔记上打字；公式、表格和链接都就地编辑	In Edit mode, type right in the formatted note; formulas, tables and links are edited in place
+编辑源码	Edit source
+编辑链接	Edit link
+缩小图表	Zoom out
+缩小图表 (-)	Zoom out (-)
+缩小预览字号	Decrease preview text size
+翻页	Page navigation
+聚焦此文件夹	Focus this folder
+脚注 [{}]	Footnote [{}]
+自动	Auto
+自动换行	Wrap lines
+自动模式在 200% 及以上缩放时使用灰度，其余使用 ClearType 次像素渲染	Auto uses grayscale at 200% scale and above, and ClearType subpixel rendering below
+自动生成的目录为只读视图	Generated folder contents are read-only
+自动目录 · 按名称排列	Auto index · sorted by name
+自动（按屏幕）	Auto (by screen)
+自定义	Custom
+自定义尺寸…	Custom size…
+自适应内容	Fit content
+舒展	Relaxed
+草稿	Draft
+获取跳转列表数组失败（{}）	Failed to get jump list array ({})
+蓝色	Blue
+行 {row}	Row {row}
+行与列	Rows & columns
+行内代码	Inline code
+行内公式	Inline formula
+行内脚注	Inline footnote
+行列锚点超出文档范围，显示开头	Line/column anchor is outside the document; showing the start
+行数	Rows
+表格	Table
+表格宽度	Table width
+表格范围：1–12 列，1–30 行	Table size: 1–12 columns, 1–30 rows
+表格风格	Table style
+表格，可横向滚动	Table, scrolls horizontally
+被引用的位置	Linked places
+西文无衬线	Sans serif
+西文用 {reading_latin}	Latin text in {reading_latin}
+西文衬线	Serif
+触控板、滚轮与滚动条	Touchpad, wheel and scrollbar
+计算相对路径失败：{}	Failed to compute relative path: {}
+记住此图片目录	Remember folder
+设置	Settings
+设置 (Ctrl+,)	Settings (Ctrl+,)
+设置启动参数失败	Failed to set launch arguments
+设置图标失败	Failed to set icon
+设置描述失败	Failed to set description
+设置程序路径失败	Failed to set program path
+设置跳转列表 AppID 失败	Failed to set jump list AppID
+访问 GitHub 查看有没有新版本	Asks GitHub whether there is a new version
+该文件夹已不存在	This folder no longer exists
+该文件已不存在	This file no longer exists
+语言	Language
+说明原因（选填）	Reason (optional)
+请先保存当前笔记	Save the current note first
+请先保存当前笔记，链接需要它的位置	Save this note first: a link needs its location
+请先保存笔记，再插入本地图片。	Save the note first, then insert local images.
+请先保存笔记，再标记	Save the note first, then mark it
+请先关闭旧版 Marklore（Electron），然后重试	Close the older Marklore (Electron) first, then try again
+请将笔记文件和图片分开拖入，以免插入到错误的笔记。	Drop note files and images separately so images are not inserted into the wrong note.
+请至少勾选一篇笔记	Select at least one note
+请输入 #RRGGBB	Enter #RRGGBB
+请输入分组名称	Please enter a group name
+请输入有效的代码语言	Enter a valid code language
+请输入有效的链接或本地路径	Enter a valid link or local path
+请选择 .pdf 导出文件	Choose a .pdf file to export to
+请选择 .{ext} 导出文件	Choose a .{ext} file to export to
+请选择 PNG、JPEG、GIF、WebP、BMP、AVIF 或 SVG 图片	Choose a PNG, JPEG, GIF, WebP, BMP, AVIF or SVG image
+读不了它的设置文件：{}	Its settings file can't be read: {}
+读取临时导出文件失败：{}	Failed to read temporary export file: {}
+读取临时导出目录失败：{}	Failed to read temporary export directory: {}
+读取导出图片失败：{}	Failed to read export image: {}
+起始页	Start
+超出 HTML 文件夹导出上限（最多 {max} 篇笔记），请减少所选笔记数量	Exceeds HTML folder export limit (up to {max} notes); select fewer notes
+超出单文件导出上限（最多 200 篇笔记），请减少所选笔记数量后重试	Exceeds single-file export limit (up to 200 notes); select fewer notes and try again
+超过 15 分钟，已停止	Stopped after 15 minutes
+超过 HTML 文件夹导出上限（{note_count} 篇 / 最多 {max} 篇），请减少所选笔记数量	Exceeds HTML folder export limit ({note_count} / {max} notes max); select fewer notes
+超过单文件导出上限（{note_count} 篇 / 最多 {max} 篇），可取消勾选“打包为单个文件”或减少所选笔记数量	Exceeds single-file export limit ({note_count} / max {max} notes); uncheck “Pack into a single file” or select fewer notes
+超过单文件导出上限（{note_count} 篇 / 最多 {max} 篇），可改选“HTML 文件夹”或减少所选笔记数量	Exceeds single-file export limit ({note_count} / {max} notes max); choose “HTML folder” or select fewer notes
+跟随界面	Follow UI
+跟随系统	System default
+路径无效，不能创建	Invalid path; cannot create
+路径过长	Path is too long
+路径：{}	Path: {}
+较浓 500	Darker 500
+较细 350	Semilight 350
+输入公式，或再按 $ 切换块级 · Esc 取消	Type math, or press $ again for block · Esc to cancel
+输入分组名称	Enter group name
+输入名称	Enter a name
+迁移期间有修改，请重试	Changes were made during migration; please try again
+返回上一篇预览 (Alt+←)	Previous preview (Alt+←)
+返回全部文件夹 (Esc / Alt+←)	Back to all folders (Esc / Alt+←)
+还原	Restore
+还原“{failed_name}”失败（{err}）；回滚未完成（{details}），撤销记录未能保存（{save_err}），这次操作无法撤销	Failed to restore “{failed_name}” ({err}); rollback incomplete ({details}), and the undo record could not be saved ({save_err}), so this operation cannot be undone
+之前的撤销记录也未能作废（{e}），请勿用它撤销	the previous undo record could not be invalidated either ({e}); do not use it to undo
+这一列右对齐	Align column right
+这一列居中	Center column
+这一列左对齐	Align column left
+这个名称已被本笔记使用	This note already uses that name
+这个文件夹中未列入目录的笔记	Not in this folder's index
+这个文件夹已有目录文件	This folder already has an index file
+这个文件夹按名称排列。调整顺序、建立子页需要一个目录文件 {name}：它按现在的顺序列出文件夹中的笔记和子文件夹，之后的顺序和层级都记在里面。	This folder is sorted by name. Ordering entries and making child pages need an index file, {name}: it lists the folder's notes and subfolders in their current order, and keeps the order and nesting from then on.
+这个文件夹没有目录文件	This folder has no index file
+这个文件夹里没有可指向的笔记	This folder has no notes to point to
+这个链接指向 {}，那里没有文件。	This link points to {}, where there is no file.
+这些标记所在的笔记没有开放给 AI（设置 → AI 助手）	The notes with these marks aren't open to AI (Settings → AI assistant)
+这条提议已被撤回或已处理	This proposal was withdrawn or already decided
+这条标记已不存在	This mark no longer exists
+这篇笔记含有编辑器还不能原样保留的写法，已改用源码栏编辑	This note has writing the editor cannot keep exactly yet; it is edited in the source pane
+这里无法加入锚点	An anchor cannot be added here
+连接	Connect
+连接 AI 助手	Connect an AI assistant
+连接后，AI 助手新开的会话就能读取上方开启的笔记库、提出修改并收到你的标记	Once connected, new AI assistant sessions can read the enabled libraries above, suggest edits, and receive your marks
+连接后，AI 助手新开的会话就能读取上方开启的笔记库、提出修改并收到你的标记；当前尚未开启任何笔记库	Once connected, new AI assistant sessions can read the enabled libraries above, suggest edits, and receive your marks; no library is enabled yet
+连接（未检测到）	Connect (not found)
+追问…	Ask further…
+退出 Marklore	Quit Marklore
+退出代码 {}	exit code {}
+退出全屏 · F11	Exit full screen · F11
+退出审阅	Exit review
+退出并保留恢复草稿	Quit and keep recovery drafts
+适中 450	Medium 450
+选中文字，右键“标记给 AI…”，写下想让 AI 做什么。可以在多篇笔记里标多处。	Select text, right-click “Mark for AI…” and say what the AI should do. Mark as many places as you like, across notes.
+选择多篇…	Select multiple…
+选择导出文件夹	Choose export folder
+速度更均匀，跟手稍慢；系统开启减弱动画时自动关闭	Steadier pace, slightly more lag; turns off when reduced motion is enabled
+重做	Redo
+重命名	Rename
+重命名…	Rename…
+重新创建文件失败	Failed to recreate file
+重新创建文件夹失败	Failed to recreate folder
+重置图表缩放以适应宽度	Reset zoom to fit width
+重置缩放以适应窗口 (0)	Reset zoom to fit window (0)
+重置预览字号	Reset preview text size
+重试	Retry
+铺满正文	Full text width
+链接	Link
+链接到本笔记（{}）	Linking to this note ({})
+链接地址	Link address
+链接已改为指向“{name}”	The link now points to “{name}”
+链接已改为指向“{to_name}”	The link now points to “{to_name}”
+链接或文件路径	Link or file path
+链接的文件不存在	The linked file does not exist
+链接的文件不存在：{display}	Linked file not found: {display}
+链接的目标存在，不需要修复	The link's target exists; nothing to repair
+链接的笔记不存在	The linked note does not exist
+链接的笔记不存在：{display}	Linked note not found: {display}
+链接目标不是普通文件	The link target is not a regular file
+链接相互重叠，未修复	Overlapping links; not repaired
+链接预览	Link preview
+锚点名称	Anchor name
+阅读	Read
+阅读 · Ctrl+1	Read · Ctrl+1
+阅读与排版	Reading & typography
+阅读体验	Reading experience
+阅读模式划选格式栏	Selection format bar in Read mode
+附带目录	Include outline
+随窗口	Fit window
+隐藏	Hidden
+隐藏到托盘	Hide to tray
+隐藏到托盘可保留标签和草稿；完全退出会关闭程序	Hiding to the tray keeps tabs and drafts; quitting closes the app
+隐藏后仍可用 Ctrl+3 切换到源码模式	Ctrl+3 still switches to Source mode when hidden
+隐藏后仍可用鼠标侧键或 Alt+← / →	Mouse side buttons and Alt+← / → still work when hidden
+隐藏替换	Hide replace
+雾蓝	Mist blue
+需先开启“在渲染后的正文里编辑”；当前保留已存选项	Requires “Edit the note as it reads”; your saved choice is kept
+霞鹜文楷	LXGW WenKai
+霞鹜文楷（推荐）	LXGW WenKai (recommended)
+靠右	Align right
+靠左	Align left
+页面标题	Title
+顶栏开启宽栏时会覆盖此设置	Wide mode in the toolbar overrides this setting
+顶栏显示「源码」按钮	Show "Source" button in top bar
+预览笔记（Space）	Preview note (Space)
+预计体积超过 1 GB 上限，请减少所选笔记数量	Estimated size exceeds the 1 GB limit; select fewer notes
+预计体积超过 96 MB 上限，可取消勾选“打包为单个文件”或减少所选笔记数量	Estimated size exceeds the 96 MB limit; uncheck “Pack into a single file” or select fewer notes
+预计体积超过 96 MB 上限，可改选“HTML 文件夹”或减少所选笔记数量	Estimated size exceeds the 96 MB limit; choose “HTML folder” or select fewer notes
+颜色	Color
+首列为表头	First column is header
+首行为表头	First row is header
+高亮	Highlight
+高级	Advanced
+黄色	Yellow
+黑体	Chinese sans
+默认展开	Open by default
+默认属性	Default properties
+默认应用…	Default app…
+默认排版	Default typography
+（无）	(nothing)
+；	; 
+；{} 项内容无法完整嵌入：{}	; {} item(s) could not be fully embedded: {}
+无法在此处粘贴表格。	The table cannot be pasted here.

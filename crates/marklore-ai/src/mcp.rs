@@ -1,0 +1,659 @@
+//! Marklore's JSON-RPC server and its newline-delimited stdio transport.
+
+use std::{
+    io::{self, BufRead, BufReader, Write},
+    path::Path,
+    sync::{LazyLock, mpsc},
+    thread,
+};
+
+use serde_json::{Value, json};
+
+use crate::{
+    channel::{self, Session},
+    review::Author,
+    store::Store,
+    tools,
+};
+
+const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+static CATALOG: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("mcp-catalog.json")).expect("valid MCP tool catalog")
+});
+
+pub struct Server {
+    store: Store,
+    version: String,
+    client: String,
+    session: Option<Session>,
+    run: Option<String>,
+}
+
+impl Server {
+    pub fn new(store: Store, version: impl Into<String>, run: Option<String>) -> Self {
+        Self {
+            store,
+            version: version.into(),
+            client: "unknown".into(),
+            session: None,
+            run: run.filter(|run| !run.is_empty()),
+        }
+    }
+
+    pub fn receive(&mut self, line: &str) -> Vec<Value> {
+        if line.trim().is_empty() {
+            return Vec::new();
+        }
+        let parsed = match serde_json::from_str::<Value>(line) {
+            Ok(message) => message,
+            Err(_) => return vec![error(Some(&Value::Null), -32700, "Parse error".into())],
+        };
+        let messages = match &parsed {
+            Value::Array(messages) => messages.as_slice(),
+            message => std::slice::from_ref(message),
+        };
+        let mut out = Vec::new();
+        for message in messages {
+            out.extend(self.handle(message));
+            out.extend(self.poll());
+        }
+        out
+    }
+
+    fn poll(&mut self) -> Vec<Value> {
+        self.session.as_mut().map_or_else(Vec::new, Session::poll)
+    }
+
+    fn handle(&mut self, message: &Value) -> Option<Value> {
+        let method = message.get("method");
+        let id = message.get("id");
+        let request = id.is_some_and(|id| !id.is_null());
+        let params = &message["params"];
+        let result = match method.and_then(Value::as_str) {
+            Some("initialize") => {
+                let name = &params["clientInfo"]["name"];
+                self.client = if name.is_null() || name == "" || name == false || name == 0 {
+                    "unknown".into()
+                } else {
+                    String::from_utf16_lossy(
+                        &js_string(Some(name))
+                            .encode_utf16()
+                            .take(100)
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                if self.run.is_none() && self.session.is_none() {
+                    self.session = Session::new(self.store.clone(), self.client.clone()).ok();
+                }
+                let protocol = params["protocolVersion"]
+                    .as_str()
+                    .filter(|v| VERSIONS.contains(v))
+                    .unwrap_or(VERSIONS[0]);
+                let mut result = json!({
+                    "protocolVersion": protocol,
+                    "capabilities": { "tools": { "listChanged": false } },
+                    "serverInfo": { "name": "marklore", "title": "Marklore", "version": self.version },
+                    "instructions": CATALOG["instructions"],
+                });
+                if self.session.is_some() && channel::pushes(&self.client) {
+                    result["capabilities"]["experimental"] = json!({"claude/channel": {}});
+                    result["instructions"] = json!(format!(
+                        "{} {}",
+                        CATALOG["instructions"].as_str().unwrap(),
+                        channel::INSTRUCTIONS,
+                    ));
+                }
+                result
+            }
+            Some("notifications/initialized") => {
+                if let Some(session) = &mut self.session {
+                    session.start();
+                }
+                return None;
+            }
+            Some("ping") if request => json!({}),
+            Some("tools/list") => json!({ "tools": CATALOG["tools"] }),
+            Some("tools/call") => {
+                let name = params.get("name");
+                let Some(name) = name.and_then(Value::as_str).filter(|name| {
+                    CATALOG["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["name"] == *name)
+                }) else {
+                    return Some(error(
+                        id,
+                        -32602,
+                        format!("Unknown tool: {}", js_string(name)),
+                    ));
+                };
+                let author = Author {
+                    client: &self.client,
+                    session: self.session.as_ref().map(|session| session.id.as_str()),
+                };
+                match tools::call(
+                    name,
+                    &self.store,
+                    &params["arguments"],
+                    author,
+                    self.run.as_deref(),
+                ) {
+                    Ok(value) => {
+                        if let Some(session) = &mut self.session {
+                            session.touch();
+                        }
+                        json!({"content": [{"type": "text", "text": serde_json::to_string_pretty(&value).unwrap()}]})
+                    }
+                    Err(e) => {
+                        json!({"content": [{"type": "text", "text": e.to_string()}], "isError": true})
+                    }
+                }
+            }
+            _ if request => {
+                return Some(error(
+                    id,
+                    -32601,
+                    format!("Unknown method: {}", js_string(method)),
+                ));
+            }
+            _ => return None,
+        };
+        Some(envelope(id, "result", result))
+    }
+}
+
+fn js_string(value: Option<&Value>) -> String {
+    match value {
+        None => "undefined".into(),
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                if v.is_null() {
+                    String::new()
+                } else {
+                    js_string(Some(v))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Some(Value::Object(_)) => "[object Object]".into(),
+        Some(value) => value.to_string(),
+    }
+}
+
+fn envelope(id: Option<&Value>, field: &str, payload: Value) -> Value {
+    let mut message = json!({"jsonrpc": "2.0"});
+    if let Some(id) = id {
+        message["id"] = id.clone();
+    }
+    message[field] = payload;
+    message
+}
+
+fn error(id: Option<&Value>, code: i32, message: String) -> Value {
+    envelope(id, "error", json!({"code": code, "message": message}))
+}
+
+fn send(output: &mut impl Write, messages: Vec<Value>) -> io::Result<()> {
+    for message in messages {
+        serde_json::to_writer(&mut *output, &message)?;
+        output.write_all(b"\n")?;
+        output.flush()?;
+    }
+    Ok(())
+}
+
+pub fn serve(
+    server: &mut Server,
+    input: impl BufRead + Send + 'static,
+    mut output: impl Write,
+) -> io::Result<()> {
+    // Only the reader can block on stdin. The server owns stdout and all
+    // state changes, so replies and asynchronous notifications stay whole.
+    let (lines, next_line) = mpsc::sync_channel(1);
+    let reader = thread::Builder::new()
+        .name("mcp-stdin".into())
+        .spawn(move || {
+            for line in input.lines() {
+                let end = line.is_err();
+                if lines.send(line).is_err() || end {
+                    break;
+                }
+            }
+        })?;
+    let result = (|| {
+        loop {
+            send(&mut output, server.poll())?;
+            let line = if let Some(wait) = server.session.as_ref().and_then(Session::wait) {
+                match next_line.recv_timeout(wait) {
+                    Ok(line) => line,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else if let Ok(line) = next_line.recv() {
+                line
+            } else {
+                break;
+            };
+            send(&mut output, server.receive(&line?))?;
+        }
+        Ok(())
+    })();
+    server.session = None;
+    if result.is_ok() {
+        let _ = reader.join();
+    }
+    result
+}
+
+pub fn run_stdio(session_path: &Path, version: &str) {
+    let run = std::env::var("MARKLORE_RUN").ok().filter(|id| !id.is_empty());
+    // The launched MCP server uses the same profile as the app that claimed
+    // the marks, including when that app was started with --script.
+    let run_session = run
+        .as_ref()
+        .and_then(|_| std::env::var_os("FOLIO_DATA_DIR"))
+        .filter(|dir| !dir.is_empty() && Path::new(dir).is_absolute())
+        .map(|dir| Path::new(&dir).join("marklore-gate.session"));
+    let store = Store::beside_session(run_session.as_deref().unwrap_or(session_path));
+    let mut server = Server::new(store, version, run);
+    if let Err(error) = serve(
+        &mut server,
+        BufReader::new(io::stdin()),
+        io::stdout().lock(),
+    ) {
+        let _ = writeln!(io::stderr().lock(), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Result, now};
+    use std::{fs, path::PathBuf};
+
+    const PLAN_CRLF: &str = "# Plan\r\n\r\nWrite the draft.\r\n\r\nSend it on Friday.\r\n";
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        notes: PathBuf,
+        other: PathBuf,
+        store: Store,
+    }
+
+    fn setup() -> Result<Fixture> {
+        let dir = tempfile::tempdir()?;
+        let notes = dir.path().join("Notes");
+        let other = dir.path().join("Private");
+        for folder in [
+            notes.join("Projects"),
+            notes.join(".hidden"),
+            notes.join("Data"),
+            other.clone(),
+        ] {
+            fs::create_dir_all(folder)?;
+        }
+        fs::write(notes.join("Plan.md"), PLAN_CRLF)?;
+        fs::write(notes.join("Projects/Alpha.md"), "Alpha notes\n")?;
+        fs::write(notes.join(".hidden/Secret.md"), "hidden\n")?;
+        fs::write(notes.join("Data/Out.md"), "excluded\n")?;
+        fs::write(notes.join("image.png"), "not a note")?;
+        fs::write(other.join("Diary.md"), "private\n")?;
+        let store = Store::new(dir.path().join("data"));
+        store.write_access(
+            &json!({"libraries": [{"path": notes}], "excluded": [notes.join("Data")]}),
+        )?;
+        Ok(Fixture {
+            _dir: dir,
+            notes,
+            other,
+            store,
+        })
+    }
+
+    fn request(server: &mut Server, method: &str, params: Value) -> Value {
+        let message = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        server.receive(&message.to_string()).pop().unwrap()
+    }
+
+    fn call(server: &mut Server, name: &str, args: Value) -> Value {
+        let response = request(
+            server,
+            "tools/call",
+            json!({"name": name, "arguments": args}),
+        );
+        let result = &response["result"];
+        let text = result["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{response}"));
+        if result["isError"] == true {
+            json!({"error": text})
+        } else {
+            serde_json::from_str(text).unwrap()
+        }
+    }
+
+    #[test]
+    fn reads_notes_and_proposes_over_the_protocol() -> Result<()> {
+        let fixture = setup()?;
+        let mut ai = Server::new(fixture.store.clone(), "1", None);
+        let init = request(
+            &mut ai,
+            "initialize",
+            json!({"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code"}}),
+        );
+        assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(init["result"]["serverInfo"]["name"], "marklore");
+        assert_eq!(
+            init["result"]["capabilities"]["experimental"],
+            json!({"claude/channel": {}})
+        );
+        assert!(
+            init["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("accept")
+        );
+        assert!(
+            ai.receive(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .is_empty()
+        );
+        assert_eq!(fixture.store.live_sessions(now(), |_| true)?.len(), 1);
+        let tools = request(&mut ai, "tools/list", json!(null));
+        let names: Vec<_> = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "list_libraries",
+                "list_notes",
+                "search_notes",
+                "read_note",
+                "propose_edit",
+                "propose_note",
+                "list_proposals",
+                "get_proposal",
+                "withdraw_proposal",
+                "get_marks",
+                "get_context",
+                "reply_mark",
+            ]
+        );
+        assert_eq!(
+            call(&mut ai, "list_libraries", json!({}))[0]["library"],
+            "Notes"
+        );
+        assert_eq!(
+            call(&mut ai, "list_notes", json!({}))["notes"],
+            json!(["Notes/Plan.md", "Notes/Projects/Alpha.md"])
+        );
+        assert_eq!(
+            call(&mut ai, "list_notes", json!({"folder":"Notes/Projects"}))["notes"],
+            json!(["Notes/Projects/Alpha.md"])
+        );
+        let search = call(&mut ai, "search_notes", json!({"query":"friday"}));
+        assert_eq!(
+            search["results"][0],
+            json!({"note":"Notes/Plan.md","lines":[{"line":5,"text":"Send it on Friday."}]})
+        );
+        let note = call(&mut ai, "read_note", json!({"note":"Notes/Plan.md"}));
+        assert_eq!(note["text"], PLAN_CRLF.replace("\r\n", "\n"));
+        let edits = json!([{"old_text":"on Friday","new_text":"on Thursday"}]);
+        let proposal = call(
+            &mut ai,
+            "propose_edit",
+            json!({"note":"notes\\Plan.md", "summary":"Earlier deadline", "edits":edits}),
+        );
+        assert_eq!(proposal["status"], "pending");
+        assert_eq!(proposal["client"], "claude-code");
+        assert_eq!(proposal["note"], "Notes/Plan.md");
+        assert_eq!(
+            fs::read_to_string(fixture.notes.join("Plan.md"))?,
+            PLAN_CRLF
+        );
+        let id = &proposal["proposal_id"];
+        let kept = fixture.store.get_proposal(id.as_str().unwrap())?.unwrap();
+        assert_eq!(kept["version"], note["version"]);
+        assert_eq!(kept["edits"], edits);
+        assert_eq!(
+            call(&mut ai, "list_proposals", json!({}))[0]["proposal_id"],
+            *id
+        );
+        assert_eq!(call(&mut ai, "list_proposals", json!({}))[0]["yours"], true);
+        assert_eq!(
+            call(&mut ai, "withdraw_proposal", json!({"id":id}))["status"],
+            "withdrawn"
+        );
+        assert_eq!(call(&mut ai, "list_proposals", json!({})), json!([]));
+        assert_eq!(
+            call(&mut ai, "list_proposals", json!({"include_decided":true}))[0]["status"],
+            "withdrawn"
+        );
+        assert_eq!(
+            request(&mut ai, "nothing/here", json!(null))["error"]["code"],
+            -32601
+        );
+        drop(ai);
+        assert!(fixture.store.live_sessions(now(), |_| true)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn respects_library_scope_and_proposal_validation() -> Result<()> {
+        let fixture = setup()?;
+        let mut ai = Server::new(fixture.store, "1", None);
+        for note in [
+            json!(fixture.other.join("Diary.md")),
+            json!("Private/Diary.md"),
+            json!("Notes/../Private/Diary.md"),
+            json!("Notes/.hidden/Secret.md"),
+            json!("Notes/Data/Out.md"),
+            json!("Notes/image.png"),
+        ] {
+            assert!(
+                call(&mut ai, "read_note", json!({"note":note}))["error"].is_string(),
+                "{note}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&fixture.other, fixture.notes.join("Link"))?;
+            assert!(
+                call(&mut ai, "read_note", json!({"note":"Notes/Link/Diary.md"}))["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not open")
+            );
+            assert_eq!(
+                call(&mut ai, "list_notes", json!({"folder":"Notes/Link"}))["notes"],
+                json!([])
+            );
+        }
+        assert_eq!(
+            call(&mut ai, "list_notes", json!({"folder":"Notes/.hidden"}))["notes"],
+            json!([])
+        );
+        assert_eq!(
+            call(
+                &mut ai,
+                "propose_note",
+                json!({"note":"Notes/Plan.md","summary":"x","text":"y"})
+            )["error"],
+            "Notes/Plan.md exists already; use propose_edit to change it.",
+        );
+        let missing = call(
+            &mut ai,
+            "propose_edit",
+            json!({"note":"Notes/Plan.md","summary":"x","edits":[{"old_text":"nowhere","new_text":"y"}]}),
+        );
+        assert!(
+            missing["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("Edit 1: its old_text is not in the note")
+        );
+        let twice = call(
+            &mut ai,
+            "propose_edit",
+            json!({"note":"Notes/Plan.md","summary":"x","edits":[{"old_text":"\n\n","new_text":"\n\n\n"}]}),
+        );
+        assert!(twice["error"].as_str().unwrap().contains("occurs 2 times"));
+        let beta = call(
+            &mut ai,
+            "propose_note",
+            json!({"note":"Notes/Projects/Beta.md","summary":"Start Beta","text":"# Beta\r\n"}),
+        );
+        assert_eq!(beta["kind"], "note");
+        assert_eq!(beta["status"], "pending");
+        assert!(!fixture.notes.join("Projects/Beta.md").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn reports_empty_access_parse_errors_and_negotiates_in_process_stdio() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::beside_session(&dir.path().join("marklore-gate.session"));
+        let mut ai = Server::new(store, "1.0.0", None);
+        let input = concat!(
+            "  \n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_libraries\"}},",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}]\n",
+            "{not json"
+        );
+        let mut out = Vec::new();
+        serve(&mut ai, input.as_bytes(), &mut out)?;
+        let out = std::str::from_utf8(&out)?;
+        let messages = out
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0]["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(messages[1]["result"]["isError"], true);
+        assert!(
+            messages[1]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Settings → AI assistant")
+        );
+        assert_eq!(messages[2]["result"], json!({}));
+        assert_eq!(messages[3]["error"]["code"], -32700);
+        assert!(dir.path().join("marklore-gate.ai/sessions").is_dir());
+        assert!(
+            dir.path()
+                .join("marklore-gate.ai/sessions")
+                .read_dir()?
+                .next()
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reports_lapsed_proposals_and_refuses_withdrawal_by_another_client() -> Result<()> {
+        let fixture = setup()?;
+        let store = fixture.store;
+        let value =
+            json!({"kind":"edit","client":"a","summary":"s","note":"Notes/Plan.md","edits":[]});
+        let old = store.create_proposal(value.clone(), now() - 15 * 86_400_000)?;
+        let mine = store.create_proposal(value, now())?;
+        let mut ai = Server::new(store, "1", None);
+        request(&mut ai, "initialize", json!({"clientInfo":{"name":"b"}}));
+        let withdrawn = call(&mut ai, "withdraw_proposal", json!({"id":mine["id"]}));
+        assert!(withdrawn["error"].as_str().unwrap().contains("made by a"));
+        let listed = call(&mut ai, "list_proposals", json!({}));
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["proposal_id"], mine["id"]);
+        assert_eq!(
+            call(&mut ai, "get_proposal", json!({"id":old["id"]}))["status"],
+            "lapsed"
+        );
+        assert_eq!(
+            call(&mut ai, "get_proposal", json!({"id":"../x"}))["error"],
+            "There is no proposal ../x."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn serves_context_and_mark_replies_and_isolates_background_runs() -> Result<()> {
+        let fixture = setup()?;
+        let store = fixture.store;
+        let plan = fixture.notes.join("Plan.md");
+        let run = store.create_run(json!({}), now())?;
+        store.change_marks(&plan, |marks| {
+            marks.extend([
+                json!({"id":"a","quote":"on Friday","text":"Change this."}),
+                json!({"id":"b","quote":"the draft","text":"Expand this.","run":run["id"]}),
+            ]);
+            Ok(())
+        })?;
+        let mut active = Server::new(store.clone(), "1", None);
+        let mut background =
+            Server::new(store.clone(), "1", Some(run["id"].as_str().unwrap().into()));
+        request(
+            &mut active,
+            "initialize",
+            json!({"clientInfo":{"name":"codex"}}),
+        );
+        request(
+            &mut background,
+            "initialize",
+            json!({"clientInfo":{"name":"claude-code"}}),
+        );
+        store.write_context(&json!({"file":plan,"selection":{"text":"on Friday"}}))?;
+        let context = call(&mut active, "get_context", json!({}));
+        assert_eq!(
+            context,
+            json!({"open_note":"Notes/Plan.md","selection":{"text":"on Friday","line":5},"marks":[
+                {"mark_id":"a","note":"Notes/Plan.md","quote":"on Friday","line":5,"text":"Change this.","status":"open"}
+            ]})
+        );
+        assert_eq!(
+            call(&mut background, "get_marks", json!({}))["marks"][0]["mark_id"],
+            "b"
+        );
+        assert_eq!(
+            call(
+                &mut background,
+                "reply_mark",
+                json!({"mark_id":"a","text":"Hi"})
+            )["error"],
+            "There is no mark a for you."
+        );
+        assert_eq!(
+            call(
+                &mut active,
+                "reply_mark",
+                json!({"mark_id":"a","text":" Hi "})
+            )["status"],
+            "replied"
+        );
+        assert_eq!(
+            call(&mut active, "get_marks", json!({"note":"Notes/Plan.md"}))["marks"][0]["reply"],
+            "Hi"
+        );
+        let proposal = call(
+            &mut active,
+            "propose_edit",
+            json!({"note":"Notes/Plan.md","summary":"Earlier",
+            "marks":["a","a"],"edits":[{"old_text":"on Friday","new_text":"on Thursday"}]}),
+        );
+        let p = store
+            .get_proposal(proposal["proposal_id"].as_str().unwrap())?
+            .unwrap();
+        assert_eq!(p["marks"], json!(["a"]));
+        let marks = call(&mut active, "get_marks", json!({}));
+        assert_eq!(marks["marks"][0]["status"], "proposed");
+        assert_eq!(marks["marks"][0]["proposal_id"], proposal["proposal_id"]);
+        Ok(())
+    }
+}

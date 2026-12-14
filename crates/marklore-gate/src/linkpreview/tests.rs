@@ -1,0 +1,878 @@
+#[cfg(test)]
+mod suite {
+    use super::super::prep::{
+        PeekHitHighlight, advance_past_anchor_only_path, find_inline_hit_ranges,
+        initial_target_offset, prepare_preview_payload, resolve_preview_location,
+        resolve_preview_target,
+    };
+    use super::super::{
+        CTRL_DELAY, DEFAULT_DELAY, FOCUS_DELAY, LEAVE_GRACE, PeekLocation, PeekPlacement,
+        SELECTION_QUIET, ZOOM_IN_LABEL, ZOOM_IN_TIP, ZOOM_OUT_LABEL, ZOOM_OUT_TIP, ZOOM_RESET_TIP,
+        place_beside_pane, place_peek_card, preview_grant_dialog_active, preview_path_label,
+    };
+    use gpui::{Bounds, point, px, size};
+    use crate::sections;
+    use marklore_core::edit::{Step, TextPath};
+    use marklore_core::footnotes::FootnoteIndex;
+    use marklore_core::{Block, Document};
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    #[test]
+    fn preview_path_label_prefers_library_relative_path() {
+        let root = Path::new(r"\\?\D:\notes\library");
+        assert_eq!(
+            preview_path_label(Path::new(r"\\?\D:\notes\library\sub\gamma.md"), Some(root)),
+            "sub/gamma.md"
+        );
+        assert_eq!(
+            preview_path_label(Path::new(r"D:\notes\library\alpha.md"), Some(root)),
+            "alpha.md"
+        );
+        assert_eq!(
+            preview_path_label(Path::new(r"\\?\D:\elsewhere\outside.md"), Some(root)),
+            r"D:\elsewhere\outside.md"
+        );
+        assert_eq!(preview_path_label(Path::new(""), Some(root)), "未保存的笔记");
+    }
+
+    #[test]
+    fn preview_path_label_keeps_verbatim_unc_paths_absolute() {
+        let unc_root = Path::new(r"\\srv\share");
+        let verbatim_root = Path::new(r"\\?\UNC\srv\share");
+        assert_eq!(
+            preview_path_label(Path::new(r"\\?\UNC\srv\share\sub\note.md"), None),
+            r"\\srv\share\sub\note.md"
+        );
+        assert_eq!(
+            preview_path_label(Path::new(r"\\?\UNC\srv\share\sub\note.md"), Some(unc_root)),
+            "sub/note.md"
+        );
+        assert_eq!(
+            preview_path_label(Path::new(r"\\?\unc\srv\share\sub\note.md"), Some(verbatim_root)),
+            "sub/note.md"
+        );
+    }
+
+    #[test]
+    fn preview_target_resolves_heading_anchor_and_block_ids() {
+        let src = concat!(
+            "# Top\n\n",
+            "Intro paragraph.\n\n",
+            "## Section Target\n\n",
+            "<a id=\"^block\"></a>\n\n",
+            "**Anchored Block** content.\n\n",
+            "Trailing id line ^trail\n",
+        );
+        let doc = Document::open(src);
+        let refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+        let places = sections::places(&refs, 16.0);
+
+        let (h_ix, h_status) =
+            resolve_preview_target(&doc, src, &places, Some("section-target"), false);
+        assert_eq!(h_ix, Some(TextPath::top(2)));
+        assert!(h_status.is_empty());
+
+        let (b_ix, b_status) = resolve_preview_target(&doc, src, &places, Some("^block"), false);
+        assert_eq!(b_ix, Some(TextPath::top(4)));
+        assert!(!places[4].anchor);
+        assert!(b_status.is_empty());
+
+        let (t_ix, _) = resolve_preview_target(&doc, src, &places, Some("^trail"), true);
+        assert_eq!(t_ix, Some(TextPath::top(5)));
+
+        let (m_ix, m_status) = resolve_preview_target(&doc, src, &places, Some("missing"), false);
+        assert_eq!(m_ix, None);
+        assert!(m_status.contains("missing"));
+
+        assert_eq!(
+            advance_past_anchor_only_path(&doc, &places, TextPath::top(3)),
+            TextPath::top(4)
+        );
+    }
+
+    #[test]
+    fn preview_footnotes_and_section_fold_hiding() {
+        let src = concat!(
+            "# Note Title\n\n",
+            "Intro paragraph.\n\n",
+            "## Section A\n\n",
+            "Body with footnote[^n1].\n\n",
+            "### Nested Heading\n\n",
+            "Nested body.\n\n",
+            "[^n1]: Footnote body.\n",
+        );
+        let doc = Document::open(src);
+        let fn_idx = FootnoteIndex::build(&doc);
+        assert_eq!(fn_idx.entries.len(), 1);
+        assert!(fn_idx.is_def_block(6));
+        assert!(!fn_idx.is_def_block(3));
+
+        let sec_heads: Vec<(usize, u8, String)> = marklore_core::outline::extract_outline(&doc)
+            .iter()
+            .filter(|i| i.path.steps.is_empty() && i.path.cell.is_none() && !i.in_fold)
+            .map(|i| (i.path.block, i.level, i.id.clone()))
+            .collect();
+        let sec_map = crate::sectionfold::Sections::build(&sec_heads, doc.blocks.len(), |_| true);
+        let mut folded = HashSet::new();
+        folded.insert(sec_map.list[0].key.clone());
+        assert!(!sec_map.hidden(0, &folded));
+        assert!(!sec_map.hidden(2, &folded));
+        assert!(sec_map.hidden(3, &folded));
+        assert!(sec_map.hidden(4, &folded));
+        assert!(sec_map.hidden(5, &folded));
+    }
+
+    #[test]
+    fn preview_empty_footnote_index_does_not_resolve_foreign_labels() {
+        let host_doc = Document::open("Host[^a].\n\n[^a]: Host definition.\n");
+        let host_idx = FootnoteIndex::build(&host_doc);
+        assert_eq!(host_idx.number_for("a"), Some(1));
+
+        let target_doc = Document::open("See[^a] without definition.\n");
+        let target_idx = FootnoteIndex::build(&target_doc);
+        assert!(target_idx.is_empty());
+        assert_eq!(target_idx.number_for_raw(None, "[^a]", 0), None);
+    }
+
+    #[test]
+    fn explicit_caret_id_precedes_heading_slug() {
+        let src = concat!(
+            "## Budget\n\n",
+            "Intro paragraph.\n\n",
+            "Actual amount ^budget\n",
+        );
+        let doc = Document::open(src);
+        let refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+        let places = sections::places(&refs, 16.0);
+
+        let (caret_ix, _) = resolve_preview_target(&doc, src, &places, Some("^budget"), false);
+        assert_eq!(caret_ix, Some(TextPath::top(2)));
+
+        let (heading_ix, _) = resolve_preview_target(&doc, src, &places, Some("budget"), false);
+        assert_eq!(heading_ix, Some(TextPath::top(0)));
+
+        let fallback_src = "## Only Heading\n";
+        let fallback_doc = Document::open(fallback_src);
+        let fallback_refs: Vec<&Block> = fallback_doc.blocks.iter().map(|e| &e.block).collect();
+        let fallback_places = sections::places(&fallback_refs, 16.0);
+        let (fallback_ix, _) =
+            resolve_preview_target(&fallback_doc, fallback_src, &fallback_places, Some("^only-heading"), false);
+        assert_eq!(fallback_ix, Some(TextPath::top(0)));
+
+        let explicit_src = concat!(
+            "## Budget\n\n",
+            "<a id=\"^budget\"></a>\n\n",
+            "Explicit anchor target.\n\n",
+            "Actual amount ^budget\n",
+        );
+        let explicit_doc = Document::open(explicit_src);
+        let explicit_refs: Vec<&Block> = explicit_doc.blocks.iter().map(|e| &e.block).collect();
+        let explicit_places = sections::places(&explicit_refs, 16.0);
+        let (explicit_ix, _) =
+            resolve_preview_target(&explicit_doc, explicit_src, &explicit_places, Some("^budget"), false);
+        assert_eq!(explicit_ix, Some(TextPath::top(2)));
+    }
+
+    #[test]
+    fn nested_anchor_in_closed_details_and_list_opens_folds_and_advances() {
+        let src = concat!(
+            "# Title\n\n",
+            "<details>\n<summary>Hidden</summary>\n\n",
+            "<a id=\"^inside\"></a>\n\n",
+            "Target inside closed details.\n\n",
+            "- First item\n\n  <a id=\"^inlist\"></a>\n\n  Item target\n",
+            "</details>\n",
+        );
+        let doc = Document::open(src);
+        let refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+        let places = sections::places(&refs, 16.0);
+
+        let (inside, status) = resolve_preview_target(&doc, src, &places, Some("^inside"), false);
+        assert!(status.is_empty());
+        let inside = inside.expect("nested details anchor resolved");
+        assert_eq!(inside.block, 1);
+        assert_eq!(inside.steps, vec![Step::Details(2)]);
+        assert_eq!(crate::links::enclosing_details_paths(&inside), vec![TextPath::top(1)]);
+
+        let (inlist, status) = resolve_preview_target(&doc, src, &places, Some("^inlist"), false);
+        assert!(status.is_empty());
+        let inlist = inlist.expect("nested list anchor resolved");
+        assert_eq!(inlist.block, 1);
+        assert_eq!(inlist.steps, vec![Step::Details(3), Step::List(0, 2)]);
+        assert_eq!(crate::links::enclosing_details_paths(&inlist), vec![TextPath::top(1)]);
+    }
+
+    #[test]
+    fn preview_grant_dialog_suspends_leave_only_while_modal_open() {
+        assert!(!preview_grant_dialog_active(false, false));
+        assert!(!preview_grant_dialog_active(false, true));
+        assert!(!preview_grant_dialog_active(true, false));
+        assert!(preview_grant_dialog_active(true, true));
+    }
+
+    #[test]
+    fn initial_target_offset_trims_excess_top_pad_for_top_level_only() {
+        let src = concat!(
+            "# Top\n\n",
+            "Intro paragraph.\n\n",
+            "## Target Heading\n\n",
+            "<details>\n<summary>Fold</summary>\n\n",
+            "Nested target.\n\n",
+            "</details>\n",
+        );
+        let doc = Document::open(src);
+        let refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+        let places = sections::places(&refs, 16.0);
+
+        assert_eq!(initial_target_offset(&places, None), None);
+
+        let top0 = initial_target_offset(&places, Some(&TextPath::top(0))).unwrap();
+        assert_eq!(top0.item_ix, 0);
+        assert_eq!(top0.offset_in_item, gpui::px(0.0));
+
+        let head = initial_target_offset(&places, Some(&TextPath::top(2))).unwrap();
+        assert_eq!(head.item_ix, 2);
+        let expected = (places[2].space_above - crate::shell_style::space::S4).max(0.0);
+        assert!((f32::from(head.offset_in_item) - expected).abs() < 1e-3);
+
+        let nested = initial_target_offset(
+            &places,
+            Some(&TextPath {
+                block: 3,
+                steps: vec![Step::Details(1)],
+                cell: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(nested.item_ix, 3);
+        assert_eq!(nested.offset_in_item, gpui::px(0.0));
+    }
+
+    #[test]
+    fn prepare_preview_payload_resolves_targets_hints_and_cache() {
+        let src = concat!(
+            "# Top\n\n",
+            "Intro.\n\n",
+            "## Target Heading\n\n",
+            "<a id=\"^jump\"></a>\n\n",
+            "Body line.\n\n",
+            "<details>\n<summary>S</summary>\n\n",
+            "<a id=\"^deep\"></a>\n\n",
+            "Nested.\n\n",
+            "</details>\n\n",
+            "[^f1]: Footnote def.\n",
+        );
+        let path = std::path::PathBuf::from("note.md");
+        let first = prepare_preview_payload(
+            path.clone(),
+            None,
+            src.to_string(),
+            false,
+            &PeekLocation::Anchor("target-heading".into()),
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            0.0,
+            true,
+            None,
+        );
+        assert_eq!(first.target_path, Some(TextPath::top(2)));
+        assert_eq!(first.hints.len(), first.bundle.doc.blocks.len());
+        assert_eq!(first.hints.last().copied(), Some(gpui::px(0.0)));
+        assert!(first.initial_offset.is_some());
+
+        let hit_anchor = prepare_preview_payload(
+            path.clone(),
+            None,
+            src.to_string(),
+            false,
+            &PeekLocation::Anchor("^deep".into()),
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            Some(first.bundle.clone()),
+            0.0,
+            true,
+            None,
+        );
+        assert!(std::sync::Arc::ptr_eq(&first.bundle.doc, &hit_anchor.bundle.doc));
+        assert_eq!(
+            hit_anchor.target_path,
+            Some(TextPath {
+                block: 5,
+                steps: vec![Step::Details(2)],
+                cell: None,
+            })
+        );
+        assert_eq!(hit_anchor.details_folds.get(&TextPath::top(5)), Some(&false));
+
+        let linecol = prepare_preview_payload(
+            path.clone(),
+            None,
+            src.to_string(),
+            false,
+            &PeekLocation::Anchor("L9C1".into()),
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            Some(first.bundle.clone()),
+            0.0,
+            true,
+            None,
+        );
+        assert!(std::sync::Arc::ptr_eq(&first.bundle.doc, &linecol.bundle.doc));
+        assert_eq!(linecol.target_path, Some(TextPath::top(4)));
+
+        let missing = prepare_preview_payload(
+            path,
+            None,
+            src.to_string(),
+            false,
+            &PeekLocation::Anchor("nope".into()),
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            Some(first.bundle.clone()),
+            0.0,
+            true,
+            None,
+        );
+        assert!(std::sync::Arc::ptr_eq(&first.bundle.doc, &missing.bundle.doc));
+        assert_eq!(missing.target_path, None);
+        assert_eq!(missing.initial_offset, None);
+        assert!(missing.status.contains("未找到锚点：nope"));
+    }
+
+    #[test]
+    fn beside_pane_placement_flips_sides_and_narrow_viewports() {
+        let vp = size(px(1280.0), px(800.0));
+        let row = Bounds::new(point(px(12.0), px(180.0)), size(px(200.0), px(28.0)));
+        let left_pane = Bounds::new(point(px(0.0), px(40.0)), size(px(224.0), px(740.0)));
+        let (left, top, w, h) = place_beside_pane(row, left_pane, true, vp);
+        assert_eq!((left, top, w, h), (232.0, 180.0, 560.0, 440.0));
+
+        // Right-docked sidebar places the card 8 px to its left.
+        let right_pane = Bounds::new(point(px(1056.0), px(40.0)), size(px(224.0), px(740.0)));
+        let (rleft, rtop, rw, _) = place_beside_pane(row, right_pane, false, vp);
+        assert_eq!((rleft, rtop, rw), (488.0, 180.0, 560.0));
+
+        // Backlinks card on right half of editor flips to left side when right space < 320 px.
+        let bl_card = Bounds::new(point(px(800.0), px(120.0)), size(px(420.0), px(300.0)));
+        let (bleft, _, bw, _) = place_beside_pane(row, bl_card, true, vp);
+        assert_eq!(bw, 560.0);
+        assert_eq!(bleft, 800.0 - 8.0 - 560.0);
+
+        // Narrow viewport <= 760 px places below/above the triggering row.
+        let narrow = size(px(720.0), px(800.0));
+        let (nleft, ntop, _, _) = place_beside_pane(row, left_pane, true, narrow);
+        assert_eq!(nleft, 12.0);
+        assert_eq!(ntop, f32::from(row.bottom()) + 8.0);
+
+        // Bottom row clamps vertically within 12 px viewport margin.
+        let low_row = Bounds::new(point(px(12.0), px(740.0)), size(px(200.0), px(28.0)));
+        let (_, ctop, _, _) = place_beside_pane(low_row, left_pane, true, vp);
+        assert_eq!(ctop, 800.0 - 440.0 - 12.0);
+    }
+
+    #[test]
+    fn characterize_peek_card_placement_and_timings() {
+        use std::time::Duration;
+
+        let b = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let vp = size(px(1280.0), px(800.0));
+
+        assert_eq!(DEFAULT_DELAY, Duration::from_millis(700));
+        assert_eq!(CTRL_DELAY, Duration::from_millis(250));
+        assert_eq!(LEAVE_GRACE, Duration::from_millis(240));
+        assert_eq!(FOCUS_DELAY, Duration::from_millis(220));
+        assert_eq!(SELECTION_QUIET, Duration::from_millis(1000));
+        assert_eq!(crate::shell_style::motion::LINK_PREVIEW_CARD_IN, Duration::from_millis(140));
+
+        // Prose InlineRect: room below (8 px gap), shrunk below (>= 240 px left), and no room below (flips above).
+        assert_eq!(
+            place_peek_card(PeekPlacement::InlineRect(b(200.0, 180.0, 90.0, 22.0)), vp),
+            (200.0, 210.0, 560.0, 440.0)
+        );
+        assert_eq!(
+            place_peek_card(PeekPlacement::InlineRect(b(200.0, 500.0, 90.0, 20.0)), vp),
+            (200.0, 528.0, 560.0, 260.0)
+        );
+        assert_eq!(
+            place_peek_card(PeekPlacement::InlineRect(b(200.0, 620.0, 90.0, 20.0)), vp),
+            (200.0, 172.0, 560.0, 440.0)
+        );
+
+        // Prose InlineRect near left/right edges (12 px margin) and tight vertical window clamping.
+        assert_eq!(
+            place_peek_card(PeekPlacement::InlineRect(b(4.0, 180.0, 90.0, 22.0)), vp),
+            (12.0, 210.0, 560.0, 440.0)
+        );
+        assert_eq!(
+            place_peek_card(PeekPlacement::InlineRect(b(980.0, 180.0, 90.0, 22.0)), vp),
+            (708.0, 210.0, 560.0, 440.0)
+        );
+        assert_eq!(
+            place_peek_card(PeekPlacement::InlineRect(b(200.0, 120.0, 90.0, 20.0)), size(px(1000.0), px(260.0))),
+            (200.0, 108.0, 560.0, 140.0)
+        );
+
+        // Pane-side BesidePane: left/right pane, top/bottom 12 px vertical clamp, narrow flip above, and crowded fallback.
+        let left_pane = b(0.0, 40.0, 224.0, 740.0);
+        let right_pane = b(1056.0, 40.0, 224.0, 740.0);
+        assert_eq!(
+            place_peek_card(
+                PeekPlacement::BesidePane { row_bounds: b(12.0, 4.0, 200.0, 28.0), pane_bounds: left_pane, prefer_right: true },
+                vp,
+            ),
+            (232.0, 12.0, 560.0, 440.0)
+        );
+        assert_eq!(
+            place_peek_card(
+                PeekPlacement::BesidePane { row_bounds: b(1068.0, 740.0, 200.0, 28.0), pane_bounds: right_pane, prefer_right: false },
+                vp,
+            ),
+            (488.0, 348.0, 560.0, 440.0)
+        );
+        let narrow = size(px(720.0), px(800.0));
+        assert_eq!(
+            place_peek_card(
+                PeekPlacement::BesidePane { row_bounds: b(600.0, 640.0, 100.0, 28.0), pane_bounds: left_pane, prefer_right: true },
+                narrow,
+            ),
+            (148.0, 192.0, 560.0, 440.0)
+        );
+        let crowded = size(px(800.0), px(800.0));
+        assert_eq!(
+            place_peek_card(
+                PeekPlacement::BesidePane {
+                    row_bounds: b(260.0, 620.0, 180.0, 28.0),
+                    pane_bounds: b(250.0, 40.0, 300.0, 700.0),
+                    prefer_right: true,
+                },
+                crowded,
+            ),
+            (228.0, 172.0, 560.0, 440.0)
+        );
+    }
+
+    #[test]
+    fn inline_hit_ranges_handle_terms_atom_and_backlink_ordinal() {
+        let doc = Document::open("See [first](a.md) and Alpha α beta [second](b.md).\n");
+        let flat = doc.flat(&TextPath::top(0)).expect("flat");
+        let ranges = find_inline_hit_ranges(
+            &flat,
+            &PeekHitHighlight::Terms(vec!["alpha".into(), "ALPHA β".into(), "beta".into()]),
+        );
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(&flat.text[ranges[0].clone()], "Alpha");
+        assert_eq!(&flat.text[ranges[1].clone()], "beta");
+
+        let with_atom_doc = Document::open("Alpha $x$ Alpha.\n");
+        let with_atom = with_atom_doc.flat(&TextPath::top(0)).expect("flat with math atom");
+        let atom_ranges = find_inline_hit_ranges(
+            &with_atom,
+            &PeekHitHighlight::Terms(vec!["alpha".into()]),
+        );
+        assert_eq!(atom_ranges.len(), 2);
+
+        let bl_ranges = find_inline_hit_ranges(
+            &flat,
+            &PeekHitHighlight::Backlink {
+                link_text: Some("second".into()),
+                link_ordinal: Some(1),
+            },
+        );
+        assert_eq!(bl_ranges.len(), 1);
+        assert_eq!(&flat.text[bl_ranges[0].clone()], "second");
+    }
+
+    #[test]
+    fn stale_disk_location_falls_back_through_text_heading_and_top() {
+        let src = concat!(
+            "# Title\n\n",
+            "## Methods\n\n",
+            "<details>\n<summary>Fold</summary>\n\n",
+            "Shifted needle line inside details.\n\n",
+            "</details>\n",
+        );
+        let doc = Document::open(src);
+        let refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+        let places = sections::places(&refs, 16.0);
+
+        // Stale line 99 still finds needle inside closed <details> and unfolds it.
+        let r1 = resolve_preview_location(
+            &doc,
+            Some(src),
+            &places,
+            &PeekLocation::LineCol {
+                line: 99,
+                col: 1,
+                terms: vec!["needle".into()],
+                link_text: None,
+                fallback_heading: Some("Methods".into()),
+            },
+            false,
+            None,
+            None,
+        );
+        assert_eq!(
+            r1.path,
+            Some(TextPath {
+                block: 2,
+                steps: vec![Step::Details(1)],
+                cell: None,
+            })
+        );
+        assert!(r1.status.contains("匹配内容"));
+
+        // Removed needle falls back to fallback_heading.
+        let r2 = resolve_preview_location(
+            &doc,
+            Some(src),
+            &places,
+            &PeekLocation::LineCol {
+                line: 99,
+                col: 1,
+                terms: vec!["gone-term".into()],
+                link_text: None,
+                fallback_heading: Some("Methods".into()),
+            },
+            false,
+            None,
+            None,
+        );
+        assert_eq!(r2.path, Some(TextPath::top(1)));
+        assert!(r2.status.contains("最近小节"));
+
+        // Missing needle and heading falls back to top with notice.
+        let r3 = resolve_preview_location(
+            &doc,
+            Some(src),
+            &places,
+            &PeekLocation::Quote {
+                text: "nowhere".into(),
+                fallback_heading: Some("Missing".into()),
+            },
+            false,
+            None,
+            None,
+        );
+        assert_eq!(r3.path, None);
+        assert!(r3.status.contains("显示开头"));
+    }
+
+    #[test]
+    fn preview_zoom_labels_and_tooltips_match_electron() {
+        assert_eq!(ZOOM_OUT_LABEL, "A\u{2212}");
+        assert_eq!(ZOOM_IN_LABEL, "A+");
+        assert_eq!(ZOOM_OUT_TIP, "缩小预览字号");
+        assert_eq!(ZOOM_RESET_TIP, "重置预览字号");
+        assert_eq!(ZOOM_IN_TIP, "放大预览字号");
+    }
+
+    #[test]
+    fn forward_anchor_target_gets_same_wash_and_tint_as_backlink() {
+        use super::super::prep::PeekHitHighlight;
+        use super::super::render::{anchor_target_tint, preview_target_wash};
+
+        let p = crate::theme::palette();
+        let expected_wash = p.accent_soft.opacity(0.4);
+        assert_eq!(preview_target_wash(None), Some(expected_wash));
+        let backlink_hl = PeekHitHighlight::Backlink {
+            link_text: Some("target".into()),
+            link_ordinal: Some(0),
+        };
+        assert_eq!(preview_target_wash(Some(&backlink_hl)), Some(expected_wash));
+        assert_eq!(preview_target_wash(Some(&PeekHitHighlight::Terms(vec!["q".into()]))), None);
+
+        let target = TextPath::top(2);
+        let nested_in_target = TextPath { block: 2, steps: vec![Step::Quote(0)], cell: None };
+        let other = TextPath::top(3);
+        assert_eq!(anchor_target_tint(&target, Some(&target), None), Some(p.backlink_hit_bg));
+        assert_eq!(anchor_target_tint(&nested_in_target, Some(&target), None), Some(p.backlink_hit_bg));
+        assert_eq!(anchor_target_tint(&other, Some(&target), None), None);
+        assert_eq!(anchor_target_tint(&target, None, None), None);
+        assert_eq!(
+            anchor_target_tint(&target, Some(&target), Some(&(target.clone(), std::sync::Arc::new(backlink_hl)))),
+            None,
+        );
+    }
+
+    #[test]
+    fn cache_bundle_evicts_older_revision_of_same_note() {
+        use super::super::insert_cache_bundle;
+        let path = std::path::PathBuf::from("same.md");
+        let p1 = prepare_preview_payload(
+            path.clone(),
+            None,
+            "rev 1 ![a](a.png)\n".into(),
+            false,
+            &PeekLocation::Top,
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            0.0,
+            false,
+            None,
+        );
+        let p2 = prepare_preview_payload(
+            path,
+            None,
+            "rev 2 ![b](b.png)\n".into(),
+            false,
+            &PeekLocation::Top,
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            0.0,
+            false,
+            None,
+        );
+        assert_eq!(p1.bundle.note_key, p2.bundle.note_key);
+        assert_ne!(p1.bundle.key, p2.bundle.key);
+
+        let mut cache = Vec::new();
+        insert_cache_bundle(&mut cache, p1.bundle.clone());
+        assert_eq!(cache.len(), 1);
+        insert_cache_bundle(&mut cache, p2.bundle.clone());
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[0].key, p2.bundle.key);
+    }
+
+    #[test]
+    fn list_peek_hover_policy_preserves_card_clicks_explicit_mode_and_list_or_card_rule() {
+        use super::super::{list_peek_hover_blocked, list_peek_pointer_inside};
+
+        // Pressing/dragging inside the preview card never dismisses Explicit or Ctrl-hover previews.
+        assert!(!list_peek_hover_blocked(true, false, false, false, true, true));
+        assert!(!list_peek_hover_blocked(false, false, false, false, true, true));
+
+        // Pressing outside dismisses hover previews, while Explicit previews rely on click-outside.
+        assert!(list_peek_hover_blocked(false, false, false, false, true, false));
+        assert!(!list_peek_hover_blocked(true, false, false, false, true, false));
+
+        // `link_preview == Off` dismisses hover previews, never Explicit ones.
+        assert!(list_peek_hover_blocked(false, true, false, false, false, false));
+        assert!(!list_peek_hover_blocked(true, true, false, false, false, false));
+
+        // Modal/menu or sidebar drag/resize always blocks both.
+        assert!(list_peek_hover_blocked(true, false, true, false, false, true));
+        assert!(list_peek_hover_blocked(true, false, false, true, false, true));
+
+        // Pointer over list OR card stays inside; outside both starts leave grace.
+        assert!(list_peek_pointer_inside(true, false));
+        assert!(list_peek_pointer_inside(false, true));
+        assert!(list_peek_pointer_inside(true, true));
+        assert!(!list_peek_pointer_inside(false, false));
+    }
+
+    #[test]
+    fn list_rows_keep_their_hover_while_their_card_is_open() {
+        use super::super::{PeekListRow, PeekSourceKind, peek_list_row, row_lit};
+
+        let tree = PeekSourceKind::TreeRow;
+        let search = PeekSourceKind::SearchResult { row: 3 };
+        let backlink = PeekSourceKind::BacklinkEntry { block_ix: 2, entry_ix: 1 };
+        let prose = PeekSourceKind::ProseLink { href: "a.md".into() };
+        assert_eq!(peek_list_row(true, Some(&tree)), Some(PeekListRow::Tree));
+        assert_eq!(peek_list_row(true, Some(&search)), Some(PeekListRow::Search(3)));
+        assert_eq!(peek_list_row(true, Some(&backlink)), Some(PeekListRow::Backlink(2, 1)));
+        // Body links mark their source in the text, not as a row; a closed card marks nothing.
+        assert_eq!(peek_list_row(true, Some(&prose)), None);
+        assert_eq!(peek_list_row(false, Some(&search)), None);
+        assert_eq!(peek_list_row(true, None), None);
+
+        // The pointer moved onto the card: the row is no longer hovered but stays lit.
+        let open = peek_list_row(true, Some(&search));
+        assert!(row_lit(false, open, PeekListRow::Search(3)));
+        assert!(!row_lit(false, open, PeekListRow::Search(4)));
+        assert!(!row_lit(false, open, PeekListRow::Tree));
+        assert!(row_lit(true, None, PeekListRow::Search(4)));
+        // The card closed: only the pointer lights a row.
+        assert!(!row_lit(false, None, PeekListRow::Search(3)));
+    }
+
+    #[test]
+    fn partial_preview_preserves_scanner_target_over_compatibility_alias() {
+        use super::super::prep::prepare_disk_preview_fast;
+
+        let dir = std::env::temp_dir().join(format!(
+            "marklore-partial-compat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let filler = "Paragraph filler line to push the note well past 32 KiB for partial scanning.\n\n".repeat(520);
+
+        // Case 1 (review-slug2 #2): `## AX` at start, `## [A](x-1)` before second `## AX`.
+        let p1 = dir.join("ax.md");
+        std::fs::write(&p1, format!("## AX\n\n{filler}## [A](x-1)\n\n## AX\n")).unwrap();
+        let res1 = prepare_disk_preview_fast(
+            p1,
+            None,
+            &PeekLocation::Anchor("ax-1".into()),
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(res1.pending_upgrade.is_some(), "expected partial slice");
+        let tp1 = res1.prepared.target_path.expect("target path");
+        let txt1 = res1.prepared.bundle.doc.flat(&tp1).unwrap().text;
+        assert_eq!(txt1, "AX", "partial preview picked compatibility alias instead of second AX");
+
+        // Case 2 (review-slug2b #1): two `## Topic` > 32 KiB apart, followed by list with `## [Top](ic-1)`.
+        let p2 = dir.join("topic.md");
+        std::fs::write(
+            &p2,
+            format!(
+                "## Topic\n\n{filler}## Topic\n\n- ## Intro\n\n  <div>\n  ## Ghost\n  </div>\n\n  ## [Top](ic-1)\n"
+            ),
+        )
+        .unwrap();
+        let res2 = prepare_disk_preview_fast(
+            p2,
+            None,
+            &PeekLocation::Anchor("topic-1".into()),
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(res2.pending_upgrade.is_some(), "expected partial slice");
+        let tp2 = res2.prepared.target_path.expect("target path");
+        let txt2 = res2.prepared.bundle.doc.flat(&tp2).unwrap().text;
+        assert_eq!(txt2, "Topic", "partial preview picked compatibility alias instead of second Topic");
+
+        // Case 3 (review-slug2 #5): quoted Setext heading `> A\n> ===` before a large filler
+        // and later `## A` must fall back to full parse and resolve `#a` to the quote (block 0)
+        // and `#a-1` to the later heading (last block).
+        let p3 = dir.join("quoted-setext.md");
+        std::fs::write(&p3, format!("> A\n> ===\n\n{filler}## A\n")).unwrap();
+        let res3a = prepare_disk_preview_fast(
+            p3.clone(),
+            None,
+            &PeekLocation::Anchor("a".into()),
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(res3a.pending_upgrade.is_none(), "expected full parse for quoted Setext");
+        let tp3a = res3a.prepared.target_path.expect("target path for #a");
+        assert_eq!(tp3a.block, 0, "#a resolved to later heading instead of quoted Setext");
+        assert_eq!(res3a.prepared.bundle.doc.flat(&tp3a).unwrap().text, "A");
+
+        let res3b = prepare_disk_preview_fast(
+            p3,
+            None,
+            &PeekLocation::Anchor("a-1".into()),
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(res3b.pending_upgrade.is_none(), "expected full parse for quoted Setext");
+        let tp3b = res3b.prepared.target_path.expect("target path for #a-1");
+        assert_eq!(tp3b.block, res3b.prepared.bundle.doc.blocks.len() - 1);
+        assert_eq!(res3b.prepared.bundle.doc.flat(&tp3b).unwrap().text, "A");
+
+        // Case 4 (review-links7 #1): inline code `` `<span id="topic">` `` before `## Topic`
+        // in the same slice must not hijack `#topic`; full parse resolves to `## Topic`.
+        let p4 = dir.join("inline-code-anchor.md");
+        std::fs::write(
+            &p4,
+            format!("{filler}Example `<span id=\"topic\">` in code.\n\n## Topic\n"),
+        )
+        .unwrap();
+        let res4 = prepare_disk_preview_fast(
+            p4,
+            None,
+            &PeekLocation::Anchor("topic".into()),
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        let tp4 = res4.prepared.target_path.expect("target path for #topic");
+        assert_eq!(
+            res4.prepared.bundle.doc.flat(&tp4).unwrap().text,
+            "Topic",
+            "preview jumped to fake anchor inside inline code instead of ## Topic"
+        );
+
+        // A raw HTML hit inside the first heading cannot stand in for the second heading.
+        let p5 = dir.join("inline-tag-in-heading.md");
+        let long_filler = "A plain paragraph.\n\n".repeat(5_120);
+        std::fs::write(
+            &p5,
+            format!("## Topic <a title=\"x > y\" id = \"topic-1\"></a>\n\n{long_filler}## Topic\n"),
+        )
+        .unwrap();
+        let res5 = prepare_disk_preview_fast(
+            p5,
+            None,
+            &PeekLocation::Anchor("topic-1".into()),
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(res5.pending_upgrade.is_none(), "expected full parse for an unverified HTML anchor");
+        let tp5 = res5.prepared.target_path.expect("target path for #topic-1");
+        assert_eq!(tp5.block, res5.prepared.bundle.doc.blocks.len() - 1);
+        assert_eq!(res5.prepared.bundle.doc.flat(&tp5).unwrap().text, "Topic");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

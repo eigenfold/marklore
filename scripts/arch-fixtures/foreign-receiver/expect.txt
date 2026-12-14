@@ -1,0 +1,3 @@
+# Gap 2: owned-field writes through receivers the old name list missed.
+foreign-write:crates/marklore-gate/src/fx_foreign.rs 8
+foreign-write:crates/marklore-gate/src/fx_modes.rs 2

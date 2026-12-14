@@ -1,0 +1,11 @@
+caret-after 第一步
+type 甲
+wait 700
+key enter
+wait 700
+type 乙
+wait 700
+key ctrl-z
+key ctrl-z
+key ctrl-y
+save @OUT/s41-undo-redo.md

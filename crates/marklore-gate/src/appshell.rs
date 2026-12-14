@@ -1,0 +1,1927 @@
+//! The app shell, as Electron's File menu and start page have it
+//! (`desktop/main.mjs` menu and `pickFiles` / `pickFolder` / `saveAs`,
+//! `desktop/recent.mjs`, `commands` and `showRecent` in `src/app.js`,
+//! `syncName` in `src/library.js`):
+//!
+//! - `Ctrl+O` opens notes (several at once), `Ctrl+Shift+O` a folder as the
+//!   library, `Ctrl+N` a new untitled note in Edit, `Ctrl+Shift+S` Save As.
+//! - The start page, shown when no note is open: the three actions and the
+//!   notes opened lately (at most 12 kept, 8 shown; `marklore-gate.recent`
+//!   next to the exe, as Electron keeps `recent.json` beside its session).
+//! - A note saved with a new leading heading is renamed after it.
+//!
+//! Native dialogs come from GPUI (`prompt_for_paths`, `prompt_for_new_path`).
+//! A scripted run never shows one: `dialog-answer` gives the next answer.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui::prelude::*;
+use gpui::{AnyElement, App, Bounds, Context, Entity, KeyBinding, MouseButton, Pixels, WeakEntity, Window, actions, canvas, div, px};
+#[cfg(not(windows))]
+use gpui::PathPromptOptions;
+use marklore_core::backlinks::same_path;
+use marklore_core::i18n::{t, tf};
+use marklore_core::treeops;
+
+use crate::icons::{self, Icon};
+use crate::shell::{AfterClose, Shell};
+use crate::textblock::TextStyle;
+use crate::shell_style::{radius, start as css, typography};
+
+actions!(
+    app_shell,
+    [
+        OpenFile,
+        OpenFolder,
+        NewNote,
+        NewTab,
+        SaveAs,
+        RefreshDisk,
+        StartPageUp,
+        StartPageDown,
+        StartHome,
+        StartEnd,
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    crate::aimarks::bind_keys(cx);
+    crate::tree::bind_keys(cx);
+    let start_ctx = Some("StartPage");
+    cx.bind_keys([
+        KeyBinding::new("ctrl-o", OpenFile, None),
+        KeyBinding::new("ctrl-shift-o", OpenFolder, None),
+        KeyBinding::new("ctrl-n", NewNote, None),
+        KeyBinding::new("ctrl-t", NewTab, None),
+        KeyBinding::new("ctrl-shift-s", SaveAs, None),
+        KeyBinding::new("ctrl-r", RefreshDisk, None),
+        KeyBinding::new("pageup", StartPageUp, start_ctx),
+        KeyBinding::new("pagedown", StartPageDown, start_ctx),
+        KeyBinding::new("home", StartHome, start_ctx),
+        KeyBinding::new("end", StartEnd, start_ctx),
+    ]);
+}
+
+/// The name an unsaved new note shows (Electron's `t("未命名.md")`).
+pub const UNTITLED: &str = "未命名.md"; // i18n-key
+/// Electron keeps 12 recent notes and shows 8 on the start page.
+pub const RECENT_LIMIT: usize = 12;
+pub const RECENT_SHOWN: usize = 8;
+const RECENT_HEADER: &str = "marklore-gate recent 1";
+
+static SCRIPTED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// The answers a script gives the next dialogs (None: cancelled).
+    static ANSWERS: RefCell<VecDeque<Option<Vec<PathBuf>>>> = const { RefCell::new(VecDeque::new()) };
+}
+
+#[cfg(feature = "shot")]
+thread_local! {
+    static RECENT_BOUNDS: RefCell<Vec<Bounds<Pixels>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(feature = "shot")]
+fn record_recent_bounds(i: usize, b: Bounds<Pixels>) {
+    RECENT_BOUNDS.with(|slots| {
+        let mut slots = slots.borrow_mut();
+        if slots.len() <= i {
+            slots.resize(i + 1, Bounds::default());
+        }
+        slots[i] = b;
+    });
+}
+
+#[cfg(feature = "shot")]
+pub(crate) fn recent_item_bounds(ix: usize) -> Option<Bounds<Pixels>> {
+    RECENT_BOUNDS.with(|slots| slots.borrow().get(ix).copied().filter(|b| b.size.width > px(0.0)))
+}
+
+/// Called once at start: a scripted run shows no dialog and keeps no
+/// recent list from earlier runs.
+pub fn set_scripted(on: bool) {
+    SCRIPTED.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn scripted() -> bool {
+    SCRIPTED.load(Ordering::Relaxed)
+}
+
+#[cfg(feature = "shot")]
+pub(crate) fn is_scripted() -> bool {
+    scripted()
+}
+
+pub fn recent_path() -> PathBuf {
+    crate::desktop::data_path("marklore-gate.recent")
+}
+
+/// A path as the user wrote it: without the verbatim prefix that canonical paths
+/// carry on Windows (drive paths only; UNC paths keep their form).
+pub fn plain_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    let stripped = marklore_core::paths::strip_verbatim_prefix(&s);
+    if stripped != s && stripped.as_bytes().get(1) == Some(&b':') {
+        PathBuf::from(stripped)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Where a note that was never saved lives until Save As: a folder that
+/// does not exist, so that nothing on disk is ever taken for it.
+pub(crate) fn untitled_path_named(n: usize, title: &str) -> PathBuf {
+    let name = if title.trim().is_empty() { t(UNTITLED) } else { title };
+    std::env::temp_dir().join(format!("marklore-untitled-{}-{n}", std::process::id())).join(name)
+}
+
+fn untitled_path(n: usize) -> PathBuf {
+    untitled_path_named(n, t(UNTITLED))
+}
+
+/// A Windows path from the root (`D:\`, `\\server`), as Electron's
+/// `path.isAbsolute` takes it, on any host.
+fn absolute(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    let b = s.as_bytes();
+    matches!(b.first(), Some(b'\\' | b'/')) || (b.len() > 2 && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+}
+
+/// Notes opened lately, newest first (Electron's `recent.mjs`): only notes
+/// opened on purpose (a file picked, the start page, a search result, Save
+/// As, the note given at start), not the session's tabs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Recent {
+    pub entries: Vec<PathBuf>,
+}
+
+impl Recent {
+    fn same(a: &Path, b: &Path) -> bool {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+
+    pub fn add(&mut self, p: &Path) {
+        let p = plain_path(p);
+        self.entries.retain(|e| !Self::same(e, &p));
+        self.entries.insert(0, p);
+        self.entries.truncate(RECENT_LIMIT);
+    }
+
+    /// Notes renamed or moved in Marklore keep their place, under the new
+    /// path (`[[old, new]]` of notes or folders). Returns whether it changed.
+    pub fn rename(&mut self, moves: &[(PathBuf, PathBuf)]) -> bool {
+        let moves: Vec<(String, String)> = moves
+            .iter()
+            .map(|(a, b)| (plain_path(a).to_string_lossy().into_owned(), plain_path(b).to_string_lossy().into_owned()))
+            .collect();
+        let mut next: Vec<PathBuf> = Vec::new();
+        for p in &self.entries {
+            let moved = PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), &moves));
+            if !next.iter().any(|e| Self::same(e, &moved)) {
+                next.push(moved);
+            }
+        }
+        let changed = next != self.entries;
+        self.entries = next;
+        changed
+    }
+
+    /// Notes (or folders of them) gone to the Recycle Bin.
+    pub fn remove_under(&mut self, gone: &Path) -> bool {
+        let gone = plain_path(gone).to_string_lossy().into_owned();
+        let before = self.entries.len();
+        self.entries.retain(|p| !treeops::is_under(&p.to_string_lossy(), &gone));
+        self.entries.len() != before
+    }
+
+    /// Vanished notes are dropped for good. Returns whether any were.
+    pub fn retain_present(&mut self, exists: impl Fn(&Path) -> bool) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|p| exists(p));
+        self.entries.len() != before
+    }
+
+    pub fn encode(&self) -> String {
+        let mut out = format!("{RECENT_HEADER}\n");
+        for p in &self.entries {
+            out.push_str(&p.to_string_lossy());
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Absolute paths only; a damaged file is an empty list.
+    pub fn decode(text: &str) -> Recent {
+        let mut lines = text.lines();
+        if lines.next().map(|l| l.trim_start_matches('\u{feff}')) != Some(RECENT_HEADER) {
+            return Recent::default();
+        }
+        let mut r = Recent::default();
+        for l in lines {
+            let p = PathBuf::from(l.trim_end_matches('\r'));
+            if absolute(&p) && !r.entries.iter().any(|e| Self::same(e, &p)) {
+                r.entries.push(p);
+            }
+        }
+        r.entries.truncate(RECENT_LIMIT);
+        r
+    }
+
+    pub fn load(path: &Path) -> Recent {
+        std::fs::read_to_string(path).map(|t| Recent::decode(&t)).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        crate::settings::write_atomic(path, self.encode().as_bytes())
+    }
+}
+
+/// Where Save As writes, from the path the dialog gave.
+#[derive(Debug, PartialEq)]
+pub enum SaveAsTarget {
+    /// The note's own file: an ordinary save.
+    Same,
+    Other(PathBuf),
+}
+
+#[derive(Default)]
+pub(crate) struct SaveOverwriteTracker {
+    approved: Option<(PathBuf, marklore_core::treeops::FileIdentity)>,
+}
+
+impl SaveOverwriteTracker {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn clear(&mut self) {
+        self.approved = None;
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn record_prompt_decision(
+        &mut self,
+        path: PathBuf,
+        before: Option<marklore_core::treeops::FileIdentity>,
+        after: Option<marklore_core::treeops::FileIdentity>,
+        accepted: bool,
+    ) {
+        self.approved = None;
+        if accepted
+            && let (Some(b), Some(a)) = (before, after)
+            && b == a
+        {
+            self.approved = Some((path, a));
+        }
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn take_for_accepted_result(
+        &mut self,
+        final_path: &Path,
+    ) -> Option<marklore_core::treeops::FileIdentity> {
+        let (path, id) = self.approved.take()?;
+        same_path(&path, final_path).then_some(id)
+    }
+}
+
+#[cfg(not(all(windows, not(feature = "fast"))))]
+fn take_native_save_overwrite(path: &Path) -> Option<marklore_core::treeops::FileIdentity> {
+    #[cfg(all(windows, feature = "fast"))]
+    {
+        gpui_fast_windows::take_save_dialog_overwrite(path).map(|info| {
+            marklore_core::treeops::FileIdentity {
+                volume_or_dev: info.volume,
+                file_id: info.file_id,
+                size: info.size,
+                modified: info.modified,
+                born: None,
+            }
+        })
+    }
+    #[cfg(not(all(windows, feature = "fast")))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Electron's `saveAs` rules: a name without an extension the library
+/// opens gets `.md` (the dialog's Markdown filter); a file open in another
+/// tab is refused, as two tabs on one file would overwrite each other.
+pub fn save_as_target(chosen: &Path, current: Option<&Path>, others: &[PathBuf]) -> Result<SaveAsTarget, String> {
+    let name = chosen.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if name.trim().is_empty() {
+        return Err(t("名称不能为空").into());
+    }
+    let target = match treeops::openable_extension(&name) {
+        Some(_) => chosen.to_path_buf(),
+        None => chosen.with_file_name(format!("{name}.md")),
+    };
+    if current.is_some_and(|c| same_path(c, &target)) {
+        return Ok(SaveAsTarget::Same);
+    }
+    if others.iter().any(|o| same_path(o, &target)) {
+        return Err(t("目标已在其他标签页打开，请切换到该标签页保存，或选择其他文件名。").into());
+    }
+    Ok(SaveAsTarget::Other(target))
+}
+
+impl Shell {
+    /// A dialog, a note's or the library's own (settings, a confirmation,
+    /// a tree prompt) is open: the shell's keys wait.
+    fn shell_busy(&self, cx: &App) -> bool {
+        self.has_l3_modal(cx) || self.tree_dialog.is_some()
+    }
+
+    pub(crate) fn recent_add(&mut self, p: &Path) {
+        if self.tabs.iter().any(|t| t.untitled && t.path == p) {
+            return;
+        }
+        self.recent.add(p);
+        self.save_recent();
+    }
+
+    pub(crate) fn recent_moved(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        if self.recent.rename(moves) {
+            self.save_recent();
+        }
+    }
+
+    pub(crate) fn recent_trashed(&mut self, gone: &Path) {
+        if self.recent.remove_under(gone) {
+            self.save_recent();
+        }
+    }
+
+    pub(crate) fn refresh_jump_list(&mut self) {
+        if let Err(e) = self.desktop.refresh_jump_list(&self.recent.entries) {
+            crate::log(&format!("jump list not updated: {e}"));
+        }
+    }
+
+    pub(crate) fn apply_language(
+        &mut self,
+        pref: crate::settings::Language,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use marklore_core::i18n::{set_lang, t};
+        set_lang(pref.resolve());
+        self.sync_window_title(window);
+        self.settings_search
+            .update(cx, |input, cx| input.set_placeholder(t("搜索设置"), cx));
+        self.tree_input
+            .update(cx, |input, cx| input.set_placeholder(t("输入名称"), cx));
+        if let Some(group_input) = &self.tab_ext.group_input {
+            group_input.update(cx, |input, cx| input.set_placeholder(t("输入分组名称"), cx));
+        }
+        if let Some(panel) = self.settings_panel.as_mut() {
+            panel.open_select = None;
+        }
+        if let Some(search) = &self.search {
+            search
+                .input
+                .update(cx, |input, cx| input.set_placeholder(t("搜索笔记…"), cx));
+        }
+        self.refresh_jump_list();
+        for tab in &self.tabs {
+            if let Some(ed) = tab.editor() {
+                ed.update(cx, |ed, cx| ed.refresh_language(cx));
+            }
+        }
+        self.outline_view.update(cx, |_, cx| cx.notify());
+        self.start_contents.update(cx, |_, cx| cx.notify());
+        cx.notify();
+        cx.refresh_windows();
+    }
+
+    fn save_recent(&mut self) {
+        if let Err(e) = self.recent.save(&recent_path()) {
+            crate::log(&format!("recent list not written: {e}"));
+        }
+        self.refresh_jump_list();
+    }
+
+    fn saved_tab_path(&self, ix: usize, cx: &App) -> Option<&Path> {
+        let tab = self.tabs.get(ix)?;
+        (tab.is_note_tab()
+            && !tab.untitled
+            && !tab.is_generated_folder(cx)
+            && !tab.path.as_os_str().is_empty())
+        .then_some(tab.path.as_path())
+    }
+
+    fn save_as_request(&self, ix: usize, name: String, cx: &App) -> crate::pickers::SaveDialogRequest {
+        let target_note = self.saved_tab_path(ix, cx);
+        let active_note = self.active.and_then(|active_ix| self.saved_tab_path(active_ix, cx));
+        let first_root = self.tree.as_ref().and_then(|t| t.roots.paths().next());
+        crate::pickers::save_as_request(target_note, active_note, first_root, name)
+    }
+
+    /// Asks for files or a folder, then `then` with what was picked (None:
+    /// cancelled). A scripted run takes the next `dialog-answer` instead.
+    fn ask_open(
+        &mut self,
+        req: crate::pickers::OpenDialogRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Shell, Option<Vec<PathBuf>>, &mut Window, &mut Context<Shell>) + 'static,
+    ) {
+        if scripted() {
+            #[cfg(feature = "shot")]
+            crate::pickers::record_open(&req);
+            let answer = ANSWERS.with(|a| a.borrow_mut().pop_front()).flatten();
+            return then(self, answer, window, cx);
+        }
+        #[cfg(windows)]
+        {
+            let owner = crate::save_dialog_pre::active_window();
+            cx.spawn_in(window, async move |this, cx| {
+                let answer = match cx
+                    .background_executor()
+                    .spawn(async move { crate::save_dialog_pre::choose_open(owner, req) })
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(e) => {
+                        crate::log(&format!("open dialog failed: {e}"));
+                        None
+                    }
+                };
+                let _ = this.update_in(cx, |s, w, cx| then(s, answer, w, cx));
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
+        {
+            let options = PathPromptOptions {
+                files: !req.directories,
+                directories: req.directories,
+                multiple: req.multiple,
+                prompt: req.title.map(Into::into),
+            };
+            let rx = cx.prompt_for_paths(options);
+            cx.spawn_in(window, async move |this, cx| {
+                let answer = rx.await.ok().and_then(|r| r.ok()).flatten();
+                let _ = this.update_in(cx, |s, w, cx| then(s, answer, w, cx));
+            })
+            .detach();
+        }
+    }
+
+    fn ask_new_path(
+        &mut self,
+        req: crate::pickers::SaveDialogRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(
+            &mut Shell,
+            Option<PathBuf>,
+            Option<marklore_core::treeops::FileIdentity>,
+            &mut Window,
+            &mut Context<Shell>,
+        ) + 'static,
+    ) {
+        if scripted() {
+            #[cfg(feature = "shot")]
+            crate::pickers::record_save(&req);
+            let answer = ANSWERS.with(|a| a.borrow_mut().pop_front()).flatten().and_then(|v| v.into_iter().next());
+            if !(cfg!(feature = "shot") && answer.as_deref() == Some(Path::new("__native__"))) {
+                return then(self, answer, None, window, cx);
+            }
+        }
+        let folder = req.start_folder.unwrap_or_default();
+        let name = req.suggested_name;
+        #[cfg(all(windows, not(feature = "fast")))]
+        {
+            let owner = crate::save_dialog_pre::active_window();
+            cx.spawn_in(window, async move |this, cx| {
+                let (answer, overwrite) = match cx
+                    .background_executor()
+                    .spawn(async move { crate::save_dialog_pre::choose(owner, folder, name) })
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(e) => {
+                        crate::log(&format!("save dialog failed: {e}"));
+                        (None, None)
+                    }
+                };
+                let _ = this.update_in(cx, |s, w, cx| then(s, answer, overwrite, w, cx));
+            })
+            .detach();
+        }
+        #[cfg(not(all(windows, not(feature = "fast"))))]
+        {
+            let rx = cx.prompt_for_new_path(&folder, Some(&name));
+            cx.spawn_in(window, async move |this, cx| {
+                let answer = rx.await.ok().and_then(|r| r.ok()).flatten();
+                let overwrite = answer.as_deref().and_then(take_native_save_overwrite);
+                let _ = this.update_in(cx, |s, w, cx| then(s, answer, overwrite, w, cx));
+            })
+            .detach();
+        }
+    }
+
+    /// `Ctrl+O`: notes picked in the system's dialog, each in its tab.
+    pub(crate) fn open_files_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_files_dialog_with(false, window, cx);
+    }
+
+    pub(crate) fn open_files_dialog_with(&mut self, keep_start: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell_busy(cx) {
+            return;
+        }
+        let req = crate::pickers::open_files_request(crate::settings::current().other_formats);
+        self.ask_open(req, window, cx, move |s, picked, w, cx| {
+            if let Some(paths) = picked {
+                s.open_paths_inner(paths, keep_start, w, cx);
+            }
+            s.restore_focus(w, cx);
+        });
+    }
+
+    /// Opens each note (an open one is shown again, its unsaved edits kept);
+    /// files of other kinds are named in one message.
+    pub(crate) fn open_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_paths_inner(paths, false, window, cx);
+    }
+
+    fn build_file_tab(&mut self, target: &Path, cx: &mut Context<Self>) -> Result<crate::tabs::Tab, String> {
+        let editor = if self.library_root_for(target).is_some() {
+            let root = self.tree_root_for(target).ok_or("no library")?.to_owned();
+            let text = crate::diffview::read_library_file(&root, target)?;
+            self.make_editor(target.to_owned(), text, self.library_root_for(target).map(Path::to_owned), cx)
+        } else {
+            let text = marklore_core::library::read_text_capped(target)
+                .map_err(|e| format!("{}: {e}", target.display()))?;
+            self.make_editor(target.to_owned(), text, None, cx)
+        };
+        Ok(self.make_editor_tab(target.to_owned(), editor, false, cx))
+    }
+
+    pub(crate) fn open_paths_inner(&mut self, paths: Vec<PathBuf>, keep_start: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut errors = Vec::new();
+        let mut insert_after: Option<usize> = None;
+        let mut bg_after: Option<usize> = None;
+        for p in paths.into_iter().take(100) {
+            if let Err(err) = validate_open_path(&p) {
+                errors.push(err);
+                continue;
+            }
+            let start_ix = self.active.filter(|&ix| self.tabs.get(ix).is_some_and(crate::tabs::Tab::is_start));
+            if start_ix.is_some() || insert_after.is_some() {
+                let target = p.canonicalize().unwrap_or_else(|_| p.clone());
+                if let Err(e) = crate::diffview::check_open(&target) {
+                    errors.push(e);
+                    continue;
+                }
+                if let Some(existing_ix) = self.tabs.iter().position(|tab| {
+                    tab.is_note_tab()
+                        && !tab.is_generated_folder(cx)
+                        && (tab.path == target || tab.path.canonicalize().is_ok_and(|c| c == target))
+                }) {
+                    self.recent_add(&target);
+                    if let Some(six) = start_ix {
+                        if !keep_start {
+                            self.drop_start_tab(six);
+                            let dest = if six < existing_ix { existing_ix - 1 } else { existing_ix };
+                            self.activate(dest, window, cx);
+                            insert_after = Some(dest);
+                        }
+                    } else {
+                        self.activate(existing_ix, window, cx);
+                        insert_after = Some(existing_ix);
+                    }
+                    continue;
+                }
+                if self.note_tab_count() >= 100 {
+                    errors.push(t("最多同时打开 100 个标签页，请先关闭一些笔记。").into());
+                    continue;
+                }
+                let tab = match self.build_file_tab(&target, cx) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                };
+                if let Some(six) = start_ix {
+                    if !keep_start {
+                        let old_id = self.tabs[six].id;
+                        self.tab_ext.tab_bounds.borrow_mut().retain(|(tid, _)| *tid != old_id);
+                        self.tabs[six] = tab;
+                        self.follow_disk(cx);
+                        self.recent_add(&target);
+                        self.activate(six, window, cx);
+                        insert_after = Some(six);
+                    } else {
+                        let pos = bg_after.map_or(six + 1, |i| i + 1).min(self.tabs.len());
+                        self.tabs.insert(pos, tab);
+                        bg_after = Some(pos);
+                        self.follow_disk(cx);
+                        self.recent_add(&target);
+                        self.schedule_session_save(cx);
+                    }
+                } else if let Some(prev_ix) = insert_after {
+                    let pos = match self.tabs.get(prev_ix).and_then(|t| t.group_id.as_deref()) {
+                        Some(gid) => self.tabs.iter().rposition(|t| t.group_id.as_deref() == Some(gid)).map_or(prev_ix + 1, |i| i + 1),
+                        None => (prev_ix + 1).min(self.tabs.len()),
+                    };
+                    self.tabs.insert(pos, tab);
+                    if let Some(act) = self.active.as_mut() && pos <= *act {
+                        *act += 1;
+                    }
+                    self.follow_disk(cx);
+                    self.recent_add(&target);
+                    self.activate(pos, window, cx);
+                    insert_after = Some(pos);
+                }
+                continue;
+            }
+            match self.try_open_note_link_from(p.clone(), None, None, window, cx) {
+                Ok(()) => self.recent_add(&p.canonicalize().unwrap_or(p)),
+                Err(e) => errors.push(e),
+            }
+        }
+        if !errors.is_empty() {
+            self.show_toast(errors.join(t("；")), false, cx);
+        }
+        cx.notify();
+    }
+
+    /// `Ctrl+Shift+O`: add the picked folder to the library.
+    pub(crate) fn open_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell_busy(cx) {
+            return;
+        }
+        let req = crate::pickers::open_folder_request(
+            self.active.and_then(|ix| self.saved_tab_path(ix, cx)),
+        );
+        self.ask_open(req, window, cx, |s, picked, w, cx| {
+            if let Some(folder) = picked.and_then(|v| v.into_iter().next()) {
+                if let Err(e) = s.open_library(folder, w, cx) {
+                    s.show_toast(e, false, cx);
+                }
+            }
+            s.restore_focus(w, cx);
+        });
+    }
+
+    /// Add a folder without changing the open notes or the other roots.
+    pub(crate) fn open_library(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let name = folder.file_name().unwrap_or(folder.as_os_str()).to_string_lossy().into_owned();
+        if !folder.is_dir() {
+            return Err(tf!("“{name}”不是文件夹", name => name));
+        }
+        let root = folder.canonicalize().map_err(|e| tf!("“{name}”：{e}", name => name, e => e))?;
+        let tree = self.tree.get_or_insert_with(|| crate::tree::Tree::new(Default::default(), cx));
+        if !tree.roots.add(root) {
+            return Ok(());
+        }
+        self.library_membership_changed(cx);
+        if self.is_showing_start() {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn move_library_root(&mut self, path: &Path, step: isize, cx: &mut Context<Self>) {
+        if let Some(tree) = &mut self.tree && tree.roots.move_by(path, step) {
+            tree.order_changed();
+            self.save_library_roots(cx);
+            self.schedule_session_save(cx);
+            crate::ai_settings::sync_access(self);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn remove_library_root(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(tree) = &mut self.tree && tree.roots.remove(path) {
+            self.library_membership_changed(cx);
+        }
+    }
+
+    fn library_membership_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(tree) = self.tree.as_mut() else { return; };
+        let path = self.active.and_then(|i| self.tabs.get(i))
+            .filter(|t| t.is_note_tab() && !t.untitled).map(|t| t.path.as_path());
+        if !tree.follow_outside(path, cx) {
+            tree.refresh_all(&[], cx);
+        }
+        if let Some(path) = path { tree.reveal(path, cx); }
+        self.save_library_roots(cx);
+        self.sync_library_services(cx);
+        cx.notify();
+    }
+
+    /// `+` / `Ctrl+T`: open or switch to the singleton Start tab (no-op when 0 tabs).
+    pub(crate) fn open_start_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell_busy(cx) || self.tabs.is_empty() {
+            return;
+        }
+        if let Some(ix) = self.start_tab_index() {
+            self.activate(ix, window, cx);
+            return;
+        }
+        self.tabs.push(crate::tabs::Tab {
+            id: crate::tabs::TabId::next(),
+            path: PathBuf::new(),
+            body: crate::tabs::TabBody::Start,
+            dirty: false,
+            untitled: false,
+            group_id: None,
+            focus: cx.focus_handle(),
+            _observer: None,
+        });
+        let ix = self.tabs.len() - 1;
+        self.activate(ix, window, cx);
+    }
+
+    /// `Ctrl+N`: an untitled note in a new tab, in Edit with the caret in it
+    /// (Electron's `commands.new` and `editNewNote`). Empty, it is no
+    /// unsaved change; saving it asks where (Save As).
+    pub(crate) fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_note_with(false, window, cx);
+    }
+
+    pub(crate) fn new_note_with(&mut self, keep_start: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell_busy(cx) {
+            return;
+        }
+        if self.note_tab_count() >= 100 {
+            self.show_toast(t("最多同时打开 100 个标签页，请先关闭一些笔记。"), false, cx);
+            return;
+        }
+        self.untitled_seq += 1;
+        let path = untitled_path(self.untitled_seq);
+        let cfg = crate::settings::current();
+        let initial_text = if cfg.new_note_properties {
+            marklore_core::ctxanchor::template_note(
+                &cfg.property_template,
+                "",
+                crate::ctxprops::current_now(),
+            )
+        } else {
+            String::new()
+        };
+        let editor = self.make_editor(path.clone(), initial_text, None, cx);
+        if let Some(six) = self.active.filter(|&ix| self.tabs.get(ix).is_some_and(crate::tabs::Tab::is_start)) {
+            let tab = self.make_editor_tab(path, editor.clone(), true, cx);
+            if !keep_start {
+                let old_id = self.tabs[six].id;
+                self.tab_ext.tab_bounds.borrow_mut().retain(|(tid, _)| *tid != old_id);
+                self.tabs[six] = tab;
+                self.follow_disk(cx);
+                editor.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, window, cx));
+                self.activate(six, window, cx);
+            } else {
+                self.tabs.insert(six + 1, tab);
+                self.follow_disk(cx);
+                editor.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, window, cx));
+                cx.notify();
+            }
+            return;
+        }
+        let opener = self.active_tab().map(|t| t.id);
+        let ix = self.insert_tab_from(path, editor.clone(), true, opener, cx);
+        editor.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, window, cx));
+        self.activate(ix, window, cx);
+    }
+
+    /// `Ctrl+S` (every frame of the note: Edit, Read, Source): the note
+    /// saved through the serialized tree-write queue, then renamed when its
+    /// leading heading changed; an untitled note asks where to go.
+    pub(crate) fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.active else { return };
+        if self.tabs[ix].is_generated_folder(cx) {
+            self.show_toast(t("自动生成的目录为只读视图"), false, cx);
+            return;
+        }
+        let Some(ed) = self.tabs[ix].editor() else { return };
+        if self.tabs[ix].untitled {
+            return self.save_as_dialog(ix, None, window, cx);
+        }
+        let rename_heading = !ed.read(cx).is_diff();
+        let ed_id = ed.entity_id();
+        self.enqueue_save_editor(
+            ed_id,
+            rename_heading,
+            crate::treedialogs::SaveAfter::None,
+            window,
+            cx,
+        );
+    }
+
+    /// `Ctrl+Shift+S` (and saving an untitled note): asks where, then
+    /// writes there; the tab then holds that file. `after`: a tab or the
+    /// window closing once it is saved.
+    pub(crate) fn save_as_dialog(&mut self, ix: usize, after: Option<AfterClose>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else { return };
+        if tab.is_generated_folder(cx) {
+            self.show_toast(t("自动生成的目录为只读视图"), false, cx);
+            return;
+        }
+        if tab.is_lazy()
+            && let Err(e) = self.hydrate_tab(ix, window, cx)
+        {
+            self.show_toast(e, false, cx);
+            return;
+        }
+        let Some(tab) = self.tabs.get(ix) else { return };
+        let Some(ed) = tab.editor() else { return };
+        let id = ed.entity_id();
+        let name = if tab.untitled { t(UNTITLED).to_string() } else { tab.path.file_name().unwrap_or_default().to_string_lossy().into_owned() };
+        let req = self.save_as_request(ix, name, cx);
+        if after.is_some() {
+            self.set_save_close_active(true);
+        }
+        self.ask_new_path(req, window, cx, move |s, chosen, overwrite, w, cx| {
+            s.set_save_close_active(false);
+            let Some(ix) = s.index_of(id) else { return };
+            let Some(chosen) = chosen else {
+                s.disk.closing = false;
+                s.tab_ext.pending_batch_close.clear();
+                return s.restore_focus(w, cx);
+            };
+            s.enqueue_save_as_to(ix, &chosen, overwrite, after, w, cx);
+            cx.notify();
+        });
+    }
+
+    /// Header slot (Marklore title, action row, recent notes, and library label)
+    /// rendered inside `StartContents`'s virtualized list.
+    pub(crate) fn render_start_header(
+        shell: WeakEntity<Shell>,
+        shown: &[PathBuf],
+        library: bool,
+        focused: Option<&crate::startcontents::StartFocus>,
+    ) -> AnyElement {
+        use crate::startcontents::{StartAction, StartFocus};
+        let p = crate::theme::palette();
+        let (md, sm, xs, lg) = (
+            typography::CHROME_MD,
+            typography::CHROME_SM,
+            typography::CHROME_XS,
+            typography::CHROME_LG,
+        );
+        let action = |id: &'static str,
+                      target: StartAction,
+                      icon: Icon,
+                      label: &'static str,
+                      keys: &'static str,
+                      run: fn(&mut Shell, bool, &mut Window, &mut Context<Shell>)| {
+            let sh_click = shell.clone();
+            let sh_aux = shell.clone();
+            let is_focused = focused == Some(&StartFocus::Action(target));
+            div()
+                .id(id)
+                .relative()
+                .h(px(if library { css::LIB_ACTION_H } else { css::ACTION_H }))
+                .px(px(if library { css::LIB_ACTION_PAD_X } else { css::ROW_PAD_X }))
+                .flex()
+                .items_center()
+                .gap(px(css::ROW_GAP))
+                .rounded(px(radius::SM))
+                .when(is_focused, |d| d.bg(p.hover))
+                .cursor_pointer()
+                .hover(move |s| s.bg(p.hover))
+                .active(move |s| s.bg(p.pressed))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |ev: &gpui::ClickEvent, w, cx| {
+                    let keep = ev.modifiers().control || ev.modifiers().platform;
+                    let _ = sh_click.update(cx, |s, cx| {
+                        s.start_contents.update(cx, |sc, cx| sc.clear_kb_focus(cx));
+                        run(s, keep, w, cx);
+                    });
+                })
+                .on_aux_click(move |ev: &gpui::ClickEvent, w, cx| {
+                    if ev.is_middle_click() {
+                        cx.stop_propagation();
+                        let _ = sh_aux.update(cx, |s, cx| {
+                            s.start_contents.update(cx, |sc, cx| sc.clear_kb_focus(cx));
+                            run(s, true, w, cx);
+                        });
+                    }
+                })
+                .when(is_focused, |d| {
+                    d.child(
+                        crate::shell_style::focus::ring(radius::SM, crate::shell_style::focus::Kind::Row),
+                    )
+                })
+                .child(icons::icon(icon, icons::STANDARD_GLYPH, p.muted))
+                .child(
+                    div()
+                        .when(!library, |d| d.flex_1())
+                        .min_w_0()
+                        .text_size(px(md.size))
+                        .line_height(px(md.line_height))
+                        .text_color(p.ink)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(xs.size))
+                        .line_height(px(xs.line_height))
+                        .text_color(p.muted)
+                        .child(keys),
+                )
+        };
+        let actions = div()
+            .flex()
+            .flex_col()
+            .when(library, |d| d.flex_row().flex_wrap())
+            .gap(px(css::LIST_GAP))
+            .child(action("start-open", StartAction::OpenFile, Icon::Open, t("打开文件"), "Ctrl+O", Shell::open_files_dialog_with))
+            .child(action("start-folder", StartAction::OpenFolder, Icon::Folder, t("打开文件夹"), "Ctrl+Shift+O", |s, _, w, cx| {
+                s.open_folder_dialog(w, cx)
+            }))
+            .child(action("start-new", StartAction::NewNote, Icon::Plus, t("新建笔记"), "Ctrl+N", Shell::new_note_with))
+            .when(!library, |d| {
+                d.child(action("start-showcase", StartAction::OpenShowcase, Icon::Notebook, t("打开示例库"), "", |s, _, w, cx| {
+                    s.open_showcase(w, cx)
+                }))
+            });
+
+        #[cfg(feature = "shot")]
+        RECENT_BOUNDS.with(|slots| slots.borrow_mut().clear());
+        let recent = (!shown.is_empty()).then(|| {
+            let sh_clear = shell.clone();
+            let clear_focused = focused == Some(&StartFocus::ClearRecent);
+            let header = div()
+                .h(px(css::ROW_H))
+                .px(px(css::ROW_PAD_X))
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(xs.size))
+                        .line_height(px(xs.line_height))
+                        .font_weight(xs.weight_strong)
+                        .text_color(p.muted)
+                        .child(t("最近打开")),
+                )
+                .child(
+                    div()
+                        .id("recent-clear")
+                        .relative()
+                        .h(px(css::CLEAR_H))
+                        .px(px(css::CLEAR_PAD_X))
+                        .flex()
+                        .items_center()
+                        .rounded(px(radius::SM))
+                        .text_size(px(xs.size))
+                        .text_color(if clear_focused { p.ink } else { p.muted })
+                        .when(clear_focused, |d| d.bg(p.hover))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.hover).text_color(p.ink))
+                        .active(move |s| s.bg(p.pressed))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            let _ = sh_clear.update(cx, |s, cx| {
+                                s.start_contents.update(cx, |sc, cx| sc.clear_kb_focus(cx));
+                                s.clear_recent(cx);
+                            });
+                        })
+                        .when(clear_focused, |d| d.child(crate::ctxmenu::menu_row_focus_ring()))
+                        .child(t("清除记录")),
+                );
+            let rows = shown.iter().enumerate().map(|(i, path)| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let folder = path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let full = path.to_string_lossy().into_owned();
+                let sh_click = shell.clone();
+                let sh_aux = shell.clone();
+                let is_focused = focused == Some(&StartFocus::Recent(i));
+                div()
+                    .id(("recent-item", i))
+                    .relative()
+                    .h(px(css::ROW_H))
+                    .px(px(css::ROW_PAD_X))
+                    .flex()
+                    .items_center()
+                    .gap(px(css::ROW_GAP))
+                    .rounded(px(radius::SM))
+                    .when(is_focused, |d| d.bg(p.hover))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.hover))
+                    .active(move |s| s.bg(p.pressed))
+                    .tooltip(crate::tooltip::Tooltip::text(full))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |ev: &gpui::ClickEvent, w, cx| {
+                        let keep = ev.modifiers().control || ev.modifiers().platform;
+                        let _ = sh_click.update(cx, |s, cx| {
+                            s.start_contents.update(cx, |sc, cx| sc.clear_kb_focus(cx));
+                            s.open_recent_with(i, keep, w, cx);
+                        });
+                    })
+                    .on_aux_click(move |ev: &gpui::ClickEvent, w, cx| {
+                        if ev.is_middle_click() {
+                            cx.stop_propagation();
+                            let _ = sh_aux.update(cx, |s, cx| {
+                                s.start_contents.update(cx, |sc, cx| sc.clear_kb_focus(cx));
+                                s.open_recent_with(i, true, w, cx);
+                            });
+                        }
+                    })
+                    .when(is_focused, |d| {
+                        d.child(
+                            crate::shell_style::focus::ring(radius::SM, crate::shell_style::focus::Kind::Row),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_shrink(1.0)
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(sm.size))
+                            .line_height(px(sm.line_height))
+                            .text_color(p.ink)
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(xs.size))
+                            .line_height(px(xs.line_height))
+                            .text_color(p.muted)
+                            .child(folder),
+                    )
+                    .when(cfg!(feature = "shot"), |d| {
+                        #[cfg(feature = "shot")]
+                        {
+                            d.child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |b, _, _, _| record_recent_bounds(i, b),
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                        }
+                        #[cfg(not(feature = "shot"))]
+                        d
+                    })
+            });
+            div().flex().flex_col().gap(px(css::LIST_GAP)).child(header).children(rows)
+        });
+
+        div()
+            .w(px(if library { css::LIB_WIDTH } else { css::WIDTH }))
+            .max_w_full()
+            .px(px(css::SIDE))
+            .pt(px(if library { css::LIB_TOP } else { css::TOP }))
+            .when(!library, |d| d.pb(px(css::SECTION_GAP)))
+            .flex()
+            .flex_col()
+            .gap(px(css::SECTION_GAP))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(css::BRAND_SUBTITLE_GAP))
+                    .child(
+                        div()
+                            .px(px(css::ROW_PAD_X))
+                            .flex()
+                            .items_center()
+                            .gap(px(css::BRAND_GAP))
+                            .child(icons::brand_logo(css::LOGO_SIZE))
+                            .child(
+                                div()
+                                    .text_size(px(css::BRAND_TITLE_SIZE))
+                                    .line_height(px(css::BRAND_TITLE_LH))
+                                    .font_weight(lg.weight_strong)
+                                    .text_color(p.ink)
+                                    .child("Marklore"),
+                            ),
+                    )
+                    .when(!library, |d| {
+                        d.child(
+                            div()
+                                .px(px(css::ROW_PAD_X))
+                                .text_size(px(md.size))
+                                .line_height(px(md.line_height))
+                                .text_color(p.muted)
+                                .child(t("打开一篇笔记，或选择一个文件夹。")),
+                        )
+                    }),
+            )
+            .child(actions)
+            .children(recent)
+            .when(library, |d| {
+                d.child(
+                    div()
+                        .px(px(css::ROW_PAD_X))
+                        .pb(px(css::CONTENTS_HEAD_GAP))
+                        .text_size(px(sm.size))
+                        .line_height(px(sm.line_height))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(p.muted)
+                        .child(t("笔记库")),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The start page (Electron's `#home`): open a note, a folder or a new
+    /// note, and the notes opened lately. Notes gone from the disk leave the
+    /// list for good as it is shown.
+    pub(crate) fn start_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.recent.retain_present(Path::is_file) {
+            self.save_recent();
+        }
+        let roots = self.roots();
+        let library = !roots.is_empty();
+        let shown: Vec<PathBuf> = self
+            .recent
+            .entries
+            .iter()
+            .take(if library { css::LIB_RECENT } else { RECENT_SHOWN })
+            .cloned()
+            .collect();
+        let shell = cx.weak_entity();
+        self.start_contents.update(cx, |s, _| {
+            s.sync_page(roots, shown, shell);
+        });
+        self.start_contents.clone().into_any_element()
+    }
+
+    pub(crate) fn open_recent_with(&mut self, i: usize, keep_start: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.recent.entries.get(i).cloned() else { return };
+        if !p.is_file() {
+            self.recent.retain_present(Path::is_file);
+            self.save_recent();
+            self.show_toast(t("该文件已不存在"), false, cx);
+            return cx.notify();
+        }
+        self.open_paths_inner(vec![p], keep_start, window, cx);
+    }
+
+    pub(crate) fn make_generated_folder_tab(
+        &self,
+        folder: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> (crate::tabs::Tab, gpui::Entity<crate::editor::Editor>) {
+        let lib_root = self.tree_root_for(&folder).map(Path::to_owned);
+        let title = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| crate::ai_settings::plain(&folder));
+        let ed = self.make_editor(folder.clone(), format!("# {title}\n"), lib_root, cx);
+        ed.update(cx, |e, cx| e.enable_generated_index(folder.clone(), cx));
+        let tab = self.make_editor_tab(folder, ed.clone(), false, cx);
+        (tab, ed)
+    }
+
+    pub(crate) fn open_folder_page(&mut self, folder: PathBuf, keep_start: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            return;
+        }
+        let target = folder.canonicalize().unwrap_or(folder);
+        if let Some(index) = marklore_core::treeops::find_index_file(&target) {
+            self.open_paths_inner(vec![index], keep_start, window, cx);
+            return;
+        }
+        if !target.is_dir() {
+            self.show_toast(t("该文件夹已不存在"), false, cx);
+            cx.notify();
+            return;
+        }
+        let start_ix = self.active.filter(|&ix| self.tabs.get(ix).is_some_and(crate::tabs::Tab::is_start));
+        if let Some(existing_ix) = self.tabs.iter().position(|tab| tab.is_generated_folder(cx) && same_path(&tab.path, &target)) {
+            if let Some(six) = start_ix {
+                if !keep_start {
+                    self.drop_start_tab(six);
+                    let dest = if six < existing_ix { existing_ix - 1 } else { existing_ix };
+                    self.activate(dest, window, cx);
+                }
+            } else {
+                self.activate(existing_ix, window, cx);
+            }
+            return;
+        }
+        if self.note_tab_count() >= 100 {
+            self.show_toast(t("最多同时打开 100 个标签页，请先关闭一些笔记。"), false, cx);
+            return;
+        }
+        let (tab, _) = self.make_generated_folder_tab(target, cx);
+        if let Some(six) = start_ix {
+            if !keep_start {
+                let old_id = self.tabs[six].id;
+                self.tab_ext.tab_bounds.borrow_mut().retain(|(tid, _)| *tid != old_id);
+                self.tabs[six] = tab;
+                self.follow_disk(cx);
+                self.activate(six, window, cx);
+            } else {
+                self.tabs.insert(six + 1, tab);
+                self.follow_disk(cx);
+                cx.notify();
+            }
+            return;
+        }
+        let opener = self.active_tab().map(|t| t.id);
+        let ix = crate::tabgroups::insert_derived_tab(&mut self.tabs, &self.tab_groups, tab, opener, &mut self.active);
+        self.follow_disk(cx);
+        self.activate(ix, window, cx);
+    }
+
+    /// A page of the start page's contents: a note opens; a folder opens its
+    /// index page, else opens the read-only generated index view.
+    pub(crate) fn open_start_entry(&mut self, open: crate::startcontents::Open, keep_start: bool, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::startcontents::Open;
+        let note = match open {
+            Open::Note(p) => p,
+            Open::Folder(folder) => {
+                self.open_folder_page(folder, keep_start, window, cx);
+                return;
+            }
+        };
+        if !note.is_file() {
+            self.show_toast(t("该文件已不存在"), false, cx);
+            return cx.notify();
+        }
+        self.open_paths_inner(vec![note], keep_start, window, cx);
+    }
+
+    pub(crate) fn clear_recent(&mut self, cx: &mut Context<Self>) {
+        self.recent.entries.clear();
+        self.save_recent();
+        cx.notify();
+    }
+}
+
+pub(crate) fn validate_open_path(path: &Path) -> Result<(), String> {
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+    if treeops::openable_extension(&name).is_none() {
+        return Err(tf!("{name}：不支持的文件类型", name => name));
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(tf!("{name}：不是普通文件", name => name)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(tf!("{name}：文件不存在", name => name)),
+        Err(e) => Err(tf!("{name}：{e}", name => name, e => e)),
+    }
+}
+
+/// The `+` after the tabs (Electron's `#new`, "新建标签页 Ctrl+T").
+pub(crate) fn new_note_button(shell: WeakEntity<Shell>, bounds_slot: Rc<Cell<Option<Bounds<Pixels>>>>) -> AnyElement {
+    let p = crate::theme::palette();
+    let button = icons::standard_icon_box("new-note", Icon::Plus, p.muted)
+        .relative()
+        .cursor_pointer()
+        .tooltip(crate::tooltip::Tooltip::text(t("新建标签页 Ctrl+T")))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            let _ = shell.update(cx, |s, cx| s.open_start_tab(window, cx));
+        })
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |b, _, _, _| bounds_slot.set(Some(b)),
+            )
+            .absolute()
+            .inset_0(),
+        );
+    crate::motion::button_tint(button, "new-note", p.hover, p.pressed).into_any_element()
+}
+
+/// The shell's keys on its root (both layouts). `Ctrl+S` is taken on the
+/// way down to the note, so that a save can rename the note after it and an
+/// untitled note can ask where to go.
+pub(crate) fn shell_actions<E: InteractiveElement>(d: E, cx: &mut Context<Shell>) -> E {
+    d.on_action(cx.listener(|s, _: &OpenFile, w, cx| s.open_files_dialog(w, cx)))
+        .on_action(cx.listener(|s, _: &crate::aimarks::CreateMark, w, cx| s.new_ai_mark(w, cx)))
+        .on_action(cx.listener(|s, _: &OpenFolder, w, cx| s.open_folder_dialog(w, cx)))
+        .on_action(cx.listener(|s, _: &NewNote, w, cx| s.new_note(w, cx)))
+        .on_action(cx.listener(|s, _: &NewTab, w, cx| s.open_start_tab(w, cx)))
+        .on_action(cx.listener(|s, _: &SaveAs, w, cx| {
+            if let Some(ix) = s.active.filter(|_| !s.shell_busy(cx)) {
+                s.save_as_dialog(ix, None, w, cx);
+            }
+        }))
+        .on_action(cx.listener(|s, _: &RefreshDisk, w, cx| s.refresh_active_disk(w, cx)))
+        .capture_action(cx.listener(|s, _: &crate::editor::Save, w, cx| {
+            if s.active.is_some() {
+                cx.stop_propagation();
+                s.save_active(w, cx);
+            }
+        }))
+        .on_key_down(cx.listener(|s, ev: &gpui::KeyDownEvent, w, cx| {
+            if s.is_showing_start()
+                && !s.shell_busy(cx)
+                && s.focus.is_focused(w)
+                && s.start_contents.update(cx, |sc, cx| sc.handle_key_event(ev, w, cx))
+            {
+                cx.stop_propagation();
+            }
+        }))
+}
+
+/// Script steps (`script.rs`): `dialog-answer <path>[|<path>…]|cancel` (the
+/// next dialog's answer), `app-state`, `recent-state`, `recent-open <n>`,
+/// `recent-clear`, `recent-load`, `new-note`, `start-state`, `start-bounds`.
+#[cfg(feature = "shot")]
+pub(crate) fn try_step(
+    handle: &crate::script::ActiveWindow,
+    cmd: &str,
+    arg: &str,
+    cx: &mut App,
+) -> Option<Result<String, String>> {
+    match cmd {
+        "dialog-answer" | "picker-open" | "picker-log" | "app-state" | "recent-state" | "recent-load" | "recent-open" | "recent-clear" | "new-note" | "start-open-folder" | "start-open-folder-keep" | "open-folder" | "start-state" | "start-bounds" => Some(script_step(&handle.0, cmd, arg, cx)),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "shot")]
+fn script_step(shell: &gpui::WindowHandle<Shell>, cmd: &str, arg: &str, cx: &mut App) -> Result<String, String> {
+    match cmd {
+        "dialog-answer" => {
+            let answer = (arg.trim() != "cancel").then(|| arg.split('|').map(|s| PathBuf::from(s.trim())).collect::<Vec<_>>());
+            ANSWERS.with(|a| a.borrow_mut().push_back(answer));
+            Ok(String::new())
+        }
+        "picker-open" => shell
+            .update(cx, |s, w, cx| {
+                let mut parts = arg.split_whitespace();
+                match parts.next().unwrap_or("") {
+                    "files" => s.open_files_dialog(w, cx),
+                    "folder" => s.open_folder_dialog(w, cx),
+                    "image" => {
+                        let ed = s.editor().cloned().ok_or("no active note")?;
+                        ed.update(cx, |e, cx| e.pick_and_insert_image(w, cx));
+                    }
+                    "save-as" => {
+                        let ix = match parts.next() {
+                            Some(raw) => raw.parse::<usize>().map_err(|_| "expected tab index".to_string())?,
+                            None => s.active.ok_or("no active tab")?,
+                        };
+                        s.save_as_dialog(ix, None, w, cx);
+                    }
+                    other => return Err(format!("unknown picker {other:?}")),
+                }
+                Ok(String::new())
+            })
+            .map_err(|e| e.to_string())?,
+        "picker-log" => {
+            let items = crate::pickers::take_recorded();
+            Ok(if items.is_empty() { "none".into() } else { items.join(" || ") })
+        }
+        "app-state" => shell.read(cx).map(|s| app_state(s, cx)).map_err(|e| e.to_string()),
+        "recent-state" => shell.read(cx).map(|s| recent_state(&s.recent)).map_err(|e| e.to_string()),
+        "recent-load" => shell
+            .update(cx, |s, _, cx| {
+                s.recent = Recent::load(&recent_path());
+                s.refresh_jump_list();
+                cx.notify();
+                recent_state(&s.recent)
+            })
+            .map_err(|e| e.to_string()),
+        "recent-open" => shell
+            .update(cx, |s, w, cx| {
+                let n: usize = arg.trim().parse().map_err(|_| "expected a number".to_string())?;
+                s.open_recent_with(n.saturating_sub(1), false, w, cx);
+                Ok(app_state(s, cx))
+            })
+            .map_err(|e| e.to_string())?,
+        "recent-clear" => shell
+            .update(cx, |s, _, cx| {
+                s.clear_recent(cx);
+                recent_state(&s.recent)
+            })
+            .map_err(|e| e.to_string()),
+        "new-note" => shell
+            .update(cx, |s, w, cx| {
+                s.new_note(w, cx);
+                app_state(s, cx)
+            })
+            .map_err(|e| e.to_string()),
+        "start-open-folder" | "start-open-folder-keep" => shell
+            .update(cx, |s, w, cx| {
+                let keep = cmd == "start-open-folder-keep";
+                s.open_start_entry(crate::startcontents::Open::Folder(PathBuf::from(arg.trim())), keep, w, cx);
+                app_state(s, cx)
+            })
+            .map_err(|e| e.to_string()),
+        "open-folder" => shell
+            .update(cx, |s, w, cx| {
+                s.open_folder_page(PathBuf::from(arg.trim()), false, w, cx);
+                app_state(s, cx)
+            })
+            .map_err(|e| e.to_string()),
+        "start-state" => shell
+            .read(cx)
+            .map(|s| s.start_contents.read(cx).script_state())
+            .map_err(|e| e.to_string()),
+        "start-bounds" => shell
+            .read(cx)
+            .map_err(|e| e.to_string())
+            .and_then(|s| s.start_contents.read(cx).script_bounds(arg)),
+        _ => Err(format!("unknown step {cmd:?}")),
+    }
+}
+
+#[cfg(feature = "shot")]
+fn recent_state(r: &Recent) -> String {
+    let names: Vec<String> = r.entries.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+    format!("recent={} [{}]", names.len(), names.join(", "))
+}
+
+#[cfg(feature = "shot")]
+fn app_state(s: &Shell, cx: &App) -> String {
+    let tabs: Vec<String> = s
+        .tabs
+        .iter()
+        .map(|t| {
+            if t.is_start() {
+                return "起始页*start".to_string(); // i18n-ignore
+            }
+            let name = t.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if t.is_generated_folder(cx) {
+                return format!("{name}*folder");
+            }
+            let mut mark = String::new();
+            if t.untitled {
+                mark.push_str("*untitled");
+            }
+            if let Some(ed) = t.editor() {
+                let ed = ed.read(cx);
+                if ed.has_changes() {
+                    mark.push_str("*dirty");
+                }
+                if ed.library_root.is_some() {
+                    mark.push_str("*lib");
+                }
+            } else if t.is_lazy() {
+                if t.has_changes(cx) {
+                    mark.push_str("*dirty");
+                }
+                if s.library_root_for(&t.path).is_some() {
+                    mark.push_str("*lib");
+                }
+            }
+            format!("{name}{mark}")
+        })
+        .collect();
+    let library = s.tree.as_ref().and_then(|t| t.roots.paths().next()).and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "-".into());
+    let active = s.active_path().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "-".into());
+    let mode = s.editor().map(|e| e.read(cx).modes.mode.name()).unwrap_or("-");
+    format!("library={library} tabs=[{}] active={active} mode={mode} start_page={}", tabs.join(", "), s.is_showing_start())
+}
+
+
+impl Shell {
+    pub(crate) fn open_tab_live_doc(
+        &self,
+        path: &Path,
+        need_source: bool,
+        cx: &App,
+    ) -> Option<crate::linkpreview::LivePreviewDoc> {
+        let target_key = marklore_core::backlinks::path_key(path);
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.editor().is_some() && marklore_core::backlinks::path_key(&t.path) == target_key)?;
+        let tab_ed = tab.editor()?.read(cx);
+        (!tab_ed.is_diff()).then(|| crate::linkpreview::LivePreviewDoc {
+            doc: tab_ed.doc.clone(),
+            places: tab_ed.places.clone(),
+            footnotes: std::sync::Arc::clone(&tab_ed.footnotes),
+            doc_rev: tab_ed.doc_rev,
+            draft: tab_ed.dirty,
+            same_scale: true,
+            source: need_source.then(|| tab_ed.doc.save()),
+        })
+    }
+
+    pub(super) fn build_note_peek(style: TextStyle, cx: &mut Context<Self>) -> Entity<crate::linkpreview::NotePeek> {
+        let weak_peek = cx.weak_entity();
+        let peek = cx.new(|cx| {
+            let w_tab = weak_peek.clone();
+            let w_note = weak_peek.clone();
+            let w_link = weak_peek.clone();
+            let w_diag = weak_peek.clone();
+            let w_toast = weak_peek.clone();
+            let w_info = weak_peek.clone();
+            let w_insert = weak_peek.clone();
+            let w_guides = weak_peek;
+            crate::linkpreview::NotePeek::new(
+                style,
+                crate::linkpreview::NotePeekHost {
+                    on_open_tab_doc: std::rc::Rc::new(move |path, need_source, cx| {
+                        w_tab.upgrade()?.read(cx).open_tab_live_doc(path, need_source, cx)
+                    }),
+                    on_open_note: std::rc::Rc::new(move |path, anchor, window, cx| {
+                        let _ = w_note.update(cx, |shell, cx| {
+                            let opener = shell.editor().map(|e| e.entity_id());
+                            shell.open_note_link_from(path, anchor, opener, window, cx);
+                        });
+                    }),
+                    on_open_link: std::rc::Rc::new(move |base_path, dest, window, cx| {
+                        let _ = w_link.update(cx, |shell, cx| {
+                            if let Some(ed) = shell.editor().cloned() {
+                                ed.update(cx, |e, cx| {
+                                    e.open_resolved_link(crate::links::resolve_link(&base_path, &dest), window, cx);
+                                });
+                            } else {
+                                match crate::links::resolve_link(&base_path, &dest) {
+                                    crate::links::ResolvedLink::Note { path, anchor, .. } => shell.open_note_link_from(path, anchor, None, window, cx),
+                                    crate::links::ResolvedLink::Heading { anchor } => shell.open_note_link_from(base_path, Some(anchor), None, window, cx),
+                                    crate::links::ResolvedLink::Folder { path, .. } => shell.open_folder_page(path, false, window, cx),
+                                    crate::links::ResolvedLink::Web(url) => {
+                                        let pk = shell.note_peek().clone();
+                                        pk.update(cx, |pk, cx| pk.confirm_external_link(url, window, cx));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+                    }),
+                    on_open_diagram: std::rc::Rc::new(move |compiled, window, cx| {
+                        let _ = w_diag.update(cx, |shell, cx| {
+                            if let Some(ed) = shell.editor().cloned() {
+                                ed.update(cx, |e, cx| e.open_diagram_viewer_compiled(compiled, window, cx));
+                            }
+                        });
+                    }),
+                    on_toast: std::rc::Rc::new(move |msg, cx| {
+                        let _ = w_toast.update(cx, |shell, cx| shell.show_toast(msg, false, cx));
+                    }),
+                    active_note_info: std::rc::Rc::new(move |cx| {
+                        let Some(shell_ent) = w_info.upgrade() else {
+                            return (None, false, false);
+                        };
+                        let shell = shell_ent.read(cx);
+                        let active_path = shell
+                            .active
+                            .and_then(|i| shell.tabs.get(i))
+                            .filter(|t| !t.untitled && !t.is_start())
+                            .map(|t| t.path.clone());
+                        let (can_insert, edit_toolbar) = shell
+                            .editor()
+                            .map(|ed| {
+                                let e = ed.read(cx);
+                                (e.can_insert_link_at_caret(), e.edit_toolbar_visible())
+                            })
+                            .unwrap_or((false, false));
+                        (active_path, can_insert, edit_toolbar)
+                    }),
+                    on_insert_link: std::rc::Rc::new(move |label, dest, window, cx| {
+                        let Some(shell_ent) = w_insert.upgrade() else {
+                            return false;
+                        };
+                        let Some(ed) = shell_ent.read(cx).editor().cloned() else {
+                            return false;
+                        };
+                        let inserted = ed.update(cx, |e, cx| e.insert_link_at_caret(&label, &dest, cx));
+                        if inserted {
+                            let focus = ed.read(cx).focus.clone();
+                            window.focus(&focus, cx);
+                        }
+                        inserted
+                    }),
+                    snap_guides: std::rc::Rc::new(move |viewport, cx| {
+                        w_guides
+                            .upgrade()
+                            .map(|s| s.read(cx).peek_snap_guides(viewport))
+                            .unwrap_or_default()
+                    }),
+                },
+                cx,
+            )
+        });
+        cx.observe(&peek, |_, _, cx| cx.notify()).detach();
+        peek
+    }
+
+    pub(crate) fn peek_snap_guides(&self, viewport: f32) -> crate::linkpreview::float_win::SnapGuides {
+        let cfg = crate::settings::current();
+        let show_lib = self.tree.is_some()
+            && cfg.library_placement != crate::settings::LibraryPlacement::Hidden
+            && self.sidebar_visible;
+        let show_out = cfg.outline_placement != crate::settings::OutlinePlacement::Hidden
+            && self.outline_visible;
+        let left_dock = viewport > crate::shell_style::sidebar::OVERLAY_MAX
+            && ((show_lib && cfg.library_placement == crate::settings::LibraryPlacement::Left)
+                || (show_out && cfg.outline_placement == crate::settings::OutlinePlacement::Left));
+        let right_dock = viewport > crate::shell_style::outline::OVERLAY_MAX_RIGHT
+            && ((show_lib && cfg.library_placement == crate::settings::LibraryPlacement::Right)
+                || (show_out && cfg.outline_placement == crate::settings::OutlinePlacement::Right));
+        let w = crate::shell_style::sidebar::width(viewport);
+        crate::linkpreview::float_win::SnapGuides {
+            left_dock_right: left_dock.then_some(w),
+            right_dock_left: right_dock.then_some((viewport - w).max(0.0)),
+        }
+    }
+
+    pub(crate) fn on_tab_activated_for_peek(&self, ix: usize, cx: &mut Context<Self>) {
+        let is_untitled = self.tabs.get(ix).is_some_and(|t| t.untitled);
+        let new_focus = self
+            .tabs
+            .get(ix)
+            .and_then(|t| t.editor())
+            .map(|ed| ed.read(cx).focus.clone());
+        let pk = self.note_peek().clone();
+        pk.update(cx, |pk, cx| {
+            if pk.is_pinned() {
+                pk.set_return_focus(new_focus);
+            } else if is_untitled || pk.is_prose_active() {
+                pk.dismiss(false, None, cx);
+            }
+        });
+    }
+
+    pub(crate) fn on_shell_pointer_down_for_peek(
+        &self,
+        pos: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let pk = self.note_peek().clone();
+        let (needs_dismiss, has_menu, contains) = {
+            let p = pk.read(cx);
+            (p.needs_dismiss(), p.has_ctx_menu(), p.contains_pointer(pos))
+        };
+        if has_menu && !contains {
+            pk.update(cx, |p, cx| p.close_ctx_menu(cx));
+        }
+        if needs_dismiss && !contains {
+            pk.update(cx, |p, cx| {
+                p.dismiss(false, None, cx);
+            });
+        }
+    }
+
+    pub(crate) fn open_showcase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell_busy(cx) || self.showcase().is_busy() {
+            return;
+        }
+        let (source, exe_dir, docs_dir) = crate::showcase::resolve_inputs(self.showcase());
+        let lang = crate::showcase::ui_showcase_lang();
+        self.showcase_mut().busy = true;
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    marklore_core::showcase::prepare_open(
+                        lang,
+                        source,
+                        exe_dir.as_deref(),
+                        docs_dir.as_deref(),
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                s.showcase_mut().busy = false;
+                s.showcase_mut().task = None;
+                match res {
+                    Ok(marklore_core::showcase::ShowcaseOpenOutcome::Ready(folder)) => {
+                        s.finish_open_showcase(folder, w, cx);
+                    }
+                    Ok(marklore_core::showcase::ShowcaseOpenOutcome::Exists {
+                        parent,
+                        target,
+                        next_copy,
+                        reason,
+                    }) => {
+                        if !s.has_l3_modal(cx) {
+                            s.open_showcase_prompt(
+                                crate::showcase::ShowcasePrompt {
+                                    lang,
+                                    parent,
+                                    existing: target,
+                                    next_copy,
+                                    reason,
+                                },
+                                w,
+                                cx,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        s.show_toast(e.user_message(), false, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.showcase_mut().task = Some(task);
+    }
+
+    fn open_showcase_prompt(
+        &mut self,
+        prompt: crate::showcase::ShowcasePrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast = None;
+        if let Some(editor) = self.editor() {
+            editor.update(cx, |e, cx| e.begin_shell_modal(window, cx));
+        }
+        self.showcase_mut().prompt = Some(prompt);
+        self.dialog_focus.sync(true, &self.focus, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn answer_showcase_prompt(
+        &mut self,
+        choice: crate::showcase::ShowcaseChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = self.showcase_mut().prompt.take() else {
+            return;
+        };
+        self.dialog_focus.sync(false, &self.focus, window, cx);
+        if let Some(editor) = self.editor() {
+            editor.update(cx, |e, cx| e.set_shell_modal_open(false, cx));
+        }
+        match choice {
+            crate::showcase::ShowcaseChoice::Cancel => {
+                self.restore_focus(window, cx);
+                cx.notify();
+            }
+            crate::showcase::ShowcaseChoice::OpenExisting => {
+                self.finish_open_showcase(prompt.existing, window, cx);
+            }
+            crate::showcase::ShowcaseChoice::NewCopy => {
+                if self.showcase().is_busy() {
+                    return;
+                }
+                self.showcase_mut().busy = true;
+                let (lang, parent) = (prompt.lang, prompt.parent);
+                let task = cx.spawn_in(window, async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { marklore_core::showcase::extract_new_copy(lang, &parent) })
+                        .await;
+                    let _ = this.update_in(cx, |s, w, cx| {
+                        s.showcase_mut().busy = false;
+                        s.showcase_mut().task = None;
+                        match res {
+                            Ok(folder) => s.finish_open_showcase(folder, w, cx),
+                            Err(e) => {
+                                s.show_toast(e.user_message(), false, cx);
+                                cx.notify();
+                            }
+                        }
+                    });
+                });
+                self.showcase_mut().task = Some(task);
+            }
+        }
+    }
+
+    fn finish_open_showcase(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(e) = self.open_library(folder.clone(), window, cx) {
+            self.show_toast(e, false, cx);
+            return;
+        }
+        self.open_folder_page(folder, false, window, cx);
+    }
+
+    pub(crate) fn render_showcase_dialog(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let prompt = self.showcase().prompt.as_ref()?;
+        Some(
+            crate::showcase::build_conflict_dialog(prompt, cx.weak_entity())
+                .render(&self.dialog_focus),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn recent_keeps_twelve_newest_first_without_duplicates() {
+        let mut r = Recent::default();
+        for i in 0..14 {
+            r.add(&p(&format!(r"D:\n\{i}.md")));
+        }
+        assert_eq!(r.entries.len(), RECENT_LIMIT);
+        assert_eq!(r.entries[0], p(r"D:\n\13.md"));
+        // Again (another case, a canonical spelling): to the top, once.
+        r.add(&p(r"\\?\D:\N\5.MD"));
+        assert_eq!(r.entries[0], p(r"D:\N\5.MD"));
+        assert_eq!(r.entries.iter().filter(|e| e.to_string_lossy().to_lowercase() == r"d:\n\5.md").count(), 1);
+    }
+
+    #[test]
+    fn recent_follows_renames_and_trash_and_survives_a_damaged_file() {
+        let mut r = Recent::default();
+        for s in [r"D:\lib\a.md", r"D:\lib\Sub\b.md", r"D:\other\c.md"] {
+            r.add(&p(s));
+        }
+        assert!(r.rename(&[(p(r"\\?\D:\lib\Sub"), p(r"\\?\D:\lib\Moved"))]));
+        assert!(r.entries.contains(&p(r"D:\lib\Moved\b.md")));
+        assert!(!r.rename(&[(p(r"D:\none.md"), p(r"D:\x.md"))]));
+        assert!(r.remove_under(&p(r"D:\lib")));
+        assert_eq!(r.entries, vec![p(r"D:\other\c.md")]);
+        assert!(r.retain_present(|_| false));
+        assert!(r.entries.is_empty());
+
+        let mut r = Recent::default();
+        r.add(&p(r"C:\笔记 库\甲.md"));
+        r.add(&p(r"E:\b.md"));
+        assert_eq!(Recent::decode(&r.encode()), r);
+        assert_eq!(Recent::decode("garbage\nC:\\a.md\n"), Recent::default());
+        assert_eq!(Recent::decode(&format!("{RECENT_HEADER}\nrelative.md\nC:\\a.md\nc:\\A.md\n")).entries, vec![p(r"C:\a.md")]);
+    }
+
+    #[test]
+    fn save_as_targets_follow_electrons_rules() {
+        let cur = p(r"D:\lib\a.md");
+        let others = vec![p(r"D:\lib\b.md")];
+        assert_eq!(save_as_target(&p(r"D:\lib\c"), Some(&cur), &others), Ok(SaveAsTarget::Other(p(r"D:\lib\c.md"))));
+        assert_eq!(save_as_target(&p(r"D:\lib\c.txt"), Some(&cur), &others), Ok(SaveAsTarget::Other(p(r"D:\lib\c.txt"))));
+        assert_eq!(save_as_target(&p(r"D:\lib\v1.2"), None, &others), Ok(SaveAsTarget::Other(p(r"D:\lib\v1.2.md"))));
+        assert_eq!(save_as_target(&p(r"D:\LIB\A.md"), Some(&cur), &others), Ok(SaveAsTarget::Same));
+        assert!(save_as_target(&p(r"D:\lib\B.MD"), Some(&cur), &others).is_err());
+        assert!(save_as_target(&p(r"D:\lib\b"), None, &others).is_err());
+    }
+
+    #[test]
+    fn plain_paths_drop_the_verbatim_prefix_of_drive_paths_only() {
+        assert_eq!(plain_path(&p(r"\\?\D:\a\b.md")), p(r"D:\a\b.md"));
+        assert_eq!(plain_path(&p(r"\\?\UNC\srv\share\b.md")), p(r"\\?\UNC\srv\share\b.md"));
+        assert_eq!(plain_path(&p(r"D:\a.md")), p(r"D:\a.md"));
+    }
+
+    #[test]
+    fn save_overwrite_tracker_scopes_approval_to_accepted_submission() {
+        let id = |n| marklore_core::treeops::FileIdentity {
+            volume_or_dev: 1,
+            file_id: n,
+            size: 10,
+            modified: None,
+            born: None,
+        };
+        let target = p(r"D:\lib\Target.md");
+        let mut tracker = SaveOverwriteTracker::default();
+
+        // Scenario (finding 4): decline prompt for Target.md, retry after file moves away and returns -> None.
+        tracker.record_prompt_decision(target.clone(), Some(id(1)), Some(id(1)), false);
+        assert_eq!(tracker.take_for_accepted_result(&target), None);
+
+        // File changed while prompt was open -> None even if accepted.
+        tracker.record_prompt_decision(target.clone(), Some(id(1)), Some(id(2)), true);
+        assert_eq!(tracker.take_for_accepted_result(&target), None);
+
+        // Accepted then cleared on navigation / selection change -> None.
+        tracker.record_prompt_decision(target.clone(), Some(id(1)), Some(id(1)), true);
+        tracker.clear();
+        assert_eq!(tracker.take_for_accepted_result(&target), None);
+
+        // Accepted for matching path (case-insensitive) -> Some(id) once.
+        tracker.record_prompt_decision(target.clone(), Some(id(7)), Some(id(7)), true);
+        assert_eq!(tracker.take_for_accepted_result(&p(r"D:\LIB\target.md")), Some(id(7)));
+        assert_eq!(tracker.take_for_accepted_result(&target), None);
+    }
+
+    #[test]
+    fn validate_open_path_distinguishes_missing_file_from_unsupported_type() {
+        let dir = std::env::temp_dir().join(format!("marklore-validate-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dir.md")).unwrap();
+        let existing = dir.join("note.md");
+        std::fs::write(&existing, "# hi\n").unwrap();
+
+        assert_eq!(validate_open_path(&existing), Ok(()));
+
+        let missing = dir.join("missing.md");
+        let err_missing = validate_open_path(&missing).unwrap_err();
+        assert!(err_missing.contains("文件不存在"), "unexpected: {err_missing}");
+        assert!(!err_missing.contains("不支持的文件类型"), "unexpected: {err_missing}");
+
+        let bad_ext = dir.join("pic.png");
+        std::fs::write(&bad_ext, "png").unwrap();
+        let err_ext = validate_open_path(&bad_ext).unwrap_err();
+        assert!(err_ext.contains("不支持的文件类型"), "unexpected: {err_ext}");
+
+        let err_dir = validate_open_path(&dir.join("dir.md")).unwrap_err();
+        assert!(err_dir.contains("不是普通文件"), "unexpected: {err_dir}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

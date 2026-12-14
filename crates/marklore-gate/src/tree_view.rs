@@ -1,0 +1,730 @@
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, Bounds, Context, Empty, Entity, FocusHandle, Font, MouseButton, Pixels, Point,
+    Render, RenderOnce, WeakEntity, Window, canvas, div, px, uniform_list,
+};
+
+use super::{
+    LibraryRoots, Tree, TreeDrop, TreeEditing, css, folder_index_button_label, icons,
+    render_tree_row, space, tree_row_path,
+};
+use crate::motion;
+use crate::shell::Shell;
+use crate::theme::Palette;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum TreePressTarget {
+    Unlisted(PathBuf),
+    Page(PathBuf),
+    Row(PathBuf),
+}
+
+pub(super) fn on_left_press<D: gpui::InteractiveElement>(
+    el: D,
+    press: Rc<RefCell<Option<(TreePressTarget, Point<Pixels>)>>>,
+    target: TreePressTarget,
+    stop_prop: bool,
+    on_release: impl Fn(&mut Window, &mut App) + 'static,
+) -> D {
+    let press_dn = press.clone();
+    let target_dn = target.clone();
+    el.capture_any_mouse_down(move |ev, window, _| {
+        if ev.button == MouseButton::Left {
+            window.prevent_default();
+            *press_dn.borrow_mut() = Some((target_dn.clone(), ev.position));
+        }
+    })
+    .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+        if stop_prop {
+            cx.stop_propagation();
+        }
+        let matched = !cx.has_active_drag()
+            && press.borrow().as_ref().is_some_and(|(t, _)| *t == target);
+        *press.borrow_mut() = None;
+        if matched {
+            on_release(window, cx);
+        }
+    })
+}
+
+pub(super) struct TreeRowRenderCtx {
+    pub(super) palette: &'static Palette,
+    pub(super) ui_font: Font,
+    pub(super) nav_size: f32,
+    pub(super) search_exclude: Vec<String>,
+    pub(super) active_row_path: Option<PathBuf>,
+    pub(super) tree_focused: bool,
+    /// The last input was the keyboard (`focus::visible`), so rings may show.
+    pub(super) keyboard: bool,
+    pub(super) hovered_ix: Option<usize>,
+    /// The note whose preview card is open from its row.
+    pub(super) preview_row: Option<PathBuf>,
+    pub(super) press_target: Rc<RefCell<Option<(TreePressTarget, Point<Pixels>)>>>,
+}
+
+/// The edge of a tree row (`DESIGN.md` §10), as `(accent 1 px edge, focus
+/// ring)`: the `focus::ring` row box shows only while the tree holds focus
+/// after keyboard input, so a mouse click never draws it; a selected row that
+/// is not the open note otherwise keeps its `1 px` accent edge.
+pub(super) fn row_focus_look(selected: bool, current: bool, focused: bool, keyboard: bool) -> (bool, bool) {
+    let ring = focused && keyboard;
+    (selected && !current && !ring, ring)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct TreeListSnapshot {
+    rows_rev: u64,
+    theme: crate::theme::Theme,
+    settings_rev: u64,
+    active_path: Option<PathBuf>,
+    selected_row: Option<PathBuf>,
+    selected_unlisted: Option<PathBuf>,
+    focus_index_btn: bool,
+    focused: bool,
+    /// The tree holds focus after keyboard input: its focus ring shows.
+    kb_ring: bool,
+    editing: Option<TreeEditing>,
+    drag_drop: Option<TreeDrop>,
+    kb_tip: bool,
+    focused_folder: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+pub(super) struct TreeListProps {
+    shell: WeakEntity<Shell>,
+    snap: TreeListSnapshot,
+}
+
+impl PartialEq for TreeListProps {
+    fn eq(&self, other: &Self) -> bool {
+        self.shell.entity_id() == other.shell.entity_id() && self.snap == other.snap
+    }
+}
+
+pub(super) struct TreeListView {
+    props: Rc<RefCell<TreeListProps>>,
+    focus_subs: Option<(FocusHandle, Vec<gpui::Subscription>)>,
+    press_target: Rc<RefCell<Option<(TreePressTarget, Point<Pixels>)>>>,
+    hovered_ix: Rc<Cell<Option<usize>>>,
+    list_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The note whose preview card is open from its row, and the
+    /// subscription that keeps it current as the card opens and closes.
+    preview_row: Option<PathBuf>,
+    peek_sub: Option<gpui::Subscription>,
+}
+
+impl TreeListView {
+    fn new(props: Rc<RefCell<TreeListProps>>) -> Self {
+        Self {
+            props,
+            focus_subs: None,
+            press_target: Rc::new(RefCell::new(None)),
+            hovered_ix: Rc::new(Cell::new(None)),
+            list_bounds: Rc::new(Cell::new(None)),
+            preview_row: None,
+            peek_sub: None,
+        }
+    }
+}
+
+/// The tree row whose preview card is open: it keeps its hover background
+/// while the pointer is on the card.
+fn tree_preview_row(shell: &Shell, cx: &App) -> Option<PathBuf> {
+    let open = shell.note_peek().read(cx).list_row();
+    let note = shell.tree.as_ref()?.preview.active_note.as_ref()?;
+    crate::linkpreview::row_lit(false, open, crate::linkpreview::PeekListRow::Tree).then(|| note.clone())
+}
+
+fn start_tree_row_drag(
+    shell: &Entity<Shell>,
+    path: &Path,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    shell.update(cx, |shell, cx| {
+        let Some(entry) = shell.tree.as_ref().and_then(|t| {
+            if t.drag.is_some() {
+                return None;
+            }
+            t.rows.iter().find_map(|r| {
+                let top = t.focused_folder.is_none() && r.entry.directory && r.depth == 0;
+                (!r.separator
+                    && !r.input
+                    && !top
+                    && !marklore_core::treeops::is_index_name(&r.entry.name)
+                    && r.entry.path == path)
+                    .then(|| r.entry.clone())
+            })
+        }) else {
+            return;
+        };
+        shell.tree_drag_start(&entry, window, cx);
+    });
+}
+
+fn row_ix_at(
+    list_bounds: Bounds<Pixels>,
+    scroll_y: Pixels,
+    pos: Point<Pixels>,
+    rows_len: usize,
+) -> Option<usize> {
+    if !list_bounds.contains(&pos) {
+        return None;
+    }
+    let rel_y = f32::from(pos.y - list_bounds.origin.y - scroll_y);
+    if rel_y < 0.0 {
+        return None;
+    }
+    let ix = (rel_y / css::ROW) as usize;
+    (ix < rows_len).then_some(ix)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TreeRowClick {
+    Drop,
+    ToggleTop,
+    ToggleChild,
+    OpenNote,
+}
+
+pub(super) fn classify_tree_click(
+    roots: Option<(&LibraryRoots, Option<&Path>)>,
+    path: &Path,
+    top: bool,
+    directory: bool,
+) -> TreeRowClick {
+    if !roots.is_some_and(|(r, out)| r.root_for(path).is_some() || out.is_some_and(|o| path.starts_with(o))) {
+        return TreeRowClick::Drop;
+    }
+    if top {
+        TreeRowClick::ToggleTop
+    } else if directory {
+        TreeRowClick::ToggleChild
+    } else {
+        TreeRowClick::OpenNote
+    }
+}
+
+fn populate_visible_row_bounds(state: &Shell, list_bounds: Bounds<Pixels>) {
+    let Some(tree) = state.tree.as_ref() else {
+        return;
+    };
+    let scroll_y = tree.scroll.0.borrow().base_handle.offset().y;
+    let scroll_top = (-f32::from(scroll_y)).max(0.0);
+    let first = (scroll_top / css::ROW).floor() as usize;
+    let end = ((scroll_top + f32::from(list_bounds.size.height)) / css::ROW)
+        .ceil()
+        .min(tree.rows.len() as f32) as usize;
+    let mut row_bounds = tree.row_bounds.borrow_mut();
+    row_bounds.clear();
+    #[cfg(feature = "shot")]
+    let mut unlisted_bounds = tree.unlisted_bounds.borrow_mut();
+    #[cfg(feature = "shot")]
+    unlisted_bounds.clear();
+    for ix in first..end.min(tree.rows.len()) {
+        let row = &tree.rows[ix];
+        let renaming = matches!(&tree.editing, Some(TreeEditing::Rename(p)) if *p == row.entry.path);
+        if row.input || renaming {
+            continue;
+        }
+        let indent = px(row.depth as f32 * (css::STEP + css::GUIDE));
+        let b = Bounds {
+            origin: gpui::point(
+                list_bounds.origin.x + indent,
+                list_bounds.origin.y + scroll_y + px(ix as f32 * css::ROW),
+            ),
+            size: gpui::size((list_bounds.size.width - indent).max(px(0.0)), px(css::ROW)),
+        };
+        if row.separator {
+            #[cfg(feature = "shot")]
+            unlisted_bounds.insert(row.entry.path.clone(), b);
+        } else {
+            row_bounds.insert(row.entry.path.clone(), b);
+        }
+    }
+}
+
+fn tree_row_press_target(
+    state: &Shell,
+    ix: usize,
+    pos: Point<Pixels>,
+    list_bounds: Bounds<Pixels>,
+) -> Option<TreePressTarget> {
+    let tree = state.tree.as_ref()?;
+    let row = tree.rows.get(ix)?;
+    let renaming = matches!(&tree.editing, Some(TreeEditing::Rename(p)) if *p == row.entry.path);
+    if row.input
+        || renaming
+        || pos.x < list_bounds.origin.x + px(row.depth as f32 * (css::STEP + css::GUIDE))
+    {
+        return None;
+    }
+    if row.separator {
+        return Some(TreePressTarget::Unlisted(row.entry.path.clone()));
+    }
+    let dir = row.entry.directory;
+    let top = tree.focused_folder.is_none() && dir && row.depth == 0;
+    let outside = top && tree.outside.as_ref() == Some(&row.entry.path);
+    let has_idx = folder_index_button_label(row.index_name.as_deref(), dir, top, outside).is_some();
+    if has_idx && pos.x >= list_bounds.right() - px(space::INSET_HAIR + icons::COMPACT_BOX + 2.0) {
+        return None;
+    }
+    Some(TreePressTarget::Row(row.entry.path.clone()))
+}
+
+fn handle_tree_row_left_click(
+    shell: &Entity<Shell>,
+    target: TreePressTarget,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    shell.update(cx, |shell, cx| match target {
+        TreePressTarget::Unlisted(folder) => {
+            if let Some(tree) = shell.tree.as_mut().filter(|t| t.root_for(&folder).is_some()) {
+                tree.selected_unlisted = Some(folder.clone());
+                tree.selected_row = None;
+                tree.toggle_unlisted(&folder, cx);
+                window.focus(&tree.focus, cx);
+            }
+        }
+        TreePressTarget::Row(path) => {
+            shell.dismiss_sidebar_preview(cx);
+            let Some((top, dir)) = shell.tree.as_ref().and_then(|t| {
+                let r = t.rows.iter().find(|r| !r.separator && r.entry.path == path)?;
+                Some((
+                    t.focused_folder.is_none() && r.entry.directory && r.depth == 0,
+                    r.entry.directory,
+                ))
+            }) else {
+                return;
+            };
+            let plan = classify_tree_click(
+                shell.tree.as_ref().map(|t| (&t.roots, t.outside.as_deref())),
+                &path,
+                top,
+                dir,
+            );
+            if let Some(tree) = (plan != TreeRowClick::Drop).then(|| shell.tree.as_mut()).flatten() {
+                tree.selected_row = Some(path.clone());
+                tree.selected_unlisted = None;
+                tree.focus_index_btn = false;
+                tree.kb_tip = false;
+                if plan == TreeRowClick::ToggleChild {
+                    tree.toggle_child(path.clone(), cx);
+                }
+            } else {
+                return;
+            }
+            if plan == TreeRowClick::ToggleTop {
+                shell.toggle_tree_folder(&path, cx);
+            } else if plan == TreeRowClick::OpenNote {
+                shell.open(&path, window, cx);
+            }
+            if let Some(tree) = &shell.tree {
+                window.focus(&tree.focus, cx);
+            }
+        }
+        TreePressTarget::Page(_) => {}
+    });
+}
+
+fn handle_tree_row_right_click(
+    shell: &Entity<Shell>,
+    ix: usize,
+    pos: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    shell.update(cx, |shell, cx| {
+        let Some((rpath, top)) = shell.tree.as_ref().and_then(|t| {
+            let row = t.rows.get(ix)?;
+            let renaming = matches!(&t.editing, Some(TreeEditing::Rename(p)) if *p == row.entry.path);
+            if row.separator || row.input || renaming {
+                return None;
+            }
+            Some((
+                row.entry.path.clone(),
+                t.focused_folder.is_none() && row.entry.directory && row.depth == 0,
+            ))
+        }) else {
+            return false;
+        };
+        shell.dismiss_sidebar_preview(cx);
+        if let Some(tree) = shell.tree.as_mut() {
+            tree.kb_tip = false;
+            tree.focus_index_btn = false;
+            tree.selected_unlisted = None;
+        }
+        if let Some(target) = shell.tree_target_for_row(&rpath, top, cx) {
+            shell.open_tree_menu(target, pos, window, cx);
+        }
+        true
+    })
+}
+
+impl Render for TreeListView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shell_weak = self.props.borrow().shell.clone();
+        let Some(shell) = shell_weak.upgrade() else {
+            return div().size_full().into_any_element();
+        };
+        let (rows_len, scroll, wheel_handle, focus_handle, active_row_path) = {
+            let state = shell.read(cx);
+            let Some(tree) = state.tree.as_ref() else {
+                return div().size_full().into_any_element();
+            };
+            *tree.list_view.borrow_mut() = Some(cx.weak_entity());
+            #[cfg(feature = "shot")]
+            tree.index_btn_bounds.borrow_mut().clear();
+            (
+                tree.rows.len(),
+                tree.scroll.clone(),
+                tree.scroll.0.borrow().base_handle.clone(),
+                tree.focus.clone(),
+                state.active_path().map(|p| tree_row_path(p).to_path_buf()),
+            )
+        };
+        if self
+            .focus_subs
+            .as_ref()
+            .is_none_or(|(fh, _)| fh != &focus_handle)
+        {
+            let sh_focus = shell_weak.clone();
+            let sh_blur = shell_weak.clone();
+            let subs = vec![
+                cx.on_focus(&focus_handle, window, move |_, window, cx| {
+                    let _ = sh_focus.update(cx, |s, cx| s.capture_focus_origin(window, cx));
+                    cx.notify();
+                }),
+                cx.on_blur(&focus_handle, window, move |_, window, cx| {
+                    let _ = sh_blur.update(cx, |s, cx| s.capture_focus_origin(window, cx));
+                    cx.notify();
+                }),
+            ];
+            self.focus_subs = Some((focus_handle.clone(), subs));
+        }
+        self.preview_row = tree_preview_row(shell.read(cx), cx);
+        if self.peek_sub.is_none() {
+            let peek = shell.read(cx).note_peek().clone();
+            let sh = shell_weak.clone();
+            self.peek_sub = Some(cx.observe(&peek, move |v: &mut TreeListView, _, cx| {
+                let row = sh.upgrade().and_then(|s| tree_preview_row(s.read(cx), cx));
+                if v.preview_row != row {
+                    v.preview_row = row;
+                    cx.notify();
+                }
+            }));
+        }
+        let settings = crate::settings::current();
+        let row_ctx = Rc::new(TreeRowRenderCtx {
+            palette: crate::theme::palette(),
+            ui_font: crate::shell_style::ui_font(cx),
+            nav_size: settings.navigation_size as f32,
+            search_exclude: settings.search_exclude,
+            active_row_path,
+            tree_focused: focus_handle.is_focused(window),
+            keyboard: crate::shell_style::focus::visible(window),
+            hovered_ix: self.hovered_ix.get(),
+            preview_row: self.preview_row.clone(),
+            press_target: self.press_target.clone(),
+        });
+        let list_shell = shell.clone();
+        let rows = uniform_list("library-tree", rows_len, move |range, _window, cx| {
+            let state = list_shell.read(cx);
+            let Some(tree) = state.tree.as_ref() else {
+                return range.map(|_| Empty.into_any_element()).collect();
+            };
+            range
+                .map(|ix| render_tree_row(&list_shell, state, tree, ix, &row_ctx))
+                .collect()
+        })
+        .track_scroll(&scroll)
+        .flex_1()
+        .min_h_0();
+        let view_id = cx.entity_id();
+        let list_bounds_paint = self.list_bounds.clone();
+        let bounds_shell = shell_weak.clone();
+        let (bounds_dn, bounds_up, bounds_rt, bounds_mv) = (
+            self.list_bounds.clone(),
+            self.list_bounds.clone(),
+            self.list_bounds.clone(),
+            self.list_bounds.clone(),
+        );
+        let (scroll_dn, scroll_up, scroll_rt, scroll_mv) = (
+            wheel_handle.clone(),
+            wheel_handle.clone(),
+            wheel_handle.clone(),
+            wheel_handle.clone(),
+        );
+        let (shell_dn, shell_up, shell_rt, shell_mv) =
+            (shell.clone(), shell.clone(), shell.clone(), shell);
+        let (press_dn, press_up, press_mv) = (
+            self.press_target.clone(),
+            self.press_target.clone(),
+            self.press_target.clone(),
+        );
+        let (hovered_dn, hovered_mv, hovered_up, hovered_ex) = (
+            self.hovered_ix.clone(),
+            self.hovered_ix.clone(),
+            self.hovered_ix.clone(),
+            self.hovered_ix.clone(),
+        );
+        div()
+            .id("library-tree-view")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .capture_any_mouse_down(move |ev, window, cx| {
+                if ev.button != MouseButton::Left {
+                    return;
+                }
+                let Some(bounds) = bounds_dn.get() else {
+                    return;
+                };
+                let (ix, target) = {
+                    let state = shell_dn.read(cx);
+                    let len = state.tree.as_ref().map_or(0, |t| t.rows.len());
+                    let Some(ix) = row_ix_at(bounds, scroll_dn.offset().y, ev.position, len) else {
+                        return;
+                    };
+                    (ix, tree_row_press_target(state, ix, ev.position, bounds))
+                };
+                if hovered_dn.get() != Some(ix) {
+                    hovered_dn.set(Some(ix));
+                    cx.notify(view_id);
+                }
+                if let Some(target) = target {
+                    window.prevent_default();
+                    *press_dn.borrow_mut() = Some((target, ev.position));
+                }
+            })
+            .on_mouse_move(move |ev, window, cx| {
+                if ev.pressed_button == Some(MouseButton::Left) {
+                    let start_path = press_mv.borrow().as_ref().and_then(|(t, down_pos)| {
+                        let d = f32::from(ev.position.x - down_pos.x)
+                            .hypot(f32::from(ev.position.y - down_pos.y));
+                        if d > space::S1 {
+                            match t {
+                                TreePressTarget::Row(p) => Some(p.clone()),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(path) = start_path {
+                        *press_mv.borrow_mut() = None;
+                        start_tree_row_drag(&shell_mv, &path, window, cx);
+                        return;
+                    }
+                }
+                let len = shell_mv.read(cx).tree.as_ref().map_or(0, |t| t.rows.len());
+                let next_ix = bounds_mv
+                    .get()
+                    .and_then(|b| row_ix_at(b, scroll_mv.offset().y, ev.position, len));
+                if next_ix != hovered_mv.get() {
+                    hovered_mv.set(next_ix);
+                    cx.notify(view_id);
+                }
+            })
+            .on_mouse_up(MouseButton::Left, move |ev, window, cx| {
+                let Some((target, _)) = press_up.borrow_mut().take() else {
+                    return;
+                };
+                if cx.has_active_drag() {
+                    return;
+                }
+                let Some(bounds) = bounds_up.get() else {
+                    return;
+                };
+                let (next_ix, matched) = {
+                    let state = shell_up.read(cx);
+                    let len = state.tree.as_ref().map_or(0, |t| t.rows.len());
+                    let ix = row_ix_at(bounds, scroll_up.offset().y, ev.position, len);
+                    let matched = ix
+                        .and_then(|ix| tree_row_press_target(state, ix, ev.position, bounds))
+                        .as_ref()
+                        == Some(&target);
+                    (ix, matched)
+                };
+                if hovered_up.get() != next_ix {
+                    hovered_up.set(next_ix);
+                    cx.notify(view_id);
+                }
+                if matched {
+                    handle_tree_row_left_click(&shell_up, target, window, cx);
+                }
+            })
+            .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                let Some(bounds) = bounds_rt.get() else {
+                    return;
+                };
+                let len = shell_rt.read(cx).tree.as_ref().map_or(0, |t| t.rows.len());
+                let Some(ix) = row_ix_at(bounds, scroll_rt.offset().y, ev.position, len) else {
+                    return;
+                };
+                if handle_tree_row_right_click(&shell_rt, ix, ev.position, window, cx) {
+                    cx.stop_propagation();
+                }
+            })
+            .on_hover(move |hovered, _, cx| {
+                if !*hovered && hovered_ex.replace(None).is_some() {
+                    cx.notify(view_id);
+                }
+            })
+            .child(rows)
+            .child(crate::smooth_scroll::wheel_for_handle(
+                "library-tree-smooth",
+                wheel_handle,
+                None,
+            ))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, _, cx| {
+                        list_bounds_paint.set(Some(bounds));
+                        if let Some(s) = bounds_shell.upgrade() {
+                            populate_visible_row_bounds(s.read(cx), bounds);
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element()
+    }
+}
+
+#[derive(IntoElement)]
+struct TreeListElement {
+    key: usize,
+    props: TreeListProps,
+}
+
+impl RenderOnce for TreeListElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if let Some(shell) = self.props.shell.upgrade() {
+            let state = shell.read(cx);
+            self.props.snap.active_path = state.active_path().map(Path::to_path_buf);
+            self.props.snap.kb_ring = crate::shell_style::focus::visible(window)
+                && state.tree.as_ref().is_some_and(|t| t.focus.is_focused(window));
+        }
+        motion::keyed_view(
+            ("tree-list-view", self.key).into(),
+            window,
+            cx,
+            TreeListView::new,
+            self.props,
+        )
+        .cached(gpui::StyleRefinement::default().flex_1().min_h_0().w_full())
+    }
+}
+
+pub(super) fn render_tree_list(tree: &Tree, cx: &Context<Shell>) -> AnyElement {
+    let shell_weak = cx.weak_entity();
+    let entity_id = cx.entity_id();
+    let props = TreeListProps {
+        shell: shell_weak,
+        snap: TreeListSnapshot {
+            rows_rev: tree.rows_rev,
+            theme: crate::theme::current(),
+            settings_rev: crate::settings::revision(),
+            active_path: None,
+            selected_row: tree.selected_row.clone(),
+            selected_unlisted: tree.selected_unlisted.clone(),
+            focus_index_btn: tree.focus_index_btn,
+            focused: false,
+            kb_ring: false,
+            editing: tree.editing.clone(),
+            drag_drop: tree.drag.as_ref().and_then(|d| d.drop.clone()),
+            kb_tip: tree.kb_tip,
+            focused_folder: tree.focused_folder.clone(),
+        },
+    };
+    TreeListElement {
+        key: entity_id.as_u64() as usize,
+        props,
+    }
+    .into_any_element()
+}
+
+pub(super) fn notify_list_view(
+    slot: &Rc<RefCell<Option<WeakEntity<TreeListView>>>>,
+    cx: &mut App,
+) -> bool {
+    let Some(view) = slot.borrow().as_ref().and_then(WeakEntity::upgrade) else {
+        return false;
+    };
+    cx.notify(view.entity_id());
+    true
+}
+
+#[cfg(feature = "shot")]
+thread_local! {
+    static TREE_HEADER_SHOT: RefCell<(Option<Bounds<Pixels>>, Option<Bounds<Pixels>>)> = const { RefCell::new((None, None)) };
+}
+
+#[cfg(feature = "shot")]
+pub(super) fn clear_tree_header_shot() {
+    TREE_HEADER_SHOT.with(|c| *c.borrow_mut() = (None, None));
+}
+
+#[cfg(feature = "shot")]
+pub(crate) fn shot_tree_header_bounds() -> (Option<Bounds<Pixels>>, Option<Bounds<Pixels>>) {
+    TREE_HEADER_SHOT.with(|c| *c.borrow())
+}
+
+#[cfg(feature = "shot")]
+pub(super) fn wrap_tree_header_btn(el: AnyElement, is_refresh: bool) -> AnyElement {
+    div()
+        .relative()
+        .flex_none()
+        .child(el)
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, _, _| {
+                    TREE_HEADER_SHOT.with(|c| {
+                        let mut slot = c.borrow_mut();
+                        if is_refresh {
+                            slot.0 = Some(bounds);
+                        } else {
+                            slot.1 = Some(bounds);
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .into_any_element()
+}
+
+#[cfg(not(feature = "shot"))]
+pub(super) fn wrap_tree_header_btn(el: AnyElement, _is_refresh: bool) -> AnyElement {
+    el
+}
+
+#[cfg(test)]
+pub(super) fn test_snapshot(rows_rev: u64, focused: bool, kb_ring: bool) -> TreeListSnapshot {
+    TreeListSnapshot {
+        rows_rev,
+        theme: crate::theme::Theme::Light,
+        settings_rev: 0,
+        active_path: None,
+        selected_row: None,
+        selected_unlisted: None,
+        focus_index_btn: false,
+        focused,
+        kb_ring,
+        editing: None,
+        drag_drop: None,
+        kb_tip: false,
+        focused_folder: None,
+    }
+}

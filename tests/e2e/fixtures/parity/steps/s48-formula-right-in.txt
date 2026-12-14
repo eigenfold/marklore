@@ -1,0 +1,6 @@
+caret-after 打字：设
+key right
+key right
+type +1
+key end
+save @OUT/s48-formula-right-in.md

@@ -1,0 +1,54 @@
+resize 1280x800
+settings-set theme light
+settings-set language zh
+settings-set typeface serif
+settings-set library-placement left
+settings-set outline-placement hidden
+open-tree 02-理工与排版/频谱估计与窗函数.md
+mode read
+library-idle
+backlinks-wait
+wait-images
+scroll-pixels -168
+wait 350
+shot frames/ai-review/f00.png
+
+mouse-down 实际测量只能截取
+mouse-move-after 谱泄漏。
+mouse-up
+wait 150
+shot frames/ai-review/f01.png
+
+key ctrl-alt-m
+ai-mark-type 补充主瓣半宽与观测长度定量关系，并精简表格导语
+wait 150
+shot frames/ai-review/f02.png
+
+key ctrl-enter
+wait 200
+shot frames/ai-review/f03.png
+
+proposals-seed {"kind":"edit","client":"claude","summary":"补充主瓣宽度关系并调整表格导语","edits":[{"old_text":"乘以窗函数 $w[n]$ 后会引起**谱泄漏**。","new_text":"乘以窗函数 $w[n]$ 后会引起**谱泄漏**（主瓣半宽 $\\Delta\\omega \\propto 1/N$）。"},{"old_text":"下表对比三类常用窗函数的频域特性：","new_text":"下面列出三类经典窗函数的主瓣宽度、峰值旁瓣与能量范数："}]}
+proposals-review enter
+proposals-look rendered full
+proposals-go 0
+wait 250
+shot frames/ai-review/f04.png
+
+proposals-decide accept-one
+wait 200
+shot frames/ai-review/f05.png
+
+proposals-decide reject-menu-one
+key down
+key enter
+clipboard-set 保留原表简短导语，下一轮再补旁瓣推导
+key ctrl-v
+wait 200
+shot frames/ai-review/f06.png
+
+proposals-decide reject-one-reason:保留原表简短导语，下一轮再补充汉宁窗旁瓣推导
+wait 300
+scroll-pixels -168
+wait 350
+shot frames/ai-review/f07.png

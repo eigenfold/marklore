@@ -1,0 +1,3 @@
+caret-after 第一步
+paste 甲\n\n乙段\n\n丁
+save @OUT/s33-paste-blocks.md

@@ -1,0 +1,8 @@
+library-idle
+backlinks-wait
+open-tree hub.md
+right-click Broken link
+menu 修复链接…
+repair-state
+repair-action remove
+save @B/out/r2-remove.md

@@ -1,0 +1,4 @@
+# Gap 1: core writes through an import alias (function, use group, pub use
+# re-export) or named through a module alias as a value.
+core-write:crates/marklore-gate/src/fx_alias.rs 4
+core-write:crates/marklore-gate/src/reexport/child.rs 1

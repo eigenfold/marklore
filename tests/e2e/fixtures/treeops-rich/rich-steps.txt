@@ -1,0 +1,68 @@
+library-idle
+tree-right-click Target Note.md
+tree-menu 重命名…
+tree-dialog-state
+theme light
+shot @SHOT/inline-rename-light.png
+theme dark
+shot @SHOT/inline-rename-dark.png
+theme light
+type Target: New?
+key enter
+tree-dialog-state
+tree-dialog-press ok
+library-idle
+tree-state
+tree-right-click NoHead.md
+tree-menu 重命名…
+tree-dialog-state
+key backspace
+type Plain
+key enter
+tree-dialog-state
+tree-dialog-press 只改名
+library-idle
+tree-right-click Docs
+tree-menu 重命名…
+tree-dialog-state
+type Docs 2
+key enter
+tree-dialog-state
+tree-dialog-press ok
+library-idle
+tree-right-click .
+tree-menu 新建笔记
+tree-dialog-state
+theme light
+shot @SHOT/inline-new-light.png
+theme dark
+shot @SHOT/inline-new-dark.png
+theme light
+key escape
+tree-dialog-state
+tree-state
+tree-right-click .
+tree-menu 新建笔记
+type CON
+key enter
+library-idle
+tree-right-click .
+tree-menu 新建文件夹
+type a/b
+key enter
+library-idle
+tree-state
+tree-right-click Index.md
+tree-menu 移动到…
+tree-dialog-pick Docs 2
+tree-dialog-press 移到这里
+tree-dialog-state
+tree-dialog-press ok
+library-idle
+tree-state
+tree-right-click Plain.md
+tree-menu 移到回收站
+tree-dialog-press 移到回收站
+library-idle
+tree-state
+tab-state

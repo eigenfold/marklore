@@ -1,0 +1,1646 @@
+//! Floating editing toolbar shared by Edit and Source.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{
+    Anchor, AnchoredPositionMode, AnyElement, Bounds, Context, CursorStyle, Div, Entity,
+    FocusHandle, Hsla, KeyBinding, MouseButton, Pixels, Point, Size, Stateful, StyleRefinement,
+    Subscription, WeakEntity, Window, anchored, deferred, div, point, px, size,
+};
+use marklore_core::Block;
+use marklore_core::block_edit::Structure;
+use marklore_core::htmlmark::PaintKind;
+use marklore_core::i18n::t;
+
+use super::Editor;
+use crate::bubble::BubbleAction;
+use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
+use crate::floating::{FloatSpec, Side, mount_in_window, place_floating};
+use crate::icons::{self, Icon};
+use crate::shell_style::{
+    editing_toolbar as geom, elevation, layout, radius, space, typography, ui_font,
+};
+use crate::tooltip::Tooltip;
+
+#[path = "toolbar_commands.rs"]
+mod commands;
+#[path = "toolbar_form.rs"]
+mod form;
+#[path = "toolbar_markdown.rs"]
+pub(crate) mod markdown;
+
+pub(crate) use commands::apply_source_paint;
+use form::FormKind;
+
+gpui::actions!(
+    toolbar,
+    [
+        ToggleCode,
+        ToggleDetails,
+        InsertFootnote,
+        ToolbarActivate,
+        ToolbarOpenPopup,
+        ToolbarEscape,
+        ToolbarNext,
+        ToolbarPrev,
+        ToolbarStepLeft,
+        ToolbarStepRight,
+        ToolbarSwallow,
+        StyleMenuUp,
+        StyleMenuDown,
+        StyleMenuHome,
+        StyleMenuEnd,
+        StyleMenuConfirm,
+        StyleMenuClose,
+    ]
+);
+
+pub(crate) fn bind_keys(cx: &mut gpui::App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-e", ToggleCode, Some("Editor")),
+        KeyBinding::new("ctrl-shift-d", ToggleDetails, Some("Editor")),
+        KeyBinding::new("ctrl-shift-d", ToggleDetails, Some("SourceView")),
+        KeyBinding::new("ctrl-alt-f", InsertFootnote, Some("Editor")),
+        KeyBinding::new("ctrl-alt-f", InsertFootnote, Some("SourceView")),
+        KeyBinding::new("enter", ToolbarActivate, Some("FormatToolbarButton")),
+        KeyBinding::new("space", ToolbarActivate, Some("FormatToolbarButton")),
+        KeyBinding::new("down", ToolbarOpenPopup, Some("FormatToolbarButton")),
+        KeyBinding::new("shift-f10", ToolbarOpenPopup, Some("FormatToolbarButton")),
+        KeyBinding::new("menu", ToolbarOpenPopup, Some("FormatToolbarButton")),
+        KeyBinding::new("escape", ToolbarEscape, Some("FormatToolbarButton")),
+        KeyBinding::new("tab", ToolbarNext, Some("FormatToolbarButton")),
+        KeyBinding::new("shift-tab", ToolbarPrev, Some("FormatToolbarButton")),
+        KeyBinding::new("left", ToolbarStepLeft, Some("FormatToolbarButton")),
+        KeyBinding::new("right", ToolbarStepRight, Some("FormatToolbarButton")),
+        KeyBinding::new("up", ToolbarSwallow, Some("FormatToolbarButton")),
+        KeyBinding::new("up", StyleMenuUp, Some("ToolbarStyleMenu")),
+        KeyBinding::new("down", StyleMenuDown, Some("ToolbarStyleMenu")),
+        KeyBinding::new("home", StyleMenuHome, Some("ToolbarStyleMenu")),
+        KeyBinding::new("end", StyleMenuEnd, Some("ToolbarStyleMenu")),
+        KeyBinding::new("enter", StyleMenuConfirm, Some("ToolbarStyleMenu")),
+        KeyBinding::new("space", StyleMenuConfirm, Some("ToolbarStyleMenu")),
+        KeyBinding::new("escape", StyleMenuClose, Some("ToolbarStyleMenu")),
+        KeyBinding::new("tab", StyleMenuClose, Some("ToolbarStyleMenu")),
+        KeyBinding::new("shift-tab", StyleMenuClose, Some("ToolbarStyleMenu")),
+    ]);
+}
+
+pub(crate) fn bind_editor_actions(el: Div, cx: &mut Context<Editor>) -> Div {
+    el.on_action(cx.listener(|e, _: &ToggleCode, _, cx| e.run_toggle_code(cx)))
+        .on_action(cx.listener(|e, _: &ToggleDetails, w, cx| e.run_toggle_details(w, cx)))
+        .on_action(cx.listener(|e, _: &InsertFootnote, w, cx| e.run_insert_footnote(w, cx)))
+}
+
+#[cfg(feature = "shot")]
+thread_local! {
+    static RECORD_TOOLBAR_CONTROLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(feature = "shot")]
+pub(crate) fn enable_toolbar_control_recording() {
+    RECORD_TOOLBAR_CONTROLS.set(true);
+}
+
+#[derive(Default)]
+pub(crate) struct ToolbarState {
+    pub(crate) form: Option<form::InsertForm>,
+    style_menu: Option<StyleMenuState>,
+    /// The table picker under the table button, while open.
+    table_picker: Option<(Entity<crate::tablepicker::TablePicker>, Vec<Subscription>)>,
+    bounds: ToolbarBounds,
+    bar: Option<Entity<ToolbarBar>>,
+}
+
+struct StyleMenuState {
+    origin: Point<Pixels>,
+    selected: usize,
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+#[derive(Clone, Default)]
+struct ToolbarBounds {
+    style: Rc<Cell<Option<Bounds<Pixels>>>>,
+    highlight: Rc<Cell<Option<Bounds<Pixels>>>>,
+    color: Rc<Cell<Option<Bounds<Pixels>>>>,
+    table: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(feature = "shot")]
+    hits: Rc<std::cell::RefCell<std::collections::HashMap<&'static str, Bounds<Pixels>>>>,
+}
+
+#[derive(Clone, PartialEq)]
+struct ToolbarAppearance {
+    theme: crate::theme::Theme,
+    enabled: u32,
+    heading: usize,
+    style_open: bool,
+    history_only: bool,
+    highlight: Hsla,
+    color: Hsla,
+}
+
+struct ToolbarBar {
+    editor: WeakEntity<Editor>,
+    bounds: ToolbarBounds,
+    appearance: ToolbarAppearance,
+    focuses: Vec<FocusHandle>,
+    focus_subs: Vec<Subscription>,
+}
+
+impl ToolbarState {
+    pub(crate) fn is_link_form(&self) -> bool {
+        self.form
+            .as_ref()
+            .is_some_and(|form| form.kind == FormKind::Link)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Undo,
+    Redo,
+    Style,
+    Inline(BubbleAction),
+    BlockStyle(Structure),
+    Details,
+    Image,
+    Table,
+    Code,
+    Math,
+    Rule,
+    Footnote,
+    Properties,
+}
+
+struct Tool {
+    id: &'static str,
+    label: &'static str,
+    shortcut: &'static str,
+    icon: Icon,
+    action: Action,
+}
+
+impl Tool {
+    const fn new(
+        id: &'static str,
+        label: &'static str,
+        shortcut: &'static str,
+        icon: Icon,
+        action: Action,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            shortcut,
+            icon,
+            action,
+        }
+    }
+}
+
+use Action::*;
+
+const STYLE: Tool = Tool::new("style", "段落样式", "", Icon::ChevronDown, Style); // i18n-key
+const HISTORY: &[Tool] = &[
+    Tool::new("undo", "撤销", "Ctrl+Z", Icon::Undo, Undo), // i18n-key
+    Tool::new("redo", "重做", "Ctrl+Shift+Z", Icon::Redo, Redo), // i18n-key
+];
+const INLINE: &[Tool] = &[
+    STYLE,
+    Tool::new(
+        "bold",
+        "粗体", // i18n-key
+        "Ctrl+B",
+        Icon::Bold,
+        Inline(BubbleAction::Bold),
+    ),
+    Tool::new(
+        "italic",
+        "斜体", // i18n-key
+        "Ctrl+I",
+        Icon::Italic,
+        Inline(BubbleAction::Italic),
+    ),
+    Tool::new(
+        "strike",
+        "删除线", // i18n-key
+        "",
+        Icon::Strike,
+        Inline(BubbleAction::Strike),
+    ),
+    Tool::new(
+        "highlight",
+        "文字高亮", // i18n-key
+        "",
+        Icon::Highlight,
+        Inline(BubbleAction::Highlight),
+    ),
+    Tool::new(
+        "color",
+        "文字颜色", // i18n-key
+        "",
+        Icon::TextColor,
+        Inline(BubbleAction::Color),
+    ),
+    Tool::new(
+        "inline",
+        "行内代码", // i18n-key
+        "Ctrl+E",
+        Icon::Code,
+        Inline(BubbleAction::Code),
+    ),
+    Tool::new(
+        "inline-math",
+        "行内公式", // i18n-key
+        "",
+        Icon::InlineMath,
+        Inline(BubbleAction::InlineMath),
+    ),
+];
+const STRUCTURE: &[Tool] = &[
+    Tool::new(
+        "bullet",
+        "无序列表", // i18n-key
+        "",
+        Icon::ListBullet,
+        BlockStyle(Structure::Bullet),
+    ),
+    Tool::new(
+        "ordered",
+        "有序列表", // i18n-key
+        "",
+        Icon::ListOrdered,
+        BlockStyle(Structure::Ordered),
+    ),
+    Tool::new(
+        "task",
+        "任务列表", // i18n-key
+        "",
+        Icon::Task,
+        BlockStyle(Structure::Task),
+    ),
+    Tool::new(
+        "quote",
+        "引用", // i18n-key
+        "",
+        Icon::Quote,
+        BlockStyle(Structure::Quote),
+    ),
+    Tool::new(
+        "details",
+        "折叠块", // i18n-key
+        "Ctrl+Shift+D",
+        Icon::Details,
+        Details,
+    ),
+];
+const INSERT: &[Tool] = &[
+    Tool::new(
+        "link",
+        "插入链接", // i18n-key
+        "Ctrl+K",
+        Icon::Link,
+        Inline(BubbleAction::Link),
+    ),
+    Tool::new("image", "插入图片", "", Icon::Image, Image), // i18n-key
+    Tool::new("table", "插入表格", "", Icon::Table, Table), // i18n-key
+    Tool::new("code", "代码块", "", Icon::CodeBlock, Code), // i18n-key
+    Tool::new("math", "公式块", "", Icon::MathBlock, Math), // i18n-key
+    Tool::new("rule", "分割线", "", Icon::Rule, Rule), // i18n-key
+    Tool::new("footnote", "插入脚注", "Ctrl+Alt+F", Icon::Footnote, Footnote), // i18n-key
+    Tool::new("properties", "属性", "", Icon::Properties, Properties), // i18n-key
+];
+const GROUPS: [(&str, &[Tool]); 4] = [
+    ("编辑历史", HISTORY), // i18n-key
+    ("文字样式", INLINE), // i18n-key
+    ("段落结构", STRUCTURE), // i18n-key
+    ("插入内容", INSERT), // i18n-key
+];
+const LEVELS: [(&str, &str); 7] = [
+    ("body", "正文"), // i18n-key
+    ("h1", "标题 1"), // i18n-key
+    ("h2", "标题 2"), // i18n-key
+    ("h3", "标题 3"), // i18n-key
+    ("h4", "标题 4"), // i18n-key
+    ("h5", "标题 5"), // i18n-key
+    ("h6", "标题 6"), // i18n-key
+];
+const TOTAL_TOOLS: usize = HISTORY.len() + INLINE.len() + STRUCTURE.len() + INSERT.len();
+
+const STYLE_MENU_MIN_W: f32 = 112.0;
+
+fn place_style_menu(origin: Point<Pixels>, viewport: Size<Pixels>) -> (Point<Pixels>, Pixels) {
+    let spec = FloatSpec {
+        gap: space::S1,
+        min_width: STYLE_MENU_MIN_W,
+        clamp_x: (false, false),
+        keep: Some(Side::Below),
+        ..FloatSpec::in_window(Bounds::new(origin, Size::default()), Size::default(), viewport, Side::Below)
+    };
+    (place_floating(spec).origin, spec.width())
+}
+
+fn step_style_menu_selection(current: usize, forward: Option<bool>, end: bool) -> usize {
+    let step = forward.map_or(ListStep::Edge(end), |fwd| ListStep::By(if fwd { 1 } else { -1 }));
+    step_list_cursor(Some(current), step, LEVELS.len(), |_| true, ListEdge::Wrap).unwrap_or(current)
+}
+
+fn tool_index_by_id(id: &str) -> Option<usize> {
+    GROUPS
+        .iter()
+        .flat_map(|(_, tools)| *tools)
+        .position(|t| t.id == id)
+}
+
+#[cfg(any(feature = "shot", test))]
+fn tool_id_by_index(ix: usize) -> Option<&'static str> {
+    GROUPS
+        .iter()
+        .flat_map(|(_, tools)| *tools)
+        .nth(ix)
+        .map(|t| t.id)
+}
+
+fn step_enabled_tool_index(enabled: u32, current: usize, forward: bool) -> Option<usize> {
+    let flags: Vec<bool> = (0..TOTAL_TOOLS).map(|i| enabled & (1 << i) != 0).collect();
+    crate::ctxmenu::step_menu_index(&flags, Some(current), forward, |f| *f)
+}
+
+/// Width of the block-type trigger: fixed per language so the wrap estimate
+/// below matches what is drawn ("Paragraph" / "Heading 1" need more than 76 px).
+fn style_width() -> f32 {
+    if marklore_core::i18n::is_en() {
+        geom::STYLE_WIDTH_EN
+    } else {
+        geom::STYLE_WIDTH
+    }
+}
+
+fn tool_width(tool: &Tool) -> f32 {
+    if matches!(tool.action, Style) {
+        style_width()
+    } else {
+        geom::CONTROL
+    }
+}
+
+fn wrap_clearance(width: f32, history_only: bool) -> f32 {
+    let available = (width - space::S4 - space::INSET_HAIR).max(style_width());
+    let mut rows = 1;
+    let mut used = 0.0;
+    let groups = if history_only { &GROUPS[..1] } else { &GROUPS[..] };
+    for (_, tools) in groups {
+        let group = tools.iter().map(tool_width).sum::<f32>()
+            + (tools.len() - 1) as f32 * space::INSET_HAIR;
+        if used > 0.0 && used + space::S2 + group > available {
+            rows += 1;
+            used = 0.0;
+        }
+        if group <= available {
+            used += if used == 0.0 {
+                group
+            } else {
+                space::S2 + group
+            };
+        } else {
+            for tool in *tools {
+                let width = tool_width(tool);
+                if used > 0.0 && used + space::INSET_HAIR + width > available {
+                    rows += 1;
+                    used = 0.0;
+                }
+                used += if used == 0.0 {
+                    width
+                } else {
+                    space::INSET_HAIR + width
+                };
+            }
+        }
+    }
+    (rows - 1) as f32 * (geom::CONTROL + space::S1)
+}
+
+impl Editor {
+    fn toolbar_top(&self) -> f32 {
+        geom::TOP
+            + if self.find.is_some() {
+                geom::FIND_CLEARANCE
+                    + if self.find_replace_open() {
+                        crate::shell_style::layout::FIND_REPLACE_ROW_OFFSET
+                    } else {
+                        0.0
+                    }
+            } else {
+                0.0
+            }
+    }
+
+    fn toolbar_sides(&self) -> (f32, f32) {
+        let insets = self.chrome_insets.get();
+        let left = space::S3.max(
+            insets
+                .left_toggle_clear
+                .max(insets.left_overlay_w + space::S2),
+        );
+        let right = space::S3.max(
+            insets
+                .right_toggle_clear
+                .max(insets.right_overlay_w + space::S2),
+        );
+        (left, right)
+    }
+
+    pub(crate) fn source_toolbar_inset(&self, window: &Window) -> f32 {
+        self.toolbar_note_top(window) + geom::SOURCE_TOP - geom::TOP - Self::TOOLBAR_ROW_HEIGHT
+    }
+
+    const TOOLBAR_ROW_HEIGHT: f32 = geom::CONTROL + 3.0 * space::INSET_HAIR;
+    pub(crate) fn toolbar_note_top(&self, window: &Window) -> f32 {
+        self.toolbar_top() + Self::TOOLBAR_ROW_HEIGHT + self.toolbar_wrap_clearance(window)
+    }
+
+    /// The toolbar covers the note only while it is drawn.
+    pub(crate) fn toolbar_cover(&self) -> Pixels {
+        if self.modes.is_read() || self.is_generated_index() {
+            px(0.0)
+        } else {
+            self.note_top_inset
+        }
+    }
+
+    fn toolbar_wrap_clearance(&self, window: &Window) -> f32 {
+        let width = self.chrome_insets.get().editor_w;
+        let width = if width > 0.0 {
+            width
+        } else {
+            f32::from(window.viewport_size().width)
+        };
+        let (left, right) = self.toolbar_sides();
+        let history_only = false;
+        wrap_clearance(width - left - right, history_only)
+    }
+
+    pub(crate) fn render_editing_toolbar(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.modes.banner_suppressed {
+            self.modes.mode = crate::modes::Mode::Edit;
+            self.modes.banner_suppressed = false;
+        }
+        if self.is_split_shown() {
+            return None;
+        }
+        self.render_editing_toolbar_inner(window, cx)
+    }
+
+    pub(crate) fn render_editing_toolbar_overlay(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.render_editing_toolbar_inner(window, cx)
+    }
+
+    /// Read-only overlay path for `SplitToolbarOverlayView` once the toolbar
+    /// entity exists and the style menu is closed, avoiding an `Editor` write
+    /// during prepaint that would invalidate `Shell`'s next-frame splice.
+    pub(crate) fn render_editing_toolbar_overlay_read(
+        editor: &Entity<Self>,
+        window: &Window,
+        cx: &mut gpui::App,
+    ) -> Option<Option<AnyElement>> {
+        let (bar, appearance, top, left, right, height) = {
+            let e = editor.read(cx);
+            if e.modes.is_read() || e.is_generated_index() {
+                return Some(None);
+            }
+            if e.toolbar.style_menu.is_some() || e.toolbar.table_picker.is_some() {
+                return None;
+            }
+            let bar = e.toolbar.bar.clone()?;
+            let appearance = e.toolbar_appearance(cx);
+            let (left, right) = e.toolbar_sides();
+            let top = e.toolbar_top();
+            let height = Self::TOOLBAR_ROW_HEIGHT + e.toolbar_wrap_clearance(window);
+            (bar, appearance, top, left, right, height)
+        };
+        if bar.read(cx).appearance != appearance {
+            bar.update(cx, |bar, cx| {
+                bar.appearance = appearance;
+                cx.notify();
+            });
+        }
+        Some(Some(Self::toolbar_overlay_frame_at(
+            bar, None, top, left, right, height,
+        )))
+    }
+
+    fn current_toolbar_heading(&self, _cx: &gpui::App) -> usize {
+        let split_index_src = self.is_index_view() && self.is_split_shown() && self.modes.source.is_some();
+        if self.toolbar_source().is_some() || split_index_src {
+            self.modes.source_toolbar.get().0
+        } else {
+            match self.doc.node(&self.caret.path) {
+                Some(Block::Heading { level, .. }) => usize::from(*level),
+                _ => 0,
+            }
+        }
+    }
+
+    fn toolbar_appearance(&self, cx: &gpui::App) -> ToolbarAppearance {
+        let history_only = false;
+        let theme = crate::theme::current();
+        let groups = if history_only { &GROUPS[..1] } else { &GROUPS[..] };
+        let enabled = groups
+            .iter()
+            .flat_map(|(_, tools)| *tools)
+            .enumerate()
+            .fold(0, |mask, (i, tool)| {
+                mask | (u32::from(tool.action.enabled(self, cx)) << i)
+            });
+        let heading = self.current_toolbar_heading(cx);
+        let paint = |kind| {
+            self.color_picker.display_hsla(
+                kind,
+                self.color_picker.remembered(kind),
+                theme.is_dark(),
+            )
+        };
+        ToolbarAppearance {
+            theme,
+            enabled,
+            heading,
+            style_open: !history_only && self.toolbar.style_menu.is_some(),
+            history_only,
+            highlight: paint(PaintKind::Highlight),
+            color: paint(PaintKind::Color),
+        }
+    }
+
+    fn toolbar_overlay_frame_at(
+        bar: Entity<ToolbarBar>,
+        style_menu: Option<AnyElement>,
+        top: f32,
+        left: f32,
+        right: f32,
+        height: f32,
+    ) -> AnyElement {
+        div()
+            .absolute()
+            .top(px(top))
+            .left(px(left))
+            .right(px(right))
+            .child(bar.cached(StyleRefinement::default().w_full().h(px(height))))
+            .children(style_menu)
+            .into_any_element()
+    }
+
+    fn render_editing_toolbar_inner(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.modes.is_read() || self.is_generated_index() {
+            return None;
+        }
+        let appearance = self.toolbar_appearance(cx);
+        let bar = if let Some(bar) = &self.toolbar.bar {
+            if bar.read(cx).appearance != appearance {
+                bar.update(cx, |bar, cx| {
+                    bar.appearance = appearance;
+                    cx.notify();
+                });
+            }
+            bar.clone()
+        } else {
+            let editor = cx.weak_entity();
+            let bounds = self.toolbar.bounds.clone();
+            let bar = cx.new(|cx| ToolbarBar {
+                appearance,
+                editor,
+                bounds,
+                focuses: (0..TOTAL_TOOLS)
+                    .map(|_| cx.focus_handle().tab_index(0))
+                    .collect(),
+                focus_subs: Vec::new(),
+            });
+            self.toolbar.bar = Some(bar.clone());
+            bar
+        };
+        let (left, right) = self.toolbar_sides();
+        let top = self.toolbar_top();
+        let height = Self::TOOLBAR_ROW_HEIGHT + self.toolbar_wrap_clearance(window);
+        let style_menu = match self.render_style_menu(window, cx) {
+            Some(menu) => Some(menu),
+            None => self.render_table_picker(cx),
+        };
+        Some(Self::toolbar_overlay_frame_at(
+            bar, style_menu, top, left, right, height,
+        ))
+    }
+
+    fn style_menu_origin(&self, fallback: Option<Point<Pixels>>) -> Point<Pixels> {
+        self.toolbar
+            .bounds
+            .style
+            .get()
+            .map(|rect| rect.bottom_left())
+            .or(fallback)
+            .unwrap_or_else(|| point(px(space::S4), px(self.toolbar_top() + geom::CONTROL)))
+    }
+
+    fn open_style_menu(
+        &mut self,
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.has_l3_modal() || self.modes.is_read() || self.is_generated_index() {
+            return;
+        }
+        self.close_ctx_menu(false, window, cx);
+        self.close_color_picker(false, window, cx);
+        self.toolbar.table_picker = None;
+        let selected = self
+            .current_toolbar_heading(cx)
+            .min(LEVELS.len().saturating_sub(1));
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let act_sub = cx.observe_window_activation(window, |e, _, cx| {
+            if e.toolbar.style_menu.take().is_some() {
+                cx.notify();
+            }
+        });
+        self.toolbar.style_menu = Some(StyleMenuState {
+            origin,
+            selected,
+            focus,
+            _subs: vec![act_sub],
+        });
+        cx.notify();
+    }
+
+    fn toggle_style_menu(
+        &mut self,
+        click_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.toolbar.style_menu.is_some() {
+            self.close_style_menu(false, window, cx);
+            return;
+        }
+        let origin = self.style_menu_origin(Some(click_pos));
+        self.open_style_menu(origin, window, cx);
+    }
+
+    fn open_style_menu_from_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !Action::Style.enabled(self, cx) {
+            return;
+        }
+        let origin = self.style_menu_origin(None);
+        self.open_style_menu(origin, window, cx);
+    }
+
+    fn close_style_menu(
+        &mut self,
+        restore_to_tool: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(menu) = self.toolbar.style_menu.take() {
+            if restore_to_tool {
+                if !self.focus_toolbar_button("style", window, cx) {
+                    self.focus_toolbar_target(window, cx);
+                }
+            } else if menu.focus.is_focused(window) {
+                self.focus_toolbar_target(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// The table button's picker; a second press closes it.
+    pub(super) fn toggle_table_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.toolbar.table_picker.take().is_some() {
+            cx.notify();
+            return;
+        }
+        if self.has_l3_modal() || self.modes.is_read() || self.is_generated_index() {
+            return;
+        }
+        self.close_ctx_menu(false, window, cx);
+        self.toolbar.style_menu = None;
+        // The note as it was when the picker opened: a reload or edit in the
+        // meantime moves the caret, so the pick is then dropped.
+        let opened_at = form::Revision::read(self, cx);
+        let view = cx.new(|cx| crate::tablepicker::TablePicker::new(true, cx));
+        let events = cx.subscribe_in(&view, window, move |e, _, ev, window, cx| {
+            use crate::tablepicker::PickerEvent;
+            match *ev {
+                PickerEvent::Insert(shape) => {
+                    e.toolbar.table_picker = None;
+                    e.focus_toolbar_target(window, cx);
+                    if form::Revision::read(e, cx) == opened_at {
+                        e.insert_shaped_table(shape, cx);
+                    }
+                    cx.notify();
+                }
+                PickerEvent::Custom => {
+                    e.toolbar.table_picker = None;
+                    if form::Revision::read(e, cx) == opened_at {
+                        e.open_table_form(window, cx);
+                    } else {
+                        e.focus_toolbar_target(window, cx);
+                        cx.notify();
+                    }
+                }
+                PickerEvent::Close => {
+                    e.toolbar.table_picker = None;
+                    if !e.focus_toolbar_button("table", window, cx) {
+                        e.focus_toolbar_target(window, cx);
+                    }
+                    cx.notify();
+                }
+                PickerEvent::Back => {}
+            }
+        });
+        let away = cx.observe_window_activation(window, |e, _, cx| {
+            if e.toolbar.table_picker.take().is_some() {
+                cx.notify();
+            }
+        });
+        let focus = view.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
+        self.toolbar.table_picker = Some((view, vec![events, away]));
+        cx.notify();
+    }
+
+    /// The open table picker, under the table button, kept 8px inside the
+    /// window; a press anywhere else closes it.
+    fn render_table_picker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (view, _) = self.toolbar.table_picker.as_ref()?;
+        if self.has_l3_modal() {
+            return None;
+        }
+        let button = self.toolbar.bounds.table.clone();
+        let origin = button.get().map_or_else(
+            || point(px(space::S4), px(self.toolbar_top() + geom::CONTROL + space::S1)),
+            |rect| rect.bottom_left() + point(px(0.0), px(space::S1)),
+        );
+        let close = cx.listener(move |e, ev: &gpui::MouseDownEvent, w, cx| {
+            if button.get().is_some_and(|b| b.contains(&ev.position)) {
+                return;
+            }
+            if let Some((view, _)) = e.toolbar.table_picker.take() {
+                if view.read(cx).focus_handle().is_focused(w) {
+                    e.focus_toolbar_target(w, cx);
+                }
+                cx.notify();
+            }
+        });
+        Some(
+            deferred(
+                anchored()
+                    .position_mode(AnchoredPositionMode::Window)
+                    .position(origin)
+                    .anchor(Anchor::TopLeft)
+                    .snap_to_window_with_margin(px(layout::POPUP_CLAMP_MARGIN))
+                    .child(div().child(view.clone()).on_mouse_down_out(close)),
+            )
+            .with_priority(elevation::z::FLOAT_MENU)
+            .into_any_element(),
+        )
+    }
+
+    pub(crate) fn focus_toolbar_button(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.modes.is_read() || self.is_generated_index() {
+            return false;
+        }
+        let Some(bar) = &self.toolbar.bar else {
+            return false;
+        };
+        let Some(ix) = tool_index_by_id(id) else {
+            return false;
+        };
+        let Some(tool) = GROUPS.iter().flat_map(|(_, tools)| *tools).nth(ix) else {
+            return false;
+        };
+        if !tool.action.enabled(self, cx) {
+            return false;
+        }
+        let bar_ref = bar.read(cx);
+        let enabled = bar_ref.appearance.enabled & (1 << ix) != 0;
+        if !enabled {
+            return false;
+        }
+        if let Some(fh) = bar_ref.focuses.get(ix).cloned() {
+            window.focus(&fh, cx);
+            return true;
+        }
+        false
+    }
+
+    fn open_color_picker_from_toolbar(
+        &mut self,
+        kind: PaintKind,
+        return_fh: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toolbar.style_menu = None;
+        let anchor = match kind {
+            PaintKind::Highlight => self.toolbar.bounds.highlight.get(),
+            PaintKind::Color => self.toolbar.bounds.color.get(),
+        }
+        .unwrap_or_else(|| {
+            Bounds::new(
+                point(px(space::S4), px(self.toolbar_top())),
+                size(px(geom::CONTROL), px(geom::CONTROL)),
+            )
+        });
+        self.open_color_picker(kind, anchor, window, cx);
+        if let Some(open) = &mut self.color_picker.open {
+            open.return_focus = Some(return_fh);
+        }
+    }
+
+    fn step_style_menu(&mut self, forward: Option<bool>, end: bool, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if let Some(m) = &mut self.toolbar.style_menu {
+            m.selected = step_style_menu_selection(m.selected, forward, end);
+            cx.notify();
+        }
+    }
+
+    fn render_style_menu(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu_state = self.toolbar.style_menu.as_ref()?;
+        let (pos, min_w) = place_style_menu(menu_state.origin, window.viewport_size());
+        if self.has_l3_modal() {
+            return None;
+        }
+        let p = crate::theme::palette();
+        let current_level = self.current_toolbar_heading(cx);
+        let menu = elevation::apply_depth(
+            div()
+                .id("toolbar-heading-style")
+                .key_context("ToolbarStyleMenu")
+                .track_focus(&menu_state.focus)
+                .on_action(cx.listener(|e, _: &StyleMenuUp, _, cx| e.step_style_menu(Some(false), false, cx)))
+                .on_action(cx.listener(|e, _: &StyleMenuDown, _, cx| e.step_style_menu(Some(true), false, cx)))
+                .on_action(cx.listener(|e, _: &StyleMenuHome, _, cx| e.step_style_menu(None, false, cx)))
+                .on_action(cx.listener(|e, _: &StyleMenuEnd, _, cx| e.step_style_menu(None, true, cx)))
+                .on_action(cx.listener(|e, _: &StyleMenuConfirm, w, cx| {
+                    cx.stop_propagation();
+                    if let Some(level) = e.toolbar.style_menu.as_ref().map(|m| m.selected) {
+                        e.set_toolbar_heading(level as u8, w, cx);
+                    }
+                }))
+                .on_action(cx.listener(|e, _: &StyleMenuClose, w, cx| {
+                    cx.stop_propagation();
+                    e.close_style_menu(true, w, cx);
+                }))
+                .on_key_down(|_, _, cx| cx.stop_propagation())
+                .occlude()
+                .cursor(CursorStyle::Arrow)
+                .min_w(min_w)
+                .p(px(space::S1))
+                .rounded(px(radius::MD))
+                .flex()
+                .flex_col()
+                .bg(p.paper)
+                .text_color(p.ink)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(cx.listener(|e, ev: &gpui::MouseDownEvent, w, cx| {
+                    if e.toolbar
+                        .bounds
+                        .style
+                        .get()
+                        .is_none_or(|rect| !rect.contains(&ev.position))
+                    {
+                        e.close_style_menu(false, w, cx);
+                    }
+                })),
+            elevation::Elevation::L2,
+            crate::theme::current(),
+        )
+        .children(LEVELS.into_iter().enumerate().map(|(level, (id, label))| {
+            let is_sel = menu_state.selected == level;
+            let is_current = current_level == level;
+            let show_kb_ring = is_sel && window.last_input_was_keyboard();
+            let row = div()
+                .id(id)
+                .relative()
+                .h(px(layout::ROW_H))
+                .px(px(space::S2))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2))
+                .rounded(px(radius::SM))
+                .cursor_pointer()
+                .when(is_sel, |d| d.bg(p.hover))
+                .when(is_current, |d| d.text_color(p.accent))
+                .when(show_kb_ring, |d| d.child(crate::ctxmenu::menu_row_focus_ring()))
+                .hover(|s| s.bg(p.hover))
+                .on_mouse_move(cx.listener(move |e, _, _, cx| {
+                    if let Some(m) = &mut e.toolbar.style_menu
+                        && m.selected != level
+                    {
+                        m.selected = level;
+                        cx.notify();
+                    }
+                }))
+                .child(div().whitespace_nowrap().child(t(label)))
+                .when(is_current, |d| {
+                    d.child(icons::icon(Icon::Check, icons::COMPACT_GLYPH, p.accent))
+                });
+            self.record_toolbar_control(id, row)
+                .on_click(cx.listener(move |e, _, w, cx| {
+                    e.set_toolbar_heading(level as u8, w, cx);
+                }))
+        }));
+        Some(mount_in_window(pos, elevation::z::FLOAT_MENU, menu))
+    }
+
+    fn record_toolbar_control(&self, id: &'static str, button: Stateful<Div>) -> Stateful<Div> {
+        self.toolbar.bounds.record(id, button)
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn toolbar_control_at(&self, id: &str) -> Option<Point<Pixels>> {
+        if self.modes.is_read()
+            || self.is_generated_index()
+            || (self.is_index_view()
+                && !self.is_split_shown()
+                && self.index_row_focused()
+                && !matches!(id, "undo" | "redo" | "properties"))
+            || (matches!(id, "insert" | "cancel") && self.toolbar.form.is_none())
+            || (LEVELS.iter().any(|(key, _)| *key == id) && self.toolbar.style_menu.is_none())
+        {
+            return None;
+        }
+        self.toolbar
+            .bounds
+            .hits
+            .borrow()
+            .get(id)
+            .map(Bounds::center)
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn toolbar_debug_state(&self, cx: &gpui::App) -> String {
+        if self.modes.is_read() || self.is_generated_index() {
+            return "hidden".to_string();
+        }
+        let history_only = false;
+        let groups = if history_only { &GROUPS[..1] } else { &GROUPS[..] };
+        let mut group_names = Vec::new();
+        let mut enabled = Vec::new();
+        for (name, tools) in groups {
+            group_names.push(*name);
+            for tool in *tools {
+                if tool.action.enabled(self, cx) {
+                    enabled.push(tool.id);
+                }
+            }
+        }
+        format!(
+            "groups=[{}] enabled=[{}]",
+            group_names.join(","),
+            enabled.join(",")
+        )
+    }
+
+    pub(crate) fn open_source_link_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modes.is_read()
+            || self.has_l3_modal()
+            || self.is_generated_index()
+            || self.is_diff()
+        {
+            return;
+        }
+        self.open_toolbar_form(FormKind::Link, window, cx);
+    }
+
+    pub(crate) fn run_toggle_code(&mut self, cx: &mut Context<Self>) {
+        if self.has_l3_modal()
+            || self.modes.is_read()
+            || self.is_generated_index()
+            || self.is_diff()
+        {
+            return;
+        }
+        if let Some(src) = self.toolbar_source() {
+            cx.defer(move |cx| {
+                src.update(cx, |v, cx| v.format(crate::sourceedit::Format::Code, cx));
+            });
+            return;
+        }
+        self.toggle_code(cx);
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn toolbar_form_debug_state(&self, cx: &gpui::App) -> String {
+        match &self.toolbar.form {
+            Some(form) => {
+                let label = form.first.read(cx).text.clone();
+                let url = form
+                    .second
+                    .as_ref()
+                    .map(|s| s.read(cx).text.clone())
+                    .unwrap_or_default();
+                format!(
+                    "open link={} label={label:?} url={url:?} picker_open={} picker_count={}",
+                    self.toolbar.is_link_form(),
+                    self.link_picker.open,
+                    self.link_picker.items.len(),
+                )
+            }
+            None => "closed".to_string(),
+        }
+    }
+
+    pub(crate) fn toggle_format(&mut self, kind: marklore_core::rules::FormatMark, cx: &mut Context<Self>) {
+        self.commit_pending_source(cx);
+        let whole = self.node_selection() == Some(None);
+        if !self.can_format()
+            || self.marked.is_some()
+            || self.modal_dialog.is_some()
+            || self.link_box.is_some()
+            || self.color_picker.open.is_some()
+            || (!whole
+                && (self.node_selection().is_some()
+                    || (self.doc.is_code(&self.caret.path) && self.sel().is_none_or(|(s, e)| s.path == e.path))
+                    || self.doc.is_frontmatter(&self.caret.path)
+                    || self.doc.is_local_raw_block(&self.caret.path)
+                    || self.doc.is_math_display(&self.caret.path)
+                    || self.touches_raw_html_slot()))
+        {
+            return;
+        }
+        let sel = if whole { self.whole_note_text_range() } else { self.sel() };
+        if let Some((s, e)) = sel {
+            self.stored_marks = None;
+            let snap = self.snapshot();
+            if marklore_core::rules::toggle_format_selection(&mut self.doc, &s, &e, kind) {
+                self.undo.isolated(snap);
+                self.edited_span(s.path.block, e.path.block + 1, cx);
+                if whole {
+                    self.node_sel = Some((None, self.caret.clone(), self.doc_rev));
+                }
+            }
+        } else if !whole {
+            if !self.editable {
+                return;
+            }
+            let cur = self.stored_marks.unwrap_or_else(|| self.flat().marks_at(self.caret.at));
+            self.stored_marks = Some(marklore_core::rules::toggle_format_mark(cur, kind));
+            cx.notify();
+        }
+    }
+}
+
+impl Render for ToolbarBar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_subs.is_empty() {
+            for fh in &self.focuses {
+                self.focus_subs.push(cx.on_focus(fh, window, |_, _, cx| cx.notify()));
+                self.focus_subs.push(cx.on_blur(fh, window, |_, _, cx| cx.notify()));
+            }
+        }
+        #[cfg(feature = "shot")]
+        self.bounds.hits.borrow_mut().clear();
+        let sm = typography::CHROME_SM;
+        let mut index = 0;
+        let (fill, border) = crate::theme::chrome_surface(
+            "toolbar-theme", |p| p.bg.opacity(0.94), window, cx,
+        );
+        let groups = if self.appearance.history_only {
+            &GROUPS[..1]
+        } else {
+            &GROUPS[..]
+        };
+        let bar = geom::surface(
+            div()
+                .id("editing-toolbar")
+                .occlude()
+                .cursor(CursorStyle::Arrow)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_key_down(|_, _, cx| cx.stop_propagation())
+                .max_w_full()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .items_center()
+                .gap_1()
+                .gap_x_2()
+                .px(px(space::S2))
+                .py(px(space::INSET_HAIR))
+                .font(ui_font(cx))
+                .text_size(px(sm.size))
+                .line_height(px(sm.line_height))
+                .rounded(px(radius::MD)),
+            self.appearance.theme,
+        )
+        .bg(fill)
+        .border_color(border)
+        .children(groups.iter().map(|(name, tools)| {
+            div()
+                .id(*name)
+                .flex()
+                .flex_wrap()
+                .flex_shrink_0()
+                .max_w_full()
+                .items_center()
+                .justify_center()
+                .gap(px(space::INSET_HAIR))
+                .children(tools.iter().map(|tool| {
+                    let tool_ix = index;
+                    let enabled = self.appearance.enabled & (1 << tool_ix) != 0;
+                    index += 1;
+                    self.render_tool(tool, tool_ix, enabled, window, cx)
+                }))
+        }));
+        div()
+            .size_full()
+            .flex()
+            .items_start()
+            .justify_center()
+            .child(bar)
+    }
+}
+
+impl ToolbarBar {
+    fn render_tool(
+        &self,
+        tool: &Tool,
+        tool_ix: usize,
+        enabled: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let p = crate::theme::palette_for(self.appearance.theme);
+        let action = tool.action;
+        let fg = if enabled { p.ink } else { p.muted };
+        let mut button = if matches!(action, Style) {
+            let level = self.appearance.heading;
+            let label = if level == 0 {
+                t("段落")
+            } else {
+                t(LEVELS[level].1)
+            };
+            div()
+                .id(tool.id)
+                .flex_none()
+                .w(px(style_width()))
+                .px(px(space::S2))
+                .rounded(px(radius::SM))
+                .text_color(fg)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S1))
+                .child(div().whitespace_nowrap().child(label))
+                .child(icons::icon(tool.icon, icons::COMPACT_GLYPH, fg))
+                .when(self.appearance.style_open, |d| d.bg(p.accent_soft))
+        } else {
+            icons::standard_icon_box(tool.id, tool.icon, fg).w(px(geom::CONTROL))
+        };
+        button = self
+            .bounds
+            .record(tool.id, button.h(px(geom::CONTROL)).relative());
+        let paint = match action {
+            Inline(action) => action.paint_kind(),
+            _ => None,
+        };
+        let track_bounds = if matches!(action, Style) {
+            Some(self.bounds.style.clone())
+        } else if matches!(action, Table) {
+            Some(self.bounds.table.clone())
+        } else {
+            match paint {
+                Some(PaintKind::Highlight) => Some(self.bounds.highlight.clone()),
+                Some(PaintKind::Color) => Some(self.bounds.color.clone()),
+                None => None,
+            }
+        };
+        if let Some(bounds) = track_bounds {
+            button = button.child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |rect, _, _, _| {
+                        bounds.set(Some(rect));
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+        if let Some(kind) = paint {
+            let color = match kind {
+                PaintKind::Highlight => self.appearance.highlight,
+                PaintKind::Color => self.appearance.color,
+            };
+            button = button.child(
+                div()
+                    .absolute()
+                    .bottom(px(space::INSET_HAIR))
+                    .w(px(icons::STANDARD_GLYPH))
+                    .h(px(space::INSET_HAIR))
+                    .rounded(px(radius::PILL))
+                    .bg(color),
+            );
+        }
+        let tooltip = if paint.is_some() {
+            t("右键或 ↓ 选色")
+        } else {
+            tool.shortcut
+        };
+        let tip_label = t(tool.label);
+        #[cfg(feature = "shot")]
+        if tool.id == "bold" {
+            crate::script::i18n::record_chrome("toolbar:bold", tip_label);
+        }
+        let button = button.tooltip(Tooltip::with_meta(tip_label, tooltip));
+        let fh = self.focuses[tool_ix].clone().tab_stop(enabled);
+        if !enabled {
+            return button.opacity(crate::shell_style::tabs::DISABLED_OPACITY);
+        }
+        let focused_kb = fh.is_focused(window) && window.last_input_was_keyboard();
+        let editor = self.editor.clone();
+        let right_click = editor.clone();
+        let ed_act = editor.clone();
+        let ed_pop = editor.clone();
+        let ed_esc = editor.clone();
+        let fh_pop = fh.clone();
+        button
+            .key_context("FormatToolbarButton")
+            .track_focus(&fh)
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover))
+            .active(|s| s.bg(p.pressed))
+            .when(focused_kb, |d| {
+                d.bg(p.hover)
+                    .child(crate::shell_style::focus::ring(radius::SM, crate::shell_style::focus::Kind::Button))
+            })
+            .on_action(move |_: &ToolbarActivate, w, cx| {
+                cx.stop_propagation();
+                let _ = ed_act.update(cx, |e, cx| {
+                    if matches!(action, Style) {
+                        e.open_style_menu_from_button(w, cx);
+                    } else {
+                        action.run(e, w, cx);
+                    }
+                });
+            })
+            .on_action(move |_: &ToolbarOpenPopup, w, cx| {
+                cx.stop_propagation();
+                let _ = ed_pop.update(cx, |e, cx| {
+                    if matches!(action, Style) {
+                        e.open_style_menu_from_button(w, cx);
+                    } else if matches!(action, Table) {
+                        if e.toolbar.table_picker.is_none() {
+                            action.run(e, w, cx);
+                        }
+                    } else if let Some(kind) = paint {
+                        e.open_color_picker_from_toolbar(kind, fh_pop.clone(), w, cx);
+                    }
+                });
+            })
+            .on_action(move |_: &ToolbarEscape, w, cx| {
+                cx.stop_propagation();
+                let _ = ed_esc.update(cx, |e, cx| {
+                    e.focus_toolbar_target(w, cx);
+                });
+            })
+            .on_action(cx.listener(|_, _: &ToolbarNext, w, cx| {
+                cx.stop_propagation();
+                w.focus_next(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|_, _: &ToolbarPrev, w, cx| {
+                cx.stop_propagation();
+                w.focus_prev(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(move |bar, _: &ToolbarStepLeft, w, cx| {
+                cx.stop_propagation();
+                if let Some(next) = step_enabled_tool_index(bar.appearance.enabled, tool_ix, false)
+                    && let Some(target) = bar.focuses.get(next)
+                {
+                    w.focus(target, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(move |bar, _: &ToolbarStepRight, w, cx| {
+                cx.stop_propagation();
+                if let Some(next) = step_enabled_tool_index(bar.appearance.enabled, tool_ix, true)
+                    && let Some(target) = bar.focuses.get(next)
+                {
+                    w.focus(target, cx);
+                    cx.notify();
+                }
+            }))
+            .on_action(|_: &ToolbarSwallow, _, cx| cx.stop_propagation())
+            .on_click(move |ev, w, cx| {
+                let _ = editor.update(cx, |e, cx| {
+                    if matches!(action, Style) {
+                        e.toggle_style_menu(ev.position(), w, cx);
+                    } else {
+                        action.run(e, w, cx);
+                    }
+                });
+            })
+            .when_some(paint, |button, kind| {
+                button.on_mouse_down(MouseButton::Right, move |ev, w, cx| {
+                    cx.stop_propagation();
+                    let _ = right_click.update(cx, |e, cx| {
+                        e.toolbar.style_menu = None;
+                        e.open_color_picker(
+                            kind,
+                            Bounds::new(ev.position, size(px(0.0), px(space::S3))),
+                            w,
+                            cx,
+                        );
+                    });
+                })
+            })
+    }
+}
+
+impl ToolbarBounds {
+    #[cfg(feature = "shot")]
+    fn record(&self, id: &'static str, button: Stateful<Div>) -> Stateful<Div> {
+        if !RECORD_TOOLBAR_CONTROLS.get() {
+            return button;
+        }
+        let hits = self.hits.clone();
+        button.relative().child(
+            gpui::canvas(
+                |_, _, _| {},
+                move |bounds, _, _, _| {
+                    hits.borrow_mut().insert(id, bounds);
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+
+    #[cfg(not(feature = "shot"))]
+    fn record(&self, _: &'static str, button: Stateful<Div>) -> Stateful<Div> {
+        button
+    }
+}
+
+#[cfg(feature = "shot")]
+pub(crate) fn try_step(
+    handle: &crate::script::ActiveWindow,
+    cmd: &str,
+    arg: &str,
+    cx: &mut gpui::App,
+) -> Option<Result<String, String>> {
+    match cmd {
+        "toolbar-focus" => Some(
+            handle
+                .0
+                .update(cx, |s, w, cx| -> Result<String, String> {
+                    let ed = s.editor().cloned().ok_or_else(|| "no active note".to_string())?;
+                    ed.update(cx, |e, cx| {
+                        let id = arg.trim();
+                        if e.focus_toolbar_button(id, w, cx) {
+                            Ok(format!("focused={id}"))
+                        } else {
+                            Err(format!("toolbar button {id:?} unavailable"))
+                        }
+                    })
+                })
+                .map_err(|e| e.to_string())
+                .and_then(|r| r),
+        ),
+        "toolbar-focus-state" => Some(
+            handle
+                .0
+                .update(cx, |s, w, cx| -> Result<String, String> {
+                    let ed = s.editor().ok_or_else(|| "no active note".to_string())?;
+                    let e = ed.read(cx);
+                    let tool = e.toolbar.bar.as_ref().and_then(|bar| {
+                        bar.read(cx)
+                            .focuses
+                            .iter()
+                            .enumerate()
+                            .find(|(_, fh)| fh.is_focused(w))
+                            .and_then(|(ix, _)| tool_id_by_index(ix))
+                    });
+                    let style = match &e.toolbar.style_menu {
+                        Some(m) => format!(
+                            "open(sel={},focused={})",
+                            m.selected,
+                            m.focus.is_focused(w)
+                        ),
+                        None => "closed".to_string(),
+                    };
+                    let target = if e.modes.source.as_ref().is_some_and(|src| src.read(cx).focus.is_focused(w)) {
+                        "source"
+                    } else if e.focus.is_focused(w) {
+                        "editor"
+                    } else {
+                        "other"
+                    };
+                    Ok(format!(
+                        "tool={tool:?} style={style} target={target} kb={}",
+                        w.last_input_was_keyboard()
+                    ))
+                })
+                .map_err(|e| e.to_string())
+                .and_then(|r| r),
+        ),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_indices_and_style_menu_step_wrap_cleanly() {
+        assert_eq!(tool_index_by_id("undo"), Some(0));
+        assert_eq!(tool_index_by_id("style"), Some(2));
+        assert_eq!(tool_index_by_id("properties"), Some(TOTAL_TOOLS - 1));
+        assert_eq!(tool_id_by_index(2), Some("style"));
+        assert_eq!(tool_index_by_id("missing"), None);
+
+        // Style menu cycles all 7 heading levels in both directions.
+        assert_eq!(crate::ctxmenu::step_menu_index(&LEVELS, Some(0), true, |_| true), Some(1));
+        assert_eq!(crate::ctxmenu::step_menu_index(&LEVELS, Some(6), true, |_| true), Some(0));
+        assert_eq!(crate::ctxmenu::step_menu_index(&LEVELS, Some(0), false, |_| true), Some(6));
+
+        // Toolbar horizontal stepping skips disabled buttons.
+        let mask = (1u32 << 0) | (1u32 << 3);
+        assert_eq!(step_enabled_tool_index(mask, 0, true), Some(3));
+        assert_eq!(step_enabled_tool_index(mask, 3, true), Some(0));
+        assert_eq!(step_enabled_tool_index(mask, 0, false), Some(3));
+    }
+
+    #[test]
+    fn characterize_style_menu_placement_and_stepping() {
+        let vp = size(px(1000.0), px(800.0));
+        assert_eq!(place_style_menu(point(px(120.0), px(68.0)), vp), (point(px(120.0), px(72.0)), px(112.0)));
+        assert_eq!(place_style_menu(point(px(4.0), px(68.0)), vp), (point(px(4.0), px(72.0)), px(112.0)));
+        assert_eq!(place_style_menu(point(px(940.0), px(740.0)), vp), (point(px(940.0), px(744.0)), px(112.0)));
+
+        // Wrapping Up/Down arrows and Home/End across all 7 paragraph/heading styles.
+        assert_eq!(step_style_menu_selection(0, Some(true), false), 1);
+        assert_eq!(step_style_menu_selection(6, Some(true), false), 0);
+        assert_eq!(step_style_menu_selection(0, Some(false), false), 6);
+        assert_eq!(step_style_menu_selection(3, Some(false), false), 2);
+        assert_eq!(step_style_menu_selection(4, None, false), 0);
+        assert_eq!(step_style_menu_selection(2, None, true), 6);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn characterize_style_menu_window_geometry_keys_and_click_away() {
+        use std::path::PathBuf;
+
+        struct Host(Entity<Editor>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+
+        enable_toolbar_control_recording();
+        let saved_theme = crate::theme::current();
+        crate::theme::set(crate::theme::Theme::Light);
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            crate::editor::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let (host, vcx) = cx.add_window_view(|_, cx| {
+            let ed = crate::editor::state_tests::test_editor(
+                PathBuf::from("Note.md"),
+                "Paragraph text.\n\n## Second\n",
+                cx,
+            );
+            cx.observe(&ed, |_, _, cx| cx.notify()).detach();
+            Host(ed)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(800.0)));
+        let ed = vcx.update(|_, cx| host.read(cx).0.clone());
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
+        vcx.run_until_parked();
+
+        let painted_menu = |vcx: &mut gpui::VisualTestContext, ed: &Entity<Editor>| -> Bounds<Pixels> {
+            vcx.update(|_, cx| {
+                let hits = ed.read(cx).toolbar.bounds.hits.borrow();
+                let top_row = hits["body"];
+                let bot_row = hits["h6"];
+                let left = top_row.left() - px(space::S1);
+                let top = top_row.top() - px(space::S1);
+                let right = top_row.right() + px(space::S1);
+                let bottom = bot_row.bottom() + px(space::S1);
+                Bounds::from_corners(point(left, top), point(right, bottom))
+            })
+        };
+
+        // 1. Room below: sits 4 px below stored origin.
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_style_menu(point(px(120.0), px(68.0)), w, cx)));
+        vcx.run_until_parked();
+        let b_room = painted_menu(vcx, &ed);
+        assert_eq!(b_room.origin, point(px(120.0), px(72.0)));
+        assert!(b_room.size.width >= px(STYLE_MENU_MIN_W));
+        let (menu_w, menu_h) = (b_room.size.width, b_room.size.height);
+
+        // 2. No room below: GPUI snaps bottom edge to 8 px window margin (no flip above).
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_style_menu(point(px(120.0), px(760.0)), w, cx)));
+        vcx.run_until_parked();
+        assert_eq!(painted_menu(vcx, &ed).origin, point(px(120.0), px(800.0) - menu_h - px(layout::POPUP_CLAMP_MARGIN)));
+
+        // 3. Near/past left and right window edges: GPUI snaps inside 8 px margin.
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_style_menu(point(px(-12.0), px(68.0)), w, cx)));
+        vcx.run_until_parked();
+        assert_eq!(painted_menu(vcx, &ed).origin, point(px(layout::POPUP_CLAMP_MARGIN), px(72.0)));
+
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_style_menu(point(px(960.0), px(68.0)), w, cx)));
+        vcx.run_until_parked();
+        assert_eq!(painted_menu(vcx, &ed).origin, point(px(1000.0) - menu_w - px(layout::POPUP_CLAMP_MARGIN), px(72.0)));
+
+        // 4. Long list relative to a short 160 px window: GPUI snaps top edge to 8 px margin.
+        vcx.simulate_resize(size(px(1000.0), px(160.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_style_menu(point(px(120.0), px(68.0)), w, cx)));
+        vcx.run_until_parked();
+        assert_eq!(painted_menu(vcx, &ed).origin, point(px(120.0), px(layout::POPUP_CLAMP_MARGIN)));
+
+        vcx.simulate_resize(size(px(1000.0), px(800.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_style_menu(false, w, cx)));
+        vcx.run_until_parked();
+
+        // 5. Keyboard navigation: open from "style" button, wrap arrows, Home/End, Escape and Tab/Shift-Tab.
+        let style_ix = tool_index_by_id("style").unwrap();
+        let is_style_btn_focused = |vcx: &mut gpui::VisualTestContext, ed: &Entity<Editor>| -> bool {
+            vcx.update(|w, cx| {
+                ed.read(cx)
+                    .toolbar
+                    .bar
+                    .as_ref()
+                    .is_some_and(|bar| bar.read(cx).focuses[style_ix].is_focused(w))
+            })
+        };
+
+        assert!(vcx.update(|w, cx| ed.update(cx, |e, cx| e.focus_toolbar_button("style", w, cx))));
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| ed.read(cx).toolbar.style_menu.as_ref().map(|m| m.selected)), Some(0));
+
+        vcx.simulate_keystrokes("up");
+        assert_eq!(vcx.update(|_, cx| ed.read(cx).toolbar.style_menu.as_ref().map(|m| m.selected)), Some(6));
+        vcx.simulate_keystrokes("down");
+        assert_eq!(vcx.update(|_, cx| ed.read(cx).toolbar.style_menu.as_ref().map(|m| m.selected)), Some(0));
+        vcx.simulate_keystrokes("end");
+        assert_eq!(vcx.update(|_, cx| ed.read(cx).toolbar.style_menu.as_ref().map(|m| m.selected)), Some(6));
+        vcx.simulate_keystrokes("home");
+        assert_eq!(vcx.update(|_, cx| ed.read(cx).toolbar.style_menu.as_ref().map(|m| m.selected)), Some(0));
+
+        // Escape, Tab, and Shift-Tab each close the menu and restore focus to the "style" trigger button.
+        for close_key in ["escape", "tab", "shift-tab"] {
+            if vcx.update(|_, cx| ed.read(cx).toolbar.style_menu.is_none()) {
+                vcx.simulate_keystrokes("down");
+                vcx.run_until_parked();
+            }
+            assert!(vcx.update(|_, cx| ed.read(cx).toolbar.style_menu.is_some()));
+            vcx.simulate_keystrokes(close_key);
+            vcx.run_until_parked();
+            assert!(vcx.update(|_, cx| ed.read(cx).toolbar.style_menu.is_none()), "{close_key} closed");
+            assert!(is_style_btn_focused(vcx, &ed), "{close_key} restored trigger focus");
+        }
+
+        // 6. Trigger-aware click-away: clicking the "style" button while open toggles it closed cleanly;
+        // clicking elsewhere outside closes it via on_mouse_down_out.
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        let style_rect = vcx.update(|_, cx| ed.read(cx).toolbar.bounds.style.get().expect("style button bounds"));
+        vcx.simulate_click(style_rect.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| ed.read(cx).toolbar.style_menu.is_none()));
+
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_style_menu_from_button(w, cx)));
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| ed.read(cx).toolbar.style_menu.is_some()));
+        vcx.simulate_mouse_down(point(px(700.0), px(500.0)), MouseButton::Left, gpui::Modifiers::default());
+        vcx.simulate_mouse_up(point(px(700.0), px(500.0)), MouseButton::Left, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| ed.read(cx).toolbar.style_menu.is_none()));
+
+        crate::theme::set(saved_theme);
+    }
+}

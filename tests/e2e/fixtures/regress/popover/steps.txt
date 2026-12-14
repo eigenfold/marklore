@@ -1,0 +1,241 @@
+# f01: popover — $ opens inline popover, Enter commits non-empty inline formula
+state
+key end
+type $
+math-pop
+type a+b
+key enter
+math-pop
+save @OUT/f01.md
+
+# f02: popover — Ctrl+Z after inline commit restores note in one undo step
+key ctrl-z
+save @OUT/f02.md
+
+# f03: popover — unescaped $ commits non-empty inline formula
+key end
+type $
+math-pop
+type x^2
+type $
+math-pop
+save @OUT/f03.md
+key ctrl-z
+
+# f04: popover — escaped \$ inside inline popover stays literal dollar, unescaped $ commits
+key end
+type $
+type \text{\
+type $
+math-pop
+type 5}
+type $
+math-pop
+save @OUT/f04.md
+key ctrl-z
+
+# f05: popover — Escape cancels newly created inline formula (disappears)
+key down
+key end
+type $
+math-pop
+type z+1
+key escape
+math-pop
+save @OUT/f05.md
+
+# f06: popover — Escape cancels editing existing inline formula (keeps original $y$)
+click-formula 前 
+math-pop
+type +9
+key escape
+math-pop
+save @OUT/f06.md
+
+# f07: popover — committing emptied existing inline formula removes it
+click-formula 左 
+math-pop
+key ctrl-a
+key backspace
+key enter
+math-pop
+save @OUT/f07.md
+key ctrl-z
+
+# f08: popover — $ then $ on empty line upgrades to display block; Enter newline, Ctrl+Enter commits
+click End line.
+key end
+key enter
+state
+type $
+math-pop
+type $
+math-pop
+type E = mc^2
+key enter
+type + p^2
+key ctrl-enter
+math-pop
+save @OUT/f08.md
+
+# f09: popover — Ctrl+Z after display commit restores note in one undo step
+key ctrl-z
+save @OUT/f09.md
+key backspace
+
+# f10: popover — same-line upgrade shape 1: after "前 $y$ 后" at its end
+click Plain line two.
+key down
+key end
+state
+type $
+math-pop
+type $
+math-pop
+type d_1
+key ctrl-enter
+math-pop
+save @OUT/f10.md
+key ctrl-z
+
+# f11: popover — same-line upgrade shape 2: after "前 $y$" at its end
+click Plain line two.
+key down
+key down
+key end
+state
+type $
+math-pop
+type $
+math-pop
+type d_2
+key ctrl-enter
+math-pop
+save @OUT/f11.md
+key ctrl-z
+
+# f12: popover — same-line upgrade shape 3: after "$y$" alone at its end
+click Plain line two.
+key down
+key down
+key down
+key end
+state
+type $
+math-pop
+type $
+math-pop
+type d_3
+key ctrl-enter
+math-pop
+save @OUT/f12.md
+key ctrl-z
+
+# f13: popover — same-line upgrade shape 4: middle of "左 $a$ 中 $b$ 右" between two formulas
+click Plain line two.
+key down
+key down
+key down
+key down
+key home
+key right
+key right
+key right
+key right
+key right
+state
+type $
+math-pop
+type $
+math-pop
+type d_4
+key ctrl-enter
+math-pop
+save @OUT/f13.md
+key ctrl-z
+
+# f14: popover — Escape cancels same-line upgraded display formula (no split left behind)
+click Plain line two.
+key down
+key end
+type $
+type $
+math-pop
+type cancel
+key escape
+math-pop
+save @OUT/f14.md
+
+# f15: popover — committing empty same-line upgraded display formula removes it cleanly
+click Plain line two.
+key down
+key end
+type $
+type $
+math-pop
+key ctrl-enter
+math-pop
+save @OUT/f15.md
+
+# f16: popover — Escape cancels edit of existing display formula (keeps original source)
+click-math 0
+math-pop
+key enter
+type + 1
+key escape
+math-pop
+save @OUT/f16.md
+
+# f17: popover — committing emptied existing display formula removes it
+click-math 0
+math-pop
+key ctrl-a
+key backspace
+key ctrl-enter
+math-pop
+save @OUT/f17.md
+key ctrl-z
+
+# f18: display-popover — $ and inline formulas edit in place (no popover)
+settings-set formula_edit display-popover
+click Plain line two.
+key end
+type  
+type $
+math-pop
+type p+q
+type $
+math-pop
+click-formula 前 
+math-pop
+type +1
+key escape
+save @OUT/f18.md
+
+# f19: display-popover — display formula still uses popover
+click-math 0
+math-pop
+key enter
+type = \frac{1}{3}
+key ctrl-enter
+math-pop
+save @OUT/f19.md
+key ctrl-z
+
+# f20: inline — no popover at all; inline and display formulas edit in place as source
+settings-set formula_edit inline
+click Plain line one.
+key end
+type  
+type $
+math-pop
+type u+v
+type $
+math-pop
+click-math 0
+math-pop
+math-state
+type  + 1
+key escape
+save @OUT/f20.md
+settings-set formula_edit popover

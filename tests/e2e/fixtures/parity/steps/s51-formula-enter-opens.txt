@@ -1,0 +1,6 @@
+caret-at ，则导数为
+key backspace
+key enter
+type +1
+key end
+save @OUT/s51-formula-enter-opens.md

@@ -1,0 +1,8 @@
+refresh off
+frames 5
+scroll -2000
+frames 40
+scroll -4000
+frames 40
+scroll 3000
+frames 40

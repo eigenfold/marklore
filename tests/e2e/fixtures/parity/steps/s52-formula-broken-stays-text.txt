@@ -1,0 +1,6 @@
+caret-after 打字：设
+key right
+key right
+key delete
+key end
+save @OUT/s52-formula-broken-stays-text.md

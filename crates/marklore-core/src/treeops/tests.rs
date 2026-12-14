@@ -1,0 +1,4887 @@
+#[cfg(test)]
+mod suite {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    use crate::backlinks::same_path as same_path_ci;
+    use crate::{backups, library};
+    use super::super::{fs_io::*, index_text::*, link_rewrite::*, move_undo::*, naming::*, rename::*, unify_repair::*};
+
+    fn test_plan_rename(
+        root: &Path,
+        folder: &Path,
+        old_name: &str,
+        typed: &str,
+        drafts: &HashMap<String, String>,
+    ) -> Result<RenamePlan, String> {
+        let scope = LinkScope { roots: &[root.to_owned()], excluded: &[] };
+        plan_library_rename(root, folder, old_name, typed, drafts, scope)
+    }
+
+    fn test_exec_rename(
+        root: &Path,
+        plan: &RenamePlan,
+        update_links: bool,
+        drafts: &HashMap<String, String>,
+        backups: &Path,
+    ) -> Result<OpOutcome, String> {
+        let scope = LinkScope { roots: &[root.to_owned()], excluded: &[] };
+        match execute_library_rename(root, scope, plan, update_links, drafts, backups, None)? {
+            CommitRenameOutcome::Committed(out) => Ok(out),
+            CommitRenameOutcome::LinksChanged(_) => {
+                Err("引用链接已变化，请重新确认".to_string())
+            }
+        }
+    }
+
+    fn test_undo(
+        batch: &UndoBatch,
+        drafts: &HashMap<String, String>,
+        backups: &Path,
+    ) -> Result<(OpOutcome, Vec<String>), String> {
+        undo_last_move_recoverable(&mut batch.clone(), drafts, backups)
+    }
+
+    /// Moves `path` to `held`, then has `create` write its replacement. A
+    /// file removed instead may give its number to the replacement (ext4
+    /// reuses a freed inode at once) within one timestamp tick, so a
+    /// replacement of the same bytes would keep the old identity.
+    fn replace_keeping_old(path: &Path, held: &Path, create: impl FnOnce(&Path)) {
+        fs::rename(path, held).unwrap();
+        create(path);
+    }
+
+    #[test]
+    fn check_name_matches_electron_rules() {
+        assert!(check_name("My Note.md").is_ok());
+        assert!(check_name("笔记 1.md").is_ok());
+        assert!(check_name("").is_err());
+        assert!(check_name(" lead").is_err());
+        assert!(check_name("trail ").is_err());
+        assert!(check_name("trail.").is_err());
+        assert!(check_name(".hidden").is_err());
+        assert!(check_name("a/b").is_err());
+        assert!(check_name("a\\b").is_err());
+        assert!(check_name("a:b").is_err());
+        assert!(check_name("a*b").is_err());
+        assert!(check_name("a?b").is_err());
+        assert!(check_name("a\"b").is_err());
+        assert!(check_name("a<b").is_err());
+        assert!(check_name("a>b").is_err());
+        assert!(check_name("a|b").is_err());
+        assert!(check_name("a\x01b").is_err());
+        assert!(check_name("CON").is_err());
+        assert!(check_name("con.md").is_err());
+        assert!(check_name("LPT1.txt").is_err());
+        assert!(check_name("com9").is_err());
+        assert!(check_name(&"a".repeat(201)).is_err());
+        assert!(check_name(&"a".repeat(200)).is_ok());
+    }
+
+    #[test]
+    fn safe_base_and_note_names_match_electron() {
+        assert_eq!(safe_base("a/b:c*d?e\"f<g>h|i\\j", 120), "a／b：c＊d？e＂f＜g＞h｜i＼j");
+        assert_eq!(safe_base("...hidden.", 120), "．．．hidden");
+        assert_eq!(safe_base("CON", 120), "CON_");
+        assert_eq!(safe_base("con.txt", 120), "con_.txt");
+        assert_eq!(safe_base("  a   b  ", 120), "a b");
+        assert_eq!(numbered_name("Note.md", 2), "Note (2).md");
+        assert_eq!(heading_text("Hello ##"), "Hello \\#\\#");
+        assert_eq!(heading_text("Hello##"), "Hello##");
+        assert_eq!(heading_anchor("Hello <b>World</b>"), "hello-world");
+
+        let lh = leading_heading("---\ntitle: Old\n---\n\n# My **Note**\nBody").unwrap();
+        assert_eq!(lh.raw, "My **Note**");
+        assert_eq!(lh.title, "My Note");
+        assert_eq!(lh.line, 4);
+
+        let updated = set_note_name("---\ntitle: Old\n---\n\n# Old\nBody", Some("New Title"), Some("New Title"), false).unwrap();
+        assert!(updated.contains("title: New Title"));
+        assert!(updated.contains("# New Title"));
+    }
+
+    #[test]
+    fn plain_title_reads_headings_as_electron_plain_title() {
+        for (raw, want) in [
+            (r"==Area== \(x^2\)", "Area x^2"),
+            ("Area $x^2$", "Area x^2"),
+            ("![Plot](plot.png) Area $x^2$", "Area x^2"),
+            ("**Area** $x^2$ and `a*b`", "Area x^2 and a*b"),
+            ("See [the *Area*](area.md)", "See the Area"),
+            ("Tom &amp; Jerry &copy; \\*", "Tom & Jerry © *"),
+            ("***Bold _and_ nested*** ~~gone~~", "Bold and nested gone"),
+            ("A <b>bold</b> <!--x--> tag", "A bold tag"),
+            ("$$y^2$$ and \\( z \\)", "y^2 and z"),
+            ("", ""),
+        ] {
+            assert_eq!(plain_title(raw), want, "{raw}");
+        }
+        assert_eq!(leading_heading("# ==Area== \\(x^2\\)\n").unwrap().title, "Area x^2");
+    }
+
+    #[test]
+    fn rewrite_links_matches_electron_behaviors() {
+        let note = concat!(
+            "[a](sub/Target%20Note.md#sec)\n",
+            "![img](<./sub/Target Note.md>)\n",
+            "`[code](sub/Target%20Note.md)`\n",
+            "<!-- [c](sub/Target%20Note.md) -->\n",
+            "```md\n[fence](sub/Target%20Note.md)\n```\n",
+            "[ref]: sub/Target%20Note.md\n",
+            "<a href=\"sub/Target%20Note.md\">html</a>\n",
+        );
+        let moves = vec![(
+            "C:\\lib\\sub\\Target Note.md".to_string(),
+            "C:\\lib\\other\\Renamed Note.md".to_string(),
+        )];
+        let anchors = vec![AnchorMove {
+            file: "C:\\lib\\other\\Renamed Note.md".to_string(),
+            from: "sec".to_string(),
+            to: "new-sec".to_string(),
+        }];
+        let res = rewrite_links(
+            note,
+            "C:\\lib\\Index.md",
+            "C:\\lib\\Index.md",
+            &moves,
+            &anchors,
+        );
+        assert_eq!(res.count, 4);
+        assert!(res.text.contains("[a](other/Renamed%20Note.md#new-sec)"));
+        assert!(res.text.contains("![img](<./other/Renamed Note.md>)"));
+        assert!(res.text.contains("`[code](sub/Target%20Note.md)`"));
+        assert!(res.text.contains("<!-- [c](sub/Target%20Note.md) -->"));
+        assert!(res.text.contains("```md\n[fence](sub/Target%20Note.md)\n```"));
+        assert!(res.text.contains("[ref]: other/Renamed%20Note.md"));
+        assert!(res.text.contains("<a href=\"other/Renamed%20Note.md\">html</a>"));
+    }
+
+    #[test]
+    fn overlapping_link_edits_leave_the_note() {
+        // The angle destination of `[x]` holds an `<a href>` that resolves to the same note.
+        let note = "[repair](lost.md) and [x](<a href=\"prefix/../lost.md#frag\">)\n";
+        let moves = vec![("C:\\lib\\lost.md".to_string(), "C:\\lib\\sub\\lost.md".to_string())];
+        let res = rewrite_links(note, "C:\\lib\\hub.md", "C:\\lib\\hub.md", &moves, &[]);
+        assert_eq!(res, RewriteResult { text: note.to_string(), count: 0 });
+        assert_eq!(splice_byte_edits("abcdef", vec![(1, 4, "X".into()), (3, 5, "Y".into())]), None);
+        assert_eq!(splice_byte_edits("abcdef", vec![(1, 3, "X".into()), (3, 5, "Y".into())]).as_deref(), Some("aXYf"));
+    }
+
+    #[test]
+    fn folder_index_ops_match_electron() {
+        let idx = "# Folder\n\n- [Alpha](Alpha.md)\n  - [Child](Child.md)\n- [Beta](Beta.md)\n";
+        let sub = subtree_of(idx, "Alpha.md");
+        assert_eq!(sub.len(), 2);
+        assert_eq!(sub[0].name, "Alpha.md");
+        assert_eq!(sub[0].parent, None);
+        assert_eq!(sub[1].name, "Child.md");
+        assert_eq!(sub[1].parent.as_deref(), Some("Alpha.md"));
+
+        let ins = insert_entry(idx, "Sub2.md", false, None, Some("Alpha.md")).unwrap();
+        assert!(ins.contains("  - [Sub2](Sub2.md)"));
+
+        let rem = remove_entry(idx, "Alpha.md", false).unwrap();
+        assert!(!rem.contains("Alpha.md"));
+        assert!(rem.contains("- [Child](Child.md)"));
+
+        let ren = rename_in_index(idx, "Alpha.md", "Gamma.md", Some("Gamma Title")).unwrap();
+        assert!(ren.contains("- [Gamma Title](Gamma.md)"));
+    }
+
+    #[test]
+    fn tree_index_moves_match_electron() {
+        use DropPlace::{After, Before, Into};
+        let index = "# Section\n\n<!-- Order -->\n\n- [Intro](Intro.md)\n  - [Detail](Detail%20one.md)\n    - [Deeper](深入.md)\n- [Topics](Topics/_目录.md)\n- [Last](Last.md)\n";
+        let drop = |text, name, target: &str, place| {
+            edit_index_text(text, name, &IndexEdit::Drop { target: target.into(), place }, |n| n == "Topics")
+        };
+        assert_eq!(drop(index, "Intro.md", "Last.md", After).unwrap(),
+            "# Section\n\n<!-- Order -->\n\n- [Topics](Topics/_目录.md)\n- [Last](Last.md)\n- [Intro](Intro.md)\n  - [Detail](Detail%20one.md)\n    - [Deeper](深入.md)\n");
+        assert!(drop(index, "深入.md", "Intro.md", Before).unwrap().contains(
+            "- [Deeper](深入.md)\n- [Intro](Intro.md)\n  - [Detail](Detail%20one.md)\n"));
+        assert!(drop(index, "Last.md", "Intro.md", Into).unwrap().contains(
+            "    - [Deeper](深入.md)\n  - [Last](Last.md)\n"));
+        assert_eq!(drop(index, "Intro.md", "深入.md", Into), None);
+        assert_eq!(drop(index, "Intro.md", "Intro.md", After), None);
+        assert_eq!(drop(index, "Intro.md", "Topics", Before), None);
+        assert_eq!(drop(index, "Topics", "Intro.md", Into), None);
+        assert_eq!(drop(index, "Intro.md", "Nope.md", Before), None);
+        assert_eq!(drop("\u{feff}1. [a](a.md)\r\n2. [b](b.md)\r\n", "New page (2).md", "a.md", After),
+            Some("\u{feff}1. [a](a.md)\r\n2. [New page (2)](New%20page%20%282%29.md)\r\n2. [b](b.md)\r\n".into()));
+        assert_eq!(drop("1. [a](a.md)\n2. [b](b.md)\n", "b.md", "a.md", Into),
+            Some("1. [a](a.md)\n   2. [b](b.md)\n".into()));
+    }
+
+    #[test]
+    fn tree_keyboard_edits_match_electron() {
+        let index = "- [a](a.md)\n  - [a1](a1.md)\n- [b](b.md)\n  - [b1](b1.md)\n- [c](c.md)\n";
+        let edit = |name, op| edit_index_text(index, name, &op, |_| false);
+        assert_eq!(edit("b.md", IndexEdit::Indent).unwrap(),
+            "- [a](a.md)\n  - [a1](a1.md)\n  - [b](b.md)\n    - [b1](b1.md)\n- [c](c.md)\n");
+        assert_eq!(edit("a1.md", IndexEdit::Outdent).unwrap(),
+            "- [a](a.md)\n- [a1](a1.md)\n- [b](b.md)\n  - [b1](b1.md)\n- [c](c.md)\n");
+        assert_eq!(edit("b.md", IndexEdit::Shift { up: true }).unwrap(),
+            "- [b](b.md)\n  - [b1](b1.md)\n- [a](a.md)\n  - [a1](a1.md)\n- [c](c.md)\n");
+        assert_eq!(edit("a.md", IndexEdit::Indent), None);
+        assert_eq!(edit("a1.md", IndexEdit::Indent), None);
+        assert_eq!(edit("c.md", IndexEdit::Outdent), None);
+        assert_eq!(edit("c.md", IndexEdit::Shift { up: false }), None);
+        let folders = "- [Sub](Sub/)\n- [n](n.md)\n- [Box](Box)\n- [m](m.md)\n";
+        for name in ["n.md", "Box", "m.md"] {
+            assert_eq!(edit_index_text(folders, name, &IndexEdit::Indent, |n| n == "Box"), None);
+        }
+    }
+
+    #[test]
+    fn tree_index_edit_returns_the_written_text_for_reload() {
+        let dir = temp_dir("tree-index-reload-text");
+        let index = dir.join("SUMMARY.md");
+        let before = "\u{feff}- [a](a.md)\r\n- [b](b.md)\r\n";
+        let after = "\u{feff}- [a](a.md)\r\n  - [b](b.md)\r\n";
+        fs::write(&index, before).unwrap();
+        fs::write(dir.join("b.md"), "# b\n").unwrap();
+        let (path, text) = edit_tree_index(
+            &dir, &dir, "b.md", &IndexEdit::Indent, &HashMap::new(), &dir.join("backups"),
+        ).unwrap().unwrap();
+        assert_eq!(path, index);
+        assert_eq!(fs::read_to_string(&index).unwrap(), after);
+        fs::remove_file(index).unwrap();
+        let (returned_before, returned_after) = text.unwrap();
+        assert_eq!(returned_before, before);
+        assert_eq!(returned_after, after);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn copy_note_link_matches_electron() {
+        let (md, label) = copy_note_link(Path::new("C:\\Notes\\My (Note).md"));
+        assert_eq!(label, "My (Note)");
+        assert_eq!(md, "[My (Note)](file:///C:/Notes/My%20%28Note%29.md)");
+    }
+
+    #[test]
+    fn create_entry_with_template_matches_electron() {
+        let dir = std::env::temp_dir().join(format!("marklore-treeops-tpl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let backups = dir.join("_backups");
+        let drafts = HashMap::new();
+        let now = crate::ctxanchor::LocalTimestamp {
+            year: 2026,
+            month: 3,
+            day: 14,
+            hour: 9,
+            minute: 5,
+        };
+
+        let (plain_path, _) =
+            create_entry_with_template(&dir, &dir, "Plain", false, None, &drafts, &backups, None)
+                .unwrap();
+        assert_eq!(fs::read_to_string(&plain_path).unwrap(), "# Plain\n");
+
+        let (templated_path, _) = create_entry_with_template(
+            &dir,
+            &dir,
+            "Ideas #1",
+            false,
+            None,
+            &drafts,
+            &backups,
+            Some(("title: {title}\ntags: []", now)),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&templated_path).unwrap(),
+            "---\ntitle: \"Ideas #1\"\ntags: []\n---\n# Ideas #1\n"
+        );
+
+        let (folder_path, _) = create_entry_with_template(
+            &dir,
+            &dir,
+            "Drafts",
+            true,
+            None,
+            &drafts,
+            &backups,
+            Some(("title: {title}\ntags: []", now)),
+        )
+        .unwrap();
+        assert!(folder_path.is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_tree(root: &Path, files: &[(&str, &str)]) {
+        for (rel, content) in files {
+            let full = root.join(rel);
+            if rel.ends_with('/') {
+                fs::create_dir_all(&full).unwrap();
+            } else {
+                if let Some(p) = full.parent() {
+                    fs::create_dir_all(p).unwrap();
+                }
+                fs::write(&full, content).unwrap();
+            }
+        }
+    }
+
+    /// The rename seams most tests use; the others do nothing.
+    fn hooks<A: FnMut(), B: FnMut(), W: FnMut(usize, &Path)>(
+        after_validate: A,
+        after_backups: B,
+        before_write: W,
+    ) -> RenameHooks<A, fn(&Path), fn(&Path), B, W> {
+        RenameHooks { after_validate, index_found: |_| {}, after_read: |_| {}, after_backups, before_write }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("marklore-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unify_plan_matches_electron_vectors() {
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], bool, Option<&'a str>, &'a [(&'a str, &'a str, Option<&'a str>, Option<&'a str>, Option<(&'a str, &'a str)>, Option<(&'a str, &'a str)>)]);
+        let cases: &[Case] = &[
+            (
+                "heading differs from the file name",
+                &[("第一章_集合与映射.md", "# 第一章：集合与映射\n")],
+                false,
+                None,
+                &[("第一章_集合与映射.md", "第一章：集合与映射", Some("第一章：集合与映射.md"), None, None, None)],
+            ),
+            (
+                "named after its heading already",
+                &[("第二章 极限.md", "# 第二章 极限\n")],
+                false,
+                None,
+                &[],
+            ),
+            (
+                "letter case only is no change",
+                &[("plan.md", "# Plan\n")],
+                false,
+                None,
+                &[],
+            ),
+            (
+                "no heading, no index: the file name",
+                &[("无标题.md", "只有正文\n")],
+                false,
+                None,
+                &[("无标题.md", "无标题", None, Some("无标题"), None, None)],
+            ),
+            (
+                "no heading, index entry text",
+                &[("_目录.md", "- [第一节 \\[草稿\\]](a.md)\n"), ("a.md", "正文\n")],
+                false,
+                None,
+                &[("a.md", "第一节 [草稿]", Some("第一节 [草稿].md"), Some("第一节 [草稿]"), None, None)],
+            ),
+            (
+                "entry text and front title follow the heading",
+                &[("_目录.md", "- [旧的条目](n.md)\n"), ("n.md", "---\ntitle: 旧的标题\n---\n# 新名\n")],
+                false,
+                None,
+                &[("n.md", "新名", Some("新名.md"), None, Some(("旧的条目", "新名")), Some(("旧的标题", "新名")))],
+            ),
+            (
+                "two notes with one name",
+                &[("a.md", "# Same\n"), ("b.md", "# Same\n")],
+                false,
+                None,
+                &[
+                    ("a.md", "Same", Some("Same.md"), None, None, None),
+                    ("b.md", "Same", Some("Same (2).md"), None, None, None),
+                ],
+            ),
+            (
+                "numbered form is kept",
+                &[("Same.md", "# Same\n"), ("Same (2).md", "# Same\n")],
+                false,
+                None,
+                &[],
+            ),
+            (
+                "forbidden characters in the heading",
+                &[("x.md", "# A: B / C?\n")],
+                false,
+                None,
+                &[("x.md", "A: B / C?", Some("A： B ／ C？.md"), None, None, None)],
+            ),
+            (
+                "index, hidden and other files are left out",
+                &[
+                    ("SUMMARY.md", "# Summary\n"),
+                    (".hidden.md", "# Hidden\n"),
+                    ("notes.txt", "# Text\n"),
+                    ("pic.png", ""),
+                    ("k.markdown", "# Kept\n"),
+                ],
+                false,
+                None,
+                &[("k.markdown", "Kept", Some("Kept.markdown"), None, None, None)],
+            ),
+            (
+                "only one note",
+                &[("a.md", "# A1\n"), ("b.md", "# B1\n")],
+                false,
+                Some("B.MD"),
+                &[("b.md", "B1", Some("B1.md"), None, None, None)],
+            ),
+            (
+                "subfolders with deep",
+                &[("a.md", "# A1\n"), ("sub/", ""), ("sub/b.md", "# B1\n")],
+                true,
+                None,
+                &[
+                    ("a.md", "A1", Some("A1.md"), None, None, None),
+                    ("sub/b.md", "B1", Some("B1.md"), None, None, None),
+                ],
+            ),
+            (
+                "subfolders without deep",
+                &[("a.md", "# A1\n"), ("sub/", ""), ("sub/b.md", "# B1\n")],
+                false,
+                None,
+                &[("a.md", "A1", Some("A1.md"), None, None, None)],
+            ),
+            (
+                "numbers in names sort by value",
+                &[("10.md", "# Same\n"), ("9.md", "# Same\n")],
+                false,
+                None,
+                &[
+                    ("9.md", "Same", Some("Same.md"), None, None, None),
+                    ("10.md", "Same", Some("Same (2).md"), None, None, None),
+                ],
+            ),
+            (
+                "windows line endings and bom",
+                &[("x.md", "\u{feff}# Title\r\n\r\nBody\r\n")],
+                false,
+                None,
+                &[("x.md", "Title", Some("Title.md"), None, None, None)],
+            ),
+        ];
+
+        for (ix, (name, files, deep, only, expected)) in cases.iter().enumerate() {
+            let dir = temp_dir(&format!("unify-vec-{ix}"));
+            let kb = dir.join("kb");
+            fs::create_dir_all(&kb).unwrap();
+            write_tree(&kb, files);
+            let plan = plan_unify(&kb, &kb, *deep, *only, &HashMap::new()).unwrap();
+            let got: Vec<_> = plan
+                .notes
+                .iter()
+                .map(|n| {
+                    let rel = n.path.strip_prefix(&kb).unwrap().to_string_lossy().replace('\\', "/");
+                    (
+                        rel,
+                        n.title.clone(),
+                        n.to.clone(),
+                        n.heading.clone(),
+                        n.entry.as_ref().map(|e| (e.from.clone(), e.to.clone())),
+                        n.front.as_ref().map(|f| (f.from.clone(), f.to.clone())),
+                    )
+                })
+                .collect();
+            let exp: Vec<_> = expected
+                .iter()
+                .map(|(note, title, to, heading, entry, front)| {
+                    (
+                        (*note).to_string(),
+                        (*title).to_string(),
+                        to.map(str::to_string),
+                        heading.map(str::to_string),
+                        entry.map(|(f, t)| (f.to_string(), t.to_string())),
+                        front.map(|(f, t)| (f.to_string(), t.to_string())),
+                    )
+                })
+                .collect();
+            assert_eq!(got, exp, "case failed: {name}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn unify_names_batch_links_and_undo_match_electron() {
+        let dir = temp_dir("unify-batch");
+        let kb = dir.join("kb");
+        let backups = dir.join("backups");
+        let files = [
+            ("_目录.md", "# 课程笔记\r\n\r\n- [第一章：集合与映射](第一章_集合与映射.md)\r\n  - [1.1 集合 （定义）](1.1%20集合%20（定义）.md)\r\n  - [映射](1.2%20映射.md)\r\n- [第二章 极限](第二章%20极限.md)\r\n- [习题](习题/_目录.md)\r\n"),
+            ("第一章_集合与映射.md", "# 第一章：集合与映射\n\n见 [映射](1.2%20映射.md#12-映射) 和 [定义](<1.1 集合 （定义）.md#集合>)\n"),
+            ("1.1 集合 （定义）.md", "---\ntitle: 1.1 集合 （定义）\n---\n\n# 1.1 集合 （定义）\n\n回到 [第一章](第一章_集合与映射.md)\n"),
+            ("1.2 映射.md", "---\ntitle: 1.2 映射\n---\n# 1.2 映射\n\n[本页顶部](#12-映射)\n\n## 定义\n"),
+            ("第二章 极限.md", "# 第二章 极限\n\n[第一章](第一章_集合与映射.md#第一章集合与映射) [映射](1.2%20映射.md \"映射\")\n"),
+            ("习题/_目录.md", "- [习题一](习题一.md)\n"),
+            ("习题/习题一.md", "[映射](../1.2%20映射.md#12-映射) [定义](../1.2%20映射.md#定义) [ch2](../%E7%AC%AC%E4%BA%8C%E7%AB%A0%20%E6%9E%81%E9%99%90.md)\n"),
+            ("无标题.md", "只有正文\n"),
+        ];
+        write_tree(&kb, &files);
+
+        let drafts = HashMap::new();
+        let plan = plan_unify(&kb, &kb, true, None, &drafts).unwrap();
+        let mut names: Vec<_> = plan.notes.iter().map(|n| n.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["1.2 映射.md", "习题一.md", "无标题.md", "第一章_集合与映射.md"]);
+
+        let shown_key = unify_key(&plan.notes);
+        let (outcome, changed) =
+            execute_unify_with_undo(&kb, &kb, true, None, Some(&shown_key), &drafts, &backups, None).unwrap();
+        assert_eq!(changed, 4);
+        assert!(outcome.failed.is_empty());
+
+        let idx = fs::read_to_string(kb.join("_目录.md")).unwrap();
+        assert!(idx.contains("- [第一章：集合与映射](第一章：集合与映射.md)\r\n  - [1.1 集合 （定义）](1.1%20集合%20（定义）.md)\r\n  - [1.2 映射](1.2%20映射.md)"));
+        assert_eq!(fs::read_to_string(kb.join("无标题.md")).unwrap(), "# 无标题\n\n只有正文\n");
+        assert!(fs::read_to_string(kb.join("习题/习题一.md")).unwrap().starts_with("# 习题一\n\n[映射]"));
+        assert!(fs::read_to_string(kb.join("第二章 极限.md")).unwrap().contains("(第一章：集合与映射.md#第一章集合与映射)"));
+        assert!(fs::read_to_string(kb.join("1.1 集合 （定义）.md")).unwrap().contains("[第一章](第一章：集合与映射.md)"));
+
+        // Run again: nothing left to unify.
+        let second = plan_unify(&kb, &kb, true, None, &drafts).unwrap();
+        assert!(second.notes.is_empty());
+
+        // Drafts are skipped and named.
+        let mut draft_map = HashMap::new();
+        draft_map.insert(path_key(&kb.join("无标题.md").to_string_lossy()), "draft".into());
+        let skipped = plan_unify(&kb, &kb, false, None, &draft_map).unwrap();
+        assert_eq!(skipped.skipped.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["无标题.md"]);
+
+        // Undo in one step restores all original bytes.
+        let batch = outcome.undo.unwrap();
+        assert_eq!(batch.detail(), "统一了“kb”中的名字");
+        assert_eq!(UndoBatch::parse(&batch.serialize()), Some(batch.clone()));
+        let (_, skipped_undo) = test_undo(&batch, &drafts, &backups).unwrap();
+        assert!(skipped_undo.is_empty());
+        for (rel, orig) in &files {
+            assert_eq!(fs::read_to_string(kb.join(rel)).unwrap(), *orig, "after undo: {rel}");
+        }
+
+        // Expect mismatch error when folder changed after plan.
+        let p0 = plan_unify(&kb, &kb, false, None, &drafts).unwrap();
+        let k0 = unify_key(&p0.notes);
+        fs::write(kb.join("第二章 极限.md"), "# 第二章：极限\n").unwrap();
+        let err = execute_unify_with_undo(&kb, &kb, false, None, Some(&k0), &drafts, &backups, None).unwrap_err();
+        assert_eq!(err, "文件夹在检查后有变化，请重新统一名字");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checkable_and_remove_entries_match_electron_vectors() {
+        let text = "- [a](a.md)\n- [Sub](Sub/)\n- [Box](Box)\n- [pic](pic.png)\n- [deep](deep/x.md)\n- [up](../up.md)\n- [web](https://example.com/a.md)\n- [again](A.md)\n- [deep pic](deep/p.png)\n- [index](T/_目录.md)\n";
+        let got = checkable_entries(text, "C:/kb/notes/_目录.md");
+        let summary: Vec<_> = got
+            .iter()
+            .map(|e| (e.line + 1, e.name.as_deref(), e.target.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (1, Some("a.md"), "C:/kb/notes/a.md"),
+                (2, Some("Sub"), "C:/kb/notes/Sub"),
+                (3, Some("Box"), "C:/kb/notes/Box"),
+                (5, None, "C:/kb/notes/deep/x.md"),
+                (6, None, "C:/kb/up.md"),
+                (10, Some("T"), "C:/kb/notes/T/_目录.md"),
+            ]
+        );
+
+        let enc = checkable_entries(
+            "- [a](<My page.md>)\n- [b](My%20page.md)\n- [c](%E8%AE%A1%E5%88%92.md#x)\n",
+            "C:/kb/_目录.md",
+        );
+        let enc_sum: Vec<_> = enc
+            .iter()
+            .map(|e| (e.line + 1, e.name.as_deref(), e.target.as_str()))
+            .collect();
+        assert_eq!(
+            enc_sum,
+            vec![
+                (1, Some("My page.md"), "C:/kb/My page.md"),
+                (3, Some("计划.md"), "C:/kb/计划.md"),
+            ]
+        );
+
+        assert_eq!(
+            remove_entries_to("- [a](a.md)\n  - [b](b.md)\n- [c](c.md)\n", "C:/kb/_目录.md", "c:\\KB\\a.md").as_deref(),
+            Some("- [b](b.md)\n- [c](c.md)\n")
+        );
+        assert_eq!(
+            remove_entries_to("- [a](a.md)\n- [x](x.md)\n- [a again](./A.md)\n", "C:/kb/_目录.md", "C:/kb/a.md").as_deref(),
+            Some("- [x](x.md)\n")
+        );
+        assert_eq!(
+            remove_entries_to("- [a](a.md)\n- [d](deep/d.md)\n", "C:/kb/_目录.md", "C:/kb/deep/d.md").as_deref(),
+            Some("- [a](a.md)\n")
+        );
+        assert_eq!(
+            remove_entries_to("- [a](a.md)\n", "C:/kb/_目录.md", "C:/kb/z.md"),
+            None
+        );
+    }
+
+    #[test]
+    fn unify_retitles_only_the_first_entry_and_preserves_utf16le() {
+        let dir = temp_dir("unify-retitle-utf16");
+        let kb = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir(&kb).unwrap();
+        let utf16 = |text: &str| {
+            [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect::<Vec<_>>()
+        };
+        let note = kb.join("Élan.md");
+        let index = kb.join("_目录.md");
+        let note_before = utf16("---\r\ntitle: Old\r\n---\r\n\r\n# Élan\r\n\r\nBody  \r\n");
+        let index_before = utf16("- [Old](Élan.md)\r\n- [Duplicate](Élan.md#heading)\r\n");
+        fs::write(&note, &note_before).unwrap();
+        fs::write(&index, &index_before).unwrap();
+
+        let (outcome, changed) =
+            execute_unify_with_undo(&kb, &kb, true, Some("élan.md"), None, &HashMap::new(), &backups, None).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(fs::read(&note).unwrap(), utf16("---\r\ntitle: Élan\r\n---\r\n\r\n# Élan\r\n\r\nBody  \r\n"));
+        assert_eq!(fs::read(&index).unwrap(), utf16("- [Élan](Élan.md)\r\n- [Duplicate](Élan.md#heading)\r\n"));
+        test_undo(&outcome.undo.unwrap(), &HashMap::new(), &backups).unwrap();
+        assert_eq!(fs::read(&note).unwrap(), note_before);
+        assert_eq!(fs::read(&index).unwrap(), index_before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlisted_notes_and_index_repair_match_electron() {
+        let dir = temp_dir("index-repair");
+        let kb = dir.join("kb");
+        let backups = dir.join("backups");
+        write_tree(
+            &kb,
+            &[
+                ("_目录.md", "- [存在](exist.md)\n- [缺失](missing.md)\n  - [子页](sub.md)\n- [同名](other.md)\n"),
+                ("exist.md", "# 存在\n"),
+                ("sub.md", "# 子页\n"),
+                ("unlisted.md", "# 未列入\n"),
+                ("sub/other.md", "# 同名\n"),
+            ],
+        );
+        let idx_path = kb.join("_目录.md");
+        let idx_text = fs::read_to_string(&idx_path).unwrap();
+
+        let unlisted = unlisted_notes(&kb, &idx_text);
+        assert_eq!(unlisted, vec![kb.join("unlisted.md")]);
+
+        let missing = missing_index_entries(&kb, &idx_path, &idx_text);
+        assert_eq!(missing.len(), 2);
+        assert_eq!(missing[0].name, "missing.md");
+        assert_eq!(missing[1].name, "other.md");
+
+        let cands_missing = index_repair_candidates(&kb, &idx_path, &idx_text, &missing[0].target);
+        assert_eq!(cands_missing.len(), 1);
+        assert_eq!(cands_missing[0].name, "unlisted.md");
+        assert_eq!(cands_missing[0].reason, IndexRepairReason::Unlisted);
+
+        let cands_other = index_repair_candidates(&kb, &idx_path, &idx_text, &missing[1].target);
+        assert_eq!(cands_other[0].rel, "sub/other.md");
+        assert_eq!(cands_other[0].reason, IndexRepairReason::SameName);
+
+        // Relocate missing.md to unlisted.md (in same folder).
+        let (out, msg) = apply_index_repair(
+            std::slice::from_ref(&kb),
+            &idx_path,
+            &missing[0].href,
+            &IndexRepairAction::Relocate(kb.join("unlisted.md")),
+            &HashMap::new(),
+            &backups,
+            None,
+        )
+        .unwrap();
+        assert_eq!(msg, "链接已改为指向“unlisted.md”");
+        let after_reloc = fs::read_to_string(&idx_path).unwrap();
+        assert!(after_reloc.contains("- [缺失](unlisted.md)"));
+
+        // Undo restores original index.
+        let batch = out.undo.unwrap();
+        assert_eq!(batch.detail(), "修复了“_目录.md”中指向“missing.md”的链接");
+        test_undo(&batch, &HashMap::new(), &backups).unwrap();
+        assert_eq!(fs::read_to_string(&idx_path).unwrap(), idx_text);
+
+        // Remove missing.md promotes sub.md up a level.
+        let (_, msg_rm) = apply_index_repair(
+            std::slice::from_ref(&kb),
+            &idx_path,
+            &missing[0].href,
+            &IndexRepairAction::Remove,
+            &HashMap::new(),
+            &backups,
+            None,
+        )
+        .unwrap();
+        assert_eq!(msg_rm, "已移除指向“missing.md”的链接");
+        assert_eq!(
+            fs::read_to_string(&idx_path).unwrap(),
+            "- [存在](exist.md)\n- [子页](sub.md)\n- [同名](other.md)\n"
+        );
+
+        // Create missing note.
+        let (created, msg_cr) = apply_index_repair(
+            std::slice::from_ref(&kb),
+            &idx_path,
+            "missing.md",
+            &IndexRepairAction::Create,
+            &HashMap::new(),
+            &backups,
+            None,
+        )
+        .unwrap();
+        assert_eq!(msg_cr, "已新建“missing.md”");
+        let created_path = kb.join("missing.md");
+        assert_eq!(fs::read_to_string(&created_path).unwrap(), "# missing\n");
+        let undo = UndoBatch::parse(&created.undo.unwrap().serialize()).unwrap();
+        fs::write(&created_path, "# edited\n").unwrap();
+        let (_, skipped) = test_undo(&undo, &HashMap::new(), &backups).unwrap();
+        assert_eq!(skipped, ["missing.md"]);
+        assert_eq!(fs::read_to_string(&created_path).unwrap(), "# edited\n");
+        let (created2, _) = apply_index_repair(
+            std::slice::from_ref(&kb),
+            &idx_path,
+            "missing2.md",
+            &IndexRepairAction::Create,
+            &HashMap::new(),
+            &backups,
+            None,
+        )
+        .unwrap();
+        let created_path2 = kb.join("missing2.md");
+        let undo2 = UndoBatch::parse(&created2.undo.unwrap().serialize()).unwrap();
+        let (undone2, skipped2) = test_undo(&undo2, &HashMap::new(), &backups).unwrap();
+        assert!(skipped2.is_empty());
+        assert!(created_path2.exists(), "identity-checked recycle must fail safe and leave file");
+        assert!(!undone2.notices.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_single_child_name_and_path_reject_escape_and_drive_relative() {
+        for bad in [
+            "C:evil.md",
+            "c:a.md",
+            "..",
+            ".",
+            "../x.md",
+            "a/b.md",
+            "a\\b.md",
+            ".hidden.md",
+            "CON.md",
+            "foo.",
+            "foo ",
+            "",
+        ] {
+            assert!(validate_single_child_name(bad).is_err(), "expected err for {bad:?}");
+        }
+        assert!(validate_single_child_name("Note.md").is_ok());
+        assert!(validate_single_child_name("笔记 1.md").is_ok());
+
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let sub = root.join("sub");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let decoded_drive = percent_decode("C%3Aevil.md").unwrap();
+        assert!(validated_child_path(&root, &sub, &decoded_drive).is_err());
+        assert!(validated_child_path(&root, &sub, "..").is_err());
+        assert!(validated_child_path(&root, &outside, "Note.md").is_err());
+
+        let ok_path = validated_child_path(&root, &sub, "Note.md").unwrap();
+        assert_eq!(ok_path.file_name().unwrap(), "Note.md");
+        assert!(is_under(
+            &ok_path.parent().unwrap().to_string_lossy(),
+            &root.canonicalize().unwrap().to_string_lossy()
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_file_atomic_no_replace_never_overwrites_existing() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix-atom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dest = dir.join("Topic.md");
+        create_file_atomic_no_replace(&dest, b"# Topic\n").unwrap();
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "# Topic\n");
+
+        let err = create_file_atomic_no_replace(&dest, b"# Overwritten\n").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "# Topic\n");
+
+        let left_tmp = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!left_tmp);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trash_file_only_rejects_escape_and_never_touches_index_files() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix-trash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let outside = dir.join("outside.md");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&outside, "# Outside\n").unwrap();
+        let idx_zh = root.join("_目录.md");
+        let idx_en = root.join("SUMMARY.md");
+        let page = root.join("New.md");
+        fs::write(&idx_zh, "- [New](New.md)\n").unwrap();
+        fs::write(&idx_en, "- [New](New.md)\n").unwrap();
+        fs::write(&page, "# New\n").unwrap();
+
+        let outside_id = file_identity(&outside).unwrap();
+        let page_id = file_identity(&page).unwrap();
+        assert!(matches!(
+            recycle_file_matching_identity(Some(&root), &outside, &outside_id, b"# Outside\n"),
+            Err(RecycleCheckedError::Failed(_))
+        ));
+        assert!(matches!(
+            recycle_file_matching_identity(Some(&root), &root, &page_id, b""),
+            Err(RecycleCheckedError::Failed(_))
+        ));
+        let _ = recycle_file_matching_identity(Some(&root), &page, &page_id, b"# New\n");
+        assert_eq!(fs::read_to_string(&idx_zh).unwrap(), "- [New](New.md)\n");
+        assert_eq!(fs::read_to_string(&idx_en).unwrap(), "- [New](New.md)\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relocate_path_refuses_to_overwrite_existing_file() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix2-noreplace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src = dir.join("A.md");
+        let dst = dir.join("B.md");
+        fs::write(&src, "# A\n").unwrap();
+        fs::write(&dst, "# Existing B\n").unwrap();
+
+        let err = relocate_path_checked(&src, &dst, None).unwrap_err();
+        assert!(err.contains("B.md") && err.contains("未覆盖"), "unexpected err: {err}");
+        assert_eq!(fs::read_to_string(&src).unwrap(), "# A\n");
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "# Existing B\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_identity_distinguishes_recreated_file() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix2-fid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("New.md");
+        let id1 = create_file_atomic_no_replace_with_id(&path, b"# New\n").unwrap();
+        assert_eq!(file_identity(&path), Some(id1.clone()));
+
+        let mut id2 = None;
+        replace_keeping_old(&path, &dir.join("held.md"), |p| {
+            id2 = Some(create_file_atomic_no_replace_with_id(p, b"# New\n").unwrap());
+        });
+        assert_ne!(Some(id1), id2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_in_index_and_retitle_preserve_mixed_line_endings() {
+        let src = "\u{feff}# Index\r\n\nProse line\n- [A](A.md)\r\n- [B](B.md)\n";
+        let renamed = rename_in_index(src, "A.md", "A2.md", Some("Title Two")).unwrap();
+        assert_eq!(
+            renamed,
+            "\u{feff}# Index\r\n\nProse line\n- [Title Two](A2.md)\r\n- [B](B.md)\n"
+        );
+        let renamed_default = rename_in_index(src, "A.md", "A2.md", None).unwrap();
+        assert_eq!(
+            renamed_default,
+            "\u{feff}# Index\r\n\nProse line\n- [A2](A2.md)\r\n- [B](B.md)\n"
+        );
+        let retitled = retitle_entry_line(src, 4, "B2").unwrap();
+        assert_eq!(
+            retitled,
+            "\u{feff}# Index\r\n\nProse line\n- [A](A.md)\r\n- [B2](B.md)\n"
+        );
+    }
+
+    #[test]
+    fn execute_library_rename_preserves_mixed_index_line_endings_on_disk() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix2-mixed-eol-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let idx = root.join("_目录.md");
+        fs::write(&idx, b"# Index\r\n\nProse line\n\n- [Alpha](A.md)\r\n- [Beta](B.md)\n").unwrap();
+        fs::write(root.join("A.md"), b"# Alpha\n").unwrap();
+        fs::write(root.join("B.md"), b"# Beta\n").unwrap();
+
+        let plan = test_plan_rename(&root, &root, "A.md", "Alpha2", &HashMap::new()).unwrap();
+        test_exec_rename(&root, &plan, false, &HashMap::new(), &backups).unwrap();
+
+        let disk = fs::read(&idx).unwrap();
+        assert_eq!(
+            disk,
+            b"# Index\r\n\nProse line\n\n- [Alpha2](Alpha2.md)\r\n- [Beta](B.md)\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn child_name_rejects_percent_encoded_root_and_drive_paths() {
+        assert_eq!(child_name("%2FTopic.md"), None);
+        assert_eq!(child_name("%5CTopic.md"), None);
+        assert_eq!(child_name("C%3ATopic.md"), None);
+        assert_eq!(child_name("..%2FTopic.md"), None);
+        assert_eq!(child_name("Topic%ZZ.md"), None);
+        assert_eq!(child_name("Topic%20A.md").as_deref(), Some("Topic A.md"));
+        assert_eq!(child_name("Sub%2FSUMMARY.md#sec").as_deref(), Some("Sub"));
+    }
+
+    #[test]
+    fn validate_rename_plan_detects_missing_source_and_destination_collision() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix2-valplan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("A.md");
+        fs::write(&src, "# A\n").unwrap();
+
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        assert!(validate_rename_plan(&root, &plan).is_ok());
+
+        // Destination appears before confirm -> collision detected.
+        let dst = root.join("B.md");
+        fs::write(&dst, "# B\n").unwrap();
+        let err = validate_rename_plan(&root, &plan).unwrap_err();
+        assert!(err.contains("B.md") && err.contains("未覆盖"), "unexpected err: {err}");
+        fs::remove_file(&dst).unwrap();
+
+        // Source disappears -> error detected.
+        fs::remove_file(&src).unwrap();
+        assert!(validate_rename_plan(&root, &plan).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_and_execute_rename_reject_replaced_source_and_undo_rejects_replaced_target() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix3-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        fs::write(&a, "# A\n").unwrap();
+
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        assert!(plan.source_id.is_some());
+
+        // Replace A.md with a different file before confirming/executing.
+        let aside = dir.join("aside.md");
+        rename_no_replace(&a, &aside).unwrap();
+        fs::write(&a, "# Replacement\n").unwrap();
+        let err_val = validate_rename_plan(&root, &plan).unwrap_err();
+        assert!(err_val.contains("修改或替换"), "unexpected: {err_val}");
+        let err_exec = test_exec_rename(&root, &plan, true, &HashMap::new(), &backups).unwrap_err();
+        assert!(err_exec.contains("修改或替换"), "unexpected: {err_exec}");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "# Replacement\n");
+        assert!(!root.join("B.md").exists());
+
+        // Restore original and perform rename, then replace B.md before undo.
+        fs::remove_file(&a).unwrap();
+        rename_no_replace(&aside, &a).unwrap();
+        let plan2 = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        let out = test_exec_rename(&root, &plan2, true, &HashMap::new(), &backups).unwrap();
+        let batch = out.undo.unwrap();
+        let b = root.join("B.md");
+        fs::remove_file(&b).unwrap();
+        fs::write(&b, "# Replaced B\n").unwrap();
+        let undo_err = test_undo(&batch, &HashMap::new(), &backups).unwrap_err();
+        assert!(undo_err.contains("修改或替换"), "unexpected: {undo_err}");
+        assert!(!a.exists());
+        assert_eq!(fs::read_to_string(&b).unwrap(), "# Replaced B\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recycle_file_matching_identity_verifies_and_fails_safe() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix4-recycle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("New.md");
+        let id1 = create_file_atomic_no_replace_with_id(&path, b"# New\n").unwrap();
+
+        // Replace file with identical bytes but new identity -> refused as Changed.
+        let mut id2 = None;
+        replace_keeping_old(&path, &dir.join("held.md"), |p| {
+            id2 = Some(create_file_atomic_no_replace_with_id(p, b"# New\n").unwrap());
+        });
+        let id2 = id2.unwrap();
+        assert_ne!(id1, id2);
+        let err = recycle_file_matching_identity(Some(&root), &path, &id1, b"# New\n").unwrap_err();
+        assert_eq!(err, RecycleCheckedError::Changed);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# New\n");
+
+        // Matching identity fails safe as Unsupported and leaves the file untouched in place.
+        let err = recycle_file_matching_identity(Some(&root), &path, &id2, b"# New\n").unwrap_err();
+        assert!(matches!(err, RecycleCheckedError::Unsupported(_)), "unexpected: {err:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "# New\n");
+        assert_eq!(file_identity(&path), Some(id2));
+        let leftover = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".marklore-trash-"));
+        assert!(!leftover);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_last_move_reverts_marklore_saved_draft_and_refuses_external_identical_replace() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix4-draftundo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let idx = root.join("_目录.md");
+        let other = root.join("Other.md");
+        let a = root.join("A.md");
+        fs::write(&idx, "# Index\n\n- [A](A.md)\n").unwrap();
+        fs::write(&other, "# Other\n\nSee [A](A.md).\n").unwrap();
+        fs::write(&a, "# A\n").unwrap();
+
+        let idx_before = "# Index\n\n- Unsaved edit\n- [A](A.md)\n".to_string();
+        let mut drafts = HashMap::new();
+        drafts.insert(path_key(&idx.to_string_lossy()), idx_before.clone());
+        drafts.insert(path_key(&other.to_string_lossy()), "# Other\n\nDraft note [A](A.md).\n".to_string());
+
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let out = test_exec_rename(&root, &plan, true, &drafts, &backups).unwrap();
+        let mut batch = out.undo.unwrap();
+        assert_eq!(batch.draft_undos.len(), 2);
+
+        let idx_patched = out
+            .draft_patches
+            .iter()
+            .find(|p| same_path_ci(&p.path, &idx))
+            .unwrap()
+            .text
+            .clone();
+        let other_patched = out
+            .draft_patches
+            .iter()
+            .find(|p| same_path_ci(&p.path, &other))
+            .unwrap()
+            .text
+            .clone();
+        assert!(idx_patched.contains("(B.md)"));
+        assert!(other_patched.contains("(B.md)"));
+
+        // Save index via Marklore's save_note_with_identity and record the produced FileIdentity.
+        let (_, saved_idx_id) = library::save_note_with_identity(
+            Some(&root),
+            &idx,
+            "# Index\n\n- [A](A.md)\n",
+            &idx_patched,
+            &backups,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(batch.record_saved_draft(&idx, idx_patched.as_bytes(), saved_idx_id, &backups));
+
+        // Externally replace index with identical bytes -> undo MUST refuse!
+        let aside_idx = dir.join("aside_idx.md");
+        rename_no_replace(&idx, &aside_idx).unwrap();
+        create_file_atomic_no_replace(&idx, idx_patched.as_bytes()).unwrap();
+        let mut clean_other = HashMap::new();
+        clean_other.insert(path_key(&other.to_string_lossy()), other_patched.clone());
+        let err = test_undo(&batch, &clean_other, &backups).unwrap_err();
+        assert!(err.contains("修改或替换"), "unexpected: {err}");
+        assert!(root.join("B.md").exists());
+        assert!(!a.exists());
+
+        // Restore the Marklore-saved index file; now undo succeeds!
+        fs::remove_file(&idx).unwrap();
+        rename_no_replace(&aside_idx, &idx).unwrap();
+
+        // If the patched link itself was edited further after rename, undo refuses cleanly and touches nothing.
+        let mut modified_drafts = HashMap::new();
+        modified_drafts.insert(
+            path_key(&other.to_string_lossy()),
+            other_patched.replace("(B.md)", "(Custom.md)"),
+        );
+        let err = test_undo(&batch, &modified_drafts, &backups).unwrap_err();
+        assert!(err.contains("未改动任何文件"), "unexpected: {err}");
+        assert!(root.join("B.md").exists());
+        assert!(!a.exists());
+        assert_eq!(fs::read_to_string(&idx).unwrap(), idx_patched);
+
+        // With matching Marklore-saved index + matching dirty Other draft, undo restores both!
+        let (undone, skipped) = test_undo(&batch, &clean_other, &backups).unwrap();
+        assert!(skipped.is_empty());
+        assert!(a.exists());
+        assert!(!root.join("B.md").exists());
+        assert_eq!(fs::read_to_string(&idx).unwrap(), idx_before);
+        assert_eq!(undone.draft_patches.len(), 1);
+        assert_eq!(undone.draft_patches[0].text, "# Other\n\nDraft note [A](A.md).\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_link_update_preserves_mixed_line_endings_in_other_index_files() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix3-otheridx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(root.join("Sub")).unwrap();
+        fs::write(root.join("A.md"), "# A\n").unwrap();
+        let sub_idx = root.join("Sub/SUMMARY.md");
+        fs::write(
+            &sub_idx,
+            b"# Sub\r\n\nProse with LF\n- [Up A](../A.md)\r\n- [Keep LF](../A.md)\n",
+        )
+        .unwrap();
+
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        test_exec_rename(&root, &plan, true, &HashMap::new(), &backups).unwrap();
+        assert_eq!(
+            fs::read(&sub_idx).unwrap(),
+            b"# Sub\r\n\nProse with LF\n- [Up A](../B.md)\r\n- [Keep LF](../B.md)\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_library_rename_detects_changed_links_and_returns_fresh_plan() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix3-prepare-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let ref_note = root.join("Ref.md");
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&ref_note, "# Ref\n\nNo link yet.\n").unwrap();
+
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        assert!(plan.affected.is_empty());
+
+        let mut new_drafts = HashMap::new();
+        new_drafts.insert(
+            path_key(&ref_note.to_string_lossy()),
+            "# Ref\n\nAdded [A](A.md).\n".to_string(),
+        );
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        match execute_library_rename(&root, scope, &plan, true, &new_drafts, &backups, None).unwrap() {
+            CommitRenameOutcome::LinksChanged(fresh) => {
+                assert_eq!(fresh.affected.len(), 1);
+                assert_eq!(fresh.affected[0].name, "Ref.md");
+            }
+            CommitRenameOutcome::Committed(_) => panic!("expected LinksChanged"),
+        }
+
+        // Choosing "只改名" (update_links = false) must NOT trigger LinksChanged even when plan has links.
+        let plan_with_links = test_plan_rename(&root, &root, "A.md", "B", &new_drafts).unwrap();
+        assert!(!plan_with_links.planned_links.is_empty());
+        assert!(matches!(
+            execute_library_rename(&root, scope, &plan_with_links, false, &new_drafts, &backups, None).unwrap(),
+            CommitRenameOutcome::Committed(_)
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_dir_fallback_refuses_instead_of_replacing() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix3-dirfb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("SrcDir");
+        let dst = dir.join("DstDir");
+        fs::create_dir(&src).unwrap();
+        fs::create_dir(&dst).unwrap();
+        fs::write(src.join("inside.txt"), "src").unwrap();
+
+        let err = rename_no_replace_fallback(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(src.join("inside.txt").exists());
+        assert!(dst.is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_only_rename_two_hop_rollback_and_crash_recovery() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix3-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("A.md");
+        let lower_a = dir.join("a.md");
+        fs::write(&a, "# A\n").unwrap();
+
+        // Step 2 fails -> rolls back to A.md cleanly and removes .meta.
+        let err = relocate_case_only_two_hop_with(
+            &a,
+            &lower_a,
+            None,
+            |f, tmp, id| relocate_single_step(f, tmp, id),
+            |tmp, dst| {
+                if dst == lower_a {
+                    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "race"))
+                } else {
+                    rename_no_replace(tmp, dst)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("未覆盖"), "unexpected: {err}");
+        assert!(a.exists());
+        let leftover = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".marklore-case-"));
+        assert!(!leftover);
+
+        // Both Step 2 and rollback fail -> error reports retained temp path and preserves file.
+        let err2 = relocate_case_only_two_hop_with(
+            &a,
+            &lower_a,
+            None,
+            |f, tmp, id| relocate_single_step(f, tmp, id),
+            |_, _| Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "occupied")),
+        )
+        .unwrap_err();
+        assert!(err2.contains(".marklore-case-"), "missing recovery path: {err2}");
+        assert!(!a.exists());
+
+        // Simulated crash recovery when A.md is free restores A.md and removes .meta.
+        let rec1 = recover_case_rename_temps(&dir);
+        assert_eq!(rec1.restored.len(), 1);
+        assert!(rec1.stranded.is_empty());
+        assert_eq!(fs::read_to_string(&a).unwrap(), "# A\n");
+
+        // Simulated crash recovery when A.md is occupied leaves temp stranded and reports it.
+        let stranded_tmp = dir.join(".marklore-case-99999-0");
+        let stranded_meta = case_meta_path(&stranded_tmp);
+        fs::write(&stranded_tmp, "# Old A\n").unwrap();
+        fs::write(&stranded_meta, format!("{CASE_JOURNAL_HEADER}\nA.md\na.md\n")).unwrap();
+        // Unrelated .meta and non-journal .meta files must stay untouched.
+        let unrelated_meta = dir.join(".marklore-case-research.meta");
+        let bad_journal_meta = dir.join(".marklore-case-88888-0.meta");
+        fs::write(&unrelated_meta, "user research notes\n").unwrap();
+        fs::write(&bad_journal_meta, "not a marklore journal\n").unwrap();
+        let rec2 = recover_case_rename_temps(&dir);
+        assert!(rec2.restored.is_empty());
+        assert_eq!(rec2.stranded.len(), 1);
+        assert_eq!(rec2.stranded[0].1.as_deref(), Some("A.md"));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "# A\n");
+        assert_eq!(fs::read_to_string(&stranded_tmp).unwrap(), "# Old A\n");
+        assert_eq!(fs::read_to_string(&unrelated_meta).unwrap(), "user research notes\n");
+        assert_eq!(fs::read_to_string(&bad_journal_meta).unwrap(), "not a marklore journal\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_draft_patch_preserving_edits_keeps_intervening_typing() {
+        let base = "# Note\n\nSee [A](A.md).\nFooter\n".to_string();
+        let patched = "# Note\n\nSee [B](B.md).\nFooter\n".to_string();
+        let patch = DraftPatch::from_texts(PathBuf::from("Note.md"), base, patched);
+
+        // User typed before and after the link (including on the same line) while commit ran.
+        let live = "# Note\n\nTyped above.\nSee hello [A](A.md). typed after\nFooter\n";
+        let applied = apply_draft_patch_preserving_edits(live, &patch);
+        assert_eq!(applied.skipped_conflicts, 0);
+        assert_eq!(
+            applied.text,
+            "# Note\n\nTyped above.\nSee hello [B](B.md). typed after\nFooter\n"
+        );
+
+        // Conflicting edit inside the patched link itself is skipped without clobbering user text.
+        let conflict_live = "# Note\n\nSee [A](Custom.md).\nFooter\n";
+        let conflict = apply_draft_patch_preserving_edits(conflict_live, &patch);
+        assert!(conflict.skipped_conflicts > 0);
+        assert!(conflict.text.contains("Custom.md"));
+    }
+
+    #[test]
+    fn apply_draft_patch_never_splices_inside_link_destination() {
+        let base = "# Note\n\nSee [L](A-mid-A.md) and [R](Keep.md).\n".to_string();
+        let patched = "# Note\n\nSee [L](B-mid-B.md) and [R](NewKeep.md).\n".to_string();
+        let patch = DraftPatch::from_texts(PathBuf::from("Note.md"), base, patched);
+
+        // User edited first link to X-mid-A.md: entire destination must stay X-mid-A.md (never X-mid-B.md),
+        // while the second untouched link still updates cleanly.
+        let live_mid = "# Note\n\nSee [L](X-mid-A.md) and [R](Keep.md).\n";
+        let applied_mid = apply_draft_patch_preserving_edits(live_mid, &patch);
+        assert_eq!(applied_mid.skipped_conflicts, 1);
+        assert_eq!(
+            applied_mid.text,
+            "# Note\n\nSee [L](X-mid-A.md) and [R](NewKeep.md).\n"
+        );
+
+        // Prefix/suffix insertions at destination boundaries also conflict and skip the whole link.
+        let live_prefix = "# Note\n\nSee [L](sub/A-mid-A.md) and [R](Keep.md).\n";
+        let applied_prefix = apply_draft_patch_preserving_edits(live_prefix, &patch);
+        assert_eq!(applied_prefix.skipped_conflicts, 1);
+        assert_eq!(
+            applied_prefix.text,
+            "# Note\n\nSee [L](sub/A-mid-A.md) and [R](NewKeep.md).\n"
+        );
+
+        let live_suffix = "# Note\n\nSee [L](A-mid-A.md#sec) and [R](Keep.md).\n";
+        let applied_suffix = apply_draft_patch_preserving_edits(live_suffix, &patch);
+        assert_eq!(applied_suffix.skipped_conflicts, 1);
+        assert_eq!(
+            applied_suffix.text,
+            "# Note\n\nSee [L](A-mid-A.md#sec) and [R](NewKeep.md).\n"
+        );
+    }
+
+    #[test]
+    fn title_only_rename_checks_source_identity_at_write() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix4-titleonly-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        fs::write(&a, "# Different\n").unwrap();
+
+        let plan = test_plan_rename(&root, &root, "A.md", "A", &HashMap::new()).unwrap();
+        assert_eq!(plan.source, plan.target);
+
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+
+        // Replace A.md after planning and before commit.
+        fs::remove_file(&a).unwrap();
+        fs::write(&a, "# Replacement\n").unwrap();
+        let err = execute_library_rename(&root, scope, &plan, true, &HashMap::new(), &backups, None).unwrap_err();
+        assert!(err.contains("修改或替换"), "unexpected: {err}");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "# Replacement\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_library_rename_persists_undo_before_disk_change_and_detects_changed_links() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix4-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let ref_note = root.join("Ref.md");
+        let idx = root.join("_目录.md");
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&ref_note, "# Ref\n\nSee [A](A.md).\n").unwrap();
+        fs::write(&idx, "# Index\n\n- [A](A.md)\n").unwrap();
+
+        let mut drafts = HashMap::new();
+        drafts.insert(path_key(&idx.to_string_lossy()), "# Index\n\n- Draft\n- [A](A.md)\n".to_string());
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+
+        // If Ref.md changed after planning, execute_library_rename must NOT move A.md and must return LinksChanged.
+        fs::write(&ref_note, "# Ref\n\nSee [A](A.md) and [A](A.md).\n").unwrap();
+        match execute_library_rename(&root, scope, &plan, true, &drafts, &backups, None).unwrap() {
+            CommitRenameOutcome::LinksChanged(fresh) => {
+                assert!(a.exists());
+                assert!(!root.join("B.md").exists());
+                assert_eq!(fresh.affected.len(), 1);
+                assert_eq!(fresh.affected[0].links, 2);
+            }
+            CommitRenameOutcome::Committed(_) => panic!("expected LinksChanged"),
+        }
+
+        // Re-plan cleanly, then block last_move_path with a directory so undo persistence fails BEFORE moving A.md.
+        let plan2 = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let blocked_lmp = dir.join("blocked-lmp");
+        fs::create_dir_all(&blocked_lmp).unwrap();
+        let err = execute_library_rename(&root, scope, &plan2, true, &drafts, &backups, Some(&blocked_lmp)).unwrap_err();
+        assert!(err.contains("撤销记录"), "unexpected: {err}");
+        assert!(a.exists());
+        assert!(!root.join("B.md").exists());
+        assert_eq!(fs::read_to_string(&ref_note).unwrap(), "# Ref\n\nSee [A](A.md) and [A](A.md).\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_undo_draft_restore_rolls_back_and_keeps_record_for_retry() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix4-undorb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let idx = root.join("_目录.md");
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&idx, "# Index\n\n- [A](A.md)\n").unwrap();
+
+        let idx_draft = "# Index\n\n- Draft\n- [A](A.md)\n".to_string();
+        let mut drafts = HashMap::new();
+        drafts.insert(path_key(&idx.to_string_lossy()), idx_draft.clone());
+
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let out = test_exec_rename(&root, &plan, true, &drafts, &backups).unwrap();
+        let mut batch = out.undo.unwrap();
+        let idx_patched = out.draft_patches[0].text.clone();
+        let (_, saved_id) = library::save_note_with_identity(
+            Some(&root),
+            &idx,
+            "# Index\n\n- [A](A.md)\n",
+            &idx_patched,
+            &backups,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(batch.record_saved_draft(&idx, idx_patched.as_bytes(), saved_id, &backups));
+
+        // Fail when restoring the saved index draft -> B.md must roll back to B.md and batch must stay retryable.
+        let err = undo_last_move_with_replacer(
+            &mut batch, &HashMap::new(), &backups,
+            |_, _, _, _| Err("sharing violation".to_string()),
+            FileIdentity::try_from_file,
+        )
+        .unwrap_err();
+        assert!(err.contains("已回滚"), "unexpected: {err}");
+        assert!(root.join("B.md").exists());
+        assert!(!a.exists());
+        assert_eq!(fs::read_to_string(&idx).unwrap(), idx_patched);
+
+        // Retry succeeds once the lock is gone.
+        let (undone, skipped) = undo_last_move_recoverable(&mut batch, &HashMap::new(), &backups).unwrap();
+        assert!(skipped.is_empty());
+        assert!(a.exists());
+        assert!(!root.join("B.md").exists());
+        assert_eq!(fs::read_to_string(&idx).unwrap(), idx_draft);
+        assert_eq!(undone.moves.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_renames_and_rewrites_serialize_without_temp_collisions() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix4-conc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let b = root.join("B.md");
+        let r1 = root.join("R1.md");
+        let r2 = root.join("R2.md");
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&b, "# B\n").unwrap();
+        fs::write(&r1, "# R1\n\nSee [A](A.md).\n").unwrap();
+        fs::write(&r2, "# R2\n\nSee [B](B.md).\n").unwrap();
+
+        let p1 = test_plan_rename(&root, &root, "A.md", "A2", &HashMap::new()).unwrap();
+        let p2 = test_plan_rename(&root, &root, "B.md", "B2", &HashMap::new()).unwrap();
+        let r1c = root.clone();
+        let b1 = backups.clone();
+        let t1 = std::thread::spawn(move || test_exec_rename(&r1c, &p1, true, &HashMap::new(), &b1));
+        let r2c = root.clone();
+        let b2 = backups.clone();
+        let t2 = std::thread::spawn(move || test_exec_rename(&r2c, &p2, true, &HashMap::new(), &b2));
+        t1.join().unwrap().unwrap();
+        t2.join().unwrap().unwrap();
+
+        assert_eq!(fs::read_to_string(&r1).unwrap(), "# R1\n\nSee [A](A2.md).\n");
+        assert_eq!(fs::read_to_string(&r2).unwrap(), "# R2\n\nSee [B](B2.md).\n");
+        let leftover_tmps = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".marklore-tmp-"));
+        assert!(!leftover_tmps);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_note_serializes_with_tree_rewrites_and_records_handle_identity() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix5-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let r = root.join("Ref.md");
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&r, "# Ref\n\nSee [A](A.md).\n").unwrap();
+
+        let (_, id1) = library::save_note_with_identity(
+            Some(&root),
+            &r,
+            "# Ref\n\nSee [A](A.md).\n",
+            "# Ref\n\nSee [A](A.md) saved.\n",
+            &backups,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(id1, path_identity(&r));
+
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        let out = test_exec_rename(&root, &plan, true, &HashMap::new(), &backups).unwrap();
+        let ref_rw = out
+            .disk_rewrites
+            .iter()
+            .find(|(p, _, _)| same_path_ci(p, &r))
+            .expect("Ref.md rewrite recorded");
+        assert_eq!(ref_rw.1, "# Ref\n\nSee [A](A.md) saved.\n");
+        assert_eq!(ref_rw.2, "# Ref\n\nSee [A](B.md) saved.\n");
+
+        // Concurrent save + rewrite under lock_tree_writes serializes cleanly without overwriting.
+        let r_c = r.clone();
+        let root_c = root.clone();
+        let b_c = backups.clone();
+        let t1 = std::thread::spawn(move || {
+            library::save_note_with_identity(
+                Some(&root_c),
+                &r_c,
+                "# Ref\n\nSee [A](B.md) saved.\n",
+                "# Ref\n\nSee [A](B.md) saved2.\n",
+                &b_c,
+            )
+        });
+        let r_c2 = r.clone();
+        let b_c2 = backups.clone();
+        let t2 = std::thread::spawn(move || {
+            rewrite_note(&r_c2, &b_c2, |t| Some(t.replace("saved2.", "saved2-rw.")))
+        });
+        let _ = t1.join().unwrap().unwrap();
+        let _ = t2.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_saved_rename_checked_rejects_replaced_file_and_missing_identity() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix5-headingid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        fs::write(&a, "# Old\n").unwrap();
+
+        let (_, saved_id) = library::save_note_with_identity(
+            Some(&root),
+            &a,
+            "# Old\n",
+            "# NewTitle\n",
+            &backups,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Missing identity must fail closed.
+        let err_none = plan_saved_rename_checked(&root, &a, "NewTitle", "Old", None).unwrap_err();
+        assert!(err_none.contains("身份"), "unexpected: {err_none}");
+
+        // Valid identity succeeds and locks source_id.
+        let plan_ok = plan_saved_rename_checked(&root, &a, "NewTitle", "Old", saved_id.as_ref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan_ok.source_id, saved_id);
+
+        // Replacing A.md on disk causes plan_saved_rename_checked to reject.
+        fs::remove_file(&a).unwrap();
+        fs::write(&a, "# Intruder\n").unwrap();
+        let err_rep = plan_saved_rename_checked(&root, &a, "NewTitle", "Old", saved_id.as_ref())
+            .unwrap_err();
+        assert!(err_rep.contains("修改或替换"), "unexpected: {err_rep}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_and_unify_persist_complete_pre_undo_and_recover_partial_commit() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix5-preundo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let sub = root.join("Sub");
+        let backups = dir.join("backups");
+        let lmp = dir.join("last-move.txt");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(root.join("_目录.md"), "# Root\n\n- [A](A.md)\n").unwrap();
+        fs::write(sub.join("_目录.md"), "# Sub\n").unwrap();
+        let a = root.join("A.md");
+        let ref_note = root.join("Ref.md");
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&ref_note, "# Ref\n\nSee [A](A.md).\n").unwrap();
+
+        let move_plan = plan_tree_move(&root, &a, &sub, &HashMap::new()).unwrap();
+        let (_, _) = (
+            execute_library_move_with_undo(
+                LinkScope { roots: &[root.clone()], excluded: &[] },
+                &move_plan,
+                false,
+                true,
+                &HashMap::new(),
+                &backups,
+                Some(&lmp),
+            )
+            .unwrap(),
+            (),
+        );
+        let saved_move_undo = UndoBatch::load(&lmp).unwrap();
+        assert!(saved_move_undo.writes.iter().any(|w| same_path_ci(&w.path, &ref_note)));
+        assert!(saved_move_undo.writes.iter().any(|w| same_path_ci(&w.path, &root.join("_目录.md"))));
+
+        // Simulate partial commit where A moved to Sub/A.md and Ref.md was rewritten,
+        // while Sub/_目录.md was NOT yet rewritten (still holds pre-move bytes).
+        let mut partial = saved_move_undo.clone();
+        fs::write(sub.join("_目录.md"), "# Sub\n").unwrap();
+        let (_, skipped) = undo_last_move_recoverable(&mut partial, &HashMap::new(), &backups).unwrap();
+        assert!(skipped.is_empty(), "AlreadyReverted write must not be reported skipped: {skipped:?}");
+        assert!(a.exists());
+        assert_eq!(fs::read_to_string(&ref_note).unwrap(), "# Ref\n\nSee [A](A.md).\n");
+
+        // Unify with no file moves (heading update only) also persists non-empty pre_undo.
+        let uni_dir = root.join("Uni");
+        fs::create_dir_all(&uni_dir).unwrap();
+        let u_note = uni_dir.join("Topic.md");
+        fs::write(&u_note, "Body without heading.\n").unwrap();
+        fs::write(uni_dir.join("_目录.md"), "# Uni\n\n- [Topic](Topic.md)\n").unwrap();
+        let (u_out, _) = execute_unify_with_undo(
+            &root,
+            &uni_dir,
+            false,
+            None,
+            None,
+            &HashMap::new(),
+            &backups,
+            Some(&lmp),
+        )
+        .unwrap();
+        assert!(u_out.moves.is_empty());
+        let loaded_u = UndoBatch::load(&lmp).unwrap();
+        assert!(!loaded_u.writes.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_undo_skips_externally_modified_files_and_reports_incomplete() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix5-rbcheck-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let r1 = root.join("R1.md");
+        let idx = root.join("_目录.md");
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&r1, "# R1\n\nSee [A](A.md).\n").unwrap();
+        fs::write(&idx, "# Index\n\n- [A](A.md)\n").unwrap();
+
+        let idx_draft = "# Index\n\n- Draft\n- [A](A.md)\n".to_string();
+        let mut drafts = HashMap::new();
+        drafts.insert(path_key(&idx.to_string_lossy()), idx_draft.clone());
+
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let out = test_exec_rename(&root, &plan, true, &drafts, &backups).unwrap();
+        let mut batch = out.undo.unwrap();
+        let idx_patched = out.draft_patches[0].text.clone();
+        let (_, saved_id) = library::save_note_with_identity(
+            Some(&root),
+            &idx,
+            "# Index\n\n- [A](A.md)\n",
+            &idx_patched,
+            &backups,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(batch.record_saved_draft(&idx, idx_patched.as_bytes(), saved_id, &backups));
+
+        // During undo, R1.md is restored first, then externally updated before idx restore fails.
+        let r1_c = r1.clone();
+        let mut did_external_edit = false;
+        let err = undo_last_move_with_replacer(
+            &mut batch, &HashMap::new(), &backups,
+            |_, _, _, _| {
+                if !did_external_edit {
+                    did_external_edit = true;
+                    fs::write(&r1_c, "# R1\n\nExternal sync update!\n").unwrap();
+                }
+                Err("disk locked".to_string())
+            },
+            FileIdentity::try_from_file,
+        )
+        .unwrap_err();
+        assert!(err.contains("未完成"), "unexpected: {err}");
+        assert!(err.contains("R1.md"), "missing skipped file name: {err}");
+        assert_eq!(fs::read_to_string(&r1).unwrap(), "# R1\n\nExternal sync update!\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_create_undo_checks_identity_and_leaves_replaced_or_unsupported_file() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix5-repcreate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let idx = root.join("_目录.md");
+        fs::write(&idx, "# Root\n\n- [Missing](Missing.md)\n").unwrap();
+
+        let (out, _) = apply_index_repair(
+            std::slice::from_ref(&root),
+            &idx,
+            "Missing.md",
+            &IndexRepairAction::Create,
+            &HashMap::new(),
+            &backups,
+            None,
+        )
+        .unwrap();
+        let missing = root.join("Missing.md");
+        assert!(missing.exists());
+        let mut batch = out.undo.unwrap();
+        if let UndoKind::RepairCreate { created_id, .. } = &batch.kind {
+            assert!(created_id.is_some());
+        } else {
+            panic!("expected RepairCreate");
+        }
+        assert_eq!(UndoBatch::parse(&batch.serialize()), Some(batch.clone()));
+
+        // Replace Missing.md with byte-identical file (different FileIdentity) -> undo must leave it in place!
+        let bytes = fs::read(&missing).unwrap();
+        replace_keeping_old(&missing, &dir.join("held.md"), |p| create_file_atomic_no_replace(p, &bytes).unwrap());
+        let (_, skipped) = undo_last_move_recoverable(&mut batch, &HashMap::new(), &backups).unwrap();
+        assert!(missing.exists());
+        assert_eq!(skipped, vec!["Missing.md".to_string()]);
+
+        // With original handle identity: recycle_file_matching_identity returns Unsupported and leaves file safely in place with notice.
+        let (out2, _) = apply_index_repair(
+            std::slice::from_ref(&root),
+            &root.join("_目录.md"),
+            "Fresh2.md",
+            &IndexRepairAction::Create,
+            &HashMap::new(),
+            &backups,
+            None,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let fresh2 = root.join("Fresh2.md");
+        let mut batch2 = out2.undo.unwrap();
+        let (undone2, skipped2) = undo_last_move_recoverable(&mut batch2, &HashMap::new(), &backups).unwrap();
+        assert!(fresh2.exists());
+        assert!(skipped2.is_empty());
+        assert!(!undone2.notices.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_preserves_concurrent_and_subsequent_unrelated_typing_in_dirty_and_saved_drafts() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix5-drafttyping-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let r = root.join("Ref.md");
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&r, "# Ref\n\nSee [A](A.md).\n").unwrap();
+
+        let snap = "# Ref\n\nDraft start.\nSee [A](A.md).\n".to_string();
+        let mut drafts = HashMap::new();
+        drafts.insert(path_key(&r.to_string_lossy()), snap.clone());
+
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let out = test_exec_rename(&root, &plan, true, &drafts, &backups).unwrap();
+        let mut batch = out.undo.unwrap();
+        let patch = &out.draft_patches[0];
+
+        // Concurrent unrelated typing while commit ran:
+        let live_during = "# Ref\n\nDraft start.\nTyped during commit.\nSee [A](A.md).\n";
+        let applied = apply_draft_patch_preserving_edits(live_during, patch);
+        assert_eq!(applied.skipped_conflicts, 0);
+        assert!(batch.record_applied_draft_patch(&r, live_during, &applied, &backups).unwrap());
+        assert_eq!(
+            applied.text,
+            "# Ref\n\nDraft start.\nTyped during commit.\nSee [A](B.md).\n"
+        );
+
+        // Even more unrelated typing after rename:
+        let live_after = "# Ref\n\nDraft start.\nTyped during commit.\nSee [A](B.md).\nTyped after.\n";
+        let mut live_drafts = HashMap::new();
+        live_drafts.insert(path_key(&r.to_string_lossy()), live_after.to_string());
+
+        // Undo succeeds in memory, reverting [A](B.md) -> [A](A.md) while keeping BOTH sentences!
+        let mut batch_clone = batch.clone();
+        let (undone_mem, skipped_mem) = undo_last_move_recoverable(&mut batch_clone, &live_drafts, &backups).unwrap();
+        assert!(skipped_mem.is_empty());
+        assert_eq!(undone_mem.draft_patches.len(), 1);
+        assert_eq!(
+            undone_mem.draft_patches[0].text,
+            "# Ref\n\nDraft start.\nTyped during commit.\nSee [A](A.md).\nTyped after.\n"
+        );
+
+        // Re-apply a rename on a fresh note and save the merged + post-rename-typed draft, then undo from disk!
+        let r2 = root.join("Ref2.md");
+        fs::write(&r2, "# Ref2\n\nSee [A](A.md).\n").unwrap();
+        let snap2 = "# Ref2\n\nDraft start.\nSee [A](A.md).\n".to_string();
+        let mut drafts2 = HashMap::new();
+        drafts2.insert(path_key(&r2.to_string_lossy()), snap2.clone());
+        let plan2 = test_plan_rename(&root, &root, "A.md", "B", &drafts2).unwrap();
+        let out2 = test_exec_rename(&root, &plan2, true, &drafts2, &backups).unwrap();
+        let mut batch2 = out2.undo.unwrap();
+        let patch2 = &out2.draft_patches[0];
+        let live2_during = "# Ref2\n\nDraft start.\nTyped during commit.\nSee [A](A.md).\n";
+        let applied2 = apply_draft_patch_preserving_edits(live2_during, patch2);
+        assert!(batch2.record_applied_draft_patch(&r2, live2_during, &applied2, &backups).unwrap());
+        let live2_after = "# Ref2\n\nDraft start.\nTyped during commit.\nSee [A](B.md).\nTyped after.\n";
+        let (_, saved_id) = library::save_note_with_identity(
+            Some(&root),
+            &r2,
+            "# Ref2\n\nSee [A](A.md).\n",
+            live2_after,
+            &backups,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(batch2.record_saved_draft(&r2, live2_after.as_bytes(), saved_id, &backups));
+        let (undone_disk, skipped_disk) = undo_last_move_recoverable(&mut batch2, &HashMap::new(), &backups).unwrap();
+        assert!(skipped_disk.is_empty());
+        assert!(undone_disk.rewritten_paths.iter().any(|p| same_path_ci(p, &r2)));
+        assert_eq!(
+            fs::read_to_string(&r2).unwrap(),
+            "# Ref2\n\nDraft start.\nTyped during commit.\nSee [A](A.md).\nTyped after.\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_post_backup_validation_keeps_the_previous_undo_record() {
+        let dir = std::env::temp_dir().join(format!("marklore-renamefix-prevundo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let (backups, lmp) = (dir.join("backups"), dir.join("last-move.txt"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("A.md"), "# A\n").unwrap();
+        fs::write(root.join("R.md"), "See [A](A.md).\n").unwrap();
+        fs::write(&lmp, "previous undo record").unwrap();
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        // The target name is taken before commit: validation fails with an error and keeps the old undo record.
+        let taken = root.join("B.md");
+        fs::write(&taken, "other").unwrap();
+        let out = execute_library_rename(&root, scope, &plan, true, &HashMap::new(), &backups, Some(&lmp));
+        assert!(out.is_err());
+        assert!(root.join("A.md").exists());
+        assert_eq!(fs::read_to_string(&lmp).unwrap(), "previous undo record");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_recovery_skips_active_and_locked_cross_process_journals() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix5-caselock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("Alpha.md");
+        let lower_a = dir.join("alpha.md");
+        fs::write(&a, "# Alpha\n").unwrap();
+
+        // 1. In-process concurrency: recover_case_rename_temps running alongside two-hop never removes .meta.
+        let dir_c = dir.clone();
+        let rec_thread = std::thread::spawn(move || {
+            let mut reports = Vec::new();
+            for _ in 0..5 {
+                reports.push(recover_case_rename_temps(&dir_c));
+            }
+            reports
+        });
+        relocate_case_only_two_hop_with(
+            &a,
+            &lower_a,
+            None,
+            |f, tmp, id| {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                relocate_single_step(f, tmp, id)
+            },
+            rename_no_replace,
+        )
+        .unwrap();
+        for rep in rec_thread.join().unwrap() {
+            assert!(rep.is_empty(), "concurrent recovery must not interfere: {rep:?}");
+        }
+
+        // 2. Cross-process journal: .marklore-case-<other_pid>-0.meta locked by another process is untouched.
+        let other_pid = std::process::id().saturating_add(1_000_000);
+        let locked_tmp = dir.join(format!(".marklore-case-{other_pid}-0"));
+        let locked_meta = case_meta_path(&locked_tmp);
+        fs::write(&locked_tmp, "# Beta\n").unwrap();
+        let mut f = File::create_new(&locked_meta).unwrap();
+        assert!(try_lock_exclusive(&f));
+        f.write_all(format!("{CASE_JOURNAL_HEADER}\nBeta.md\nbeta.md\n").as_bytes()).unwrap();
+        f.sync_all().unwrap();
+
+        let rep_locked = recover_case_rename_temps(&dir);
+        assert!(rep_locked.is_empty(), "locked live journal must stay untouched: {rep_locked:?}");
+        assert!(locked_tmp.exists());
+        assert!(locked_meta.exists());
+
+        // Dropping the lock simulates crash: recovery now restores Beta.md and cleans .meta.
+        drop(f);
+        let rep_after = recover_case_rename_temps(&dir);
+        assert_eq!(rep_after.restored.len(), 1);
+        assert!(dir.join("Beta.md").exists());
+        assert!(!locked_meta.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_journal_parses_through_locked_handle_and_cleans_orphan_meta() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix6-casehandle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dead_pid = 999_999u32;
+        let payload = dir.join(format!(".marklore-case-{dead_pid}-1"));
+        let meta = case_meta_path(&payload);
+        fs::write(&payload, "# Gamma\n").unwrap();
+        fs::write(&meta, format!("{CASE_JOURNAL_HEADER}\nGamma.md\ngamma.md\n")).unwrap();
+
+        let mut f = fs::OpenOptions::new().read(true).write(true).open(&meta).unwrap();
+        assert!(try_lock_exclusive(&f));
+        assert_eq!(
+            parse_case_journal_file(&mut f),
+            Some(("Gamma.md".to_string(), "gamma.md".to_string()))
+        );
+        drop(f);
+
+        let orphan_meta = dir.join(format!(".marklore-case-{dead_pid}-2.meta"));
+        fs::write(&orphan_meta, format!("{CASE_JOURNAL_HEADER}\nDelta.md\ndelta.md\n")).unwrap();
+
+        let rep = recover_case_rename_temps(&dir);
+        assert_eq!(rep.restored.len(), 1);
+        assert!(rep.stranded.is_empty());
+        assert!(dir.join("Gamma.md").exists());
+        assert!(!meta.exists());
+        assert!(!orphan_meta.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_merge_allows_boundary_title_and_space_but_blocks_destination_change() {
+        let base = "# Ref\n\nSee [A](A.md).\n".to_string();
+        let patch = DraftPatch::from_texts(
+            PathBuf::from("Ref.md"),
+            base.clone(),
+            "# Ref\n\nSee [A](B.md).\n".to_string(),
+        );
+
+        let with_title = apply_draft_patch_preserving_edits("# Ref\n\nSee [A](A.md \"Title\").\n", &patch);
+        assert_eq!(with_title.skipped_conflicts, 0);
+        assert_eq!(with_title.text, "# Ref\n\nSee [A](B.md \"Title\").\n");
+
+        let with_space = apply_draft_patch_preserving_edits("# Ref\n\nSee [A]( A.md).\n", &patch);
+        assert_eq!(with_space.skipped_conflicts, 0);
+        assert_eq!(with_space.text, "# Ref\n\nSee [A]( B.md).\n");
+
+        for changed in [
+            "# Ref\n\nSee [A](A.md2).\n",
+            "# Ref\n\nSee [A](A.md#sec).\n",
+            "# Ref\n\nSee [A](X/A.md).\n",
+            "# Ref\n\nSee [A](<A.md>).\n",
+            "# Ref\n\nSee [A](A.md.\n",
+        ] {
+            let res = apply_draft_patch_preserving_edits(changed, &patch);
+            assert_eq!(res.skipped_conflicts, 1, "expected conflict for {changed:?}");
+            assert_eq!(res.text, changed);
+        }
+    }
+
+    #[test]
+    fn newly_dirty_tab_records_inverse_edit_and_undoes_in_memory_saved_or_discarded() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix6-newlydirty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let r = root.join("Ref.md");
+        fs::write(&a, "# A\n").unwrap();
+        let before_disk = "# Ref\n\nSee [A](A.md).\n";
+        fs::write(&r, before_disk).unwrap();
+
+        // 1. Dirty while rename runs, merge disk rewrite, then undo while still dirty.
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        let out = test_exec_rename(&root, &plan, true, &HashMap::new(), &backups).unwrap();
+        let mut batch = out.undo.unwrap();
+        let (_, disk_before, disk_after) = out
+            .disk_rewrites
+            .iter()
+            .find(|(p, _, _)| same_path_ci(p, &r))
+            .unwrap();
+        let merge_patch = DraftPatch::from_texts(r.clone(), disk_before.clone(), disk_after.clone());
+        let live_during = "# Ref\n\nTyped.\nSee [A](A.md).\n";
+        let applied = apply_draft_patch_preserving_edits(live_during, &merge_patch);
+        assert_eq!(applied.skipped_conflicts, 0);
+        assert!(batch.record_applied_draft_patch(&r, live_during, &applied, &backups).unwrap());
+
+        let mut drafts = HashMap::new();
+        drafts.insert(path_key(&r.to_string_lossy()), applied.text.clone());
+        let (undone, skipped) = undo_last_move_recoverable(&mut batch.clone(), &drafts, &backups).unwrap();
+        assert!(skipped.is_empty());
+        assert!(dir.join("kb").join("A.md").exists());
+        assert_eq!(fs::read_to_string(&r).unwrap(), before_disk);
+        assert_eq!(undone.draft_patches.len(), 1);
+        assert_eq!(undone.draft_patches[0].text, live_during);
+
+        // 2. Re-run rename, save the newly-dirty draft, then undo from disk.
+        let plan2 = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        let out2 = test_exec_rename(&root, &plan2, true, &HashMap::new(), &backups).unwrap();
+        let mut batch2 = out2.undo.unwrap();
+        let (_, d_before2, d_after2) = out2
+            .disk_rewrites
+            .iter()
+            .find(|(p, _, _)| same_path_ci(p, &r))
+            .unwrap();
+        let patch2 = DraftPatch::from_texts(r.clone(), d_before2.clone(), d_after2.clone());
+        let applied2 = apply_draft_patch_preserving_edits(live_during, &patch2);
+        assert!(batch2.record_applied_draft_patch(&r, live_during, &applied2, &backups).unwrap());
+        let (_, saved_id) = library::save_note_with_identity(
+            Some(&root),
+            &r,
+            d_after2,
+            &applied2.text,
+            &backups,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(batch2.record_saved_draft(&r, applied2.text.as_bytes(), saved_id, &backups));
+        let (_, skipped2) = undo_last_move_recoverable(&mut batch2, &HashMap::new(), &backups).unwrap();
+        assert!(skipped2.is_empty());
+        assert_eq!(fs::read_to_string(&r).unwrap(), live_during);
+
+        // 3. Re-run rename, record draft merge, then discard tab without saving and undo disk.
+        fs::write(&r, before_disk).unwrap();
+        let plan3 = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        let out3 = test_exec_rename(&root, &plan3, true, &HashMap::new(), &backups).unwrap();
+        let mut batch3 = out3.undo.unwrap();
+        let (_, d_before3, d_after3) = out3
+            .disk_rewrites
+            .iter()
+            .find(|(p, _, _)| same_path_ci(p, &r))
+            .unwrap();
+        let patch3 = DraftPatch::from_texts(r.clone(), d_before3.clone(), d_after3.clone());
+        let applied3 = apply_draft_patch_preserving_edits(live_during, &patch3);
+        assert!(batch3.record_applied_draft_patch(&r, live_during, &applied3, &backups).unwrap());
+        let (_, skipped3) = undo_last_move_recoverable(&mut batch3, &HashMap::new(), &backups).unwrap();
+        assert!(skipped3.is_empty());
+        assert_eq!(fs::read_to_string(&r).unwrap(), before_disk);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_tab_merged_to_disk_rewrite_skips_extra_draft_undo_and_undoes() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix7-cleanmerge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let r = root.join("Ref.md");
+        fs::write(&a, "# A\n").unwrap();
+        let before_disk = "# Ref\n\n[A1](A.md) and [A2](A.md).\n";
+        fs::write(&r, before_disk).unwrap();
+
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        let out = test_exec_rename(&root, &plan, true, &HashMap::new(), &backups).unwrap();
+        let mut batch = out.undo.unwrap();
+        let (_, disk_before, disk_after) = out
+            .disk_rewrites
+            .iter()
+            .find(|(p, _, _)| same_path_ci(p, &r))
+            .unwrap();
+        assert_eq!(disk_before, before_disk);
+        assert_eq!(disk_after, "# Ref\n\n[A1](B.md) and [A2](B.md).\n");
+
+        // User manually changed the first link while the worker ran; merge updates the second,
+        // leaving the draft identical to the checked disk rewrite.
+        let live_before = "# Ref\n\n[A1](B.md) and [A2](A.md).\n";
+        let patch = DraftPatch::from_texts(r.clone(), disk_before.clone(), disk_after.clone());
+        let applied = apply_draft_patch_preserving_edits(live_before, &patch);
+        assert_eq!(applied.text, *disk_after);
+        assert!(!applied.applied_edits.is_empty());
+
+        let changed = batch
+            .record_applied_draft_patch(&r, live_before, &applied, &backups)
+            .unwrap();
+        assert!(changed);
+        assert!(batch.draft_undos.is_empty());
+        let rec = batch
+            .writes
+            .iter()
+            .find(|w| same_path_ci(&w.path, &r))
+            .unwrap();
+        assert_eq!(rec.inverse_edits.len(), 1);
+        assert!(rec.after_backup.as_ref().is_some_and(|p| p.is_file()));
+        assert_eq!(UndoBatch::parse(&batch.serialize()), Some(batch.clone()));
+
+        // Case 1: tab stays clean -> checked disk restore.
+        let mut clean_batch = batch.clone();
+        let (clean_out, skipped) =
+            undo_last_move_recoverable(&mut clean_batch, &HashMap::new(), &backups).unwrap();
+        assert!(skipped.is_empty());
+        assert!(clean_out.draft_patches.is_empty());
+        assert!(a.exists());
+        assert_eq!(fs::read_to_string(&r).unwrap(), before_disk);
+
+        // Re-apply forward rename for Case 2 & Case 3.
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&r, before_disk).unwrap();
+        let plan2 = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        let out2 = test_exec_rename(&root, &plan2, true, &HashMap::new(), &backups).unwrap();
+        let mut batch2 = out2.undo.unwrap();
+        assert!(
+            batch2
+                .record_applied_draft_patch(&r, live_before, &applied, &backups)
+                .unwrap()
+        );
+
+        // Case 2: tab becomes dirty after merge with unrelated typing -> restores link while keeping typing.
+        let dirty_after = "# Ref\n\n[A1](B.md) and [A2](B.md).\n\nTyped after merge.\n";
+        let mut dirty_drafts = HashMap::new();
+        dirty_drafts.insert(path_key(&r.to_string_lossy()), dirty_after.to_string());
+        let mut dirty_batch = batch2.clone();
+        let (dirty_out, skipped_dirty) =
+            undo_last_move_recoverable(&mut dirty_batch, &dirty_drafts, &backups).unwrap();
+        assert!(skipped_dirty.is_empty());
+        assert!(a.exists());
+        assert_eq!(fs::read_to_string(&r).unwrap(), before_disk);
+        assert_eq!(dirty_out.draft_patches.len(), 1);
+        assert_eq!(
+            dirty_out.draft_patches[0].text,
+            "# Ref\n\n[A1](B.md) and [A2](A.md).\n\nTyped after merge.\n"
+        );
+
+        // Case 3: tab edits the merged link itself -> moved note restores and conflicting draft skips safely.
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&r, before_disk).unwrap();
+        let plan3 = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        let out3 = test_exec_rename(&root, &plan3, true, &HashMap::new(), &backups).unwrap();
+        let mut batch3 = out3.undo.unwrap();
+        assert!(
+            batch3
+                .record_applied_draft_patch(&r, live_before, &applied, &backups)
+                .unwrap()
+        );
+        let conflict_after = "# Ref\n\n[A1](B.md) and [A2](C.md).\n";
+        let mut conflict_drafts = HashMap::new();
+        conflict_drafts.insert(path_key(&r.to_string_lossy()), conflict_after.to_string());
+        let (_, skipped_conflict) =
+            undo_last_move_recoverable(&mut batch3, &conflict_drafts, &backups).unwrap();
+        assert!(a.exists());
+        assert_eq!(skipped_conflict, vec!["Ref.md".to_string()]);
+        assert_eq!(fs::read_to_string(&r).unwrap(), *disk_after);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_3000_links_with_unrelated_edit_is_fast_and_exact() {
+        let mut base = String::from("# Note\n\n");
+        let mut after = String::from("# Note\n\n");
+        let mut edits = Vec::with_capacity(3000);
+        for i in 0..3000 {
+            let line = format!("- [L{i}](A.md)\n");
+            let offset = base.len() + format!("- [L{i}](").len();
+            base.push_str(&line);
+            after.push_str(&format!("- [L{i}](B.md)\n"));
+            edits.push(TextPatchEdit {
+                start: offset,
+                end: offset + "A.md".len(),
+                old: "A.md".to_string(),
+                new: "B.md".to_string(),
+            });
+        }
+        let live = base.replacen("# Note\n\n", "# Note\n\nTyped.\n", 1);
+        let expected = after.replacen("# Note\n\n", "# Note\n\nTyped.\n", 1);
+
+        let single_patch = DraftPatch::from_edits(
+            PathBuf::from("Note.md"),
+            base.clone(),
+            after.clone(),
+            vec![TextPatchEdit {
+                start: "# Note\n\n".len(),
+                end: base.len(),
+                old: base["# Note\n\n".len()..].to_string(),
+                new: after["# Note\n\n".len()..].to_string(),
+            }],
+        );
+        let t0 = std::time::Instant::now();
+        let res_single = apply_draft_patch_preserving_edits(&live, &single_patch);
+        let single_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(res_single.skipped_conflicts, 0);
+        assert_eq!(res_single.text, expected);
+
+        let multi_patch = DraftPatch::from_edits(PathBuf::from("Note.md"), base, after, edits);
+        let t1 = std::time::Instant::now();
+        let res_multi = apply_draft_patch_preserving_edits(&live, &multi_patch);
+        let multi_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(res_multi.skipped_conflicts, 0);
+        assert_eq!(res_multi.applied_edits.len(), 3000);
+        assert_eq!(res_multi.text, expected);
+
+        eprintln!("MERGE_3000_LINKS: single={single_ms:.2}ms multi={multi_ms:.2}ms");
+    }
+
+    #[test]
+    fn create_and_remove_folder_handles_initial_file_and_rollback() {
+        // A directory of our own, created exclusively: removing it at the end
+        // can never take a pre-existing one with it.
+        let dir = (0..)
+            .map(|n| std::env::temp_dir().join(format!("marklore-treeops-folder-{}-{n}", std::process::id())))
+            .find(|d| match fs::create_dir(d) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                r => r.map(|_| true).unwrap(),
+            })
+            .unwrap();
+        let root = dir.join("kb");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // While another tree write holds the lock, creation waits for it, then runs.
+        let waited = {
+            let held = lock_tree_writes();
+            let (r, f) = (root.clone(), root.clone());
+            let waiter = std::thread::spawn(move || create_folder(&r, &f, "Waited", None));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!root.join("Waited").exists());
+            drop(held);
+            waiter.join().unwrap()
+        };
+        assert!(waited.unwrap().is_dir());
+
+        // Plain folder creation and duplicate rejection.
+        let sub = create_folder_under_lock(&root, &root, "Sub", None).unwrap();
+        assert!(sub.is_dir());
+        assert!(matches!(
+            create_folder_under_lock(&root, &root, "Sub", None),
+            Err(FolderCreateError::AlreadyExists(ref s)) if s == "Sub"
+        ));
+        assert!(matches!(
+            create_folder_under_lock(&root, &outside, "Bad", None),
+            Err(FolderCreateError::InvalidPath(_))
+        ));
+
+        // Rollback removes a newly created folder when initial_file fails validation.
+        assert!(matches!(
+            create_folder_under_lock(&root, &root, "RolledBack", Some(("../bad.md", b"# x\n"))),
+            Err(FolderCreateError::InvalidPath(_))
+        ));
+        assert!(!root.join("RolledBack").exists());
+
+        // A name the library hides is refused before anything is created.
+        assert!(matches!(
+            create_folder_under_lock(&root, &root, "node_modules", Some(("_目录.md", b"# x\n"))),
+            Err(FolderCreateError::InvalidPath(_))
+        ));
+        assert!(!root.join("node_modules").exists());
+
+        // Pre-existing folder is reused for initial_file and preserved if initial_file fails.
+        let existing_empty = create_folder_under_lock(&root, &root, "PreExisting", None).unwrap();
+        assert!(matches!(
+            create_folder_under_lock(&root, &root, "PreExisting", Some(("../bad.md", b"# x\n"))),
+            Err(FolderCreateError::InvalidPath(_))
+        ));
+        assert!(existing_empty.is_dir());
+        let with_idx = create_folder_under_lock(&root, &root, "PreExisting", Some(("_目录.md", b"# Pre\n"))).unwrap();
+        assert_eq!(fs::read_to_string(with_idx.join("_目录.md")).unwrap(), "# Pre\n");
+        assert!(matches!(
+            create_folder_under_lock(&root, &root, "PreExisting", Some(("_目录.md", b"# Overwrite\n"))),
+            Err(FolderCreateError::AlreadyExists(ref s)) if s == "PreExisting/_目录.md"
+        ));
+        assert_eq!(fs::read_to_string(with_idx.join("_目录.md")).unwrap(), "# Pre\n");
+
+        // Pre-existing file at folder path is rejected without overwriting.
+        fs::write(root.join("Occupied"), b"file").unwrap();
+        assert!(matches!(
+            create_folder_under_lock(&root, &root, "Occupied", Some(("_目录.md", b"# x\n"))),
+            Err(FolderCreateError::AlreadyExists(ref s)) if s == "Occupied"
+        ));
+
+        // remove_empty_folder removes empty subfolder, rejects non-empty, root, and outside.
+        assert!(remove_empty_folder(&root, &root).is_err());
+        assert!(remove_empty_folder(&root, &outside).is_err());
+        assert!(remove_empty_folder(&root, &with_idx).is_err());
+        assert!(with_idx.join("_目录.md").is_file());
+        remove_empty_folder(&root, &sub).unwrap();
+        assert!(!sub.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_drops_saved_inverse_for_replacement_note() {
+        let dir = std::env::temp_dir().join(format!("marklore-ixfix8-invdrop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let r = root.join("Ref.md");
+        fs::write(&a, "# A\n").unwrap();
+        let before_disk = "# Ref\n\n[A1](A.md) and [A2](A.md).\n";
+        fs::write(&r, before_disk).unwrap();
+
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        let out = test_exec_rename(&root, &plan, true, &HashMap::new(), &backups).unwrap();
+        let mut batch = out.undo.unwrap();
+        let (_, disk_before, disk_after) = out
+            .disk_rewrites
+            .iter()
+            .find(|(p, _, _)| same_path_ci(p, &r))
+            .unwrap();
+        let live_before = "# Ref\n\n[A1](B.md) and [A2](A.md).\n";
+        let patch = DraftPatch::from_texts(r.clone(), disk_before.clone(), disk_after.clone());
+        let applied = apply_draft_patch_preserving_edits(live_before, &patch);
+        assert!(batch
+            .record_applied_draft_patch(&r, live_before, &applied, &backups)
+            .unwrap());
+
+        // Scenario 1 (review-ixfix8 #2): replacement note with same two links + extra paragraph
+        // saved over Ref.md, then dirty draft edits it with another sentence.
+        let replacement = "# Ref\n\n[A1](B.md) and [A2](B.md).\n\nReplacement paragraph.\n";
+        fs::write(&r, replacement).unwrap();
+        let mut drafts = HashMap::new();
+        drafts.insert(
+            path_key(&r.to_string_lossy()),
+            format!("{replacement}\nExtra sentence.\n"),
+        );
+        let mut batch1 = batch.clone();
+        let (undone1, skipped1) =
+            undo_last_move_recoverable(&mut batch1, &drafts, &backups).unwrap();
+        assert!(a.exists());
+        assert_eq!(skipped1, vec!["Ref.md".to_string()]);
+        assert!(undone1.draft_patches.is_empty());
+        assert_eq!(fs::read_to_string(&r).unwrap(), replacement);
+
+        // Scenario 2: externally recreate Ref.md with identical `after` bytes (new FileIdentity)
+        // plus dirty draft -> identity check on destination skips Ref.md and drops draft patch.
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&r, before_disk).unwrap();
+        let plan2 = test_plan_rename(&root, &root, "A.md", "B", &HashMap::new()).unwrap();
+        let out2 = test_exec_rename(&root, &plan2, true, &HashMap::new(), &backups).unwrap();
+        let mut batch2 = out2.undo.unwrap();
+        assert!(batch2
+            .record_applied_draft_patch(&r, live_before, &applied, &backups)
+            .unwrap());
+        replace_keeping_old(&r, &dir.join("held.md"), |p| create_file_atomic_no_replace(p, disk_after.as_bytes()).unwrap());
+        let mut drafts2 = HashMap::new();
+        drafts2.insert(
+            path_key(&r.to_string_lossy()),
+            format!("{disk_after}\nTyped in replacement.\n"),
+        );
+        let (undone2, skipped2) =
+            undo_last_move_recoverable(&mut batch2, &drafts2, &backups).unwrap();
+        assert!(a.exists());
+        assert_eq!(skipped2, vec!["Ref.md".to_string()]);
+        assert!(undone2.draft_patches.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_refuses_draft_inverse_on_replaced_note() {
+        let dir = std::env::temp_dir().join(format!("marklore-tw2-draftid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let r = root.join("Ref.md");
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&r, "# Ref\n\nOriginal [A](A.md).\n").unwrap();
+
+        let dirty = "# Ref\n\nUnsaved draft [A](A.md).\n".to_string();
+        let mut drafts = HashMap::new();
+        drafts.insert(path_key(&r.to_string_lossy()), dirty);
+
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let out = test_exec_rename(&root, &plan, true, &drafts, &backups).unwrap();
+        let mut batch = out.undo.unwrap();
+        assert_eq!(out.draft_patches.len(), 1);
+
+        // Close Ref.md without saving, then replace it with a different note holding the same link.
+        let replacement = "# Replaced\n\nDifferent [A](B.md).\n";
+        fs::remove_file(&r).unwrap();
+        fs::write(&r, replacement).unwrap();
+
+        let mut replacement_drafts = HashMap::new();
+        replacement_drafts.insert(
+            path_key(&r.to_string_lossy()),
+            format!("{replacement}\nExtra sentence.\n"),
+        );
+        let (undone, skipped) =
+            undo_last_move_recoverable(&mut batch, &replacement_drafts, &backups).unwrap();
+        assert!(a.exists());
+        assert!(!root.join("B.md").exists());
+        assert_eq!(skipped, vec!["Ref.md".to_string()]);
+        assert!(undone.draft_patches.is_empty());
+        assert_eq!(fs::read_to_string(&r).unwrap(), replacement);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_and_undo_v1_sidecar_preserves_verifiable_actions_and_refuses_unverified_inverses() {
+        let dir = std::env::temp_dir().join(format!("marklore-tw2-v1sidecar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let b = root.join("B.md");
+        let clean_ref = root.join("CleanRef.md");
+        let dirty_ref = root.join("DirtyRef.md");
+        fs::write(&b, "# B\n").unwrap();
+        let move_id = path_identity(&b).unwrap();
+        let clean_before = "# Clean\n\nSee [A](A.md).\n";
+        let clean_after = "# Clean\n\nSee [A](B.md).\n";
+        fs::write(&clean_ref, clean_after).unwrap();
+        let clean_bk = backups::backup(&backups, &clean_ref, clean_before.as_bytes()).unwrap();
+        let clean_ab = backups::backup(&backups, &clean_ref, clean_after.as_bytes()).unwrap();
+
+        let dirty_before = "# Dirty\n\nSee [A](A.md).\n";
+        let dirty_after = "# Dirty\n\nSee [A](B.md).\n";
+        fs::write(&dirty_ref, dirty_before).unwrap();
+        let dirty_bk = backups::backup(&backups, &dirty_ref, dirty_before.as_bytes()).unwrap();
+        let dirty_ab = backups::backup(&backups, &dirty_ref, dirty_after.as_bytes()).unwrap();
+
+        let id_cols = |id: &FileIdentity| {
+            let (secs, nanos) = match id.modified {
+                Some(t) => {
+                    let d = t.duration_since(std::time::UNIX_EPOCH).unwrap();
+                    (d.as_secs().to_string(), d.subsec_nanos().to_string())
+                }
+                None => ("-".to_string(), "-".to_string()),
+            };
+            format!("{}\t{}\t{}\t{secs}\t{nanos}", id.volume_or_dev, id.file_id, id.size)
+        };
+        let v1_text = format!(
+            "marklore-last-move 1\n\
+             kind\trename\tA.md\tB.md\n\
+             links\t1\n\
+             move\t{}\t{}\n\
+             move_id\t0\t{}\n\
+             write\t{}\t{}\t{}\t{}\n\
+             write_after\t0\t{}\n\
+             write_edit\t0\t16\t20\tB.md\tA.md\n\
+             draft\t{}\t{}\t{}\t{}\n\
+             draft_after\t0\t{}\n\
+             draft_edit\t0\t16\t20\tB.md\tA.md\n",
+            a.display(),
+            b.display(),
+            id_cols(&move_id),
+            clean_ref.display(),
+            backups::sha256_hex(clean_before.as_bytes()),
+            backups::sha256_hex(clean_after.as_bytes()),
+            clean_bk.display(),
+            clean_ab.display(),
+            dirty_ref.display(),
+            backups::sha256_hex(dirty_before.as_bytes()),
+            backups::sha256_hex(dirty_after.as_bytes()),
+            dirty_bk.display(),
+            dirty_ab.display(),
+        );
+        let mut batch = UndoBatch::parse(&v1_text).expect("v1 sidecar should parse");
+        assert_eq!(batch.move_ids, vec![Some(move_id)]);
+        assert_eq!(batch.writes.len(), 1);
+        assert_eq!(batch.writes[0].inverse_edits.len(), 1);
+        assert_eq!(batch.draft_undos.len(), 1);
+        assert_eq!(batch.draft_undos[0].inverse_edits.len(), 1);
+
+        let mut drafts = HashMap::new();
+        drafts.insert(
+            path_key(&dirty_ref.to_string_lossy()),
+            format!("{dirty_after}\nExtra.\n"),
+        );
+        let (undone, skipped) =
+            undo_last_move_recoverable(&mut batch, &drafts, &backups).unwrap();
+        assert!(a.exists());
+        assert!(!b.exists());
+        assert_eq!(fs::read_to_string(&clean_ref).unwrap(), clean_before);
+        assert_eq!(skipped, vec!["DirtyRef.md".to_string()]);
+        assert!(undone.draft_patches.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn title_only_rename_refuses_replaced_source_instead_of_adopting_identity() {
+        let dir = std::env::temp_dir().join(format!("marklore-tw2-titleonly-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        fs::write(&a, "# Different\n").unwrap();
+
+        let drafts = HashMap::new();
+        let plan = test_plan_rename(&root, &root, "A.md", "A", &drafts).unwrap();
+        assert_eq!(plan.source, plan.target);
+        assert!(plan.heading.is_some());
+        assert!(plan.source_id.is_some());
+
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        let replacement = "# Different\n\nReplacement.\n";
+        let err = execute_library_rename_with_hooks(
+            Some(&root),
+            scope,
+            &plan,
+            true,
+            &drafts,
+            true,
+            &backups,
+            None,
+            hooks(
+                || {
+                    fs::remove_file(&a).unwrap();
+                    fs::write(&a, replacement).unwrap();
+                },
+                || {},
+                |_, _| {},
+            ),
+        )
+        .unwrap_err();
+        assert!(err.contains("修改或替换"), "unexpected: {err}");
+        assert_eq!(fs::read_to_string(&a).unwrap(), replacement);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The note replaced by the same bytes while it is rewritten, whether
+    /// moved aside or deleted (the rewrite holds it open, so a deleted note's
+    /// number cannot pass to its replacement), is left alone.
+    #[test]
+    fn rewrite_note_refuses_identical_byte_replacement() {
+        let dir = std::env::temp_dir().join(format!("marklore-tw2-rewrite-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let note = root.join("Note.md");
+        let orig_text = "# Note\n\nSee [Missing](Missing.md).\n";
+
+        for deleted in [false, true] {
+            fs::write(&note, orig_text).unwrap();
+            let err = rewrite_note(&note, &backups, |t| {
+                let recreate = |p: &Path| {
+                    create_file_atomic_no_replace_with_id_locked(p, orig_text.as_bytes()).unwrap();
+                };
+                if deleted {
+                    fs::remove_file(&note).unwrap();
+                    recreate(&note);
+                } else {
+                    replace_keeping_old(&note, &dir.join("held.md"), recreate);
+                }
+                Some(t.replace("Missing.md", "Fixed.md"))
+            })
+            .unwrap_err();
+            assert!(err.contains("修改或替换"), "deleted {deleted}, unexpected: {err}");
+            assert_eq!(fs::read_to_string(&note).unwrap(), orig_text);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewrite_note_ends_added_lines_as_the_note_does() {
+        let dir = std::env::temp_dir().join(format!("marklore-core3-added-eol-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let note = root.join("Note.md");
+
+        // A line added after the last one: an empty range of the note.
+        fs::write(&note, "# Note\r\n\r\nSee [A](A.md).\r\n").unwrap();
+        rewrite_note(&note, &backups, |t| Some(format!("{t}Also [B](B.md).\n"))).unwrap().expect("rewritten");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "# Note\r\n\r\nSee [A](A.md).\r\nAlso [B](B.md).\r\n");
+
+        // A line split in two, and a line added to a last line without a line end.
+        fs::write(&note, "a\r\nb [x](x.md) c\r\nlast").unwrap();
+        rewrite_note(&note, &backups, |t| Some(t.replace(" c\n", "\nc\n").replace("last", "last\nmore")))
+            .unwrap()
+            .expect("rewritten");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "a\r\nb [x](x.md)\r\nc\r\nlast\r\nmore");
+
+        // Each changed range on its own: the lines around keep their own ends.
+        for (raw, updated, expected) in [
+            ("a\r\nb\r\n", "a\nnew\nb\n", "a\r\nnew\r\nb\r\n"),
+            ("a\nb\r\nc\n", "a\nb\nc\nnew\n", "a\nb\r\nc\nnew\r\n"),
+            ("a\rb\r", "a\rb\rnew\n", "a\rb\rnew\n"),
+            ("a\nb", "a\nb\nnew", "a\nb\nnew"),
+        ] {
+            let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+            let updated = updated.replace('\r', "\n");
+            assert_eq!(splice_onto_raw(raw, &normalized, &updated).as_deref(), Some(expected), "{raw:?}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_refuses_when_prepared_rewrite_drifts_before_first_change() {
+        let dir = std::env::temp_dir().join(format!("marklore-tw2-pre-drift-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let (backups, lmp) = (dir.join("backups"), dir.join("last-move.txt"));
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let r = root.join("Ref.md");
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&r, "# Ref\n\nSee [A](A.md).\n").unwrap();
+        fs::write(&lmp, "previous-undo").unwrap();
+
+        let drafts = HashMap::new();
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        let external = "# Ref\n\nExternal edit [A](A.md).\n";
+        let err = execute_library_rename_with_hooks(
+            Some(&root),
+            scope,
+            &plan,
+            true,
+            &drafts,
+            true,
+            &backups,
+            Some(&lmp),
+            hooks(
+                || {},
+                || fs::write(&r, external).unwrap(),
+                |_, _| {},
+            ),
+        )
+        .unwrap_err();
+        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        assert!(a.exists());
+        assert!(!root.join("B.md").exists());
+        assert_eq!(fs::read_to_string(&r).unwrap(), external);
+        assert_eq!(fs::read_to_string(&lmp).unwrap(), "previous-undo");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_rolls_back_move_and_prior_writes_on_late_drift() {
+        let dir = std::env::temp_dir().join(format!("marklore-tw2-late-drift-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let (backups, lmp) = (dir.join("backups"), dir.join("last-move.txt"));
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let r1 = root.join("Ref1.md");
+        let r2 = root.join("Ref2.md");
+        fs::write(&a, "# A\n").unwrap();
+        let r1_orig = "# Ref1\n\nSee [A](A.md).\n";
+        let r2_orig = "# Ref2\n\nSee [A](A.md).\n";
+        fs::write(&r1, r1_orig).unwrap();
+        fs::write(&r2, r2_orig).unwrap();
+        fs::write(&lmp, "previous-undo").unwrap();
+
+        let drafts = HashMap::new();
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        let external = "# Drifted\n\nExternal edit [A](A.md).\n";
+        let mut drifted: Option<PathBuf> = None;
+        let err = execute_library_rename_with_hooks(
+            Some(&root),
+            scope,
+            &plan,
+            true,
+            &drafts,
+            true,
+            &backups,
+            Some(&lmp),
+            hooks(
+                || {},
+                || {},
+                |idx, path| {
+                    if idx == 1 {
+                        drifted = Some(path.to_path_buf());
+                        fs::write(path, external).unwrap();
+                    }
+                },
+            ),
+        )
+        .unwrap_err();
+        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        assert!(a.exists());
+        assert!(!root.join("B.md").exists());
+        let drifted = drifted.expect("second write should run");
+        assert_eq!(fs::read_to_string(&drifted).unwrap(), external);
+        let (other, other_orig) = if same_path_ci(&drifted, &r2) {
+            (&r1, r1_orig)
+        } else {
+            (&r2, r2_orig)
+        };
+        assert_eq!(fs::read_to_string(other).unwrap(), other_orig);
+        assert_eq!(fs::read_to_string(&lmp).unwrap(), "previous-undo");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_file_atomic_no_replace_waits_while_write_lock_held() {
+        let dir = std::env::temp_dir().join(format!("marklore-tw2-trycreate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("Page.md");
+
+        let guard = lock_tree_writes();
+        let d = dest.clone();
+        let waiter = std::thread::spawn(move || create_file_atomic_no_replace_with_id(&d, b"# Page\n"));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!dest.exists());
+        drop(guard);
+
+        let created = waiter.join().unwrap().expect("creation runs once the lock is free");
+        assert_eq!(created.size, 7);
+        assert_eq!(fs::read_to_string(&dest).unwrap(), "# Page\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_draft_updates_and_save_waits_for_tree_write_lock() {
+        let dir = std::env::temp_dir().join(format!("marklore-tw2-deferlock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let (backups, lmp) = (dir.join("backups"), dir.join("last-move.txt"));
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let r = root.join("Ref.md");
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&r, "# Ref\n\nSee [A](A.md).\n").unwrap();
+
+        let snap = "# Ref\n\nDraft start.\nSee [A](A.md).\n".to_string();
+        let mut drafts = HashMap::new();
+        drafts.insert(path_key(&r.to_string_lossy()), snap);
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let out = test_exec_rename(&root, &plan, true, &drafts, &backups).unwrap();
+        let mut batch = out.undo.unwrap();
+        let live_before = "# Ref\n\nDraft start.\nConcurrent.\nSee [A](A.md).\n".to_string();
+        let applied = apply_draft_patch_preserving_edits(&live_before, &out.draft_patches[0]);
+
+        let guard = lock_tree_writes();
+        let r_c = r.clone();
+        let backups_c = backups.clone();
+        let lmp_c = lmp.clone();
+        let handle = std::thread::spawn(move || {
+            batch
+                .apply_draft_updates_and_save(&[(r_c, live_before, applied)], &backups_c, &lmp_c)
+                .unwrap();
+            batch
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!lmp.exists(), "deferred undo wrote sidecar while write lock was held");
+        drop(guard);
+
+        let updated = handle.join().unwrap();
+        assert!(lmp.exists());
+        assert_eq!(UndoBatch::load(&lmp), Some(updated));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unify_pre_undo_recovers_moved_and_rewritten_note_after_exit_before_final_save() {
+        let dir = std::env::temp_dir().join(format!("marklore-treesafe-unify-preundo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let (backups, lmp) = (dir.join("backups"), dir.join("last-move.txt"));
+        fs::create_dir_all(&root).unwrap();
+        let old_note = root.join("old.md");
+        let new_note = root.join("Target Title.md");
+        let keep_note = root.join("Keep.md");
+        let idx = root.join("_目录.md");
+        let old_bytes = b"Body without heading.\n";
+        let keep_bytes = b"# Keep\r\n\r\nUninvolved note stays exact.\r\n";
+        let idx_bytes = b"# Root\n\n- [Target Title](old.md)\n- [Keep](Keep.md)\n";
+        fs::write(&old_note, old_bytes).unwrap();
+        fs::write(&keep_note, keep_bytes).unwrap();
+        fs::write(&idx, idx_bytes).unwrap();
+
+        let pre_move_id = path_identity(&old_note).unwrap();
+        let mut captured_pre_undo = None;
+        let (outcome, count) = execute_unify_with_undo_hook(
+            &root,
+            &root,
+            false,
+            None,
+            None,
+            &HashMap::new(),
+            &backups,
+            Some(&lmp),
+            |_, _| {},
+            || {
+                // Capture pre_undo right after atomic disk rewrites, before final undo save.
+                captured_pre_undo = UndoBatch::load(&lmp);
+            },
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert!(new_note.exists());
+        assert!(!old_note.exists());
+        assert_eq!(fs::read(&keep_note).unwrap(), keep_bytes);
+
+        let mut pre_undo = captured_pre_undo.expect("pre_undo must be saved before moves");
+        assert_eq!(pre_undo.move_ids, vec![Some(pre_move_id.clone())]);
+        assert!(pre_undo.writes.iter().any(|w| same_path_ci(&w.path, &new_note) && w.after_id.is_none()));
+        assert_ne!(path_identity(&new_note).as_ref(), Some(&pre_move_id));
+
+        // Simulate app restart after crash between atomic rewrite and final undo save.
+        let (undone, skipped) =
+            undo_last_move_recoverable(&mut pre_undo, &HashMap::new(), &backups).unwrap();
+        assert!(skipped.is_empty(), "expected clean undo: {skipped:?}");
+        assert_eq!(undone.moves.len(), 1);
+        assert!(old_note.exists());
+        assert!(!new_note.exists());
+        assert_eq!(fs::read(&old_note).unwrap(), old_bytes);
+        assert_eq!(fs::read(&idx).unwrap(), idx_bytes);
+        assert_eq!(fs::read(&keep_note).unwrap(), keep_bytes);
+
+        // Final saved undo still rejects an external byte-identical replacement after commit.
+        let _ = outcome;
+        let (out2, _) = execute_unify_with_undo(
+            &root,
+            &root,
+            false,
+            None,
+            None,
+            &HashMap::new(),
+            &backups,
+            Some(&lmp),
+        )
+        .unwrap();
+        let mut final_undo = out2.undo.expect("final undo");
+        let rewritten_bytes = fs::read(&new_note).unwrap();
+        fs::remove_file(&new_note).unwrap();
+        create_file_atomic_no_replace(&new_note, &rewritten_bytes).unwrap();
+        let err = undo_last_move_recoverable(&mut final_undo, &HashMap::new(), &backups).unwrap_err();
+        assert!(err.contains("修改或替换"), "unexpected: {err}");
+        assert_eq!(fs::read(&keep_note).unwrap(), keep_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_refuses_when_external_sync_adds_new_link_during_backup_prep() {
+        let dir = std::env::temp_dir().join(format!("marklore-treesafe-extlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        let (backups, lmp) = (dir.join("backups"), dir.join("last-move.txt"));
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let unlinked = root.join("Unlinked.md");
+        let keep = root.join("Keep.md");
+        let keep_bytes = b"# Keep\r\n\r\nUntouched bytes.\r\n";
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&unlinked, "# Unlinked\n\nNo links yet.\n").unwrap();
+        fs::write(&keep, keep_bytes).unwrap();
+        fs::write(&lmp, "previous-undo").unwrap();
+
+        let drafts = HashMap::new();
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        assert!(plan.affected.is_empty());
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+
+        // Case 1: external sync adds a link into an existing previously-unlinked note during backup prep.
+        let added_link = "# Unlinked\n\nSynced [A](A.md).\n";
+        let err = execute_library_rename_with_hooks(
+            Some(&root),
+            scope,
+            &plan,
+            true,
+            &drafts,
+            true,
+            &backups,
+            Some(&lmp),
+            hooks(
+                || {},
+                || fs::write(&unlinked, added_link).unwrap(),
+                |_, _| {},
+            ),
+        )
+        .unwrap_err();
+        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        assert!(a.exists());
+        assert!(!root.join("B.md").exists());
+        assert_eq!(fs::read_to_string(&unlinked).unwrap(), added_link);
+        assert_eq!(fs::read_to_string(&lmp).unwrap(), "previous-undo");
+        assert_eq!(fs::read(&keep).unwrap(), keep_bytes);
+
+        // Reset Unlinked.md and test Case 2: external sync creates a brand-new note linking to A.md.
+        fs::write(&unlinked, "# Unlinked\n\nNo links yet.\n").unwrap();
+        let synced = root.join("Synced.md");
+        let synced_text = "# Synced\n\nPoints at [A](A.md).\n";
+        let err2 = execute_library_rename_with_hooks(
+            Some(&root),
+            scope,
+            &plan,
+            true,
+            &drafts,
+            true,
+            &backups,
+            Some(&lmp),
+            hooks(
+                || {},
+                || fs::write(&synced, synced_text).unwrap(),
+                |_, _| {},
+            ),
+        )
+        .unwrap_err();
+        assert!(err2.contains("刚被修改"), "unexpected: {err2}");
+        assert!(a.exists());
+        assert!(!root.join("B.md").exists());
+        assert_eq!(fs::read_to_string(&synced).unwrap(), synced_text);
+        assert_eq!(fs::read_to_string(&lmp).unwrap(), "previous-undo");
+        assert_eq!(fs::read(&keep).unwrap(), keep_bytes);
+
+        // Case 3: external sync adds A.md into an initially-unmodified _目录.md during backup prep.
+        fs::remove_file(&synced).unwrap();
+        let idx = root.join("_目录.md");
+        let idx_orig = "# Root\n\n- [Keep](Keep.md)\n";
+        fs::write(&idx, idx_orig).unwrap();
+        let plan_with_idx = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let idx_synced = "# Root\n\n- [Keep](Keep.md)\n- [A](A.md)\n";
+        let err3 = execute_library_rename_with_hooks(
+            Some(&root),
+            scope,
+            &plan_with_idx,
+            true,
+            &drafts,
+            true,
+            &backups,
+            Some(&lmp),
+            hooks(
+                || {},
+                || fs::write(&idx, idx_synced).unwrap(),
+                |_, _| {},
+            ),
+        )
+        .unwrap_err();
+        assert!(err3.contains("刚被修改"), "unexpected: {err3}");
+        assert!(a.exists());
+        assert!(!root.join("B.md").exists());
+        assert_eq!(fs::read_to_string(&idx).unwrap(), idx_synced);
+        assert_eq!(fs::read_to_string(&lmp).unwrap(), "previous-undo");
+        assert_eq!(fs::read(&keep).unwrap(), keep_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_repair_relocate_same_root_other_root_other_drive_and_missing() {
+        let dir = std::env::temp_dir().join(format!("marklore-crossroot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root1 = dir.join("root1");
+        let root2 = dir.join("root2");
+        let outside = dir.join("outside");
+        let backups = dir.join("backups");
+
+        let idx_orig = "# 目录\r\n\r\n- [保留](keep.md)\r\n- [同库缺失](same.md)\r\n- [跨库缺失](missing.md)\r\n- [外链缺失](../root2/old.md)\r\n";
+        let keep_bytes = b"# Keep\r\nUntouched note.\r\n";
+        let same_target_bytes = b"# Same Target\r\nStay untouched.\r\n";
+        let other_target_bytes = b"# Other Root Target\r\nNever modified or moved.\r\n";
+        let other_sibling_bytes = b"# Found In Root2\r\nUntouched.\r\n";
+        let other_keep_bytes = b"# Root2 Untouched\r\nKeep byte-for-byte.\r\n";
+        let outside_bytes = b"# Outside\r\nNot in library.\r\n";
+
+        fs::create_dir_all(root1.join("sub")).unwrap();
+        fs::create_dir_all(root2.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let idx_path = root1.join("_目录.md");
+        let keep_path = root1.join("keep.md");
+        let same_target = root1.join("sub").join("same.md");
+        let other_target = root2.join("sub").join("target note.md");
+        let other_sibling = root2.join("found.md");
+        let other_keep = root2.join("untouched.md");
+        let outside_note = outside.join("stray.md");
+
+        fs::write(&idx_path, idx_orig.as_bytes()).unwrap();
+        fs::write(&keep_path, keep_bytes).unwrap();
+        fs::write(&same_target, same_target_bytes).unwrap();
+        fs::write(&other_target, other_target_bytes).unwrap();
+        fs::write(&other_sibling, other_sibling_bytes).unwrap();
+        fs::write(&other_keep, other_keep_bytes).unwrap();
+        fs::write(&outside_note, outside_bytes).unwrap();
+
+        let roots = vec![root1.clone(), root2.clone()];
+
+        // 1. Same root: unchanged relative-link behaviour + byte-for-byte undo.
+        let (out_same, msg_same) = apply_index_repair(
+            &roots,
+            &idx_path,
+            "same.md",
+            &IndexRepairAction::Relocate(same_target.clone()),
+            &HashMap::new(),
+            &backups,
+            None,
+        )
+        .unwrap();
+        assert_eq!(msg_same, "链接已改为指向“same.md”");
+        assert_eq!(
+            fs::read(&idx_path).unwrap(),
+            idx_orig.replace("(same.md)", "(sub/same.md)").as_bytes()
+        );
+        assert_eq!(fs::read(&same_target).unwrap(), same_target_bytes);
+        assert_eq!(fs::read(&keep_path).unwrap(), keep_bytes);
+        let batch_same = out_same.undo.unwrap();
+        test_undo(&batch_same, &HashMap::new(), &backups).unwrap();
+        assert_eq!(fs::read(&idx_path).unwrap(), idx_orig.as_bytes());
+
+        // 2. Other root on the same drive: relative link matching link_picker_rel, target untouched, undo byte-for-byte.
+        let cands = index_repair_candidates(&root2, &idx_path, idx_orig, &root1.join("target note.md"));
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].path, other_target);
+        assert_eq!(cands[0].rel, "../root2/sub/target note.md");
+
+        let (out_cross, msg_cross) = apply_index_repair(
+            &roots,
+            &idx_path,
+            "missing.md",
+            &IndexRepairAction::Relocate(other_target.clone()),
+            &HashMap::new(),
+            &backups,
+            None,
+        )
+        .unwrap();
+        assert_eq!(msg_cross, "链接已改为指向“target note.md”");
+        assert!(out_cross.moves.is_empty());
+        let expected_rel = crate::backlinks::encode_link_path(
+            &crate::backlinks::link_picker_rel(&idx_path, &other_target).unwrap(),
+        );
+        assert_eq!(expected_rel, "../root2/sub/target%20note.md");
+        assert_eq!(
+            fs::read(&idx_path).unwrap(),
+            idx_orig
+                .replace("(missing.md)", &format!("({expected_rel})"))
+                .as_bytes()
+        );
+        assert_eq!(fs::read(&other_target).unwrap(), other_target_bytes);
+        assert_eq!(fs::read(&keep_path).unwrap(), keep_bytes);
+        assert_eq!(fs::read(&other_keep).unwrap(), other_keep_bytes);
+
+        let batch_cross = out_cross.undo.unwrap();
+        test_undo(&batch_cross, &HashMap::new(), &backups).unwrap();
+        assert_eq!(fs::read(&idx_path).unwrap(), idx_orig.as_bytes());
+        assert_eq!(fs::read(&other_target).unwrap(), other_target_bytes);
+        assert_eq!(fs::read(&keep_path).unwrap(), keep_bytes);
+        assert_eq!(fs::read(&other_keep).unwrap(), other_keep_bytes);
+
+        // Relocating an entry whose missing target already lives in root2 to another file in root2.
+        let (out_cross_sib, _) = apply_index_repair(
+            &roots,
+            &idx_path,
+            "../root2/old.md",
+            &IndexRepairAction::Relocate(other_sibling.clone()),
+            &HashMap::new(),
+            &backups,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(&idx_path).unwrap(),
+            idx_orig.replace("(../root2/old.md)", "(../root2/found.md)").as_bytes()
+        );
+        let batch_sib = out_cross_sib.undo.unwrap();
+        test_undo(&batch_sib, &HashMap::new(), &backups).unwrap();
+        assert_eq!(fs::read(&idx_path).unwrap(), idx_orig.as_bytes());
+        assert_eq!(fs::read(&other_sibling).unwrap(), other_sibling_bytes);
+
+        // 3. Target missing (same root or other root) or outside all roots: refused with the same message.
+        for bad in [
+            root1.join("nonexistent.md"),
+            root2.join("nonexistent.md"),
+            outside_note.clone(),
+        ] {
+            let err = apply_index_repair(
+                &roots,
+                &idx_path,
+                "missing.md",
+                &IndexRepairAction::Relocate(bad),
+                &HashMap::new(),
+                &backups,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err, "目标不在笔记库中，或已不存在");
+        }
+        assert_eq!(fs::read(&idx_path).unwrap(), idx_orig.as_bytes());
+        assert_eq!(fs::read(&outside_note).unwrap(), outside_bytes);
+        assert_eq!(fs::read(&keep_path).unwrap(), keep_bytes);
+        assert_eq!(fs::read(&other_keep).unwrap(), other_keep_bytes);
+
+        // 4. Other Windows drive (`file:///`) via relocate_index_text and rewrite_links.
+        let win_idx = Path::new(r"C:\Lib1\_目录.md");
+        let win_to = Path::new(r"E:\Other Drive\target 1.md");
+        let win_text = "# 目录\n\n- [保留](keep.md)\n- [缺失](missing.md)\n- [尖括号](<missing.md>)\n- [锚点](missing.md#sec)\n";
+        let picker_href = crate::backlinks::encode_link_path(
+            &crate::backlinks::link_picker_rel(win_idx, win_to).unwrap(),
+        );
+        assert_eq!(picker_href, "file:///E:/Other%20Drive/target%201.md");
+
+        let rewritten = relocate_index_text(
+            win_text,
+            win_idx,
+            "C:/Lib1/missing.md",
+            win_to,
+        )
+        .unwrap();
+        assert_eq!(
+            rewritten,
+            "# 目录\n\n- [保留](keep.md)\n- [缺失](file:///E:/Other%20Drive/target%201.md)\n- [尖括号](<file:///E:/Other Drive/target 1.md>)\n- [锚点](file:///E:/Other%20Drive/target%201.md#sec)\n"
+        );
+
+        // Verbatim \\?\E:\... and parentheses / CJK across drives; UNC stays untouched.
+        let verbatim = relocate_index_text(
+            "- [缺失](missing.md)\n",
+            win_idx,
+            "C:/Lib1/missing.md",
+            Path::new(r"\\?\E:\笔记库\note (1).md"),
+        )
+        .unwrap();
+        assert_eq!(verbatim, "- [缺失](file:///E:/笔记库/note%20%281%29.md)\n");
+
+        let unc = relocate_index_text(
+            "- [缺失](missing.md)\n",
+            win_idx,
+            "C:/Lib1/missing.md",
+            Path::new(r"\\server\share\net.md"),
+        );
+        assert_eq!(unc, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_folder_with_index_and_checked_recycle() {
+        assert_eq!(starter_index_name_for(None), "_目录.md");
+        assert_eq!(starter_index_name_for(Some("_目录.md")), "_目录.md");
+        assert_eq!(starter_index_name_for(Some("SUMMARY.md")), "SUMMARY.md");
+        assert_eq!(starter_index_name_for(Some("summary.md")), "SUMMARY.md");
+
+        let dir = std::env::temp_dir().join(format!("marklore-indexband-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("kb");
+        fs::create_dir_all(&root).unwrap();
+
+        // While another tree write holds the lock, create_folder_with_index waits for it, then runs.
+        let waited = {
+            let held = lock_tree_writes();
+            let r = root.clone();
+            let waiter = std::thread::spawn(move || {
+                create_folder_with_index(Some(&r), &r, "Waited", "_目录.md", b"# W\n")
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!root.join("Waited").exists());
+            drop(held);
+            waiter.join().unwrap()
+        };
+        assert_eq!(fs::read_to_string(waited.unwrap().index_path).unwrap(), "# W\n");
+
+        // Invalid index name fails cleanly without leaving an empty folder behind.
+        let bad = {
+            let _held = lock_tree_writes();
+            create_folder_with_index_under_lock(Some(&root), &root, "BadIdx", "other.md", b"# X\n")
+        };
+        assert!(matches!(bad, Err(FolderCreateError::InvalidPath(_))));
+        assert!(!root.join("BadIdx").exists());
+
+        // Atomic creation with SUMMARY.md starter index.
+        let init = b"# Chapter 1\n\n";
+        let created = {
+            let _held = lock_tree_writes();
+            create_folder_with_index_under_lock(
+                Some(&root),
+                &root,
+                "Chapter 1",
+                "SUMMARY.md",
+                init,
+            )
+            .unwrap()
+        };
+        assert_eq!(created.folder_path, root.join("Chapter 1"));
+        assert_eq!(created.index_path, root.join("Chapter 1").join("SUMMARY.md"));
+        assert_eq!(fs::read(&created.index_path).unwrap(), init);
+
+        // Creating the same folder again refuses with AlreadyExists.
+        let dup = {
+            let _held = lock_tree_writes();
+            create_folder_with_index_under_lock(Some(&root), &root, "Chapter 1", "SUMMARY.md", init)
+        };
+        assert!(matches!(dup, Err(FolderCreateError::AlreadyExists(_))));
+
+        // Untouched folder passes checks and fails safe as Unsupported.
+        let err = recycle_folder_with_index_matching_identity(
+            Some(&root),
+            &created.folder_path,
+            "SUMMARY.md",
+            &created.index_file_id,
+            init,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RecycleCheckedError::Unsupported(_)), "unexpected: {err:?}");
+
+        // Adding another file inside the folder -> refused as Changed.
+        let extra = created.folder_path.join("extra.md");
+        fs::write(&extra, b"# Extra\n").unwrap();
+        let err = recycle_folder_with_index_matching_identity(
+            Some(&root),
+            &created.folder_path,
+            "SUMMARY.md",
+            &created.index_file_id,
+            init,
+        )
+        .unwrap_err();
+        assert_eq!(err, RecycleCheckedError::Changed);
+        fs::remove_file(&extra).unwrap();
+
+        // Editing starter index bytes -> refused as Changed.
+        fs::write(&created.index_path, b"# Chapter 1\n\nEdited\n").unwrap();
+        let err = recycle_folder_with_index_matching_identity(
+            Some(&root),
+            &created.folder_path,
+            "SUMMARY.md",
+            &created.index_file_id,
+            init,
+        )
+        .unwrap_err();
+        assert_eq!(err, RecycleCheckedError::Changed);
+
+        // Replacing starter index with identical bytes (new FileIdentity) -> refused as Changed.
+        fs::remove_file(&created.index_path).unwrap();
+        let new_id = create_file_atomic_no_replace_with_id(&created.index_path, init).unwrap();
+        assert_ne!(new_id, created.index_file_id);
+        let err = recycle_folder_with_index_matching_identity(
+            Some(&root),
+            &created.folder_path,
+            "SUMMARY.md",
+            &created.index_file_id,
+            init,
+        )
+        .unwrap_err();
+        assert_eq!(err, RecycleCheckedError::Changed);
+
+        // Root itself is rejected as Failed.
+        let err = recycle_folder_with_index_matching_identity(
+            Some(&root),
+            &root,
+            "SUMMARY.md",
+            &new_id,
+            init,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RecycleCheckedError::Failed(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A confirmed move applies to a path spelled with other letter case
+    /// unless that spelling named a distinct entry when the move was read: in
+    /// a case-sensitive folder `chapter` stays a sibling of moved `Chapter`;
+    /// where case is ignored, or no such entry was there, it follows.
+    #[test]
+    fn case_twins_decide_whether_another_spelling_follows_a_move() {
+        let from = "/lib/Chapter".to_string();
+        let moves = vec![(from.clone(), "/lib/Archive".to_string())];
+        let none = CaseTwins::default();
+        assert_eq!(none.moved_path("/lib/Chapter/S.md", &moves), "/lib/Archive/S.md");
+        assert_eq!(none.moved_path("/lib/chapter/S.md", &moves), "/lib/Archive/S.md");
+        assert!(none.under("/lib/chapter/S.md", &from));
+        let twin = CaseTwins::default().with(Path::new("/lib"), "chapter");
+        assert_eq!(twin.moved_path("/lib/chapter/S.md", &moves), "/lib/chapter/S.md");
+        assert_eq!(twin.moved_path("/lib/Chapter/S.md", &moves), "/lib/Archive/S.md");
+        assert_eq!(twin.moved_path("/lib/CHAPTER/S.md", &moves), "/lib/Archive/S.md");
+        assert!(!twin.under("/lib/chapter/S.md", &from));
+        // A twin of a folder above the moved entry counts too.
+        let above = CaseTwins::default().with(Path::new("/"), "LIB");
+        assert_eq!(above.moved_path("/LIB/Chapter/S.md", &moves), "/LIB/Chapter/S.md");
+    }
+
+    /// `CaseTwins::read` finds a distinct case-spelled sibling only where the
+    /// filesystem keeps one apart.
+    #[test]
+    fn case_twins_read_the_filesystem_case_rules() {
+        let dir = temp_dir("case-twins");
+        fs::create_dir_all(dir.join("Chapter")).unwrap();
+        let sensitive = fs::create_dir(dir.join("chapter")).is_ok();
+        let twins = CaseTwins::read([dir.join("Chapter")]);
+        let other = dir.join("chapter").join("S.md");
+        assert_eq!(twins.under(&other.to_string_lossy(), &dir.join("Chapter").to_string_lossy()), !sensitive);
+        assert_eq!(twins == CaseTwins::default(), !sensitive);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A create in a folder with an index rewrites the index on disk and says
+    /// so, so an open copy forgets its saved identity; with the index open as a
+    /// draft it returns a patch instead and leaves the file alone.
+    #[test]
+    fn create_reports_the_rewritten_parent_index() {
+        let dir = temp_dir("create-pidx");
+        fs::write(dir.join("SUMMARY.md"), "# Index\n\n- [Old](Old.md)\n").unwrap();
+        let backups = dir.join("_backups");
+        let none = HashMap::new();
+        let (created, change) = create_entry_with_template(&dir, &dir, "A", false, None, &none, &backups, None).unwrap();
+        // The index as the create resolved its folder.
+        let idx = created.with_file_name("SUMMARY.md");
+        assert_eq!(change.draft, None);
+        assert_eq!(change.rewritten.as_deref(), Some(idx.as_path()));
+        assert!(fs::read_to_string(&idx).unwrap().contains("A.md"));
+
+        let before = fs::read_to_string(&idx).unwrap();
+        let drafts = HashMap::from([(path_key(&idx.to_string_lossy()), before.clone())]);
+        let (_, change) = create_entry_with_template(&dir, &dir, "B", false, None, &drafts, &backups, None).unwrap();
+        assert!(change.draft.is_some());
+        assert_eq!(change.rewritten, None);
+        assert_eq!(fs::read_to_string(&idx).unwrap(), before);
+
+        let plain = dir.join("Plain");
+        fs::create_dir_all(&plain).unwrap();
+        let (_, change) = create_entry_with_template(&dir, &plain, "C", false, None, &none, &backups, None).unwrap();
+        assert_eq!(change, ParentIndexChange::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An index the disk spells `_目录.MD`, reached as `_目录.md` (as
+    /// `find_index_file` gives it where case is ignored), is no twin of
+    /// itself; a distinct `_目录.md` on a case-sensitive disk still is.
+    #[test]
+    fn rewritten_index_twins_read_the_disk_spelling() {
+        let dir = temp_dir("index-twins-spelling");
+        let upper = dir.join("_目录.MD");
+        let usual = dir.join("_目录.md");
+        fs::write(&upper, "# Index\n\n- [Old](Old.md)\n").unwrap();
+        assert_ne!(CaseTwins::read([&usual]), CaseTwins::default());
+        assert_eq!(disk_spelling(&usual), upper);
+        assert_eq!(index_twins(&usual), CaseTwins::default());
+        assert_eq!(index_twins(&upper), CaseTwins::default());
+
+        if create_file_atomic_no_replace(&usual, b"# Other\n").is_ok() {
+            assert_eq!(disk_spelling(&usual), usual);
+            assert_ne!(index_twins(&usual), CaseTwins::default());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Create and trash, with the index found as `_目录.md` while the disk
+    /// spells it `_目录.MD` (a case-insensitive lookup, injected so the test
+    /// means the same on any disk): each rewrites the file the disk holds and
+    /// reports it so that a tab open on either spelling forgets its saved
+    /// identity (the test `forget_saved_identity_of` applies).
+    #[test]
+    fn create_and_trash_rewrite_an_index_found_in_another_case() {
+        let dir = temp_dir("index-other-case");
+        let upper = dir.join("_目录.MD");
+        let usual = dir.join("_目录.md");
+        fs::write(&upper, "# Index\n\n- [Old](Old.md)\n").unwrap();
+        let backups = dir.join("_backups");
+        let none = HashMap::new();
+        let lookup = |folder: &Path| {
+            let mut index = find_index_for_rewrite(folder)?;
+            index.path = folder.join("_目录.md");
+            Some(index)
+        };
+        let tab_forgets = |change: &ParentIndexChange, tab: &Path| {
+            let rewritten = change.rewritten.as_ref().expect("index rewritten");
+            change.twins.under(&tab.to_string_lossy(), &rewritten.to_string_lossy())
+        };
+
+        let (created, change) =
+            create_entry_in(&dir, &dir, "A", false, None, &none, &backups, None, lookup).unwrap();
+        let canon_dir = created.parent().unwrap();
+        assert_eq!(change.draft, None);
+        assert_eq!(change.rewritten.as_deref(), Some(canon_dir.join("_目录.MD").as_path()));
+        assert_eq!(change.twins, CaseTwins::default());
+        assert!(fs::read_to_string(&upper).unwrap().contains("A.md"));
+        assert!(tab_forgets(&change, &canon_dir.join("_目录.md")));
+        assert!(tab_forgets(&change, &canon_dir.join("_目录.MD")));
+
+        let recycled = std::cell::RefCell::new(Vec::new());
+        let recycle = |p: &Path| {
+            fs::remove_file(p).map_err(|e| e.to_string())?;
+            recycled.borrow_mut().push(p.to_path_buf());
+            Ok(())
+        };
+        let change = trash_entry_in(&dir, &created, &none, &backups, recycle, lookup).unwrap();
+        assert_eq!(recycled.borrow().as_slice(), [created.clone()]);
+        assert_eq!(change.draft, None);
+        assert_eq!(change.rewritten.as_deref(), Some(canon_dir.join("_目录.MD").as_path()));
+        assert_eq!(change.twins, CaseTwins::default());
+        assert!(!fs::read_to_string(&upper).unwrap().contains("A.md"));
+        assert!(tab_forgets(&change, &canon_dir.join("_目录.md")));
+        assert!(!usual.exists() || same_path_ci(&usual, &upper));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_and_trash_leave_a_case_twin_alone_if_the_selected_index_disappears() {
+        let dir = temp_dir("index-removed-before-rewrite");
+        let upper = dir.join("_目录.MD");
+        let usual = dir.join("_目录.md");
+        let listing = "# Index\n\n- [Old](Old.md)\n";
+        fs::write(&upper, listing).unwrap();
+        match create_file_atomic_no_replace(&usual, listing.as_bytes()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("could not create a case twin: {e}"),
+        }
+        let upper_id = path_identity(&upper).unwrap();
+        let lookup = |folder: &Path| {
+            let index = find_index_for_rewrite(folder).unwrap();
+            assert_eq!(index.path.file_name().unwrap(), "_目录.md");
+            fs::remove_file(&index.path).unwrap();
+            Some(index)
+        };
+        let backups = dir.join("_backups");
+        let drafts = HashMap::new();
+        let err = create_entry_in(&dir, &dir, "New", false, None, &drafts, &backups, None, lookup)
+            .unwrap_err();
+        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        assert!(!usual.exists());
+        assert_eq!(fs::read_to_string(&upper).unwrap(), listing);
+        assert_eq!(path_identity(&upper).as_ref(), Some(&upper_id));
+
+        fs::write(&usual, listing).unwrap();
+        let old = dir.join("Old.md");
+        fs::write(&old, "# Old\n").unwrap();
+        let change = trash_entry_in(
+            &dir, &old, &drafts, &backups,
+            |p| fs::remove_file(p).map_err(|e| e.to_string()),
+            lookup,
+        ).unwrap();
+        assert_eq!(change, ParentIndexChange::default());
+        assert!(!old.exists());
+        assert!(!usual.exists());
+        assert_eq!(fs::read_to_string(&upper).unwrap(), listing);
+        assert_eq!(path_identity(&upper).as_ref(), Some(&upper_id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// On a case-sensitive disk, `_目录.MD` hard-linked to the `_目录.md` the
+    /// lookup selected is the same file under another entry: with the
+    /// selected entry removed after lookup, create and trash write neither,
+    /// not the other spelling that still leads to the file they opened.
+    #[test]
+    fn create_and_trash_leave_a_hard_linked_case_twin_alone() {
+        let dir = temp_dir("index-hard-linked-twin");
+        let upper = dir.join("_目录.MD");
+        let usual = dir.join("_目录.md");
+        let listing = "# Index\n\n- [Old](Old.md)\n";
+        fs::write(&usual, listing).unwrap();
+        match fs::hard_link(&usual, &upper) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Case is ignored here: there is no second entry to protect.
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("could not link a case twin: {e}"),
+        }
+        let lookup = |folder: &Path| {
+            let index = find_index_for_rewrite(folder).unwrap();
+            assert_eq!(index.path.file_name().unwrap(), "_目录.md");
+            fs::remove_file(&index.path).unwrap();
+            Some(index)
+        };
+        let backups = dir.join("_backups");
+        let drafts = HashMap::new();
+        let err = create_entry_in(&dir, &dir, "New", false, None, &drafts, &backups, None, lookup)
+            .unwrap_err();
+        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        assert!(!usual.exists());
+        assert_eq!(fs::read_to_string(&upper).unwrap(), listing);
+
+        fs::hard_link(&upper, &usual).unwrap();
+        let old = dir.join("Old.md");
+        fs::write(&old, "# Old\n").unwrap();
+        let change = trash_entry_in(
+            &dir, &old, &drafts, &backups,
+            |p| fs::remove_file(p).map_err(|e| e.to_string()),
+            lookup,
+        ).unwrap();
+        assert_eq!(change, ParentIndexChange::default());
+        assert!(!old.exists());
+        assert!(!usual.exists());
+        assert_eq!(fs::read_to_string(&upper).unwrap(), listing);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The index lookup checks the file it selects through the handle that
+    /// binds it: a link in the index's place is never selected for a rewrite.
+    #[cfg(unix)]
+    #[test]
+    fn index_selected_for_a_rewrite_is_never_a_link() {
+        let dir = temp_dir("index-select-link");
+        let elsewhere = dir.join("elsewhere.md");
+        fs::write(&elsewhere, "# Elsewhere\n\n- [Old](Old.md)\n").unwrap();
+        let usual = dir.join("_目录.md");
+        std::os::unix::fs::symlink(&elsewhere, &usual).unwrap();
+        let backups = dir.join("_backups");
+        let selected = SelectedIndex::open(usual.clone());
+        let res = rewrite_selected_index(selected, &backups, |t| Some(format!("{t}- [New](New.md)\n")));
+        assert!(res.is_err(), "unexpected: {:?}", res.map(|c| c.map(|c| c.rewritten)));
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "# Elsewhere\n\n- [Old](Old.md)\n");
+        assert!(find_index_for_rewrite(&dir).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A backlink is rewritten from the very read its edit came from: one
+    /// replaced right after that read by a file with the same bytes is left
+    /// as it is, and nothing moves.
+    #[test]
+    fn rename_refuses_a_backlink_replaced_after_its_edit_was_computed() {
+        let dir = temp_dir("rename-backlink-swap");
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let r = root.join("Ref.md");
+        let text = "# Ref\n\nSee [A](A.md).\n";
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&r, text).unwrap();
+        let drafts = HashMap::new();
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        let mut swapped = None;
+        let err = execute_library_rename_with_hooks(
+            Some(&root),
+            scope,
+            &plan,
+            true,
+            &drafts,
+            true,
+            &backups,
+            None,
+            RenameHooks {
+                after_validate: || {},
+                index_found: |_: &Path| {},
+                after_read: |p: &Path| {
+                    if same_path_ci(p, &r) && swapped.is_none() {
+                        let other = dir.join("swap.tmp");
+                        fs::write(&other, text).unwrap();
+                        fs::rename(&other, &r).unwrap();
+                        swapped = path_identity(&r);
+                    }
+                },
+                after_backups: || {},
+                before_write: |_: usize, _: &Path| {},
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("修改") || err.contains("替换"), "unexpected: {err}");
+        assert!(swapped.is_some());
+        assert_eq!(path_identity(&r), swapped);
+        assert_eq!(fs::read_to_string(&r).unwrap(), text);
+        assert!(a.exists());
+        assert!(!root.join("B.md").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The folder's index replaced after lookup counts as drift even if the
+    /// replacement is a regular file with the same bytes.
+    #[cfg(unix)]
+    #[test]
+    fn rename_refuses_an_own_index_replaced_after_lookup() {
+        let dir = temp_dir("rename-index-link");
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let a = root.join("A.md");
+        let idx = root.join("_目录.md");
+        let outside = dir.join("outside.md");
+        let replacement = dir.join("replacement.md");
+        let listing = "# Index\n\n- [A](A.md)\n";
+        fs::write(&a, "# A\n").unwrap();
+        fs::write(&outside, listing).unwrap();
+        fs::write(&replacement, listing).unwrap();
+        let replacement_id = path_identity(&replacement).unwrap();
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        for replace_with_link in [true, false] {
+            fs::write(&idx, listing).unwrap();
+            let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+            let mut found = Vec::new();
+            let err = execute_library_rename_with_hooks(
+                Some(&root),
+                scope,
+                &plan,
+                true,
+                &drafts,
+                true,
+                &backups,
+                None,
+                RenameHooks {
+                    after_validate: || {},
+                    index_found: |p: &Path| {
+                        found.push(p.to_path_buf());
+                        fs::remove_file(p).unwrap();
+                        if replace_with_link {
+                            std::os::unix::fs::symlink(&outside, p).unwrap();
+                        } else {
+                            fs::rename(&replacement, p).unwrap();
+                        }
+                    },
+                    after_read: |_: &Path| {},
+                    after_backups: || {},
+                    before_write: |_: usize, _: &Path| {},
+                },
+            ).unwrap_err();
+            assert!(err.contains("刚被修改"), "unexpected: {err}");
+            assert_eq!(found.len(), 1);
+            if replace_with_link {
+                assert!(fs::symlink_metadata(&idx).unwrap().file_type().is_symlink());
+            } else {
+                assert_eq!(path_identity(&idx).as_ref(), Some(&replacement_id));
+                assert_eq!(fs::read_to_string(&idx).unwrap(), listing);
+            }
+            assert_eq!(fs::read_to_string(&outside).unwrap(), listing);
+            assert!(a.exists());
+            assert!(!root.join("B.md").exists());
+            fs::remove_file(&idx).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// One undo covers all 257 backlinks and the heading change on rename.
+    /// A rename encountering drift in the next chunk rolls back the first.
+    #[cfg(unix)]
+    #[test]
+    fn rename_and_move_rewrite_more_backlinks_than_one_chunk_can_hold() {
+        use std::collections::HashSet;
+
+        let dir = temp_dir("many-backlinks");
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let a = root.join("A.md");
+        let note_text = "# A\n";
+        fs::write(&a, note_text).unwrap();
+        let text = "See [A](A.md).\n";
+        let refs: Vec<PathBuf> = (0..257).map(|i| root.join(format!("Ref{i}.md"))).collect();
+        for r in &refs {
+            fs::write(r, text).unwrap();
+        }
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        let check_undo = |out: OpOutcome, rewritten: &str, renamed_note: Option<&str>| {
+            assert!(!a.exists());
+            assert!(out.target_path.exists());
+            assert_eq!(
+                fs::read_to_string(&out.target_path).unwrap(),
+                renamed_note.unwrap_or(note_text),
+            );
+            assert!(out.failed.is_empty(), "unexpected: {:?}", out.failed);
+            assert_eq!(out.rewritten_count, refs.len());
+            assert!(refs.iter().all(|r| fs::read_to_string(r).unwrap() == rewritten));
+            let undo = out.undo.expect("one undo covers every chunk");
+            let expected_writes: HashSet<_> =
+                refs.iter().chain(renamed_note.map(|_| &out.target_path)).collect();
+            assert_eq!(undo.writes.len(), expected_writes.len());
+            assert_eq!(
+                undo.writes.iter().map(|w| &w.path).collect::<HashSet<_>>(),
+                expected_writes,
+            );
+            let (restored, skipped) = test_undo(&undo, &drafts, &backups).unwrap();
+            assert!(skipped.is_empty(), "unexpected: {skipped:?}");
+            let expected_restores: HashSet<_> = refs.iter().chain(renamed_note.map(|_| &a)).collect();
+            assert_eq!(restored.rewritten_paths.len(), expected_restores.len());
+            assert_eq!(
+                restored.rewritten_paths.iter().collect::<HashSet<_>>(),
+                expected_restores,
+            );
+            assert!(a.exists());
+            assert!(!out.target_path.exists());
+            assert_eq!(fs::read_to_string(&a).unwrap(), note_text);
+            assert!(refs.iter().all(|r| fs::read_to_string(r).unwrap() == text));
+        };
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let out = test_exec_rename(&root, &plan, true, &drafts, &backups).unwrap();
+        check_undo(out, "See [A](B.md).\n", Some("# B\n"));
+
+        let dest = root.join("Dest");
+        fs::create_dir(&dest).unwrap();
+        let plan = plan_library_move(&root, &a, &dest, &drafts, scope).unwrap();
+        let out = execute_library_move_with_undo(scope, &plan, false, true, &drafts, &backups, None)
+            .unwrap();
+        check_undo(out, "See [A](Dest/A.md).\n", None);
+
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let previous_undo = dir.join("last-move.txt");
+        fs::write(&previous_undo, "previous-undo").unwrap();
+        let external = "Externally changed.\n";
+        let mut drifted = None;
+        let err = execute_library_rename_with_hooks(
+            Some(&root), scope, &plan, true, &drafts, true, &backups, Some(&previous_undo),
+            hooks(|| {}, || {}, |idx, path| {
+                if idx == HELD_FILES_MAX {
+                    drifted = Some(path.to_path_buf());
+                    fs::write(path, external).unwrap();
+                }
+            }),
+        ).unwrap_err();
+        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        let drifted = drifted.expect("the second chunk should run");
+        assert!(a.exists());
+        assert!(!root.join("B.md").exists());
+        assert_eq!(fs::read_to_string(&a).unwrap(), note_text);
+        for r in &refs {
+            let expected = if same_path_ci(r, &drifted) { external } else { text };
+            assert_eq!(fs::read_to_string(r).unwrap(), expected, "{}", r.display());
+        }
+        assert_eq!(fs::read_to_string(&previous_undo).unwrap(), "previous-undo");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file another program changes just before its write stops a move:
+    /// the writes before it are put back, the note moves back, the change is
+    /// kept and the undo record from before the move returns.
+    #[test]
+    fn move_rolls_back_when_a_file_changes_before_its_write() {
+        let dir = temp_dir("move-drift-rollback");
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        let dest = root.join("Dest");
+        fs::create_dir_all(&dest).unwrap();
+        let root = root.canonicalize().unwrap();
+        let a = root.join("A.md");
+        fs::write(&a, "# A\n").unwrap();
+        let text = "See [A](A.md).\n";
+        let refs: Vec<PathBuf> = (0..3).map(|i| root.join(format!("Ref{i}.md"))).collect();
+        for r in &refs {
+            fs::write(r, text).unwrap();
+        }
+        let previous_undo = dir.join("last-move.txt");
+        fs::write(&previous_undo, "previous-undo").unwrap();
+        let external = "Externally changed.\n";
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        let plan = plan_library_move(&root, &a, &root.join("Dest"), &drafts, scope).unwrap();
+        let mut drifted = None;
+        let err = execute_library_move_inner(
+            scope, &plan, false, true, &drafts, &backups, Some(&previous_undo),
+            |idx, path| {
+                if idx == 1 {
+                    drifted = Some(path.to_path_buf());
+                    fs::write(path, external).unwrap();
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        let drifted = drifted.expect("the second write should run");
+        assert!(a.exists());
+        assert!(!root.join("Dest").join("A.md").exists());
+        for r in &refs {
+            let expected = if same_path_ci(r, &drifted) { external } else { text };
+            assert_eq!(fs::read_to_string(r).unwrap(), expected, "{}", r.display());
+        }
+        assert_eq!(fs::read_to_string(&previous_undo).unwrap(), "previous-undo");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Unify, stopped the same way, renames the note back and puts back the
+    /// writes made before the changed file.
+    #[test]
+    fn unify_rolls_back_when_a_file_changes_before_its_write() {
+        let dir = temp_dir("unify-drift-rollback");
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let old_note = root.join("old.md");
+        let new_note = root.join("Target Title.md");
+        let idx = root.join("_目录.md");
+        let reference = root.join("Ref.md");
+        let old_text = "Body without heading.\n";
+        let idx_text = "# Root\n\n- [Target Title](old.md)\n- [Ref](Ref.md)\n";
+        let ref_text = "# Ref\n\nSee [old](old.md).\n";
+        fs::write(&old_note, old_text).unwrap();
+        fs::write(&idx, idx_text).unwrap();
+        fs::write(&reference, ref_text).unwrap();
+        let previous_undo = dir.join("last-move.txt");
+        fs::write(&previous_undo, "previous-undo").unwrap();
+        let external = "Externally changed.\n";
+        let mut drifted = None;
+        let err = execute_unify_with_undo_hook(
+            &root, &root, false, None, None, &HashMap::new(), &backups, Some(&previous_undo),
+            |i, path| {
+                // The renamed note itself is left alone: a change to it
+                // keeps it where it is, which is another case.
+                if i >= 1 && drifted.is_none() && !same_path_ci(path, &new_note) {
+                    drifted = Some(path.to_path_buf());
+                    fs::write(path, external).unwrap();
+                }
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        let drifted = drifted.expect("a later write should run");
+        assert!(old_note.exists());
+        assert!(!new_note.exists());
+        assert_eq!(fs::read_to_string(&old_note).unwrap(), old_text);
+        for (path, before) in [(&idx, idx_text), (&reference, ref_text)] {
+            let expected = if same_path_ci(path, &drifted) { external } else { before };
+            assert_eq!(fs::read_to_string(path).unwrap(), expected, "{}", path.display());
+        }
+        assert_eq!(fs::read_to_string(&previous_undo).unwrap(), "previous-undo");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A rename stopped by drift whose rollback leaves something behind keeps
+    /// an undo record of what stays applied, without the open notes' edits:
+    /// those are applied only once the rename succeeds, so there is nothing
+    /// of theirs to undo.
+    #[test]
+    fn partial_undo_after_drift_leaves_out_unapplied_draft_edits() {
+        let dir = temp_dir("partial-undo-drafts");
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let a = root.join("A.md");
+        fs::write(&a, "# A\n").unwrap();
+        let text = "See [A](A.md).\n";
+        let refs: Vec<PathBuf> = (0..4).map(|i| root.join(format!("Ref{i}.md"))).collect();
+        for r in &refs {
+            fs::write(r, text).unwrap();
+        }
+        let open_note = root.join("Open.md");
+        fs::write(&open_note, text).unwrap();
+        let mut drafts = HashMap::new();
+        drafts.insert(path_key(&open_note.to_string_lossy()), "See [A](A.md). Unsaved.\n".to_string());
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let previous_undo = dir.join("last-move.txt");
+        fs::write(&previous_undo, "previous-undo").unwrap();
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let mut edited = false;
+        let res = execute_library_rename_with_hooks(
+            Some(&root), scope, &plan, true, &drafts, true, &backups, Some(&previous_undo),
+            hooks(|| {}, || {}, |_, path| {
+                let written = seen.iter().find(|s| refs.iter().any(|r| same_path_ci(r, s))).cloned();
+                seen.push(path.to_path_buf());
+                if !edited
+                    && let Some(written) = written
+                    && refs.iter().any(|r| same_path_ci(r, path))
+                {
+                    // Saved again by another program: not rolled back.
+                    fs::write(&written, "Saved elsewhere.\n").unwrap();
+                    fs::write(path, "Externally changed.\n").unwrap();
+                    edited = true;
+                }
+            }),
+        );
+        let err = res.map(|_| ()).unwrap_err();
+        assert!(edited);
+        assert!(err.contains("已保留撤销记录"), "unexpected: {err}");
+        let partial = UndoBatch::load(&previous_undo).expect("a partial undo record");
+        assert!(partial.draft_undos.is_empty(), "unexpected: {} draft edits", partial.draft_undos.len());
+        assert_eq!(fs::read_to_string(&open_note).unwrap(), text);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// When the record of what stays applied after drift cannot be saved,
+    /// the error says so, and the record saved before the rename (writes
+    /// never made, no identities for those made) is not left to undo with.
+    #[cfg(unix)]
+    #[test]
+    fn unsaved_partial_undo_is_reported_and_the_preflight_record_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("partial-undo-unsaved");
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        let undo_dir = dir.join("undo");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&undo_dir).unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::write(root.join("A.md"), "# A\n").unwrap();
+        let text = "See [A](A.md).\n";
+        let refs: Vec<PathBuf> = (0..4).map(|i| root.join(format!("Ref{i}.md"))).collect();
+        for r in &refs {
+            fs::write(r, text).unwrap();
+        }
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let last_move = undo_dir.join("last-move.txt");
+        fs::write(&last_move, "previous-undo").unwrap();
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let mut edited = false;
+        let res = execute_library_rename_with_hooks(
+            Some(&root), scope, &plan, true, &drafts, true, &backups, Some(&last_move),
+            hooks(|| {}, || {}, |_, path| {
+                let written = seen.iter().find(|s| refs.iter().any(|r| same_path_ci(r, s))).cloned();
+                seen.push(path.to_path_buf());
+                if !edited
+                    && let Some(written) = written
+                    && refs.iter().any(|r| same_path_ci(r, path))
+                {
+                    fs::write(&written, "Saved elsewhere.\n").unwrap();
+                    fs::write(path, "Externally changed.\n").unwrap();
+                    // No record can be saved from here on.
+                    fs::set_permissions(&undo_dir, fs::Permissions::from_mode(0o555)).unwrap();
+                    edited = true;
+                }
+            }),
+        );
+        fs::set_permissions(&undo_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = res.map(|_| ()).unwrap_err();
+        assert!(edited);
+        assert!(UndoBatch::load(&last_move).is_none(), "the record saved before the rename is still usable");
+        assert!(err.contains("撤销记录未能保存"), "unexpected: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file kept aside by a rollback is reported where it ends up: a
+    /// folder moved back takes it along, and the report gives the full path.
+    #[test]
+    fn rollback_reports_where_a_kept_aside_ends_up() {
+        let dir = temp_dir("kept-aside-moves");
+        let root = dir.join("kb");
+        let orig = root.join("Orig");
+        let moved = root.join("Moved");
+        fs::create_dir_all(moved.join("sub")).unwrap();
+        let aside = moved.join("sub").join(".marklore-old-1-1.tmp");
+        fs::write(&aside, "saved\n").unwrap();
+        let mut drift = WriteDrift {
+            file: "Note.md".to_string(),
+            report: RollbackReport::default(),
+            rolled_back_ids: Vec::new(),
+            remaining_writes: Vec::new(),
+        };
+        drift.report.failed_files.push("Note.md: busy".to_string());
+        drift.report.kept_asides.push(aside);
+        let (left, _) = roll_back_moves(&[(orig.clone(), moved.clone())], &[None], &mut drift);
+        assert!(left.is_empty());
+        let now = orig.join("sub").join(".marklore-old-1-1.tmp");
+        assert_eq!(drift.report.kept_asides, vec![now.clone()]);
+        assert_eq!(fs::read_to_string(&now).unwrap(), "saved\n");
+        let msg = drift.report.format_undo_error("Note.md", "changed");
+        assert!(msg.contains(&now.display().to_string()), "unexpected: {msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Removes `path` and creates a file with `bytes` and the old file's
+    /// modification time that takes the old file's inode, as ext4 may give a
+    /// new file a freed inode at once. False where the disk keeps no birth
+    /// time or does not hand the inode out again (the race cannot be shown).
+    #[cfg(unix)]
+    fn recreate_reusing_inode(path: &Path, bytes: &[u8]) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).unwrap();
+        if meta.created().is_err() {
+            return false;
+        }
+        let (ino, size, mtime) = (meta.ino(), meta.len(), meta.modified().unwrap());
+        assert_eq!(size, bytes.len() as u64);
+        let parking = path.with_extension("parked");
+        fs::create_dir_all(&parking).unwrap();
+        // A birth time a few clock ticks later than the old file's.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::remove_file(path).unwrap();
+        let mut found = false;
+        for i in 0..4096 {
+            let mut f = File::create(path).unwrap();
+            if f.metadata().unwrap().ino() == ino {
+                f.write_all(bytes).unwrap();
+                f.set_modified(mtime).unwrap();
+                found = true;
+                break;
+            }
+            drop(f);
+            fs::rename(path, parking.join(i.to_string())).unwrap();
+        }
+        fs::remove_dir_all(&parking).unwrap();
+        if !found {
+            let _ = fs::remove_file(path);
+            fs::write(path, bytes).unwrap();
+        }
+        found
+    }
+
+    /// A backlink beyond the first chunk, replaced between the preview read
+    /// and its write by a file with its bytes, modification time and inode,
+    /// still differs by its birth time: it is left as it is and the rename
+    /// rolls back.
+    #[cfg(unix)]
+    #[test]
+    fn later_chunk_refuses_a_replacement_that_took_the_inode() {
+        let dir = temp_dir("chunk-inode-reuse");
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let a = root.join("A.md");
+        fs::write(&a, "# A\n").unwrap();
+        let text = "See [A](A.md).\n";
+        let refs: Vec<PathBuf> = (0..HELD_FILES_MAX + 8).map(|i| root.join(format!("Ref{i}.md"))).collect();
+        for r in &refs {
+            fs::write(r, text).unwrap();
+        }
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let mut victim = None;
+        let mut reused = false;
+        let res = execute_library_rename_with_hooks(
+            Some(&root), scope, &plan, true, &drafts, true, &backups, None,
+            hooks(|| {}, || {}, |idx, path| {
+                seen.push(path.to_path_buf());
+                if idx == HELD_FILES_MAX - 1 {
+                    // The next chunk is read once this write is done.
+                    let later = refs.iter().find(|r| !seen.iter().any(|s| same_path_ci(s, r))).unwrap();
+                    reused = recreate_reusing_inode(later, text.as_bytes());
+                    victim = Some((later.clone(), path_identity(later)));
+                }
+            }),
+        );
+        let (victim, victim_id) = victim.expect("the first chunk should be written");
+        if !reused {
+            eprintln!("skipped: this disk did not reuse the inode or keeps no birth time");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let err = res.map(|_| ()).unwrap_err();
+        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), text);
+        assert_eq!(path_identity(&victim), victim_id);
+        assert!(a.exists());
+        assert!(!root.join("B.md").exists());
+        assert!(refs.iter().all(|r| fs::read_to_string(r).unwrap() == text));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A rollback after drift leaves a written file that another program
+    /// saved again with the same bytes, modification time and inode: it
+    /// differs by its birth time, so it is not put back over.
+    #[cfg(unix)]
+    #[test]
+    fn rollback_leaves_a_rewrite_replaced_with_its_inode() {
+        let dir = temp_dir("rollback-inode-reuse");
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let a = root.join("A.md");
+        fs::write(&a, "# A\n").unwrap();
+        let text = "See [A](A.md).\n";
+        let rewritten = "See [A](B.md).\n";
+        let refs: Vec<PathBuf> = (0..4).map(|i| root.join(format!("Ref{i}.md"))).collect();
+        for r in &refs {
+            fs::write(r, text).unwrap();
+        }
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let previous_undo = dir.join("last-move.txt");
+        fs::write(&previous_undo, "previous-undo").unwrap();
+        let mut seen: Vec<PathBuf> = Vec::new();
+        let mut victim = None;
+        let mut reused = false;
+        let res = execute_library_rename_with_hooks(
+            Some(&root), scope, &plan, true, &drafts, true, &backups, Some(&previous_undo),
+            hooks(|| {}, || {}, |_, path| {
+                let written = seen.iter().find(|s| refs.iter().any(|r| same_path_ci(r, s))).cloned();
+                seen.push(path.to_path_buf());
+                if victim.is_none()
+                    && let Some(written) = written
+                    && refs.iter().any(|r| same_path_ci(r, path))
+                {
+                    reused = recreate_reusing_inode(&written, rewritten.as_bytes());
+                    victim = Some((written.clone(), path_identity(&written)));
+                    fs::write(path, "Externally changed.\n").unwrap();
+                }
+            }),
+        );
+        let (victim, victim_id) = victim.expect("a second backlink should be written");
+        if !reused {
+            eprintln!("skipped: this disk did not reuse the inode or keeps no birth time");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let err = res.map(|_| ()).unwrap_err();
+        assert!(err.contains("已保留撤销记录"), "unexpected: {err}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), rewritten);
+        assert_eq!(path_identity(&victim), victim_id);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A write the rollback could not put back, inside a folder it did move
+    /// back, is named where it is now in the record of what stays applied:
+    /// undoing that record still finds it.
+    #[test]
+    fn partial_undo_follows_a_write_left_in_a_folder_moved_back() {
+        let dir = temp_dir("partial-undo-folder-back");
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        let orig = root.join("Orig");
+        let moved = root.join("Dest").join("Orig");
+        fs::create_dir_all(moved.join("sub")).unwrap();
+        fs::create_dir_all(&backups).unwrap();
+        let before = "See [A](../../A.md).\n";
+        let written = "See [A](../../../A.md).\n";
+        let child = moved.join("sub").join("Note.md");
+        fs::write(&child, written).unwrap();
+        let rec = FileRewriteRecord {
+            path: child.clone(),
+            before: backups::sha256_hex(before.as_bytes()),
+            after: backups::sha256_hex(written.as_bytes()),
+            backup: backups::backup(&backups, &child, before.as_bytes()).unwrap(),
+            after_backup: None,
+            inverse_edits: Vec::new(),
+            after_id: path_identity(&child),
+        };
+        let mut drift = WriteDrift {
+            file: "Ref.md".to_string(),
+            report: RollbackReport::default(),
+            rolled_back_ids: Vec::new(),
+            remaining_writes: vec![rec],
+        };
+        drift.report.failed_files.push("Note.md: busy".to_string());
+        let (left, left_ids) = roll_back_moves(&[(orig.clone(), moved.clone())], &[path_identity(&moved)], &mut drift);
+        assert!(left.is_empty());
+        let now = orig.join("sub").join("Note.md");
+        assert_eq!(drift.remaining_writes[0].path, now);
+        let partial = UndoBatch {
+            kind: UndoKind::Move { name: "Orig".to_string(), to: "Dest".to_string() },
+            moves: left,
+            move_ids: left_ids,
+            writes: drift.remaining_writes,
+            draft_undos: Vec::new(),
+            links: true,
+            anchors: Vec::new(),
+        };
+        let (_, skipped) = test_undo(&partial, &HashMap::new(), &backups).unwrap();
+        assert!(skipped.is_empty(), "unexpected: {skipped:?}");
+        assert_eq!(fs::read_to_string(&now).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn move_batch(dir: &Path, name: &str) -> UndoBatch {
+        UndoBatch {
+            kind: UndoKind::Move { name: name.to_string(), to: "Dest".to_string() },
+            moves: vec![(dir.join(format!("{name}.md")), dir.join("Dest").join(format!("{name}.md")))],
+            move_ids: vec![None],
+            writes: Vec::new(),
+            draft_undos: Vec::new(),
+            links: true,
+            anchors: Vec::new(),
+        }
+    }
+
+    /// A record that must never be undone but can be neither removed nor
+    /// emptied (a sharing lock holds it) is marked stale beside it: it is
+    /// never loaded again, after a restart too, while a record saved later
+    /// loads as usual.
+    #[test]
+    fn a_stale_record_left_on_disk_is_never_loaded() {
+        let dir = temp_dir("stale-undo-record");
+        let lmp = dir.join("last-move.txt");
+        move_batch(&dir, "Preflight").save_locked(&lmp).unwrap();
+        let stale = fs::read(&lmp).unwrap();
+        UndoBatch::invalidate_locked_with(&lmp, |_| Err(std::io::ErrorKind::PermissionDenied.into())).unwrap();
+        assert_eq!(fs::read(&lmp).unwrap(), stale);
+        assert!(UndoBatch::load(&lmp).is_none(), "the stale record is still usable");
+        move_batch(&dir, "Next").save_locked(&lmp).unwrap();
+        assert_eq!(UndoBatch::load(&lmp), Some(move_batch(&dir, "Next")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_preflight_record_locked_against_reads_is_marked_stale() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_dir("stale-undo-no-sharing");
+        let root = dir.join("kb");
+        let dest = root.join("Dest");
+        fs::create_dir_all(&dest).unwrap();
+        let root = root.canonicalize().unwrap();
+        let dest = root.join("Dest");
+        let a = root.join("A.md");
+        fs::write(&a, "# A\n").unwrap();
+        let before = "See [A](A.md).\n";
+        let after = "See [A](Dest/A.md).\n";
+        for name in ["Ref1.md", "Ref2.md"] {
+            fs::write(root.join(name), before).unwrap();
+        }
+        let lmp = dir.join("last-move.txt");
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        let plan = plan_library_move(&root, &a, &dest, &drafts, scope).unwrap();
+        let mut written = None;
+        let mut never_written = None;
+        let mut preflight = Vec::new();
+        let mut locked = None;
+        let err = {
+            let _guard = lock_tree_writes();
+            execute_library_move_inner(
+                scope, &plan, false, true, &drafts, &dir.join("backups"), Some(&lmp),
+                |idx, path| match idx {
+                    0 => written = Some(path.to_path_buf()),
+                    1 => {
+                        // An unrelated save makes the first write impossible
+                        // to roll back. The second file takes the planned
+                        // bytes from an editor and is never written by us.
+                        let written = written.as_ref().unwrap();
+                        assert_eq!(fs::read_to_string(written).unwrap(), after);
+                        fs::write(written, "Saved elsewhere.\n").unwrap();
+                        fs::write(path, after).unwrap();
+                        never_written = Some(path.to_path_buf());
+                        preflight = fs::read(&lmp).unwrap();
+                        locked = Some(fs::OpenOptions::new().read(true).share_mode(0).open(&lmp).unwrap());
+                        assert_eq!(fs::read(&lmp).unwrap_err().raw_os_error(), Some(32));
+                    }
+                    _ => unreachable!(),
+                },
+            )
+            .unwrap_err()
+        };
+        drop(locked.take().expect("the preflight record was locked"));
+        assert!(err.contains("撤销记录未能保存"), "unexpected: {err}");
+        assert!(!err.contains("之前的撤销记录也未能作废"), "unexpected: {err}");
+        assert_eq!(fs::read(&lmp).unwrap(), preflight);
+        let raw = UndoBatch::parse(std::str::from_utf8(&preflight).unwrap()).unwrap();
+        let never_written = never_written.unwrap();
+        let after_hash = backups::sha256_hex(after.as_bytes());
+        assert!(raw.writes.iter().any(|w| w.path == never_written && w.after == after_hash));
+        assert!(UndoBatch::load(&lmp).is_none(), "a fresh load can undo a write we never made");
+        let mark = lmp.with_file_name("last-move.txt.stale");
+        let marker_lock = fs::OpenOptions::new().read(true).share_mode(0).open(&mark).unwrap();
+        assert_eq!(fs::read(&mark).unwrap_err().raw_os_error(), Some(32));
+        assert_eq!(fs::read(&lmp).unwrap(), preflight);
+        assert!(UndoBatch::load(&lmp).is_none(), "a locked stale marker let the preflight record load");
+        drop(marker_lock);
+        assert_eq!(fs::read_to_string(never_written).unwrap(), after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_later_operation_does_not_revive_a_stale_undo_snapshot() {
+        // Move reads the stale-aware snapshot directly. Rename still takes
+        // a raw snapshot and uses the shared check when rolling back.
+        for rename in [false, true] {
+            let dir = temp_dir("stale-undo-later-operation");
+            let lmp = dir.join("last-move.txt");
+            {
+                let _guard = lock_tree_writes();
+                move_batch(&dir, "Stale").save_locked(&lmp).unwrap();
+                UndoBatch::invalidate_locked_with(&lmp, |_| Err(std::io::ErrorKind::PermissionDenied.into())).unwrap();
+            }
+            let stale_bytes = fs::read(&lmp).unwrap();
+            assert!(UndoBatch::load(&lmp).is_none());
+
+            let root = dir.join("kb");
+            fs::create_dir_all(root.join("Dest")).unwrap();
+            let root = root.canonicalize().unwrap();
+            let a = root.join("A.md");
+            let reference = root.join("Ref.md");
+            fs::write(&a, "# A\n").unwrap();
+            fs::write(&reference, "See [A](A.md).\n").unwrap();
+            let drafts = HashMap::new();
+            let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+            let backups = dir.join("backups");
+            let drift = || {
+                assert_ne!(fs::read(&lmp).unwrap(), stale_bytes, "the later preflight must replace the record");
+                fs::write(&reference, "Saved elsewhere.\n").unwrap();
+            };
+            let err = if rename {
+                let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+                let _guard = lock_tree_writes();
+                execute_library_rename_with_hooks(
+                    Some(&root), scope, &plan, true, &drafts, true, &backups, Some(&lmp),
+                    hooks(|| {}, drift, |_, _| {}),
+                )
+                .unwrap_err()
+            } else {
+                let plan = plan_library_move(&root, &a, &root.join("Dest"), &drafts, scope).unwrap();
+                let _guard = lock_tree_writes();
+                execute_library_move_inner(
+                    scope, &plan, false, true, &drafts, &backups, Some(&lmp), |_, _| drift(),
+                )
+                .unwrap_err()
+            };
+            assert!(err.contains("刚被修改"), "unexpected: {err}");
+            assert_eq!(fs::read_to_string(&a).unwrap(), "# A\n");
+            assert!(!root.join("Dest").join("A.md").exists());
+            assert!(!root.join("B.md").exists());
+            assert_eq!(fs::read_to_string(&reference).unwrap(), "Saved elsewhere.\n");
+            assert!(UndoBatch::load(&lmp).is_none(), "the failed operation revived a stale record");
+            assert_eq!(fs::read(&lmp).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn rename_and_unify_abort_if_stale_undo_marker_is_unreadable() {
+        for rename in [true, false] {
+            let dir = temp_dir("unreadable-stale-marker");
+            let lmp = dir.join("last-move.txt");
+            let mark = dir.join("last-move.txt.stale");
+            let stale = move_batch(&dir, "Stale");
+            {
+                let _guard = lock_tree_writes();
+                stale.save_locked(&lmp).unwrap();
+                UndoBatch::invalidate_locked_with(&lmp, |_| Err(std::io::ErrorKind::PermissionDenied.into())).unwrap();
+            }
+            let stale_bytes = fs::read(&lmp).unwrap();
+            let marker_bytes = fs::read(&mark).unwrap();
+            #[cfg(windows)]
+            let mut marker_lock = {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_SHARE_DELETE: u32 = 4;
+                let lock = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_DELETE).open(&mark).unwrap();
+                assert_eq!(fs::read_to_string(&mark).unwrap_err().raw_os_error(), Some(32));
+                Some(lock)
+            };
+            #[cfg(not(windows))]
+            let marker_bytes = {
+                // A read error with a removable directory entry, even under root.
+                let mut bytes = marker_bytes;
+                bytes.push(0xff);
+                fs::write(&mark, &bytes).unwrap();
+                assert_eq!(fs::read_to_string(&mark).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+                bytes
+            };
+            assert!(UndoBatch::load(&lmp).is_none());
+
+            let root = dir.join("kb");
+            fs::create_dir_all(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let note = root.join("old.md");
+            let index = root.join("_目录.md");
+            let reference = root.join("Ref.md");
+            let note_text = "Body without heading.\n";
+            let index_text = "# Root\n\n- [Target Title](old.md)\n- [Ref](Ref.md)\n";
+            let ref_text = "# Ref\n\nSee [old](old.md).\n";
+            fs::write(&note, note_text).unwrap();
+            fs::write(&index, index_text).unwrap();
+            fs::write(&reference, ref_text).unwrap();
+            let drafts = HashMap::new();
+            let backups = dir.join("backups");
+            let mut ran_past_preflight = false;
+            let drift = || {
+                // The old preflight could remove the marker, then roll back
+                // to its raw snapshot when this external edit stopped it.
+                #[cfg(windows)]
+                drop(marker_lock.take());
+                ran_past_preflight = true;
+                fs::write(&reference, "Saved elsewhere.\n").unwrap();
+            };
+            let err = if rename {
+                let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+                let plan = test_plan_rename(&root, &root, "old.md", "Renamed", &drafts).unwrap();
+                let _guard = lock_tree_writes();
+                execute_library_rename_with_hooks(
+                    Some(&root), scope, &plan, true, &drafts, true, &backups, Some(&lmp),
+                    hooks(|| {}, drift, |_, _| {}),
+                )
+                .unwrap_err()
+            } else {
+                let mut drift = drift;
+                execute_unify_with_undo_hook(
+                    &root, &root, false, None, None, &drafts, &backups, Some(&lmp),
+                    |_, path| {
+                        if same_path_ci(path, &reference) {
+                            drift();
+                        }
+                    },
+                    || {},
+                )
+                .unwrap_err()
+            };
+            #[cfg(windows)]
+            drop(marker_lock.take());
+            assert_eq!(fs::read(&lmp).unwrap(), stale_bytes);
+            assert_eq!(fs::read(&mark).unwrap(), marker_bytes);
+            assert!(UndoBatch::load(&lmp).is_none());
+            assert!(err.contains("无法保存撤销记录"), "unexpected: {err}");
+            assert!(!ran_past_preflight);
+            assert_eq!(fs::read_to_string(&note).unwrap(), note_text);
+            assert_eq!(fs::read_to_string(&index).unwrap(), index_text);
+            assert_eq!(fs::read_to_string(&reference).unwrap(), ref_text);
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// When the record saved before a batch can be neither replaced,
+    /// removed, emptied nor marked stale, the error says it must not be
+    /// used.
+    #[cfg(unix)]
+    #[test]
+    fn a_preflight_record_that_cannot_be_invalidated_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("stale-undo-unremovable");
+        let undo_dir = dir.join("undo");
+        fs::create_dir_all(&undo_dir).unwrap();
+        let lmp = undo_dir.join("last-move.txt");
+        move_batch(&dir, "Preflight").save_locked(&lmp).unwrap();
+        fs::set_permissions(&lmp, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&undo_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let writable = File::create(undo_dir.join("probe")).is_ok() || fs::OpenOptions::new().write(true).open(&lmp).is_ok();
+        let mut drift = WriteDrift {
+            file: "Ref.md".to_string(),
+            report: RollbackReport::default(),
+            rolled_back_ids: Vec::new(),
+            remaining_writes: Vec::new(),
+        };
+        drift.report.failed_files.push("Note.md: busy".to_string());
+        let msg = drift_error(drift, (Vec::new(), Vec::new()), Some(&lmp), None, |moves, move_ids, writes| {
+            UndoBatch { moves, move_ids, writes, ..move_batch(&dir, "Partial") }
+        });
+        fs::set_permissions(&undo_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if writable {
+            eprintln!("skipped: running with permission to write any file");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        assert!(msg.contains("撤销记录未能保存"), "unexpected: {msg}");
+        assert!(msg.contains("之前的撤销记录也未能作废"), "unexpected: {msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn legacy_rename_with_two_backlinks(root: &Path, backups: &Path) -> UndoBatch {
+        use super::super::undo_io::undo_escape;
+
+        fs::create_dir_all(root).unwrap();
+        let old = root.join("A.md");
+        let renamed = root.join("B.md");
+        fs::write(&renamed, "# A\n").unwrap();
+        let mut record = format!(
+            "marklore-last-move 1\nkind\trename\tA.md\tB.md\nlinks\t1\nmove\t{}\t{}\n",
+            undo_escape(&old.to_string_lossy()),
+            undo_escape(&renamed.to_string_lossy()),
+        );
+        let before = b"See [A](A.md).\n";
+        let after = b"See [A](B.md).\n";
+        for name in ["Ref1.md", "Ref2.md"] {
+            let file = root.join(name);
+            fs::write(&file, after).unwrap();
+            let backup = backups::backup(backups, &file, before).unwrap();
+            record.push_str(&format!(
+                "write\t{}\t{}\t{}\t{}\n",
+                undo_escape(&file.to_string_lossy()),
+                backups::sha256_hex(before),
+                backups::sha256_hex(after),
+                undo_escape(&backup.to_string_lossy()),
+            ));
+        }
+        let batch = UndoBatch::parse(&record).unwrap();
+        assert_eq!(batch.move_ids, vec![None]);
+        assert!(batch.writes.iter().all(|write| write.after_id.is_none()));
+        batch
+    }
+
+    #[test]
+    fn undo_v1_rename_skips_deleted_backlink_on_local_disk() {
+        let dir = temp_dir("undo-v1-deleted-backlink");
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        let mut batch = legacy_rename_with_two_backlinks(&root, &backups);
+        let deleted = root.join("Ref2.md");
+        fs::remove_file(&deleted).unwrap();
+
+        let (outcome, skipped) =
+            undo_last_move_recoverable(&mut batch, &HashMap::new(), &backups).unwrap();
+        assert_eq!(outcome.moves, vec![(root.join("B.md"), root.join("A.md"))]);
+        assert_eq!(fs::read(root.join("A.md")).unwrap(), b"# A\n");
+        assert!(!root.join("B.md").exists());
+        assert!(!deleted.exists());
+        let restored = root.join("Ref1.md");
+        assert_eq!(fs::read(&restored).unwrap(), b"See [A](A.md).\n");
+        assert_eq!(outcome.rewritten_paths, vec![restored]);
+        assert_eq!(skipped, vec!["Ref2.md".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_v1_rename_skips_edited_backlink_on_identityless_share() {
+        let dir = temp_dir("undo-v1-edited-backlink");
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        let mut batch = legacy_rename_with_two_backlinks(&root, &backups);
+        // Undo visits the writes in reverse order, so Ref2.md is restored first.
+        let edited = root.join("Ref1.md");
+        let changed = b"See [A](B.md). External edit.\n";
+        fs::write(&edited, changed).unwrap();
+        let lookups = Cell::new(0);
+        let (outcome, skipped) = undo_last_move_with_replacer(
+            &mut batch, &HashMap::new(), &backups,
+            |_, _, _, _| panic!("no saved draft to restore"),
+            |_| {
+                lookups.set(lookups.get() + 1);
+                Err(std::io::ErrorKind::Unsupported.into())
+            },
+        )
+        .unwrap();
+
+        // Publication queries identity for at least the staged and current files.
+        assert!(lookups.get() >= 2);
+        assert_eq!(outcome.moves, vec![(root.join("B.md"), root.join("A.md"))]);
+        assert_eq!(fs::read(root.join("A.md")).unwrap(), b"# A\n");
+        assert!(!root.join("B.md").exists());
+        assert_eq!(fs::read(&edited).unwrap(), changed.as_slice());
+        let restored = root.join("Ref2.md");
+        assert_eq!(fs::read(&restored).unwrap(), b"See [A](A.md).\n");
+        assert_eq!(outcome.rewritten_paths, vec![restored]);
+        assert_eq!(skipped, vec!["Ref1.md".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_v1_keeps_persisted_record_if_backlink_disappears_before_publish() {
+        let dir = temp_dir("undo-v1-backlink-disappears");
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        let record = dir.join("last-move.txt");
+        legacy_rename_with_two_backlinks(&root, &backups).save(&record).unwrap();
+        let mut batch = UndoBatch::load(&record).unwrap();
+        let first = root.join("Ref2.md");
+        let missing = root.join("Ref1.md");
+        let aside = dir.join("sync-hold.md");
+        let before = b"See [A](A.md).\n";
+        let after = b"See [A](B.md).\n";
+
+        let err = undo_last_move_with_replacer(
+            &mut batch, &HashMap::new(), &backups,
+            |_, _, _, _| panic!("no saved draft to restore"),
+            |file| {
+                // The second backlink has been read and staged once the first
+                // has been restored and the next identity lookup runs.
+                if fs::read(&first).unwrap() == before && !aside.exists() {
+                    fs::rename(&missing, &aside).unwrap();
+                }
+                FileIdentity::try_from_file(file)
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("Ref1.md"), "unexpected: {err}");
+        assert!(!root.join("A.md").exists());
+        assert_eq!(fs::read(root.join("B.md")).unwrap(), b"# A\n");
+        assert_eq!(fs::read(&first).unwrap(), after);
+        assert!(!missing.exists());
+        assert_eq!(fs::read(&aside).unwrap(), after);
+        assert!(UndoBatch::load(&record).is_some());
+
+        // The queue saves the updated record after rollback. It can still
+        // be loaded and retried once the sync client moves the note back.
+        batch.save(&record).unwrap();
+        let mut retained = UndoBatch::load(&record).unwrap();
+        fs::rename(&aside, &missing).unwrap();
+        let (outcome, skipped) =
+            undo_last_move_recoverable(&mut retained, &HashMap::new(), &backups).unwrap();
+        assert!(skipped.is_empty());
+        assert_eq!(outcome.rewritten_paths, vec![first.clone(), missing.clone()]);
+        assert_eq!(fs::read(&first).unwrap(), before);
+        assert_eq!(fs::read(&missing).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_v1_refuses_symlink_with_matching_hash_without_identity() {
+        let dir = temp_dir("undo-v1-matching-symlink");
+        let root = dir.join("kb");
+        let backups = dir.join("backups");
+        let mut batch = legacy_rename_with_two_backlinks(&root, &backups);
+        let file = root.join("Ref2.md");
+        let target = dir.join("target.md");
+        fs::rename(&file, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        assert_eq!(backups::sha256_hex(&fs::read(&file).unwrap()), batch.writes[1].after);
+
+        let err = undo_last_move_with_replacer(
+            &mut batch, &HashMap::new(), &backups,
+            |_, _, _, _| panic!("no saved draft to restore"),
+            |_| Err(std::io::ErrorKind::Unsupported.into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("Ref2.md"), "unexpected: {err}");
+        assert_eq!(fs::read_link(&file).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), b"See [A](B.md).\n");
+        assert!(!root.join("A.md").exists());
+        assert_eq!(fs::read(root.join("B.md")).unwrap(), b"# A\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_v1_repair_uses_hashes_when_file_identity_is_unsupported() {
+        use super::super::undo_io::undo_escape;
+
+        let dir = temp_dir("undo-v1-unsupported-identity");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let file = dir.join("Note.md");
+        let before = b"See [A](A.md).\n";
+        let written = b"See [A](B.md).\n";
+        let changed = b"See [A](C.md).\n";
+        let backup = backups::backup(&backups, &file, before).unwrap();
+        let mut batch = UndoBatch::parse(&format!(
+            "marklore-last-move 1\nkind\trepair\tNote.md\tB.md\nwrite\t{}\t{}\t{}\t{}\n",
+            undo_escape(&file.to_string_lossy()),
+            backups::sha256_hex(before),
+            backups::sha256_hex(written),
+            undo_escape(&backup.to_string_lossy()),
+        ))
+        .unwrap();
+        assert!(batch.writes[0].after_id.is_none());
+        let record = batch.serialize();
+        let undo = |batch: &mut UndoBatch| {
+            undo_last_move_with_replacer(
+                batch, &HashMap::new(), &backups,
+                |_, _, _, _| panic!("no saved draft to restore"),
+                |_| Err(std::io::ErrorKind::Unsupported.into()),
+            )
+        };
+
+        fs::write(&file, changed).unwrap();
+        let (outcome, skipped) = undo(&mut batch).unwrap();
+        assert!(outcome.rewritten_paths.is_empty());
+        assert_eq!(skipped, vec!["Note.md".to_string()]);
+        assert_eq!(fs::read(&file).unwrap(), changed.as_slice());
+        assert_eq!(batch.serialize(), record);
+
+        fs::write(&file, written).unwrap();
+        let (outcome, skipped) = undo(&mut batch).unwrap();
+        assert!(skipped.is_empty(), "unexpected: {skipped:?}");
+        assert_eq!(outcome.rewritten_paths, vec![file.clone()]);
+        assert_eq!(fs::read(&file).unwrap(), before.as_slice());
+
+        fs::write(&file, written).unwrap();
+        let result = restore_file_legacy(&file, &batch.writes[0], &backups, |_| {
+            Err(std::io::ErrorKind::Unsupported.into())
+        });
+        assert!(matches!(result, RestoreFileResult::Restored { undo_output_id: None, .. }));
+        assert_eq!(fs::read(&file).unwrap(), before.as_slice());
+
+        fs::write(&file, written).unwrap();
+        let edit_pending = Cell::new(true);
+        let result = restore_file_legacy(&file, &batch.writes[0], &backups, |_| {
+            // The staged file's identity is queried before the final byte check.
+            if edit_pending.replace(false) {
+                fs::write(&file, changed).unwrap();
+            }
+            Err(std::io::ErrorKind::Unsupported.into())
+        });
+        assert!(matches!(result, RestoreFileResult::Failed(_)));
+        assert_eq!(fs::read(&file).unwrap(), changed.as_slice());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_checks_identity_before_reading_and_bounds_the_read() {
+        use std::io::Seek;
+
+        let dir = temp_dir("undo-restore-large-replacement");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let file = dir.join("Note.md");
+        let before = b"original\n";
+        let after = b"written\n";
+        fs::write(&file, after).unwrap();
+        let mut rec = FileRewriteRecord {
+            path: file.clone(),
+            before: backups::sha256_hex(before),
+            after: backups::sha256_hex(after),
+            backup: backups::backup(&backups, &file, before).unwrap(),
+            after_backup: None,
+            inverse_edits: Vec::new(),
+            after_id: path_identity(&file),
+        };
+        assert!(rec.after_id.is_some());
+
+        // The same file can grow after its identity was captured.
+        let (opened, id) = open_rewrite_file(&file).unwrap();
+        assert_eq!(rec.after_id.as_ref(), Some(&id));
+        let mut growth_cursor = opened.try_clone().unwrap();
+        fs::OpenOptions::new().write(true).open(&file).unwrap().set_len(64).unwrap();
+        let res = restore_file_checked(&file, &rec, &backups, Ok((opened, Some(id))));
+        assert!(matches!(res, RestoreFileResult::SkippedModified));
+        assert_eq!(growth_cursor.stream_position().unwrap(), after.len() as u64 + 1);
+        assert_eq!(fs::metadata(&file).unwrap().len(), 64);
+        drop(growth_cursor);
+
+        let large_size = 1024 * 1024;
+        replace_keeping_old(&file, &dir.join("old.md"), |p| {
+            File::create(p).unwrap().set_len(large_size).unwrap();
+        });
+        let (opened, id) = open_rewrite_file(&file).unwrap();
+        assert_ne!(rec.after_id.as_ref(), Some(&id));
+        let mut cursor = opened.try_clone().unwrap();
+        let res = restore_file_checked(&file, &rec, &backups, Ok((opened, Some(id.clone()))));
+        assert!(matches!(res, RestoreFileResult::SkippedModified));
+        assert_eq!(cursor.stream_position().unwrap(), 0);
+        assert_eq!(path_identity(&file).as_ref(), Some(&id));
+        assert_eq!(fs::metadata(&file).unwrap().len(), large_size);
+
+        // Simulate a matching reported size too large for any Vec allocation.
+        let (opened, mut id) = open_rewrite_file(&file).unwrap();
+        id.size = isize::MAX as u64 + 1;
+        rec.after_id = Some(id.clone());
+        let mut overflow_cursor = opened.try_clone().unwrap();
+        let res = restore_file_checked(&file, &rec, &backups, Ok((opened, Some(id))));
+        assert!(matches!(res, RestoreFileResult::SkippedModified));
+        assert_eq!(overflow_cursor.stream_position().unwrap(), 0);
+        drop((cursor, overflow_cursor));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Undo keeps the file it checked open until it is replaced, as a
+    /// forward rewrite does: a file recreated in its place with the same
+    /// bytes is left as it is. The new file's identity stands in for the
+    /// old one here (ext4 may give it the freed inode within one timestamp
+    /// tick): only the handle tells them apart.
+    #[cfg(unix)]
+    #[test]
+    fn undo_restore_refuses_a_recreated_file_that_took_the_identity() {
+        let dir = temp_dir("undo-restore-held");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).unwrap();
+        let file = dir.join("Note.md");
+        let before = "See [A](A.md).\n";
+        let written = "See [A](B.md).\n";
+        fs::write(&file, written).unwrap();
+        let backup = backups::backup(&backups, &file, before.as_bytes()).unwrap();
+        let (bytes, _, held) = read_file_held(&file).unwrap();
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, written).unwrap();
+        let taken_id = path_identity(&file).unwrap();
+        let rec = FileRewriteRecord {
+            path: file.clone(),
+            before: backups::sha256_hex(before.as_bytes()),
+            after: backups::sha256_hex(written.as_bytes()),
+            backup,
+            after_backup: None,
+            inverse_edits: Vec::new(),
+            after_id: Some(taken_id.clone()),
+        };
+        let res = restore_file_held(&file, &rec, &backups, (bytes, taken_id.clone(), held));
+        assert!(matches!(res, RestoreFileResult::Failed(_)), "the recreated file was restored over");
+        assert_eq!(fs::read_to_string(&file).unwrap(), written);
+        assert_eq!(path_identity(&file), Some(taken_id));
+        // Without the handle the identity alone lets it through.
+        let (bytes, id, held) = read_file_held(&file).unwrap();
+        held.release();
+        let res = restore_file_held(&file, &rec, &backups, (bytes, id, held));
+        assert!(matches!(res, RestoreFileResult::Restored { .. }));
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A move or unify whose index is no longer the regular file found
+    /// (swapped for a link) stops before changing anything instead of
+    /// leaving the index without its edit; an index that is gone has
+    /// nothing to edit.
+    #[cfg(unix)]
+    #[test]
+    fn index_edit_refuses_an_index_swapped_for_a_link() {
+        let dir = temp_dir("index-swapped-link");
+        let idx = dir.join("_目录.md");
+        let elsewhere = dir.join("elsewhere.md");
+        fs::write(&elsewhere, "- [A](A.md)\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &idx).unwrap();
+        let insert = |t: &str| Some(format!("{t}- [B](B.md)\n"));
+        let mut writes = Vec::new();
+        let err = upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, false, insert).unwrap_err();
+        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        assert!(writes.is_empty());
+        fs::remove_file(&idx).unwrap();
+        upsert_prepared_disk_write(&mut writes, &idx, idx.clone(), None, false, false, insert).unwrap();
+        assert!(writes.is_empty());
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "- [A](A.md)\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_link_preparation_refuses_an_index_whose_lookup_is_denied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("index-lookup-denied");
+        let folder = dir.join("selected");
+        fs::create_dir(&folder).unwrap();
+        let idx = folder.join("_目录.md");
+        let original = "- [A](A.md)\n";
+        fs::write(&idx, original).unwrap();
+
+        let selected = vec![idx.clone()];
+        let from = folder.join("A.md").to_string_lossy().into_owned();
+        let to = folder.join("B.md").to_string_lossy().into_owned();
+        let mut writes = Vec::new();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+        let lookup = fs::symlink_metadata(&idx);
+        let result = prepare_move_link_rewrites(
+            selected, &[(from, to)], &HashMap::new(), &mut HashMap::new(), &mut writes,
+        );
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        if lookup.is_ok() {
+            eprintln!("skipped: running with permission to look up any file");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let error = lookup.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(result.unwrap_err(), error.to_string());
+        assert!(writes.is_empty());
+        assert_eq!(fs::read_to_string(&idx).unwrap(), original);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

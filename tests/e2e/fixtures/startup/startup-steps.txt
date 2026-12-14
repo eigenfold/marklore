@@ -1,0 +1,1 @@
+# startup timing: the runner draws three frames, then quits

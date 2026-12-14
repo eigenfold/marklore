@@ -1,0 +1,38 @@
+library-idle
+backlinks-wait
+open-tree alpha.md
+word-at formula
+key ctrl-k
+linkbox-state
+linkpicker-state
+linkbox-type hub
+linkpicker-state
+key down
+linkpicker-state
+shot @B/shots/picker-light.png
+key enter
+linkbox-state
+linkpicker-state
+theme dark
+wait 100
+shot @B/shots/picker-dark.png
+theme light
+key down
+key down
+key enter
+linkbox-state
+linkpicker-state
+key enter
+linkbox-state
+save @B/out/p1-pick.md
+word-at Intro
+key ctrl-k
+linkbox-type sub/
+linkpicker-state
+linkpicker-pick 0
+linkpicker-state
+key escape
+linkpicker-state
+linkbox-state
+key enter
+save @B/out/p2-pick.md

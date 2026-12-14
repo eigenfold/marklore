@@ -1,0 +1,93 @@
+# Vendored from Ondine 0.0.3 (wevm/ondine, commit 6a1586e, crates/compiler; MIT).
+# See vendor/PATCHES.md for what differs from upstream.
+[package]
+name = "ondine-compiler"
+description = "Pure Mermaid-to-SVG compiler: preprocessing, parsing, layout, and SVG emission."
+edition = "2024"
+license = "MIT"
+publish = false
+repository = "https://github.com/wevm/ondine"
+version = "0.0.3"
+
+[lib]
+name = "ondine_compiler"
+path = "src/lib.rs"
+# The crate's own unit tests read fixtures from upstream's `tests/` and
+# `test/` folders, which are not vendored.
+test = false
+doctest = false
+
+[features]
+default = ["all"]
+# Every diagram type, for native builds and tests.
+all = [
+  "agentflow",
+  "architecture",
+  "block",
+  "c4",
+  "class",
+  "cynefin",
+  "er",
+  "eventmodeling",
+  "flowchart",
+  "gantt",
+  "git",
+  "info",
+  "ishikawa",
+  "journey",
+  "kanban",
+  "mindmap",
+  "packet",
+  "pie",
+  "quadrant",
+  "radar",
+  "railroad",
+  "requirement",
+  "sankey",
+  "sequence",
+  "state",
+  "swimlane",
+  "timeline",
+  "treemap",
+  "treeview",
+  "usecase",
+  "venn",
+  "wardley",
+  "xychart",
+]
+# Each diagram type compiles only into the modules that render it.
+agentflow = []
+architecture = []
+block = []
+c4 = []
+class = []
+cynefin = []
+er = []
+eventmodeling = []
+flowchart = []
+gantt = []
+git = []
+info = []
+ishikawa = []
+journey = []
+kanban = []
+mindmap = []
+packet = []
+pie = []
+quadrant = []
+radar = []
+railroad = []
+requirement = []
+sankey = []
+sequence = []
+state = []
+swimlane = []
+timeline = []
+treemap = []
+treeview = []
+usecase = []
+venn = []
+wardley = []
+xychart = []
+# Serializes parsed models as JSON for parity tests. Release modules leave it out.
+model = []

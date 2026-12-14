@@ -1,0 +1,31 @@
+right-click ExampleWeb
+ctx-state
+menu 编辑链接
+linkbox-state
+shot @SHOT/1-box.png
+linkbox-type https://example.org/new
+key enter
+linkbox-state
+save @OUT/out1-edit.md
+right-click TargetNote
+ctx-state
+menu 移除链接
+save @OUT/out2-remove.md
+word-at spacing
+key ctrl-k
+linkbox-state
+linkbox-type my note.md
+key enter
+save @OUT/out3-add.md
+right-click Filler
+ctx-state
+key escape
+ctrl-click ExampleWeb
+dialog-state
+shot @SHOT/4-dialog.png
+dialog-press 取消
+dialog-state
+key ctrl-z
+save @OUT/out4-undo.md
+key ctrl-z
+save @OUT/out5-undo2.md

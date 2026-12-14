@@ -1,0 +1,1522 @@
+use std::cell::Cell;
+#[cfg(feature = "shot")]
+use std::{cell::RefCell, collections::HashMap};
+use std::rc::Rc;
+
+use gpui::prelude::*;
+use gpui::{
+    Anchor, AnchoredPositionMode, AnyElement, App, Bounds, Context, CursorStyle, Entity, ListState,
+    MouseButton, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, WeakEntity, Window,
+    anchored, canvas, deferred, div, linear_color_stop, linear_gradient, list, point, px, size,
+};
+use marklore_core::edit::TextPath;
+
+use crate::icons::{self, Icon};
+use crate::shell_style::{
+    elevation, layout, motion, radius, space, tabular_nums, typography, ui_font,
+};
+
+use super::float_win::ResizeEdge;
+use super::interact;
+use super::render::{
+    PreviewRenderCtx, preview_target_wash, render_preview_block_selectable,
+    render_preview_footnotes_section, wrap_preview_target,
+};
+use super::{
+    NotePeek, PreviewBack, PreviewClose, PreviewCopy, PreviewForward, PreviewInsertLink,
+    PreviewMoveDown, PreviewMoveLeft, PreviewMoveRight, PreviewMoveUp, PreviewOpenNote,
+    PreviewPageDown, PreviewPageUp, PreviewResetWindow, PreviewScrollDir, PreviewScrollDown,
+    PreviewScrollEnd, PreviewScrollHome, PreviewScrollUp, PreviewSelectAll, PreviewTogglePin,
+    PreviewZoomIn, PreviewZoomOut, PreviewZoomReset, ZOOM_IN_LABEL, ZOOM_IN_TIP, ZOOM_OUT_LABEL,
+    ZOOM_OUT_TIP, ZOOM_RESET_TIP, preview_zoom_btn,
+};
+
+#[derive(Clone)]
+pub(super) struct PeekCtxMenu {
+    pub(super) pos: Point<Pixels>,
+    pub(super) selected: Option<usize>,
+    pub(super) bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+impl PeekCtxMenu {
+    pub(super) fn new(pos: Point<Pixels>) -> Self {
+        Self {
+            pos,
+            selected: None,
+            bounds: Rc::new(Cell::new(None)),
+        }
+    }
+}
+
+fn peek_listener<E>(
+    peek: &WeakEntity<NotePeek>,
+    f: impl Fn(&mut NotePeek, &E, &mut Window, &mut Context<NotePeek>) + 'static,
+) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+    let peek = peek.clone();
+    move |ev, window, cx| {
+        let _ = peek.update(cx, |pk, cx| f(pk, ev, window, cx));
+    }
+}
+
+fn peek_entity_listener<E>(
+    peek: &WeakEntity<NotePeek>,
+    f: impl Fn(&Entity<NotePeek>, &E, &mut Window, &mut App) + 'static,
+) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+    let peek = peek.clone();
+    move |ev, window, cx| {
+        if let Some(ent) = peek.upgrade() {
+            f(&ent, ev, window, cx);
+        }
+    }
+}
+
+impl NotePeek {
+    pub(super) fn render_card_body_part(
+        &self,
+        peek: &Entity<Self>,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<(f32, f32, f32, f32, u16, Option<ListState>, AnyElement)> {
+        if !self.visible {
+            return None;
+        }
+        #[cfg(feature = "shot")]
+        if self.loaded.is_some()
+            && self.last_first_frame_ms.get().is_none()
+            && let Some(t0) = self.request_started_at.take()
+        {
+            self.last_first_frame_ms.set(Some(t0.elapsed().as_secs_f64() * 1000.0));
+        }
+        let theme = crate::theme::current();
+        let p = crate::theme::palette_for(theme);
+        let vp = window.viewport_size();
+        let rect = self.resolved_rect(vp, cx);
+        let (left, top, card_w, card_h) = (rect.left, rect.top, rect.width, rect.height);
+
+        let zoom_pct = crate::settings::current().preview_zoom;
+        #[cfg(feature = "shot")]
+        {
+            self.zoom_buttons.borrow_mut().clear();
+            self.header_buttons.borrow_mut().clear();
+        }
+        let body_h = (card_h - (layout::PEEK_WIN_HEADER_H + layout::PEEK_WIN_FOOTER_H)).max(120.0);
+        self.card_viewport_h.set(body_h);
+
+        let card_focused = self.card_focus.is_focused(window);
+        let mut base_style = self.style.clone();
+        if base_style.color != p.ink {
+            crate::theme::apply_to_text_style(&mut base_style, p);
+        }
+        if !card_focused {
+            base_style.selection = base_style.selection.opacity(0.6);
+        }
+        base_style.size = self.style.size * (zoom_pct as f32 / 100.0);
+        let peek_weak = peek.downgrade();
+
+        let (hover_list, raw_body) = if let Some(loaded) = &self.loaded {
+            loaded.painted_flats.borrow_mut().clear();
+            let doc = loaded.doc.clone();
+            let places = loaded.places.clone();
+            let footnotes = loaded.footnotes.clone();
+            let sections = loaded.sections.clone();
+            let folded_sections = loaded.folded_sections.clone();
+            let details_folds = loaded.details_folds.clone();
+            let prop_unfolded = loaded.prop_unfolded;
+            let prop_more_open = loaded.prop_more_open;
+            let formulas = self.formulas.clone();
+            let target_path = loaded.target_path.clone();
+            let hit_highlight = loaded.hit_highlight.clone();
+            let target_bounds = loaded.target_bounds.clone();
+            let align_pending = loaded.align_pending.clone();
+            let selection = loaded.selection.clone();
+            let painted_flats = loaded.painted_flats.clone();
+            let p_style = base_style.clone();
+            let note_path = loaded.note_path.clone();
+            let img_store = self.images.clone();
+            let lib_root = self.library_root.clone();
+            let pad_x = space::S6;
+            let inner_w = px((card_w - pad_x * 2.0).max(160.0));
+            let is_footnote_preview = loaded.is_footnote_preview;
+            let show_footnotes = !is_footnote_preview && !footnotes.is_empty();
+            let last_visible = loaded.last_visible;
+            let preview_list = loaded.list.clone();
+            let peek_scroll = peek_weak.clone();
+            let on_scroll_preview: crate::smooth_scroll::OnScrollHook = std::rc::Rc::new(move |_, cx| {
+                if let Some(ent) = peek_scroll.upgrade()
+                    && let Some(loaded) = &ent.read(cx).loaded
+                {
+                    loaded.user_scrolled.set(true);
+                    loaded.align_pending.set(false);
+                }
+            });
+            let invalid_ed = WeakEntity::new_invalid();
+            let raw_body = div()
+                .relative()
+                .size_full()
+                .text_size(base_style.size)
+                .child(
+                    list(loaded.list.clone(), move |ix, window, _cx| {
+                        let Some(entry) = doc.blocks.get(ix) else {
+                            return div().into_any_element();
+                        };
+                        let place = places.get(ix).copied().unwrap_or_default();
+                        if place.anchor
+                            || sections.hidden(ix, &folded_sections)
+                            || (!is_footnote_preview && footnotes.is_def_block(ix))
+                        {
+                            return div().h(px(0.0)).into_any_element();
+                        }
+                        let is_target = target_path
+                            .as_ref()
+                            .is_some_and(|tp| tp.steps.is_empty() && tp.block == ix);
+                        let is_last = Some(ix) == last_visible;
+                        let block_w = (inner_w - px(place.indent)).max(px(120.0));
+                        let img_ctx = img_store.as_ref().map(|store| {
+                            crate::images::ImageContext::for_note(
+                                store.clone(),
+                                note_path.clone(),
+                                lib_root.clone(),
+                                ix,
+                                body_h,
+                            )
+                        });
+                        let top_pad = if ix == 0 { space::S4 } else { place.space_above };
+                        let sec_peek = peek_weak.clone();
+                        let on_sec_toggle: std::rc::Rc<dyn Fn(usize, &mut App)> =
+                            std::rc::Rc::new(move |sec_ix, cx| {
+                                let _ = sec_peek.update(cx, |pk, cx| pk.toggle_section(sec_ix, cx));
+                            });
+                        let (decor, rule_join, summary_el) = crate::sectionfold::render_preview_section_decor(
+                            &sections,
+                            &places,
+                            &folded_sections,
+                            ix,
+                            place,
+                            top_pad,
+                            pad_x,
+                            &p_style,
+                            on_sec_toggle,
+                        );
+                        let render_ctx = PreviewRenderCtx {
+                            doc: &doc,
+                            formulas: &formulas,
+                            note_path: &note_path,
+                            ed_weak: &invalid_ed,
+                            images: img_ctx.as_ref(),
+                            footnotes: Some(&footnotes),
+                            details_folds: &details_folds,
+                            prop_unfolded,
+                            prop_more_open,
+                            interactive: true,
+                            viewport_h: body_h,
+                            target_path: target_path.as_ref(),
+                            target_bounds: Some(&target_bounds),
+                            align_pending: Some(&align_pending),
+                        };
+                        crate::rawdraw::RULE_JOIN.with(|j| j.set(rule_join));
+                        let block_el = render_preview_block_selectable(
+                            &entry.block,
+                            &TextPath::top(ix),
+                            block_w,
+                            &p_style,
+                            &render_ctx,
+                            selection.clone(),
+                            painted_flats.clone(),
+                            Some(peek_weak.clone()),
+                            target_path.clone().zip(hit_highlight.clone()),
+                            window,
+                        );
+                        crate::rawdraw::RULE_JOIN.with(|j| j.set(None));
+                        let mut content_el = if let Some(summary_badge) = summary_el {
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_baseline()
+                                .gap(px(space::S2))
+                                .child(div().flex_1().min_w_0().child(block_el))
+                                .child(summary_badge)
+                                .into_any_element()
+                        } else {
+                            block_el
+                        };
+                        if is_target {
+                            let wash = preview_target_wash(hit_highlight.as_deref());
+                            content_el = wrap_preview_target(
+                                content_el,
+                                p.accent,
+                                wash,
+                                Some(&align_pending),
+                                Some(&target_bounds),
+                            );
+                        }
+                        let row = div()
+                            .w_full()
+                            .relative()
+                            .pt(px(top_pad))
+                            .pb(px(if is_last && !show_footnotes {
+                                space::S4
+                            } else {
+                                0.0
+                            }))
+                            .pl(px(pad_x + place.indent))
+                            .pr(px(pad_x))
+                            .children(decor)
+                            .child(content_el);
+                        if is_last && (show_footnotes || target_path.is_some()) {
+                            let mut tail = div().w_full().flex().flex_col().child(row);
+                            if show_footnotes {
+                                tail = tail.child(
+                                    div()
+                                        .w_full()
+                                        .px(px(pad_x))
+                                        .pb(px(space::S4))
+                                        .child(render_preview_footnotes_section(
+                                            inner_w,
+                                            &p_style,
+                                            &render_ctx,
+                                            window,
+                                        )),
+                                );
+                            }
+                            if target_path.is_some() {
+                                tail = tail.child(div().h(px((body_h + space::S6).max(space::S4))));
+                            }
+                            return tail.into_any_element();
+                        }
+                        row.into_any_element()
+                    })
+                    .size_full(),
+                )
+                .child(crate::smooth_scroll::wheel_for_list(
+                    "link-preview-smooth",
+                    preview_list.clone(),
+                    Some(on_scroll_preview),
+                ))
+                .into_any_element();
+            (Some(preview_list), raw_body)
+        } else {
+            self.body_bounds.set(None);
+            crate::motion::clear_preview_hover_overlay(peek.entity_id());
+            (None, div().flex_1().into_any_element())
+        };
+        Some((left, top, card_w, card_h, zoom_pct, hover_list, raw_body))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_card_panel(
+        &self,
+        peek: &Entity<Self>,
+        left: f32,
+        top: f32,
+        card_w: f32,
+        card_h: f32,
+        zoom_pct: u16,
+        body_el: AnyElement,
+        window: &mut Window,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = crate::theme::current();
+        let p = crate::theme::palette_for(theme);
+        let peek_weak = peek.downgrade();
+
+        let card_focus = self.card_focus.clone();
+        let card_focused = card_focus.is_focused(window);
+        self.card_focused_flag.set(card_focused);
+        let bounds_cell = self.card_bounds.clone();
+        let outer_bounds_cell = self.outer_bounds.clone();
+        let body_bounds_cell = self.body_bounds.clone();
+        let font = ui_font(cx);
+        let md = typography::CHROME_MD;
+        let sm = typography::CHROME_SM;
+        let xs = typography::CHROME_XS;
+        let pre_peek = peek.downgrade();
+        let post_peek = peek.downgrade();
+        let pinned = self.pinned;
+        let source_deleted = self.source_deleted;
+        let chrome_bg = if pinned { p.panel } else { p.paper };
+        let header_cursor = if self.is_drag_active() {
+            CursorStyle::ClosedHand
+        } else {
+            CursorStyle::OpenHand
+        };
+        let show_path = !self.path_label.is_empty() && card_w >= layout::PEEK_WIN_HIDE_PATH_W;
+        let show_hint = !pinned || card_w >= layout::PEEK_WIN_HIDE_HINT_W;
+        let show_back = self.can_go_back();
+
+        let mut panel = elevation::apply_depth(
+            div()
+                .id("link-preview")
+                .occlude()
+                .relative()
+                .w(px(card_w))
+                .h(px(card_h))
+                .flex()
+                .flex_col()
+                .rounded(px(radius::MD))
+                .bg(p.paper)
+                .text_color(p.ink)
+                .font(font.clone())
+                .overflow_hidden(),
+            elevation::Elevation::L2,
+            theme,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_scroll(peek_entity_listener(&peek_weak, |ent, ev: &ScrollEvent, _, cx| {
+            if ev.modifiers.control || ev.modifiers.platform {
+                let dy = match ev.delta {
+                    ScrollDelta::Lines(pt) => pt.y,
+                    ScrollDelta::Pixels(pt) => f32::from(pt.y),
+                };
+                if dy.abs() > 0.01 {
+                    let delta = if dy > 0.0 { 10 } else { -10 };
+                    ent.update(cx, |pk, cx| pk.zoom(delta, cx));
+                }
+                cx.stop_propagation();
+                return;
+            }
+            if let Some(loaded) = &ent.read(cx).loaded {
+                loaded.user_scrolled.set(true);
+                loaded.align_pending.set(false);
+            }
+        }))
+        .when(cfg!(feature = "shot"), |d| {
+            #[cfg(feature = "shot")]
+            {
+                d.child(crate::chromefont::probe("link-preview"))
+            }
+            #[cfg(not(feature = "shot"))]
+            d
+        })
+        .child(
+            canvas(
+                move |_, window, cx| {
+                    if let Some(pk) = pre_peek.upgrade() {
+                        pk.read(cx).begin_paint_frame(window, cx);
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full(),
+        )
+        .child(
+            div()
+                .id("preview-header")
+                .flex_none()
+                .h(px(layout::PEEK_WIN_HEADER_H))
+                .pl(px(space::S3))
+                .pr(px(space::S2))
+                .bg(chrome_bg)
+                .border_b_1()
+                .border_color(p.line)
+                .cursor(header_cursor)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    peek_listener(&peek_weak, |pk, ev: &gpui::MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        pk.start_header_drag(ev.position, ev.click_count, w, cx);
+                    }),
+                )
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(space::S1))
+                .when(show_back, |d| {
+                    let back_btn = icons::compact_icon_box("preview-back", Icon::ChevronLeft, p.muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.hover).text_color(p.ink))
+                        .tooltip(crate::tooltip::Tooltip::text(marklore_core::i18n::t(
+                            "返回上一篇预览 (Alt+←)",
+                        )))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(peek_listener(&peek_weak, |pk, _, _, cx| {
+                            pk.go_history_back(cx);
+                        }));
+                    #[cfg(feature = "shot")]
+                    let back_btn = wrap_header_btn(
+                        back_btn.into_any_element(),
+                        "preview-back",
+                        self.header_buttons.clone(),
+                    );
+                    d.child(back_btn)
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_baseline()
+                        .gap(px(space::S2))
+                        .child(
+                            div()
+                                .flex_initial()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_size(px(md.size))
+                                .line_height(px(md.line_height))
+                                .font_weight(md.weight_strong)
+                                .text_color(p.ink)
+                                .child(self.title.clone()),
+                        )
+                        .when(show_path, |d| {
+                            d.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_size(px(xs.size))
+                                    .line_height(px(xs.line_height))
+                                    .text_color(p.muted)
+                                    .child(self.path_label.clone()),
+                            )
+                        }),
+                )
+                .when(!pinned, |d| {
+                    d.when_some(self.step.as_ref(), |d, step| {
+                        let prev_disabled = step.index == 0;
+                        let next_disabled = step.index + 1 >= step.total;
+                        let prev_btn = icons::compact_icon_box(
+                            "preview-prev",
+                            Icon::ChevronUp,
+                            if prev_disabled { p.muted.opacity(0.45) } else { p.muted },
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(!prev_disabled, |b| {
+                            b.cursor_pointer()
+                                .hover(move |s| s.bg(p.hover).text_color(p.ink))
+                                .tooltip(crate::tooltip::Tooltip::text(marklore_core::i18n::t("上一条")))
+                                .on_click(peek_listener(&peek_weak, |pk, _, window, cx| {
+                                    pk.step_item(-1, window, cx);
+                                }))
+                        });
+                        let next_btn = icons::compact_icon_box(
+                            "preview-next",
+                            Icon::ChevronDown,
+                            if next_disabled { p.muted.opacity(0.45) } else { p.muted },
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(!next_disabled, |b| {
+                            b.cursor_pointer()
+                                .hover(move |s| s.bg(p.hover).text_color(p.ink))
+                                .tooltip(crate::tooltip::Tooltip::text(marklore_core::i18n::t("下一条")))
+                                .on_click(peek_listener(&peek_weak, |pk, _, window, cx| {
+                                    pk.step_item(1, window, cx);
+                                }))
+                        });
+                        #[cfg(feature = "shot")]
+                        let (prev_btn, next_btn) = (
+                            wrap_header_btn(prev_btn.into_any_element(), "preview-prev", self.header_buttons.clone()),
+                            wrap_header_btn(next_btn.into_any_element(), "preview-next", self.header_buttons.clone()),
+                        );
+                        d.child(prev_btn)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(space::INSET_HAIR))
+                                    .text_size(px(xs.size))
+                                    .line_height(px(xs.line_height))
+                                    .font_features(tabular_nums())
+                                    .text_color(p.muted)
+                                    .child(format!("{}/{}", step.index + 1, step.total)),
+                            )
+                            .child(next_btn)
+                    })
+                })
+                .child({
+                    let pin_btn = icons::standard_icon_box(
+                        "preview-pin",
+                        Icon::Pin,
+                        if pinned { p.accent } else { p.muted },
+                    )
+                    .when(pinned, |b| b.bg(p.accent_soft))
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(if pinned { p.accent_soft } else { p.hover })
+                            .text_color(if pinned { p.accent } else { p.ink })
+                    })
+                    .tooltip(crate::tooltip::Tooltip::text(if pinned {
+                        marklore_core::i18n::t("取消固定")
+                    } else {
+                        marklore_core::i18n::t("固定预览")
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(peek_listener(&peek_weak, |pk, _, window, cx| {
+                        pk.toggle_pin(Some(window), cx);
+                    }));
+                    #[cfg(feature = "shot")]
+                    let pin_btn = wrap_header_btn(pin_btn.into_any_element(), "preview-pin", self.header_buttons.clone());
+                    pin_btn
+                })
+                .child({
+                    let open_btn = icons::standard_icon_box(
+                        "preview-open",
+                        Icon::ExternalLink,
+                        if source_deleted { p.muted.opacity(0.45) } else { p.muted },
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(source_deleted, |b| b.cursor(CursorStyle::Arrow))
+                    .when(!source_deleted, |b| {
+                        b.cursor_pointer()
+                            .hover(move |s| s.bg(p.hover).text_color(p.ink))
+                            .tooltip(crate::tooltip::Tooltip::text(marklore_core::i18n::t("打开 ↗")))
+                            .on_click(peek_listener(&peek_weak, |pk, _, window, cx| {
+                                pk.open_current(window, cx);
+                            }))
+                    });
+                    #[cfg(feature = "shot")]
+                    let open_btn = wrap_header_btn(open_btn.into_any_element(), "preview-open", self.header_buttons.clone());
+                    open_btn
+                })
+                .child({
+                    let close_btn = icons::standard_icon_box("preview-close", Icon::Close, p.muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.hover).text_color(p.ink))
+                        .tooltip(crate::tooltip::Tooltip::text(marklore_core::i18n::t("关闭链接预览")))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(peek_listener(&peek_weak, |pk, _, window, cx| {
+                            pk.dismiss(true, Some(window), cx);
+                        }));
+                    #[cfg(feature = "shot")]
+                    let close_btn = wrap_header_btn(close_btn.into_any_element(), "preview-close", self.header_buttons.clone());
+                    close_btn
+                }),
+        );
+
+        if source_deleted {
+            panel = panel.child(
+                div()
+                    .id("preview-deleted-strip")
+                    .flex_none()
+                    .px(px(space::S3))
+                    .py(px(space::S1))
+                    .bg(p.danger_soft)
+                    .border_b_1()
+                    .border_color(p.line)
+                    .text_size(px(sm.size))
+                    .line_height(px(sm.line_height))
+                    .text_color(p.danger)
+                    .child(marklore_core::i18n::t("原笔记已删除或移动")),
+            );
+        } else if !self.status.is_empty() {
+            panel = panel.child(
+                div()
+                    .flex_none()
+                    .px(px(space::S3))
+                    .py(px(space::S1))
+                    .border_b_1()
+                    .border_color(p.line.opacity(0.55))
+                    .text_size(px(sm.size))
+                    .line_height(px(sm.line_height))
+                    .text_color(p.muted)
+                    .child(self.status.clone()),
+            );
+        }
+
+        let fade_top = linear_gradient(
+            180.0,
+            linear_color_stop(p.reading_paper, 0.0),
+            linear_color_stop(p.reading_paper.opacity(0.0), 1.0),
+        );
+        let fade_bottom = linear_gradient(
+            180.0,
+            linear_color_stop(p.reading_paper.opacity(0.0), 0.0),
+            linear_color_stop(p.reading_paper, 1.0),
+        );
+
+        panel = panel
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .bg(p.reading_paper)
+                    .relative()
+                    .overflow_hidden()
+                    .key_context("LinkPreview")
+                    .track_focus(&card_focus)
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewClose, w, cx| {
+                        pk.handle_escape(w, cx);
+                    }))
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewTogglePin, w, cx| {
+                        pk.toggle_pin(Some(w), cx);
+                    }))
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewOpenNote, w, cx| {
+                        pk.open_current(w, cx);
+                    }))
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewBack, _, cx| {
+                        pk.go_history_back(cx);
+                    }))
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewForward, _, cx| {
+                        pk.go_history_forward(cx);
+                    }))
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewInsertLink, w, cx| {
+                        pk.insert_link_to_active(w, cx);
+                    }))
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewZoomIn, _, cx| {
+                        pk.zoom(10, cx);
+                    }))
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewZoomOut, _, cx| {
+                        pk.zoom(-10, cx);
+                    }))
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewZoomReset, _, cx| {
+                        pk.zoom(0, cx);
+                    }))
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewResetWindow, w, cx| {
+                        pk.reset_pinned_rect(w, cx);
+                    }))
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewMoveLeft, w, cx| {
+                        pk.nudge_pinned(-layout::PEEK_WIN_NUDGE_PX, 0.0, w, cx);
+                    }))
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewMoveRight, w, cx| {
+                        pk.nudge_pinned(layout::PEEK_WIN_NUDGE_PX, 0.0, w, cx);
+                    }))
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewMoveUp, w, cx| {
+                        pk.nudge_pinned(0.0, -layout::PEEK_WIN_NUDGE_PX, w, cx);
+                    }))
+                    .on_action(peek_listener(&peek_weak, |pk, _: &PreviewMoveDown, w, cx| {
+                        pk.nudge_pinned(0.0, layout::PEEK_WIN_NUDGE_PX, w, cx);
+                    }))
+                    .on_action(peek_entity_listener(&peek_weak, |ent, _: &PreviewCopy, _, cx| {
+                        let _ = NotePeek::copy_selection(ent, cx);
+                    }))
+                    .on_action(peek_entity_listener(&peek_weak, |ent, _: &PreviewSelectAll, _, cx| {
+                        NotePeek::select_all(ent, cx);
+                    }))
+                    .on_action(peek_entity_listener(&peek_weak, |ent, _: &PreviewScrollUp, _, cx| {
+                        NotePeek::scroll_card(ent, PreviewScrollDir::Up, cx);
+                    }))
+                    .on_action(peek_entity_listener(&peek_weak, |ent, _: &PreviewScrollDown, _, cx| {
+                        NotePeek::scroll_card(ent, PreviewScrollDir::Down, cx);
+                    }))
+                    .on_action(peek_entity_listener(&peek_weak, |ent, _: &PreviewPageUp, _, cx| {
+                        NotePeek::scroll_card(ent, PreviewScrollDir::PageUp, cx);
+                    }))
+                    .on_action(peek_entity_listener(&peek_weak, |ent, _: &PreviewPageDown, _, cx| {
+                        NotePeek::scroll_card(ent, PreviewScrollDir::PageDown, cx);
+                    }))
+                    .on_action(peek_entity_listener(&peek_weak, |ent, _: &PreviewScrollHome, _, cx| {
+                        NotePeek::scroll_card(ent, PreviewScrollDir::Home, cx);
+                    }))
+                    .on_action(peek_entity_listener(&peek_weak, |ent, _: &PreviewScrollEnd, _, cx| {
+                        NotePeek::scroll_card(ent, PreviewScrollDir::End, cx);
+                    }))
+                    .on_mouse_down(MouseButton::Right, peek_listener(&peek_weak, |pk, ev: &gpui::MouseDownEvent, w, cx| {
+                        cx.stop_propagation();
+                        pk.card_focused_flag.set(true);
+                        let fh = pk.card_focus.clone();
+                        w.focus(&fh, cx);
+                        pk.open_ctx_menu(ev.position, cx);
+                    }))
+                    .on_mouse_down(MouseButton::Left, peek_entity_listener(&peek_weak, |ent, ev: &gpui::MouseDownEvent, w, cx| {
+                        if ent.read(cx).has_ctx_menu() {
+                            ent.update(cx, |pk, cx| pk.close_ctx_menu(cx));
+                        }
+                        let (card_focus, notify_id) = {
+                            let pk = ent.read(cx);
+                            let card_focus = pk.card_focus.clone();
+                            pk.card_focused_flag.set(true);
+                            let notify_id = if let Some(loaded) = &pk.loaded {
+                                loaded.user_scrolled.set(true);
+                                loaded.align_pending.set(false);
+                                let flats = loaded.painted_flats.borrow();
+                                let hit = interact::hit_painted_flat(&flats, ev.position);
+                                drop(flats);
+                                if let Some((path, at, link)) = hit {
+                                    if ev.click_count >= 3 {
+                                        let len = loaded.doc.flat(&path).map_or(0, |f| f.text.len());
+                                        *loaded.selection.borrow_mut() = Some(interact::PreviewSelection {
+                                            anchor: interact::PreviewPoint { path: path.clone(), at: 0 },
+                                            head: interact::PreviewPoint { path, at: len },
+                                            dragging: false,
+                                        });
+                                        *loaded.pending_link_click.borrow_mut() = None;
+                                    } else if ev.click_count == 2 {
+                                        let r = loaded.doc.flat(&path).map_or(at..at, |f| interact::word_range_in(&f.text, at));
+                                        *loaded.selection.borrow_mut() = Some(interact::PreviewSelection {
+                                            anchor: interact::PreviewPoint { path: path.clone(), at: r.start },
+                                            head: interact::PreviewPoint { path, at: r.end },
+                                            dragging: false,
+                                        });
+                                        *loaded.pending_link_click.borrow_mut() = None;
+                                    } else if ev.modifiers.shift {
+                                        let mut sel = loaded.selection.borrow_mut();
+                                        let pt = interact::PreviewPoint { path, at };
+                                        match sel.as_mut() {
+                                            Some(s) => {
+                                                s.head = pt;
+                                                s.dragging = true;
+                                            }
+                                            None => {
+                                                *sel = Some(interact::PreviewSelection { anchor: pt.clone(), head: pt, dragging: true });
+                                            }
+                                        }
+                                        *loaded.pending_link_click.borrow_mut() = None;
+                                    } else {
+                                        let pt = interact::PreviewPoint { path, at };
+                                        *loaded.selection.borrow_mut() = Some(interact::PreviewSelection {
+                                            anchor: pt.clone(),
+                                            head: pt,
+                                            dragging: true,
+                                        });
+                                        *loaded.pending_link_click.borrow_mut() = link.map(|dest| (dest, ev.position));
+                                    }
+                                } else {
+                                    *loaded.selection.borrow_mut() = None;
+                                    *loaded.pending_link_click.borrow_mut() = None;
+                                }
+                                Some(pk.card_view_id())
+                            } else {
+                                None
+                            };
+                            (card_focus, notify_id)
+                        };
+                        if let Some(id) = notify_id {
+                            cx.notify(id);
+                        }
+                        w.focus(&card_focus, cx);
+                    }))
+                    .on_mouse_move(peek_entity_listener(&peek_weak, |ent, ev: &MouseMoveEvent, _, cx| {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            return;
+                        }
+                        let notify_id = {
+                            let pk = ent.read(cx);
+                            let Some(loaded) = &pk.loaded else { return };
+                            let dragging = loaded.selection.borrow().as_ref().is_some_and(|s| s.dragging);
+                            if !dragging {
+                                return;
+                            }
+                            let flats = loaded.painted_flats.borrow();
+                            let hit = interact::hit_painted_flat(&flats, ev.position);
+                            drop(flats);
+                            if let Some((path, at, _)) = hit {
+                                if let Some(s) = loaded.selection.borrow_mut().as_mut() {
+                                    s.head = interact::PreviewPoint { path, at };
+                                }
+                            }
+                            let moved = loaded.pending_link_click.borrow().as_ref().is_some_and(|(_, p)| {
+                                let dx = f32::from(ev.position.x - p.x);
+                                let dy = f32::from(ev.position.y - p.y);
+                                dx.hypot(dy) > motion::LINK_PREVIEW_REST_SLOP_PX
+                            });
+                            if moved {
+                                *loaded.pending_link_click.borrow_mut() = None;
+                            }
+                            pk.card_view_id()
+                        };
+                        cx.notify(notify_id);
+                    }))
+                    .on_mouse_up(MouseButton::Left, {
+                        let peek_up = peek_weak.clone();
+                        move |ev: &gpui::MouseUpEvent, w, cx| {
+                            let Some(ent) = peek_up.upgrade() else { return };
+                            let (click, card_id) = {
+                                let pk = ent.read(cx);
+                                let Some(loaded) = &pk.loaded else { return };
+                                if let Some(s) = loaded.selection.borrow_mut().as_mut() {
+                                    s.dragging = false;
+                                }
+                                let is_empty = loaded.selection.borrow().as_ref().is_none_or(interact::PreviewSelection::is_empty);
+                                let pending = loaded.pending_link_click.borrow_mut().take();
+                                let click = pending.filter(|(_, p)| {
+                                    is_empty && f32::from(ev.position.x - p.x).hypot(f32::from(ev.position.y - p.y)) <= motion::LINK_PREVIEW_REST_SLOP_PX
+                                }).map(|(dest, _)| (loaded.note_path.clone(), dest));
+                                (click, pk.card_view_id())
+                            };
+                            if let Some((note_path, dest)) = click {
+                                let ctrl = ev.modifiers.control || ev.modifiers.platform;
+                                let _ = ent.update(cx, |pk, cx| pk.open_link_dest(note_path, &dest, ctrl, w, cx));
+                            } else {
+                                cx.notify(card_id);
+                            }
+                        }
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| {
+                                        body_bounds_cell.set(Some(bounds));
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .size_full(),
+                            ),
+                    )
+                    .child(body_el)
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top_0()
+                            .h(px(space::S2))
+                            .bg(fade_top),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(space::S2))
+                            .bg(fade_bottom),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(layout::PEEK_WIN_FOOTER_H))
+                    .pl(px(space::S3))
+                    .pr(px(space::S2))
+                    .bg(chrome_bg)
+                    .border_t_1()
+                    .border_color(p.line)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(xs.size))
+                    .line_height(px(xs.line_height))
+                    .text_color(p.muted)
+                    .child(if show_hint {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(if !pinned {
+                                marklore_core::i18n::t("F2 进入 · Esc 关闭")
+                            } else if card_focused {
+                                marklore_core::i18n::t("F2 返回 · Esc 关闭")
+                            } else {
+                                marklore_core::i18n::t("F2 进入 · 拖动标题栏移动")
+                            })
+                    } else {
+                        div().flex_1().min_w_0()
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(space::INSET_HAIR))
+                            .child(preview_zoom_btn(
+                                "preview-zoom-out",
+                                ZOOM_OUT_LABEL,
+                                -10,
+                                zoom_pct <= 50,
+                                false,
+                                marklore_core::i18n::t(ZOOM_OUT_TIP),
+                                p,
+                                #[cfg(feature = "shot")]
+                                self.zoom_buttons.clone(),
+                                &peek_weak,
+                            ))
+                            .child(preview_zoom_btn(
+                                "preview-zoom-reset",
+                                &format!("{zoom_pct}%"),
+                                0,
+                                false,
+                                true,
+                                marklore_core::i18n::t(ZOOM_RESET_TIP),
+                                p,
+                                #[cfg(feature = "shot")]
+                                self.zoom_buttons.clone(),
+                                &peek_weak,
+                            ))
+                            .child(preview_zoom_btn(
+                                "preview-zoom-in",
+                                ZOOM_IN_LABEL,
+                                10,
+                                zoom_pct >= 200,
+                                false,
+                                marklore_core::i18n::t(ZOOM_IN_TIP),
+                                p,
+                                #[cfg(feature = "shot")]
+                                self.zoom_buttons.clone(),
+                                &peek_weak,
+                            ))
+                            .when(pinned, |d| {
+                                d.child(
+                                    div()
+                                        .id("preview-resize-cue")
+                                        .flex_none()
+                                        .ml(px(space::S1))
+                                        .size(px(layout::PEEK_WIN_RESIZE_CUE))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor(CursorStyle::ResizeUpLeftDownRight)
+                                        .text_color(p.muted.opacity(0.6))
+                                        .hover(move |s| s.text_color(p.ink))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            peek_listener(&peek_weak, |pk, ev: &gpui::MouseDownEvent, w, cx| {
+                                                cx.stop_propagation();
+                                                pk.start_resize_drag(ResizeEdge::Se, ev.position, w, cx);
+                                            }),
+                                        )
+                                        .child(icons::icon(
+                                            Icon::ResizeCorner,
+                                            layout::PEEK_WIN_RESIZE_CUE,
+                                            p.muted.opacity(0.6),
+                                        )),
+                                )
+                            }),
+                    ),
+            )
+            // A large surface shows keyboard focus as a line under its title bar.
+            .when(card_focused && crate::shell_style::focus::visible(window), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(layout::PEEK_WIN_HEADER_H))
+                        .child(crate::shell_style::focus::ring(0.0, crate::shell_style::focus::Kind::Line)),
+                )
+            })
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        bounds_cell.set(Some(bounds));
+                        if let Some(pk) = post_peek.upgrade() {
+                            NotePeek::finish_paint_frame_entity(&pk, cx);
+                            let move_pk = pk.downgrade();
+                            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                                if phase == gpui::DispatchPhase::Capture
+                                    && let Some(pk) = move_pk.upgrade()
+                                    && pk.read(cx).is_dragging()
+                                {
+                                    let left_down = ev.pressed_button == Some(MouseButton::Left);
+                                    pk.update(cx, |p, cx| {
+                                        p.update_drag(ev.position, left_down, ev.modifiers.alt, window, cx);
+                                    });
+                                }
+                            });
+                            let up_pk = pk.downgrade();
+                            window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, _, cx| {
+                                if phase == gpui::DispatchPhase::Capture
+                                    && ev.button == MouseButton::Left
+                                    && let Some(pk) = up_pk.upgrade()
+                                    && pk.read(cx).is_dragging()
+                                {
+                                    pk.update(cx, |p, cx| {
+                                        p.finish_drag(cx);
+                                    });
+                                }
+                            });
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            );
+
+        let priority = if self.above_modal {
+            elevation::z::MODAL_SELECT
+        } else {
+            elevation::z::FLOAT_CARD
+        };
+        let card_el = if pinned {
+            let pad = layout::PEEK_WIN_OUTER_PAD;
+            let edge_t = layout::PEEK_WIN_EDGE_HIT;
+            let corner = layout::PEEK_WIN_CORNER_HIT;
+            let wrap_w = card_w + pad * 2.0;
+            let wrap_h = card_h + pad * 2.0;
+            let horiz_w = (wrap_w - corner * 2.0).max(0.0);
+            let vert_h = (wrap_h - corner * 2.0).max(0.0);
+            let make_handle = |id: &'static str, edge: ResizeEdge, cursor: CursorStyle| {
+                div()
+                    .id(id)
+                    .occlude()
+                    .absolute()
+                    .cursor(cursor)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        peek_listener(&peek_weak, move |pk, ev: &gpui::MouseDownEvent, w, cx| {
+                            cx.stop_propagation();
+                            pk.start_resize_drag(edge, ev.position, w, cx);
+                        }),
+                    )
+            };
+            let wrapper = div()
+                .relative()
+                .w(px(wrap_w))
+                .h(px(wrap_h))
+                .p(px(pad))
+                .child(panel)
+                // 4 edges (8 px thick: 4 px outside + 4 px inside)
+                .child(
+                    make_handle("preview-resize-n", ResizeEdge::N, CursorStyle::ResizeUpDown)
+                        .top_0()
+                        .left(px(corner))
+                        .w(px(horiz_w))
+                        .h(px(edge_t)),
+                )
+                .child(
+                    make_handle("preview-resize-s", ResizeEdge::S, CursorStyle::ResizeUpDown)
+                        .bottom_0()
+                        .left(px(corner))
+                        .w(px(horiz_w))
+                        .h(px(edge_t)),
+                )
+                .child(
+                    make_handle("preview-resize-w", ResizeEdge::W, CursorStyle::ResizeLeftRight)
+                        .left_0()
+                        .top(px(corner))
+                        .w(px(edge_t))
+                        .h(px(vert_h)),
+                )
+                .child(
+                    make_handle("preview-resize-e", ResizeEdge::E, CursorStyle::ResizeLeftRight)
+                        .right_0()
+                        .top(px(corner))
+                        .w(px(edge_t))
+                        .h(px(vert_h)),
+                )
+                // 4 corners (16x16 px, mounted after edges for priority)
+                .child(
+                    make_handle("preview-resize-nw", ResizeEdge::Nw, CursorStyle::ResizeUpLeftDownRight)
+                        .top_0()
+                        .left_0()
+                        .size(px(corner)),
+                )
+                .child(
+                    make_handle("preview-resize-ne", ResizeEdge::Ne, CursorStyle::ResizeUpRightDownLeft)
+                        .top_0()
+                        .right_0()
+                        .size(px(corner)),
+                )
+                .child(
+                    make_handle("preview-resize-sw", ResizeEdge::Sw, CursorStyle::ResizeUpRightDownLeft)
+                        .bottom_0()
+                        .left_0()
+                        .size(px(corner)),
+                )
+                .child(
+                    make_handle("preview-resize-se", ResizeEdge::Se, CursorStyle::ResizeUpLeftDownRight)
+                        .bottom_0()
+                        .right_0()
+                        .size(px(corner)),
+                )
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, _, _| {
+                            outer_bounds_cell.set(Some(bounds));
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                );
+            deferred(
+                anchored()
+                    .position_mode(AnchoredPositionMode::Window)
+                    .position(point(px(left - pad), px(top - pad)))
+                    .anchor(Anchor::TopLeft)
+                    .snap_to_window_with_margin(px(layout::PEEK_WIN_DOCK_GAP))
+                    .child(wrapper),
+            )
+            .with_priority(priority)
+            .into_any_element()
+        } else {
+            outer_bounds_cell.set(None);
+            // Every preview card (body link, tree, backlinks, search) fades in.
+            let (origin, fade_id) = (point(px(left), px(top)), ("peek-card-in", self.shown_seq as usize));
+            crate::floating::mount_fading_in_window(origin, layout::PEEK_WIN_MARGIN, priority, fade_id, motion::LINK_PREVIEW_CARD_IN, panel, cx)
+        };
+
+        if let Some(menu) = &self.ctx_menu {
+            let menu_el = self.render_ctx_menu(peek, menu, priority + 1, window, cx);
+            return div().child(card_el).child(menu_el).into_any_element();
+        }
+        card_el
+    }
+
+    fn render_ctx_menu(
+        &self,
+        peek: &Entity<Self>,
+        menu: &PeekCtxMenu,
+        priority: usize,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = crate::theme::current();
+        let p = crate::theme::palette_for(theme);
+        let md = typography::CHROME_MD;
+        let peek_weak = peek.downgrade();
+        let has_sel = self.has_non_empty_selection();
+        let can_insert = self.can_insert_link_now(cx);
+
+        let items: [(&'static str, &'static str, &'static str, bool); 3] = [
+            ("peek-ctx-copy", marklore_core::i18n::t("复制"), "Ctrl+C", !has_sel),
+            ("peek-ctx-quote", marklore_core::i18n::t("以引用复制"), "", !has_sel),
+            (
+                "peek-ctx-insert-link",
+                marklore_core::i18n::t("插入链接到当前笔记"),
+                "Ctrl+Shift+L",
+                !can_insert,
+            ),
+        ];
+
+        let menu_w = if marklore_core::i18n::is_en() { 260.0 } else { 220.0 };
+        let menu_h = crate::ctxmenu::PAD * 2.0 + items.len() as f32 * crate::ctxmenu::ROW_H;
+        let origin = crate::ctxmenu::place_menu(
+            menu.pos,
+            size(px(menu_w), px(menu_h)),
+            window.viewport_size(),
+        );
+        let bounds_cell = menu.bounds.clone();
+
+        let mut panel = elevation::apply_depth(
+            div()
+                .id("preview-ctx-menu")
+                .occlude()
+                .w(px(menu_w))
+                .py(px(crate::ctxmenu::PAD))
+                .bg(p.paper)
+                .rounded(px(radius::MD))
+                .font(ui_font(cx))
+                .text_size(px(md.size))
+                .line_height(px(md.line_height))
+                .text_color(p.ink),
+            elevation::Elevation::L2,
+            theme,
+        )
+        .flex()
+        .flex_col()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+        for (ix, (id, label, shortcut, disabled)) in items.into_iter().enumerate() {
+            let is_sel = !disabled && menu.selected == Some(ix);
+            let show_kb_ring = is_sel && window.last_input_was_keyboard();
+            let hover_pk = peek_weak.clone();
+            let click_pk = peek_weak.clone();
+            let row = crate::ctxmenu::MenuRow::new(id, label)
+                .shortcut(shortcut)
+                .selected(is_sel, show_kb_ring)
+                .disabled(disabled)
+                .on_hover(move |_, cx| {
+                    let _ = hover_pk.update(cx, |pk, cx| {
+                        if let Some(m) = &mut pk.ctx_menu
+                            && m.selected != Some(ix)
+                        {
+                            m.selected = Some(ix);
+                            pk.notify_card_view(cx);
+                        }
+                    });
+                })
+                .on_click(move |w, cx| {
+                    if let Some(ent) = click_pk.upgrade() {
+                        match ix {
+                            0 => {
+                                let _ = NotePeek::copy_selection(&ent, cx);
+                                ent.update(cx, |pk, cx| pk.close_ctx_menu(cx));
+                            }
+                            1 => {
+                                let _ = ent.update(cx, |pk, cx| pk.copy_as_quote(cx));
+                            }
+                            2 => {
+                                let _ = ent.update(cx, |pk, cx| pk.insert_link_to_active(w, cx));
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            panel = panel.child(row.render());
+        }
+
+        panel = panel.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, _, _| {
+                    bounds_cell.set(Some(bounds));
+                },
+            )
+            .absolute()
+            .size_full(),
+        );
+
+        deferred(
+            anchored()
+                .position_mode(AnchoredPositionMode::Window)
+                .position(origin)
+                .anchor(Anchor::TopLeft)
+                .snap_to_window_with_margin(px(layout::POPUP_CLAMP_MARGIN))
+                .child(panel),
+        )
+        .with_priority(priority)
+        .into_any_element()
+    }
+}
+
+#[cfg(feature = "shot")]
+fn wrap_header_btn(
+    el: AnyElement,
+    id: &'static str,
+    map: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
+) -> AnyElement {
+    div()
+        .relative()
+        .flex_none()
+        .child(el)
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, _, _| {
+                    map.borrow_mut().insert(id, bounds);
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "shot")]
+    use super::*;
+
+    #[cfg(feature = "shot")]
+    struct Host(Entity<super::super::NotePeekCardView>);
+
+    #[cfg(feature = "shot")]
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn peek_ctx_menu_paints_and_hovers_enabled_rows() {
+        use std::path::PathBuf;
+
+        let inserted = Rc::new(RefCell::new(None::<(String, String)>));
+        let inserted_cb = inserted.clone();
+        let mut cx = gpui::TestAppContext::single();
+        let peek_cell = Rc::new(RefCell::new(None::<Entity<NotePeek>>));
+        let peek_cell_init = peek_cell.clone();
+
+        let (_host, vcx) = cx.add_window_view(move |_, cx| {
+            let font = gpui::font("sans");
+            let style = crate::textblock::TextStyle {
+                font: font.clone(),
+                mono: font,
+                size: px(16.0),
+                color: gpui::Hsla::default(),
+                muted: gpui::Hsla::default(),
+                link: gpui::Hsla::default(),
+                code_bg: gpui::Hsla::default(),
+                caret: gpui::Hsla::default(),
+                selection: gpui::Hsla::default(),
+                line_height: 1.7,
+                cjk: "".into(),
+                dpr: 1.0,
+            };
+            let host = super::super::NotePeekHost {
+                on_open_tab_doc: Rc::new(|_, _, _| None),
+                on_open_note: Rc::new(|_, _, _, _| {}),
+                on_open_link: Rc::new(|_, _, _, _| {}),
+                on_open_diagram: Rc::new(|_, _, _| {}),
+                on_toast: Rc::new(|_, _| {}),
+                active_note_info: Rc::new(|_| (Some(PathBuf::from("Active.md")), true, false)),
+                on_insert_link: Rc::new(move |href, title, _, _| {
+                    *inserted_cb.borrow_mut() = Some((href, title));
+                    true
+                }),
+                snap_guides: Rc::new(|_, _| Default::default()),
+            };
+            let peek = cx.new(|cx| {
+                let mut pk = NotePeek::new(style, host, cx);
+                pk.visible = true;
+                pk.title = "Target.md".into();
+                pk.path_label = "Target.md".into();
+                pk.active_path = Some(PathBuf::from("Target.md"));
+                pk.open_ctx_menu(point(px(140.0), px(160.0)), cx);
+                pk
+            });
+            let card_view = peek.read(cx).card_view.clone();
+            *peek_cell_init.borrow_mut() = Some(peek);
+            Host(card_view)
+        });
+        vcx.run_until_parked();
+
+        let peek = peek_cell.borrow().clone().expect("peek entity");
+        let painted = vcx
+            .update(|_, cx| peek.read(cx).ctx_menu_bounds())
+            .expect("peek context menu painted");
+        assert_eq!(
+            painted.origin,
+            point(px(140.0), px(160.0 + crate::ctxmenu::PAD))
+        );
+        assert_eq!(
+            painted.size,
+            size(
+                px(220.0),
+                px(crate::ctxmenu::PAD * 2.0 + 3.0 * crate::ctxmenu::ROW_H),
+            )
+        );
+
+        // With no selection in peek body, rows 0 and 1 are disabled and row 2 is enabled.
+        let row0 = point(
+            painted.center().x,
+            painted.top() + px(crate::ctxmenu::ROW_H * 0.5),
+        );
+        vcx.simulate_mouse_move(row0, None, gpui::Modifiers::default());
+        assert_eq!(
+            vcx.update(|_, cx| peek.read(cx).ctx_menu.as_ref().unwrap().selected),
+            None
+        );
+
+        let row2 = point(
+            painted.center().x,
+            painted.top() + px(crate::ctxmenu::ROW_H * 2.5),
+        );
+        vcx.simulate_mouse_move(row2, None, gpui::Modifiers::default());
+        assert_eq!(
+            vcx.update(|_, cx| peek.read(cx).ctx_menu.as_ref().unwrap().selected),
+            Some(2)
+        );
+        vcx.simulate_click(row2, gpui::Modifiers::default());
+        assert!(vcx.update(|_, cx| !peek.read(cx).has_ctx_menu()));
+        assert!(inserted.borrow().is_some());
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn characterize_transient_peek_card_window_mount_and_escape() {
+        use super::super::{NotePeekHost, PeekPlacement};
+        use std::path::PathBuf;
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            super::super::bind_keys(cx);
+        });
+        let peek_cell = Rc::new(RefCell::new(None::<Entity<NotePeek>>));
+        let peek_cell_init = peek_cell.clone();
+        let return_cell = Rc::new(RefCell::new(None::<gpui::FocusHandle>));
+        let return_cell_init = return_cell.clone();
+
+        let (_host, vcx) = cx.add_window_view(move |window, cx| {
+            let return_focus = cx.focus_handle();
+            window.focus(&return_focus, cx);
+            *return_cell_init.borrow_mut() = Some(return_focus.clone());
+
+            let font = gpui::font("sans");
+            let style = crate::textblock::TextStyle {
+                font: font.clone(),
+                mono: font,
+                size: px(16.0),
+                color: gpui::Hsla::default(),
+                muted: gpui::Hsla::default(),
+                link: gpui::Hsla::default(),
+                code_bg: gpui::Hsla::default(),
+                caret: gpui::Hsla::default(),
+                selection: gpui::Hsla::default(),
+                line_height: 1.7,
+                cjk: "".into(),
+                dpr: 1.0,
+            };
+            let host = NotePeekHost {
+                on_open_tab_doc: Rc::new(|_, _, _| None),
+                on_open_note: Rc::new(|_, _, _, _| {}),
+                on_open_link: Rc::new(|_, _, _, _| {}),
+                on_open_diagram: Rc::new(|_, _, _| {}),
+                on_toast: Rc::new(|_, _| {}),
+                active_note_info: Rc::new(|_| (Some(PathBuf::from("Active.md")), true, false)),
+                on_insert_link: Rc::new(|_, _, _, _| false),
+                snap_guides: Rc::new(|_, _| Default::default()),
+            };
+            let peek = cx.new(|cx| {
+                let mut pk = NotePeek::new(style, host, cx);
+                pk.visible = true;
+                pk.title = "Target".into();
+                pk.path_label = "Target.md".into();
+                pk.active_path = Some(PathBuf::from("Target.md"));
+                pk.return_focus = Some(return_focus);
+                pk.placement = PeekPlacement::InlineRect(Bounds::new(
+                    point(px(900.0), px(460.0)),
+                    size(px(80.0), px(20.0)),
+                ));
+                pk
+            });
+            let card_view = peek.read(cx).card_view.clone();
+            *peek_cell_init.borrow_mut() = Some(peek);
+            Host(card_view)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(600.0)));
+        vcx.run_until_parked();
+
+        let peek = peek_cell.borrow().clone().expect("peek entity");
+        let return_focus = return_cell.borrow().clone().expect("return focus");
+
+        // Prose InlineRect near right and bottom edges: 12 px right clamp (1000-560-12=428) and flips above (460-440-8=12).
+        // Transient mount leaves return_focus active and outer_bounds empty.
+        let painted = vcx.update(|w, cx| {
+            assert!(return_focus.is_focused(w));
+            assert!(peek.read(cx).outer_bounds.get().is_none());
+            peek.read(cx).card_bounds()
+        }).expect("transient prose peek painted");
+        assert_eq!(painted.origin, point(px(428.0), px(12.0)));
+        assert_eq!(painted.size, size(px(560.0), px(440.0)));
+
+        // Pane-side BesidePane placement in 1280x800 viewport lands 8 px right of left sidebar.
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.update(|_, cx| {
+            peek.update(cx, |pk, cx| {
+                pk.placement = PeekPlacement::BesidePane {
+                    row_bounds: Bounds::new(point(px(12.0), px(180.0)), size(px(200.0), px(28.0))),
+                    pane_bounds: Bounds::new(point(px(0.0), px(40.0)), size(px(224.0), px(740.0))),
+                    prefer_right: true,
+                };
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let pane_painted = vcx.update(|_, cx| peek.read(cx).card_bounds()).expect("pane peek painted");
+        assert_eq!(pane_painted.origin, point(px(232.0), px(180.0)));
+        assert_eq!(pane_painted.size, size(px(560.0), px(440.0)));
+
+        // Entering card focus and pressing Escape closes the transient popup and restores return_focus.
+        vcx.update(|w, cx| {
+            peek.update(cx, |pk, cx| {
+                assert!(pk.focus_card(w, cx));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            assert!(!peek.read(cx).is_visible());
+            assert!(return_focus.is_focused(w));
+        });
+
+        // Pinning uses the floating-window wrapper (outer_bounds populated).
+        vcx.update(|w, cx| {
+            peek.update(cx, |pk, cx| {
+                pk.visible = true;
+                assert!(pk.toggle_pin(Some(w), cx));
+            });
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| peek.read(cx).outer_bounds.get().is_some()));
+    }
+}
