@@ -1,0 +1,116 @@
+name: Release build
+
+# Builds the Windows release assets from a tag (or by hand) and attaches them
+# to a draft release. Publishing the draft stays a manual step.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag for a draft release (created only when the draft is published). Leave empty to build the assets only."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: "1.100.0"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  PYTHONUTF8: "1"
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target x86_64-pc-windows-msvc
+          rustup default "$RUST_TOOLCHAIN"
+          rustc -V
+          cargo -V
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build tools
+        shell: pwsh
+        run: |
+          # The packaging scripts call python3; on Windows the interpreter is python.
+          $bin = Join-Path $env:RUNNER_TEMP "bin"
+          New-Item -ItemType Directory -Force $bin | Out-Null
+          [IO.File]::WriteAllText((Join-Path $bin "python3"), "#!/bin/sh`nexec python `"`$@`"`n")
+          $bin >> $env:GITHUB_PATH
+          $llvm = "C:\Program Files\LLVM\bin"
+          if (Test-Path $llvm) { $llvm >> $env:GITHUB_PATH }
+          $m = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $m)) { choco install nsis -y --no-progress }
+          if (-not (Test-Path $m)) { throw "makensis.exe not found after installing NSIS" }
+          "MAKENSIS=$m" >> $env:GITHUB_ENV
+          & $m /VERSION
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-registry-${{ runner.os }}-
+
+      - name: Tests
+        shell: bash
+        run: cargo test --locked -p marklore-core -p marklore-gate
+
+      - name: Build and package (exe, portable zip)
+        shell: bash
+        run: bash scripts/package.sh dist
+
+      - name: Installer and checksums
+        shell: pwsh
+        run: ./scripts/package-win.ps1 -OutDir dist
+
+      - name: Check installer and assets (static, nothing is run)
+        shell: pwsh
+        run: ./scripts/check-installer.ps1 -OutDir dist
+
+      - name: Build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.exe
+            dist/*.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: marklore-windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Draft release
+        if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "A release for $TAG already exists; leaving it alone." >&2
+            exit 1
+          fi
+          gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$TAG" \
+            --notes "Built by the release workflow from $GITHUB_SHA. Replace these notes before publishing." \
+            dist/*

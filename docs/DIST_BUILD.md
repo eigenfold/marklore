@@ -23,7 +23,15 @@ bash scripts/build-dist.sh --features shot
 
 `scripts/build-dist.sh` applies `-C target-feature=+crt-static` plus `--remap-path-prefix` for the rustup toolchain/sysroot (`/rustc`), Cargo home (`/cargo`), and repository root (`/marklore`), outputs `target/x86_64-pc-windows-msvc/dist/marklore-gate.exe` and copies it to `Marklore.exe`, checks `strings` for remaining `/data/`, `/home/`, `$USER`, or `.cargo/registry` paths, verifies via `llvm-readobj --coff-imports` (or `objdump -p`) that no `VCRUNTIME*`, `MSVCP*`, `api-ms-win-crt-*`, or `ucrtbase` DLL is imported, and confirms `0.7.0-preview.1` is embedded in the version resource.
 
-## Two-step release packaging
+## Release workflow (GitHub Actions)
+
+`.github/workflows/release.yml` runs the same scripts on a `windows-2022` runner. `build-dist.sh` then builds natively with `cargo build` (GPUI's shaders compiled by the SDK's `fxc.exe`) instead of `cargo xwin`, adds the Windows forms of the remapped paths and checks for them, and with `CI` set builds `--locked` against the committed `Cargo.lock`. The toolchain is pinned to the one the Linux build host uses.
+
+- Pushing a `v*` tag runs the tests, `package.sh`, `package-win.ps1` and `check-installer.ps1`, records build provenance for the exe and zip (`gh attestation verify <file> -R eigenfold/marklore`), and attaches the assets to a **draft** release. The draft is reviewed and published by hand.
+- Run it by hand (Actions → Release build → Run workflow) with an empty tag to get the assets as a workflow artifact only, or with a tag name to get a draft release whose tag is created when the draft is published.
+- `.github/workflows/ci.yml` runs the unit tests on every push to `main` and every pull request.
+
+## Two-step release packaging by hand
 
 1. **Linux cross-build host** (builds `Marklore.exe`, generates `THIRD-PARTY-NOTICES.txt`, creates the portable zip, and writes initial checksums):
 
