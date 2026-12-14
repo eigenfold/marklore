@@ -10,9 +10,9 @@ In Edit mode (`Ctrl+2`) the formatted note is the editing canvas: you type where
 
 **Tip:** if you write Chinese or Japanese, turn on `Settings → Reading & typography → Bold and italic beside CJK text` so that bold text ending in CJK punctuation right before a character, such as `**注意：**正文`, still renders as bold.
 
-### Curtain-Style Section Folding and the Outline
+## Curtain-Style Section Folding and the Outline
 
-Move the pointer to the left margin or next to a heading, then click the fold triangle or the vertical rail to the left of the heading: the section rolls up smoothly like a curtain, its content fading out. <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>[</kbd> and <kbd>]</kbd> fold and unfold one level at a time, while the **Outline** on the right keeps the current section highlighted; click an outline entry to scroll there (this works in Source mode too).
+Move the pointer to the left margin or next to a heading, then click the fold triangle or the vertical rail to the left of the heading: the section rolls up smoothly like a curtain, its content fading out. <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>[</kbd> and <kbd>]</kbd> fold and unfold one level at a time, while the **Outline** on the right keeps the current section highlighted; click an outline entry to scroll there (this works in Source mode too). The end of this section shows the rail at work: it bends into the horizontal rule below.
 
 ---
 

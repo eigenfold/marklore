@@ -4,6 +4,7 @@ One line per asset in `docs/media/` with byte size, pixel dimensions, frame coun
 
 - `docs/media/logo.svg` — 1,296 B | 88x88 (`viewBox="0 0 64 64"`) | 1 frame (static SVG) | 0 ms | source: verbatim two-tone vector layers and colors (`#285e50`, `#f5f1e5`) from `crates/marklore-gate/src/icons.rs` (`brand_logo`) and `crates/marklore-gate/src/theme.rs` (`brand_logo_colors`)
 - `docs/media/main-window.png` — 216,535 B | 1101x629 | 1 frame | 0 ms | steps: `docs/media/steps/main-window.txt`
+- `docs/media/main-window-en.png` — 658,361 B | 2197x1249 (2x) | 1 frame | 0 ms | steps: `docs/media/steps/main-window-en.txt` (English showcase copied from `assets/showcase/en` to `<scratch>/work/Marklore Showcase`; the Fourier note's first section ends in a rule, so the rail bends into it; captured without DPIUNAWARE on a high-DPI display, then downscaled to 2x with high-quality bicubic)
 - `docs/media/ai-review.gif` — 145,852 B | 680x388 | 8 frames | 10,600 ms (10.60 s, looping) | steps: `docs/media/steps/ai-review.txt` (`delaysMs`: `1200,1000,1400,1100,1600,1300,1500,1500`; `maxWidth`: `680`; `colors`: `128`)
 - `docs/media/overview-pair.png` — 291,840 B | 1280x520 | 1 frame | 0 ms | source + steps: `docs/media/steps/overview-pair-diagram.svg` (left 5-step time-loop schematic SVG + render-and-pair command) paired with `docs/media/steps/overview-pair.txt` (right space-loop window capture)
 - `docs/media/reading-typography.png` — 238,864 B | 1101x629 | 1 frame | 0 ms | steps: `docs/media/steps/reading-typography.txt`

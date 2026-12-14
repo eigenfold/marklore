@@ -1,0 +1,15 @@
+resize 1280x800
+settings-set theme light
+settings-set language en
+settings-set typeface serif
+settings-set library-placement left
+settings-set outline-placement right
+settings-set outline-anchors all
+open-tree 02-Science and Typesetting/Fourier Analysis.md
+mode read
+library-idle
+backlinks-wait
+wait-images
+scroll-pixels -585
+wait 400
+shot out/main-window-en.png

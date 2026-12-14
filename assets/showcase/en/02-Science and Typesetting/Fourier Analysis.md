@@ -27,6 +27,8 @@ $$
 
 From [equation (1)](#eq-ft) and [equation (2)](#eq-parseval) (Parseval's identity), the total energy of a signal is the same before and after the transform. For how a product in time relates to a convolution in frequency, see the subpage [Convolution Theorem](Convolution%20Theorem.md#thm-conv). In Edit mode, press `Ctrl+Alt+F` at any time to insert a new footnote at the cursor and jump to it.
 
+---
+
 ## Window Functions Compared
 
 A real measurement can only take a finite number $N$ of samples. Cutting the signal short is the same as multiplying it by a window function $w[n]$, which causes **spectral leakage**. Click the sort icon at the right of a column header to sort by any column, up or down (formulas and small local SVG images in cells sort too):
