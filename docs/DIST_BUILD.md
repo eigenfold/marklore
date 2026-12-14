@@ -25,9 +25,9 @@ bash scripts/build-dist.sh --features shot
 
 ## Release workflow (GitHub Actions)
 
-`.github/workflows/release.yml` runs the same scripts on a `windows-2022` runner. `build-dist.sh` then builds natively with `cargo build` (GPUI's shaders compiled by the SDK's `fxc.exe`) instead of `cargo xwin`, adds the Windows forms of the remapped paths and checks for them, and with `CI` set builds `--locked` against the committed `Cargo.lock`. The toolchain is pinned to the one the Linux build host uses.
+`.github/workflows/release.yml` runs the same scripts on a `windows-2022` runner. `build-dist.sh` then builds natively with `cargo build` (GPUI's shaders compiled by the SDK's `fxc.exe`) instead of `cargo xwin`, adds the Windows forms of the remapped paths and checks for them. Every dist build is `--locked` against the committed `Cargo.lock`. The toolchain is pinned to the one the Linux build host uses.
 
-- Pushing a `v*` tag runs two jobs side by side: the unit tests, and `package.sh`, `package-win.ps1` and `check-installer.ps1` with build provenance for the exe and zip (`gh attestation verify <file> -R eigenfold/marklore`). The assets are kept as a workflow artifact; only when both jobs pass are they attached to a **draft** release, which is reviewed and published by hand.
+- Pushing a `v*` tag first checks that the tag is `v` + the version in `Cargo.toml` (the in-app updater looks for assets by that version) and that the tag has no release yet; publishing a draft pushes its tag, and that run stops there instead of building again. Then two jobs run side by side: the unit tests, and `package.sh`, `package-win.ps1` and `check-installer.ps1`. The assets are kept as a workflow artifact; only when both jobs pass do they get build provenance (`gh attestation verify <file> -R eigenfold/marklore`) and a **draft** release, which is reviewed and published by hand.
 - Run it by hand (Actions → Release build → Run workflow) with an empty tag to get the assets as a workflow artifact only, or with a tag name to get a draft release whose tag is created when the draft is published.
 - `.github/workflows/ci.yml` runs the unit tests on Windows; it is started by hand until the tests that still fail natively on Windows are fixed, and then runs on every push to `main` and every pull request.
 

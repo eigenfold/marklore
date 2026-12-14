@@ -32,8 +32,25 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           rustc -V
 
-      # Dependencies change rarely: the build cache is keyed on Cargo.lock only.
-      - uses: actions/cache@v4
+      # Dependencies change rarely: the build cache is keyed on Cargo.lock and
+      # saved once the tests are built, whether or not they pass.
+      - id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: tests-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: tests-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Build tests
+        shell: bash
+        run: cargo test --locked --no-run -p marklore-core -p marklore-gate
+
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
         with:
           path: |
             ~/.cargo/registry/index
@@ -42,7 +59,8 @@ jobs:
             target
           key: tests-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
 
-      # The runner's default temp folder is an 8.3 short path (RUNNER~1).
+      # The runner's default temp folder is an 8.3 short path (RUNNER~1); until the tests
+      # handle one, they run in the long-path temp folder.
       - name: Tests
         shell: bash
         run: |

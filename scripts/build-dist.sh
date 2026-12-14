@@ -5,7 +5,7 @@
 #
 # On Linux it cross-compiles with cargo-xwin. On Windows (Git Bash, as in the
 # release workflow) it builds natively with cargo, and GPUI's shaders are
-# compiled with fxc.exe from the Windows SDK. With CI set, the build is --locked.
+# compiled with fxc.exe from the Windows SDK. The build is --locked against the committed Cargo.lock.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -55,7 +55,7 @@ export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+crt-static ${REMAP
 
 CARGO_BUILD=(xwin build)
 (( WIN_HOST )) && CARGO_BUILD=(build)
-[[ -n "${CI:-}" ]] && CARGO_BUILD+=(--locked)
+CARGO_BUILD+=(--locked)
 cargo "${CARGO_BUILD[@]}" --profile dist -p marklore-gate --target x86_64-pc-windows-msvc "$@"
 
 GATE_EXE="$ROOT/target/x86_64-pc-windows-msvc/dist/marklore-gate.exe"
