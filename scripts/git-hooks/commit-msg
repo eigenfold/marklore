@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# commit-msg and pre-push hook: hands the message or the pushed refs to the shared commit-guard kit.
+set -euo pipefail
+
+kit="$(git config --get guard.kit 2>/dev/null || true)"
+kit="${kit//$'\r'/}"
+kit="${kit//\\//}"
+hook="${GUARD_HOOK:-$(basename "${0//\\//}")}"
+if [[ -z "$kit" || ! -f "$kit" ]]; then
+  echo "ERROR $hook: guard.kit is unset or missing ($kit); set git config guard.kit <path>/commit-guard.sh" >&2
+  exit 1
+fi
+exec bash "$kit" --hook "$hook" "$@"

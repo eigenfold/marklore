@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Delegate to commit-msg, which hands the pushed refs (stdin) to the shared commit-guard kit.
+GUARD_HOOK=pre-push exec bash "$(dirname "${BASH_SOURCE[0]}")/commit-msg" "$@"

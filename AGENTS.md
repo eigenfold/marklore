@@ -6,7 +6,7 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 
 - `crates/`: Rust workspace crates (crate roles and dependency layers: `ARCHITECTURE.md#Map`)
 - `vendor/`: patched third-party crates (`gpui-fast*`, `ondine-compiler`; `vendor/PATCHES.md`)
-- `scripts/`: architecture, design, i18n checks, shrink-only baselines, and `scripts/git-hooks/{pre-commit,pre-merge-commit}`
+- `scripts/`: architecture, design, i18n checks, shrink-only baselines, and `scripts/git-hooks/` (`pre-commit`, `pre-merge-commit`, `commit-msg`, `pre-push`)
 - `tests/`, `installer/`, `assets/`, `docs/`: integration fixtures, packaging, and project docs
 - References: `ARCHITECTURE.md` (layers, owners, side effects, budgets), `GPUI_RULES.md` (GPUI idioms), `DESIGN.md` (chrome tokens)
 
@@ -18,7 +18,7 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
   `cargo xwin check --profile gate --target x86_64-pc-windows-msvc --features shot -p marklore-gate`
   `cargo xwin clippy -q --profile gate --target x86_64-pc-windows-msvc --features shot -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods`
 - Mechanical checks: `bash scripts/arch-check.sh` (`scripts/arch-check-selftest.sh`), `bash scripts/design-lint.sh`, `bash scripts/i18n-check.sh --strict`
-- Local git hooks (`pre-commit` and `pre-merge-commit`): `git config core.hooksPath scripts/git-hooks` and `git config guard.kit <path to commit-guard.sh>` (set per clone, never committed; every commit is refused when `guard.kit` is unset or missing; local banned patterns: `git config --add marklore.bannedPattern '<ERE>'`)
+- Local git hooks (`scripts/git-hooks/`): `git config core.hooksPath scripts/git-hooks` and `git config guard.kit <path to commit-guard.sh>` (set per clone, never committed; every commit and push is refused when `guard.kit` is unset or missing; local banned patterns: `git config --add marklore.bannedPattern '<ERE>'`)
 
 ## Mechanism Owners
 
