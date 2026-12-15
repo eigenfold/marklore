@@ -7,7 +7,7 @@ A small update to the native preview: you choose which tabs come back at startup
 ## What's New
 
 - **Restore tabs at startup**: a new setting under `Settings → System & updates`.
-  - **Not when opening a file** (default): a window started by opening a file shows only that file, does not keep its tabs when it closes, and leaves the tabs you saved earlier alone. Starting from the Start menu or taskbar restores your last tabs as before.
+  - **Not when opening a file** (default): a window started by opening a file shows only that file, does not keep its tabs when it closes, and leaves the tabs you saved earlier alone. Closing it quits Marklore even if you keep it in the tray. Starting from the Start menu or taskbar restores your last tabs as before.
   - **Always**: the behavior of 0.7.0-preview.1.
   - **Never**: start without your last tabs.
 
@@ -39,7 +39,7 @@ The [known limits of 0.7.0-preview.1](https://github.com/eigenfold/marklore/blob
 ## 更新内容
 
 - **启动时恢复标签页**：`设置 → 系统与更新` 中的新设置。
-  - **直接打开文件时不恢复**（默认）：直接打开文件启动的窗口只显示这个文件，关闭后不保留标签，也不会改动之前保存的标签。从开始菜单或任务栏启动时，照常恢复上次的标签。
+  - **直接打开文件时不恢复**（默认）：直接打开文件启动的窗口只显示这个文件，关闭后不保留标签，也不会改动之前保存的标签；即使设置了关闭窗口后留在托盘，关闭它也会直接退出。从开始菜单或任务栏启动时，照常恢复上次的标签。
   - **始终恢复**：与 0.7.0-preview.1 相同。
   - **从不恢复**：启动时不恢复上次的标签。
 

@@ -2078,10 +2078,20 @@ impl crate::shell::Shell {
     pub(crate) fn request_tray_close(
         &mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>,
     ) -> bool {
+        self.close_or_hide(crate::settings::current().close_to_tray, window, cx)
+    }
+
+    /// A window started by opening a file (`kept_session`) quits even with
+    /// `to_tray`: left in the tray, it would answer the next normal start in
+    /// place of the saved tabs.
+    fn close_or_hide(
+        &mut self, to_tray: bool, window: &mut gpui::Window, cx: &mut gpui::Context<Self>,
+    ) -> bool {
         if self.desktop.status.portable_busy || !self.accepting_input() {
             return false;
         }
-        if !self.disk.closing && crate::settings::current().close_to_tray && self.hide_to_tray_with_flush(window, cx) {
+        let hide = to_tray && !self.disk.closing && self.disk.kept_session.is_none();
+        if hide && self.hide_to_tray_with_flush(window, cx) {
             return false;
         }
         self.request_window_close(window, cx)
@@ -2895,6 +2905,43 @@ fn validate_external_uri(uri: &str) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn only_a_normally_started_window_closes_to_the_tray() {
+        let mut cx = gpui::TestAppContext::single();
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: gpui::px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        };
+        let settings_path =
+            std::env::temp_dir().join(format!("marklore-tray-close-test-{}.cfg", std::process::id()));
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            crate::shell::Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+        });
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                assert!(!s.close_or_hide(true, window, cx));
+                assert!(s.desktop.hidden_in_tray && !s.disk.closing);
+
+                s.desktop.show_from_tray();
+                s.disk.kept_session = Some(crate::session::Session::default());
+                assert!(s.close_or_hide(true, window, cx));
+                assert!(!s.desktop.hidden_in_tray && s.disk.closing);
+            });
+        });
+    }
 
     #[test]
     fn handoff_roundtrip_and_path_resolution() {
