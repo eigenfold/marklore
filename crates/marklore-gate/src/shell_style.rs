@@ -656,6 +656,8 @@ pub(super) mod tabs {
     use crate::icons;
     pub const BAR_HEIGHT: f32 = layout::TOPBAR_H;
     pub const SMALL_BAR: f32 = 720.;
+    /// Up to this width the "临时窗口" label is only its icon.
+    pub const TEMPORARY_ICON_ONLY: f32 = 900.;
     pub fn bar_padding(_w: f32) -> f32 { layout::TOPBAR_PAD_X }
     pub fn bar_gap(_w: f32) -> f32 { layout::TOPBAR_GAP }
     pub const GAP: f32 = space::S1;

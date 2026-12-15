@@ -1412,6 +1412,10 @@ impl Shell {
             return;
         }
         crate::log(&format!("second-instance: {} path(s)", paths.len()));
+        if paths.is_empty() && !self.has_l3_modal(cx) {
+            // A normal start asks for the saved tabs.
+            self.keep_window(window, cx);
+        }
         let mut files = Vec::new();
         for p in paths {
             if p.is_dir() {
@@ -2233,7 +2237,10 @@ impl Shell {
             (!n.is_empty()).then_some(n)
         });
         let dirty = active.is_some_and(|t| t.dirty);
-        let title = crate::winchrome::window_title(name.as_deref(), dirty);
+        let mut title = crate::winchrome::window_title(name.as_deref(), dirty);
+        if self.disk.kept_session.is_some() {
+            title.push_str(t("（临时窗口）"));
+        }
         if title != self.win_chrome.last_title {
             window.set_window_title(&title);
             self.win_chrome.last_title = title;

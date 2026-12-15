@@ -1790,6 +1790,96 @@ impl Shell {
         self.disk.kept_session = kept;
     }
 
+    /// The top bar's "临时窗口" label: says what closing does and offers to keep
+    /// the window.
+    pub(crate) fn ask_keep_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_l3_modal(cx) {
+            return;
+        }
+        let Some(ed) = self.editor().cloned() else {
+            self.keep_window(window, cx);
+            return;
+        };
+        let (cancel_ed, keep_ed) = (ed.downgrade(), ed.downgrade());
+        let shell = cx.weak_entity();
+        let dlg = ModalDialog {
+            title: t("临时窗口").into(),
+            message: t("关闭后不保留这里的标签页。保留这个窗口会同时恢复上次的标签页。").into(),
+            buttons: vec![
+                DialogButton {
+                    id: "keep-window-cancel".into(),
+                    label: t("取消").into(),
+                    tone: ButtonTone::Secondary,
+                    on_press: std::rc::Rc::new(move |window, cx| {
+                        let _ = cancel_ed.update(cx, |e, cx| e.close_dialog(window, cx));
+                    }),
+                },
+                DialogButton {
+                    id: "keep-window".into(),
+                    label: t("保留这个窗口").into(),
+                    tone: ButtonTone::Primary,
+                    on_press: std::rc::Rc::new(move |window, cx| {
+                        let _ = keep_ed.update(cx, |e, cx| e.close_dialog(window, cx));
+                        let _ = shell.update(cx, |s, cx| s.keep_window(window, cx));
+                    }),
+                },
+            ],
+            default_ix: 1,
+            cancel_ix: 0,
+        };
+        ed.update(cx, |e, cx| e.open_dialog(dlg, window, cx));
+    }
+
+    /// Makes a window started by opening a file a normal one: the saved tabs
+    /// come back in front of its own, and its tabs are saved from now on. Files
+    /// already open here stay untouched, so an unsaved draft is never replaced.
+    pub(crate) fn keep_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kept) = self.disk.kept_session.take() else { return };
+        let own: Vec<_> = self.tabs.iter().map(|t| t.id).collect();
+        let current = self
+            .active_tab()
+            .filter(|t| !t.is_start())
+            .map(|t| (t.id, (!t.untitled).then(|| t.path.clone())));
+        let from_start = current.is_none();
+        let is_file = |t: &crate::tabs::Tab| !t.untitled && !t.is_start();
+        for g in &kept.groups {
+            if !self.tab_groups.iter().any(|x| x.id == g.id) {
+                self.tab_groups.push(g.clone());
+            }
+        }
+        for saved in kept.tabs.iter().filter(|t| t.group_id.is_some()) {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| is_file(t) && same_path(&t.path, &saved.path)) {
+                tab.group_id = tab.group_id.take().or_else(|| saved.group_id.clone());
+            }
+        }
+        let open: Vec<PathBuf> = self.tabs.iter().filter(|t| is_file(t)).map(|t| t.path.clone()).collect();
+        if let Some(mut saved) = crate::startup_tabs::tabs_to_bring_back(&kept, &open)
+            && !saved.tabs.is_empty()
+        {
+            if let Some((_, Some(path))) = &current {
+                saved.active = Some(path.clone());
+            }
+            let note = self.restore_session(&saved, window, cx);
+            crate::log(&format!("session: window kept, {note}"));
+        }
+        let shown = current.map(|(id, _)| id).or_else(|| self.active_tab().map(|t| t.id));
+        if let Some(ix) = shown.and_then(|id| self.index_of_tab(id)) {
+            self.activate_with_reveal(ix, false, window, cx);
+        }
+        if let Some(ix) = self.start_tab_index().filter(|_| from_start && self.tabs.len() > 1) {
+            self.drop_start_tab(ix);
+        }
+        self.tabs.sort_by_key(|t| own.contains(&t.id));
+        self.active = shown.and_then(|id| self.index_of_tab(id));
+        self.normalize_tab_groups();
+        if let Some(item) = self.active.and_then(|ix| self.strip_index_for_tab(ix)) {
+            self.tab_scroll.scroll_to_item(item);
+        }
+        // The file on disk still holds only the kept tabs: write it again.
+        self.disk.session_written.clear();
+        cx.notify();
+    }
+
     /// Starts tray integration, update checks, and session autosave once the
     /// window is open.
     pub(crate) fn start_session_services(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2070,6 +2160,70 @@ fn script_step(shell: &gpui::WindowHandle<Shell>, cmd: &str, arg: &str, cx: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn keeping_a_temporary_window_puts_the_saved_tabs_in_front() {
+        let mut cx = gpui::TestAppContext::single();
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: gpui::px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        };
+        let dir = std::env::temp_dir().join(format!("marklore-keep-window-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved: Vec<PathBuf> = ["a.md", "b.md"].iter().map(|n| dir.join(n)).collect();
+        for p in &saved {
+            std::fs::write(p, "text\n").unwrap();
+        }
+        let settings_path = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+        });
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.new_note(window, cx);
+                let own = s.active_tab().unwrap().id;
+                let tab = |p: &PathBuf| TabState {
+                    path: p.clone(),
+                    mode: Mode::Read,
+                    block: 0,
+                    offset_y: 0.0,
+                    caret: None,
+                    source_top: None,
+                    folds: vec![],
+                    details: None,
+                    generated: false,
+                    group_id: None,
+                    draft: None,
+                    file_draft: None,
+                };
+                s.disk.kept_session = Some(Session {
+                    active_ix: Some(0),
+                    tabs: saved.iter().map(tab).collect(),
+                    ..Session::default()
+                });
+                s.keep_window(window, cx);
+                assert!(s.disk.kept_session.is_none());
+                assert!(s.disk.session_written.is_empty());
+                let front: Vec<_> = s.tabs.iter().take(2).map(|t| t.path.clone()).collect();
+                assert_eq!(front, saved);
+                assert_eq!(s.tabs.last().unwrap().id, own);
+                assert_eq!(s.active_tab().unwrap().id, own);
+            });
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn sample() -> Session {
         Session {

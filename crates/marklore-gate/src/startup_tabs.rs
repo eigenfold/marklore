@@ -123,6 +123,16 @@ pub(crate) fn merge_quick_look(kept: &Session, live: Option<Session>) -> Option<
     Some(out)
 }
 
+/// What keeping a quick-look window (`Shell::keep_window`) brings back: the
+/// saved tabs that are not among its `open` files. Drafts are left out, as the
+/// start already brought them into the window.
+pub(crate) fn tabs_to_bring_back(kept: &Session, open: &[PathBuf]) -> Option<Session> {
+    let mut s = merge_quick_look(kept, None)?;
+    s.active_ix = None;
+    s.tabs.retain(|t| !open.iter().any(|p| same_path(p, &t.path)));
+    Some(s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +259,17 @@ mod tests {
         assert_eq!(s.unlisted_open, kept.unlisted_open);
         assert_eq!(s.focus_folder, kept.focus_folder);
         assert_eq!(s.diagram_sizes, vec![(1, 2, 3.0, 4.0)]);
+    }
+
+    #[test]
+    fn keeping_the_window_brings_back_saved_tabs_not_open_in_it() {
+        let s = tabs_to_bring_back(&saved(), &[PathBuf::from("lib/a.md"), PathBuf::from("x.md")]).unwrap();
+        let paths: Vec<_> = s.tabs.iter().map(|t| t.path.to_string_lossy().into_owned()).collect();
+        assert_eq!(paths, ["lib/b.md", "lib/c.md"]);
+        assert!(s.tabs.iter().all(|t| !has_draft(t)));
+        assert_eq!(s.groups, vec![group("g1")]);
+        assert_eq!((s.active, s.active_ix), (Some(PathBuf::from("lib/c.md")), None));
+        assert_eq!(tabs_to_bring_back(&Session::default(), &[]), None);
     }
 
     #[test]

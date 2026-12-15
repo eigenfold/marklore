@@ -182,6 +182,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 中性灰	Neutral gray
 中文旁的粗体与斜体	Bold and italic beside CJK text
 临时导出条目类型不受支持	Unsupported temporary export entry type
+临时窗口	Temporary window
+临时窗口：关闭后不保留这里的标签页	Temporary window: its tabs are not kept when you close it
 为“{folder_name}”建立目录？	Start an index for “{folder_name}”?
 主题	Theme
 主题与界面	Theme & interface
@@ -236,6 +238,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 保留折叠交互	Keep interactive folds
 保留标题和折叠块的展开与收起交互，并沿用当前折叠状态；取消勾选则全部展开为静态正文	Keep heading and details fold controls with their current state; uncheck to expand everything as static prose
 保留编辑；原文件仍有冲突，保存时会再次检查。	Edits kept. The file still has a conflict and will be checked again when you save.
+保留这个窗口	Keep this window
 修复不存在的条目…	Repair missing entries…
 修复了“{name}”中指向“{to}”的链接	Repaired links to “{to}” in “{name}”
 修复目录中不存在的条目	Repair missing index entries
@@ -271,6 +274,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 关闭其他标签	Close other tabs
 关闭分组	Close group
 关闭右侧标签	Close tabs to the right
+关闭后不保留这里的标签页。保留这个窗口会同时恢复上次的标签页。	Tabs opened here are not kept when you close this window. Keeping it also brings back your last tabs.
 关闭提议	Dismiss
 关闭时只在悬停提示中显示	When off, the count is in the tooltip only
 关闭标签	Close tab
@@ -1328,6 +1332,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 默认属性	Default properties
 默认应用…	Default app…
 默认排版	Default typography
+（临时窗口）	 (temporary window)
 （无）	(nothing)
 ；	; 
 ；{} 项内容无法完整嵌入：{}	; {} item(s) could not be fully embedded: {}

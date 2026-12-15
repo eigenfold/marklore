@@ -1635,6 +1635,35 @@ impl Render for TabStripView {
     }
 }
 
+/// The label of a window started by opening a file: its tabs are not kept.
+fn temporary_button(viewport: f32, cx: &Context<Shell>) -> AnyElement {
+    use crate::shell_style::{space, typography};
+    let p = crate::theme::palette();
+    let sm = typography::CHROME_SM;
+    let label = t("临时窗口");
+    let wide = viewport > css::TEMPORARY_ICON_ONLY;
+    icons::standard_icon_box("temporary-window", Icon::Clock, p.accent)
+        .when(wide, |d| {
+            d.w(gpui::auto())
+                .px(px(space::S2))
+                .gap(px(space::S1))
+                .text_size(px(sm.size))
+                .line_height(px(sm.line_height))
+                .font_weight(sm.weight)
+                .text_color(p.ink)
+                .whitespace_nowrap()
+                .child(label)
+        })
+        .bg(p.accent_soft)
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.hover))
+        .active(move |s| s.bg(p.pressed))
+        .tooltip(crate::tooltip::Tooltip::text(t("临时窗口：关闭后不保留这里的标签页")))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|s, _, w, cx| s.ask_keep_window(w, cx)))
+        .into_any_element()
+}
+
 pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrome: crate::theme::ChromeColors, cx: &mut Context<Shell>) -> AnyElement {
     shell.win_chrome.reset_frame();
     let own = crate::winchrome::own_window_controls();
@@ -1723,6 +1752,17 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
         window,
         cx,
     );
+    let temporary_el = shell.disk.kept_session.is_some().then(|| {
+        topbar_kb_wrap(
+            shell,
+            "temporary-window",
+            true,
+            temporary_button(viewport, cx),
+            |s, w, cx| s.ask_keep_window(w, cx),
+            window,
+            cx,
+        )
+    });
     div().id("app-topbar").relative().h(px(css::BAR_HEIGHT)).flex_none().w_full().flex().items_center().gap(px(css::bar_gap(viewport)))
         .pl(px(css::bar_padding(viewport)))
         .pr(px(if own { 0.0 } else { css::bar_padding(viewport) }))
@@ -1730,6 +1770,7 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
         .children(history_el)
         .child(doc_tools)
         .child(div().flex_1().min_w_0().h_full().child(strip_el))
+        .children(temporary_el)
         .when(has_note, |d| {
             d.children(crate::modes::mode_switch(shell.editor(), cx).map(|el| {
                 div()
