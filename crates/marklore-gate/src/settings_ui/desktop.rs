@@ -551,18 +551,18 @@ mod tests {
         assert_eq!(update_action_button_text(&check), ("检查更新".into(), None));
 
         let mut download = UpdateStatus::default();
-        download.set_fake_release(Some("0.7.0-preview.2"), true);
+        download.set_fake_release(Some("99.0.0-preview.2"), true);
         assert_eq!(
             update_action_button_text(&download),
-            ("立即更新".into(), Some("更新到 v0.7.0-preview.2".into()))
+            ("立即更新".into(), Some("更新到 v99.0.0-preview.2".into()))
         );
 
         let mut open_page = UpdateStatus::default();
-        open_page.set_fake_release(Some("0.7.0-preview.2"), false);
+        open_page.set_fake_release(Some("99.0.0-preview.2"), false);
         assert_eq!(update_action_button_text(&open_page), ("前往下载".into(), None));
 
         let mut restart = download;
-        restart.ready = Some("0.7.0-preview.2".into());
+        restart.ready = Some("99.0.0-preview.2".into());
         assert_eq!(update_action_button_text(&restart), ("立即重启".into(), None));
     }
 

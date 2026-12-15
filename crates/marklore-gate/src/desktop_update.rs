@@ -736,15 +736,15 @@ mod tests {
         assert_eq!(RELEASES_PAGE, "https://github.com/eigenfold/marklore/releases");
         assert!(!RELEASES_PAGE.ends_with("/latest"));
 
-        let missing_url = r#"[{"tag_name":"v0.7.0-preview.2","html_url":" ","assets":[
-            {"name":"Marklore-v0.7.0-preview.2-win-x64.exe","browser_download_url":"https://example.test/p2"},
-            {"name":"SHA256SUMS-v0.7.0-preview.2.txt","browser_download_url":"https://example.test/p2-sums"}]}]"#;
+        let missing_url = r#"[{"tag_name":"v99.0.0-preview.2","html_url":" ","assets":[
+            {"name":"Marklore-v99.0.0-preview.2-win-x64.exe","browser_download_url":"https://example.test/p2"},
+            {"name":"SHA256SUMS-v99.0.0-preview.2.txt","browser_download_url":"https://example.test/p2-sums"}]}]"#;
         let fallback_release = parse_releases(missing_url, "0.7.0-preview.1").unwrap().unwrap();
-        assert_eq!(fallback_release.page, "https://github.com/eigenfold/marklore/releases/tag/v0.7.0-preview.2");
+        assert_eq!(fallback_release.page, "https://github.com/eigenfold/marklore/releases/tag/v99.0.0-preview.2");
 
-        let found_json = r#"[{"tag_name":"v0.7.0-preview.2","html_url":"https://github.com/eigenfold/marklore/releases/tag/v0.7.0-preview.2","assets":[
-            {"name":"Marklore-v0.7.0-preview.2-win-x64.exe","browser_download_url":"https://example.test/p2"},
-            {"name":"SHA256SUMS-v0.7.0-preview.2.txt","browser_download_url":"https://example.test/p2-sums"}]}]"#;
+        let found_json = r#"[{"tag_name":"v99.0.0-preview.2","html_url":"https://github.com/eigenfold/marklore/releases/tag/v99.0.0-preview.2","assets":[
+            {"name":"Marklore-v99.0.0-preview.2-win-x64.exe","browser_download_url":"https://example.test/p2"},
+            {"name":"SHA256SUMS-v99.0.0-preview.2.txt","browser_download_url":"https://example.test/p2-sums"}]}]"#;
         let found = parse_releases(found_json, "0.7.0-preview.1").unwrap().unwrap();
 
         let mut desktop = crate::desktop::DesktopState::with_os(
@@ -759,19 +759,19 @@ mod tests {
         assert_eq!(desktop.status.update.action_label(), "前往下载");
         assert_eq!(
             desktop.status.update.page(),
-            "https://github.com/eigenfold/marklore/releases/tag/v0.7.0-preview.2"
+            "https://github.com/eigenfold/marklore/releases/tag/v99.0.0-preview.2"
         );
         desktop.open_update_page().unwrap();
         assert_eq!(
             desktop.dry_run_log(),
-            vec!["OPEN_URI https://github.com/eigenfold/marklore/releases/tag/v0.7.0-preview.2"]
+            vec!["OPEN_URI https://github.com/eigenfold/marklore/releases/tag/v99.0.0-preview.2"]
         );
     }
 
     #[test]
     fn current_prerelease_version_works_across_status_offer_and_settle() {
-        assert_eq!(CURRENT, "0.7.0-preview.1");
-        assert_eq!(UpdateStatus::default().note(), "v0.7.0-preview.1");
+        // CURRENT changes with every release, so no version is spelled out here.
+        assert_eq!(UpdateStatus::default().note(), format!("v{CURRENT}"));
 
         let mk = |ver: &str| Release {
             version: ver.into(),
@@ -779,14 +779,19 @@ mod tests {
             program: Some(Asset { name: release_assets(ver).program, url: "https://example.test/exe".into() }),
             sums: Some(Asset { name: release_assets(ver).sums, url: "https://example.test/sums".into() }),
         };
-        for newer_ver in ["0.7.0-preview.2", "0.7.0"] {
+        let stable = CURRENT.split('-').next().unwrap();
+        let mut newer_versions = vec!["99.0.0-preview.1", "99.0.0"];
+        if stable != CURRENT {
+            newer_versions.push(stable);
+        }
+        for newer_ver in newer_versions {
             let status = UpdateStatus { release: Some(mk(newer_ver)), checked: true, ..UpdateStatus::default() };
             assert_eq!(status.offer().map(|r| r.version.as_str()), Some(newer_ver));
         }
-        for not_newer in ["0.7.0-preview.1", "0.6.9"] {
+        for not_newer in [CURRENT, "0.6.9"] {
             let status = UpdateStatus { release: Some(mk(not_newer)), checked: true, ..UpdateStatus::default() };
             assert!(status.offer().is_none(), "should not offer {not_newer} over {CURRENT}");
-            assert_eq!(status.note(), "v0.7.0-preview.1，已是最新版本");
+            assert_eq!(status.note(), format!("v{CURRENT}，已是最新版本"));
         }
 
         let tmp = std::env::temp_dir().join(format!("marklore-settle-pre-{}", std::process::id()));
