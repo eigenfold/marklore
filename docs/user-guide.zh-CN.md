@@ -1,8 +1,8 @@
 # Marklore 使用指南
 
-[English](user-guide.md) · 简体中文 · [返回 README](../README.zh-CN.md) · [0.7.0-preview.1 发布说明](release-notes-0.7.0-preview.1.md)
+[English](user-guide.md) · 简体中文 · [返回 README](../README.zh-CN.md) · [0.7.0-preview.2 发布说明](release-notes-0.7.0-preview.2.md)
 
-本指南介绍 Marklore（`0.7.0-preview.1` 原生桌面版）的日常阅读、原位编辑、笔记库整理、AI 协作审阅、单篇与多篇导出、安装更新及排错说明。
+本指南介绍 Marklore（`0.7.0-preview.2` 原生桌面版）的日常阅读、原位编辑、笔记库整理、AI 协作审阅、单篇与多篇导出、安装更新及排错说明。
 
 ---
 
@@ -18,7 +18,7 @@
 预览版目前未做代码签名，首次运行时 Windows SmartScreen 可能提示“未知发布者”，请选择**更多信息 → 仍要运行**。如需对照 `SHA256SUMS-vX.Y.Z.txt` 校验文件完整性：
 
 ```powershell
-Get-FileHash .\Marklore-Setup-v0.7.0-preview.1-x64.exe -Algorithm SHA256
+Get-FileHash .\Marklore-Setup-v0.7.0-preview.2-x64.exe -Algorithm SHA256
 ```
 
 想先体验功能？随时打开 `设置 → 系统与更新 → 打开示例库`，即可浏览包含公式、可排序表格、流程图、反向链接和 AI 审阅演示的内置示例笔记库。
@@ -40,7 +40,7 @@ Get-FileHash .\Marklore-Setup-v0.7.0-preview.1-x64.exe -Algorithm SHA256
 
 ### macOS
 
-`0.7.0-preview.1`（Rust + GPUI 原生预览版）**仅提供 Windows 10 / 11（x64）构建**，不包含 macOS 安装包。实验性未签名 macOS `.dmg` 安装包（`arm64` 与 `x64`）发布在 **`0.6.x`（Electron）发布线**（原生 macOS 版仍在推进中）；这些 `0.6.x` `.dmg` 构建**未经 Apple 公证（notarization）**，因此**首次启动会被 macOS Gatekeeper 拦截**：
+`0.7.0-preview.2`（Rust + GPUI 原生预览版）**仅提供 Windows 10 / 11（x64）构建**，不包含 macOS 安装包。实验性未签名 macOS `.dmg` 安装包（`arm64` 与 `x64`）发布在 **`0.6.x`（Electron）发布线**（原生 macOS 版仍在推进中）；这些 `0.6.x` `.dmg` 构建**未经 Apple 公证（notarization）**，因此**首次启动会被 macOS Gatekeeper 拦截**：
 
 1. 将 **Marklore.app** 拖入 `应用程序`（`Applications`）并尝试打开一次。
 2. 打开**系统设置 → 隐私与安全性**（`System Settings → Privacy & Security`），向下滚动到“安全性”一栏，在 Marklore 提示旁点击**仍要打开**（`Open Anyway`）；也可在终端执行 `xattr -dr com.apple.quarantine /Applications/Marklore.app` 移除隔离属性（较早版本的 macOS 也可在访达中按住 `Control` 点击 **Marklore.app** 并选择**打开**）。
@@ -48,6 +48,7 @@ Get-FileHash .\Marklore-Setup-v0.7.0-preview.1-x64.exe -Algorithm SHA256
 ### 更新、系统集成与卸载
 
 - **应用内一键更新**：在 `设置 → 系统与更新 → 版本` 中点击**检查更新**。发现新版本并点击更新后，Marklore 会下载新程序、对照发布页 `SHA256SUMS` 校验 SHA-256、保存当前标签与草稿后原地替换并自动重启，快捷方式、文件关联与开机自启均保持不变。（`启动时检查更新` 默认关闭；除你主动发起的更新检查与按需下载阅读字体外，Marklore 不会发起任何联网请求。）
+- **启动时恢复标签页**：在 `设置 → 系统与更新 → 启动时恢复标签页` 中选择何时恢复上次的标签：`直接打开文件时不恢复`（默认，直接打开文件启动的窗口只显示这个文件，关闭后不保留标签）、`始终恢复` 或 `从不恢复`。未保存的草稿始终会恢复。
 - **托盘与文件关联**：`设置 → 系统与更新` 中的“关闭窗口后留在托盘”与“开机启动到托盘”默认关闭。注册 Markdown 文件只会把 Marklore 加入当前用户的系统“打开方式”候选列表，不抢占默认应用，也无需管理员权限；如需设为默认程序，再点**默认应用…**在系统设置中确认即可。
 - **卸载**：安装版在 Windows `设置 → 应用` 中卸载（或运行安装目录下的 `Uninstall Marklore.exe`），指向它的开机自启与“打开方式”注册会一并清理；便携版直接删除解压目录即可。`%APPDATA%\Marklore`（以及保留的 `%APPDATA%\Marklore-Electron`）中的本地草稿与备份默认保留，如需彻底清除请手动删除。
 

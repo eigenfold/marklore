@@ -4,7 +4,7 @@ members = ["crates/marklore-core", "crates/marklore-index", "crates/marklore-mat
 
 [workspace.package]
 edition = "2024"
-version = "0.7.0-preview.1"
+version = "0.7.0-preview.2"
 publish = false
 license = "MIT"
 

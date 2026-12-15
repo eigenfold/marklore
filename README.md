@@ -18,7 +18,7 @@ English · [简体中文](README.zh-CN.md)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-285e50)
 [![License: MIT](https://img.shields.io/badge/license-MIT-285e50)](LICENSE)
 
-[Writing Notes with AI](#writing-notes-with-ai) · [Five Pillars](#five-pillars) · [How Marklore Compares](#how-marklore-compares) · [Install & Quick Start](#install-and-quick-start) · [User Guide](docs/user-guide.md) · [0.7.0-preview.1 Notes](docs/release-notes-0.7.0-preview.1.md)
+[Writing Notes with AI](#writing-notes-with-ai) · [Five Pillars](#five-pillars) · [How Marklore Compares](#how-marklore-compares) · [Install & Quick Start](#install-and-quick-start) · [User Guide](docs/user-guide.md) · [0.7.0-preview.2 Notes](docs/release-notes-0.7.0-preview.2.md)
 
 </div>
 
@@ -132,16 +132,16 @@ Single-file WYSIWYG editors such as Typora excel at clean, distraction-free writ
 
 Download from [GitHub Releases](https://github.com/eigenfold/marklore/releases) (no administrator rights required):
 
-- **Installer** (`Marklore-Setup-v0.7.0-preview.1-x64.exe`): installs per-user (`%LOCALAPPDATA%\Programs\Marklore Preview`) with Start menu and `Settings → Apps` entries, side by side with Marklore 0.6.8.
-- **Portable zip** (`Marklore-v0.7.0-preview.1-win-x64-portable.zip`): extract anywhere and run `Marklore.exe` (create a `data` folder beside `Marklore.exe` or toggle `Settings → System & updates → Portable mode` to keep all data next to the executable).
+- **Installer** (`Marklore-Setup-v0.7.0-preview.2-x64.exe`): installs per-user (`%LOCALAPPDATA%\Programs\Marklore Preview`) with Start menu and `Settings → Apps` entries, side by side with Marklore 0.6.8.
+- **Portable zip** (`Marklore-v0.7.0-preview.2-win-x64-portable.zip`): extract anywhere and run `Marklore.exe` (create a `data` folder beside `Marklore.exe` or toggle `Settings → System & updates → Portable mode` to keep all data next to the executable).
 
-Builds are not code-signed yet: if Windows SmartScreen prompts on first launch, choose **More info → Run anyway** (checksums are published in `SHA256SUMS-v0.7.0-preview.1.txt`).
+Builds are not code-signed yet: if Windows SmartScreen prompts on first launch, choose **More info → Run anyway** (checksums are published in `SHA256SUMS-v0.7.0-preview.2.txt`).
 
-> **Upgrading from Marklore 0.6.8 (Electron)?** Installing and first launching the `0.7.0-preview.1` preview moves an existing Electron profile to `%APPDATA%\Marklore-Electron`, where 0.6.8 does not look by default. See the [0.7.0-preview.1 Release Notes](docs/release-notes-0.7.0-preview.1.md) for running 0.6.8 alongside or rolling back.
+> **Upgrading from Marklore 0.6.8 (Electron)?** Installing and first launching the `0.7.0-preview.2` preview moves an existing Electron profile to `%APPDATA%\Marklore-Electron`, where 0.6.8 does not look by default. See the [0.7.0-preview.1 Release Notes](docs/release-notes-0.7.0-preview.1.md) for running 0.6.8 alongside or rolling back.
 
 ### macOS
 
-`0.7.0-preview.1` (the native Rust + GPUI preview) ships for **Windows 10 / 11 (x64) only** and does not include a macOS build. Experimental unsigned macOS `.dmg` builds (`arm64` and `x64`) are published on the **`0.6.x` (Electron) release line** while native macOS support is in progress; because those `0.6.x` `.dmg` builds are **unsigned and not Apple-notarized**, **macOS Gatekeeper blocks the first launch**. To allow an unsigned `0.6.x` `.dmg` build on macOS:
+`0.7.0-preview.2` (the native Rust + GPUI preview) ships for **Windows 10 / 11 (x64) only** and does not include a macOS build. Experimental unsigned macOS `.dmg` builds (`arm64` and `x64`) are published on the **`0.6.x` (Electron) release line** while native macOS support is in progress; because those `0.6.x` `.dmg` builds are **unsigned and not Apple-notarized**, **macOS Gatekeeper blocks the first launch**. To allow an unsigned `0.6.x` `.dmg` build on macOS:
 
 1. Drag **Marklore.app** into `Applications` and try to open it once (macOS will show a message that the developer cannot be verified).
 2. Open **System Settings → Privacy & Security**, scroll down to the Security section, and click **Open Anyway** next to Marklore (or clear the quarantine attribute in Terminal with `xattr -dr com.apple.quarantine /Applications/Marklore.app`; on older macOS versions you can also Control-click **Marklore.app** in Finder and choose **Open**).

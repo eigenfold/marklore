@@ -21,7 +21,7 @@ Pass extra Cargo flags if needed, for example `--features shot` for scripted ver
 bash scripts/build-dist.sh --features shot
 ```
 
-`scripts/build-dist.sh` applies `-C target-feature=+crt-static` plus `--remap-path-prefix` for the rustup toolchain/sysroot (`/rustc`), Cargo home (`/cargo`), and repository root (`/marklore`), outputs `target/x86_64-pc-windows-msvc/dist/marklore-gate.exe` and copies it to `Marklore.exe`, checks `strings` for remaining `/data/`, `/home/`, `$USER`, or `.cargo/registry` paths, verifies via `llvm-readobj --coff-imports` (or `objdump -p`) that no `VCRUNTIME*`, `MSVCP*`, `api-ms-win-crt-*`, or `ucrtbase` DLL is imported, and confirms `0.7.0-preview.1` is embedded in the version resource.
+`scripts/build-dist.sh` applies `-C target-feature=+crt-static` plus `--remap-path-prefix` for the rustup toolchain/sysroot (`/rustc`), Cargo home (`/cargo`), and repository root (`/marklore`), outputs `target/x86_64-pc-windows-msvc/dist/marklore-gate.exe` and copies it to `Marklore.exe`, checks `strings` for remaining `/data/`, `/home/`, `$USER`, or `.cargo/registry` paths, verifies via `llvm-readobj --coff-imports` (or `objdump -p`) that no `VCRUNTIME*`, `MSVCP*`, `api-ms-win-crt-*`, or `ucrtbase` DLL is imported, and confirms the version in `Cargo.toml` is embedded in the version resource.
 
 ## Release workflow (GitHub Actions)
 
