@@ -1,0 +1,49 @@
+name: Dependency audit
+
+# Runs cargo audit against Cargo.lock every week (Monday early UTC) and on
+# manual dispatch. Fails on security vulnerabilities; prints informational
+# warnings (unmaintained, unsound, notice, yanked) without failing.
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_AUDIT_VERSION: "0.23.0"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - id: cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo-audit
+          key: audit-${{ runner.os }}-cargo-audit-${{ env.CARGO_AUDIT_VERSION }}
+
+      - name: Install cargo-audit
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo install --locked --root ~/.cargo-audit cargo-audit --version "$CARGO_AUDIT_VERSION"
+
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo-audit
+          key: audit-${{ runner.os }}-cargo-audit-${{ env.CARGO_AUDIT_VERSION }}
+
+      - name: Audit Cargo.lock
+        run: |
+          export PATH="$HOME/.cargo-audit/bin:$PATH"
+          cargo audit --version
+          cargo audit --file Cargo.lock

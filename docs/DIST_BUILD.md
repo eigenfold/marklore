@@ -30,6 +30,14 @@ bash scripts/build-dist.sh --features shot
 - Pushing a `v*` tag first checks that the tag is `v` + the version in `Cargo.toml` (the in-app updater looks for assets by that version) and that the tag has no release yet; publishing a draft pushes its tag, and that run stops there instead of building again. Then two jobs run side by side: the unit tests, and `package.sh`, `package-win.ps1`, `check-installer.ps1` and `smoke-install.ps1` (installs the setup silently, launches the installed and the portable app until their first frame, then uninstalls; see below). The assets are kept as a workflow artifact; only when both jobs pass do they get build provenance (`gh attestation verify <file> -R eigenfold/marklore`) and a **draft** release, which is reviewed and published by hand.
 - Run it by hand (Actions → Release build → Run workflow) with an empty tag to get the assets as a workflow artifact only, or with a tag name to get a draft release whose tag is created when the draft is published.
 - `.github/workflows/ci.yml` runs the unit tests on Windows; it is started by hand until the tests that still fail natively on Windows are fixed, and then runs on every push to `main` and every pull request.
+- `.github/workflows/audit.yml` runs `cargo audit --file Cargo.lock` every Monday (early UTC) and on manual dispatch, failing on security vulnerabilities while printing informational warnings without failing.
+
+### Updating workflow action pins
+
+All `.github/workflows/*.yml` files pin third-party `uses:` actions to 40-character commit SHAs followed by a `# vX.Y.Z` tag comment (and `audit.yml` pins `CARGO_AUDIT_VERSION`). When updating an action pin:
+
+1. Resolve the target release tag with `gh api repos/<owner>/<repo>/git/ref/tags/<tag>`. If `.object.type` is `tag` (an annotated tag), dereference `.object.sha` with `gh api repos/<owner>/<repo>/git/tags/<sha>` to get the commit SHA.
+2. Stay within the same major version unless you have reviewed breaking changes, update both the SHA and the `# vX.Y.Z` comment, and validate the edited YAML before committing.
 
 ## Two-step release packaging by hand
 

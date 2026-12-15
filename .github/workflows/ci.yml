@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 90
     steps:
       # The baselines check compares with the merge base, so it needs the history.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
 
@@ -44,7 +44,7 @@ jobs:
       # Dependencies change rarely: the build cache is keyed on Cargo.lock and
       # saved once the tests are built, whether or not they pass.
       - id: cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -63,7 +63,7 @@ jobs:
           cargo test --locked --no-run -p marklore-gate --features shot
 
       - if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/index
