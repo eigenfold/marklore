@@ -181,6 +181,14 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+      # Runs the assets as a user would, on this throwaway runner: silent install,
+      # the installed and the portable app up to their first frame, silent uninstall.
+      # After the upload so failing assets stay downloadable; the draft needs this job.
+      - name: Install, launch and uninstall (smoke test)
+        shell: pwsh
+        timeout-minutes: 10
+        run: ./scripts/smoke-install.ps1 -OutDir dist
+
   # Only assets whose tests passed get build provenance and a draft release.
   draft:
     needs: [preflight, tests, package]

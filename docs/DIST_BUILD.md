@@ -27,7 +27,7 @@ bash scripts/build-dist.sh --features shot
 
 `.github/workflows/release.yml` runs the same scripts on a `windows-2022` runner. `build-dist.sh` then builds natively with `cargo build` (GPUI's shaders compiled by the SDK's `fxc.exe`) instead of `cargo xwin`, adds the Windows forms of the remapped paths and checks for them. Every dist build is `--locked` against the committed `Cargo.lock`. The toolchain is pinned to the one the Linux build host uses.
 
-- Pushing a `v*` tag first checks that the tag is `v` + the version in `Cargo.toml` (the in-app updater looks for assets by that version) and that the tag has no release yet; publishing a draft pushes its tag, and that run stops there instead of building again. Then two jobs run side by side: the unit tests, and `package.sh`, `package-win.ps1` and `check-installer.ps1`. The assets are kept as a workflow artifact; only when both jobs pass do they get build provenance (`gh attestation verify <file> -R eigenfold/marklore`) and a **draft** release, which is reviewed and published by hand.
+- Pushing a `v*` tag first checks that the tag is `v` + the version in `Cargo.toml` (the in-app updater looks for assets by that version) and that the tag has no release yet; publishing a draft pushes its tag, and that run stops there instead of building again. Then two jobs run side by side: the unit tests, and `package.sh`, `package-win.ps1`, `check-installer.ps1` and `smoke-install.ps1` (installs the setup silently, launches the installed and the portable app until their first frame, then uninstalls; see below). The assets are kept as a workflow artifact; only when both jobs pass do they get build provenance (`gh attestation verify <file> -R eigenfold/marklore`) and a **draft** release, which is reviewed and published by hand.
 - Run it by hand (Actions → Release build → Run workflow) with an empty tag to get the assets as a workflow artifact only, or with a tag name to get a draft release whose tag is created when the draft is published.
 - `.github/workflows/ci.yml` runs the unit tests on Windows; it is started by hand until the tests that still fail natively on Windows are fixed, and then runs on every push to `main` and every pull request.
 
@@ -49,6 +49,12 @@ powershell -ExecutionPolicy Bypass -File scripts\package-win.ps1 -OutDir <dist-o
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\check-installer.ps1 -OutDir <dist-out>
+```
+
+4. **Install smoke test** (throwaway machine only: installs the setup silently into a per-run folder, checks its files, Start menu shortcut and HKCU uninstall entry, starts the installed and the unzipped portable `Marklore.exe` on a fixture note with a fresh `MARKLORE_DATA_DIR` until the log shows `startup first frame presented`, quits each with `--quit` and expects exit code 0, then runs the quiet uninstall and checks everything is gone; it refuses to run when Marklore Preview is already installed):
+
+```powershell
+pwsh -File scripts\smoke-install.ps1 -OutDir <dist-out>
 ```
 
 ## Release assets

@@ -1,0 +1,208 @@
+# Install, launch and uninstall smoke test for the packaged Windows release assets.
+# Installs the NSIS setup silently into a per-run folder and checks what
+# installer\marklore.nsi lays down (files, Start menu shortcut, HKCU uninstall
+# entry); starts the installed app and the unzipped portable app on a fixture note
+# with a fresh MARKLORE_DATA_DIR until the first frame is presented, then quits
+# each through the single-instance pipe (--quit) and expects a clean exit; finally
+# runs the registered quiet uninstall and checks the folder, shortcut and entry are
+# gone. It changes the current user's Start menu and HKCU uninstall key, so it is
+# meant for a throwaway machine (the release workflow's runner) and refuses to run
+# where Marklore Preview is already installed.
+# Usage:
+#   pwsh -File scripts\smoke-install.ps1 [-OutDir <dir>] [-WorkDir <dir>] [-LaunchTimeoutSec <n>] [-QuitTimeoutSec <n>]
+param(
+    [string]$OutDir = "",
+    [string]$WorkDir = "",
+    [int]$LaunchTimeoutSec = 90,
+    [int]$QuitTimeoutSec = 30
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path $PSScriptRoot -Parent
+if (-not $OutDir) { $OutDir = Join-Path $root "target\dist" }
+$OutDir = [IO.Path]::GetFullPath($OutDir)
+
+$cargoToml = [IO.File]::ReadAllText((Join-Path $root "Cargo.toml"))
+$pkgMatch = [regex]::Match($cargoToml, '\[workspace\.package\]([\s\S]*?)(?:\r?\n\[|\z)')
+if (-not $pkgMatch.Success) { throw "Missing [workspace.package] in Cargo.toml" }
+$verMatch = [regex]::Match($pkgMatch.Groups[1].Value, '(?m)^version\s*=\s*"([^"]+)"')
+if (-not $verMatch.Success) { throw "Missing version in [workspace.package]" }
+$version = $verMatch.Groups[1].Value
+
+$setupPath = Join-Path $OutDir "Marklore-Setup-v$version-x64.exe"
+$zipPath = Join-Path $OutDir "Marklore-v$version-win-x64-portable.zip"
+$rawPath = Join-Path $OutDir "Marklore-v$version-win-x64.exe"
+foreach ($p in @($setupPath, $zipPath, $rawPath)) {
+    if (-not (Test-Path -LiteralPath $p)) { throw "Missing release asset: $p" }
+}
+
+# Names written by installer\marklore.nsi.
+$uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MarklorePreview'
+$uninstName = 'Uninstall Marklore.exe'
+$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Marklore Preview.lnk'
+if (Test-Path -LiteralPath $uninstKey) {
+    throw "Marklore Preview is already installed for this user ($uninstKey); run this only on a throwaway machine."
+}
+
+if (-not $WorkDir) {
+    $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
+    $WorkDir = Join-Path $tempRoot ("marklore-smoke-" + [Guid]::NewGuid().ToString("N"))
+}
+$WorkDir = [IO.Path]::GetFullPath($WorkDir)
+New-Item -ItemType Directory -Force $WorkDir | Out-Null
+# A space in the folder name, as in the default "Marklore Preview" install folder.
+$instDir = Join-Path $WorkDir "Marklore Preview"
+
+$failed = 0
+function Check([string]$name, [bool]$ok, [string]$detail = "") {
+    if ($ok) {
+        Write-Host "PASS  $name"
+    } else {
+        $script:failed++
+        Write-Host ($(if ($detail) { "FAIL  $name ($detail)" } else { "FAIL  $name" }))
+    }
+}
+
+function Read-Shared([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return "" }
+    $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+    try { return (New-Object IO.StreamReader($fs)).ReadToEnd() } finally { $fs.Dispose() }
+}
+
+function Wait-Until([int]$seconds, [scriptblock]$cond) {
+    $deadline = (Get-Date).AddSeconds($seconds)
+    while ((Get-Date) -lt $deadline) {
+        if (& $cond) { return $true }
+        Start-Sleep -Milliseconds 250
+    }
+    return [bool](& $cond)
+}
+
+# Starts $exe on a fixture note with a fresh data folder, waits for the first
+# presented frame in its log, asks it to quit through its single-instance pipe
+# and expects it to exit with code 0 within the timeouts.
+function Test-Launch([string]$label, [string]$exe) {
+    $data = Join-Path $WorkDir "data-$label"
+    New-Item -ItemType Directory -Force $data | Out-Null
+    $note = Join-Path $WorkDir "note-$label.md"
+    [IO.File]::WriteAllText($note, "# Smoke test`n`nThe $label copy opens this note.`n")
+    $log = Join-Path $data "marklore-gate.log"
+    $env:MARKLORE_DATA_DIR = $data
+    try {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $app = Start-Process -FilePath $exe -ArgumentList "`"$note`"" -PassThru
+        $null = $app.Handle  # keeps ExitCode readable after the process ends
+        $framed = Wait-Until $LaunchTimeoutSec { $app.HasExited -or ((Read-Shared $log) -match 'startup first frame presented') }
+        $text = Read-Shared $log
+        $firstFrame = [regex]::Match($text, 'startup first frame presented: ([\d.]+) ms')
+        Check "$label app presents its first frame within ${LaunchTimeoutSec}s" ($framed -and $firstFrame.Success -and -not $app.HasExited) $(if ($app.HasExited) { "exited early with code $($app.ExitCode)" } elseif (-not $framed) { "timed out" } else { "" })
+        if ($firstFrame.Success) { Write-Host ("      first frame after {0} ms in the app, {1:N1} s wall clock" -f $firstFrame.Groups[1].Value, $sw.Elapsed.TotalSeconds) }
+        Check "$label app opened the fixture note" ($text -match [regex]::Escape("note: $note"))
+        if (-not $app.HasExited) {
+            $quit = Start-Process -FilePath $exe -ArgumentList "--quit" -PassThru
+            $null = $quit.Handle
+            $quitDone = $quit.WaitForExit($QuitTimeoutSec * 1000)
+            Check "$label --quit request returns" $quitDone
+            if (-not $quitDone) { Stop-Process -Id $quit.Id -Force -ErrorAction SilentlyContinue }
+            $exited = $app.WaitForExit($QuitTimeoutSec * 1000)
+            Check "$label app exits within ${QuitTimeoutSec}s of --quit" $exited
+            if ($exited) {
+                Check "$label app exit code 0" ($app.ExitCode -eq 0) "code $($app.ExitCode)"
+            } else {
+                Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+                [void]$app.WaitForExit(10000)
+            }
+        }
+        $text = Read-Shared $log
+        Check "$label log has no panic or window error" (-not ($text -match 'PANIC|open_window failed'))
+        Write-Host "      --- $label marklore-gate.log ---"
+        foreach ($line in ($text -split "`r?`n" | Where-Object { $_ })) { Write-Host "      $line" }
+    }
+    finally {
+        Remove-Item Env:MARKLORE_DATA_DIR -ErrorAction SilentlyContinue
+    }
+}
+
+try {
+    # 1. Silent install into the per-run folder (/D= must come last and is not quoted).
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
+    Check "setup /S exit code 0" ($setup.ExitCode -eq 0) "code $($setup.ExitCode)"
+    Write-Host ("      install took {0:N1} s" -f $sw.Elapsed.TotalSeconds)
+
+    $expectedFiles = @('LICENSE', 'Marklore.exe', 'THIRD-PARTY-NOTICES.txt', $uninstName) | Sort-Object
+    $actualFiles = @(Get-ChildItem -LiteralPath $instDir -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Sort-Object)
+    Check "install folder holds exactly the installed files" (($actualFiles -join '|') -eq ($expectedFiles -join '|')) ($actualFiles -join ', ')
+    $empty = @($expectedFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $instDir $_)) -or (Get-Item -LiteralPath (Join-Path $instDir $_)).Length -le 0 })
+    Check "installed files are non-empty" ($empty.Count -eq 0) ($empty -join ', ')
+    $installedExe = Join-Path $instDir 'Marklore.exe'
+    if (Test-Path -LiteralPath $installedExe) {
+        Check "installed Marklore.exe matches the raw release exe" ((Get-FileHash -LiteralPath $installedExe).Hash -eq (Get-FileHash -LiteralPath $rawPath).Hash)
+    }
+
+    Check "Start menu shortcut exists" (Test-Path -LiteralPath $shortcut) $shortcut
+    if (Test-Path -LiteralPath $shortcut) {
+        $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
+        Check "Start menu shortcut targets the installed exe" ($target -ieq $installedExe) $target
+    }
+
+    $reg = Get-ItemProperty -LiteralPath $uninstKey -ErrorAction SilentlyContinue
+    Check "HKCU uninstall entry exists" ($null -ne $reg) $uninstKey
+    $uninstExe = Join-Path $instDir $uninstName
+    if ($reg) {
+        $want = [ordered]@{
+            DisplayName          = 'Marklore Preview'
+            DisplayVersion       = $version
+            Publisher            = 'eigenfold'
+            DisplayIcon          = "`"$installedExe`",0"
+            InstallLocation      = $instDir
+            UninstallString      = "`"$uninstExe`""
+            QuietUninstallString = "`"$uninstExe`" /S"
+            NoModify             = 1
+            NoRepair             = 1
+        }
+        foreach ($k in $want.Keys) {
+            Check "uninstall entry $k" ("$($reg.$k)" -ieq "$($want[$k])") "got '$($reg.$k)', want '$($want[$k])'"
+        }
+        Check "uninstall entry EstimatedSize > 0" ([int]$reg.EstimatedSize -gt 0) "$($reg.EstimatedSize)"
+    }
+
+    # 2. Launch the installed copy.
+    if (Test-Path -LiteralPath $installedExe) { Test-Launch "installed" $installedExe }
+    $afterRun = @(Get-ChildItem -LiteralPath $instDir -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Sort-Object)
+    Check "installed app wrote nothing into the install folder" (($afterRun -join '|') -eq ($expectedFiles -join '|')) ($afterRun -join ', ')
+
+    # 3. Unzip the portable zip and launch it the same way.
+    $portDir = Join-Path $WorkDir "portable"
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $portDir
+    $portExe = Join-Path $portDir 'Marklore.exe'
+    $portFiles = @(Get-ChildItem -LiteralPath $portDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
+    Check "portable zip unpacks Marklore.exe" (Test-Path -LiteralPath $portExe) ($portFiles -join ', ')
+    if (Test-Path -LiteralPath $portExe) { Test-Launch "portable" $portExe }
+    $portAfter = @(Get-ChildItem -LiteralPath $portDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
+    Check "portable app wrote nothing beside its exe" (($portAfter -join '|') -eq ($portFiles -join '|')) ($portAfter -join ', ')
+
+    # 4. Silent uninstall through the registered QuietUninstallString. The NSIS
+    # uninstaller copies itself to %TEMP% and returns at once, so wait for its effects.
+    $quiet = if ($reg) { [regex]::Match("$($reg.QuietUninstallString)", '^"([^"]+)" /S$') } else { $null }
+    if ($quiet -and $quiet.Success -and (Test-Path -LiteralPath $quiet.Groups[1].Value)) {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $un = Start-Process -FilePath $quiet.Groups[1].Value -ArgumentList "/S" -PassThru -Wait
+        Check "uninstaller /S exit code 0" ($un.ExitCode -eq 0) "code $($un.ExitCode)"
+        $gone = Wait-Until 60 { -not (Test-Path -LiteralPath $instDir) -and -not (Test-Path -LiteralPath $uninstKey) }
+        Write-Host ("      uninstall took {0:N1} s" -f $sw.Elapsed.TotalSeconds)
+        $left = @(Get-ChildItem -LiteralPath $instDir -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+        Check "install folder removed" (-not (Test-Path -LiteralPath $instDir)) ($left -join ', ')
+        Check "HKCU uninstall entry removed" (-not (Test-Path -LiteralPath $uninstKey))
+        Check "Start menu shortcut removed" (-not (Test-Path -LiteralPath $shortcut))
+        if (-not $gone) { Write-Host "      uninstall did not finish within 60 s" }
+    } else {
+        Check "registered quiet uninstaller found" $false "$($reg.QuietUninstallString)"
+    }
+}
+finally {
+    Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host ("summary: {0} failed" -f $failed)
+if ($failed -gt 0) { exit 1 }
