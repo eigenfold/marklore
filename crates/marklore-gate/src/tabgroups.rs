@@ -566,6 +566,38 @@ pub fn group_drop_target<Id: Copy + Eq>(items: &[StripItem<Id>], x: f32) -> (Opt
     (None, units.last().map(|&(_, _, right)| right))
 }
 
+/// Chooses the next active tab index after removing the tab that was at
+/// `closed_ix` (in `closed_group`) from `tabs`.
+///
+/// When the closed tab belonged to a group that still has tabs, stays in
+/// that group (preferring its right neighbour at `closed_ix`, then its left
+/// neighbour at `closed_ix - 1`, or the group's last remaining tab). Once
+/// the group has no tabs left, or for an ungrouped tab, falls back to the
+/// standard strip neighbour (`closed_ix.min(tabs.len() - 1)`).
+pub fn next_active_after_close<T: GroupedTab>(
+    tabs: &[T],
+    closed_ix: usize,
+    closed_group: Option<&str>,
+) -> Option<usize> {
+    if tabs.is_empty() {
+        return None;
+    }
+    if let Some(gid) = closed_group {
+        if tabs.get(closed_ix).and_then(GroupedTab::group_id) == Some(gid) {
+            return Some(closed_ix);
+        }
+        if let Some(left) = closed_ix.checked_sub(1)
+            && tabs.get(left).and_then(GroupedTab::group_id) == Some(gid)
+        {
+            return Some(left);
+        }
+        if let Some(last) = tabs.iter().rposition(|t| t.group_id() == Some(gid)) {
+            return Some(last);
+        }
+    }
+    Some(closed_ix.min(tabs.len() - 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,5 +830,40 @@ mod tests {
         // Over ungrouped tab -> leaves group.
         let over_free = drop_target(&items, 200.0, Some("g1"));
         assert_eq!(over_free.into_group, None);
+    }
+
+    #[test]
+    fn next_active_after_close_stays_in_group_until_empty() {
+        // Rightmost tab of A closed with group B to the right -> left neighbour in A.
+        let after_rightmost_with_b = vec![t(1, Some("A")), t(3, Some("B")), t(4, Some("B"))];
+        assert_eq!(next_active_after_close(&after_rightmost_with_b, 1, Some("A")), Some(0));
+
+        // Rightmost tab of A closed with ungrouped tab to the right -> left neighbour in A.
+        let after_rightmost_with_u = vec![t(1, Some("A")), t(3, None)];
+        assert_eq!(next_active_after_close(&after_rightmost_with_u, 1, Some("A")), Some(0));
+
+        // Middle tab of A closed -> right neighbour in A (existing neighbour rule).
+        let after_middle = vec![t(1, Some("A")), t(3, Some("A")), t(4, Some("B"))];
+        assert_eq!(next_active_after_close(&after_middle, 1, Some("A")), Some(1));
+
+        // Leftmost tab of A closed -> right neighbour in A.
+        let after_leftmost = vec![t(2, Some("A")), t(3, Some("B"))];
+        assert_eq!(next_active_after_close(&after_leftmost, 0, Some("A")), Some(0));
+
+        // Only tab of A closed with B to the right -> first tab of B.
+        let after_only_a = vec![t(3, Some("B")), t(4, Some("B"))];
+        assert_eq!(next_active_after_close(&after_only_a, 0, Some("A")), Some(0));
+
+        // Only tab of A closed when A was rightmost -> last remaining tab.
+        let after_only_rightmost_a = vec![t(1, Some("X"))];
+        assert_eq!(next_active_after_close(&after_only_rightmost_a, 1, Some("A")), Some(0));
+
+        // Ungrouped tab closed next to B -> existing neighbour rule (first tab of B).
+        let after_ungrouped = vec![t(1, None), t(3, Some("B"))];
+        assert_eq!(next_active_after_close(&after_ungrouped, 1, None), Some(1));
+
+        // Empty strip -> None.
+        let empty: Vec<FakeTab> = Vec::new();
+        assert_eq!(next_active_after_close(&empty, 0, Some("A")), None);
     }
 }

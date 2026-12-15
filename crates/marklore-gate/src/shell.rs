@@ -1167,6 +1167,7 @@ impl Shell {
         let Some(previous) = self.active else { return };
         let closing_id = self.tabs[ix].id;
         let closing_ed = self.tabs[ix].editor_id();
+        let closing_group = crate::tabgroups::GroupedTab::group_id(&self.tabs[ix]).map(str::to_owned);
         let menu_had_focus = self
             .tab_ext
             .menu
@@ -1207,15 +1208,19 @@ impl Shell {
         }
         self.active = None;
         self.normalize_tab_groups();
-        if self.tabs.is_empty() {
+        if let Some(next_ix) = crate::tabgroups::next_active_after_close(
+            &self.tabs,
+            ix,
+            closing_group.as_deref(),
+        ) {
+            self.activate(next_ix, window, cx);
+        } else {
             self.follow_active_tree(cx);
             self.outline_view.update(cx, |ov, cx| {
                 ov.set_items(std::rc::Rc::new(Vec::new()), true, cx);
             });
             self.restore_focus(window, cx);
             cx.notify();
-        } else {
-            self.activate(ix.min(self.tabs.len() - 1), window, cx);
         }
     }
 

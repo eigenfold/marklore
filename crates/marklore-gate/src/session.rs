@@ -1542,12 +1542,15 @@ impl Shell {
             match self.hydrate_tab(ix, window, cx) {
                 Ok(_) => return Some(ix),
                 Err(err) => {
+                    let closing_group =
+                        crate::tabgroups::GroupedTab::group_id(&self.tabs[ix]).map(str::to_owned);
                     self.show_toast(err, false, cx);
                     self.remove_broken_lazy_tab(ix, window, cx);
-                    if self.tabs.is_empty() {
-                        return None;
-                    }
-                    ix = ix.min(self.tabs.len() - 1);
+                    ix = crate::tabgroups::next_active_after_close(
+                        &self.tabs,
+                        ix,
+                        closing_group.as_deref(),
+                    )?;
                 }
             }
         }

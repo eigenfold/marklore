@@ -2775,4 +2775,194 @@ mod tests {
             assert_eq!(s.tab_groups[0].name, "Research");
         });
     }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn closing_grouped_tab_stays_in_group_and_moves_focus() {
+        use gpui::{Entity, Modifiers, MouseButton, point, px, size};
+        use super::{GroupColor, TabGroup};
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::shell::bind_keys(cx);
+            crate::editor::bind_keys(cx);
+            crate::find::bind_keys(cx);
+            crate::tabbar_ext::bind_keys(cx);
+        });
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        };
+        let settings_path = std::env::temp_dir().join(format!(
+            "marklore-tab-close-group-test-{}.cfg",
+            std::process::id()
+        ));
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            crate::shell::Shell::new(
+                None,
+                Default::default(),
+                style,
+                "test",
+                100,
+                settings_path,
+                window,
+                cx,
+            )
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+
+        let (a1_id, a2_id, a3_id, a4_id, b1_id, a1_ed_id, a3_ed_id, b1_ed_id, a1_src_fh, a3_fh, b1_fh) =
+            vcx.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    for _ in 0..6 {
+                        s.new_note(w, cx);
+                    }
+                    assert_eq!(s.tabs.len(), 6);
+                    let ids: Vec<_> = s.tabs.iter().map(|t| t.id).collect();
+                    s.tab_groups.push(TabGroup {
+                        id: "g-a".into(),
+                        name: "Group A".into(),
+                        color: GroupColor::Green,
+                        collapsed: false,
+                    });
+                    for &id in &ids[..4] {
+                        assert!(s.assign_tab_group(id, Some("g-a".into()), w, cx));
+                    }
+                    s.tab_groups.push(TabGroup {
+                        id: "g-b".into(),
+                        name: "Group B".into(),
+                        color: GroupColor::Blue,
+                        collapsed: false,
+                    });
+                    for &id in &ids[4..] {
+                        assert!(s.assign_tab_group(id, Some("g-b".into()), w, cx));
+                    }
+
+                    // Put a1 in Source mode so we also verify active-pane focus follows tab activation.
+                    s.activate(0, w, cx);
+                    let a1_ed = s.tabs[0].editor().unwrap().clone();
+                    a1_ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Source, w, cx));
+                    let a1_src_fh = a1_ed
+                        .read(cx)
+                        .modes
+                        .source_focus
+                        .clone()
+                        .expect("a1 source focus");
+                    let a3_ed = s.tabs[2].editor().unwrap();
+                    let b1_ed = s.tabs[4].editor().unwrap();
+                    let a3_ed_id = a3_ed.entity_id();
+                    let b1_ed_id = b1_ed.entity_id();
+                    let a3_fh = a3_ed.read(cx).focus.clone();
+                    let b1_fh = b1_ed.read(cx).focus.clone();
+
+                    // Start Scenario 1 with middle tab a2 active.
+                    s.activate(1, w, cx);
+                    (
+                        ids[0],
+                        ids[1],
+                        ids[2],
+                        ids[3],
+                        ids[4],
+                        a1_ed.entity_id(),
+                        a3_ed_id,
+                        b1_ed_id,
+                        a1_src_fh,
+                        a3_fh,
+                        b1_fh,
+                    )
+                })
+            });
+        vcx.run_until_parked();
+
+        // 1. Closing a middle tab in Group A (via Ctrl+W) keeps the existing right-neighbour rule.
+        vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.active_tab().map(|t| t.id), Some(a2_id));
+        });
+        vcx.simulate_keystrokes("ctrl-w");
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.active, Some(1));
+            assert_eq!(s.active_tab().map(|t| t.id), Some(a3_id));
+            assert_eq!(s.active_tab().and_then(|t| t.group_id.as_deref()), Some("g-a"));
+            assert_eq!(s.editor().map(Entity::entity_id), Some(a3_ed_id));
+            assert!(a3_fh.is_focused(w));
+        });
+
+        // 2. Closing the rightmost tab of Group A via its close button stays in Group A (left neighbour a3).
+        let a4_close_pt = vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.activate(2, w, cx);
+                assert_eq!(s.active_tab().map(|t| t.id), Some(a4_id));
+                let tb = s.tab_bounds_of(a4_id).expect("a4 tab bounds");
+                point(
+                    tb.right()
+                        - px(crate::shell_style::tabs::BORDER
+                            + crate::shell_style::tabs::CLOSE_MARGIN
+                            + crate::shell_style::tabs::CLOSE * 0.5),
+                    tb.center().y,
+                )
+            })
+        });
+        vcx.run_until_parked();
+        vcx.simulate_click(a4_close_pt, Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.active, Some(1));
+            assert_eq!(s.active_tab().map(|t| t.id), Some(a3_id));
+            assert_eq!(s.active_tab().and_then(|t| t.group_id.as_deref()), Some("g-a"));
+            assert_eq!(s.editor().map(Entity::entity_id), Some(a3_ed_id));
+            assert!(a3_fh.is_focused(w));
+        });
+
+        // 3. Closing the new rightmost tab of Group A (a3) via middle click activates a1 and its Source pane.
+        let a3_center = vcx.update(|_, cx| {
+            shell
+                .read(cx)
+                .tab_bounds_of(a3_id)
+                .expect("a3 tab bounds")
+                .center()
+        });
+        vcx.simulate_mouse_down(a3_center, MouseButton::Middle, Modifiers::none());
+        vcx.simulate_mouse_up(a3_center, MouseButton::Middle, Modifiers::none());
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.active, Some(0));
+            assert_eq!(s.active_tab().map(|t| t.id), Some(a1_id));
+            assert_eq!(s.active_tab().and_then(|t| t.group_id.as_deref()), Some("g-a"));
+            let active_ed = s.editor().expect("a1 editor");
+            assert_eq!(active_ed.entity_id(), a1_ed_id);
+            assert!(active_ed.read(cx).modes.is_source());
+            assert!(a1_src_fh.is_focused(w));
+        });
+
+        // 4. Closing the only remaining tab of Group A (a1 via Ctrl+W) prunes A and activates Group B's first tab.
+        vcx.simulate_keystrokes("ctrl-w");
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.tab_groups.len(), 1);
+            assert_eq!(s.tab_groups[0].id, "g-b");
+            assert_eq!(s.active, Some(0));
+            assert_eq!(s.active_tab().map(|t| t.id), Some(b1_id));
+            assert_eq!(s.active_tab().and_then(|t| t.group_id.as_deref()), Some("g-b"));
+            assert_eq!(s.editor().map(Entity::entity_id), Some(b1_ed_id));
+            assert!(b1_fh.is_focused(w));
+        });
+    }
 }
