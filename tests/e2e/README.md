@@ -61,6 +61,12 @@ bash tests/e2e/bl-run.sh picker
 bash tests/e2e/regress.sh /path/to/gate.exe
 ```
 
+## Verify and swap
+
+1. `bash tests/e2e/verify-all.sh > <MARKLORE_E2E_OUT>/verify-<rev>.log 2>&1` (`<rev>`: the first 7 characters of the commit). Never edit this log by hand.
+2. `bash tests/e2e/swap-after-verify.sh <rev> <pid> -`, where `<pid>` is the verify process, or any number that is not a running process (for example `999999`, never `0`) once it has ended.
+3. Tell the user what changed in the new executable and where to look.
+
 ## Workplace-text check
 
 Before committing changes under `tests/e2e`, verify no host names, remote paths, local drive paths, or user names remain:
