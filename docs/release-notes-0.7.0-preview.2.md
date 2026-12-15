@@ -2,7 +2,7 @@
 
 English · [简体中文](#marklore-070-preview2-预览版发布说明)
 
-A small update to the native preview: you choose which tabs come back at startup, and two fixes.
+A small update to the native preview: you choose which tabs come back at startup, and three fixes.
 
 ## What's New
 
@@ -14,6 +14,7 @@ A small update to the native preview: you choose which tabs come back at startup
   Unsaved drafts always come back, whichever you choose.
 - **Tab groups**: closing the last tab in the row of a tab group now moves to its neighbor in the same group instead of the next group.
 - **Library paths**: a note opened through a Windows short path (such as `PROGRA~1`) is matched to its library again.
+- **Notes with Windows line endings (CRLF)**: punctuation typed at the end of a line inside a paragraph, list, quote or fold no longer lands on a new line.
 
 Release files are now built, installed, launched and uninstalled on GitHub's own Windows machines before they are published.
 
@@ -33,7 +34,7 @@ The [known limits of 0.7.0-preview.1](https://github.com/eigenfold/marklore/blob
 
 [English](#marklore-070-preview2-release-notes) · 简体中文
 
-原生预览版的一次小更新：可以选择启动时恢复哪些标签页，另有两处修复。
+原生预览版的一次小更新：可以选择启动时恢复哪些标签页，另有三处修复。
 
 ## 更新内容
 
@@ -45,6 +46,7 @@ The [known limits of 0.7.0-preview.1](https://github.com/eigenfold/marklore/blob
   无论选哪一项，未保存的草稿都会恢复。
 - **标签分组**：关闭分组中最右边的标签后，会切换到同组相邻的标签，不再跳到下一个分组。
 - **笔记库路径**：通过 Windows 短路径（如 `PROGRA~1`）打开的笔记，能重新对应到所属的笔记库。
+- **Windows 换行（CRLF）的笔记**：在段落、列表、引用或折叠块里的行尾输入标点，不再跑到下一行。
 
 发布文件现在都在 GitHub 的 Windows 机器上编译，发布前先完成安装、启动和卸载检查。
 

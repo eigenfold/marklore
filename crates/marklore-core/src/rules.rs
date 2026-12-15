@@ -1016,6 +1016,29 @@ mod tests {
     }
 
     #[test]
+    fn punctuation_typed_at_a_crlf_line_end_stays_on_its_line() {
+        for src in [
+            "one\r\ntwo\r\n",
+            "- one\r\n- two\r\n",
+            "> one\r\n>\r\n> two\r\n",
+            "> - one\r\n> - two\r\n",
+            "<details open>\r\n<summary>S</summary>\r\n\r\none\r\n\r\ntwo\r\n\r\n</details>\r\n",
+        ] {
+            for typed in ["!", " Edited.", "。"] {
+                let mut doc = Document::open(src);
+                let path = doc.text_paths().into_iter().find(|p| doc.flat(p).is_some_and(|f| f.text.starts_with("one"))).unwrap();
+                let from = Caret { path, at: 3 };
+                let before = typed_markdown_source(&doc, &from, typed);
+                let caret = insert_text_with_marks(&mut doc, &from, typed, None);
+                if let Some((source, before)) = before {
+                    apply_typed_markdown(&mut doc, &caret, &source, &before);
+                }
+                assert_eq!(doc.save(), src.replacen("one", &format!("one{typed}"), 1));
+            }
+        }
+    }
+
+    #[test]
     fn committed_inline_markdown_reparses_in_a_cell_without_losing_its_suffix() {
         let src = "| heading |\n| ------- |\n| 🙂 $x$ tail |\n";
         let mut doc = Document::open(src);

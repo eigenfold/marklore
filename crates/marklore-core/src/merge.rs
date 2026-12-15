@@ -123,9 +123,14 @@ pub fn splices(source: &str, before: &str, after: &str) -> Vec<String> {
         if from > 0 && src[from - 1] == '\r' && src[from] == '\n' {
             from -= 1;
         }
-    } else if from == to && from > 0 && src[from - 1] == '\r' && src.get(from) == Some(&'\n') {
-        from += 1;
-        to += 1;
+    } else if from > 0 && src[from - 1] == '\r' && src.get(from) == Some(&'\n') {
+        if from == to {
+            from += 1;
+            to += 1;
+        } else {
+            // Text put in at a line's end: it goes before the whole pair.
+            from -= 1;
+        }
     }
     let at = |a: usize, b: usize| format!("{}{}{}", text(&src[..a]), put, text(&src[b..]));
     if from <= to {
@@ -670,6 +675,12 @@ mod tests {
         // Source writes emphasis with underscores; the writer uses stars.
         let out = splices("a _b_ c", "a *b* c", "a *b* cd");
         assert_eq!(out, vec!["a _b_ cd".to_string()]);
+    }
+
+    #[test]
+    fn text_added_at_a_crlf_line_end_stays_on_its_line() {
+        let out = splices("- one\r\n- two", "- one\n- two", "- one!\n- two");
+        assert_eq!(out, vec!["- one!\r\n- two".to_string()]);
     }
 
     #[test]
