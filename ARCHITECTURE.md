@@ -9,6 +9,37 @@ Rules for code in this repository, checked by `bash scripts/arch-check.sh` (base
 - `crates/marklore-gate`: the GPUI app (shell, editor, panes, dialogs, settings, script runner for tests).
 - `vendor/`: patched third-party code (GPUI fork, diagram compiler); changes listed in `vendor/PATCHES.md`.
 
+<!-- arch-map: drawn by scripts/arch-map.pl from the Cargo manifests; change those and run it with --write -->
+```mermaid
+flowchart TB
+    marklore_ai["marklore-ai"]
+    marklore_core["marklore-core"]
+    marklore_gate["marklore-gate"]
+    marklore_gate_migrate["marklore-gate-migrate"]
+    marklore_index["marklore-index"]
+    marklore_math["marklore-math"]
+    subgraph vendor["vendor/ (vendor/PATCHES.md)"]
+        gpui_fast["gpui-fast"]
+        gpui_fast_windows["gpui-fast-windows"]
+        ondine_compiler["ondine-compiler"]
+    end
+    marklore_ai --> marklore_core
+    marklore_ai --> marklore_index
+    marklore_gate --> gpui_fast
+    marklore_gate --> gpui_fast_windows
+    marklore_gate --> marklore_ai
+    marklore_gate --> marklore_core
+    marklore_gate --> marklore_index
+    marklore_gate --> marklore_math
+    marklore_gate --> ondine_compiler
+    marklore_gate_migrate --> marklore_ai
+    marklore_gate_migrate --> marklore_core
+    marklore_index --> marklore_core
+```
+<!-- arch-map: end -->
+
+Builds and checks run on GitHub Actions: `ci.yml` (tests, shot tests, the Windows build, script checks and, started by hand, the window suites of `tests/e2e/ci.sh`) and `release.yml` (installer and portable files); `docs/DIST_BUILD.md`.
+
 ## Layers
 
 - core <- index, ai, math <- gate. Lower layers never import higher ones; nothing below `marklore-gate` depends on GPUI. (checked)
@@ -79,6 +110,7 @@ Rules for code in this repository, checked by `bash scripts/arch-check.sh` (base
 | Rule | Check |
 |---|---|
 | Layers | `scripts/arch-check.sh` |
+| Crate map (ARCHITECTURE.md#Map matches the Cargo manifests) | `scripts/arch-check.sh` (`scripts/arch-map.pl`) |
 | State owners (spread, fields, foreign writes) | `scripts/arch-check.sh` |
 | Side effects (disk writes in UI code) | `scripts/arch-check.sh`, `cargo xwin clippy --profile gate --target x86_64-pc-windows-msvc --features shot -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods` |
 | File budgets | `scripts/arch-check.sh` |

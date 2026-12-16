@@ -140,6 +140,10 @@ done
 if grep -qE '^\s*marklore-' "$ROOT/crates/marklore-core/Cargo.toml"; then
   say_fail "crates/marklore-core depends on another marklore crate. Core is the bottom layer (ARCHITECTURE.md \"Layers\"): move the shared code into core or invert the call."
 fi
+# The crate map in ARCHITECTURE.md#Map is drawn from the Cargo manifests (scripts/arch-map.pl).
+if [[ -f "$ROOT/scripts/arch-map.pl" ]] && ! perl "$ROOT/scripts/arch-map.pl" --check; then
+  say_fail "ARCHITECTURE.md#Map is out of date. Run: perl scripts/arch-map.pl --write"
+fi
 
 # ---- Budgets (baseline may only shrink) -------------------------------------
 # File size: non-test lines of every crate source file over the limit.

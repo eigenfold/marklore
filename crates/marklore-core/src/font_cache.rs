@@ -461,6 +461,16 @@ mod tests {
         (vec![spec], vec![pack], manifest)
     }
 
+    /// Ends a response the way a real server does: FIN first, then read until
+    /// the client closes. A socket dropped without this can reach a Windows
+    /// client as a reset, which it reads as Offline (#T458).
+    fn finish(stream: &std::net::TcpStream, reader: &mut BufReader<std::net::TcpStream>) {
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = reader.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let mut sink = [0u8; 256];
+        while matches!(std::io::Read::read(reader, &mut sink), Ok(n) if n > 0) {}
+    }
+
     fn spawn_server(
         routes: BTreeMap<String, (u16, Vec<u8>)>,
         delay_mid_chunk: Option<Arc<AtomicBool>>,
@@ -497,6 +507,7 @@ mod tests {
                         flag.store(true, Ordering::Release);
                         std::thread::sleep(std::time::Duration::from_millis(200));
                         let _ = stream.write_all(&body[half..]);
+                        finish(&stream, &mut reader);
                         continue;
                     }
                     let header = format!(
@@ -508,6 +519,7 @@ mod tests {
                 } else {
                     let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                 }
+                finish(&stream, &mut reader);
             }
         });
         (format!("http://127.0.0.1:{}/", addr.port()), handle)

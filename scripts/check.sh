@@ -30,7 +30,7 @@ step() {
     echo "== $name"
     if ! "$@" > "$logs/$name.log" 2>&1; then
         fail=$((fail + 1))
-        grep -E "^error|^ERROR|FAILED|panicked|^FAIL" "$logs/$name.log" | head -20
+        grep -E "^error|^ERROR|FAILED|panicked|^FAIL|^assertion|^ +(left|right):" "$logs/$name.log" | head -30
         grep -qE "^error|^ERROR|FAILED|panicked|^FAIL" "$logs/$name.log" || tail -5 "$logs/$name.log"
     fi
 }

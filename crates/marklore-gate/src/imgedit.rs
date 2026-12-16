@@ -457,6 +457,17 @@ impl Editor {
         dividers
     }
 
+    /// The selection is the one an image click installed over that image's
+    /// atom: the image popover owns it, so the selection toolbar stays away.
+    /// A selection that merely includes an image is an ordinary text selection.
+    pub(crate) fn image_owns_selection(&self) -> bool {
+        self.img_edit.selected.is_some()
+            && self.anchor.as_ref().is_some_and(|a| {
+                a.path == self.caret.path
+                    && a.at.abs_diff(self.caret.at) <= marklore_core::edit::ATOM.len_utf8()
+            })
+    }
+
     /// The selected image resolved to current scroll position.
     pub(crate) fn selected_image(&self) -> Option<ShownImage> {
         let at = self.img_edit.selected?;

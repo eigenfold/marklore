@@ -1,0 +1,19 @@
+# b01: clicking an image opens only its popover; the selection toolbar stays hidden,
+# so its inline formula action (which would replace the image) does nothing
+image-click 2 0
+image-box-state
+bubble-state
+bubble-click math
+save @OUT/b01.md
+
+# b02: the click did select the image: typing replaces it
+type X
+save @OUT/b02.md
+key ctrl-z
+
+# b03: a plain text selection still shows the toolbar
+caret-at Plain
+extend-after words
+bubble-state
+bubble-click bold
+save @OUT/b03.md

@@ -651,6 +651,8 @@ impl Editor {
             && !self.doc.is_math_display(&self.caret.path)
             && !self.touches_raw_html_slot()
             && self.math_pop.is_none()
+            // An image click selects the image for its popover, which has its own rows.
+            && !self.image_owns_selection()
             && self.sel().is_some()
             && !self.dragging
             && self.marked.is_none()

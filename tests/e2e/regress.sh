@@ -29,6 +29,7 @@ suite() { # name note expected-prefix count [as-name]
   sed -e "s#@OUT/#$W/o-$name/#g" -e "s#@SHOT/#$W/s-$name/#g" "$d/steps.txt" > "$TMP/$name.txt"
   cp "$d/$note" "$TMP/$as"
   [ -f "$d/target.md" ] && cp "$d/target.md" "$TMP/target.md"
+  for img in "$d"/*.png; do [ -f "$img" ] && cp "$img" "$TMP/"; done
   MARKLORE_DATA_DIR="$DATA_WIN" FOLIO_DATA_DIR="$DATA_WIN" \
     "$EXE" "$(to_win_path "$TMP/$as")" --script "$(to_win_path "$TMP/$name.txt")" > /dev/null 2>&1
   local same=0 list="" k i
@@ -62,6 +63,7 @@ suite details details.md d 15
 suite marks marks.md k 8
 suite sort sort.md t 8
 suite popover pop.md f 20
+suite imgbar img.md b 3
 
 # Links: outputs compared by md5 with the known set.
 L_OUT="$WORK/o-links"

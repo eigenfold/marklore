@@ -36,7 +36,7 @@ Every script isolates `MARKLORE_DATA_DIR` and `FOLIO_DATA_DIR` inside `$MARKLORE
   9. `bl-run.sh` (`picker`, `repair`, `remove`) compared against `fixtures/backlinks/expected/expected-*.md`
   10. Speed A/B (`prev` vs `gate` on `fixtures/perf/perf.md` with `sc-nr.txt`)
   11. `startup-time.sh` (`5 warm`)
-- **`regress.sh [exe]`**: Runs 14 editing/formatting regression suites (`quote`, `code`, `cells`, `props`, `tables`, `math`, `nest`, `cells2`, `ctxfull`, `polish`, `details`, `marks`, `sort`, `popover`) against Electron expected `.md` files, plus `links` MD5 checks.
+- **`regress.sh [exe]`**: Runs 15 editing/formatting regression suites (`quote`, `code`, `cells`, `props`, `tables`, `math`, `nest`, `cells2`, `ctxfull`, `polish`, `details`, `marks`, `sort`, `popover`, `imgbar`) against expected `.md` files (Electron's, except `imgbar`, written for the native app; a suite folder's `*.png` files are copied next to its note), plus `links` MD5 checks.
 - **`parity.sh [exe]`**: Runs all 56 `fixtures/parity/steps/s*.txt` scripts on `sample.md` in inline formula mode (`serif`) and compares byte-for-byte with `fixtures/parity/expected/*.md`.
 - **`parity-prev.sh [exe]`**: Runs `parity.sh` against `MARKLORE_PREV_EXE`.
 - **`treeops-rich.sh [exe]`**: Runs `rich-steps.txt` on a copy of `fixtures/treeops-rich/rich-template` and diffs the resulting library tree against `fixtures/treeops-rich/expected`.
