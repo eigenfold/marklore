@@ -42,8 +42,18 @@ jobs:
           rustup default "$RUST_TOOLCHAIN"
           rustc -V
 
-      # Dependencies change rarely: the build cache is keyed on Cargo.lock and
-      # saved once the tests are built, whether or not they pass.
+      # The build cache holds the dependencies and the last build of the workspace and vendor/.
+      # Its key changes with Cargo.lock and with any file the build reads except the gate's own
+      # sources. A run restores the newest key of the same Cargo.lock (else the newest of all) and
+      # rebuilds only what changed since (scripts/ci-file-times.pl). Each restore key ends in "-",
+      # because a restore key that equals an older key is taken before newer keys it prefixes.
+      # The cache is saved when the build passed, whether or not the checks did.
+      - id: key
+        shell: bash
+        env:
+          KEY: checks-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml', '.cargo/**', '.github/workflows/ci.yml', 'scripts/check.sh', 'scripts/ci-file-times.pl', 'crates/**', 'vendor/**', 'assets/**', '!crates/marklore-gate/src/**', '!crates/marklore-gate/tests/**') }}
+        run: echo "value=$KEY" >> "$GITHUB_OUTPUT"
+
       - id: cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -52,18 +62,42 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: checks-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ steps.key.outputs.value }}
           restore-keys: |
+            checks-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-
             checks-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
-            tests-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
 
-      - name: Build tests
+      - name: Line up file times with the restored build
+        shell: bash
+        run: perl scripts/ci-file-times.pl align
+
+      # Builds everything the checks compile, so that the cache holds all of it and the
+      # compiler's messages show in full.
+      - id: build
+        name: Build
         shell: bash
         run: |
           cargo test --locked --no-run --workspace
-          cargo test --locked --no-run -p marklore-gate --features shot
+          cargo test --locked --no-run -p marklore-gate --bin marklore-gate --features shot
+          cargo clippy --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
+            -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
 
-      - if: steps.cache.outputs.cache-hit != 'true'
+      # A pull request is measured against its base branch, a push against the
+      # commit it replaced, a manual run against main.
+      - name: Checks
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || (github.event_name == 'push' && !startsWith(github.event.before, '0000000') && github.event.before) || 'origin/main' }}
+        run: bash scripts/check.sh "$BASE"
+
+      # Pull requests use the cache of their base branch and save none of their own.
+      - id: record
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request' }}
+        shell: bash
+        run: perl scripts/ci-file-times.pl record
+
+      - if: ${{ !cancelled() && steps.record.outcome == 'success' }}
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
@@ -71,15 +105,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: checks-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
-
-      # A pull request is measured against its base branch, a push against the
-      # commit it replaced, a manual run against main.
-      - name: Checks
-        shell: bash
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || (github.event_name == 'push' && !startsWith(github.event.before, '0000000') && github.event.before) || 'origin/main' }}
-        run: bash scripts/check.sh "$BASE"
+          key: ${{ steps.key.outputs.value }}
 
   # For tests/e2e on a machine without a Rust toolchain: the gate build with window
   # scripts (`--features shot`) and roundtrip-check. Not release files.
