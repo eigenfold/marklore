@@ -281,7 +281,7 @@ pub(crate) fn bind_all(cx: &mut App) {
     crate::settings_ui::bind_keys(cx);
     crate::colorpicker::ensure_keys_bound(cx);
     crate::linkbox::ensure_keys_bound(cx);
-    crate::toolbar_form::ensure_keys_bound(cx);
+    crate::editor::toolbar::ensure_form_keys_bound(cx);
     crate::imgedit::ensure_keys_bound(cx);
     crate::outline::bind_keys(cx);
     crate::rawdraw::codetoolbar::ensure_zoom_keys_bound(cx);
@@ -449,7 +449,7 @@ mod tests {
     fn macos_bindings_have_no_collisions_and_match_conventions() {
         use std::collections::BTreeMap;
 
-        let mut cx = gpui::TestAppContext::single();
+        let cx = gpui::TestAppContext::single();
         cx.update(|cx| {
             cx.set_global(KeyOsOverride(KeyOs::Mac));
             bind_all(cx);
@@ -516,7 +516,7 @@ mod tests {
     #[cfg(feature = "shot")]
     #[test]
     fn windows_linux_bindings_are_unchanged_byte_for_byte() {
-        let mut cx = gpui::TestAppContext::single();
+        let cx = gpui::TestAppContext::single();
         cx.update(|cx| {
             cx.set_global(KeyOsOverride(KeyOs::WindowsLinux));
             bind_all(cx);
@@ -554,9 +554,9 @@ mod tests {
             KeyBinding::new("ctrl-tab", crate::shell::NextTab, Some("Library")),
             KeyBinding::new("f11", crate::winchrome::ToggleFullScreen, None),
         ];
-        let mut ref_cx = gpui::TestAppContext::single();
+        let ref_cx = gpui::TestAppContext::single();
         ref_cx.update(|cx| cx.bind_keys(sample.clone()));
-        let mut via_keys_cx = gpui::TestAppContext::single();
+        let via_keys_cx = gpui::TestAppContext::single();
         via_keys_cx.update(|cx| {
             cx.set_global(KeyOsOverride(KeyOs::WindowsLinux));
             bind_keys(cx, sample);

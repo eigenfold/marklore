@@ -273,17 +273,15 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            edit_os_actions,
-            vec![
-                OsAction::Undo,
-                OsAction::Redo,
-                OsAction::Cut,
-                OsAction::Copy,
-                OsAction::Paste,
-                OsAction::SelectAll,
-            ]
-        );
+        // `OsAction` has no `Debug`, so no `assert_eq!`.
+        assert!(edit_os_actions == [
+            OsAction::Undo,
+            OsAction::Redo,
+            OsAction::Cut,
+            OsAction::Copy,
+            OsAction::Paste,
+            OsAction::SelectAll,
+        ]);
 
         // Looked up, not switched: the active language is shared by every test.
         let en_names: Vec<&str> =

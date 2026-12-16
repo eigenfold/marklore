@@ -32,6 +32,7 @@ mod form;
 pub(crate) mod markdown;
 
 pub(crate) use commands::apply_source_paint;
+pub(crate) use form::ensure_keys_bound as ensure_form_keys_bound;
 use form::FormKind;
 
 gpui::actions!(
