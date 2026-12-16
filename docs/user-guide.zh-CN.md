@@ -1,8 +1,8 @@
 # Marklore 使用指南
 
-[English](user-guide.md) · 简体中文 · [返回 README](../README.zh-CN.md) · [0.7.0-preview.2 发布说明](release-notes-0.7.0-preview.2.md)
+[English](user-guide.md) · 简体中文 · [返回 README](../README.zh-CN.md) · [0.7.0-preview.3 发布说明](release-notes-0.7.0-preview.3.md)
 
-本指南介绍 Marklore（`0.7.0-preview.2` 原生桌面版）的日常阅读、原位编辑、笔记库整理、AI 协作审阅、单篇与多篇导出、安装更新及排错说明。
+本指南介绍 Marklore（`0.7.0-preview.3` 原生桌面版）的日常阅读、原位编辑、笔记库整理、AI 协作审阅、单篇与多篇导出、安装更新及排错说明。
 
 ---
 
@@ -18,7 +18,7 @@
 预览版目前未做代码签名，首次运行时 Windows SmartScreen 可能提示“未知发布者”，请选择**更多信息 → 仍要运行**。如需对照 `SHA256SUMS-vX.Y.Z.txt` 校验文件完整性：
 
 ```powershell
-Get-FileHash .\Marklore-Setup-v0.7.0-preview.2-x64.exe -Algorithm SHA256
+Get-FileHash .\Marklore-Setup-v0.7.0-preview.3-x64.exe -Algorithm SHA256
 ```
 
 想先体验功能？随时打开 `设置 → 系统与更新 → 打开示例库`，即可浏览包含公式、可排序表格、流程图、反向链接和 AI 审阅演示的内置示例笔记库。
@@ -40,17 +40,20 @@ Get-FileHash .\Marklore-Setup-v0.7.0-preview.2-x64.exe -Algorithm SHA256
 
 ### macOS
 
-`0.7.0-preview.2`（Rust + GPUI 原生预览版）**仅提供 Windows 10 / 11（x64）构建**，不包含 macOS 安装包。实验性未签名 macOS `.dmg` 安装包（`arm64` 与 `x64`）发布在 **`0.6.x`（Electron）发布线**（原生 macOS 版仍在推进中）；这些 `0.6.x` `.dmg` 构建**未经 Apple 公证（notarization）**，因此**首次启动会被 macOS Gatekeeper 拦截**：
+`0.7.0-preview.3` 首次提供面向 **Apple Silicon（M1 及以上）** 与 **macOS 13 及以上**的原生安装包（`Marklore-v0.7.0-preview.3-macos-arm64.dmg`；早期预览版，已在 GitHub 的 Mac 上完成编译与启动检查，但还没有经过充分的手动试用）。由于程序尚未做 Apple 签名，首次打开会被系统拒绝：
 
-1. 将 **Marklore.app** 拖入 `应用程序`（`Applications`）并尝试打开一次。
-2. 打开**系统设置 → 隐私与安全性**（`System Settings → Privacy & Security`），向下滚动到“安全性”一栏，在 Marklore 提示旁点击**仍要打开**（`Open Anyway`）；也可在终端执行 `xattr -dr com.apple.quarantine /Applications/Marklore.app` 移除隔离属性（较早版本的 macOS 也可在访达中按住 `Control` 点击 **Marklore.app** 并选择**打开**）。
+1. 打开 `Marklore-v0.7.0-preview.3-macos-arm64.dmg`，将 **Marklore.app** 拖入**应用程序**并尝试打开一次。
+2. 打开**系统设置 → 隐私与安全性**，向下滚动到“安全性”一栏，点击**仍要打开**。
+3. 如需对照 `SHA256SUMS-v0.7.0-preview.3.txt` 校验安装包，可运行 `shasum -a 256 Marklore-v0.7.0-preview.3-macos-arm64.dmg`。
+
+用户数据默认保存在 `~/Library/Application Support/Marklore`（除非由 `MARKLORE_DATA_DIR` 指定）。**Intel Mac** 暂不包含在本原生构建中，可继续使用 **`0.6.x`（Electron）发布线**的未签名 `.dmg` 安装包。
 
 ### 更新、系统集成与卸载
 
-- **应用内一键更新**：在 `设置 → 系统与更新 → 版本` 中点击**检查更新**。发现新版本并点击更新后，Marklore 会下载新程序、对照发布页 `SHA256SUMS` 校验 SHA-256、保存当前标签与草稿后原地替换并自动重启，快捷方式、文件关联与开机自启均保持不变。（`启动时检查更新` 默认关闭；除你主动发起的更新检查与按需下载阅读字体外，Marklore 不会发起任何联网请求。）
+- **应用内更新**：在 `设置 → 系统与更新 → 版本` 中点击**检查更新**。在 Windows 上，发现新版本并点击更新后，Marklore 会下载新程序、对照发布页 `SHA256SUMS` 校验 SHA-256、保存当前标签与草稿后原地替换并自动重启，快捷方式、文件关联与开机自启均保持不变。在 macOS 上，**检查更新**会检查新版 `.dmg` 并打开 GitHub 发布页供手动下载，不会在应用内直接替换程序。（`启动时检查更新` 默认关闭；除你主动发起的更新检查与按需下载阅读字体外，Marklore 不会发起任何联网请求。）
 - **启动时恢复标签页**：在 `设置 → 系统与更新 → 启动时恢复标签页` 中选择何时恢复上次的标签：`直接打开文件时不恢复`（默认，直接打开文件启动的窗口只显示这个文件，关闭后不保留标签，也不留在托盘；顶栏会标出**临时窗口**，点击它或再次正常启动 Marklore，即可保留这个窗口并恢复上次的标签）、`始终恢复` 或 `从不恢复`。未保存的草稿始终会恢复。
-- **托盘与文件关联**：`设置 → 系统与更新` 中的“关闭窗口后留在托盘”与“开机启动到托盘”默认关闭。注册 Markdown 文件只会把 Marklore 加入当前用户的系统“打开方式”候选列表，不抢占默认应用，也无需管理员权限；如需设为默认程序，再点**默认应用…**在系统设置中确认即可。
-- **卸载**：安装版在 Windows `设置 → 应用` 中卸载（或运行安装目录下的 `Uninstall Marklore.exe`），指向它的开机自启与“打开方式”注册会一并清理；便携版直接删除解压目录即可。`%APPDATA%\Marklore`（以及保留的 `%APPDATA%\Marklore-Electron`）中的本地草稿与备份默认保留，如需彻底清除请手动删除。
+- **托盘、程序坞与文件关联**：在 Windows 上，`设置 → 系统与更新` 中的“关闭窗口后留在托盘”与“开机启动到托盘”默认关闭；注册 Markdown 文件只会把 Marklore 加入当前用户的系统“打开方式”候选列表，不抢占默认应用，也无需管理员权限（如需设为默认程序，点**默认应用…**在系统设置中确认）。在 macOS 上，这些仅适用于 Windows 的设置项不显示；关闭窗口后程序会留在程序坞中，直到选择**退出**（`⌘Q`），访达文件关联由 **Marklore.app** 直接提供。
+- **卸载**：Windows 安装版在 `设置 → 应用` 中卸载（或运行安装目录下的 `Uninstall Marklore.exe`），指向它的开机自启与“打开方式”注册会一并清理；便携版直接删除解压目录即可。macOS 上将 **Marklore.app** 移到**废纸篓**即可。Windows 上 `%APPDATA%\Marklore`（以及保留的 `%APPDATA%\Marklore-Electron`）与 macOS 上 `~/Library/Application Support/Marklore` 中的本地草稿与备份默认保留，如需彻底清除请手动删除。
 
 ---
 
@@ -278,6 +281,6 @@ Source Serif 4、JetBrains Mono、Inter 与 KaTeX 数学字体已随 `Marklore.e
 | **本地图片无法显示** | 检查相对路径与同级 `assets/` 文件夹；若图片位于笔记目录与笔记库之外，请点击占位框上的授权入口。 |
 | **笔记顶部出现文件冲突提示栏** | 你有未保存草稿时磁盘文件被其他程序改动；按需选择**加载磁盘版本**、**另存我的副本**或**继续编辑**。 |
 | **公式显示源码错误提示** | 检查是否使用了超出 RaTeX／KaTeX 语法范围的命令或未闭合花括号；使用浮动公式框编辑时，页面会保留上一次合法公式并提示出错原因。 |
-| **关闭窗口后进程仍在后台** | 检查 `设置 → 系统与更新 → 关闭窗口后留在托盘`，通过系统托盘菜单的**退出 Marklore**完全退出。 |
+| **关闭窗口后进程仍在后台** | 在 Windows 上检查 `设置 → 系统与更新 → 关闭窗口后留在托盘`，通过系统托盘菜单的**退出 Marklore** 完全退出；在 macOS 上关闭窗口后程序会留在程序坞中，选择 **Marklore → 退出 Marklore**（`⌘Q`）即可退出。 |
 
-反馈问题时请附上 Marklore 版本号、系统版本与屏幕缩放比例、复现步骤及最小化脱敏 `.md` 示例——请勿上传私人真实笔记或 `%APPDATA%\Marklore` 数据目录。
+反馈问题时请附上 Marklore 版本号、系统版本与屏幕缩放比例、复现步骤及最小化脱敏 `.md` 示例——请勿上传私人真实笔记或 `%APPDATA%\Marklore`／`~/Library/Application Support/Marklore` 数据目录。
