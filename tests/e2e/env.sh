@@ -28,6 +28,10 @@ if [[ -f "$E2E_DIR/local.env" ]]; then
   unset _line _key _val
 fi
 
+# The scripts pick menu entries by their Chinese labels, so the window runs in Chinese
+# whatever the system language.
+export MARKLORE_LANG="${MARKLORE_LANG:-zh}"
+
 require_vars() {
   local v
   for v in "$@"; do

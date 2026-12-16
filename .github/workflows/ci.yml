@@ -4,7 +4,8 @@ name: Checks
 # on Windows the tests of every crate, the gate's screenshot tests and clippy on the
 # Windows build; on Linux the architecture and design checks and the shrink-only
 # baselines, which need no build. Changes that touch only documentation skip it.
-# Started by hand it also builds the test executables for tests/e2e (window scripts on).
+# Started by hand it also builds the test executables for tests/e2e (window scripts on)
+# and runs the window suites with them (tests/e2e/ci.sh).
 on:
   push:
     branches: [main]
@@ -12,6 +13,11 @@ on:
   pull_request:
     paths-ignore: ["docs/**", "**/*.md"]
   workflow_dispatch:
+    inputs:
+      exes_run:
+        description: "Test the e2e executables of this earlier run instead of building them (run id)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -119,7 +125,7 @@ jobs:
   # For tests/e2e on a machine without a Rust toolchain: the gate build with window
   # scripts (`--features shot`) and roundtrip-check. Not release files.
   e2e-exes:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.exes_run == ''
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -144,4 +150,75 @@ jobs:
             target/x86_64-pc-windows-msvc/gate/marklore-gate.exe
             target/x86_64-pc-windows-msvc/gate/roundtrip-check.exe
           if-no-files-found: error
+          retention-days: 7
+
+  # The window suites of tests/e2e (tests/e2e/ci.sh) with those executables, on a clean
+  # Windows machine with the fonts of the fonts-v1 release. Outputs and screenshots are
+  # kept as an artifact for a week.
+  e2e:
+    needs: e2e-exes
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (needs.e2e-exes.result == 'success' || inputs.exes_run != '') }}
+    runs-on: windows-2022
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Paths
+        shell: bash
+        run: |
+          t=$(cygpath -m "$RUNNER_TEMP")
+          {
+            echo "MARKLORE_E2E_OUT=$t/e2e-out"
+            echo "MARKLORE_GATE_EXE=$t/e2e-bin/marklore-gate.exe"
+            echo "MARKLORE_ROUNDTRIP_EXE=$t/e2e-bin/roundtrip-check.exe"
+            echo "MARKLORE_FONTS_DIR=$t/fonts"
+            echo "MARKLORE_SETTINGS_GOLDEN=golden-ci"
+          } >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: marklore-e2e-exes
+          path: ${{ runner.temp }}/e2e-bin
+          run-id: ${{ inputs.exes_run || github.run_id }}
+          github-token: ${{ github.token }}
+
+      # The app's own font files, checked against the release's SHA256SUMS, with the
+      # verified.json the app writes after a download (file times pinned so it matches).
+      - name: Fonts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$MARKLORE_FONTS_DIR" && cd "$MARKLORE_FONTS_DIR"
+          gh release download fonts-v1 --repo "$GITHUB_REPOSITORY" --pattern '*.ttf' --pattern SHA256SUMS
+          grep '\.ttf$' SHA256SUMS | sha256sum -c -
+          rm SHA256SUMS
+          touch -d '2026-01-01 00:00:00 UTC' *.ttf
+          /usr/bin/perl -MDigest::SHA -e '
+            my @rows;
+            for my $f (@ARGV) {
+              my $sha = Digest::SHA->new(256)->addfile($f, "b")->hexdigest;
+              my @st = stat $f;
+              push @rows, sprintf " \"%s\": {\"sha256\": \"%s\", \"size\": %d, \"mtimeMs\": %.3f}", $f, $sha, $st[7], $st[9] * 1000;
+            }
+            die "no fonts\n" unless @rows == 7;
+            print "{\n", join(",\n", @rows), "\n}\n";
+          ' *.ttf > verified.json
+          cat verified.json
+
+      - name: Window suites
+        shell: bash
+        run: bash tests/e2e/ci.sh
+
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: marklore-e2e-out
+          path: |
+            ${{ runner.temp }}/e2e-out
+            !${{ runner.temp }}/e2e-out/**/fonts/**
+            !${{ runner.temp }}/e2e-out/**/*.exe
           retention-days: 7

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Every Settings page, screenshotted and compared byte for byte with fixtures/settings/golden.
+# Every Settings page, screenshotted and compared byte for byte with fixtures/settings/golden
+# (MARKLORE_SETTINGS_GOLDEN names another set there, such as golden-ci for GitHub runners).
 # Usage: settings.sh [exe]
 set -uo pipefail
 
@@ -30,7 +31,7 @@ MARKLORE_DATA_DIR="$W_WIN" FOLIO_DATA_DIR="$W_WIN" \
 same=0
 n=0
 list=""
-for g in "$FIX/golden"/*.png; do
+for g in "$FIX/${MARKLORE_SETTINGS_GOLDEN:-golden}"/*.png; do
   p=$(basename "$g")
   n=$((n + 1))
   if cmp -s "$g" "$p"; then
