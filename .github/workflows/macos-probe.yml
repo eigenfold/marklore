@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# A newer start on the same branch replaces one still running.
+concurrency:
+  group: macos-probe-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   RUST_TOOLCHAIN: "1.100.0"
   CARGO_TERM_COLOR: never
@@ -16,7 +21,7 @@ env:
 jobs:
   macos:
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 

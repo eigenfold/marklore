@@ -5,8 +5,9 @@ name: Checks
 # Windows build; on Linux the architecture and design checks and the shrink-only
 # baselines, which need no build. Changes that touch only documentation skip it.
 # Started by hand it also builds the test executables for tests/e2e (window scripts on)
-# and runs the window suites with them (tests/e2e/ci.sh), unless its scope is quick: then the
-# Windows job compiles the gate once (scripts/check.sh --only quick) and the e2e jobs are skipped.
+# and runs the window suites with them (tests/e2e/ci.sh) when its scope is full. Its scope is quick
+# unless full is chosen: the Windows job compiles the gate once (scripts/check.sh --only quick)
+# and the e2e jobs are skipped. A merge into main is asked for with a full run in hand.
 on:
   push:
     branches: [main]
@@ -22,8 +23,8 @@ on:
       scope:
         description: "full, or quick for a fix round on a temporary branch (no e2e, the gate built once)"
         type: choice
-        options: [full, quick]
-        default: full
+        options: [quick, full]
+        default: quick
 
 permissions:
   contents: read
@@ -56,7 +57,7 @@ jobs:
 
   windows:
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -139,7 +140,7 @@ jobs:
   e2e-exes:
     if: github.event_name == 'workflow_dispatch' && inputs.exes_run == '' && inputs.scope != 'quick'
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
