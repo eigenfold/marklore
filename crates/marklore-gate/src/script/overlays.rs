@@ -966,7 +966,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                 .unwrap_or_else(|| "menus=0 names=".to_string());
             crate::log(&format!("app-menus: {summary}"));
             Ok(summary)
-        }
+        },
         "tray-quit" => {
             handle.0.update(cx, |shell, window, cx| shell.quit_from_tray(window, cx))
                 .map_err(|e| e.to_string())?;
