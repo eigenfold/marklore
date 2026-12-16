@@ -18,7 +18,11 @@ pub(super) const ROWS: &[RowDef] = &[
         group: "system-update",
         parent: None,
         name: "版本", // i18n-key
-        note: "从 GitHub 发布页下载新版本，校验后替换程序", // i18n-key
+        note: if cfg!(target_os = "macos") {
+            "有新版本时打开 GitHub 发布页，由你下载安装" // i18n-key
+        } else {
+            "从 GitHub 发布页下载新版本，校验后替换程序" // i18n-key
+        },
         synonyms: "后台与系统 background system", // i18n-ignore
         implemented: true,
     },
