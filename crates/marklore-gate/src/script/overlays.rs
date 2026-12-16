@@ -955,6 +955,18 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
             shell.desktop.show_from_tray();
             format!("hidden={} tabs={}", shell.desktop.hidden_in_tray(), shell.tabs.len())
         }).map_err(|e| e.to_string()),
+        "app-menus" => {
+            let summary = cx
+                .get_menus()
+                .map(|menus| {
+                    let names: Vec<String> =
+                        menus.iter().map(|m| m.name.as_ref().to_string()).collect();
+                    format!("menus={} names={}", menus.len(), names.join("|"))
+                })
+                .unwrap_or_else(|| "menus=0 names=".to_string());
+            crate::log(&format!("app-menus: {summary}"));
+            Ok(summary)
+        }
         "tray-quit" => {
             handle.0.update(cx, |shell, window, cx| shell.quit_from_tray(window, cx))
                 .map_err(|e| e.to_string())?;

@@ -95,10 +95,11 @@ jobs:
           rustc -V
           sw_vers
 
-      - name: Gate tests for macOS boot changes
+      - name: Gate and core tests for macOS app integration
         run: |
           set -euo pipefail
-          cargo test --locked -p marklore-gate -- desktop parse_args 2>&1 | tee package-tests.log
+          cargo test --locked -p marklore-core -- i18n export_css font_catalog 2>&1 | tee package-core-tests.log
+          cargo test --locked --features shot -p marklore-gate -- desktop parse_args keys:: menu_bar:: winchrome:: diagram:: settings_ui:: macos_default_fonts windows_settings_file_loads ui_font_candidates 2>&1 | tee package-tests.log
 
       - name: Build and package .app and .dmg
         run: |
@@ -130,7 +131,7 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$APPS_DIR/Marklore.app"
           plutil -p "$APPS_DIR/Marklore.app/Contents/Info.plist"
 
-      - name: Scripted screenshot smoke test of copied Marklore.app
+      - name: Scripted Light/Dark screenshots, menus, and quit smoke test
         run: |
           set -euo pipefail
           VERIFY_ROOT="$RUNNER_TEMP/mac-verify"
@@ -139,93 +140,156 @@ jobs:
           SHOT_DATA="$VERIFY_ROOT/shot-data"
           NOTE="$VERIFY_ROOT/sample.md"
           SCRIPT="$VERIFY_ROOT/shot.txt"
-          SHOT_PNG="$GITHUB_WORKSPACE/macos-shot.png"
-          rm -rf "$SHOT_HOME" "$SHOT_DATA" "$SHOT_PNG"
+          LIGHT_PNG="$GITHUB_WORKSPACE/macos-light.png"
+          DARK_PNG="$GITHUB_WORKSPACE/macos-dark.png"
+          rm -rf "$SHOT_HOME" "$SHOT_DATA" "$LIGHT_PNG" "$DARK_PNG"
           mkdir -p "$SHOT_HOME" "$SHOT_DATA"
-          printf '# Marklore macOS Smoke Test\n\nHello from Marklore.app.\n' > "$NOTE"
-          printf 'frames 5\nshot %s\n' "$SHOT_PNG" > "$SCRIPT"
-          HOME="$SHOT_HOME" MARKLORE_DATA_DIR="$SHOT_DATA" python3 - "$APP/Contents/MacOS/marklore-gate" "$NOTE" "$SCRIPT" <<'PY'
-          import subprocess, sys
-          exe, note, script = sys.argv[1:4]
-          res = subprocess.run(
+          python3 - "$NOTE" "$SCRIPT" "$LIGHT_PNG" "$DARK_PNG" <<'PY'
+          import sys, textwrap
+          note_path, script_path, light_png, dark_png = sys.argv[1:5]
+          with open(note_path, "w", encoding="utf-8") as f:
+              f.write(textwrap.dedent("""\
+                  # Marklore 苹果桌面版 Smoke Test
+
+                  这是一段用于验证中文排版、`PingFang SC` 与 `Menlo` 字体的测试正文。
+
+                  ```rust
+                  fn main() {
+                      println!("Marklore on macOS");
+                  }
+                  ```
+
+                  | 项目 | 状态 | 说明 |
+                  |---|---|---|
+                  | 标题栏 | OK | Traffic lights + transparent bar |
+                  | 主题 | OK | Light and Dark themes |
+              """))
+          with open(script_path, "w", encoding="utf-8") as f:
+              f.write(f"frames 5\napp-menus\nshot {light_png}\nsettings-set color-theme dark\nframes 5\nshot {dark_png}\ntray-quit\nwait 15000\n")
+          PY
+          HOME="$SHOT_HOME" MARKLORE_DATA_DIR="$SHOT_DATA" python3 - "$APP/Contents/MacOS/marklore-gate" "$NOTE" "$SCRIPT" "$SHOT_DATA/marklore-gate.log" <<'PY'
+          import os, signal, subprocess, sys, time
+          exe, note, script, app_log_path = sys.argv[1:5]
+          proc = subprocess.Popen(
               [exe, note, "--script", script],
               stdin=subprocess.DEVNULL,
               stdout=subprocess.PIPE,
               stderr=subprocess.STDOUT,
               text=True,
-              timeout=120,
           )
-          open("shot-run.log", "w", encoding="utf-8").write(res.stdout or "")
-          sys.stdout.write(res.stdout or "")
-          if res.returncode != 0:
-              raise SystemExit(f"scripted run exited with {res.returncode}")
+          lines = []
+          quit_at = None
+          try:
+              for line in proc.stdout:
+                  sys.stdout.write(line)
+                  sys.stdout.flush()
+                  lines.append(line)
+                  if line.startswith("tray-quit") and quit_at is None:
+                      quit_at = time.monotonic()
+              rc = proc.wait(timeout=30)
+          finally:
+              if proc.poll() is None:
+                  try:
+                      os.kill(proc.pid, signal.SIGKILL)
+                  except OSError:
+                      pass
+                  proc.wait()
+          out = "".join(lines)
+          open("shot-run.log", "w", encoding="utf-8").write(out)
+          app_log = open(app_log_path, "r", encoding="utf-8").read() if os.path.exists(app_log_path) else ""
+          combined = out + "\n" + app_log
+          if rc != 0:
+              raise SystemExit(f"scripted run exited with {rc}")
+          if "menus=6 " not in combined:
+              raise SystemExit(f"expected 6 top-level menus in script/app log:\n{combined}")
+          if "tray-quit → quit requested" not in out:
+              raise SystemExit(f"missing tray-quit confirmation in script output:\n{out}")
+          if any(line.startswith("wait 15000") for line in lines):
+              raise SystemExit("tray-quit did not exit app before wait 15000 completed")
+          if quit_at is None:
+              raise SystemExit("tray-quit timing marker missing")
+          elapsed = time.monotonic() - quit_at
+          print(f"scripted tray-quit exited cleanly in {elapsed:.2f}s")
+          if elapsed > 10.0:
+              raise SystemExit(f"tray-quit took {elapsed:.2f}s (> 10s)")
           PY
           [[ -f "$SHOT_DATA/marklore-gate.log" ]] && cp "$SHOT_DATA/marklore-gate.log" shot-app.log
-          [[ -s "$SHOT_PNG" ]]
-          python3 - "$SHOT_PNG" <<'PY'
-          import struct, sys, zlib
-          data = open(sys.argv[1], "rb").read()
-          if data[:8] != b"\x89PNG\r\n\x1a\n":
-              raise SystemExit("not a PNG")
-          pos = 8
-          ihdr = None
-          idat = bytearray()
-          while pos + 8 <= len(data):
-              length, ctype = struct.unpack(">I4s", data[pos:pos + 8])
-              chunk = data[pos + 8:pos + 8 + length]
-              pos += 12 + length
-              if ctype == b"IHDR":
-                  ihdr = struct.unpack(">IIBBBBB", chunk)
-              elif ctype == b"IDAT":
-                  idat.extend(chunk)
-              elif ctype == b"IEND":
-                  break
-          w, h, depth, color, comp, filt, interlace = ihdr
-          if w == 0 or h == 0 or depth != 8 or comp != 0 or filt != 0 or interlace != 0 or color not in (2, 6):
-              raise SystemExit(f"unsupported PNG header: {ihdr}")
-          bpp = 3 if color == 2 else 4
-          stride = w * bpp
-          raw = zlib.decompress(bytes(idat))
-          if len(raw) != h * (1 + stride):
-              raise SystemExit(f"unexpected raw size {len(raw)} for {w}x{h} bpp={bpp}")
-          prev = bytearray(stride)
-          colors = set()
-          for y in range(h):
-              row_off = y * (1 + stride)
-              ft = raw[row_off]
-              row = bytearray(raw[row_off + 1:row_off + 1 + stride])
-              if ft == 1:
-                  for i in range(bpp, stride):
-                      row[i] = (row[i] + row[i - bpp]) & 0xFF
-              elif ft == 2:
-                  for i in range(stride):
-                      row[i] = (row[i] + prev[i]) & 0xFF
-              elif ft == 3:
-                  for i in range(stride):
-                      a = row[i - bpp] if i >= bpp else 0
-                      row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
-              elif ft == 4:
-                  for i in range(stride):
-                      a = row[i - bpp] if i >= bpp else 0
-                      b = prev[i]
-                      c = prev[i - bpp] if i >= bpp else 0
-                      p = a + b - c
-                      pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-                      pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
-                      row[i] = (row[i] + pr) & 0xFF
-              elif ft != 0:
-                  raise SystemExit(f"unknown PNG filter {ft}")
-              for x in range(0, stride, bpp):
-                  colors.add((row[x], row[x + 1], row[x + 2]))
-                  if len(colors) > 1:
-                      print(f"shot PNG: {w}x{h} (>1 distinct RGB colors)")
-                      raise SystemExit(0)
-              prev = row
-          raise SystemExit(f"shot PNG {w}x{h} is a single flat color: {colors}")
+          [[ -s "$LIGHT_PNG" && -s "$DARK_PNG" ]]
+          python3 - "$LIGHT_PNG" "$DARK_PNG" <<'PY'
+          import hashlib, struct, sys, zlib
+
+          def inspect_png(path):
+              data = open(path, "rb").read()
+              if data[:8] != b"\x89PNG\r\n\x1a\n":
+                  raise SystemExit(f"{path}: not a PNG")
+              pos = 8
+              ihdr = None
+              idat = bytearray()
+              while pos + 8 <= len(data):
+                  length, ctype = struct.unpack(">I4s", data[pos:pos + 8])
+                  chunk = data[pos + 8:pos + 8 + length]
+                  pos += 12 + length
+                  if ctype == b"IHDR":
+                      ihdr = struct.unpack(">IIBBBBB", chunk)
+                  elif ctype == b"IDAT":
+                      idat.extend(chunk)
+                  elif ctype == b"IEND":
+                      break
+              w, h, depth, color, comp, filt, interlace = ihdr
+              if w == 0 or h == 0 or depth != 8 or comp != 0 or filt != 0 or interlace != 0 or color not in (2, 6):
+                  raise SystemExit(f"{path}: unsupported PNG header: {ihdr}")
+              bpp = 3 if color == 2 else 4
+              stride = w * bpp
+              raw = zlib.decompress(bytes(idat))
+              if len(raw) != h * (1 + stride):
+                  raise SystemExit(f"{path}: unexpected raw size {len(raw)} for {w}x{h} bpp={bpp}")
+              prev = bytearray(stride)
+              colors = set()
+              decoded = bytearray()
+              for y in range(h):
+                  row_off = y * (1 + stride)
+                  ft = raw[row_off]
+                  row = bytearray(raw[row_off + 1:row_off + 1 + stride])
+                  if ft == 1:
+                      for i in range(bpp, stride):
+                          row[i] = (row[i] + row[i - bpp]) & 0xFF
+                  elif ft == 2:
+                      for i in range(stride):
+                          row[i] = (row[i] + prev[i]) & 0xFF
+                  elif ft == 3:
+                      for i in range(stride):
+                          a = row[i - bpp] if i >= bpp else 0
+                          row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+                  elif ft == 4:
+                      for i in range(stride):
+                          a = row[i - bpp] if i >= bpp else 0
+                          b = prev[i]
+                          c = prev[i - bpp] if i >= bpp else 0
+                          p = a + b - c
+                          pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                          pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                          row[i] = (row[i] + pr) & 0xFF
+                  elif ft != 0:
+                      raise SystemExit(f"{path}: unknown PNG filter {ft}")
+                  decoded.extend(row)
+                  if len(colors) <= 1:
+                      for x in range(0, stride, bpp):
+                          colors.add((row[x], row[x + 1], row[x + 2]))
+                  prev = row
+              if len(colors) <= 1:
+                  raise SystemExit(f"{path}: PNG {w}x{h} is a single flat color: {colors}")
+              digest = hashlib.sha256(bytes(decoded)).hexdigest()
+              print(f"{path}: {w}x{h} non-flat sha256={digest[:16]}")
+              return digest
+
+          light_hash = inspect_png(sys.argv[1])
+          dark_hash = inspect_png(sys.argv[2])
+          if light_hash == dark_hash:
+              raise SystemExit("Light and Dark screenshots have identical pixels")
           PY
           codesign --verify --deep --strict "$APP"
 
-      - name: Normal start creates Application Support/Marklore and keeps .app clean
+      - name: Normal start verifies menus, Finder open -a, and clean quit
         run: |
           set -euo pipefail
           VERIFY_ROOT="$RUNNER_TEMP/mac-verify"
@@ -233,8 +297,10 @@ jobs:
           RUN_HOME="$VERIFY_ROOT/run-home"
           DATA_DIR="$RUN_HOME/Library/Application Support/Marklore"
           LOG_FILE="$DATA_DIR/marklore-gate.log"
+          FINDER_NOTE="$VERIFY_ROOT/finder-note.md"
           rm -rf "$RUN_HOME"
           mkdir -p "$RUN_HOME"
+          printf '# Finder Open Smoke\n\nOpened through Finder on macOS.\n' > "$FINDER_NOTE"
           unset MARKLORE_DATA_DIR FOLIO_DATA_DIR
           APP_PID=""
           stop_app() {
@@ -249,6 +315,7 @@ jobs:
               fi
               wait "$APP_PID" 2>/dev/null || true
             fi
+            pkill -f "$VERIFY_ROOT/Applications/Marklore.app" >/dev/null 2>&1 || true
             APP_PID=""
           }
           trap stop_app EXIT
@@ -256,7 +323,7 @@ jobs:
           APP_PID=$!
           ready=0
           for _ in $(seq 1 120); do
-            if [[ -s "$LOG_FILE" ]] && grep -q 'data_dir:' "$LOG_FILE" 2>/dev/null; then
+            if [[ -s "$LOG_FILE" ]] && grep -q 'data_dir:' "$LOG_FILE" 2>/dev/null && grep -q 'app-menu: 6 top-level menus' "$LOG_FILE" 2>/dev/null; then
               ready=1
               break
             fi
@@ -265,11 +332,50 @@ jobs:
             fi
             sleep 0.5
           done
-          stop_app
+          if [[ "$ready" != "1" ]]; then
+            cat normal-run.log || true
+            [[ -s "$LOG_FILE" ]] && cat "$LOG_FILE" || true
+            echo "Application Support/Marklore log or app-menu entry did not appear within 60s" >&2
+            exit 1
+          fi
+
+          HOME="$RUN_HOME" open -a "$APP" "$FINDER_NOTE"
+          opened=0
+          for _ in $(seq 1 30); do
+            if grep -q 'finder-note.md' "$LOG_FILE" 2>/dev/null; then
+              opened=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [[ "$opened" != "1" ]]; then
+            cat normal-run.log || true
+            cat "$LOG_FILE" || true
+            echo "open -a did not deliver finder-note.md to running instance log within 15s" >&2
+            exit 1
+          fi
+
+          HOME="$RUN_HOME" "$APP/Contents/MacOS/marklore-gate" --quit
+          exited=0
+          for _ in $(seq 1 40); do
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              exited=1
+              break
+            fi
+            sleep 0.25
+          done
+          if [[ "$exited" != "1" ]]; then
+            cat normal-run.log || true
+            cat "$LOG_FILE" || true
+            echo "--quit did not terminate live Marklore.app within 10s" >&2
+            exit 1
+          fi
+          wait "$APP_PID"
+          APP_PID=""
+          pkill -f "$VERIFY_ROOT/Applications/Marklore.app" >/dev/null 2>&1 && { echo "stray Marklore process remained after quit" >&2; exit 1; } || true
           trap - EXIT
           echo "== normal-run.log =="
           cat normal-run.log || true
-          [[ "$ready" == "1" ]] || { echo "Application Support/Marklore log did not appear within 60s" >&2; exit 1; }
           [[ -d "$DATA_DIR" ]]
           [[ -f "$DATA_DIR/marklore.data" ]]
           [[ -s "$LOG_FILE" ]]
@@ -285,6 +391,7 @@ jobs:
           path: |
             target/dist-mac/*.dmg
             target/dist-mac/*.dmg.sha256
-            macos-shot.png
+            macos-light.png
+            macos-dark.png
             *.log
           retention-days: 7
