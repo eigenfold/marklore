@@ -13,6 +13,7 @@ on:
         options:
           - tests
           - package
+          - asan
 
 permissions:
   contents: read
@@ -402,4 +403,188 @@ jobs:
             macos-light.png
             macos-dark.png
             *.log
+          retention-days: 7
+
+  asan:
+    if: ${{ inputs.what == 'asan' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      RUST_NIGHTLY: "nightly-2026-11-12"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Rust nightly toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal --target aarch64-apple-darwin
+          rustup default "$RUST_NIGHTLY"
+          rustc -V
+          sw_vers
+
+      - name: Build marklore-gate with AddressSanitizer
+        run: |
+          set -euo pipefail
+          rc=0
+          CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+          CARGO_PROFILE_RELEASE_STRIP=none \
+          RUSTFLAGS="-Zsanitizer=address" \
+            cargo build --locked --release --target aarch64-apple-darwin -p marklore-gate --features shot \
+            > "$RUNNER_TEMP/asan-build.log" 2>&1 || rc=$?
+          tail -n 200 "$RUNNER_TEMP/asan-build.log" | tee asan-build-tail.log
+          if [[ "$rc" -ne 0 ]]; then
+            exit "$rc"
+          fi
+          [[ -x target/aarch64-apple-darwin/release/marklore-gate ]]
+
+      - name: Scripted run under AddressSanitizer
+        run: |
+          set -euo pipefail
+          VERIFY_ROOT="$RUNNER_TEMP/mac-verify"
+          BIN="target/aarch64-apple-darwin/release/marklore-gate"
+          SHOT_HOME="$VERIFY_ROOT/shot-home"
+          SHOT_DATA="$VERIFY_ROOT/shot-data"
+          NOTE="$VERIFY_ROOT/sample.md"
+          SCRIPT="$VERIFY_ROOT/shot.txt"
+          LIGHT_PNG="$GITHUB_WORKSPACE/macos-light.png"
+          DARK_PNG="$GITHUB_WORKSPACE/macos-dark.png"
+          rm -rf "$SHOT_HOME" "$SHOT_DATA" "$LIGHT_PNG" "$DARK_PNG"
+          mkdir -p "$SHOT_HOME" "$SHOT_DATA"
+          python3 - "$NOTE" "$SCRIPT" "$LIGHT_PNG" "$DARK_PNG" <<'PY'
+          import sys, textwrap
+          note_path, script_path, light_png, dark_png = sys.argv[1:5]
+          with open(note_path, "w", encoding="utf-8") as f:
+              f.write(textwrap.dedent("""\
+                  # Marklore 苹果桌面版 Smoke Test
+
+                  这是一段用于验证中文排版、`PingFang SC` 与 `Menlo` 字体的测试正文。
+
+                  ```rust
+                  fn main() {
+                      println!("Marklore on macOS");
+                  }
+                  ```
+
+                  | 项目 | 状态 | 说明 |
+                  |---|---|---|
+                  | 标题栏 | OK | Traffic lights + transparent bar |
+                  | 主题 | OK | Light and Dark themes |
+              """))
+          with open(script_path, "w", encoding="utf-8") as f:
+              f.write(f"frames 5\napp-menus\nshot {light_png}\nsettings-set color-theme dark\nframes 5\nshot {dark_png}\ntray-quit\nwait 15000\n")
+          PY
+          HOME="$SHOT_HOME" \
+          MARKLORE_DATA_DIR="$SHOT_DATA" \
+          ASAN_OPTIONS="detect_leaks=0:abort_on_error=0:halt_on_error=1:detect_container_overflow=0:symbolize=1" \
+          RUST_BACKTRACE=1 \
+          python3 - "$BIN" "$NOTE" "$SCRIPT" "$SHOT_DATA/marklore-gate.log" <<'PY'
+          import os, signal, subprocess, sys, time
+          exe, note, script, app_log_path = sys.argv[1:5]
+          err_f = open("asan-stderr.log", "wb")
+          proc = subprocess.Popen(
+              [exe, note, "--script", script],
+              stdin=subprocess.DEVNULL,
+              stdout=subprocess.DEVNULL,
+              stderr=err_f,
+          )
+
+          def read_app_log():
+              if not os.path.exists(app_log_path):
+                  return ""
+              return open(app_log_path, "r", encoding="utf-8", errors="replace").read()
+
+          quit_at = None
+          timed_out = False
+          deadline = time.monotonic() + 180
+          try:
+              while proc.poll() is None:
+                  if quit_at is None and "tray-quit → quit requested" in read_app_log():
+                      quit_at = time.monotonic()
+                  if time.monotonic() > deadline:
+                      timed_out = True
+                      break
+                  time.sleep(0.05)
+              ended_at = time.monotonic()
+              rc = proc.returncode
+          finally:
+              if proc.poll() is None:
+                  try:
+                      os.kill(proc.pid, signal.SIGKILL)
+                  except OSError:
+                      pass
+                  proc.wait()
+              err_f.close()
+              app_log = read_app_log()
+              open("shot-app.log", "w", encoding="utf-8").write(app_log)
+          print(app_log)
+          asan_err = open("asan-stderr.log", "r", encoding="utf-8", errors="replace").read()
+          if timed_out:
+              raise SystemExit("scripted ASan run timed out after 180s")
+          if any(tok in asan_err for tok in ("AddressSanitizer", "Sanitizer:", "==ERROR:", "==WARNING:")):
+              raise SystemExit(f"AddressSanitizer reported an issue (rc={rc})")
+          if "PANIC at " in app_log or "panicked at" in asan_err or "fatal runtime error" in asan_err:
+              raise SystemExit(f"app panicked during scripted run (rc={rc})")
+          if rc != 0:
+              raise SystemExit(f"scripted run exited with {rc}")
+          if "start " not in app_log or "data_dir:" not in app_log:
+              raise SystemExit("missing app startup header in the app log")
+          if "no text will be rendered" in app_log:
+              raise SystemExit("GPUI was built without font-kit: the app draws no text")
+          if "menus=6 " not in app_log:
+              raise SystemExit("expected 6 top-level menus in the app log")
+          if "tray-quit → quit requested" not in app_log:
+              raise SystemExit("missing tray-quit confirmation in the app log")
+          if "\nwait 15000" in app_log:
+              raise SystemExit("tray-quit did not exit app before wait 15000 completed")
+          elapsed = ended_at - (quit_at or ended_at)
+          print(f"scripted tray-quit exited cleanly in {elapsed:.2f}s")
+          if elapsed > 10.0:
+              raise SystemExit(f"tray-quit took {elapsed:.2f}s (> 10s)")
+          PY
+          [[ -s "$LIGHT_PNG" && -s "$DARK_PNG" ]]
+
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f asan-stderr.log && ! -f shot-app.log ]]; then
+            echo "No ASan run logs found (build did not reach the scripted run)."
+            exit 0
+          fi
+          if [[ -f asan-stderr.log ]] && grep -q '==ERROR: AddressSanitizer' asan-stderr.log; then
+            echo "== First AddressSanitizer report =="
+            awk '
+              !in_rep && index($0, "==ERROR: AddressSanitizer") {
+                in_rep = 1
+                print
+                next
+              }
+              in_rep {
+                if (index($0, "==ERROR: AddressSanitizer")) exit
+                if ($0 ~ /^Shadow bytes around the buggy address:/ || $0 ~ /^Shadow byte legend/ || $0 ~ /^==[0-9]+==ABORTING/) exit
+                print
+                if ($0 ~ /^SUMMARY: AddressSanitizer:/) exit
+              }
+            ' asan-stderr.log
+          elif { [[ -f shot-app.log ]] && grep -q '^PANIC at ' shot-app.log; } || \
+               { [[ -f asan-stderr.log ]] && grep -qE 'panicked at|fatal runtime error|Sanitizer' asan-stderr.log; }; then
+            echo "== Panic / runtime error lines =="
+            if [[ -f shot-app.log ]] && grep -q '^PANIC at ' shot-app.log; then
+              awk '/^PANIC at / { p = 1 } p && ++n <= 120 { print }' shot-app.log
+            fi
+            if [[ -f asan-stderr.log ]]; then
+              awk '/panicked at|fatal runtime error|Sanitizer/ { p = 1; n = 60 } p && n > 0 { print; n-- }' asan-stderr.log
+            fi
+          else
+            echo "AddressSanitizer and app logs: no ASan report or panic found."
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: macos-asan
+          path: |
+            asan-stderr.log
+            shot-app.log
+            asan-build-tail.log
           retention-days: 7
