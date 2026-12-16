@@ -67,10 +67,10 @@ if [ "$only" = quick ]; then
     step test cargo test -q --locked --no-fail-fast --workspace --exclude marklore-gate
     step gate-check cargo check -q --locked -p marklore-gate --bins --tests
 elif [ "$only" != scripts ]; then
-    step test cargo test -q --locked --workspace
+    step test cargo test -q --locked --no-fail-fast --workspace
 fi
 if [ "$only" != scripts ]; then
-    step shot cargo test -q --locked -p marklore-gate --bin marklore-gate --features shot
+    step shot cargo test -q --locked --no-fail-fast -p marklore-gate --bin marklore-gate --features shot
     step windows "${win_cargo[@]}" clippy -q --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
         -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
 fi
