@@ -4,13 +4,22 @@ name: macOS probe
 # build there. Started by hand (it takes about 20 minutes); nothing here is a release file.
 on:
   workflow_dispatch:
+    inputs:
+      what:
+        description: "What to run on macOS"
+        required: false
+        default: tests
+        type: choice
+        options:
+          - tests
+          - package
 
 permissions:
   contents: read
 
 # A newer start on the same branch replaces one still running.
 concurrency:
-  group: macos-probe-${{ github.ref }}
+  group: macos-probe-${{ github.ref }}-${{ inputs.what || 'tests' }}
   cancel-in-progress: true
 
 env:
@@ -20,6 +29,7 @@ env:
 
 jobs:
   macos:
+    if: ${{ (inputs.what || 'tests') == 'tests' }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -68,4 +78,213 @@ jobs:
         with:
           name: macos-probe-logs
           path: "*.log"
+          retention-days: 7
+
+  package:
+    if: ${{ inputs.what == 'package' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
+          rustup default "$RUST_TOOLCHAIN"
+          rustc -V
+          sw_vers
+
+      - name: Gate tests for macOS boot changes
+        run: |
+          set -euo pipefail
+          cargo test --locked -p marklore-gate -- desktop parse_args 2>&1 | tee package-tests.log
+
+      - name: Build and package .app and .dmg
+        run: |
+          set -euo pipefail
+          bash scripts/package-mac.sh --features shot 2>&1 | tee package-build.log
+
+      - name: Mount .dmg, copy Marklore.app, and verify signature and Info.plist
+        run: |
+          set -euo pipefail
+          DMG="$(ls target/dist-mac/Marklore-v*-macos-arm64.dmg | head -n 1)"
+          [[ -f "$DMG" ]]
+          VERIFY_ROOT="$RUNNER_TEMP/mac-verify"
+          MOUNT_DIR="$VERIFY_ROOT/mnt"
+          APPS_DIR="$VERIFY_ROOT/Applications"
+          rm -rf "$VERIFY_ROOT"
+          mkdir -p "$MOUNT_DIR" "$APPS_DIR"
+          cleanup() {
+            hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          hdiutil attach "$DMG" -readonly -nobrowse -mountpoint "$MOUNT_DIR"
+          [[ -d "$MOUNT_DIR/Marklore.app" ]]
+          [[ -L "$MOUNT_DIR/Applications" ]]
+          [[ -f "$MOUNT_DIR/LICENSE" ]]
+          [[ -f "$MOUNT_DIR/THIRD-PARTY-NOTICES.txt" ]]
+          ditto "$MOUNT_DIR/Marklore.app" "$APPS_DIR/Marklore.app"
+          hdiutil detach "$MOUNT_DIR"
+          trap - EXIT
+          codesign --verify --deep --strict --verbose=2 "$APPS_DIR/Marklore.app"
+          plutil -p "$APPS_DIR/Marklore.app/Contents/Info.plist"
+
+      - name: Scripted screenshot smoke test of copied Marklore.app
+        run: |
+          set -euo pipefail
+          VERIFY_ROOT="$RUNNER_TEMP/mac-verify"
+          APP="$VERIFY_ROOT/Applications/Marklore.app"
+          SHOT_HOME="$VERIFY_ROOT/shot-home"
+          SHOT_DATA="$VERIFY_ROOT/shot-data"
+          NOTE="$VERIFY_ROOT/sample.md"
+          SCRIPT="$VERIFY_ROOT/shot.txt"
+          SHOT_PNG="$GITHUB_WORKSPACE/macos-shot.png"
+          rm -rf "$SHOT_HOME" "$SHOT_DATA" "$SHOT_PNG"
+          mkdir -p "$SHOT_HOME" "$SHOT_DATA"
+          printf '# Marklore macOS Smoke Test\n\nHello from Marklore.app.\n' > "$NOTE"
+          printf 'frames 5\nshot %s\n' "$SHOT_PNG" > "$SCRIPT"
+          HOME="$SHOT_HOME" MARKLORE_DATA_DIR="$SHOT_DATA" python3 - "$APP/Contents/MacOS/marklore-gate" "$NOTE" "$SCRIPT" <<'PY'
+          import subprocess, sys
+          exe, note, script = sys.argv[1:4]
+          res = subprocess.run(
+              [exe, note, "--script", script],
+              stdin=subprocess.DEVNULL,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+              timeout=120,
+          )
+          open("shot-run.log", "w", encoding="utf-8").write(res.stdout or "")
+          sys.stdout.write(res.stdout or "")
+          if res.returncode != 0:
+              raise SystemExit(f"scripted run exited with {res.returncode}")
+          PY
+          [[ -f "$SHOT_DATA/marklore-gate.log" ]] && cp "$SHOT_DATA/marklore-gate.log" shot-app.log
+          [[ -s "$SHOT_PNG" ]]
+          python3 - "$SHOT_PNG" <<'PY'
+          import struct, sys, zlib
+          data = open(sys.argv[1], "rb").read()
+          if data[:8] != b"\x89PNG\r\n\x1a\n":
+              raise SystemExit("not a PNG")
+          pos = 8
+          ihdr = None
+          idat = bytearray()
+          while pos + 8 <= len(data):
+              length, ctype = struct.unpack(">I4s", data[pos:pos + 8])
+              chunk = data[pos + 8:pos + 8 + length]
+              pos += 12 + length
+              if ctype == b"IHDR":
+                  ihdr = struct.unpack(">IIBBBBB", chunk)
+              elif ctype == b"IDAT":
+                  idat.extend(chunk)
+              elif ctype == b"IEND":
+                  break
+          w, h, depth, color, comp, filt, interlace = ihdr
+          if w == 0 or h == 0 or depth != 8 or comp != 0 or filt != 0 or interlace != 0 or color not in (2, 6):
+              raise SystemExit(f"unsupported PNG header: {ihdr}")
+          bpp = 3 if color == 2 else 4
+          stride = w * bpp
+          raw = zlib.decompress(bytes(idat))
+          if len(raw) != h * (1 + stride):
+              raise SystemExit(f"unexpected raw size {len(raw)} for {w}x{h} bpp={bpp}")
+          prev = bytearray(stride)
+          colors = set()
+          for y in range(h):
+              row_off = y * (1 + stride)
+              ft = raw[row_off]
+              row = bytearray(raw[row_off + 1:row_off + 1 + stride])
+              if ft == 1:
+                  for i in range(bpp, stride):
+                      row[i] = (row[i] + row[i - bpp]) & 0xFF
+              elif ft == 2:
+                  for i in range(stride):
+                      row[i] = (row[i] + prev[i]) & 0xFF
+              elif ft == 3:
+                  for i in range(stride):
+                      a = row[i - bpp] if i >= bpp else 0
+                      row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+              elif ft == 4:
+                  for i in range(stride):
+                      a = row[i - bpp] if i >= bpp else 0
+                      b = prev[i]
+                      c = prev[i - bpp] if i >= bpp else 0
+                      p = a + b - c
+                      pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                      pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                      row[i] = (row[i] + pr) & 0xFF
+              elif ft != 0:
+                  raise SystemExit(f"unknown PNG filter {ft}")
+              for x in range(0, stride, bpp):
+                  colors.add((row[x], row[x + 1], row[x + 2]))
+                  if len(colors) > 1:
+                      print(f"shot PNG: {w}x{h} (>1 distinct RGB colors)")
+                      raise SystemExit(0)
+              prev = row
+          raise SystemExit(f"shot PNG {w}x{h} is a single flat color: {colors}")
+          PY
+          codesign --verify --deep --strict "$APP"
+
+      - name: Normal start creates Application Support/Marklore and keeps .app clean
+        run: |
+          set -euo pipefail
+          VERIFY_ROOT="$RUNNER_TEMP/mac-verify"
+          APP="$VERIFY_ROOT/Applications/Marklore.app"
+          RUN_HOME="$VERIFY_ROOT/run-home"
+          DATA_DIR="$RUN_HOME/Library/Application Support/Marklore"
+          LOG_FILE="$DATA_DIR/marklore-gate.log"
+          rm -rf "$RUN_HOME"
+          mkdir -p "$RUN_HOME"
+          unset MARKLORE_DATA_DIR FOLIO_DATA_DIR
+          APP_PID=""
+          stop_app() {
+            if [[ -n "$APP_PID" ]] && kill -0 "$APP_PID" 2>/dev/null; then
+              kill -TERM "$APP_PID" 2>/dev/null || true
+              for _ in $(seq 1 20); do
+                kill -0 "$APP_PID" 2>/dev/null || break
+                sleep 0.25
+              done
+              if kill -0 "$APP_PID" 2>/dev/null; then
+                kill -KILL "$APP_PID" 2>/dev/null || true
+              fi
+              wait "$APP_PID" 2>/dev/null || true
+            fi
+            APP_PID=""
+          }
+          trap stop_app EXIT
+          HOME="$RUN_HOME" "$APP/Contents/MacOS/marklore-gate" </dev/null >normal-run.log 2>&1 &
+          APP_PID=$!
+          ready=0
+          for _ in $(seq 1 120); do
+            if [[ -s "$LOG_FILE" ]] && grep -q 'data_dir:' "$LOG_FILE" 2>/dev/null; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          stop_app
+          trap - EXIT
+          echo "== normal-run.log =="
+          cat normal-run.log || true
+          [[ "$ready" == "1" ]] || { echo "Application Support/Marklore log did not appear within 60s" >&2; exit 1; }
+          [[ -d "$DATA_DIR" ]]
+          [[ -f "$DATA_DIR/marklore.data" ]]
+          [[ -s "$LOG_FILE" ]]
+          echo "== marklore-gate.log =="
+          cat "$LOG_FILE"
+          cp "$LOG_FILE" normal-app.log
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: macos-package
+          path: |
+            target/dist-mac/*.dmg
+            target/dist-mac/*.dmg.sha256
+            macos-shot.png
+            *.log
           retention-days: 7

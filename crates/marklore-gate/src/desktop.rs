@@ -56,7 +56,68 @@ fn show_startup_message_box(text: &str, retry_cancel: bool) -> RetryChoice {
     }
 }
 
-#[cfg(not(all(windows, not(test))))]
+#[cfg(any(target_os = "macos", test))]
+const MACOS_ALERT_SCRIPT: &str = r#"on run argv
+    set t to item 1 of argv
+    set m to item 2 of argv
+    try
+        if (count of argv) is 4 then
+            set bCancel to item 3 of argv
+            set bRetry to item 4 of argv
+            set r to display alert t message m as warning buttons {bCancel, bRetry} default button bRetry cancel button bCancel
+            if button returned of r is bRetry then return "retry"
+        else
+            set bOk to item 3 of argv
+            display alert t message m as warning buttons {bOk} default button bOk
+        end if
+    on error number -128
+        return "exit"
+    end try
+    return "exit"
+end run"#;
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_alert_args(text: &str, retry_cancel: bool) -> Vec<String> {
+    let mut args = vec![
+        "-e".to_string(),
+        MACOS_ALERT_SCRIPT.to_string(),
+        "Marklore".to_string(),
+        text.to_string(),
+    ];
+    if retry_cancel {
+        args.push(t("取消").into());
+        args.push(t("重试").into());
+    } else {
+        args.push(t("确定").into());
+    }
+    args
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_alert_output(success: bool, stdout: &[u8], retry_cancel: bool) -> RetryChoice {
+    if success && retry_cancel && String::from_utf8_lossy(stdout).trim() == "retry" {
+        RetryChoice::Retry
+    } else {
+        RetryChoice::Exit
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn show_startup_message_box(text: &str, retry_cancel: bool) -> RetryChoice {
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args(macos_alert_args(text, retry_cancel))
+        .stdin(std::process::Stdio::null())
+        .output();
+    match out {
+        Ok(out) if out.status.success() => parse_macos_alert_output(true, &out.stdout, retry_cancel),
+        _ => {
+            eprintln!("{text}");
+            RetryChoice::Exit
+        }
+    }
+}
+
+#[cfg(not(any(all(windows, not(test)), all(target_os = "macos", not(test)))))]
 fn show_startup_message_box(_text: &str, _retry_cancel: bool) -> RetryChoice {
     RetryChoice::Exit
 }
@@ -3403,5 +3464,32 @@ mod tests {
             state.dry_run_log(),
             vec!["OPEN_URI https://github.com/eigenfold/marklore/releases"]
         );
+    }
+
+    #[test]
+    fn macos_startup_alert_passes_text_via_argv_and_parses_retry() {
+        let hostile = "line1 \"quoted\" \\ 'single' $(rm -rf /)\nline2";
+
+        let ok_args = super::macos_alert_args(hostile, false);
+        assert_eq!(ok_args.len(), 5);
+        assert_eq!(ok_args[0], "-e");
+        assert!(ok_args[1].contains("on run argv"));
+        assert!(ok_args[1].contains("display alert"));
+        assert!(!ok_args[1].contains(hostile));
+        assert_eq!(ok_args[2], "Marklore");
+        assert_eq!(ok_args[3], hostile);
+
+        let retry_args = super::macos_alert_args(hostile, true);
+        assert_eq!(retry_args.len(), 6);
+        assert_eq!(retry_args[0], "-e");
+        assert!(!retry_args[1].contains(hostile));
+        assert_eq!(retry_args[2], "Marklore");
+        assert_eq!(retry_args[3], hostile);
+        assert_ne!(retry_args[4], retry_args[5]);
+
+        assert_eq!(super::parse_macos_alert_output(true, b"retry\n", true), super::RetryChoice::Retry);
+        assert_eq!(super::parse_macos_alert_output(true, b"exit\n", true), super::RetryChoice::Exit);
+        assert_eq!(super::parse_macos_alert_output(true, b"retry\n", false), super::RetryChoice::Exit);
+        assert_eq!(super::parse_macos_alert_output(false, b"retry\n", true), super::RetryChoice::Exit);
     }
 }

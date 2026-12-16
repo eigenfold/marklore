@@ -518,6 +518,7 @@ impl ::log::Log for FileLog {
 }
 
 /// Command line: `[--background] [--script steps.txt] [--size 1000x780] [note.md ...]`.
+#[derive(Debug, PartialEq)]
 struct Args {
     paths: Vec<PathBuf>,
     script: Option<PathBuf>,
@@ -527,9 +528,12 @@ struct Args {
     restarted: bool,
 }
 
-fn args() -> Args {
+fn parse_args<I>(iter: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
     let mut a = Args { paths: Vec::new(), script: None, size: None, background: false, restarted: false };
-    let mut it = std::env::args_os().skip(1);
+    let mut it = iter.into_iter();
     while let Some(x) = it.next() {
         match x.to_str() {
             Some(desktop::BACKGROUND_ARG) => a.background = true,
@@ -542,13 +546,26 @@ fn args() -> Args {
             }
             // An unknown switch is a mistake, not a note to open in a window.
             Some(s) if s.starts_with("--") => {
-                eprintln!("unknown option {s}; usage: [--background] [--script steps.txt] [--size 1000x780] [note.md ...]");
-                std::process::exit(2);
+                return Err(format!("unknown option {s}; usage: [--background] [--script steps.txt] [--size 1000x780] [note.md ...]"));
+            }
+            // macOS LaunchServices passes flags such as `-psn_0_12345`; ignore single-dash flags.
+            Some(s) if s.starts_with('-') => {
+                eprintln!("ignoring unrecognized argument {s}");
             }
             _ => a.paths.push(PathBuf::from(x)),
         }
     }
-    a
+    Ok(a)
+}
+
+fn args() -> Args {
+    match parse_args(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    }
 }
 
 fn split_startup_paths(paths: &[PathBuf], scripted: bool) -> (Option<PathBuf>, Vec<PathBuf>) {
@@ -1189,8 +1206,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        RestoredPlacement, has_startup_note, initial_window_bounds, load_settings,
-        parse_zoom_setting, resolve_startup_style_width, resolve_window_size,
+        Args, RestoredPlacement, has_startup_note, initial_window_bounds, load_settings,
+        parse_args, parse_zoom_setting, resolve_startup_style_width, resolve_window_size,
         restore_window_bounds, save_settings, should_defer_startup_show, split_startup_paths,
         window_min_size,
     };
@@ -1486,5 +1503,51 @@ mod tests {
         assert!(!has_startup_note(None, false, Some(&sess), &[]));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_args_ignores_single_dash_and_rejects_unknown_double_dash() {
+        let os = |items: &[&str]| -> Vec<std::ffi::OsString> {
+            items.iter().map(std::ffi::OsString::from).collect()
+        };
+
+        assert_eq!(
+            parse_args(os(&["-psn_0_12345", "note.md", "-v", "-"])).unwrap(),
+            Args {
+                paths: vec![std::path::PathBuf::from("note.md")],
+                script: None,
+                size: None,
+                background: false,
+                restarted: false,
+            }
+        );
+
+        assert_eq!(
+            parse_args(os(&[
+                "--background",
+                "--restore-session",
+                "--script",
+                "s.txt",
+                "--size",
+                "800x600",
+                "-psn_0_99",
+                "a.md",
+                "b.md",
+            ]))
+            .unwrap(),
+            Args {
+                paths: vec![std::path::PathBuf::from("a.md"), std::path::PathBuf::from("b.md")],
+                script: Some(std::path::PathBuf::from("s.txt")),
+                size: Some((800.0, 600.0)),
+                background: true,
+                restarted: true,
+            }
+        );
+
+        let err1 = parse_args(os(&["--unknown"])).unwrap_err();
+        assert!(err1.contains("unknown option --unknown"));
+
+        let err2 = parse_args(os(&["-psn_0_1", "--bad"])).unwrap_err();
+        assert!(err2.contains("unknown option --bad"));
     }
 }

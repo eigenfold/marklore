@@ -163,12 +163,36 @@ fn known_folder(rfid: &KnownFolderGuid) -> Option<PathBuf> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_unix_absolute(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        path.is_absolute()
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().starts_with('/')
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_home_dir_from(val: Option<OsString>) -> Option<PathBuf> {
+    let raw = val.filter(|v| !v.is_empty())?;
+    let path = PathBuf::from(raw);
+    is_unix_absolute(&path).then_some(path)
+}
+
 #[cfg(all(windows, not(test)))]
 fn roaming_app_data() -> Option<PathBuf> {
     known_folder(&FOLDERID_ROAMING_APPDATA)
 }
 
-#[cfg(not(all(windows, not(test))))]
+#[cfg(all(target_os = "macos", not(test)))]
+fn roaming_app_data() -> Option<PathBuf> {
+    macos_home_dir_from(std::env::var_os("HOME")).map(|h| h.join("Library/Application Support"))
+}
+
+#[cfg(not(any(all(windows, not(test)), all(target_os = "macos", not(test)))))]
 fn roaming_app_data() -> Option<PathBuf> {
     None
 }
@@ -178,7 +202,12 @@ fn system_documents_dir() -> Option<PathBuf> {
     known_folder(&FOLDERID_DOCUMENTS)
 }
 
-#[cfg(not(all(windows, not(test))))]
+#[cfg(all(target_os = "macos", not(test)))]
+fn system_documents_dir() -> Option<PathBuf> {
+    macos_home_dir_from(std::env::var_os("HOME")).map(|h| h.join("Documents"))
+}
+
+#[cfg(not(any(all(windows, not(test)), all(target_os = "macos", not(test)))))]
 fn system_documents_dir() -> Option<PathBuf> {
     None
 }
@@ -312,8 +341,19 @@ fn system_install_roots() -> Vec<PathBuf> {
     }
 }
 
+fn is_macos_app_bundle(exe_dir: &Path) -> bool {
+    let norm = norm_win_path(exe_dir);
+    let parts: Vec<&str> = norm.split('\\').filter(|s| !s.is_empty()).collect();
+    let len = parts.len();
+    len >= 3
+        && parts[len - 1] == "macos"
+        && parts[len - 2] == "contents"
+        && parts[len - 3].ends_with(".app")
+        && parts[len - 3].len() > ".app".len()
+}
+
 fn is_installed_copy(exe_dir: &Path, has_uninstaller: bool, install_roots: &[PathBuf]) -> bool {
-    if has_uninstaller {
+    if has_uninstaller || is_macos_app_bundle(exe_dir) {
         return true;
     }
     let norm = norm_win_path(exe_dir);
@@ -510,7 +550,7 @@ fn resolve_normal_with(
         None => (None, None, FolderState::Absent, false),
     };
     let probe = DataDirProbe {
-        exe_dir_has_data: has_exe_dir_data(exe_dir),
+        exe_dir_has_data: !is_macos_app_bundle(exe_dir) && has_exe_dir_data(exe_dir),
         installed,
         app_data_available: roaming.is_some(),
         marklore_dir,
@@ -657,7 +697,9 @@ impl DataPaths {
     ) -> Result<Self, StartupBlock> {
         let exe_dir = executable.parent().unwrap_or(Path::new(".")).to_path_buf();
         let portable = exe_dir.join(PORTABLE_FOLDER);
-        let installed = allow_portable && is_installed_copy(&exe_dir, has_uninstaller(&exe_dir), install_roots);
+        let in_bundle = is_macos_app_bundle(&exe_dir);
+        let installed = in_bundle
+            || (allow_portable && is_installed_copy(&exe_dir, has_uninstaller(&exe_dir), install_roots));
 
         if let Some(dir) = env_dir {
             let _ = ensure_dir(&dir);
@@ -1034,7 +1076,9 @@ fn existing_data_dir_readonly_with(
     }
     let exe_dir = executable.parent().unwrap_or(Path::new(".")).to_path_buf();
     let portable = exe_dir.join(PORTABLE_FOLDER);
-    let installed = allow_portable && is_installed_copy(&exe_dir, has_uninstaller(&exe_dir), install_roots);
+    let in_bundle = is_macos_app_bundle(&exe_dir);
+    let installed = in_bundle
+        || (allow_portable && is_installed_copy(&exe_dir, has_uninstaller(&exe_dir), install_roots));
     if allow_portable
         && !installed
         && portable.is_dir()
@@ -1042,7 +1086,7 @@ fn existing_data_dir_readonly_with(
     {
         return Some(portable);
     }
-    if has_exe_dir_data(&exe_dir) {
+    if !in_bundle && has_exe_dir_data(&exe_dir) {
         return Some(exe_dir);
     }
     if let Some(roaming) = app_data.resolve() {
@@ -2309,5 +2353,189 @@ mod tests {
             existing_data_dir_readonly_with(&sa_exe, true, None, &AppDataRoot::Fixed(None), &[], |_| false),
             Some(sa_dir)
         );
+    }
+
+    #[test]
+    fn macos_home_dir_requires_non_empty_absolute_path() {
+        assert_eq!(macos_home_dir_from(None), None);
+        assert_eq!(macos_home_dir_from(Some(OsString::from(""))), None);
+        assert_eq!(macos_home_dir_from(Some(OsString::from("   "))), None);
+        assert_eq!(macos_home_dir_from(Some(OsString::from("Users/me"))), None);
+        assert_eq!(macos_home_dir_from(Some(OsString::from("./home"))), None);
+
+        let home = macos_home_dir_from(Some(OsString::from("/opt/marklore-home"))).unwrap();
+        assert_eq!(home, PathBuf::from("/opt/marklore-home"));
+        assert_eq!(
+            home.join("Library/Application Support"),
+            PathBuf::from("/opt/marklore-home/Library/Application Support")
+        );
+        assert_eq!(home.join("Documents"), PathBuf::from("/opt/marklore-home/Documents"));
+    }
+
+    #[test]
+    fn macos_app_bundle_resolves_to_appdata_or_blocks_and_never_writes_bundle() {
+        let fixture = Fixture::new();
+        let bundle_macos = fixture.0.join("Applications/Marklore.app/Contents/MacOS");
+        let bundle_exe = bundle_macos.join("marklore-gate");
+        let appdata = fixture.0.join("appdata");
+        fs::create_dir_all(&bundle_macos).unwrap();
+
+        // Read-only lookup with absent AppData returns None even if bundle dir has data files.
+        fs::write(bundle_macos.join("marklore-gate.settings"), "zoom=100\n").unwrap();
+        fs::write(bundle_macos.join(DATA_MARKER), DATA_MARKER_BODY).unwrap();
+        fs::create_dir_all(bundle_macos.join(PORTABLE_FOLDER)).unwrap();
+        assert_eq!(
+            existing_data_dir_readonly_with(
+                &bundle_exe,
+                false,
+                None,
+                &AppDataRoot::Fixed(Some(appdata.clone())),
+                &[],
+                |_| false,
+            ),
+            None
+        );
+
+        // Bundle copy ignores data files / portable folder inside Contents/MacOS and resolves to AppData.
+        for allow_portable in [false, true] {
+            let clean_app = fixture.0.join(format!("appdata-{allow_portable}"));
+            let paths = DataPaths::resolve_checked_with(
+                &bundle_exe,
+                allow_portable,
+                true,
+                None,
+                AppDataRoot::Fixed(Some(clean_app.clone())),
+                &[],
+                |_| RetryChoice::Exit,
+                |_| false,
+            )
+            .unwrap();
+            assert_eq!(paths.source, DataSource::AppData);
+            let state = if allow_portable { PortableStatus::Installed } else { PortableStatus::Unavailable };
+            assert_eq!(paths.state, state);
+            assert_eq!(paths.root(), clean_app.join(APPDATA_SUBDIR));
+            assert!(clean_app.join(APPDATA_SUBDIR).join(DATA_MARKER).is_file());
+        }
+
+        // Once AppData\Marklore exists with marker, readonly lookup returns it (not Contents/MacOS).
+        let first_marklore = fixture.0.join("appdata-false").join(APPDATA_SUBDIR);
+        assert_eq!(
+            existing_data_dir_readonly_with(
+                &bundle_exe,
+                false,
+                None,
+                &AppDataRoot::Fixed(Some(fixture.0.join("appdata-false"))),
+                &[],
+                |_| false,
+            ),
+            Some(first_marklore)
+        );
+
+        // Unavailable AppData blocks instead of falling back to Contents/MacOS.
+        let err_unavail = DataPaths::resolve_checked_with(
+            &bundle_exe,
+            false,
+            true,
+            None,
+            AppDataRoot::Fixed(None),
+            &[],
+            |_| RetryChoice::Exit,
+            |_| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err_unavail, StartupBlock::AppDataUnavailable { .. }));
+
+        // Foreign file or foreign dir at AppData\Marklore blocks instead of writing into the bundle.
+        let foreign_root = fixture.0.join("foreign-appdata");
+        fs::create_dir_all(&foreign_root).unwrap();
+        fs::write(foreign_root.join(APPDATA_SUBDIR), b"file").unwrap();
+        let err_file = DataPaths::resolve_checked_with(
+            &bundle_exe,
+            false,
+            true,
+            None,
+            AppDataRoot::Fixed(Some(foreign_root.clone())),
+            &[],
+            |_| RetryChoice::Exit,
+            |_| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err_file, StartupBlock::ForeignAppData { .. }));
+
+        fs::remove_file(foreign_root.join(APPDATA_SUBDIR)).unwrap();
+        fs::create_dir_all(foreign_root.join(APPDATA_SUBDIR)).unwrap();
+        fs::write(foreign_root.join(APPDATA_SUBDIR).join("other.bin"), b"foreign").unwrap();
+        let err_dir = DataPaths::resolve_checked_with(
+            &bundle_exe,
+            false,
+            true,
+            None,
+            AppDataRoot::Fixed(Some(foreign_root)),
+            &[],
+            |_| RetryChoice::Exit,
+            |_| false,
+        )
+        .unwrap_err();
+        assert!(matches!(err_dir, StartupBlock::ForeignAppData { .. }));
+
+        // Plain folder path (not a bundle) with allow_portable = false falls back to exe_dir.
+        let plain_dir = fixture.0.join("plain");
+        fs::create_dir_all(&plain_dir).unwrap();
+        let plain_exe = plain_dir.join("marklore-gate");
+        let plain_fallback = DataPaths::resolve_checked_with(
+            &plain_exe,
+            false,
+            true,
+            None,
+            AppDataRoot::Fixed(None),
+            &[],
+            |_| RetryChoice::Exit,
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(plain_fallback.source, DataSource::ExeDir);
+        assert_eq!(plain_fallback.root(), plain_dir);
+
+        fs::write(plain_dir.join("marklore-gate.settings"), "zoom=110\n").unwrap();
+        let plain_with_data = DataPaths::resolve_checked_with(
+            &plain_exe,
+            false,
+            true,
+            None,
+            AppDataRoot::Fixed(Some(appdata.clone())),
+            &[],
+            |_| RetryChoice::Exit,
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(plain_with_data.source, DataSource::ExeDir);
+        assert_eq!(plain_with_data.root(), plain_dir);
+
+        // Paths containing ".app" that are NOT <name>.app/Contents/MacOS must not count as a bundle.
+        for non_bundle_exe in [
+            fixture.0.join("Users/x/my.app-notes/marklore-gate"),
+            fixture.0.join("Marklore.app/marklore-gate"),
+            fixture.0.join(".app/Contents/MacOS/marklore-gate"),
+            fixture.0.join("Marklore.app/Contents/MacOS/sub/marklore-gate"),
+        ] {
+            let dir = non_bundle_exe.parent().unwrap();
+            assert!(!is_macos_app_bundle(dir), "should not match bundle: {dir:?}");
+            assert!(!is_installed_copy(dir, false, &[]), "should not be installed: {dir:?}");
+        }
+        let app_notes_dir = fixture.0.join("Users/x/my.app-notes");
+        fs::create_dir_all(&app_notes_dir).unwrap();
+        let app_notes_res = DataPaths::resolve_checked_with(
+            &app_notes_dir.join("marklore-gate"),
+            false,
+            true,
+            None,
+            AppDataRoot::Fixed(None),
+            &[],
+            |_| RetryChoice::Exit,
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(app_notes_res.source, DataSource::ExeDir);
+        assert_eq!(app_notes_res.root(), app_notes_dir);
     }
 }
