@@ -1379,8 +1379,16 @@ impl DesktopOs for UnsupportedOs {
 
     fn notify_assoc_changed(&mut self) {}
 
-    fn open_external_uri(&mut self, _uri: &str) -> Result<(), String> {
-        Err(t("仅 Windows 支持默认应用设置").to_string())
+    fn open_external_uri(&mut self, uri: &str) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            update::open_uri_with_command(Path::new("/usr/bin/open"), uri)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = uri;
+            Err(t("仅 Windows 支持默认应用设置").to_string())
+        }
     }
 
     fn launch_open_as(&mut self, _sample_path: &Path) -> Result<(), String> {

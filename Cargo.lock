@@ -3467,6 +3467,7 @@ name = "marklore-core"
 version = "0.7.0-preview.2"
 dependencies = [
  "flate2",
+ "objc2-foundation 0.3.2",
  "pulldown-cmark",
 ]
 

@@ -4885,4 +4885,65 @@ mod suite {
         assert_eq!(fs::read_to_string(&idx).unwrap(), original);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_trash_moves_temp_file_and_cleans_up() {
+        let dir = temp_dir("macos-trash");
+        let file = dir.join("note.md");
+        fs::write(&file, b"trash me").unwrap();
+        let trashed = trash_item_macos(&file).unwrap();
+        assert!(!file.exists(), "original file should be moved to Trash");
+        if let Some(trashed_path) = trashed {
+            let _ = fs::remove_file(trashed_path);
+        }
+        assert!(trash_item_macos(&dir.join("missing.md")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn linux_trash_and_reveal_report_unsupported_outside_script_mode() {
+        let dir = temp_dir("linux-trash-reveal");
+        let file = dir.join("note.md");
+        fs::write(&file, b"keep me").unwrap();
+        assert!(send_to_recycle_bin(&file).is_err());
+        assert!(file.exists());
+        assert!(reveal_in_explorer(&file, false, false).is_err());
+        assert!(reveal_in_explorer(&file, false, true).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reveal_in_finder_passes_r_flag_dash_safe_arg_and_surfaces_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("reveal-finder");
+        let log = dir.join("args.txt");
+        let open_ok = dir.join("open-ok");
+        fs::write(
+            &open_ok,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n", log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&open_ok, fs::Permissions::from_mode(0o755)).unwrap();
+
+        reveal_in_finder_with(&open_ok, Path::new("-dash.md")).unwrap();
+        let recorded: Vec<String> = fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect();
+        assert_eq!(recorded, vec!["-R", "./-dash.md"]);
+
+        reveal_in_finder_with(&open_ok, Path::new("/tmp/-dash.md")).unwrap();
+        let recorded_abs: Vec<String> = fs::read_to_string(&log).unwrap().lines().map(str::to_string).collect();
+        assert_eq!(recorded_abs, vec!["-R", "/tmp/-dash.md"]);
+
+        let open_fail = dir.join("open-fail");
+        fs::write(&open_fail, "#!/bin/sh\necho 'finder denied' >&2\nexit 1\n").unwrap();
+        fs::set_permissions(&open_fail, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            reveal_in_finder_with(&open_fail, Path::new("/tmp/note.md")).unwrap_err(),
+            "finder denied"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

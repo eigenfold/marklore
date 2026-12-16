@@ -2027,7 +2027,11 @@ fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -> Option
                 } else if let Some(dlg) = &s.tree_dialog {
                     match dlg {
                         crate::treedialogs::TreeDialog::ConfirmTrash { .. } => {
-                            let labels = ["取消", "移到回收站"];
+                            let labels = if cfg!(target_os = "macos") {
+                                ["取消", "移到废纸篓"]
+                            } else {
+                                ["取消", "移到回收站"]
+                            };
                             let ix = s.tree_dialog_focus.focused_button_index(0, labels.len());
                             let label = ix.and_then(|i| labels.get(i)).copied().unwrap_or("-");
                             format!("kind=trash focus={ix:?} label={label:?}")
@@ -2563,7 +2567,7 @@ fn parse_details_path(arg: &str) -> Result<marklore_core::edit::TextPath, String
 
 #[cfg(not(windows))]
 fn window_icon_step() -> Result<String, String> {
-    Err("window-icon is only supported on Windows".into())
+    Err("window-icon: not on this platform".into())
 }
 
 #[cfg(windows)]
@@ -2984,4 +2988,14 @@ async fn gif_leak_check(handle: &ActiveWindow, any: AnyWindowHandle, arg: &str, 
     }
     let (a_tex, a_bytes, a_tiles) = cx.update(&stats)?;
     Ok(format!("cycles={cycles} before=({b_tex},{b_bytes},{b_tiles}) after=({a_tex},{a_bytes},{a_tiles})"))
+}
+
+#[cfg(test)]
+mod platform_guard_tests {
+    #[cfg(not(windows))]
+    #[test]
+    fn window_icon_step_reports_not_on_this_platform_off_windows() {
+        let err = super::window_icon_step().unwrap_err();
+        assert!(err.contains("not on this platform"), "{err}");
+    }
 }

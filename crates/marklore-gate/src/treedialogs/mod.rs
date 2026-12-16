@@ -152,6 +152,30 @@ pub enum TreeMenuEntry {
     Separator,
 }
 
+pub(super) fn reveal_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        t("在访达中显示")
+    } else {
+        t("在资源管理器中显示")
+    }
+}
+
+fn reveal_index_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        t("在访达中显示目录文件")
+    } else {
+        t("在资源管理器中显示目录文件")
+    }
+}
+
+pub(super) fn trash_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        t("移到废纸篓")
+    } else {
+        t("移到回收站")
+    }
+}
+
 pub fn build_tree_menu_entries(
     target: &TreeMenuTarget,
     last_move: Option<&UndoBatch>,
@@ -225,7 +249,7 @@ pub fn build_tree_menu_entries(
         }
         items.push(TreeMenuEntry::Item {
             id: "tree-ctx-reveal",
-            label: t("在资源管理器中显示"),
+            label: reveal_label(),
             detail: None,
             action: TreeMenuAction::RevealInExplorer,
             disabled: false,
@@ -245,7 +269,7 @@ pub fn build_tree_menu_entries(
             TreeMenuEntry::Separator,
             TreeMenuEntry::Item {
                 id: "tree-ctx-trash",
-                label: t("移到回收站"),
+                label: trash_label(),
                 detail: None,
                 action: TreeMenuAction::MoveToTrash,
                 disabled: false,
@@ -297,7 +321,7 @@ pub fn build_tree_menu_entries(
         }
         dir_index_files.push(TreeMenuEntry::Item {
             id: "tree-ctx-reveal-index",
-            label: t("在资源管理器中显示目录文件"),
+            label: reveal_index_label(),
             detail: None,
             action: TreeMenuAction::RevealIndexInExplorer,
             disabled: false,
@@ -340,7 +364,7 @@ pub fn build_tree_menu_entries(
             TreeMenuEntry::Separator,
             TreeMenuEntry::Item {
                 id: "tree-ctx-reveal",
-                label: t("在资源管理器中显示"),
+                label: reveal_label(),
                 detail: None,
                 action: TreeMenuAction::RevealInExplorer,
                 disabled: false,
@@ -400,7 +424,7 @@ pub fn build_tree_menu_entries(
         },
         TreeMenuEntry::Item {
             id: "tree-ctx-reveal",
-            label: t("在资源管理器中显示"),
+            label: reveal_label(),
             detail: None,
             action: TreeMenuAction::RevealInExplorer,
             disabled: false,
@@ -432,7 +456,7 @@ pub fn build_tree_menu_entries(
         TreeMenuEntry::Separator,
         TreeMenuEntry::Item {
             id: "tree-ctx-trash",
-            label: t("移到回收站"),
+            label: trash_label(),
             detail: None,
             action: TreeMenuAction::MoveToTrash,
             disabled: false,

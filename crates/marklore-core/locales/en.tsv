@@ -439,6 +439,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 在笔记中查找	Find in note
 在笔记库中右键文件夹即可排除，适合实验输出、数据等不放笔记的文件夹	Right-click a folder in the library to leave it out; useful for experiment output, data and other folders without notes
 在系统浏览器打开外部链接？	Open external link in the system browser?
+在访达中显示	Reveal in Finder
+在访达中显示目录文件	Reveal index in Finder
 在资源管理器中显示	Show in File Explorer
 在资源管理器中显示目录文件	Show index in Explorer
 地址	Address
@@ -613,6 +615,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 当前分组没有可导出的笔记	No notes to export in this group
 当前平台不支持安全覆盖，未保存	Safe overwrite is not supported on this platform; not saved
 当前平台不支持移到回收站	Moving to the Recycle Bin is not supported on this platform
+当前平台暂不支持在文件管理器中显示	Revealing files in the file manager is not supported on this platform
 当前平台暂不支持打开本地附件	Opening local attachments is not supported on this platform
 当前文件系统不支持无覆盖重命名文件夹	This filesystem does not support renaming folders without overwriting
 当前版本不支持便携模式	Portable mode is not supported in this build
@@ -670,9 +673,11 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 找不到或不支持的图片：{}	Image not found or unsupported: {}
 把“{name}”移到“{to}”	Move “{name}” to “{to}”
 把“{name}”移到回收站？	Move “{name}” to the Recycle Bin?
+把“{name}”移到废纸篓？	Move “{name}” to the Trash?
 把“{shown}”改名为“{to}”	Rename “{shown}” to “{to}”
 把“{source_name}”移动到…	Move “{source_name}” to…
 把文件夹“{name}”及其中的全部内容移到回收站？	Move the folder “{name}” and everything in it to the Recycle Bin?
+把文件夹“{name}”及其中的全部内容移到废纸篓？	Move the folder “{name}” and everything in it to the Trash?
 折叠一层（Alt+Shift+[，Shift+点击全部折叠）	Collapse one level (Alt+Shift+[; Shift+click collapses all)
 折叠全部	Collapse all
 折叠分组	Collapse group
@@ -838,6 +843,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 无法确认“{}”的文件对象身份，未改写	Could not verify the file identity of “{}”; not rewritten
 无法确认已保存文件的身份，未自动改名	Could not verify the saved file's identity; not renamed automatically
 无法移到回收站 (code={rc})	Could not move to the Recycle Bin (code={rc})
+无法移到废纸篓（{err}）	Could not move to the Trash ({err})
 无法记住此图片目录：{error}	Could not remember this image folder: {error}
 无法访问 ZIP 导出目录：{}	Cannot access ZIP export directory: {}
 无法访问导出目录：{}	Cannot access export directory: {}
@@ -1079,6 +1085,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 移出目录（不删除文件）	Remove from index (keeps the file)
 移出笔记库	Remove from library
 移到回收站	Move to Recycle Bin
+移到废纸篓	Move to Trash
 移到这里	Move here
 移动	Move
 移动到…	Move to…

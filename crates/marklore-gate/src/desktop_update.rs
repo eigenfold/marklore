@@ -66,12 +66,35 @@ pub(crate) struct Asset {
     pub url: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdatePlatform {
+    Windows,
+    Macos,
+}
+
+impl UpdatePlatform {
+    fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Macos
+        } else {
+            Self::Windows
+        }
+    }
+}
+
+fn macos_release_asset(version: &str) -> String {
+    let version = version.strip_prefix('v').unwrap_or(version);
+    format!("Marklore-v{version}-macos-arm64.dmg")
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Release {
     pub version: String,
     pub page: String,
     pub program: Option<Asset>,
     pub sums: Option<Asset>,
+    /// True on platforms without self-replacement (macOS opens the release page).
+    pub page_only: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -93,15 +116,18 @@ pub(crate) struct UpdateStatus {
 
 impl UpdateStatus {
     pub(crate) fn new(scripted: bool) -> Self {
-        let available = cfg!(windows) && !cfg!(test) && (!scripted || std::env::var_os(FEED_ENV).is_some());
-        Self { available, ..Self::default() }
+        let available = cfg!(any(windows, target_os = "macos"))
+            && !cfg!(test)
+            && (!scripted || std::env::var_os(FEED_ENV).is_some());
+        Self { available, page_only: cfg!(target_os = "macos"), ..Self::default() }
     }
 
-    /// The release to update to: newer than this copy, carrying both program and sums.
+    /// The release to update to: newer than this copy, carrying its native
+    /// download (Windows exe+sums) or release-page-only asset (macOS dmg).
     pub(crate) fn offer(&self) -> Option<&Release> {
         self.release
             .as_ref()
-            .filter(|r| r.program.is_some() && r.sums.is_some() && newer(&r.version, CURRENT))
+            .filter(|r| newer(&r.version, CURRENT) && (r.page_only || (r.program.is_some() && r.sums.is_some())))
     }
 
     pub(crate) fn busy(&self) -> bool {
@@ -110,7 +136,7 @@ impl UpdateStatus {
 
     pub(crate) fn set_release(&mut self, release: Option<Release>, writable: bool) {
         self.checked = true;
-        self.page_only = !writable;
+        self.page_only = !writable || release.as_ref().is_some_and(|r| r.page_only);
         self.release = release;
     }
 
@@ -133,6 +159,7 @@ impl UpdateStatus {
                             name: assets.sums,
                             url: format!("https://example.invalid/{ver}/sums"),
                         }),
+                        page_only: false,
                     }),
                     writable,
                 );
@@ -144,8 +171,8 @@ impl UpdateStatus {
     pub(crate) fn action(&self) -> UpdateAction {
         if self.ready.is_some() {
             UpdateAction::Restart
-        } else if self.offer().is_some() {
-            if self.page_only {
+        } else if let Some(offer) = self.offer() {
+            if self.page_only || offer.page_only {
                 UpdateAction::OpenPage
             } else {
                 UpdateAction::Download
@@ -167,7 +194,7 @@ impl UpdateStatus {
         } else if let Some(ready) = &self.ready {
             tf!("v{CURRENT}，v{ready} 已下载；重新启动后生效", CURRENT => CURRENT, ready => ready)
         } else if let Some(offer) = self.offer() {
-            if self.page_only {
+            if self.page_only || offer.page_only {
                 tf!(
                     "v{CURRENT}，有新版本 v{latest}，请从发布页下载",
                     CURRENT => CURRENT,
@@ -346,7 +373,17 @@ fn parse_releases(json: &str, current: &str) -> Result<Option<Release>, String> 
     parse_releases_with(json, current, false)
 }
 
+#[cfg(test)]
 fn parse_releases_with(json: &str, current: &str, allow_http: bool) -> Result<Option<Release>, String> {
+    parse_releases_for(json, current, allow_http, UpdatePlatform::Windows)
+}
+
+fn parse_releases_for(
+    json: &str,
+    current: &str,
+    allow_http: bool,
+    platform: UpdatePlatform,
+) -> Result<Option<Release>, String> {
     let invalid = || t("无效更新信息").to_string();
     let value: serde_json::Value = serde_json::from_str(json).map_err(|_| invalid())?;
     let items = value.as_array().ok_or_else(invalid)?;
@@ -372,18 +409,29 @@ fn parse_releases_with(json: &str, current: &str, allow_http: bool) -> Result<Op
             continue;
         }
         let version = raw_tag.strip_prefix('v').unwrap_or(raw_tag);
-        let assets = release_assets(version);
         let find = |name: &str| {
             obj.get("assets")?.as_array()?.iter().find(|a| a["name"].as_str() == Some(name)).and_then(|a| {
                 let url = a["browser_download_url"].as_str()?.trim();
                 allowed_url(url, allow_http).then(|| Asset { url: url.to_string(), name: name.to_string() })
             })
         };
-        let Some(program) = find(&assets.program) else {
-            continue;
-        };
-        let Some(sums) = find(&assets.sums) else {
-            continue;
+        let (program, sums, page_only) = match platform {
+            UpdatePlatform::Windows => {
+                let assets = release_assets(version);
+                let Some(program) = find(&assets.program) else {
+                    continue;
+                };
+                let Some(sums) = find(&assets.sums) else {
+                    continue;
+                };
+                (Some(program), Some(sums), false)
+            }
+            UpdatePlatform::Macos => {
+                if find(&macos_release_asset(version)).is_none() {
+                    continue;
+                }
+                (None, None, true)
+            }
         };
         let page = obj
             .get("html_url")
@@ -395,8 +443,9 @@ fn parse_releases_with(json: &str, current: &str, allow_http: bool) -> Result<Op
         let release = Release {
             version: version.to_string(),
             page,
-            program: Some(program),
-            sums: Some(sums),
+            program,
+            sums,
+            page_only,
         };
         if best.as_ref().is_none_or(|(b, _)| ver > *b) {
             best = Some((ver, release));
@@ -429,13 +478,16 @@ pub(crate) fn fetch_release() -> Result<Option<Release>, String> {
     let url = custom.as_deref().unwrap_or(FEED);
     let mut text = String::new();
     http::get(url)?.read_to_string(&mut text).map_err(|e| e.to_string())?;
-    parse_releases_with(&text, CURRENT, custom.is_some())
+    parse_releases_for(&text, CURRENT, custom.is_some(), UpdatePlatform::current())
 }
 
 /// Downloads the release's program, checks it against the release's sums
 /// and puts it in place of `exe` (background executor). Any mismatch or
 /// missing sum stops before anything is written.
 pub(crate) fn prepare(release: &Release, exe: &Path, progress: &AtomicU8) -> Result<(), PrepareError> {
+    if release.page_only {
+        return Err(PrepareError::ReadOnlyDir(t(READ_ONLY_DIR_ERROR).into()));
+    }
     let missing = |name: String| PrepareError::Other(tf!("发布中缺少 {name}", name => name));
     let assets = release_assets(&release.version);
     let program = release.program.as_ref().ok_or_else(|| missing(assets.program))?;
@@ -480,6 +532,26 @@ pub(crate) fn settle(exe: &Path) -> Option<String> {
     } else {
         tf!("未能更新到 v{}；可从发布页下载安装", settled.version)
     })
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+pub(crate) fn open_uri_with_command(open_bin: &Path, uri: &str) -> Result<(), String> {
+    let checked = super::validate_update_page_uri(uri)?;
+    let out = std::process::Command::new(open_bin)
+        .arg(checked)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !stderr.is_empty() {
+            Err(stderr)
+        } else {
+            Err(format!("open exited with {}", out.status))
+        }
+    }
 }
 
 mod http {
@@ -720,6 +792,7 @@ mod tests {
             page: "p".into(),
             program: Some(Asset::default()),
             sums: Some(Asset::default()),
+            page_only: false,
         };
         let mut status = UpdateStatus { release: Some(release), ..UpdateStatus::default() };
         assert_eq!(status.action_label(), "更新到 v99.0.0");
@@ -778,6 +851,7 @@ mod tests {
             page: format!("https://github.com/eigenfold/marklore/releases/tag/v{ver}"),
             program: Some(Asset { name: release_assets(ver).program, url: "https://example.test/exe".into() }),
             sums: Some(Asset { name: release_assets(ver).sums, url: "https://example.test/sums".into() }),
+            page_only: false,
         };
         let stable = CURRENT.split('-').next().unwrap();
         let mut newer_versions = vec!["99.0.0-preview.1", "99.0.0"];
@@ -837,6 +911,7 @@ mod tests {
             page: "https://example.test/r/v99.0.0".into(),
             program: Some(Asset { name: assets.program, url: "ftp://never-fetched/native".into() }),
             sums: Some(Asset { name: assets.sums, url: "ftp://never-fetched/sums".into() }),
+            page_only: false,
         };
         let progress = AtomicU8::new(0);
         assert_eq!(
@@ -914,6 +989,7 @@ mod tests {
                 page: r"\\attacker\share\x.exe".into(),
                 program: Some(Asset { name: "p".into(), url: "https://example.test/p".into() }),
                 sums: None,
+                page_only: false,
             }),
             false,
         );
@@ -930,5 +1006,69 @@ mod tests {
 
         let other = PrepareError::Other(READ_ONLY_DIR_ERROR.to_string());
         assert!(!other.is_read_only_dir());
+    }
+
+    #[test]
+    fn macos_releases_require_dmg_never_offer_windows_and_stay_page_only() {
+        let win_only = r#"[{"tag_name":"v99.0.0","html_url":"https://example.test/r/v99.0.0","assets":[
+            {"name":"Marklore-v99.0.0-win-x64.exe","browser_download_url":"https://example.test/win.exe"},
+            {"name":"SHA256SUMS-v99.0.0.txt","browser_download_url":"https://example.test/sums.txt"}]}]"#;
+        assert_eq!(parse_releases_for(win_only, "0.6.9", false, UpdatePlatform::Macos), Ok(None));
+
+        let both = r#"[{"tag_name":"v99.0.0","html_url":"https://example.test/r/v99.0.0","assets":[
+            {"name":"Marklore-v99.0.0-win-x64.exe","browser_download_url":"https://example.test/win.exe"},
+            {"name":"SHA256SUMS-v99.0.0.txt","browser_download_url":"https://example.test/sums.txt"},
+            {"name":"Marklore-v99.0.0-macos-arm64.dmg","browser_download_url":"https://example.test/mac.dmg"}]}]"#;
+        let release = parse_releases_for(both, "0.6.9", false, UpdatePlatform::Macos)
+            .unwrap()
+            .expect("macOS DMG release");
+        assert!(release.page_only);
+        assert!(release.program.is_none());
+        assert!(release.sums.is_none());
+        assert_eq!(release.page, "https://example.test/r/v99.0.0");
+
+        let mut status = UpdateStatus::default();
+        status.set_release(Some(release.clone()), true);
+        assert!(status.page_only);
+        assert_eq!(status.action(), UpdateAction::OpenPage);
+        assert_eq!(status.action_label(), "前往下载");
+        assert!(status.note().contains("请从发布页下载"));
+        assert!(!status.note().contains("自动重新打开"));
+        assert_eq!(
+            prepare(&release, Path::new("/Applications/Marklore.app/Contents/MacOS/marklore-gate"), &AtomicU8::new(0)),
+            Err(PrepareError::ReadOnlyDir(READ_ONLY_DIR_ERROR.to_string()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_uri_with_command_validates_https_and_reports_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("marklore-open-uri-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let arg_file = dir.join("arg.txt");
+        let ok_bin = dir.join("open-ok");
+        std::fs::write(
+            &ok_bin,
+            format!("#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\n", arg_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let url = "https://github.com/eigenfold/marklore/releases/tag/v99.0.0";
+        open_uri_with_command(&ok_bin, url).unwrap();
+        assert_eq!(std::fs::read_to_string(&arg_file).unwrap(), url);
+
+        for bad in ["http://example.com", "file:///etc/passwd", "ms-settings:startupapps"] {
+            assert!(open_uri_with_command(&ok_bin, bad).is_err(), "{bad}");
+        }
+
+        let fail_bin = dir.join("open-fail");
+        std::fs::write(&fail_bin, "#!/bin/sh\necho 'launch failed' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(open_uri_with_command(&fail_bin, url).unwrap_err(), "launch failed");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -568,13 +568,20 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
                 .into_any_element()
         }
         TreeDialog::ConfirmTrash { name, is_dir, .. } => {
-            let message = if *is_dir {
+            let message = if cfg!(target_os = "macos") {
+                if *is_dir {
+                    tf!("把文件夹“{name}”及其中的全部内容移到废纸篓？", name => name)
+                } else {
+                    tf!("把“{name}”移到废纸篓？", name => name)
+                }
+            } else if *is_dir {
                 tf!("把文件夹“{name}”及其中的全部内容移到回收站？", name => name)
             } else {
                 tf!("把“{name}”移到回收站？", name => name)
             };
+            let trash = super::trash_label();
             let md = ModalDialog {
-                title: t("移到回收站").into(),
+                title: trash.into(),
                 message: message.into(),
                 buttons: vec![
                     crate::dialog::DialogButton {
@@ -585,7 +592,7 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
                     },
                     crate::dialog::DialogButton {
                         id: "tree-dlg-ok".into(),
-                        label: t("移到回收站").into(),
+                        label: trash.into(),
                         tone: ButtonTone::Danger,
                         on_press: ok_cb,
                     },

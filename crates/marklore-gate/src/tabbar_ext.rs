@@ -205,7 +205,11 @@ pub fn build_tab_menu_entries_for(
     let mut entries = vec![
         TabMenuEntry::Item {
             id: "tab-ctx-reveal".into(),
-            label: t("在文件夹中显示").into(),
+            label: if cfg!(target_os = "macos") {
+                t("在访达中显示").into()
+            } else {
+                t("在文件夹中显示").into()
+            },
             dot_color: None,
             action: TabMenuAction::RevealInExplorer,
             disabled: !can_reveal,

@@ -1,19 +1,31 @@
+#[cfg(windows)]
 use std::path::Path;
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use gpui::prelude::*;
+use gpui::{AnyWindowHandle, AsyncApp, WindowHandle};
+#[cfg(windows)]
 use gpui::{
-    AnyWindowHandle, App, AsyncApp, Bounds, KeyDownEvent, Keystroke, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, WindowHandle,
-    point, px, size,
+    App, Bounds, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput, Point, point, px, size,
 };
 
-use super::{ActiveWindow, send};
+use super::ActiveWindow;
+#[cfg(windows)]
+use super::send;
+#[cfg(windows)]
 use crate::ctxmenu::{MenuEntry, menu_size, place_menu, submenu_row_rect};
+#[cfg(windows)]
 use crate::sectionfold::editor_render_count;
-use crate::shell::{Shell, shell_render_count};
+use crate::shell::Shell;
+#[cfg(windows)]
+use crate::shell::shell_render_count;
 
+#[cfg(windows)]
 const TICK_MS: u64 = 15;
+#[cfg(windows)]
 const RESIZE_TIMEOUT_MS: u64 = 2000;
 
 pub(super) fn skips_initial_warmup(steps: &[String]) -> bool {
@@ -26,6 +38,29 @@ pub(super) fn skips_initial_warmup(steps: &[String]) -> bool {
         .is_some_and(|t| t.starts_with("startup-present-check"))
 }
 
+#[cfg(not(windows))]
+fn unsupported_platform_step(cmd: &str) -> Option<Result<String, String>> {
+    match cmd {
+        "submenu-present-check" | "startup-present-check" | "present-frames" => {
+            Some(Err(format!("{cmd}: not on this platform")))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) async fn try_async_step(
+    _root: WindowHandle<Shell>,
+    _handle: ActiveWindow,
+    _any: AnyWindowHandle,
+    cmd: &str,
+    _arg: &str,
+    _cx: &mut AsyncApp,
+) -> Option<Result<String, String>> {
+    unsupported_platform_step(cmd)
+}
+
+#[cfg(windows)]
 pub(super) async fn try_async_step(
     root: WindowHandle<Shell>,
     handle: ActiveWindow,
@@ -42,6 +77,7 @@ pub(super) async fn try_async_step(
     }
 }
 
+#[cfg(windows)]
 fn demand_present(
     any: AnyWindowHandle,
     force: bool,
@@ -61,6 +97,7 @@ fn demand_present(
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(windows)]
 async fn demand_pump(
     any: AnyWindowHandle,
     ms: u64,
@@ -83,6 +120,7 @@ async fn demand_pump(
     Ok((frames, last_img, last_deferred))
 }
 
+#[cfg(windows)]
 #[derive(Clone, Copy)]
 struct SubmenuSnap {
     selected: Option<usize>,
@@ -94,6 +132,7 @@ struct SubmenuSnap {
     scale: f32,
 }
 
+#[cfg(windows)]
 fn snapshot(root: WindowHandle<Shell>, any: AnyWindowHandle, cx: &mut App) -> Result<SubmenuSnap, String> {
     let scale = cx
         .update_window(any, |_, w, _| w.scale_factor())
@@ -119,6 +158,7 @@ fn snapshot(root: WindowHandle<Shell>, any: AnyWindowHandle, cx: &mut App) -> Re
         })
 }
 
+#[cfg(windows)]
 fn row_rect_by_label(
     root: WindowHandle<Shell>,
     any: AnyWindowHandle,
@@ -156,6 +196,7 @@ fn row_rect_by_label(
 }
 
 /// Counts pixels inside `bounds` (logical) that differ by L1 > 24 between `a` and `b`.
+#[cfg(windows)]
 fn changed_pixels_in(
     a: &image::RgbaImage,
     b: &image::RgbaImage,
@@ -188,6 +229,7 @@ fn changed_pixels_in(
 
 /// Counts distinct bright/dark text-edge pixels inside `bounds` in a single frame
 /// (used after resize when dimensions changed so baseline diff cannot be used).
+#[cfg(windows)]
 fn content_contrast_pixels(img: &image::RgbaImage, bounds: Bounds<Pixels>, scale: f32) -> usize {
     let (w, h) = img.dimensions();
     let x0 = ((f32::from(bounds.left()) * scale).floor().max(0.0) as u32).min(w);
@@ -213,6 +255,7 @@ fn content_contrast_pixels(img: &image::RgbaImage, bounds: Bounds<Pixels>, scale
     ink
 }
 
+#[cfg(windows)]
 fn send_move(any: AnyWindowHandle, position: Point<Pixels>, cx: &mut App) -> Result<(), String> {
     send(
         any,
@@ -226,6 +269,7 @@ fn send_move(any: AnyWindowHandle, position: Point<Pixels>, cx: &mut App) -> Res
     Ok(())
 }
 
+#[cfg(windows)]
 fn send_click(any: AnyWindowHandle, position: Point<Pixels>, button: MouseButton, cx: &mut App) -> Result<(), String> {
     let modifiers = Modifiers::default();
     send(
@@ -252,6 +296,7 @@ fn send_click(any: AnyWindowHandle, position: Point<Pixels>, button: MouseButton
     Ok(())
 }
 
+#[cfg(windows)]
 fn send_key(any: AnyWindowHandle, key: &'static str, cx: &mut App) -> Result<(), String> {
     let keystroke = Keystroke::parse(key).map_err(|e| format!("bad key {key:?}: {e}"))?;
     send(
@@ -266,6 +311,7 @@ fn send_key(any: AnyWindowHandle, key: &'static str, cx: &mut App) -> Result<(),
     Ok(())
 }
 
+#[cfg(windows)]
 fn save_png(dir: &Path, name: &str, img: &image::RgbaImage) -> Result<(), String> {
     if !dir.as_os_str().is_empty() {
         img.save(dir.join(name)).map_err(|e| e.to_string())?;
@@ -281,6 +327,7 @@ fn save_png(dir: &Path, name: &str, img: &image::RgbaImage) -> Result<(), String
 /// 3) click switch to `列对齐`,
 /// 4) resize alignment when viewport clamp shifts the main menu,
 /// 5) keyboard Left/Right and Left/Enter reopen.
+#[cfg(windows)]
 async fn submenu_present_check(
     root: WindowHandle<Shell>,
     handle: ActiveWindow,
@@ -493,6 +540,7 @@ async fn submenu_present_check(
     }
 }
 
+#[cfg(windows)]
 fn full_diff_pixels(a: &image::RgbaImage, b: &image::RgbaImage) -> usize {
     if a.dimensions() != b.dimensions() {
         return usize::MAX;
@@ -508,6 +556,7 @@ fn full_diff_pixels(a: &image::RgbaImage, b: &image::RgbaImage) -> usize {
         .count()
 }
 
+#[cfg(windows)]
 struct StartupFrame {
     idx: usize,
     ms: f64,
@@ -524,6 +573,7 @@ struct StartupFrame {
 /// starting immediately after `open_window`, mimicking `Window::on_request_frame`
 /// (next-frame callbacks -> draw if dirty -> present).
 /// Usage: `startup-present-check [out_dir] [count]`
+#[cfg(windows)]
 async fn startup_present_check(
     root: WindowHandle<Shell>,
     any: AnyWindowHandle,
@@ -663,6 +713,7 @@ async fn startup_present_check(
 /// frame goes through the real present path the platform loop takes (next
 /// frame callbacks, draw only when the window is dirty, present), so partial
 /// redraw, layers and retained subtrees are what is captured.
+#[cfg(windows)]
 async fn present_frames(any: AnyWindowHandle, arg: &str, cx: &mut AsyncApp) -> Result<String, String> {
     let mut parts = arg.split_whitespace();
     let dir = parts.next().ok_or("expected <dir> [count] [step_ms]")?;
@@ -688,4 +739,17 @@ async fn present_frames(any: AnyWindowHandle, arg: &str, cx: &mut AsyncApp) -> R
         img.save(Path::new(dir).join(format!("f{i:04}.png"))).map_err(|e| e.to_string())?;
     }
     Ok(format!("frames={count} drawn={drawn}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(not(windows))]
+    #[test]
+    fn d3d_present_steps_report_not_on_this_platform_off_windows() {
+        for cmd in ["submenu-present-check", "startup-present-check", "present-frames"] {
+            let err = super::unsupported_platform_step(cmd).unwrap().unwrap_err();
+            assert!(err.contains("not on this platform"), "{cmd}: {err}");
+        }
+        assert!(super::unsupported_platform_step("other-step").is_none());
+    }
 }
