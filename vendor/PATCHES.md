@@ -88,6 +88,11 @@
 - `src/direct_write.rs` `system_font_rendering_params` (marklore, moved from
   `directx_renderer.rs` `get_font_info` in 0.1.22): enhanced contrast is fixed
   at 2.2 for grayscale and ClearType text instead of the system's value.
+- `src/direct_write.rs` `force_emoji_presentation` (marklore): a cluster that
+  asks for emoji presentation (a character followed by U+FE0F or U+20E3, with
+  its modifiers and U+200D joins) is given to `Segoe UI Emoji`. DirectWrite
+  kept it in the first font that had all its characters, so keycaps drew a
+  monochrome frame apart from the digit, and U+00A9 + U+FE0F stayed a text glyph.
   `MARKLORE_DW_CONTRAST` (a number, or `system`) and `MARKLORE_DW_GAMMA`
   override it for comparisons.
 - `src/direct_write.rs` `layout_line` (marklore): cache `IDWriteTextFormat1`

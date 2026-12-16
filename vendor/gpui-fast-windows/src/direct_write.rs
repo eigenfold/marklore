@@ -1443,6 +1443,71 @@ fn layout_line_impl(
     Ok(layout)
 }
 
+/// Marklore: DirectWrite keeps a cluster in the first font that has all its
+/// characters, so a keycap (`1`, U+FE0F, U+20E3) or a text-style symbol asked
+/// for as emoji (`©`, U+FE0F) stays in the text font: monochrome, and a keycap
+/// frame placed apart from its digit. Browsers give such clusters to the colour
+/// emoji font, and so does this.
+fn force_emoji_presentation(
+    layout: &IDWriteTextLayout,
+    text: &str,
+    system_fonts: &IDWriteFontCollection1,
+) -> Result<()> {
+    for range in emoji_presentation_ranges(text) {
+        unsafe {
+            layout.SetFontCollection(system_fonts, range)?;
+            layout.SetFontFamilyName(w!("Segoe UI Emoji"), range)?;
+        }
+    }
+    Ok(())
+}
+
+/// The UTF-16 ranges of the clusters that ask for emoji presentation: a
+/// character followed by U+FE0F or U+20E3, with its skin tone and tag
+/// modifiers and any characters joined to it by U+200D.
+fn emoji_presentation_ranges(text: &str) -> SmallVec<[DWRITE_TEXT_RANGE; 4]> {
+    let mut ranges = SmallVec::new();
+    if !text.contains(['\u{FE0F}', '\u{20E3}']) {
+        return ranges;
+    }
+    let mut chars: SmallVec<[(u32, char); 64]> = SmallVec::new();
+    let mut end = 0u32;
+    for c in text.chars() {
+        chars.push((end, c));
+        end += c.len_utf16() as u32;
+    }
+    let mut i = 0;
+    while i < chars.len() {
+        let mut j = i + 1;
+        let mut emoji = false;
+        loop {
+            while let Some(&(_, c)) = chars.get(j) {
+                match c {
+                    '\u{FE0F}' | '\u{20E3}' => emoji = true,
+                    '\u{1F3FB}'..='\u{1F3FF}' | '\u{E0020}'..='\u{E007F}' => {}
+                    _ => break,
+                }
+                j += 1;
+            }
+            if j + 1 < chars.len() && chars[j].1 == '\u{200D}' {
+                j += 2;
+            } else {
+                break;
+            }
+        }
+        if emoji {
+            let start = chars[i].0;
+            let stop = chars.get(j).map_or(end, |&(at, _)| at);
+            ranges.push(DWRITE_TEXT_RANGE {
+                startPosition: start,
+                length: stop - start,
+            });
+        }
+        i = j;
+    }
+    ranges
+}
+
 fn layout_line_without_separators_impl(
     mut state: RendererState<'_>,
     components: &DirectWriteComponents,
@@ -1524,6 +1589,7 @@ fn layout_line_without_separators_impl(
 
             break_ligatures = !break_ligatures;
         }
+        force_emoji_presentation(&text_layout, text, &state.state().system_font_collection)?;
 
         let mut index_converter = StringIndexConverter::default();
         index_converter.reset(text);

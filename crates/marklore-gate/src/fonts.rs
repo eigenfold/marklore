@@ -736,7 +736,7 @@ mod tests {
     use std::sync::Arc;
 
     use gpui::{
-        Font, FontFallbacks, FontId, FontStyle, FontWeight, PlatformTextSystem, TextRun,
+        Font, FontFallbacks, FontId, FontStyle, FontWeight, PlatformTextSystem, ShapedGlyph, TextRun,
         TextSystem, WindowTextSystem, px,
     };
 
@@ -822,6 +822,109 @@ mod tests {
             serif_stack(|name| name == "SimSun", false, "Microsoft YaHei");
         assert_eq!(fallback_primary, "SimSun");
         assert_eq!(fallback_cjk, "SimSun");
+    }
+
+    /// #T457: a cluster that asks for emoji presentation (a keycap, a symbol
+    /// with U+FE0F) and the usual emoji and sequences shape as colour glyphs
+    /// under each of Marklore's fallback stacks, while plain digits and
+    /// letters stay in the text font. Fails with a table of every glyph.
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn emoji_clusters_shape_as_colour_glyphs_under_each_fallback_stack() {
+        let (pts, wts) = test_text_systems();
+        // (name, text, must be colour); the others are only reported.
+        let samples: [(&str, &str, bool); 18] = [
+            ("keycap1", "1\u{FE0F}\u{20E3}", true),
+            ("keycap#", "#\u{FE0F}\u{20E3}", true),
+            ("keycap-bare", "2\u{20E3}", false), // text presentation without U+FE0F; both glyphs come from Segoe UI Emoji
+            ("smile", "\u{1F600}", true),
+            ("person-zwj", "\u{1F468}\u{200D}\u{1F4BB}", true),
+            ("family", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}", true),
+            ("thumb-tone", "\u{1F44D}\u{1F3FD}", true),
+            ("heart-fe0f", "\u{2764}\u{FE0F}", true),
+            ("copyright-fe0f", "\u{00A9}\u{FE0F}", true),
+            ("tm-fe0f", "\u{2122}\u{FE0F}", true),
+            ("check-fe0f", "\u{2714}\u{FE0F}", true),
+            ("warning-fe0f", "\u{26A0}\u{FE0F}", true),
+            ("smiley-fe0f", "\u{263A}\u{FE0F}", true),
+            ("rainbow-flag", "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}", true),
+            ("heart-fire", "\u{2764}\u{FE0F}\u{200D}\u{1F525}", false), // Emoji 13.1; older Segoe UI Emoji draws a heart and a fire
+            ("flag-cn", "\u{1F1E8}\u{1F1F3}", false), // Windows draws country flags as two letters
+            ("flag-england", "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", true),
+            ("heart-bare", "\u{2764}", true),
+        ];
+        let mut text = String::from("x7");
+        let mut ranges = Vec::new();
+        for (name, sample, must) in samples {
+            text.push(' ');
+            ranges.push((name, text.len(), sample.len(), must));
+            text.push_str(sample);
+        }
+        let families = ["Segoe UI Emoji", "SimSun", "Microsoft YaHei", "Segoe UI", SERIF_LATIN];
+        let mut known = Vec::new();
+        for family in families {
+            let id = pts.font_id(&Font { family: family.into(), ..Default::default() });
+            known.push(format!("{family}={id:?}"));
+        }
+        let stacks: [(&str, &[&str]); 5] = [
+            ("Segoe UI", &[]),
+            ("Segoe UI", &["SimSun"]),
+            ("Segoe UI", &["Microsoft YaHei"]),
+            (SERIF_LATIN, &[SERIF_CJK]),
+            (SERIF_LATIN, &["SimSun", SERIF_CJK]),
+        ];
+        let mut table = Vec::new();
+        let mut bad = Vec::new();
+        for (primary, fallbacks) in stacks {
+            for weight in [FontWeight(400.0), FontWeight(700.0)] {
+                let font = Font {
+                    family: primary.into(),
+                    weight,
+                    fallbacks: (!fallbacks.is_empty())
+                        .then(|| FontFallbacks::from_fonts(fallbacks.iter().map(|f| f.to_string()).collect())),
+                    ..Default::default()
+                };
+                let shaped = wts.shape_line(
+                    text.clone().into(),
+                    px(16.0),
+                    &[TextRun { len: text.len(), font, ..Default::default() }],
+                    None,
+                );
+                let stack = format!("{primary} + {fallbacks:?} @{}", weight.0);
+                let glyphs_in = |start: usize, len: usize| -> Vec<(FontId, &ShapedGlyph)> {
+                    shaped
+                        .runs
+                        .iter()
+                        .flat_map(|run| run.glyphs.iter().map(move |g| (run.font_id, g)))
+                        .filter(|(_, g)| (start..start + len).contains(&g.index))
+                        .collect()
+                };
+                if glyphs_in(0, 2).iter().any(|(_, g)| g.is_emoji) {
+                    bad.push(format!("{stack} plain x7 is emoji"));
+                }
+                let mut parts = Vec::new();
+                for &(name, start, len, must) in &ranges {
+                    let glyphs = glyphs_in(start, len);
+                    let ok = !glyphs.is_empty() && glyphs.iter().all(|(_, g)| g.is_emoji);
+                    if must && !ok {
+                        bad.push(format!("{stack} {name}"));
+                    }
+                    let list: Vec<_> = glyphs
+                        .iter()
+                        .map(|(font, g)| format!("{}:{}@{}{}", font.0, g.id.0, g.index - start, if g.is_emoji { "e" } else { "-" }))
+                        .collect();
+                    parts.push(format!("{name}{}={}", if ok { "" } else { "!" }, list.join(",")));
+                }
+                table.push(format!("ERROR emoji {stack}: {}", parts.join(" ")));
+            }
+        }
+        if !bad.is_empty() {
+            println!("ERROR emoji fonts: {}", known.join(", "));
+            for line in &table {
+                println!("{line}");
+            }
+        }
+        assert!(bad.is_empty(), "not colour glyphs: {bad:?}");
     }
 
     #[test]
