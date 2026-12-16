@@ -288,6 +288,12 @@
   `enriched_fontdb` directly instead of keeping a duplicate global
   `SYSTEM_FONT_DB` clone, and exposes SVG intrinsic size and file-image-stripped
   parsing.
+- `src/platform.rs`, `src/text_system.rs`, `src/window.rs`, `src/fast/glyphs.rs`,
+  `src/fast/text.rs` (`rasterize_glyph_with_bounds`, marklore): one platform call
+  gives a glyph's bounds and its bitmap, which DirectWrite overrides to analyse
+  the glyph run once. The default hands back the bitmap only when it is as large
+  as the bounds: CoreText draws a glyph with a subpixel offset one pixel wider,
+  and using the bounds as its size would shear it.
 
 ## Dropped in the 0.1.22 rebase
 
