@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use marklore_core::Document;
-use marklore_core::excluded::{excluded_key, is_absolute_path, strip_verbatim_prefix};
+use marklore_core::excluded::{excluded_key, is_absolute_path};
+use marklore_core::paths::strip_verbatim_prefix;
 use serde_json::Value;
 
 const SESSION_HEADER: &str = "marklore-gate session 1";

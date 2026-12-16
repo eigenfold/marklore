@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use marklore_ai::store::{is_lapsed, now};
-use marklore_core::excluded::{excluded_key, normalize_excluded, strip_verbatim_prefix};
+use marklore_core::excluded::{excluded_key, normalize_excluded};
+use marklore_core::paths::strip_verbatim_prefix;
 use marklore_core::font_catalog::{FONT_FILES, FontFileSpec};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

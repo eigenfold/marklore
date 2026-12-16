@@ -283,8 +283,8 @@ fn relative_as_spelled(root: &Path, path: &Path) -> Result<PathBuf, String> {
     if let Ok(rel) = path.strip_prefix(root) {
         return Ok(rel.to_path_buf());
     }
-    let root_str = crate::excluded::strip_verbatim_prefix(&root.to_string_lossy());
-    let path_str = crate::excluded::strip_verbatim_prefix(&path.to_string_lossy());
+    let root_str = crate::paths::strip_verbatim_prefix(&root.to_string_lossy());
+    let path_str = crate::paths::strip_verbatim_prefix(&path.to_string_lossy());
     let root_plain = PathBuf::from(&root_str);
     let path_plain = PathBuf::from(&path_str);
     if let Ok(rel) = path_plain.strip_prefix(&root_plain) {
@@ -1853,7 +1853,7 @@ mod tests {
         use std::os::windows::ffi::OsStrExt;
 
         let dir = std::env::temp_dir().join(format!("marklore-lib-long-path-{}", std::process::id()));
-        let dir = PathBuf::from(crate::excluded::strip_verbatim_prefix(&dir.to_string_lossy()));
+        let dir = PathBuf::from(crate::paths::strip_verbatim_prefix(&dir.to_string_lossy()));
         let _ = fs::remove_dir_all(&dir);
         let part = "n".repeat(100);
         let folder = dir.join(&part).join(&part).join(&part);

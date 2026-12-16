@@ -1354,7 +1354,7 @@ impl Shell {
                     next.search_exclude
                         .retain(|p| marklore_core::excluded::excluded_key(p) != target_key);
                 } else if !marklore_core::excluded::is_excluded_path(&next.search_exclude, &target.path) {
-                    let clean = marklore_core::excluded::strip_verbatim_prefix(&target.path.to_string_lossy());
+                    let clean = marklore_core::paths::strip_verbatim_prefix(&target.path.to_string_lossy());
                     next.search_exclude.push(clean);
                     next.search_exclude = marklore_core::excluded::normalize_excluded(&next.search_exclude);
                 }

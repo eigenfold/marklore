@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use marklore_core::excluded::{is_absolute_path, strip_verbatim_prefix};
+use marklore_core::excluded::is_absolute_path;
+
+use marklore_core::paths::strip_verbatim_prefix;
 use serde_json::Value;
 
 const TARGET_KEY: &str = "marklore.startFolds";

@@ -12,7 +12,8 @@ use std::{
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use marklore_core::{
-    excluded::{is_absolute_path, strip_verbatim_prefix},
+    excluded::is_absolute_path,
+    paths::strip_verbatim_prefix,
     treeops::{is_under, moved_path_of},
 };
 use serde_json::{Value, json};

@@ -282,7 +282,7 @@ fn has_uninstaller(exe_dir: &Path) -> bool {
 }
 
 fn norm_win_path(path: &Path) -> String {
-    let plain = marklore_core::excluded::strip_verbatim_prefix(&path.to_string_lossy());
+    let plain = marklore_core::paths::strip_verbatim_prefix(&path.to_string_lossy());
     let replaced = plain.replace('/', "\\");
     let trimmed = replaced.trim_end_matches('\\');
     if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
@@ -429,7 +429,7 @@ pub(crate) enum RetryChoice {
 
 impl StartupBlock {
     pub(crate) fn dialog_text(&self) -> (String, bool) {
-        let plain = |p: &Path| marklore_core::excluded::strip_verbatim_prefix(&p.to_string_lossy());
+        let plain = |p: &Path| marklore_core::paths::strip_verbatim_prefix(&p.to_string_lossy());
         match self {
             Self::ElectronBackupExists { marklore, electron } => (
                 tf!(
@@ -775,7 +775,7 @@ impl DataPaths {
 
     fn info(&self) -> DataDirInfo {
         DataDirInfo {
-            path: marklore_core::excluded::strip_verbatim_prefix(&self.active.to_string_lossy()),
+            path: marklore_core::paths::strip_verbatim_prefix(&self.active.to_string_lossy()),
             source: self.source,
             foreign_appdata_notice: self.foreign_appdata.then_some(FOREIGN_APPDATA_NOTICE),
         }

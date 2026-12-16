@@ -638,7 +638,7 @@ fn entry_of(entries: &[IndexEntry], name: &str, exact_only: bool) -> Option<usiz
 
 #[cfg(any(windows, test))]
 fn windows_path_key_with_cs(raw: &str, is_dir_cs: impl Fn(&str) -> bool) -> String {
-    let stripped = crate::excluded::strip_verbatim_prefix(raw);
+    let stripped = crate::paths::strip_verbatim_prefix(raw);
     let mut s = stripped.replace('/', "\\");
     while s.len() > 3 && s.ends_with('\\') {
         s.pop();
@@ -784,7 +784,7 @@ fn normalized_path_key(path: &Path) -> String {
     }
     #[cfg(not(windows))]
     {
-        let mut s = crate::excluded::strip_verbatim_prefix(&path.to_string_lossy());
+        let mut s = crate::paths::strip_verbatim_prefix(&path.to_string_lossy());
         while s.len() > 1 && s.ends_with('/') {
             s.pop();
         }

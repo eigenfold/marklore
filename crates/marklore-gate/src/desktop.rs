@@ -202,7 +202,7 @@ pub enum SingleInstance {
 
 pub fn pipe_name_for_data_dir(data_dir: &Path) -> String {
     let canon = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
-    let plain = marklore_core::excluded::strip_verbatim_prefix(&canon.to_string_lossy());
+    let plain = marklore_core::paths::strip_verbatim_prefix(&canon.to_string_lossy());
     let mut normalized = plain.replace('\\', "/");
     while normalized.ends_with('/') && normalized.len() > 1 {
         if normalized.len() == 3 && normalized.as_bytes()[1] == b':' {

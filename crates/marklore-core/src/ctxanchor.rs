@@ -1052,7 +1052,7 @@ pub fn js_encode_uri_component(input: &str) -> String {
 
 /// Formats `[label](file:///...#id)` exactly as `src/link-here.js::fileUrl` + `copy`.
 pub fn format_file_anchor_link(path: &Path, target: &AnchorTarget) -> String {
-    let clean = crate::excluded::strip_verbatim_prefix(&path.to_string_lossy());
+    let clean = crate::paths::strip_verbatim_prefix(&path.to_string_lossy());
     let normalized = clean.replace('\\', "/");
     let stripped = normalized.trim_start_matches('/');
     let raw_url = format!("file:///{stripped}");
@@ -1144,7 +1144,7 @@ fn encode_url_fragment(raw: &str) -> String {
 /// `[label](file:///...)` note link relative to `current_path` (`#anchor`
 /// within the same note). Leaves all other text untouched (`None`).
 pub fn pasted_link(text: &str, current_path: &Path) -> Option<String> {
-    let current = crate::excluded::strip_verbatim_prefix(&current_path.to_string_lossy());
+    let current = crate::paths::strip_verbatim_prefix(&current_path.to_string_lossy());
     if current.is_empty() {
         return None;
     }

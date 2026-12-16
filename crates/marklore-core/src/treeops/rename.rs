@@ -803,7 +803,16 @@ where
         let meta = case_meta_path(&candidate);
         match File::create_new(&meta) {
             Ok(mut f) => {
-                if !try_lock_exclusive(&f)
+                // A recovery scan (another thread or process) may hold the new,
+                // still empty journal for a moment while it reads it and finds
+                // nothing; wait for it rather than fail the rename.
+                let locked = (0..200).any(|attempt| {
+                    if attempt > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    try_lock_exclusive(&f)
+                });
+                if !locked
                     || f.write_all(format!("{CASE_JOURNAL_HEADER}\n{from_name}\n{to_name}\n").as_bytes()).is_err()
                     || f.sync_all().is_err()
                 {

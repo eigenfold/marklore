@@ -7,7 +7,7 @@ use std::path::Path;
 pub const MAX_EXCLUDED: usize = 200;
 pub const MAX_EXCLUDED_LEN: usize = 1024;
 
-pub use crate::paths::{strip_verbatim_path, strip_verbatim_prefix};
+use crate::paths::strip_verbatim_prefix;
 
 /// A drive (`C:\`), a network share (`\\server`), or a POSIX root (`/Users`).
 pub fn is_absolute_path(p: &str) -> bool {

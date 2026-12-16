@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use marklore_core::ctxanchor::DEFAULT_PROPERTY_TEMPLATE;
-use marklore_core::excluded::{excluded_key, normalize_excluded, strip_verbatim_prefix};
+use marklore_core::excluded::{excluded_key, normalize_excluded};
+use marklore_core::paths::strip_verbatim_prefix;
 use marklore_core::properties::json_quote;
 use serde_json::{Map, Value};
 

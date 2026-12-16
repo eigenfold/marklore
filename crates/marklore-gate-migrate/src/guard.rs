@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use marklore_ai::store::{SESSION_STALE, now};
 use marklore_core::excluded::excluded_key;
 #[cfg(windows)]
-use marklore_core::excluded::strip_verbatim_prefix;
+use marklore_core::paths::strip_verbatim_prefix;
 
 /// Refuses to run when source/destination are invalid, overlap, or appear in
 /// use by an Electron Marklore or native gate process (or active AI MCP server).

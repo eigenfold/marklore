@@ -1195,7 +1195,7 @@ impl LibraryRoots {
         let plain_moves = plain_moves(moves);
         let mut changed = false;
         for (path, _) in &mut self.0 {
-            let plain_p = marklore_core::excluded::strip_verbatim_prefix(&path.to_string_lossy());
+            let plain_p = marklore_core::paths::strip_verbatim_prefix(&path.to_string_lossy());
             let moved = marklore_core::treeops::moved_path_of(&plain_p, &plain_moves);
             if moved != plain_p {
                 let next = PathBuf::from(&moved);
@@ -1212,8 +1212,8 @@ fn plain_moves(moves: &[(PathBuf, PathBuf)]) -> Vec<(String, String)> {
         .iter()
         .map(|(from, to)| {
             (
-                marklore_core::excluded::strip_verbatim_prefix(&from.to_string_lossy()),
-                marklore_core::excluded::strip_verbatim_prefix(&to.to_string_lossy()),
+                marklore_core::paths::strip_verbatim_prefix(&from.to_string_lossy()),
+                marklore_core::paths::strip_verbatim_prefix(&to.to_string_lossy()),
             )
         })
         .collect()
@@ -1226,7 +1226,7 @@ fn follow_excluded_list(list: &mut Vec<String>, moves: &[(String, String)]) -> b
     let next: Vec<String> = list
         .iter()
         .map(|p| {
-            let plain = marklore_core::excluded::strip_verbatim_prefix(p);
+            let plain = marklore_core::paths::strip_verbatim_prefix(p);
             marklore_core::treeops::moved_path_of(&plain, moves)
         })
         .collect();
