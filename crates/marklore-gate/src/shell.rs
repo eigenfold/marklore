@@ -1567,7 +1567,7 @@ impl Shell {
 
         if theme_changed {
             crate::theme::set(next.theme);
-            crate::theme::apply_window_theme(next.theme);
+            crate::theme::apply_window_theme(next.theme, cx);
         }
         if prev.language != next.language { self.apply_language(next.language, window, cx); }
         crate::rawdraw::invalidate_color_caches();

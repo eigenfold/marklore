@@ -24,6 +24,43 @@ pub(crate) fn cached_ui_font() -> Option<Font> {
         .map(|(_, f)| f.clone())
 }
 
+pub(crate) fn ui_font_candidates(
+    is_macos: bool,
+    custom: Option<&str>,
+    s: &crate::settings::Settings,
+    noto_sans_ready: bool,
+) -> Vec<String> {
+    let mut stack: Vec<String> = match custom {
+        Some(list) => list.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_owned).collect(),
+        None if is_macos => {
+            let mut v = Vec::new();
+            if s.ui_font == crate::settings::UiFont::System && !s.ui_family.is_empty() {
+                v.push(s.ui_family.clone());
+            }
+            v.push(UI_MACOS_STACK[0].to_string());
+            if noto_sans_ready {
+                v.push(FAMILY_SANS_SC.to_string());
+            }
+            v.extend(UI_MACOS_STACK[1..].iter().copied().map(str::to_owned));
+            v
+        }
+        None => {
+            let mut v = Vec::new();
+            if s.ui_font == crate::settings::UiFont::System && !s.ui_family.is_empty() {
+                v.push(s.ui_family.clone());
+            }
+            v.push(UI_WINDOWS_LATIN.to_string());
+            if noto_sans_ready {
+                v.push(FAMILY_SANS_SC.to_string());
+            }
+            v.extend(UI_WINDOWS_FALLBACKS.iter().copied().map(str::to_owned));
+            v
+        }
+    };
+    stack.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    stack
+}
+
 /// UI font stack (`DESIGN.md` §4): `"Segoe UI"` + `"Microsoft YaHei"` on Windows,
 /// `"PingFang SC"` on macOS, plus downloaded `Noto Sans SC` or custom family.
 pub(crate) fn ui_font(cx: &App) -> Font {
@@ -36,30 +73,12 @@ pub(crate) fn ui_font(cx: &App) -> Font {
 
     let s = crate::settings::current();
     let custom = std::env::var("MARKLORE_UI_FONT").ok();
-    let mut stack: Vec<String> = match &custom {
-        Some(list) => list.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_owned).collect(),
-        None if cfg!(target_os = "macos") => {
-            let mut v = Vec::new();
-            if s.ui_font == crate::settings::UiFont::System && !s.ui_family.is_empty() {
-                v.push(s.ui_family.clone());
-            }
-            v.extend(UI_MACOS_STACK.iter().copied().map(str::to_owned));
-            v
-        }
-        None => {
-            let mut v = Vec::new();
-            if s.ui_font == crate::settings::UiFont::System && !s.ui_family.is_empty() {
-                v.push(s.ui_family.clone());
-            }
-            v.push(UI_WINDOWS_LATIN.to_string());
-            if crate::fonts::is_ready("noto-sans-sc") {
-                v.push(FAMILY_SANS_SC.to_string());
-            }
-            v.extend(UI_WINDOWS_FALLBACKS.iter().copied().map(str::to_owned));
-            v
-        }
-    };
-    stack.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let stack = ui_font_candidates(
+        cfg!(target_os = "macos"),
+        custom.as_deref(),
+        &s,
+        crate::fonts::is_ready("noto-sans-sc"),
+    );
 
     let installed = cx.text_system().all_font_names();
     let mut available = stack
@@ -733,6 +752,9 @@ pub(crate) mod winchrome {
     pub const GROUP_PL: f32 = space::S1;
     pub const GROUP_BORDER: f32 = 1.0;
     pub const TOP_RESIZE_FRAME_PX: f32 = 8.0;
+    pub const MACOS_TRAFFIC_LIGHT_X: f32 = 14.0;
+    pub const MACOS_TRAFFIC_LIGHT_Y: f32 = 13.0;
+    pub const MACOS_TRAFFIC_LIGHT_INSET: f32 = 76.0;
 }
 
 pub(super) mod outline {
@@ -1009,6 +1031,18 @@ mod tests {
         assert_eq!(motion::effective_ms(motion::BASE_MS, false), 140);
         assert_eq!(motion::effective_ms(motion::BASE_MS, true), 0);
         assert_eq!(motion::effective_duration(motion::SLOW_MS, true), Duration::ZERO);
+    }
+
+    #[test]
+    fn ui_font_candidates_prefer_pingfang_on_macos() {
+        let def = crate::settings::Settings::default();
+        let mac = ui_font_candidates(true, None, &def, true);
+        assert_eq!(mac, vec!["PingFang SC", FAMILY_SANS_SC, ".SystemUIFont"]);
+        let mac_no_pack = ui_font_candidates(true, None, &def, false);
+        assert_eq!(mac_no_pack, vec!["PingFang SC", ".SystemUIFont"]);
+        let win = ui_font_candidates(false, None, &def, true);
+        assert_eq!(win[0], UI_WINDOWS_LATIN);
+        assert_eq!(win[1], FAMILY_SANS_SC);
     }
 
     #[test]

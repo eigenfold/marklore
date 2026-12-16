@@ -1324,7 +1324,7 @@ impl Render for TabStripView {
         };
         let viewport = f32::from(window.viewport_size().width);
         let strip_id = cx.entity_id();
-        let own = crate::winchrome::own_window_controls();
+        let drag_titlebar = crate::winchrome::transparent_titlebar();
         let sh_new = shell_ent.clone();
         let sh_nav = cx.entity();
         let sh_prev = cx.entity();
@@ -1632,8 +1632,17 @@ impl Render for TabStripView {
                         .flex_1()
                         .min_w(px(css::SPACER_MIN))
                         .h_full()
-                        .when(own && !fullscreen, |d| {
-                            d.window_control_area(gpui::WindowControlArea::Drag)
+                        .when(drag_titlebar && !fullscreen, |d| {
+                            let d = d.window_control_area(gpui::WindowControlArea::Drag);
+                            if cfg!(target_os = "macos") {
+                                d.on_mouse_down(MouseButton::Left, |ev, window, _| {
+                                    if ev.click_count == 2 {
+                                        window.titlebar_double_click();
+                                    }
+                                })
+                            } else {
+                                d
+                            }
                         })
                         .child(crate::winchrome::track_bounds(slot_strip, |b, bounds| {
                             b.drag_space = Some(bounds);
@@ -1679,6 +1688,7 @@ fn temporary_button(viewport: f32, cx: &Context<Shell>) -> AnyElement {
 pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrome: crate::theme::ChromeColors, cx: &mut Context<Shell>) -> AnyElement {
     shell.win_chrome.reset_frame();
     let own = crate::winchrome::own_window_controls();
+    let fullscreen = shell.is_fullscreen_ui(window);
     let slot = shell.win_chrome.bounds.clone();
     let strip_el = shell
         .tab_ext
@@ -1776,7 +1786,7 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
         )
     });
     div().id("app-topbar").relative().h(px(css::BAR_HEIGHT)).flex_none().w_full().flex().items_center().gap(px(css::bar_gap(viewport)))
-        .pl(px(css::bar_padding(viewport)))
+        .pl(px(css::bar_padding(viewport) + crate::winchrome::topbar_left_inset(fullscreen)))
         .pr(px(if own { 0.0 } else { css::bar_padding(viewport) }))
         .font(ui_font(cx)).bg(chrome.panel).border_b_1().border_color(chrome.line)
         .children(history_el)

@@ -1754,15 +1754,15 @@ pub fn resolve_export_code_stack(
 ) -> Option<String> {
     match code_font {
         "maple" if has_maple => Some(
-            r#""Marklore Maple Mono","JetBrains Mono Variable","Cascadia Mono",Consolas,monospace"#
+            r#""Marklore Maple Mono","JetBrains Mono Variable","Cascadia Mono",Consolas,Menlo,"Microsoft YaHei","PingFang SC",monospace"#
                 .to_string(),
         ),
         "maple" => Some(
-            r#""Maple Mono CN","JetBrains Mono Variable","Cascadia Mono",Consolas,monospace"#
+            r#""Maple Mono CN","JetBrains Mono Variable","Cascadia Mono",Consolas,Menlo,"Microsoft YaHei","PingFang SC",monospace"#
                 .to_string(),
         ),
         "system" if !code_family.is_empty() => {
-            Some(format!("\"{code_family}\",\"JetBrains Mono Variable\",Consolas,monospace"))
+            Some(format!("\"{code_family}\",\"JetBrains Mono Variable\",Consolas,Menlo,\"Microsoft YaHei\",\"PingFang SC\",monospace"))
         }
         _ => None,
     }
@@ -1837,5 +1837,20 @@ pub fn math_scale_css(typeface: &str, scales: Option<(f32, f32)>) -> String {
         }
         None if is_serif => String::new(),
         None => "\n:root{--math-inline-scale:1.05;--math-display-scale:1.12}".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_export_code_stack;
+
+    #[test]
+    fn export_code_stack_includes_macos_fallbacks() {
+        let maple = resolve_export_code_stack("maple", "", true).unwrap();
+        assert!(maple.contains("Menlo"));
+        assert!(maple.contains("\"PingFang SC\""));
+        let sys = resolve_export_code_stack("system", "Menlo", false).unwrap();
+        assert!(sys.starts_with("\"Menlo\""));
+        assert!(sys.contains("\"PingFang SC\""));
     }
 }

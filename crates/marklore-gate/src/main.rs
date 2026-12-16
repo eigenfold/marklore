@@ -966,7 +966,6 @@ fn main() {
     let zoom_pct = initial_settings.zoom;
     let initial_theme = initial_settings.theme;
     theme::set(initial_theme);
-    theme::apply_window_theme(initial_theme);
     let initial_lang = initial_settings.language.resolve_startup();
     marklore_core::i18n::set_lang(initial_lang);
     let shown_target = args.paths.first().map(|p| p.display().to_string()).unwrap_or_else(|| "(start page)".into());
@@ -1067,6 +1066,7 @@ fn main() {
         })
         .detach();
         cx.set_text_rendering_mode(initial_settings.text_rendering.to_gpui_mode());
+        theme::apply_window_theme(initial_theme, cx);
         let font_errors = formula::load_katex_fonts(cx);
         log(&format!("KaTeX fonts: {}", if font_errors.is_empty() { "all loaded".into() } else { font_errors.join("; ") }));
         startup::mark("KaTeX fonts loaded");
@@ -1126,8 +1126,8 @@ fn main() {
                 window_min_size: window_min_size(),
                 titlebar: Some(TitlebarOptions {
                     title: Some(title.into()),
-                    appears_transparent: winchrome::own_window_controls(),
-                    ..Default::default()
+                    appears_transparent: winchrome::transparent_titlebar(),
+                    traffic_light_position: winchrome::traffic_light_position(),
                 }),
                 show: (!hidden && !defer_show) || visible_noactivate,
                 focus: !hidden && !defer_show,
@@ -1443,8 +1443,8 @@ pub(crate) fn open_or_activate_shell_window(
             window_min_size: window_min_size(),
             titlebar: Some(TitlebarOptions {
                 title: Some(title.into()),
-                appears_transparent: winchrome::own_window_controls(),
-                ..Default::default()
+                appears_transparent: winchrome::transparent_titlebar(),
+                traffic_light_position: winchrome::traffic_light_position(),
             }),
             show: true,
             focus: true,

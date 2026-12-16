@@ -1221,18 +1221,22 @@ mod tests {
             tray_available: true,
             ..AssociationStatus::default()
         };
-        for (query, key) in [
-            ("关联", "register-markdown"),
-            ("diff", "other-formats"),
-            ("marklore-portable.exe", "register-markdown"),
-            ("未注册", "register-markdown"),
-            ("已关闭", "other-formats"),
-            ("关闭窗口后留在托盘", "close-to-tray"),
-            ("启动项指向其他版本", "start-at-login"),
-            ("数据位于程序旁", "portable-mode"),
-            ("完全退出", "tray"),
+        for (query, key, win_only) in [
+            ("关联", "register-markdown", true),
+            ("diff", "other-formats", false),
+            ("marklore-portable.exe", "register-markdown", true),
+            ("未注册", "register-markdown", true),
+            ("已关闭", "other-formats", false),
+            ("关闭窗口后留在托盘", "close-to-tray", true),
+            ("启动项指向其他版本", "start-at-login", true),
+            ("数据位于程序旁", "portable-mode", true),
+            ("完全退出", "tray", true),
         ] {
             let hits = search_rows(query, &s, &assoc);
+            if cfg!(target_os = "macos") && win_only {
+                assert!(hits.is_empty(), "{query}");
+                continue;
+            }
             assert_eq!(hits.len(), 1, "{query}");
             assert_eq!(hits[0].page, PageId::System);
             assert_eq!(hits[0].rows.len(), 1, "{query}");
@@ -1244,9 +1248,14 @@ mod tests {
         assert!(note.ends_with(&assoc.executable));
         assoc.registered = true;
         assert!(info_note("register-markdown", &s, &assoc).contains("注册指向其他版本"));
-        let mgmt_hits = search_rows("Windows 启动管理", &s, &assoc);
-        assert_eq!(mgmt_hits.len(), 1);
-        assert_eq!(mgmt_hits[0].rows[0].key, "startup-management");
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mgmt_hits = search_rows("Windows 启动管理", &s, &assoc);
+            assert_eq!(mgmt_hits.len(), 1);
+            assert_eq!(mgmt_hits[0].rows[0].key, "startup-management");
+        }
+        #[cfg(target_os = "macos")]
+        assert!(search_rows("Windows 启动管理", &s, &assoc).is_empty());
         assert!(info_note("startup-management", &s, &assoc).contains("更新路径"));
         assoc.startup = LoginStatus::Unavailable;
         assert_eq!(info_note("startup-management", &s, &assoc), "仅 Windows 支持启动应用设置");
@@ -1585,6 +1594,7 @@ mod tests {
         assert!(has_hit("布局与侧栏", PageId::Appearance, "library-placement"));
         assert!(has_hit("布局与侧栏", PageId::Appearance, "outline-placement"));
         assert!(has_hit("导航范围", PageId::Navigation, "navigation-scope"));
+        #[cfg(not(target_os = "macos"))]
         assert!(has_hit("后台与系统", PageId::System, "tray"));
         assert!(has_hit("文字抗锯齿", PageId::Appearance, "text-rendering"));
         assert!(has_hit("字体下载", PageId::Reading, "font-packs"));
@@ -1641,11 +1651,42 @@ mod tests {
         assert!(has_hit("Source\" button in top bar", PageId::Editing, "show-source-button"));
         assert!(has_hit("顶栏显示", PageId::Editing, "show-source-button"));
         assert!(has_hit("breadcrumb", PageId::Navigation, "show-breadcrumb"));
+        #[cfg(not(target_os = "macos"))]
         assert!(has_hit("restarts when toggled", PageId::System, "portable-mode"));
         // Chinese queries match the same rows
         assert!(has_hit("正文字体", PageId::Reading, "typeface"));
         assert!(has_hit("平滑滚动", PageId::Reading, "smooth-scroll"));
+        #[cfg(not(target_os = "macos"))]
         assert!(has_hit("数据位于程序旁", PageId::System, "portable-mode"));
+    }
+
+    #[test]
+    fn macos_hides_windows_only_settings_rows() {
+        let win_only = [
+            "close-to-tray",
+            "start-at-login",
+            "startup-management",
+            "tray",
+            "register-markdown",
+            "portable-mode",
+        ];
+        let s = Settings::default();
+        let assoc = AssociationStatus::default();
+        for key in win_only {
+            let row = ROWS.iter().find(|r| r.key == key).expect(key);
+            assert_eq!(row.implemented, !cfg!(target_os = "macos"), "row={key}");
+            if cfg!(target_os = "macos") {
+                assert!(
+                    !search_rows(row.name, &s, &assoc)
+                        .iter()
+                        .any(|g| g.rows.iter().any(|r| r.key == key)),
+                    "hidden row {key} leaked into search results"
+                );
+            }
+        }
+        for kept in ["startup-tabs", "other-formats", "data-dir", "showcase-library"] {
+            assert!(ROWS.iter().find(|r| r.key == kept).expect(kept).implemented);
+        }
     }
 
     #[test]
