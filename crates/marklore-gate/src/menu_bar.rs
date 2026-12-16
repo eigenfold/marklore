@@ -142,8 +142,20 @@ pub(crate) fn install(cx: &mut App) {
     let _ = cx;
 }
 
+/// Registers a menu action that needs the shell window. GPUI runs global
+/// listeners while the window that received the action is being updated, and
+/// that window cannot be found or updated until the dispatch ends. Without the
+/// `defer`, Quit would skip the save question and About would open a second
+/// window.
+fn on_menu_action<A: gpui::Action>(cx: &mut App, run: impl Fn(&mut App) + Clone + 'static) {
+    cx.on_action(move |_: &A, cx| {
+        let run = run.clone();
+        cx.defer(move |cx| run(cx));
+    });
+}
+
 pub(crate) fn register_global_actions(cx: &mut App) {
-    cx.on_action(|_: &QuitApp, cx| {
+    on_menu_action::<QuitApp>(cx, |cx| {
         if let Some(handle) = crate::active_shell_window(cx) {
             let _ = handle.update(cx, |shell, window, cx| {
                 shell.quit_from_tray(window, cx);
@@ -152,7 +164,7 @@ pub(crate) fn register_global_actions(cx: &mut App) {
             cx.quit();
         }
     });
-    cx.on_action(|_: &AboutApp, cx| {
+    on_menu_action::<AboutApp>(cx, |cx| {
         crate::open_or_activate_shell_window(
             Vec::new(),
             Some(Box::new(|shell, window, cx| {
@@ -161,7 +173,7 @@ pub(crate) fn register_global_actions(cx: &mut App) {
             cx,
         );
     });
-    cx.on_action(|_: &OpenShowcase, cx| {
+    on_menu_action::<OpenShowcase>(cx, |cx| {
         crate::open_or_activate_shell_window(
             Vec::new(),
             Some(Box::new(|shell, window, cx| {
@@ -175,7 +187,7 @@ pub(crate) fn register_global_actions(cx: &mut App) {
     cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
 
     if cfg!(target_os = "macos") {
-        cx.on_action(|_: &OpenSettings, cx| {
+        on_menu_action::<OpenSettings>(cx, |cx| {
             crate::open_or_activate_shell_window(
                 Vec::new(),
                 Some(Box::new(|shell, window, cx| {
@@ -184,7 +196,7 @@ pub(crate) fn register_global_actions(cx: &mut App) {
                 cx,
             );
         });
-        cx.on_action(|_: &NewNote, cx| {
+        on_menu_action::<NewNote>(cx, |cx| {
             crate::open_or_activate_shell_window(
                 Vec::new(),
                 Some(Box::new(|shell, window, cx| {
@@ -193,7 +205,7 @@ pub(crate) fn register_global_actions(cx: &mut App) {
                 cx,
             );
         });
-        cx.on_action(|_: &OpenFile, cx| {
+        on_menu_action::<OpenFile>(cx, |cx| {
             crate::open_or_activate_shell_window(
                 Vec::new(),
                 Some(Box::new(|shell, window, cx| {
@@ -202,7 +214,7 @@ pub(crate) fn register_global_actions(cx: &mut App) {
                 cx,
             );
         });
-        cx.on_action(|_: &OpenFolder, cx| {
+        on_menu_action::<OpenFolder>(cx, |cx| {
             crate::open_or_activate_shell_window(
                 Vec::new(),
                 Some(Box::new(|shell, window, cx| {
@@ -219,6 +231,24 @@ mod tests {
     use super::*;
     use gpui::{MenuItem, OsAction, SystemMenuType};
     use marklore_core::i18n::{Lang, set_lang};
+
+    #[test]
+    fn menu_actions_can_update_the_window_that_dispatched_them() {
+        use std::{cell::Cell, rc::Rc};
+
+        let mut cx = gpui::TestAppContext::single();
+        let vcx = cx.add_empty_window();
+        let updated = Rc::new(Cell::new(None));
+        let seen = updated.clone();
+        vcx.update(move |window, cx| {
+            let handle = window.window_handle();
+            on_menu_action::<QuitApp>(cx, move |cx| {
+                seen.set(Some(handle.update(cx, |_, _, _| ()).is_ok()));
+            });
+        });
+        vcx.dispatch_action(QuitApp);
+        assert_eq!(updated.get(), Some(true));
+    }
 
     #[test]
     fn menu_bar_contains_six_menus_os_actions_and_translations() {
