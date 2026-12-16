@@ -13,7 +13,9 @@ fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOT_REAL="$(cd "$ROOT" && pwd -P)"
 cd "$ROOT"
-unset CARGO_TARGET_DIR
+# gpui-fast-apple compiles its Metal shaders with their full path in the library, which no remap flag
+# reaches, so build outside the checkout and the home folder.
+export CARGO_TARGET_DIR=/private/tmp/marklore-mac-target
 export MACOSX_DEPLOYMENT_TARGET=13.0
 
 CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
@@ -53,7 +55,7 @@ export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }${REMAP_FLAGS[*]}"
 
 cargo build --locked --profile dist --target aarch64-apple-darwin -p marklore-gate ${1+"$@"}
 
-BIN="$ROOT/target/aarch64-apple-darwin/dist/marklore-gate"
+BIN="$CARGO_TARGET_DIR/aarch64-apple-darwin/dist/marklore-gate"
 [[ -f "$BIN" ]] || { echo "package-mac: missing $BIN" >&2; exit 1; }
 
 SIZE_BYTES="$(stat -f %z "$BIN")"
