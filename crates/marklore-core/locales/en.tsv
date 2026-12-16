@@ -1337,3 +1337,39 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 ；	; 
 ；{} 项内容无法完整嵌入：{}	; {} item(s) could not be fully embedded: {}
 无法在此处粘贴表格。	The table cannot be pasted here.
+关于 Marklore	About Marklore
+设置…	Settings…
+服务	Services
+隐藏 Marklore	Hide Marklore
+隐藏其他	Hide Others
+全部显示	Show All
+文件	File
+新建标签页	New Tab
+打开文件…	Open File…
+打开文件夹…	Open Folder…
+另存为…	Save As…
+关闭标签页	Close Tab
+粘贴为纯文本	Paste as Plain Text
+查找…	Find…
+查找与替换…	Find and Replace…
+查找下一个	Find Next
+查找上一个	Find Previous
+在笔记库中搜索…	Search Library…
+视图	View
+阅读模式	Read Mode
+编辑模式	Edit Mode
+源码模式	Source Mode
+放大	Zoom In
+缩小	Zoom Out
+重置缩放	Reset Zoom
+折叠一层	Fold Level
+展开一层	Unfold Level
+后退	Back
+前进	Forward
+切换全屏	Toggle Full Screen
+窗口	Window
+缩放	Zoom
+下一个标签页	Next Tab
+上一个标签页	Previous Tab
+帮助	Help
+打开示例笔记库	Open Sample Library

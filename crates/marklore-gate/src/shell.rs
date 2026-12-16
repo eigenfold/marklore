@@ -19,7 +19,7 @@ actions!(library_shell, [NextTab, PreviousTab, CloseTab, OpenSettings]);
 
 pub fn bind_keys(cx: &mut App) {
     crate::propcard::ensure_keys_bound(cx);
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-tab", NextTab, Some("Library")),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("Library")),
         KeyBinding::new("ctrl-w", CloseTab, Some("Library")),
@@ -2798,6 +2798,8 @@ impl Render for Shell {
                 .on_action(cx.listener(|s, _: &NavBackHardware, w, cx| s.hardware_navigate(-1, "key", w, cx)))
                 .on_action(cx.listener(|s, _: &NavForwardHardware, w, cx| s.hardware_navigate(1, "key", w, cx)))
                 .on_action(cx.listener(|s, _: &crate::winchrome::ToggleFullScreen, w, cx| s.toggle_fullscreen(w, cx)))
+                .on_action(cx.listener(|_, _: &crate::menu_bar::MinimizeWindow, w, _| w.minimize_window()))
+                .on_action(cx.listener(|_, _: &crate::menu_bar::ZoomWindow, w, _| w.zoom_window()))
                 .on_action(cx.listener(|s, _: &crate::editor::ToggleBold, _, cx| {
                     if let Some(src) = s.editor().and_then(|e| e.read(cx).toolbar_source()) {
                         src.update(cx, |v, cx| v.format(crate::sourceedit::Format::Bold, cx));

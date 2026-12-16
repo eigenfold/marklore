@@ -19,7 +19,7 @@ use crate::shell_style::winchrome as css;
 actions!(window_chrome, [ToggleFullScreen]);
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("f11", ToggleFullScreen, None)]);
+    crate::keys::bind_keys(cx, [KeyBinding::new("f11", ToggleFullScreen, None)]);
 }
 
 /// Formats the taskbar / window title to match Electron (`src/app.js`).

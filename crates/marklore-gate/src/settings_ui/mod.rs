@@ -512,10 +512,20 @@ pub fn row_note_for_key(key: &str, s: &Settings) -> &'static str {
 }
 
 fn info_note(key: &str, s: &Settings, assoc: &AssociationStatus) -> Cow<'static, str> {
-    if key.starts_with("ai-") {
-        return ai::info_note(key, row_note_for_key(key, s));
+    let raw = if key.starts_with("ai-") {
+        ai::info_note(key, row_note_for_key(key, s))
+    } else {
+        desktop::info_note(key, row_note_key(key, s), s, assoc)
+    };
+    let adapted = if matches!(key, "navigation-scope" | "history-buttons") {
+        crate::keys::adapt_nav_shortcuts_in_text(&raw)
+    } else {
+        crate::keys::adapt_shortcuts_in_text(&raw)
+    };
+    match adapted {
+        Cow::Borrowed(_) => raw,
+        Cow::Owned(s) => Cow::Owned(s),
     }
-    desktop::info_note(key, row_note_key(key, s), s, assoc)
 }
 
 type SelectOptions = fn(&str, &Settings) -> Option<(Vec<SelectOption>, usize)>;

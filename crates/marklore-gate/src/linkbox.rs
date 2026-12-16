@@ -34,14 +34,14 @@ actions!(
 struct LinkBoxKeysBound;
 impl gpui::Global for LinkBoxKeysBound {}
 
-fn ensure_keys_bound(cx: &mut App) {
+pub(crate) fn ensure_keys_bound(cx: &mut App) {
     if cx.has_global::<LinkBoxKeysBound>() {
         return;
     }
     cx.set_global(LinkBoxKeysBound);
     let lb = Some("LinkBox && !LinkInput");
     let lbi = Some("LinkBox > LinkInput");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("tab", LinkBoxTab, lb),
         KeyBinding::new("shift-tab", LinkBoxShiftTab, lb),
         KeyBinding::new("enter", LinkBoxActivate, lb),
@@ -71,7 +71,7 @@ fn ensure_keys_bound(cx: &mut App) {
         "ctrl-i",
         "ctrl-s",
     ] {
-        cx.bind_keys([KeyBinding::new(key, LinkBoxSwallow, lb)]);
+        crate::keys::bind_keys(cx, [KeyBinding::new(key, LinkBoxSwallow, lb)]);
     }
 }
 

@@ -110,7 +110,7 @@ enum PreviewScrollDir {
 
 pub(crate) fn bind_keys(cx: &mut App) {
     let c = Some("LinkPreview");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("escape", PreviewClose, c),
         KeyBinding::new("up", PreviewScrollUp, c),
         KeyBinding::new("down", PreviewScrollDown, c),

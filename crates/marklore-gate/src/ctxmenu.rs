@@ -65,7 +65,7 @@ actions!(
 
 pub fn bind_keys(cx: &mut App) {
     let c = Some("ContextMenu");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("up", CtxMenuUp, c),
         KeyBinding::new("down", CtxMenuDown, c),
         KeyBinding::new("left", CtxMenuLeft, c),
@@ -90,7 +90,7 @@ pub fn bind_keys(cx: &mut App) {
         "TabGroupChip",
     ] {
         let s = Some(surface);
-        cx.bind_keys([
+        crate::keys::bind_keys(cx, [
             KeyBinding::new("shift-f10", OpenContextMenu, s),
             KeyBinding::new("menu", OpenContextMenu, s),
         ]);
@@ -205,10 +205,10 @@ pub(crate) enum MenuLead {
     Swatch(Hsla),
 }
 
-#[derive(Clone, Copy)]
-enum MenuTrail<'a> {
+#[derive(Clone)]
+enum MenuTrail {
     None,
-    Shortcut(&'a str),
+    Shortcut(SharedString),
     Chevron,
     Check,
 }
@@ -223,7 +223,7 @@ pub(crate) struct MenuRow<'a> {
     detail: Option<&'a str>,
     wrap_label: bool,
     lead: Option<MenuLead>,
-    trail: MenuTrail<'a>,
+    trail: MenuTrail,
     selected: bool,
     kb_ring: bool,
     disabled: bool,
@@ -250,9 +250,11 @@ impl<'a> MenuRow<'a> {
         }
     }
 
-    pub(crate) fn shortcut(mut self, text: &'a str) -> Self {
+    pub(crate) fn shortcut(mut self, text: &str) -> Self {
         if !text.is_empty() {
-            self.trail = MenuTrail::Shortcut(text);
+            self.trail = MenuTrail::Shortcut(SharedString::from(
+                crate::keys::shortcut_label(text).into_owned(),
+            ));
         }
         self
     }
@@ -373,7 +375,7 @@ impl<'a> MenuRow<'a> {
                         .text_size(px(xs.size))
                         .line_height(px(xs.line_height))
                         .text_color(p.muted)
-                        .child(SharedString::from(sc.to_owned())),
+                        .child(sc),
                 );
             }
         }

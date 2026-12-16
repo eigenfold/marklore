@@ -58,7 +58,7 @@ gpui::actions!(
 );
 
 pub(crate) fn bind_keys(cx: &mut gpui::App) {
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-e", ToggleCode, Some("Editor")),
         KeyBinding::new("ctrl-shift-d", ToggleDetails, Some("Editor")),
         KeyBinding::new("ctrl-shift-d", ToggleDetails, Some("SourceView")),

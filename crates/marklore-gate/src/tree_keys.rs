@@ -25,7 +25,7 @@ actions!(
 /// Registers keyboard bindings for the empty-library placeholder buttons.
 pub(crate) fn bind_keys(cx: &mut App) {
     let ctx = Some("EmptyTreeButton");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("enter", EmptyTreeActivate, ctx),
         KeyBinding::new("space", EmptyTreeActivate, ctx),
         KeyBinding::new("tab", EmptyTreeNext, ctx),

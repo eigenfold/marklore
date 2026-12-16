@@ -9,7 +9,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::prelude::*;
 use gpui::{
@@ -22,14 +21,16 @@ use gpui::{
 
 actions!(marklore_image_box, [ImageBoxTab, ImageBoxShiftTab]);
 
-static KEYS_BOUND: AtomicBool = AtomicBool::new(false);
+struct ImageBoxKeysBound;
+impl gpui::Global for ImageBoxKeysBound {}
 
-fn ensure_keys_bound(cx: &mut App) {
-    if KEYS_BOUND.swap(true, Ordering::AcqRel) {
+pub(crate) fn ensure_keys_bound(cx: &mut App) {
+    if cx.has_global::<ImageBoxKeysBound>() {
         return;
     }
+    cx.set_global(ImageBoxKeysBound);
     let ctx = Some("ImageBox > LinkInput");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("tab", ImageBoxTab, ctx),
         KeyBinding::new("shift-tab", ImageBoxShiftTab, ctx),
     ]);

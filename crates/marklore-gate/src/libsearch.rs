@@ -56,7 +56,7 @@ pub fn bind_keys(cx: &mut App) {
     use crate::find as f;
     let c = Some(INPUT_CTX);
     f::bind_common_input_keys(cx, c);
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-shift-f", SearchLibrary, None),
         KeyBinding::new("up", f::Up, c),
         KeyBinding::new("down", f::Down, c),
@@ -64,7 +64,7 @@ pub fn bind_keys(cx: &mut App) {
     ]);
     f::bind_swallow(cx, c, &["f2", "tab"]);
     let l = Some(LIST_CTX);
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("up", ResultUp, l),
         KeyBinding::new("down", ResultDown, l),
         KeyBinding::new("enter", ResultOpen, l),

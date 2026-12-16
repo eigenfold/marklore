@@ -63,7 +63,7 @@ actions!(
 
 pub fn bind_keys(cx: &mut App) {
     let mc = Some("TreeContextMenu");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("up", TreeMenuUp, mc),
         KeyBinding::new("down", TreeMenuDown, mc),
         KeyBinding::new("home", TreeMenuHome, mc),
@@ -73,13 +73,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", TreeMenuClose, mc),
     ]);
     let tc = Some("LibraryTree");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("f2", TreeRenameKey, tc),
         KeyBinding::new("delete", TreeTrashKey, tc),
     ]);
     let pf = Some("PickFolderDialog");
     let pfi = Some("PickFolderDialog > TreeInput");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("up", crate::find::Up, pfi),
         KeyBinding::new("down", crate::find::Down, pfi),
         KeyBinding::new("shift-tab", PickFolderShiftTab, pfi),

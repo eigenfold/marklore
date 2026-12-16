@@ -689,7 +689,7 @@ impl PanelScroller {
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
-        if ev.modifiers.control {
+        if crate::keys::primary_or_ctrl(&ev.modifiers) {
             return false;
         }
         let Some((delta, motion)) = wheel_dy(ev.delta) else {

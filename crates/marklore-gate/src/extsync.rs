@@ -41,7 +41,7 @@ actions!(
 
 pub(crate) fn bind_keys(cx: &mut App) {
     let c = Some("ConflictButton");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("enter", ConflictActivate, c),
         KeyBinding::new("space", ConflictActivate, c),
         KeyBinding::new("tab", ConflictNext, c),

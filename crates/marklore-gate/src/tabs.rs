@@ -1125,7 +1125,7 @@ fn history_controls(shell: &mut Shell, window: &Window, cx: &mut Context<Shell>)
     let p = crate::theme::palette();
     let can_back = shell.can_navigate(-1);
     let can_fwd = shell.can_navigate(1);
-    let mut btn = |id: &'static str, ic: Icon, tip: &'static str, enabled: bool, dir: i32| {
+    let mut btn = |id: &'static str, ic: Icon, tip: SharedString, enabled: bool, dir: i32| {
         let mut b = icons::standard_icon_box(id, ic, p.ink)
             .tooltip(crate::tooltip::Tooltip::text(tip));
         if !enabled {
@@ -1139,8 +1139,20 @@ fn history_controls(shell: &mut Shell, window: &Window, cx: &mut Context<Shell>)
         }
         topbar_kb_wrap(shell, id, enabled, b.into_any_element(), move |s, w, cx| s.travel_history(dir, w, cx), window, cx)
     };
-    let back_el = btn("history-back", Icon::ChevronLeft, t("后退 · Alt+←"), can_back, -1);
-    let fwd_el = btn("history-forward", Icon::ChevronRight, t("前进 · Alt+→"), can_fwd, 1);
+    let back_el = btn(
+        "history-back",
+        Icon::ChevronLeft,
+        SharedString::from(crate::keys::adapt_nav_shortcuts_in_text(t("后退 · Alt+←")).into_owned()),
+        can_back,
+        -1,
+    );
+    let fwd_el = btn(
+        "history-forward",
+        Icon::ChevronRight,
+        SharedString::from(crate::keys::adapt_nav_shortcuts_in_text(t("前进 · Alt+→")).into_owned()),
+        can_fwd,
+        1,
+    );
     div()
         .id("history-controls")
         .flex_none()

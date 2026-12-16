@@ -57,7 +57,7 @@ actions!(backlinks_card, [BacklinkUp, BacklinkDown, BacklinkOpen, BacklinkPeek, 
 
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some("BacklinksCard");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("up", BacklinkUp, ctx),
         KeyBinding::new("down", BacklinkDown, ctx),
         KeyBinding::new("enter", BacklinkOpen, ctx),

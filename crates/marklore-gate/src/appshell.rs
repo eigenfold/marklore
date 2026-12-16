@@ -52,7 +52,7 @@ pub fn bind_keys(cx: &mut App) {
     crate::aimarks::bind_keys(cx);
     crate::tree::bind_keys(cx);
     let start_ctx = Some("StartPage");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-o", OpenFile, None),
         KeyBinding::new("ctrl-shift-o", OpenFolder, None),
         KeyBinding::new("ctrl-n", NewNote, None),
@@ -369,6 +369,7 @@ impl Shell {
     ) {
         use marklore_core::i18n::{set_lang, t};
         set_lang(pref.resolve());
+        crate::menu_bar::install(cx);
         self.sync_window_title(window);
         self.settings_search
             .update(cx, |input, cx| input.set_placeholder(t("搜索设置"), cx));
@@ -929,7 +930,7 @@ impl Shell {
                         .text_size(px(xs.size))
                         .line_height(px(xs.line_height))
                         .text_color(p.muted)
-                        .child(keys),
+                        .child(crate::keys::shortcut_label(keys).into_owned()),
                 )
         };
         let actions = div()

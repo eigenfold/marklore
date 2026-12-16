@@ -26,7 +26,6 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::prelude::*;
 use gpui::{
@@ -68,15 +67,17 @@ actions!(
     ]
 );
 
-static KEYS_BOUND: AtomicBool = AtomicBool::new(false);
+struct ColorPickerKeysBound;
+impl gpui::Global for ColorPickerKeysBound {}
 
-fn ensure_keys_bound(cx: &mut App) {
-    if KEYS_BOUND.swap(true, Ordering::AcqRel) {
+pub(crate) fn ensure_keys_bound(cx: &mut App) {
+    if cx.has_global::<ColorPickerKeysBound>() {
         return;
     }
+    cx.set_global(ColorPickerKeysBound);
     let p = Some("ColorPicker && !ColorInput");
     let pi = Some("ColorPicker > ColorInput");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("left", PickerLeft, p),
         KeyBinding::new("right", PickerRight, p),
         KeyBinding::new("up", PickerUp, p),

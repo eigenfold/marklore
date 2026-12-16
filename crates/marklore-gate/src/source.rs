@@ -55,7 +55,7 @@ pub(crate) fn reveal_find_match() {
 /// in Source mode, matching Electron's CodeMirror setup (`src/app.js`).
 pub fn bind_keys(cx: &mut App) {
     let c = Some("SourceView");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         gpui::KeyBinding::new("ctrl-e", FormatCode, c),
         gpui::KeyBinding::new("ctrl-]", IndentLines, c),
         gpui::KeyBinding::new("ctrl-[", OutdentLines, c),

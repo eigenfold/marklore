@@ -58,7 +58,7 @@ actions!(
 
 pub(super) fn bind_keys(cx: &mut App) {
     let c = Some("MultiExportDialog");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("tab", MultiExportTab, c),
         KeyBinding::new("shift-tab", MultiExportShiftTab, c),
         KeyBinding::new("up", MultiExportUp, c),

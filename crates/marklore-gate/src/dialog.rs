@@ -51,7 +51,7 @@ actions!(
 );
 
 pub(crate) fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("enter", DialogAccept, Some("Dialog")),
         KeyBinding::new("space", DialogSpace, Some("Dialog")),
         KeyBinding::new("escape", DialogCancel, Some("Dialog")),

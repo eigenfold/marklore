@@ -73,7 +73,7 @@ actions!(
 pub fn bind_keys(cx: &mut App) {
     crate::extsync::bind_keys(cx);
     let mc = Some("TabContextMenu");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("up", TabMenuUp, mc),
         KeyBinding::new("down", TabMenuDown, mc),
         KeyBinding::new("left", TabMenuLeft, mc),
@@ -85,7 +85,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", TabMenuClose, mc),
     ]);
     let tc = Some("TabItem");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-shift-left", MoveTabLeft, tc),
         KeyBinding::new("ctrl-shift-right", MoveTabRight, tc),
         KeyBinding::new("enter", TabActivate, tc),
@@ -99,7 +99,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", TopbarEscape, tc),
     ]);
     let gc = Some("TabGroupChip");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-shift-left", MoveGroupLeft, gc),
         KeyBinding::new("ctrl-shift-right", MoveGroupRight, gc),
         KeyBinding::new("enter", ToggleGroupChip, gc),
@@ -109,7 +109,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", TopbarEscape, gc),
     ]);
     let tb = Some("TopbarButton");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("enter", TopbarActivate, tb),
         KeyBinding::new("space", TopbarActivate, tb),
         KeyBinding::new("tab", TabStripNext, tb),
@@ -118,7 +118,7 @@ pub fn bind_keys(cx: &mut App) {
     ]);
     let gd = Some("GroupDialog");
     let gdi = Some("GroupDialog > TreeInput");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("shift-tab", GroupDialogShiftTab, gdi),
         KeyBinding::new("tab", GroupDialogTab, gd),
         KeyBinding::new("shift-tab", GroupDialogShiftTab, gd),

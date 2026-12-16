@@ -64,9 +64,9 @@ actions!(
 );
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("alt-f10", FocusBubble, Some("Editor"))]);
+    crate::keys::bind_keys(cx, [KeyBinding::new("alt-f10", FocusBubble, Some("Editor"))]);
     let b = Some("SelectionBubble");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("left", BubbleLeft, b),
         KeyBinding::new("right", BubbleRight, b),
         KeyBinding::new("up", BubbleLeft, b),

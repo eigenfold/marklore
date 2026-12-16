@@ -51,7 +51,7 @@ actions!(
 
 pub fn bind_keys(cx: &mut App) {
     let seg = Some("BreadcrumbSeg");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("enter", BreadcrumbSegActivate, seg),
         KeyBinding::new("space", BreadcrumbSegActivate, seg),
         KeyBinding::new("left", BreadcrumbBarPrev, seg),
@@ -61,7 +61,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", BreadcrumbBarShiftTab, seg),
     ]);
     let sep = Some("BreadcrumbSep");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("down", BreadcrumbOpenMenu, sep),
         KeyBinding::new("enter", BreadcrumbOpenMenu, sep),
         KeyBinding::new("space", BreadcrumbOpenMenu, sep),
@@ -72,7 +72,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", BreadcrumbBarShiftTab, sep),
     ]);
     let menu = Some("BreadcrumbMenu");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("up", BreadcrumbMenuUp, menu),
         KeyBinding::new("down", BreadcrumbMenuDown, menu),
         KeyBinding::new("home", BreadcrumbMenuHome, menu),
