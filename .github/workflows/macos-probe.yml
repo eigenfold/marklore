@@ -98,6 +98,9 @@ jobs:
       - name: Gate and core tests for macOS app integration
         run: |
           set -euo pipefail
+          # Without zed-font-kit in the build GPUI draws no text on macOS.
+          cargo tree --locked --target aarch64-apple-darwin -p marklore-gate -i zed-font-kit --depth 1 | tee tree.log
+          grep -q gpui-fast-apple tree.log
           cargo test --locked -p marklore-core -- i18n export_css font_catalog 2>&1 | tee package-core-tests.log
           cargo test --locked --features shot -p marklore-gate -- desktop parse_args keys:: menu_bar:: winchrome:: diagram:: settings_ui:: macos_default_fonts windows_settings_file_loads ui_font_candidates 2>&1 | tee package-tests.log
 
@@ -173,20 +176,27 @@ jobs:
           proc = subprocess.Popen(
               [exe, note, "--script", script],
               stdin=subprocess.DEVNULL,
-              stdout=subprocess.PIPE,
+              stdout=open("shot-run.log", "wb"),
               stderr=subprocess.STDOUT,
-              text=True,
           )
-          lines = []
+
+          def read_app_log():
+              if not os.path.exists(app_log_path):
+                  return ""
+              return open(app_log_path, "r", encoding="utf-8", errors="replace").read()
+
+          # Script steps report to the app log, so the quit is timed from there.
           quit_at = None
+          deadline = time.monotonic() + 180
           try:
-              for line in proc.stdout:
-                  sys.stdout.write(line)
-                  sys.stdout.flush()
-                  lines.append(line)
-                  if line.startswith("tray-quit") and quit_at is None:
+              while proc.poll() is None:
+                  if quit_at is None and "tray-quit → quit requested" in read_app_log():
                       quit_at = time.monotonic()
-              rc = proc.wait(timeout=30)
+                  if time.monotonic() > deadline:
+                      raise SystemExit(f"scripted run still going after 180s:\n{read_app_log()}")
+                  time.sleep(0.05)
+              ended_at = time.monotonic()
+              rc = proc.returncode
           finally:
               if proc.poll() is None:
                   try:
@@ -194,26 +204,24 @@ jobs:
                   except OSError:
                       pass
                   proc.wait()
-          out = "".join(lines)
-          open("shot-run.log", "w", encoding="utf-8").write(out)
-          app_log = open(app_log_path, "r", encoding="utf-8").read() if os.path.exists(app_log_path) else ""
-          combined = out + "\n" + app_log
+              app_log = read_app_log()
+              open("shot-app.log", "w", encoding="utf-8").write(app_log)
+          print(app_log)
           if rc != 0:
               raise SystemExit(f"scripted run exited with {rc}")
-          if "menus=6 " not in combined:
-              raise SystemExit(f"expected 6 top-level menus in script/app log:\n{combined}")
-          if "tray-quit → quit requested" not in out:
-              raise SystemExit(f"missing tray-quit confirmation in script output:\n{out}")
-          if any(line.startswith("wait 15000") for line in lines):
+          if "no text will be rendered" in app_log:
+              raise SystemExit("GPUI was built without font-kit: the app draws no text")
+          if "menus=6 " not in app_log:
+              raise SystemExit("expected 6 top-level menus in the app log")
+          if "tray-quit → quit requested" not in app_log:
+              raise SystemExit("missing tray-quit confirmation in the app log")
+          if "\nwait 15000" in app_log:
               raise SystemExit("tray-quit did not exit app before wait 15000 completed")
-          if quit_at is None:
-              raise SystemExit("tray-quit timing marker missing")
-          elapsed = time.monotonic() - quit_at
+          elapsed = ended_at - (quit_at or ended_at)
           print(f"scripted tray-quit exited cleanly in {elapsed:.2f}s")
           if elapsed > 10.0:
               raise SystemExit(f"tray-quit took {elapsed:.2f}s (> 10s)")
           PY
-          [[ -f "$SHOT_DATA/marklore-gate.log" ]] && cp "$SHOT_DATA/marklore-gate.log" shot-app.log
           [[ -s "$LIGHT_PNG" && -s "$DARK_PNG" ]]
           python3 - "$LIGHT_PNG" "$DARK_PNG" <<'PY'
           import hashlib, struct, sys, zlib
