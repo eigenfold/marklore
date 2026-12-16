@@ -3320,6 +3320,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "gpui's macOS platform must be created on the main thread; a test runs on a worker")]
     fn shaped_line_slice_safety_and_slicing_preserve_widths_and_ranges() {
         let mk_run = |glyph_indices: &[usize], x_step: f32| -> gpui::ShapedRun {
             let glyphs = glyph_indices

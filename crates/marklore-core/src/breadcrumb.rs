@@ -2304,6 +2304,11 @@ mod tests {
         let d_upper = base.join("Docs");
         let d_lower = base.join("docs");
         fs::create_dir_all(&d_upper).unwrap();
+        if d_lower.exists() {
+            // A case-insensitive volume (macOS by default): nothing collides.
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
         fs::create_dir_all(&d_lower).unwrap();
         fs::write(d_upper.join("Note.md"), "# Upper\n").unwrap();
         fs::write(d_upper.join("note.md"), "# Lower\n").unwrap();

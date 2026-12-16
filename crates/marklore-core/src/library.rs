@@ -260,14 +260,12 @@ pub fn path_display_name(path: &Path) -> String {
 }
 
 /// `path` relative to the library `root`, refused when it is outside it or
-/// steps up with `..`. On Windows a path spelled differently from the root
-/// (an 8.3 short name such as `PROGRA~1` for `Program Files`, which the root
-/// was opened as) is compared again as the file system spells both.
+/// steps up with `..`. A path spelled differently from the root, which was
+/// opened canonical, is compared again as the file system spells both: on
+/// Windows an 8.3 short name such as `PROGRA~1` for `Program Files`, elsewhere
+/// a symbolic link such as macOS's `/var` for `/private/var`.
 pub fn relative_to_root(root: &Path, path: &Path) -> Result<PathBuf, String> {
     let rel = relative_as_spelled(root, path).or_else(|err| {
-        if !cfg!(windows) {
-            return Err(err);
-        }
         match (crate::paths::resolve_spelling(root), crate::paths::resolve_spelling(path)) {
             (Some(root), Some(path)) => relative_as_spelled(&root, &path),
             _ => Err(err),

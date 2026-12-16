@@ -671,8 +671,11 @@ mod unix_pipe {
     use std::io::{ErrorKind, Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
 
-    fn socket_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("marklore-pipe-{name}.sock"))
+    /// A short name under the temp folder: a socket path holds at most 104
+    /// bytes on macOS, whose per-user temp folder alone takes about 50.
+    pub(super) fn socket_path(name: &str) -> PathBuf {
+        let digest = marklore_core::backups::sha256_hex(name.as_bytes());
+        std::env::temp_dir().join(format!("marklore-{}.sock", &digest[..24]))
     }
 
     fn send_to_existing(path: &Path, frame: &[u8], wait_ack: bool) -> std::io::Result<()> {
@@ -3111,7 +3114,7 @@ mod tests {
         #[cfg(unix)]
         {
             let stale_pipe = format!("marklore-stalled-{}", std::process::id());
-            let sock = std::env::temp_dir().join(format!("marklore-pipe-{stale_pipe}.sock"));
+            let sock = unix_pipe::socket_path(&stale_pipe);
             let _ = std::fs::remove_file(&sock);
             let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
             let res = try_acquire_named(&stale_pipe, &cwd, false, &[]);

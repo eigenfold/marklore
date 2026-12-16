@@ -1,0 +1,66 @@
+name: macOS probe
+
+# The tests of every crate on Apple Silicon, and every compile error if a crate does not
+# build there. Started by hand (it takes about 20 minutes); nothing here is a release file.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: "1.100.0"
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
+          rustup default "$RUST_TOOLCHAIN"
+          rustc -V
+          sw_vers
+
+      # Every error of every crate, not only the first crate's.
+      - name: Check all targets
+        continue-on-error: true
+        run: cargo check --locked --keep-going --workspace --exclude ondine-compiler --all-targets 2>&1 | tee check.log
+
+      - name: Check the gate with window scripts
+        continue-on-error: true
+        run: cargo check --locked --keep-going -p marklore-gate --all-targets --features shot 2>&1 | tee check-shot.log
+
+      - name: Tests of the crates below the gate
+        continue-on-error: true
+        run: cargo test --locked --no-fail-fast -p marklore-core -p marklore-index -p marklore-ai -p marklore-math 2>&1 | tee test-lower.log
+
+      - name: Gate tests
+        continue-on-error: true
+        run: cargo test --locked --no-fail-fast -p marklore-gate 2>&1 | tee test-gate.log
+
+      - name: Release build of the app
+        continue-on-error: true
+        run: cargo build --locked --release -p marklore-gate 2>&1 | tee build.log
+
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          for f in check check-shot test-lower test-gate build; do
+            [ -f "$f.log" ] || continue
+            echo "== $f: $(grep -c '^error' "$f.log") error lines, $(grep -c '^warning' "$f.log") warning lines"
+            grep -E '^test result|FAILED|panicked' "$f.log" | head -20
+          done
+          ls -la target/release/marklore-gate 2>/dev/null || true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: macos-probe-logs
+          path: "*.log"
+          retention-days: 7

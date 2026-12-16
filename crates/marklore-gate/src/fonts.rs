@@ -794,6 +794,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "gpui's macOS platform must be created on the main thread; a test runs on a worker")]
     fn bundled_serif_latin_decompresses_and_registers() {
         let pts = platform_text_system();
         pts.add_fonts(serif_font_bytes().expect("decompress bundled serif fonts"))
@@ -824,6 +825,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "gpui's macOS platform must be created on the main thread; a test runs on a worker")]
     fn latin_serif_weights_resolve_at_all_steps_and_italic() {
         let (pts, wts) = test_text_systems();
         let text = "Hello world";

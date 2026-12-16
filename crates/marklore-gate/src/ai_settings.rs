@@ -344,9 +344,23 @@ fn running(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+/// Whether a process still runs: signal 0 checks that it exists without
+/// touching it (EPERM: it runs under another user). macOS has no `/proc`.
+#[cfg(unix)]
 fn running(pid: u32) -> bool {
-    pid != 0 && Path::new(&format!("/proc/{pid}")).exists()
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const EPERM: i32 = 1;
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 sends nothing; it only reports whether the process exists.
+    let sent = unsafe { kill(pid, 0) };
+    sent == 0 || std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
 }
 
 #[cfg(test)]

@@ -60,16 +60,18 @@ pub(crate) fn markdown(file: &Path) -> bool {
         })
 }
 
-/// `file` relative to the library `root`. On Windows letter case is ignored,
-/// and a file spelled differently from the root (an 8.3 short name such as
-/// `PROGRA~1` for `Program Files`) is compared again as the file system
-/// spells both.
+/// `file` relative to the library `root`. On Windows letter case is ignored.
+/// A file spelled differently from the root, which was opened canonical, is
+/// compared again as the file system spells both: on Windows an 8.3 short
+/// name such as `PROGRA~1` for `Program Files`, elsewhere a symbolic link such
+/// as macOS's `/var` for `/private/var`.
 fn relative(root: &Path, file: &Path) -> Option<PathBuf> {
     if let Ok(rest) = file.strip_prefix(root) {
         return Some(rest.to_owned());
     }
     if !cfg!(windows) {
-        return None;
+        let (root, file) = (resolve_spelling(root)?, resolve_spelling(file)?);
+        return file.strip_prefix(&root).ok().map(Path::to_owned);
     }
     relative_ignoring_case(root, file).or_else(|| {
         let (root, file) = (resolve_spelling(root)?, resolve_spelling(file)?);
