@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 use crate::i18n::{t, tf};
-use crate::treeops::FileIdentity;
+use crate::treeops::{FileCheck, FileIdentity, IdentityPolicy, check_file_unchanged_with};
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -689,9 +689,6 @@ fn save_note_with_identity_typed_locked_with(
     if current != baseline.as_bytes() {
         return Err(SaveNoteError::ExternalChange(changed()));
     }
-    let same_file_object = |a: &FileIdentity, b: &FileIdentity| {
-        (a.volume_or_dev, a.file_id, a.size) == (b.volume_or_dev, b.file_id, b.size)
-    };
     // Checked before the rename and before every retry of it: a note
     // replaced (same bytes, another file) or changed while a locked rename
     // waits is not saved over. A sync client can change either timestamp
@@ -699,22 +696,22 @@ fn save_note_with_identity_typed_locked_with(
     // check the name. An ID reused with the same size and bytes during
     // backoff can pass on a filesystem that reuses IDs after close.
     let unchanged = || -> io::Result<bool> {
-        let (now, id, _file) = read_with_identity(path, &mut check_identity)?;
-        if now != baseline.as_bytes() {
-            return Ok(false);
+        match check_file_unchanged_with(
+            path,
+            baseline.as_bytes(),
+            None,
+            IdentityPolicy::SaveObject {
+                expected: read_id.as_ref(),
+                check_identity: &mut check_identity,
+            },
+            |p| File::open(p),
+            FileIdentity::try_from_file,
+            |p| path_identity_op(p),
+        ) {
+            FileCheck::Unchanged(_) => Ok(true),
+            FileCheck::BytesChanged | FileCheck::Replaced => Ok(false),
+            FileCheck::NotFound(e) | FileCheck::Io(e) => Err(e),
         }
-        // A filesystem without identity support still gets the baseline check.
-        if !check_identity {
-            return Ok(true);
-        }
-        Ok(match (&read_id, &id) {
-            (Some(initial), Some(current)) if same_file_object(initial, current) => {
-                let named = lookup_save_identity(&mut check_identity, || path_identity_op(path))?;
-                !check_identity || named.is_some_and(|named| same_file_object(current, &named))
-            }
-            (None, None) => true,
-            _ => false,
-        })
     };
     if current == text.as_bytes() {
         return Ok(None);

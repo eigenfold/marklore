@@ -1863,6 +1863,127 @@ pub(super) fn held_for_batch_with(rules: HoldRules, held: HeldFile) -> Option<He
 }
 
 #[derive(Debug)]
+pub(crate) enum IdentityPolicy<'a> {
+    /// Ordinary save: matches `(volume_or_dev, file_id, size)` only so a sync
+    /// client changing timestamps alone does not block a save, and turns
+    /// `check_identity` off when the filesystem reports unsupported.
+    SaveObject {
+        expected: Option<&'a FileIdentity>,
+        check_identity: &'a mut bool,
+    },
+    /// Tree replace and rollback: compares full `FileIdentity` after
+    /// `for_tree_ops`; `expected: None` skips expected-id comparison and falls
+    /// back to a regular non-link check when no current identity is available.
+    TreeExact { expected: Option<&'a FileIdentity> },
+}
+
+#[derive(Debug)]
+pub(crate) enum FileCheck {
+    Unchanged(File),
+    NotFound(std::io::Error),
+    BytesChanged,
+    Replaced,
+    Io(std::io::Error),
+}
+
+fn same_file_object(a: &FileIdentity, b: &FileIdentity) -> bool {
+    (a.volume_or_dev, a.file_id, a.size) == (b.volume_or_dev, b.file_id, b.size)
+}
+
+/// Checks whether `path` is still the file previously read: verifies `held` is
+/// still linked, opens `path`, checks handle identity under `policy`, reads
+/// bounded bytes from the same handle, and confirms `path` still resolves to
+/// that file.
+pub(crate) fn check_file_unchanged_with(
+    path: &Path,
+    expected_bytes: &[u8],
+    held: Option<&HeldFile>,
+    mut policy: IdentityPolicy<'_>,
+    open: impl FnOnce(&Path) -> std::io::Result<File>,
+    handle_identity: impl FnOnce(&File) -> std::io::Result<Option<FileIdentity>>,
+    path_identity: impl FnOnce(&Path) -> std::io::Result<Option<FileIdentity>>,
+) -> FileCheck {
+    if held.is_some_and(|h| !h.still_linked()) {
+        return FileCheck::Replaced;
+    }
+    let current = match open(path) {
+        Ok(current) => current,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileCheck::NotFound(e),
+        Err(e) => return FileCheck::Io(e),
+    };
+    let current_id = match &mut policy {
+        IdentityPolicy::SaveObject { expected, check_identity } => {
+            if !**check_identity {
+                None
+            } else {
+                let id = match handle_identity(&current) {
+                    Ok(id) => id,
+                    Err(e) if library::identity_is_unsupported(&e) => {
+                        **check_identity = false;
+                        None
+                    }
+                    Err(e) => return FileCheck::Io(e),
+                };
+                if **check_identity {
+                    match (*expected, &id) {
+                        (Some(exp), Some(cur)) if same_file_object(exp, cur) => {}
+                        (None, None) => {}
+                        _ => return FileCheck::Replaced,
+                    }
+                }
+                id
+            }
+        }
+        IdentityPolicy::TreeExact { expected } => {
+            let id = handle_identity(&current).ok().flatten().map(FileIdentity::for_tree_ops);
+            if let Some(exp) = *expected
+                && id.as_ref() != Some(exp)
+            {
+                return FileCheck::Replaced;
+            }
+            id
+        }
+    };
+    let cur_bytes = match read_bounded(&current, expected_bytes.len() as u64) {
+        Ok(bytes) => bytes,
+        Err(e) => return FileCheck::Io(e),
+    };
+    if cur_bytes != expected_bytes {
+        return FileCheck::BytesChanged;
+    }
+    let same_target = match policy {
+        IdentityPolicy::SaveObject { check_identity, .. } => {
+            if !*check_identity {
+                true
+            } else if let Some(cur) = &current_id {
+                match path_identity(path) {
+                    Ok(Some(named)) => same_file_object(cur, &named),
+                    Ok(None) => false,
+                    Err(e) if library::identity_is_unsupported(&e) => {
+                        *check_identity = false;
+                        true
+                    }
+                    Err(e) => return FileCheck::Io(e),
+                }
+            } else {
+                true
+            }
+        }
+        IdentityPolicy::TreeExact { .. } => {
+            if let Some(cur) = &current_id {
+                path_identity(path).ok().flatten().map(FileIdentity::for_tree_ops).as_ref() == Some(cur)
+            } else {
+                fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !library::link(&meta))
+            }
+        }
+    };
+    if !same_target {
+        return FileCheck::Replaced;
+    }
+    FileCheck::Unchanged(current)
+}
+
+#[derive(Debug)]
 pub(super) enum ReplaceCheckedError {
     Drifted(String),
     Io(String),
@@ -1928,44 +2049,27 @@ pub(super) fn replace_tree_file_checked_with(
     // The bytes and identity come from one handle. Once it was read the
     // name must still lead to that file, or to a regular file if no ID exists.
     let unchanged = || -> Result<(), ReplaceCheckedError> {
-        let replaced = || ReplaceCheckedError::Drifted(t("源文件已被修改或替换，请重试").to_string());
-        if held.is_some_and(|h| !h.still_linked()) {
-            return Err(replaced());
-        }
-        let current = match open_current(file) {
-            Ok(current) => current,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(ReplaceCheckedError::Drifted(tf!(
-                    "{name} 刚被移动或删除，请重试",
-                    name => name
-                )));
-            }
-            Err(e) => return Err(ReplaceCheckedError::Io(e.to_string())),
-        };
-        let current_id = identity(&current);
-        if let Some(exp) = expected_id
-            && current_id.as_ref() != Some(exp)
-        {
-            return Err(replaced());
-        }
-        let cur = read_bounded(&current, before.len() as u64)
-            .map_err(|e| ReplaceCheckedError::Io(e.to_string()))?;
-        drop(current);
-        if cur != before {
-            return Err(ReplaceCheckedError::Drifted(tf!(
+        match check_file_unchanged_with(
+            file,
+            before,
+            held,
+            IdentityPolicy::TreeExact { expected: expected_id },
+            |p| open_current(p),
+            |f| lookup_identity(f),
+            FileIdentity::try_from_path,
+        ) {
+            FileCheck::Unchanged(_) => Ok(()),
+            FileCheck::NotFound(_) => Err(ReplaceCheckedError::Drifted(tf!(
+                "{name} 刚被移动或删除，请重试",
+                name => name
+            ))),
+            FileCheck::BytesChanged => Err(ReplaceCheckedError::Drifted(tf!(
                 "{name} 刚被其他程序修改，请重试",
                 name => name
-            )));
+            ))),
+            FileCheck::Replaced => Err(ReplaceCheckedError::Drifted(t("源文件已被修改或替换，请重试").to_string())),
+            FileCheck::Io(e) => Err(ReplaceCheckedError::Io(e.to_string())),
         }
-        let same_target = if current_id.is_some() {
-            path_identity(file) == current_id
-        } else {
-            fs::symlink_metadata(file).is_ok_and(|meta| meta.is_file() && !library::link(&meta))
-        };
-        if !same_target {
-            return Err(replaced());
-        }
-        Ok(())
     };
     replace_file_atomic_checked_detailed_with(
         file, after, None, held, 1, unchanged, rename_op, sleep, identity,
@@ -2104,15 +2208,6 @@ pub(super) fn restore_written(
     })
 }
 
-fn rollback_bytes_match(
-    file: &File,
-    id: Option<&FileIdentity>,
-    written_id: &FileIdentity,
-    after: &[u8],
-) -> bool {
-    id == Some(written_id) && read_bounded(file, after.len() as u64).is_ok_and(|bytes| bytes == after)
-}
-
 pub(super) fn restore_written_with(
     file: &Path,
     written_id: &FileIdentity,
@@ -2124,11 +2219,17 @@ pub(super) fn restore_written_with(
     let Ok((current, id)) = opened else {
         return Err(RestoreWrittenError::Changed);
     };
-    if !rollback_bytes_match(&current, Some(&id), written_id, after)
-        || path_identity(file).as_ref() != Some(&id)
-    {
+    let FileCheck::Unchanged(current) = check_file_unchanged_with(
+        file,
+        after,
+        None,
+        IdentityPolicy::TreeExact { expected: Some(written_id) },
+        |_| Ok(current),
+        |_| Ok(Some(id)),
+        FileIdentity::try_from_path,
+    ) else {
         return Err(RestoreWrittenError::Changed);
-    }
+    };
     let held = held_for_write(file, file, HeldFile::new(current));
     let res = restore_held_with(file, written_id, after, before, held.as_ref(), displace, publish_staged);
     if let Some(h) = held {
@@ -2155,13 +2256,18 @@ pub(super) fn restore_held_with(
     // The identity checked and the bytes compared come from one handle, and
     // the name must still lead to that file once it was read.
     let is_written = |path: &Path| {
-        if held.is_some_and(|h| !h.still_linked()) {
-            return false;
-        }
-        let Ok(current) = File::open(path) else { return false };
-        let id = file_identity_from_file(&current);
-        rollback_bytes_match(&current, id.as_ref(), written_id, after)
-            && path_identity(path).as_ref() == Some(written_id)
+        matches!(
+            check_file_unchanged_with(
+                path,
+                after,
+                held,
+                IdentityPolicy::TreeExact { expected: Some(written_id) },
+                |p| File::open(p),
+                FileIdentity::try_from_file,
+                FileIdentity::try_from_path,
+            ),
+            FileCheck::Unchanged(_)
+        )
     };
     if !is_written(file) {
         return Err(RestoreWrittenError::Changed);
@@ -3788,6 +3894,281 @@ mod tests {
             .unwrap();
             assert_eq!(fs::read(&file).unwrap(), before);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_file_unchanged_matches_each_callers_rules() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum CheckKind {
+            Unchanged,
+            NotFound,
+            BytesChanged,
+            Replaced,
+            Io,
+        }
+        #[derive(Clone)]
+        enum Lookup {
+            Id(Option<FileIdentity>),
+            Err(io::ErrorKind),
+        }
+        impl Lookup {
+            fn into_result(self) -> io::Result<Option<FileIdentity>> {
+                match self {
+                    Self::Id(id) => Ok(id),
+                    Self::Err(kind) => Err(io::Error::new(kind, "injected")),
+                }
+            }
+        }
+        let kind = |res: FileCheck| match res {
+            FileCheck::Unchanged(_) => CheckKind::Unchanged,
+            FileCheck::NotFound(_) => CheckKind::NotFound,
+            FileCheck::BytesChanged => CheckKind::BytesChanged,
+            FileCheck::Replaced => CheckKind::Replaced,
+            FileCheck::Io(_) => CheckKind::Io,
+        };
+
+        let dir = std::env::temp_dir().join(format!("marklore-fsio-checkshare-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let before = b"hello\n";
+        let present_file = dir.join("present.md");
+        fs::write(&present_file, before).unwrap();
+        let (_, _, live_held) = read_file_held(&present_file).unwrap();
+        assert!(live_held.still_linked());
+
+        let changed_file = dir.join("changed.md");
+        fs::write(&changed_file, b"HELLO\n").unwrap();
+
+        let missing_file = dir.join("missing.md");
+
+        let recreated_file = dir.join("recreated.md");
+        fs::write(&recreated_file, before).unwrap();
+        let (_, _, unlinked_held) = read_file_held(&recreated_file).unwrap();
+        fs::remove_file(&recreated_file).unwrap();
+        fs::write(&recreated_file, before).unwrap();
+        assert!(!unlinked_held.still_linked());
+
+        let t0 = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_secs(120);
+        let orig = FileIdentity {
+            volume_or_dev: 7,
+            file_id: 42,
+            size: before.len() as u64,
+            modified: Some(t0),
+            born: Some(t0),
+        };
+        let orig_tree = orig.clone().for_tree_ops();
+        let other = FileIdentity { file_id: 43, ..orig.clone() };
+        let mtime_only = FileIdentity { modified: Some(t1), ..orig.clone() };
+        let born_only = FileIdentity { born: Some(t1), ..orig.clone() };
+
+        let tree_born_expected = if cfg!(unix) { CheckKind::Replaced } else { CheckKind::Unchanged };
+        let cases: [(&str, &Path, Lookup, Lookup, &HeldFile, [CheckKind; 4]); 9] = [
+            (
+                "unchanged",
+                &present_file,
+                Lookup::Id(Some(orig.clone())),
+                Lookup::Id(Some(orig.clone())),
+                &live_held,
+                [CheckKind::Unchanged; 4],
+            ),
+            (
+                "new_file_same_bytes",
+                &present_file,
+                Lookup::Id(Some(other.clone())),
+                Lookup::Id(Some(other.clone())),
+                &live_held,
+                [CheckKind::Replaced, CheckKind::Replaced, CheckKind::Unchanged, CheckKind::Replaced],
+            ),
+            (
+                "same_id_changed_bytes",
+                &changed_file,
+                Lookup::Id(Some(orig.clone())),
+                Lookup::Id(Some(orig.clone())),
+                &live_held,
+                [CheckKind::BytesChanged; 4],
+            ),
+            (
+                "mtime_changed_only",
+                &present_file,
+                Lookup::Id(Some(mtime_only.clone())),
+                Lookup::Id(Some(mtime_only)),
+                &live_held,
+                [CheckKind::Unchanged, CheckKind::Replaced, CheckKind::Unchanged, CheckKind::Replaced],
+            ),
+            (
+                "born_changed_only",
+                &present_file,
+                Lookup::Id(Some(born_only.clone())),
+                Lookup::Id(Some(born_only)),
+                &live_held,
+                [CheckKind::Unchanged, tree_born_expected, CheckKind::Unchanged, tree_born_expected],
+            ),
+            (
+                "identity_unsupported",
+                &present_file,
+                Lookup::Err(io::ErrorKind::Unsupported),
+                Lookup::Err(io::ErrorKind::Unsupported),
+                &live_held,
+                [CheckKind::Unchanged, CheckKind::Replaced, CheckKind::Unchanged, CheckKind::Replaced],
+            ),
+            (
+                "file_removed",
+                &missing_file,
+                Lookup::Id(Some(orig.clone())),
+                Lookup::Id(Some(orig.clone())),
+                &live_held,
+                [CheckKind::NotFound; 4],
+            ),
+            (
+                "name_leads_to_another_file",
+                &present_file,
+                Lookup::Id(Some(orig.clone())),
+                Lookup::Id(Some(other)),
+                &live_held,
+                [CheckKind::Replaced; 4],
+            ),
+            (
+                "held_handle_unlinked",
+                &recreated_file,
+                Lookup::Id(Some(orig.clone())),
+                Lookup::Id(Some(orig.clone())),
+                &unlinked_held,
+                [CheckKind::Unchanged, CheckKind::Replaced, CheckKind::Replaced, CheckKind::Replaced],
+            ),
+        ];
+
+        for (label, path, handle_res, path_res, held, [exp_save, exp_tree, exp_legacy, exp_rollback]) in cases {
+            let mut check_identity = true;
+            let got_save = kind(check_file_unchanged_with(
+                path,
+                before,
+                None,
+                IdentityPolicy::SaveObject { expected: Some(&orig), check_identity: &mut check_identity },
+                |p| File::open(p),
+                |_| handle_res.clone().into_result(),
+                |_| path_res.clone().into_result(),
+            ));
+            assert_eq!(got_save, exp_save, "{label}: save");
+            if label == "identity_unsupported" {
+                assert!(!check_identity, "{label}: check_identity cleared");
+            }
+
+            let got_tree = kind(check_file_unchanged_with(
+                path,
+                before,
+                Some(held),
+                IdentityPolicy::TreeExact { expected: Some(&orig_tree) },
+                |p| File::open(p),
+                |_| handle_res.clone().into_result(),
+                |_| path_res.clone().into_result(),
+            ));
+            assert_eq!(got_tree, exp_tree, "{label}: tree replace");
+
+            let got_legacy = kind(check_file_unchanged_with(
+                path,
+                before,
+                Some(held),
+                IdentityPolicy::TreeExact { expected: None },
+                |p| File::open(p),
+                |_| handle_res.clone().into_result(),
+                |_| path_res.clone().into_result(),
+            ));
+            assert_eq!(got_legacy, exp_legacy, "{label}: tree replace legacy");
+
+            let got_rollback = kind(check_file_unchanged_with(
+                path,
+                before,
+                Some(held),
+                IdentityPolicy::TreeExact { expected: Some(&orig_tree) },
+                |p| File::open(p),
+                |_| handle_res.clone().into_result(),
+                |_| path_res.clone().into_result(),
+            ));
+            assert_eq!(got_rollback, exp_rollback, "{label}: rollback");
+        }
+
+        // SaveObject missing-identity and path-lookup error behavior.
+        let mut check_identity = true;
+        assert_eq!(
+            kind(check_file_unchanged_with(
+                &present_file,
+                before,
+                None,
+                IdentityPolicy::SaveObject { expected: None, check_identity: &mut check_identity },
+                |p| File::open(p),
+                |_| Ok(None),
+                |_| panic!("path_identity should not be called when both sides are None"),
+            )),
+            CheckKind::Unchanged
+        );
+        assert_eq!(
+            kind(check_file_unchanged_with(
+                &present_file,
+                before,
+                None,
+                IdentityPolicy::SaveObject { expected: Some(&orig), check_identity: &mut check_identity },
+                |p| File::open(p),
+                |_| Ok(None),
+                |_| Ok(Some(orig.clone())),
+            )),
+            CheckKind::Replaced
+        );
+        assert_eq!(
+            kind(check_file_unchanged_with(
+                &present_file,
+                before,
+                None,
+                IdentityPolicy::SaveObject { expected: None, check_identity: &mut check_identity },
+                |p| File::open(p),
+                |_| Ok(Some(orig.clone())),
+                |_| Ok(Some(orig.clone())),
+            )),
+            CheckKind::Replaced
+        );
+        assert_eq!(
+            kind(check_file_unchanged_with(
+                &present_file,
+                before,
+                None,
+                IdentityPolicy::SaveObject { expected: Some(&orig), check_identity: &mut check_identity },
+                |p| File::open(p),
+                |_| Ok(Some(orig.clone())),
+                |_| Err(io::Error::new(io::ErrorKind::TimedOut, "timed out")),
+            )),
+            CheckKind::Io
+        );
+        assert!(check_identity);
+        assert_eq!(
+            kind(check_file_unchanged_with(
+                &present_file,
+                before,
+                Some(&live_held),
+                IdentityPolicy::TreeExact { expected: Some(&orig_tree) },
+                |p| File::open(p),
+                |_| Ok(Some(orig.clone())),
+                |_| Err(io::Error::new(io::ErrorKind::TimedOut, "timed out")),
+            )),
+            CheckKind::Replaced
+        );
+        assert_eq!(
+            kind(check_file_unchanged_with(
+                &present_file,
+                before,
+                None,
+                IdentityPolicy::SaveObject { expected: Some(&orig), check_identity: &mut check_identity },
+                |p| File::open(p),
+                |_| Ok(Some(orig.clone())),
+                |_| Err(io::ErrorKind::Unsupported.into()),
+            )),
+            CheckKind::Unchanged
+        );
+        assert!(!check_identity);
+
+        live_held.release();
+        unlinked_held.release();
         let _ = fs::remove_dir_all(&dir);
     }
 }

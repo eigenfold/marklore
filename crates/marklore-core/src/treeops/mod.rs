@@ -25,6 +25,7 @@ pub use fs_io::{
     create_folder_with_index, validated_child_path,
 };
 pub(crate) use fs_io::{
+    FileCheck, IdentityPolicy, check_file_unchanged_with,
     create_file_atomic_no_replace_with_id_locked, file_identity_from_file, lock_tree_writes,
 };
 pub use index_text::{
