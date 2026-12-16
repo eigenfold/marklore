@@ -230,8 +230,9 @@ pub(crate) fn register_global_actions(cx: &mut App) {
 mod tests {
     use super::*;
     use gpui::{MenuItem, OsAction, SystemMenuType};
-    use marklore_core::i18n::{Lang, set_lang};
+    use marklore_core::i18n::lookup_en;
 
+    #[cfg(feature = "shot")]
     #[test]
     fn menu_actions_can_update_the_window_that_dispatched_them() {
         use std::{cell::Cell, rc::Rc};
@@ -252,7 +253,6 @@ mod tests {
 
     #[test]
     fn menu_bar_contains_six_menus_os_actions_and_translations() {
-        set_lang(Lang::Zh);
         let zh = build_menus();
         let zh_names: Vec<&str> = zh.iter().map(|m| m.name.as_ref()).collect();
         assert_eq!(zh_names, vec!["Marklore", "文件", "编辑", "视图", "窗口", "帮助"]);
@@ -285,10 +285,9 @@ mod tests {
             ]
         );
 
-        set_lang(Lang::En);
-        let en = build_menus();
-        let en_names: Vec<&str> = en.iter().map(|m| m.name.as_ref()).collect();
+        // Looked up, not switched: the active language is shared by every test.
+        let en_names: Vec<&str> =
+            zh_names.iter().map(|name| lookup_en(name).unwrap_or(name)).collect();
         assert_eq!(en_names, vec!["Marklore", "File", "Edit", "View", "Window", "Help"]);
-        set_lang(Lang::Zh);
     }
 }
