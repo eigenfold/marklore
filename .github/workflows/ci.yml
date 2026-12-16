@@ -5,7 +5,8 @@ name: Checks
 # Windows build; on Linux the architecture and design checks and the shrink-only
 # baselines, which need no build. Changes that touch only documentation skip it.
 # Started by hand it also builds the test executables for tests/e2e (window scripts on)
-# and runs the window suites with them (tests/e2e/ci.sh).
+# and runs the window suites with them (tests/e2e/ci.sh), unless its scope is quick: then the
+# Windows job compiles the gate once (scripts/check.sh --only quick) and the e2e jobs are skipped.
 on:
   push:
     branches: [main]
@@ -18,6 +19,11 @@ on:
         description: "Test the e2e executables of this earlier run instead of building them (run id)"
         required: false
         default: ""
+      scope:
+        description: "full, or quick for a fix round on a temporary branch (no e2e, the gate built once)"
+        type: choice
+        options: [full, quick]
+        default: full
 
 permissions:
   contents: read
@@ -70,7 +76,7 @@ jobs:
       - id: key
         shell: bash
         env:
-          KEY: checks-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml', '.cargo/**', '.github/workflows/ci.yml', 'scripts/check.sh', 'scripts/ci-file-times.pl', 'crates/**', 'vendor/**', 'assets/**', '!crates/marklore-gate/src/**', '!crates/marklore-gate/tests/**') }}
+          KEY: checks-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml', '.cargo/**', '.github/workflows/ci.yml', 'scripts/check.sh', 'scripts/ci-file-times.pl', 'crates/**', 'vendor/**', 'assets/**', '!crates/marklore-gate/src/**') }}
         run: echo "value=$KEY" >> "$GITHUB_OUTPUT"
 
       - id: cache
@@ -96,7 +102,12 @@ jobs:
         name: Build
         shell: bash
         run: |
-          cargo test --locked --no-run --workspace
+          if [ "${{ inputs.scope }}" = quick ]; then
+            cargo test --locked --no-run --workspace --exclude marklore-gate
+            cargo check --locked -p marklore-gate --bins --tests
+          else
+            cargo test --locked --no-run --workspace
+          fi
           cargo test --locked --no-run -p marklore-gate --bin marklore-gate --features shot
           cargo clippy --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
             -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
@@ -104,11 +115,12 @@ jobs:
       - name: Checks
         if: ${{ !cancelled() }}
         shell: bash
-        run: bash scripts/check.sh --only build
+        run: bash scripts/check.sh --only ${{ inputs.scope == 'quick' && 'quick' || 'build' }}
 
-      # Pull requests use the cache of their base branch and save none of their own.
+      # Only main saves the cache: a cache saved on another branch can be read only by that branch,
+      # and it would push main's out of the 10 GB the repository may keep.
       - id: record
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' && github.event_name != 'pull_request' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
         shell: bash
         run: perl scripts/ci-file-times.pl record
 
@@ -125,7 +137,7 @@ jobs:
   # For tests/e2e on a machine without a Rust toolchain: the gate build with window
   # scripts (`--features shot`) and roundtrip-check. Not release files.
   e2e-exes:
-    if: github.event_name == 'workflow_dispatch' && inputs.exes_run == ''
+    if: github.event_name == 'workflow_dispatch' && inputs.exes_run == '' && inputs.scope != 'quick'
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -157,7 +169,7 @@ jobs:
   # kept as an artifact for a week.
   e2e:
     needs: e2e-exes
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (needs.e2e-exes.result == 'success' || inputs.exes_run != '') }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.scope != 'quick' && (needs.e2e-exes.result == 'success' || inputs.exes_run != '') }}
     runs-on: windows-2022
     timeout-minutes: 60
     permissions:

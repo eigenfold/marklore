@@ -2,8 +2,10 @@
 # Every check a branch passes before it is merged:
 #   tests of every workspace crate, the gate's shot tests, the Windows build with the disk-write lint,
 #   the architecture checks (and their self-test), the design lint, and the shrink-only baselines.
-# Usage: bash scripts/check.sh [--only build|scripts] [BASE]
+# Usage: bash scripts/check.sh [--only build|quick|scripts] [BASE]
 #   --only build: only the checks that compile (test, shot, windows);
+#   --only quick: like build, but the gate is compiled for tests once (with shot) and only type-checked
+#     without it; for fix rounds on a temporary branch, never instead of a full run before a merge;
 #   --only scripts: only the script checks (arch, arch-selftest, design, baselines), which need no Rust.
 #   BASE (default origin/main): the baselines may not grow relative to the merge base with BASE.
 # Prints "== step" per check, the failing lines of each failed step, and "RESULT fail=N".
@@ -14,8 +16,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 only=all
 if [ "${1:-}" = --only ]; then
     case "${2:-}" in
-        build | scripts) only=$2 ;;
-        *) echo "usage: bash scripts/check.sh [--only build|scripts] [BASE]" >&2; exit 2 ;;
+        build | quick | scripts) only=$2 ;;
+        *) echo "usage: bash scripts/check.sh [--only build|quick|scripts] [BASE]" >&2; exit 2 ;;
     esac
     shift 2
 fi
@@ -60,13 +62,18 @@ baselines_shrink_only() {
     return $bad
 }
 
-if [ "$only" != scripts ]; then
+if [ "$only" = quick ]; then
+    step test cargo test -q --locked --no-fail-fast --workspace --exclude marklore-gate
+    step gate-check cargo check -q --locked -p marklore-gate --bins --tests
+elif [ "$only" != scripts ]; then
     step test cargo test -q --locked --workspace
+fi
+if [ "$only" != scripts ]; then
     step shot cargo test -q --locked -p marklore-gate --bin marklore-gate --features shot
     step windows "${win_cargo[@]}" clippy -q --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
         -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
 fi
-if [ "$only" != build ]; then
+if [ "$only" != build ] && [ "$only" != quick ]; then
     step arch bash scripts/arch-check.sh
     step arch-selftest bash scripts/arch-check-selftest.sh
     step design bash scripts/design-lint.sh

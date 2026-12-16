@@ -16,6 +16,8 @@ extern crate gpui_pre_platform as gpui_platform;
 mod ai_runs;
 mod ai_settings;
 mod aimarks;
+#[cfg(test)]
+mod appicon_tests;
 mod appshell;
 mod backlinks;
 mod bubble;
