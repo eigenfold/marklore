@@ -120,6 +120,24 @@ pub fn save_window_bounds(path: &Path, bounds: SavedWindowBounds) -> std::io::Re
     }
 }
 
+/// Records the Unix timestamp (seconds) of a completed update check and persists it to `path`.
+pub fn save_last_update_check(path: &Path, checked_at_secs: u64) -> std::io::Result<()> {
+    if checked_at_secs == 0 {
+        return Ok(());
+    }
+    let mut s = current();
+    if s.last_update_check == Some(checked_at_secs) {
+        return Ok(());
+    }
+    s.last_update_check = Some(checked_at_secs);
+    set(s.clone());
+    if path.as_os_str().is_empty() {
+        Ok(())
+    } else {
+        s.save(path)
+    }
+}
+
 /// Updates the remembered `首行为表头` / `首列为表头` choices of the table
 /// picker and its form, and persists them to `path`.
 pub fn save_table_insert_headers(path: &Path, header: bool, row_header: bool) -> std::io::Result<()> {
@@ -1095,6 +1113,8 @@ pub struct Settings {
     pub startup_tabs: StartupTabs,
     /// Electron `checkUpdates`: ask GitHub for a new version at start (off by default).
     pub check_updates: bool,
+    /// Unix timestamp (seconds) of the last completed update check (`desktop_update.rs`).
+    pub last_update_check: Option<u64>,
     pub search_exclude: Vec<String>,
     pub library_roots: Option<LibraryRoots>,
     /// The library sidebar's dragged width; None: the responsive default.
@@ -1301,6 +1321,7 @@ impl Default for Settings {
             close_to_tray: false,
             startup_tabs: StartupTabs::NotForFiles,
             check_updates: false,
+            last_update_check: None,
             search_exclude: Vec::new(),
             library_roots: None,
             library_width: None,
@@ -1592,6 +1613,9 @@ impl Settings {
                 "close_to_tray" => s.close_to_tray = matches!(val, "true" | "1"),
                 "startup_tabs" => s.startup_tabs = StartupTabs::from_setting(val),
                 "check_updates" | "checkUpdates" => s.check_updates = matches!(val, "true" | "1"),
+                "last_update_check" | "lastUpdateCheck" => {
+                    s.last_update_check = val.parse::<u64>().ok().filter(|&t| t > 0);
+                }
                 "library_roots" => s.library_roots = LibraryRoots::parse(val),
                 "library_width" => {
                     use crate::shell_style::sidebar::{WIDTH_MAX, WIDTH_MIN};
@@ -1769,6 +1793,9 @@ impl Settings {
         }
         if let Some(wb) = self.window_bounds {
             out.push_str(&format!("window_bounds={}\n", wb.serialize()));
+        }
+        if let Some(ts) = self.last_update_check.filter(|&t| t > 0) {
+            out.push_str(&format!("last_update_check={ts}\n"));
         }
         for p in &self.search_exclude {
             out.push_str("search_exclude=");
@@ -3071,6 +3098,40 @@ mod tests {
             assert!(!parsed.show_source_button, "raw={raw}");
             assert!(!Settings::parse(&parsed.serialize()).show_source_button);
         }
+    }
+
+    #[test]
+    fn last_update_check_round_trips_and_persists() {
+        let def = Settings::default();
+        assert_eq!(def.last_update_check, None);
+        assert!(!def.serialize().contains("last_update_check"));
+
+        let parsed = Settings::parse("last_update_check=1700000000\n");
+        assert_eq!(parsed.last_update_check, Some(1_700_000_000));
+        assert_eq!(Settings::parse(&parsed.serialize()).last_update_check, Some(1_700_000_000));
+
+        let camel = Settings::parse("lastUpdateCheck=1700000001\n");
+        assert_eq!(camel.last_update_check, Some(1_700_000_001));
+
+        for bad in [
+            "last_update_check=0\n",
+            "last_update_check=-1\n",
+            "last_update_check=abc\n",
+        ] {
+            assert_eq!(Settings::parse(bad).last_update_check, None, "bad: {bad}");
+        }
+
+        let _lock = current_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let prev = current();
+        set(Settings::default());
+        let dir = std::env::temp_dir().join(format!("marklore-settings-updchk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("marklore-gate.settings");
+        save_last_update_check(&path, 1_700_000_123).unwrap();
+        assert_eq!(Settings::load(&path).last_update_check, Some(1_700_000_123));
+        let _ = std::fs::remove_dir_all(&dir);
+        set(prev);
     }
 
     fn current_test_lock() -> &'static std::sync::Mutex<()> {
