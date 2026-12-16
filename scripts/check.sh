@@ -32,7 +32,8 @@ step() {
     echo "== $name"
     if ! "$@" > "$logs/$name.log" 2>&1; then
         fail=$((fail + 1))
-        grep -E "^error|^ERROR|FAILED|panicked|^FAIL|^assertion|^ +(left|right):" "$logs/$name.log" | head -30
+        # A panic's message is on the lines after it.
+        awk '/^error|^ERROR|FAILED|^FAIL|^assertion|^ +(left|right):/ { print; next } /panicked/ { print; n = 2; next } n > 0 { print; n-- }' "$logs/$name.log" | head -30
         grep -qE "^error|^ERROR|FAILED|panicked|^FAIL" "$logs/$name.log" || tail -5 "$logs/$name.log"
     fi
 }

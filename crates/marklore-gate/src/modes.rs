@@ -205,6 +205,19 @@ pub struct ModeState {
     pub(crate) source_toolbar: Cell<(usize, bool)>,
     /// True when `Editor::status` holds a save error message (avoids prefix-matching localized text).
     pub(crate) save_failed: bool,
+    /// The reading pins of the last Edit/Read switch; written only in `set_mode`.
+    return_pin: Option<ReturnPin>,
+}
+
+/// A switch back before the view has moved lands where the earlier mode was,
+/// instead of on a line picked again in the other mode's wrapping.
+pub(crate) struct ReturnPin {
+    /// The mode the switch left, and the pin captured there.
+    back_mode: Mode,
+    back_pin: crate::quoteedit::ReadingPin,
+    /// The pin the switch installed in the mode it entered.
+    shown: crate::quoteedit::ReadingPin,
+    doc_rev: u64,
 }
 
 /// The mode a note opens in. Electron opens every note in Read (`app.js` `mode: "read"`);
@@ -249,6 +262,7 @@ impl Default for ModeState {
             source_list: None,
             source_toolbar: Cell::new((0, false)),
             save_failed: false,
+            return_pin: None,
         }
     }
 }
@@ -1055,6 +1069,7 @@ impl Editor {
         self.scrollbar.cancel(&self.list);
         self.reveal = 0;
         self.zoom_pin = None;
+        self.clear_reading_pin();
         if from == Mode::Source {
             let Some(src) = self.modes.source.clone() else { return };
             let _ = self.commit_pending_source(cx);
@@ -1180,13 +1195,25 @@ impl Editor {
                 }
             }
             to => {
+                let was_split = self.is_split_shown();
+                let mut mode_pin = self.capture_mode_reading_pin();
+                let back_pin = self
+                    .modes
+                    .return_pin
+                    .take()
+                    .filter(|r| r.back_mode == to && r.doc_rev == self.doc_rev && self.reading_pin_holds(&r.shown))
+                    .map(|r| r.back_pin);
                 if self.bubble.focus.is_focused(window) {
                     window.focus(&self.focus, cx);
                 }
                 self.bubble.clear_shown();
                 if to == Mode::Read {
                     if self.is_split_shown() {
+                        let before_rev = self.doc_rev;
                         self.flush_source_before_save(cx);
+                        if self.doc_rev != before_rev {
+                            mode_pin = None;
+                        }
                         self.modes.source = None;
                     }
                     self.leave_tab(window, cx);
@@ -1225,6 +1252,16 @@ impl Editor {
                     self.reveal_block(self.list.logical_scroll_top().item_ix);
                 }
                 self.list.remeasure_items(0..self.list.item_count());
+                if let Some(fresh) = mode_pin {
+                    let pin = back_pin.unwrap_or_else(|| fresh.clone());
+                    self.modes.return_pin = Some(ReturnPin {
+                        back_mode: from,
+                        back_pin: fresh,
+                        shown: pin.clone(),
+                        doc_rev: self.doc_rev,
+                    });
+                    self.install_mode_reading_pin(pin, was_split != self.is_split_shown());
+                }
             }
         }
         cx.notify();
@@ -2420,5 +2457,402 @@ mod tests {
         assert!(state.save_failed);
         state.save_failed = false;
         assert!(!state.save_failed);
+    }
+
+    #[cfg(feature = "shot")]
+    fn modepin_style() -> crate::textblock::TextStyle {
+        let font = gpui::font("sans");
+        crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    fn modepin_list_note() -> String {
+        let mut out = String::new();
+        for i in 0..=20 {
+            out.push_str(&format!(
+                "- Entry {i:02}: alpha<br>beta<br>gamma [^fn1] extra words to wrap in narrow split view\n"
+            ));
+        }
+        for i in 21..80 {
+            out.push_str(&format!("- Entry {i:02}: plain `code_{i:02}`\n"));
+        }
+        out.push_str("\n[^fn1]: Footnote definition body for mode switch test.\n");
+        out
+    }
+
+    /// Draws frames until the reading pin of a mode switch has settled (at most 8).
+    #[cfg(feature = "shot")]
+    fn settle_mode_pin(vcx: &mut gpui::VisualTestContext, ed: &Entity<Editor>) {
+        vcx.run_until_parked();
+        for _ in 0..8 {
+            if !vcx.update(|_, cx| ed.read(cx).has_pending_pin()) {
+                return;
+            }
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    fn scroll_path_near_top(
+        vcx: &mut gpui::VisualTestContext,
+        ed: &Entity<Editor>,
+        path: &marklore_core::edit::TextPath,
+        top_margin: gpui::Pixels,
+    ) {
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.list.scroll_to(ListOffset { item_ix: path.block, offset_in_item: px(1100.0) });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        for _ in 0..8 {
+            let found = vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| {
+                    let eff_top = e.effective_drag_viewport().top();
+                    let Some((b, _)) = e.painted.get(path) else {
+                        e.list.scroll_by(px(320.0));
+                        cx.notify();
+                        return false;
+                    };
+                    let dy = b.top() - (eff_top + top_margin);
+                    if f32::from(dy).abs() > 0.5 {
+                        e.list.scroll_by(dy);
+                        cx.notify();
+                    }
+                    true
+                })
+            });
+            vcx.run_until_parked();
+            if found {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn edit_read_switch_keeps_reading_line_in_long_list() {
+        use gpui::size;
+        use marklore_core::edit::{Step, TextPath};
+        use std::path::PathBuf;
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let text = modepin_list_note();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text(
+                PathBuf::from("Note.md"),
+                text,
+                None,
+                modepin_style(),
+                "test",
+                100,
+                PathBuf::new(),
+                cx,
+            )
+        });
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx));
+        });
+        settle_mode_pin(vcx, &ed);
+
+        let p50 = TextPath { block: 0, steps: vec![Step::List(50, 0)], cell: None };
+        scroll_path_near_top(vcx, &ed, &p50, px(12.0));
+
+        let (y0, caret0, sel0) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let eff = e.effective_drag_viewport();
+            let b = e.painted.get(&p50).expect("entry 50 painted in Edit").0;
+            assert!(
+                b.top() >= eff.top() - px(4.0) && b.top() < eff.top() + px(40.0),
+                "entry 50 should sit near viewport top: top={:?}, eff={:?}",
+                b.top(),
+                eff.top()
+            );
+            assert_eq!(e.list.logical_scroll_top().item_ix, 0);
+            assert!(e.list.logical_scroll_top().offset_in_item > px(800.0));
+            (b.top(), e.caret.clone(), e.sel())
+        });
+
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(Mode::Read, w, cx));
+        });
+        settle_mode_pin(vcx, &ed);
+
+        let y_read = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.modes.mode, Mode::Read);
+            assert!(!e.has_pending_pin());
+            assert_eq!(e.caret, caret0);
+            assert_eq!(e.sel(), sel0);
+            e.painted.get(&p50).expect("entry 50 painted in Read").0.top()
+        });
+        assert!(
+            f32::from(y_read - y0).abs() <= 1.0,
+            "Edit -> Read jumped reading line: y0={y0:?} y_read={y_read:?}"
+        );
+
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx));
+        });
+        settle_mode_pin(vcx, &ed);
+
+        let y_edit = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.modes.mode, Mode::Edit);
+            assert!(!e.has_pending_pin());
+            assert_eq!(e.caret, caret0);
+            assert_eq!(e.sel(), sel0);
+            e.painted.get(&p50).expect("entry 50 painted back in Edit").0.top()
+        });
+        assert!(
+            f32::from(y_edit - y0).abs() <= 1.0,
+            "Read -> Edit jumped reading line: y0={y0:?} y_edit={y_edit:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn edit_read_switch_keeps_reading_line_with_split_source_pane() {
+        use gpui::size;
+        use marklore_core::edit::{Step, TextPath};
+        use std::path::PathBuf;
+
+        struct SplitHost(Entity<Editor>);
+        impl gpui::Render for SplitHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let split = self.0.read(cx).is_split_shown();
+                let mut row = div().size_full().flex().flex_row();
+                if split {
+                    row = row.child(div().w(px(500.0)).h_full().flex_none());
+                }
+                row.child(div().flex_1().min_w_0().h_full().child(self.0.clone()))
+            }
+        }
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let text = modepin_list_note();
+        let (host, vcx) = cx.add_window_view(|_, cx| {
+            let ed = cx.new(|cx| {
+                Editor::from_text(
+                    PathBuf::from("Note.md"),
+                    text,
+                    None,
+                    modepin_style(),
+                    "test",
+                    100,
+                    PathBuf::new(),
+                    cx,
+                )
+            });
+            cx.observe(&ed, |_, _, cx| cx.notify()).detach();
+            SplitHost(ed)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        let ed = vcx.update(|_, cx| host.read(cx).0.clone());
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.modes.rich_ok = false;
+                e.modes.rich_blocked = true;
+                e.set_mode(Mode::Edit, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        let p50 = TextPath { block: 0, steps: vec![Step::List(50, 0)], cell: None };
+        scroll_path_near_top(vcx, &ed, &p50, px(12.0));
+
+        let (y0, edit_w) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.is_split_shown());
+            let w = e.list.viewport_bounds().size.width;
+            assert!(w < px(600.0), "split preview should be narrowed: {w:?}");
+            let b = e.painted.get(&p50).expect("entry 50 painted in split Edit").0;
+            (b.top(), w)
+        });
+
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(Mode::Read, w, cx));
+        });
+        settle_mode_pin(vcx, &ed);
+
+        let (y_read, read_w) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.modes.mode, Mode::Read);
+            assert!(!e.is_split_shown());
+            assert!(!e.has_pending_pin());
+            (
+                e.painted.get(&p50).expect("entry 50 painted in Read").0.top(),
+                e.list.viewport_bounds().size.width,
+            )
+        });
+        assert!(
+            read_w > edit_w + px(200.0),
+            "Read mode should widen preview: edit_w={edit_w:?} read_w={read_w:?}"
+        );
+        assert!(
+            f32::from(y_read - y0).abs() <= 1.0,
+            "Split Edit -> Read jumped reading line: y0={y0:?} y_read={y_read:?}"
+        );
+
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx));
+        });
+        settle_mode_pin(vcx, &ed);
+
+        let (y_edit, edit_w2) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.modes.mode, Mode::Edit);
+            assert!(e.is_split_shown());
+            assert!(!e.has_pending_pin());
+            (
+                e.painted.get(&p50).expect("entry 50 painted back in split Edit").0.top(),
+                e.list.viewport_bounds().size.width,
+            )
+        });
+        assert!(edit_w2 < px(600.0));
+        assert!(
+            f32::from(y_edit - y0).abs() <= 1.0,
+            "Read -> Split Edit jumped reading line: y0={y0:?} y_edit={y_edit:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn edit_read_switch_keeps_line_inside_tall_paragraph_and_clears_pin_on_scroll() {
+        use gpui::{point, size};
+        use marklore_core::edit::TextPath;
+        use std::path::PathBuf;
+
+        let mut text = String::new();
+        for i in 0..15 {
+            text.push_str(&format!("- Entry {i:02}: alpha<br>beta<br>gamma [^fn1]\n"));
+        }
+        text.push('\n');
+        for i in 0..8 {
+            text.push_str(&format!(
+                "Lead {i:02} alpha<br>beta<br>gamma [^fn1] inside the top of the tall paragraph. "
+            ));
+        }
+        for i in 0..40 {
+            text.push_str(&format!(
+                "Sentence {i:02} inside the tall paragraph wraps across many lines in the column so the viewport top sits well below its first line. "
+            ));
+        }
+        text.push_str("\n\n");
+        for i in 0..20 {
+            text.push_str(&format!(
+                "Trailing paragraph {i:02} keeping enough room below the tall paragraph.\n\n"
+            ));
+        }
+        text.push_str("[^fn1]: Footnote definition for tall paragraph test.\n");
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text(
+                PathBuf::from("Note.md"),
+                text,
+                None,
+                modepin_style(),
+                "test",
+                100,
+                PathBuf::new(),
+                cx,
+            )
+        });
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx));
+        });
+        settle_mode_pin(vcx, &ed);
+
+        let p_tall = TextPath::top(1);
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.list.scroll_to(ListOffset { item_ix: 1, offset_in_item: px(0.0) });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                let eff_top = e.effective_drag_viewport().top();
+                let b = e.painted.get(&p_tall).expect("tall paragraph painted").0;
+                e.list.scroll_by(b.top() - eff_top + px(350.0));
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+
+        let (char_at, up, y0) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let eff = e.effective_drag_viewport();
+            let (b, lay) = e.painted.get(&p_tall).expect("tall paragraph painted after scroll");
+            assert!(b.top() < eff.top() - px(100.0), "top should sit above viewport: {:?}", b.top());
+            assert!(b.bottom() > eff.top() + px(100.0), "bottom should sit below viewport top: {:?}", b.bottom());
+            let (at, up) = lay.hit_for(point(px(0.0), eff.top() - b.top()));
+            let y = b.top() + lay.caret_rect(at, up).origin.y;
+            (at, up, y)
+        });
+
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(Mode::Read, w, cx));
+        });
+        settle_mode_pin(vcx, &ed);
+
+        let y_read = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(!e.has_pending_pin());
+            let (b, lay) = e.painted.get(&p_tall).expect("tall paragraph painted in Read");
+            b.top() + lay.caret_rect(char_at, up).origin.y
+        });
+        assert!(
+            f32::from(y_read - y0).abs() <= 1.0,
+            "Edit -> Read jumped inside tall paragraph: y0={y0:?} y_read={y_read:?}"
+        );
+
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx));
+        });
+        settle_mode_pin(vcx, &ed);
+
+        let y_edit = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(!e.has_pending_pin());
+            let (b, lay) = e.painted.get(&p_tall).expect("tall paragraph painted back in Edit");
+            b.top() + lay.caret_rect(char_at, up).origin.y
+        });
+        assert!(
+            f32::from(y_edit - y0).abs() <= 1.0,
+            "Read -> Edit jumped inside tall paragraph: y0={y0:?} y_edit={y_edit:?}"
+        );
+
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                let pin = e.capture_mode_reading_pin().expect("pin captured");
+                e.install_mode_reading_pin(pin, false);
+                assert!(e.has_pending_pin());
+                e.note_manual_scroll(cx);
+                assert!(!e.has_pending_pin());
+            });
+        });
     }
 }

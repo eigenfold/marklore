@@ -5118,10 +5118,10 @@ impl Render for Editor {
                             post.update(cx, |e, ecx| {
                                 e.painted_doc_rev = e.doc_rev;
                                 let list_w = f32::from(e.list.viewport_bounds().size.width);
-                                if !e.modes.window_live_resize.get()
+                                let width_remeasured = !e.modes.window_live_resize.get()
                                     && list_w > 1.0
-                                    && (list_w - e.last_list_w).abs() > 0.5
-                                {
+                                    && (list_w - e.last_list_w).abs() > 0.5;
+                                if width_remeasured {
                                     e.last_list_w = list_w;
                                     e.list.remeasure();
                                     ecx.notify();
@@ -5130,7 +5130,7 @@ impl Render for Editor {
                                 e.sync_math_pop_anchor(window, ecx);
                                 e.snapshot_images();
                                 e.last_post_img_state = (e.image_editing(), crate::settings::revision());
-                                e.flush_post_paint_drag_and_pin(window, ecx);
+                                e.flush_post_paint_drag_and_pin(width_remeasured, window, ecx);
                             });
                         }
                         if post.read(cx).needs_post_paint(window) {
