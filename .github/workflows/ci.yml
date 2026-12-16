@@ -1,9 +1,9 @@
 name: Checks
 
-# Every push to main and every pull request runs scripts/check.sh on Windows:
-# the tests of every crate, the gate's screenshot tests, clippy on the Windows
-# build, the architecture and design checks, and the shrink-only baselines.
-# Changes that touch only documentation skip it.
+# Every push to main and every pull request runs scripts/check.sh in two jobs at once:
+# on Windows the tests of every crate, the gate's screenshot tests and clippy on the
+# Windows build; on Linux the architecture and design checks and the shrink-only
+# baselines, which need no build. Changes that touch only documentation skip it.
 # Started by hand it also builds the test executables for tests/e2e (window scripts on).
 on:
   push:
@@ -26,14 +26,27 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  windows:
-    runs-on: windows-2022
-    timeout-minutes: 90
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       # The baselines check compares with the merge base, so it needs the history.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+
+      # A pull request is measured against its base branch, a push against the
+      # commit it replaced, a manual run against main.
+      - name: Checks
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || (github.event_name == 'push' && !startsWith(github.event.before, '0000000') && github.event.before) || 'origin/main' }}
+        run: bash scripts/check.sh --only scripts "$BASE"
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Rust toolchain
         shell: bash
@@ -82,14 +95,10 @@ jobs:
           cargo clippy --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
             -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
 
-      # A pull request is measured against its base branch, a push against the
-      # commit it replaced, a manual run against main.
       - name: Checks
         if: ${{ !cancelled() }}
         shell: bash
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || (github.event_name == 'push' && !startsWith(github.event.before, '0000000') && github.event.before) || 'origin/main' }}
-        run: bash scripts/check.sh "$BASE"
+        run: bash scripts/check.sh --only build
 
       # Pull requests use the cache of their base branch and save none of their own.
       - id: record

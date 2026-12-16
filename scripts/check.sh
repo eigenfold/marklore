@@ -2,13 +2,23 @@
 # Every check a branch passes before it is merged:
 #   tests of every workspace crate, the gate's shot tests, the Windows build with the disk-write lint,
 #   the architecture checks (and their self-test), the design lint, and the shrink-only baselines.
-# Usage: bash scripts/check.sh [BASE]
+# Usage: bash scripts/check.sh [--only build|scripts] [BASE]
+#   --only build: only the checks that compile (test, shot, windows);
+#   --only scripts: only the script checks (arch, arch-selftest, design, baselines), which need no Rust.
 #   BASE (default origin/main): the baselines may not grow relative to the merge base with BASE.
 # Prints "== step" per check, the failing lines of each failed step, and "RESULT fail=N".
 # Exits 0 only when every check passed. Runs on Linux (Windows build via cargo xwin) and on Windows.
 set -u
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+only=all
+if [ "${1:-}" = --only ]; then
+    case "${2:-}" in
+        build | scripts) only=$2 ;;
+        *) echo "usage: bash scripts/check.sh [--only build|scripts] [BASE]" >&2; exit 2 ;;
+    esac
+    shift 2
+fi
 base_ref=${1:-origin/main}
 fail=0
 logs=$(mktemp -d)
@@ -50,14 +60,18 @@ baselines_shrink_only() {
     return $bad
 }
 
-step test cargo test -q --locked --workspace
-step shot cargo test -q --locked -p marklore-gate --bin marklore-gate --features shot
-step windows "${win_cargo[@]}" clippy -q --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
-    -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
-step arch bash scripts/arch-check.sh
-step arch-selftest bash scripts/arch-check-selftest.sh
-step design bash scripts/design-lint.sh
-step baselines baselines_shrink_only
+if [ "$only" != scripts ]; then
+    step test cargo test -q --locked --workspace
+    step shot cargo test -q --locked -p marklore-gate --bin marklore-gate --features shot
+    step windows "${win_cargo[@]}" clippy -q --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
+        -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
+fi
+if [ "$only" != build ]; then
+    step arch bash scripts/arch-check.sh
+    step arch-selftest bash scripts/arch-check-selftest.sh
+    step design bash scripts/design-lint.sh
+    step baselines baselines_shrink_only
+fi
 
 echo "RESULT fail=$fail"
 [ "$fail" -eq 0 ]
