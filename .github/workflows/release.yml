@@ -1,6 +1,6 @@
 name: Release build
 
-# Builds the Windows release assets from a tag (or by hand) and attaches them
+# Builds the Windows and macOS release assets from a tag (or by hand) and attaches them
 # to a draft release once the tests pass. Publishing the draft stays a manual
 # step. The assets are also kept as a workflow artifact, even when tests fail.
 on:
@@ -189,9 +189,61 @@ jobs:
         timeout-minutes: 10
         run: ./scripts/smoke-install.ps1 -OutDir dist
 
+  package-macos:
+    needs: preflight
+    if: needs.preflight.outputs.build == 'true'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
+          rustup default "$RUST_TOOLCHAIN"
+          rustc -V
+          cargo -V
+          sw_vers
+
+      - id: cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: release-package-macos-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-package-macos-registry-
+
+      - name: Build and package (.app, .dmg)
+        run: bash scripts/package-mac.sh
+
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: release-package-macos-registry-${{ hashFiles('Cargo.lock') }}
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: marklore-macos-arm64
+          path: target/dist-mac/*.dmg
+          if-no-files-found: error
+
+      - name: Mount, verify and launch (smoke test)
+        timeout-minutes: 10
+        run: |
+          shopt -s nullglob
+          dmgs=(target/dist-mac/Marklore-v*-macos-arm64.dmg)
+          [ "${#dmgs[@]}" -eq 1 ] || { echo "Expected 1 .dmg, found ${#dmgs[@]}" >&2; exit 1; }
+          bash scripts/smoke-mac.sh "${dmgs[0]}"
+
   # Only assets whose tests passed get build provenance and a draft release.
   draft:
-    needs: [preflight, tests, package]
+    needs: [preflight, tests, package, package-macos]
     if: needs.preflight.outputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
@@ -204,12 +256,34 @@ jobs:
           name: marklore-windows-x64
           path: dist
 
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: marklore-macos-arm64
+          path: dist
+
+      - name: Merge and verify checksums
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          sums="SHA256SUMS-v${ver}.txt"
+          dmg="Marklore-v${ver}-macos-arm64.dmg"
+          cd dist
+          test -f "$sums"
+          test -f "$dmg"
+          rm -f -- *.dmg.sha256
+          hash="$(sha256sum "$dmg" | awk '{print tolower($1)}')"
+          printf '%s  %s\n' "$hash" "$dmg" >> "$sums"
+          tr -d '\r' < "$sums" | sha256sum -c --strict -
+
       - name: Build provenance
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
             dist/*.exe
             dist/*.zip
+            dist/*.dmg
 
       - name: Draft release
         env:
