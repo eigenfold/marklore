@@ -89,7 +89,6 @@ pub struct Shell {
     /// Untitled notes made so far (each gets its own place until Save As).
     pub(crate) untitled_seq: usize,
     pub(crate) win_chrome: crate::winchrome::WinChromeState,
-    pub(crate) single_instance: Option<crate::desktop::SingleInstanceGuard>,
     pub(crate) desktop: crate::desktop::DesktopState,
     fonts: crate::fonts::FontStore,
     note_peek: Entity<crate::linkpreview::NotePeek>,
@@ -205,7 +204,6 @@ impl Shell {
             showcase: Default::default(),
             untitled_seq: 0,
             win_chrome: Default::default(),
-            single_instance: None,
             desktop: crate::desktop::DesktopState::new(crate::appshell::scripted()),
             fonts: crate::fonts::FontStore::default(),
             note_peek,
@@ -1237,6 +1235,26 @@ impl Shell {
         cx.notify();
     }
 
+    pub(crate) fn finish_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let quit = self.disk.quit_after_close;
+        window.remove_window();
+        if quit {
+            cx.defer(|cx| cx.quit());
+        }
+    }
+
+    pub(crate) fn flush_for_app_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disk.closing {
+            return;
+        }
+        if let Some(editor) = self.editor() {
+            editor.update(cx, |e, cx| e.commit_prop_edit(false, window, cx));
+        }
+        let _ = self.flush_session_for_close(cx);
+        self.save_window_bounds(window);
+        self.disk.closing = true;
+    }
+
     pub(crate) fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.desktop.status.portable_busy || !self.accepting_input() {
             return false;
@@ -1338,6 +1356,7 @@ impl Shell {
         }
         if matches!(choice, Choice::Cancel) {
             self.disk.closing = false;
+            self.disk.quit_after_close = false;
             self.disk.closing_session = None;
             self.tab_ext.pending_batch_close.clear();
             self.restore_focus(window, cx);
@@ -1353,7 +1372,9 @@ impl Shell {
                 let untitled = self.tabs[pending.ix].untitled;
                 self.clear_closing_draft(&path, untitled);
                 self.remove(pending.ix, window, cx);
-                if self.request_window_close(window, cx) { window.remove_window(); }
+                if self.request_window_close(window, cx) {
+                    self.finish_window_close(window, cx);
+                }
             }
         }
     }
@@ -1380,24 +1401,6 @@ impl Shell {
 
     pub(crate) fn theme(&self) -> Theme {
         crate::theme::current()
-    }
-
-    pub(crate) fn start_single_instance(
-        &mut self,
-        guard: crate::desktop::SingleInstanceGuard,
-        inbox: crate::desktop::HandoffInbox,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.single_instance = Some(guard);
-        cx.spawn_in(window, async move |this, cx| {
-            while let Some(handoff) = inbox.next().await {
-                let _ = this.update_in(cx, |shell, window, cx| {
-                    shell.handle_second_instance(handoff.paths, handoff.background, window, cx);
-                });
-            }
-        })
-        .detach();
     }
 
     pub(crate) fn handle_second_instance(

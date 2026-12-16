@@ -77,6 +77,9 @@ pub struct DiskState {
     /// The window is closing (a save question is open): the session is not
     /// written again, so notes closed on the way out stay in it.
     pub(crate) closing: bool,
+    /// Whether completing the current window close must also quit the whole
+    /// process (`quit_from_pipe`, `quit_from_tray`, or macOS Quit).
+    pub(crate) quit_after_close: bool,
     pub(crate) _session_task: Option<Task<()>>,
     /// Debounced session save after edits/dirty state changes.
     pub(crate) session_debounce: Option<Task<()>>,

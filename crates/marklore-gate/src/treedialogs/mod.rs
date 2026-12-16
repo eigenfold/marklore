@@ -1669,6 +1669,7 @@ impl Shell {
             }
             Err(e) => {
                 self.disk.closing = false;
+                self.disk.quit_after_close = false;
                 self.show_toast(tf!("保存失败：{}", e), false, cx);
                 self.restore_focus(window, cx);
                 return;
@@ -1676,6 +1677,7 @@ impl Shell {
         };
         let Some(folder) = t.parent().filter(|p| !p.as_os_str().is_empty()) else {
             self.disk.closing = false;
+            self.disk.quit_after_close = false;
             self.show_toast(marklore_core::i18n::t("保存失败：无效路径").to_string(), false, cx);
             self.restore_focus(window, cx);
             return;
@@ -1684,6 +1686,7 @@ impl Shell {
             Ok(f) => f,
             Err(e) => {
                 self.disk.closing = false;
+                self.disk.quit_after_close = false;
                 self.show_toast(
                     tf!(
                         "保存失败：{}：{}",
@@ -1699,6 +1702,7 @@ impl Shell {
         };
         let Some(fname) = t.file_name() else {
             self.disk.closing = false;
+            self.disk.quit_after_close = false;
             self.show_toast(marklore_core::i18n::t("保存失败：无效路径").to_string(), false, cx);
             self.restore_focus(window, cx);
             return;

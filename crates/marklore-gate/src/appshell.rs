@@ -844,6 +844,7 @@ impl Shell {
             let Some(ix) = s.index_of(id) else { return };
             let Some(chosen) = chosen else {
                 s.disk.closing = false;
+                s.disk.quit_after_close = false;
                 s.tab_ext.pending_batch_close.clear();
                 return s.restore_focus(w, cx);
             };

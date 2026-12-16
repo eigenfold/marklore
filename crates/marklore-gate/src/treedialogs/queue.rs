@@ -1153,6 +1153,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     SaveAfter::SaveAsClose(_) => {
                         this_shell.disk.closing = false;
+                        this_shell.disk.quit_after_close = false;
                         this_shell.tab_ext.pending_batch_close.clear();
                         this_shell.show_toast(tf!("保存失败：{}", err), false, cx);
                         this_shell.restore_focus(window, cx);
@@ -1297,6 +1298,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     }
                                     SaveAfter::SaveAsClose(_) => {
                                         shell.disk.closing = false;
+                                        shell.disk.quit_after_close = false;
                                         shell.tab_ext.pending_batch_close.clear();
                                         shell.show_toast(
                                             tf!("保存失败：{}", err),
@@ -1308,6 +1310,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 }
                             } else {
                                 shell.disk.closing = false;
+                                shell.disk.quit_after_close = false;
                                 shell.tab_ext.pending_batch_close.clear();
                                 shell.show_toast(tf!("保存失败：{}", err), false, cx);
                             }
@@ -1405,6 +1408,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         }
                         Err(err) => {
                             shell.disk.closing = false;
+                            shell.disk.quit_after_close = false;
                             shell.tab_ext.pending_batch_close.clear();
                             shell.show_toast(tf!("保存失败：{}", err), false, cx);
                             shell.restore_focus(window, cx);
@@ -2798,7 +2802,7 @@ pub(super) fn finish_tree_op(this_shell: &mut Shell,
 ) {
     clear_active_task(this_shell, clear_save_close);
     if close_window && this_shell.request_window_close(window, cx) {
-        window.remove_window();
+        this_shell.finish_window_close(window, cx);
     }
     pump_tree_op_queue(this_shell, window, cx);
 }
@@ -2813,6 +2817,7 @@ pub(super) fn finish_after_close(this_shell: &mut Shell,
 ) {
     if after.is_some() && !draft_unchanged {
         this_shell.disk.closing = false;
+        this_shell.disk.quit_after_close = false;
         this_shell.tab_ext.pending_batch_close.clear();
         this_shell.restore_focus(window, cx);
         return;
@@ -2829,7 +2834,7 @@ pub(super) fn finish_after_close(this_shell: &mut Shell,
                 this_shell.remove(ix, window, cx);
             }
             if !defer_window_close && this_shell.request_window_close(window, cx) {
-                window.remove_window();
+                this_shell.finish_window_close(window, cx);
             }
         }
         None => this_shell.restore_focus(window, cx),

@@ -118,6 +118,7 @@ mod winresize;
 mod words;
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use gpui::prelude::*;
 use gpui::{App, Bounds, FontStyle, FontWeight, TitlebarOptions, WindowBounds, WindowOptions, px, size};
@@ -952,8 +953,6 @@ fn main() {
     if let Some(s) = &session {
         diagram_view::seed_known_sizes(&s.diagram_sizes);
     }
-    let (file, incoming) = split_startup_paths(&args.paths, script.is_some());
-    let recent = if script.is_none() { appshell::Recent::load(&appshell::recent_path()) } else { appshell::Recent::default() };
     let explicit_size = args.size;
     let background = args.background && args.paths.is_empty() && cfg!(windows);
     if initial_settings.migrate_library(session.as_ref().and_then(|s| s.root.as_deref())) {
@@ -970,6 +969,7 @@ fn main() {
     marklore_core::i18n::set_lang(initial_lang);
     let shown_target = args.paths.first().map(|p| p.display().to_string()).unwrap_or_else(|| "(start page)".into());
     log(&format!("note: {} (zoom={}%, theme={}, lang={}, settings={})", shown_target, zoom_pct, initial_theme.as_str(), initial_lang.as_str(), settings.display()));
+    let scripted = script.is_some();
     let app = gpui_platform::application();
     // An in-app restart (update, portable mode) brings every tab back.
     let app = if script.is_none() {
@@ -984,10 +984,86 @@ fn main() {
         (Some(_), Some(next)) => app.with_restart_arguments(vec!["--script".into(), next]),
         _ => app,
     };
+    let startup_urls: Arc<Mutex<Option<Vec<PathBuf>>>> = Arc::new(Mutex::new(Some(Vec::new())));
+    let url_inbox = desktop::HandoffInbox::default();
+    {
+        let startup_urls = Arc::clone(&startup_urls);
+        let url_inbox = url_inbox.clone();
+        app.on_open_urls(move |urls| {
+            let paths = desktop::resolve_open_urls(&urls);
+            if paths.is_empty() {
+                return;
+            }
+            log(&format!(
+                "open-urls: {} path(s): {}",
+                paths.len(),
+                paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "),
+            ));
+            let mut early = startup_urls.lock().unwrap();
+            if let Some(pending) = early.as_mut() {
+                pending.extend(paths);
+            } else {
+                url_inbox.push(desktop::Handoff {
+                    paths,
+                    background: false,
+                    quit: false,
+                });
+            }
+        });
+    }
+    app.on_reopen(move |cx: &mut App| {
+        if cx.try_global::<AppHost>().is_some_and(|h| !h.scripted) {
+            open_or_activate_shell_window(Vec::new(), None, cx);
+        }
+    });
+    let mut cli_paths = args.paths;
+    let restarted = args.restarted;
+    let (mut single_guard, single_inbox) = match single_instance {
+        desktop::SingleInstance::Primary(guard, inbox) => (Some(guard), Some(inbox)),
+        _ => (None, None),
+    };
+    let initial_session = session;
+    let mut initial_recent = if !scripted {
+        Some(appshell::Recent::load(&appshell::recent_path()))
+    } else {
+        Some(appshell::Recent::default())
+    };
     app.run(move |cx: &mut App| {
         startup::mark("app running");
         ai_runs::recover(cx);
-        cx.on_app_quit(|cx| ai_runs::close(cx)).detach();
+        let guard = single_guard.take();
+        let backend = if cfg!(feature = "fast") { "gpui-fast 0.1.22" } else { "gpui-pre 0.3.16" };
+        cx.set_global(AppHost {
+            active_window: None,
+            opening_window: true,
+            pending_open_paths: Vec::new(),
+            pending_open_action: None,
+            single_instance: guard,
+            settings_path: settings.clone(),
+            backend,
+            scripted,
+        });
+        cx.on_window_closed(|cx, wid| {
+            if cx.has_global::<AppHost>() {
+                let host = cx.global_mut::<AppHost>();
+                if host.active_window.is_some_and(|h| h.window_id() == wid) {
+                    host.active_window = None;
+                }
+            }
+        })
+        .detach();
+        cx.on_app_quit(|cx| {
+            if let Some(handle) = active_shell_window(cx) {
+                let _ = handle.update(cx, |shell, window, cx| {
+                    shell.flush_for_app_quit(window, cx);
+                });
+            }
+            if cx.has_global::<AppHost>() {
+                drop(cx.global_mut::<AppHost>().single_instance.take());
+            }
+            ai_runs::close(cx)
+        })
+        .detach();
         cx.set_text_rendering_mode(initial_settings.text_rendering.to_gpui_mode());
         let font_errors = formula::load_katex_fonts(cx);
         log(&format!("KaTeX fonts: {}", if font_errors.is_empty() { "all loaded".into() } else { font_errors.join("; ") }));
@@ -1009,65 +1085,26 @@ fn main() {
         winchrome::bind_keys(cx);
         indexview::bind_keys(cx);
         breadcrumb::bind_keys(cx);
+
+        let early_url_paths = startup_urls.lock().unwrap().take().unwrap_or_default();
+        if !early_url_paths.is_empty() {
+            cli_paths.extend(early_url_paths);
+        }
+        let (file, incoming) = split_startup_paths(&cli_paths, scripted);
+        let recent = initial_recent.take().unwrap_or_default();
+        let session = initial_session;
+
         // A scripted run never shows its window (L14), unless visibly non-foreground
         // for present_stats measurement.
-        let scripted = script.is_some();
         let hidden = scripted || background;
         #[cfg(feature = "shot")]
         let visible_noactivate = scripted
             && std::env::var_os("MARKLORE_VISIBLE_NOACTIVATE").is_some_and(|v| v == "1");
         #[cfg(not(feature = "shot"))]
         let visible_noactivate = false;
-        let requested = resolve_window_size(explicit_size, scripted);
-        let displays = cx.displays();
-        let work_areas: Vec<_> = displays.iter().map(|d| d.visible_bounds()).collect();
-        let primary_ix = cx
-            .primary_display()
-            .and_then(|pd| displays.iter().position(|d| d.id() == pd.id()));
-        let (window_bounds, display_id, w) = if explicit_size.is_none()
-            && let Some(saved) = initial_settings.window_bounds
-        {
-            let restored = restore_window_bounds(saved, &work_areas, primary_ix);
-            (
-                restored.bounds,
-                restored.display_ix.map(|i| displays[i].id()),
-                restored.layout_width,
-            )
-        } else if scripted {
-            let (w, h) = requested;
-            (WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx)), None, w)
-        } else {
-            let work_area = cx.primary_display().map(|d| d.visible_bounds());
-            let bounds = initial_window_bounds(requested, work_area);
-            (WindowBounds::Windowed(bounds), None, f32::from(bounds.size.width))
-        };
-        let initial_dpr = 1.0;
-        let mut body = gpui::font("Microsoft YaHei");
-        body.weight = FontWeight::NORMAL;
-        body.style = FontStyle::Normal;
-        let mut mono = gpui::font("Consolas");
-        mono.features = gpui::FontFeatures(std::sync::Arc::new(vec![
-            ("kern".to_string(), 0),
-            ("liga".to_string(), 0),
-            ("calt".to_string(), 0),
-        ]));
-        let p = theme::palette_for(initial_theme);
-        let mut style = TextStyle {
-            font: body,
-            mono,
-            size: px(settings::note_size_px(initial_settings.typeface, zoom_pct, w)),
-            color: p.reading_ink,
-            muted: p.muted,
-            link: p.accent,
-            code_bg: p.inline_code_bg,
-            caret: p.accent,
-            selection: p.selection,
-            line_height: 1.8,
-            cjk: "Microsoft YaHei".into(),
-            dpr: initial_dpr,
-        };
-        let backend = if cfg!(feature = "fast") { "gpui-fast 0.1.22" } else { "gpui-pre 0.3.16" };
-        let initial_name = args.paths.first()
+        let (window_bounds, display_id, w) = resolve_open_placement(explicit_size, scripted, &initial_settings, cx);
+        let mut style = initial_text_style(&initial_settings, w);
+        let initial_name = cli_paths.first()
             .filter(|f| !f.is_dir())
             .and_then(|f| f.file_name())
             .map(|n| n.to_string_lossy());
@@ -1082,7 +1119,7 @@ fn main() {
             session,
             initial_settings.startup_tabs,
             &start_incoming,
-            args.restarted,
+            restarted,
         );
         let startup_has_note = has_startup_note(
             file.as_deref(),
@@ -1137,16 +1174,31 @@ fn main() {
         );
         cx.spawn(async move |cx: &mut gpui::AsyncApp| {
             let opened = open_task.await;
-            let handle = match opened {
+            let (handle, pending_paths, pending_action) = match opened {
                 Ok(handle) => {
                     log("window open");
                     startup::mark("window open");
-                    handle
+                    let (pending_paths, pending_action) = cx.update(|cx| {
+                        if cx.has_global::<AppHost>() {
+                            let host = cx.global_mut::<AppHost>();
+                            host.opening_window = false;
+                            host.active_window = Some(handle);
+                            (std::mem::take(&mut host.pending_open_paths), host.pending_open_action.take())
+                        } else {
+                            Default::default()
+                        }
+                    });
+                    (handle, pending_paths, pending_action)
                 }
                 Err(e) => {
                     smooth_scroll::set_startup_settling(false);
                     log(&format!("open_window failed: {e:?}"));
-                    let _ = cx.update(|cx| cx.quit());
+                    let _ = cx.update(|cx| {
+                        if cx.has_global::<AppHost>() {
+                            cx.global_mut::<AppHost>().opening_window = false;
+                        }
+                        cx.quit();
+                    });
                     return;
                 }
             };
@@ -1160,11 +1212,21 @@ fn main() {
             }
             cx.update(|cx| {
                 let _ = handle.update(cx, |shell, _, _| ai_settings::sync_access(shell));
-                if let desktop::SingleInstance::Primary(guard, inbox) = single_instance {
+                if !pending_paths.is_empty() || pending_action.is_some() {
                     let _ = handle.update(cx, |shell, window, cx| {
-                        shell.start_quit_listener(inbox.clone(), window, cx);
-                        shell.start_single_instance(guard, inbox, window, cx);
+                        if !pending_paths.is_empty() {
+                            shell.handle_second_instance(pending_paths, false, window, cx);
+                        }
+                        if let Some(cb) = pending_action {
+                            cb(shell, window, cx);
+                        }
                     });
+                }
+                if !scripted {
+                    spawn_app_url_listener(url_inbox, cx);
+                }
+                if let Some(inbox) = single_inbox {
+                    spawn_single_instance_listeners(inbox, cx);
                 }
                 if script.is_some() && !script_incoming.is_empty() {
                     let _ = handle.update(cx, |shell, window, cx| {
@@ -1201,6 +1263,259 @@ fn main() {
         })
         .detach();
     });
+}
+
+type AfterWindowOpen = Box<dyn FnOnce(&mut Shell, &mut gpui::Window, &mut gpui::Context<Shell>) + 'static>;
+
+pub(crate) struct AppHost {
+    active_window: Option<gpui::WindowHandle<Shell>>,
+    opening_window: bool,
+    pending_open_paths: Vec<PathBuf>,
+    pending_open_action: Option<AfterWindowOpen>,
+    single_instance: Option<desktop::SingleInstanceGuard>,
+    settings_path: PathBuf,
+    backend: &'static str,
+    scripted: bool,
+}
+
+impl gpui::Global for AppHost {}
+
+pub(crate) fn active_shell_window(cx: &App) -> Option<gpui::WindowHandle<Shell>> {
+    cx.try_global::<AppHost>()
+        .and_then(|host| host.active_window)
+        .filter(|handle| handle.read(cx).is_ok())
+}
+
+fn resolve_open_placement(
+    explicit_size: Option<(f32, f32)>,
+    scripted: bool,
+    cfg: &settings::Settings,
+    cx: &App,
+) -> (WindowBounds, Option<gpui::DisplayId>, f32) {
+    let requested = resolve_window_size(explicit_size, scripted);
+    let displays = cx.displays();
+    let work_areas: Vec<_> = displays.iter().map(|d| d.visible_bounds()).collect();
+    let primary_ix = cx
+        .primary_display()
+        .and_then(|pd| displays.iter().position(|d| d.id() == pd.id()));
+    if explicit_size.is_none()
+        && let Some(saved) = cfg.window_bounds
+    {
+        let restored = restore_window_bounds(saved, &work_areas, primary_ix);
+        (
+            restored.bounds,
+            restored.display_ix.map(|i| displays[i].id()),
+            restored.layout_width,
+        )
+    } else if scripted {
+        let (w, h) = requested;
+        (WindowBounds::Windowed(Bounds::centered(None, size(px(w), px(h)), cx)), None, w)
+    } else {
+        let work_area = cx.primary_display().map(|d| d.visible_bounds());
+        let bounds = initial_window_bounds(requested, work_area);
+        (WindowBounds::Windowed(bounds), None, f32::from(bounds.size.width))
+    }
+}
+
+fn initial_text_style(cfg: &settings::Settings, layout_w: f32) -> TextStyle {
+    let mut body = gpui::font("Microsoft YaHei");
+    body.weight = FontWeight::NORMAL;
+    body.style = FontStyle::Normal;
+    let mut mono = gpui::font("Consolas");
+    mono.features = gpui::FontFeatures(std::sync::Arc::new(vec![
+        ("kern".to_string(), 0),
+        ("liga".to_string(), 0),
+        ("calt".to_string(), 0),
+    ]));
+    let p = theme::palette_for(cfg.theme);
+    TextStyle {
+        font: body,
+        mono,
+        size: px(settings::note_size_px(cfg.typeface, cfg.zoom, layout_w)),
+        color: p.reading_ink,
+        muted: p.muted,
+        link: p.accent,
+        code_bg: p.inline_code_bg,
+        caret: p.accent,
+        selection: p.selection,
+        line_height: 1.8,
+        cjk: "Microsoft YaHei".into(),
+        dpr: 1.0,
+    }
+}
+
+fn spawn_app_url_listener(inbox: desktop::HandoffInbox, cx: &mut App) {
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        while let Some(handoff) = inbox.next().await {
+            let _ = cx.update(|cx| {
+                open_or_activate_shell_window(handoff.paths, None, cx);
+            });
+        }
+    })
+    .detach();
+}
+
+fn spawn_single_instance_listeners(inbox: desktop::HandoffInbox, cx: &mut App) {
+    let handoff_inbox = inbox.clone();
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        while let Some(handoff) = handoff_inbox.next().await {
+            let _ = cx.update(|cx| {
+                if let Some(handle) = active_shell_window(cx) {
+                    let _ = handle.update(cx, |shell, window, cx| {
+                        shell.handle_second_instance(handoff.paths, handoff.background, window, cx);
+                    });
+                } else if desktop::should_show_on_second_instance(handoff.background, &handoff.paths) {
+                    open_or_activate_shell_window(handoff.paths, None, cx);
+                } else {
+                    log("second-instance: background no-op");
+                }
+            });
+        }
+    })
+    .detach();
+
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        while inbox.next_quit().await {
+            let _ = cx.update(|cx| {
+                if let Some(handle) = active_shell_window(cx) {
+                    let _ = handle.update(cx, |shell, window, cx| {
+                        shell.quit_from_pipe(window, cx);
+                    });
+                } else {
+                    cx.quit();
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+pub(crate) fn open_or_activate_shell_window(
+    paths: Vec<PathBuf>,
+    after_open: Option<AfterWindowOpen>,
+    cx: &mut App,
+) {
+    if let Some(handle) = active_shell_window(cx) {
+        let _ = handle.update(cx, |shell, window, cx| {
+            if !paths.is_empty() {
+                shell.handle_second_instance(paths, false, window, cx);
+            } else {
+                shell.desktop.restore_hidden_window();
+                window.activate_window();
+            }
+            if let Some(cb) = after_open {
+                cb(shell, window, cx);
+            }
+        });
+        cx.activate(true);
+        return;
+    }
+
+    let mut after_open = after_open;
+    let (settings_path, backend) = {
+        if !cx.has_global::<AppHost>() {
+            return;
+        }
+        let host = cx.global_mut::<AppHost>();
+        if host.opening_window {
+            host.pending_open_paths.extend(paths);
+            if let Some(cb) = after_open.take() {
+                host.pending_open_action = Some(cb);
+            }
+            return;
+        }
+        host.opening_window = true;
+        (host.settings_path.clone(), host.backend)
+    };
+
+    let cfg = settings::current();
+    let session = session::Session::load(&session::session_path());
+    if let Some(s) = &session {
+        diagram_view::seed_known_sizes(&s.diagram_sizes);
+    }
+    let (file, incoming) = split_startup_paths(&paths, false);
+    let (session, kept_session) =
+        startup_tabs::startup_sessions(session, cfg.startup_tabs, &incoming, false);
+    let recent = appshell::Recent::load(&appshell::recent_path());
+    let (window_bounds, display_id, w) = resolve_open_placement(None, false, &cfg, cx);
+    let mut style = initial_text_style(&cfg, w);
+    let initial_name = paths
+        .first()
+        .filter(|f| !f.is_dir())
+        .and_then(|f| f.file_name())
+        .map(|n| n.to_string_lossy());
+    let title = winchrome::window_title(initial_name.as_deref(), false);
+    let zoom_pct = cfg.zoom;
+    let ed_settings = settings_path;
+
+    let open_task = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(window_bounds),
+            display_id,
+            window_min_size: window_min_size(),
+            titlebar: Some(TitlebarOptions {
+                title: Some(title.into()),
+                appears_transparent: winchrome::own_window_controls(),
+                ..Default::default()
+            }),
+            show: true,
+            focus: true,
+            inactive_frame_interval: None,
+            low_power_frame_interval: None,
+            thermal_frame_interval: None,
+            ..Default::default()
+        },
+        move |window, cx| {
+            let actual_dpr = window.scale_factor();
+            let style_w = resolve_startup_style_width(f32::from(window.viewport_size().width), w);
+            settings::apply_to_text_style(&mut style, &cfg, actual_dpr, style_w, cx);
+            cx.new(|cx| {
+                let mut shell = Shell::new(file, recent, style, backend, zoom_pct, ed_settings, window, cx);
+                shell.restore_startup_tabs(session.as_ref(), kept_session, incoming, window, cx);
+                shell
+            })
+        },
+    );
+
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        let opened = open_task.await;
+        let _ = cx.update(|cx| {
+            let (pending_paths, mut pending_action) = if cx.has_global::<AppHost>() {
+                let host = cx.global_mut::<AppHost>();
+                host.opening_window = false;
+                (std::mem::take(&mut host.pending_open_paths), host.pending_open_action.take())
+            } else {
+                Default::default()
+            };
+            if pending_action.is_none() {
+                pending_action = after_open;
+            }
+            match opened {
+                Ok(handle) => {
+                    log("window reopened");
+                    if cx.has_global::<AppHost>() {
+                        cx.global_mut::<AppHost>().active_window = Some(handle);
+                    }
+                    let _ = handle.update(cx, |shell, window, cx| {
+                        ai_settings::sync_access(shell);
+                        shell.start_session_services(window, cx);
+                        if !pending_paths.is_empty() {
+                            shell.handle_second_instance(pending_paths, false, window, cx);
+                        }
+                        if let Some(cb) = pending_action {
+                            cb(shell, window, cx);
+                        }
+                        window.activate_window();
+                    });
+                    cx.activate(true);
+                }
+                Err(e) => {
+                    log(&format!("reopen open_window failed: {e:?}"));
+                }
+            }
+        });
+    })
+    .detach();
 }
 
 #[cfg(test)]

@@ -28,120 +28,11 @@ pub(crate) use portable::{
     init_headless as init_data_headless, path as data_path,
 };
 
-#[cfg(all(windows, not(test)))]
-fn show_startup_message_box(text: &str, retry_cancel: bool) -> RetryChoice {
-    use std::ptr::null_mut;
-    type Hwnd = isize;
-    const MB_OK: u32 = 0x0000_0000;
-    const MB_RETRYCANCEL: u32 = 0x0000_0005;
-    const MB_ICONWARNING: u32 = 0x0000_0030;
-    const IDRETRY: i32 = 4;
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn MessageBoxW(hwnd: Hwnd, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
-    }
-
-    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-    let msg = wide(text);
-    let title = wide("Marklore");
-    let flags = MB_ICONWARNING | if retry_cancel { MB_RETRYCANCEL } else { MB_OK };
-    // SAFETY: valid NUL-terminated UTF-16 strings passed to MessageBoxW.
-    let res = unsafe { MessageBoxW(0, msg.as_ptr(), title.as_ptr(), flags) };
-    let _ = null_mut::<u8>;
-    if retry_cancel && res == IDRETRY {
-        RetryChoice::Retry
-    } else {
-        RetryChoice::Exit
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-const MACOS_ALERT_SCRIPT: &str = r#"on run argv
-    set t to item 1 of argv
-    set m to item 2 of argv
-    try
-        if (count of argv) is 4 then
-            set bCancel to item 3 of argv
-            set bRetry to item 4 of argv
-            set r to display alert t message m as warning buttons {bCancel, bRetry} default button bRetry cancel button bCancel
-            if button returned of r is bRetry then return "retry"
-        else
-            set bOk to item 3 of argv
-            display alert t message m as warning buttons {bOk} default button bOk
-        end if
-    on error number -128
-        return "exit"
-    end try
-    return "exit"
-end run"#;
-
-#[cfg(any(target_os = "macos", test))]
-fn macos_alert_args(text: &str, retry_cancel: bool) -> Vec<String> {
-    let mut args = vec![
-        "-e".to_string(),
-        MACOS_ALERT_SCRIPT.to_string(),
-        "Marklore".to_string(),
-        text.to_string(),
-    ];
-    if retry_cancel {
-        args.push(t("取消").into());
-        args.push(t("重试").into());
-    } else {
-        args.push(t("确定").into());
-    }
-    args
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn parse_macos_alert_output(success: bool, stdout: &[u8], retry_cancel: bool) -> RetryChoice {
-    if success && retry_cancel && String::from_utf8_lossy(stdout).trim() == "retry" {
-        RetryChoice::Retry
-    } else {
-        RetryChoice::Exit
-    }
-}
-
-#[cfg(all(target_os = "macos", not(test)))]
-fn show_startup_message_box(text: &str, retry_cancel: bool) -> RetryChoice {
-    let out = std::process::Command::new("/usr/bin/osascript")
-        .args(macos_alert_args(text, retry_cancel))
-        .stdin(std::process::Stdio::null())
-        .output();
-    match out {
-        Ok(out) if out.status.success() => parse_macos_alert_output(true, &out.stdout, retry_cancel),
-        _ => {
-            eprintln!("{text}");
-            RetryChoice::Exit
-        }
-    }
-}
-
-#[cfg(not(any(all(windows, not(test)), all(target_os = "macos", not(test)))))]
-fn show_startup_message_box(_text: &str, _retry_cancel: bool) -> RetryChoice {
-    RetryChoice::Exit
-}
-
-pub(crate) fn prompt_startup_block(scripted: bool, block: &StartupBlock) -> RetryChoice {
-    #[cfg(not(test))]
-    marklore_core::i18n::set_lang(marklore_core::i18n::resolve_startup_lang("auto"));
-    let (text, can_retry) = block.dialog_text();
-    if scripted || cfg!(test) {
-        eprintln!("{text}");
-        return RetryChoice::Exit;
-    }
-    show_startup_message_box(&text, can_retry)
-}
-
-pub(crate) fn notify_already_running(scripted: bool) {
-    #[cfg(not(test))]
-    marklore_core::i18n::set_lang(marklore_core::i18n::resolve_startup_lang("auto"));
-    if scripted || cfg!(test) {
-        eprintln!("Marklore 已在运行"); // i18n-ignore
-        return;
-    }
-    let _ = show_startup_message_box(t("Marklore 已在运行"), false);
-}
+#[path = "desktop_startup.rs"]
+mod startup;
+pub(crate) use startup::{notify_already_running, prompt_startup_block, resolve_open_urls};
+#[cfg(test)]
+use startup::{macos_alert_args, parse_macos_alert_output};
 
 #[path = "desktop_update.rs"]
 mod update;
@@ -234,23 +125,47 @@ impl HandoffInbox {
     }
 }
 
-/// Keeps the primary-instance pipe listener alive until `Shell` drops.
+const PIPE_JOIN_TIMEOUT_MS: u64 = 2_000;
+const PIPE_JOIN_POLL_MS: u64 = 10;
+
+fn join_thread_bounded(handle: std::thread::JoinHandle<()>, timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let poll = std::time::Duration::from_millis(PIPE_JOIN_POLL_MS);
+    while !handle.is_finished() {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(poll.min(deadline - now));
+    }
+    let _ = handle.join();
+    true
+}
+
+/// Keeps the primary-instance pipe listener alive until app shutdown.
 pub struct SingleInstanceGuard {
     stop: Arc<AtomicBool>,
     inbox: HandoffInbox,
     wake_target: String,
     thread: Option<std::thread::JoinHandle<()>>,
+    join_timeout: std::time::Duration,
 }
 
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.inbox.close();
-        wake_listener(&self.wake_target);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        if !self.wake_target.is_empty() {
+            wake_listener(&self.wake_target);
         }
-        cleanup_listener_target(&self.wake_target);
+        if let Some(handle) = self.thread.take()
+            && !join_thread_bounded(handle, self.join_timeout)
+        {
+            crate::log("single-instance listener thread did not stop in time; continuing shutdown");
+        }
+        if !self.wake_target.is_empty() {
+            cleanup_listener_target(&self.wake_target);
+        }
     }
 }
 
@@ -698,6 +613,7 @@ mod win_pipe {
                 inbox: inbox.clone(),
                 wake_target: target,
                 thread,
+                join_timeout: std::time::Duration::from_millis(PIPE_JOIN_TIMEOUT_MS),
             },
             inbox,
         )
@@ -828,6 +744,7 @@ mod unix_pipe {
                 inbox: inbox.clone(),
                 wake_target: path.to_string_lossy().into_owned(),
                 thread,
+                join_timeout: std::time::Duration::from_millis(PIPE_JOIN_TIMEOUT_MS),
             },
             inbox,
         )
@@ -2191,22 +2108,6 @@ impl crate::shell::Shell {
         self.apply_settings(next, window, cx);
     }
 
-    pub(crate) fn start_quit_listener(
-        &mut self,
-        inbox: HandoffInbox,
-        window: &mut gpui::Window,
-        cx: &mut gpui::Context<Self>,
-    ) {
-        cx.spawn_in(window, async move |this, cx| {
-            while inbox.next_quit().await {
-                let _ = this.update_in(cx, |shell, window, cx| {
-                    shell.quit_from_pipe(window, cx);
-                });
-            }
-        })
-        .detach();
-    }
-
     pub(crate) fn quit_from_pipe(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         if self.desktop.status.portable_busy || self.disk.closing {
             return;
@@ -2235,7 +2136,8 @@ impl crate::shell::Shell {
         }
         self.save_window_bounds(window);
         self.disk.closing = true;
-        window.remove_window();
+        self.disk.quit_after_close = true;
+        self.finish_window_close(window, cx);
     }
 
     pub(crate) fn quit_from_tray(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
@@ -2243,12 +2145,15 @@ impl crate::shell::Shell {
             return;
         }
         self.desktop.restore_hidden_window();
-        if !self.desktop.dry_run {
+        if !self.desktop.dry_run && !crate::appshell::scripted() {
             window.activate_window();
         }
         self.close_settings(window, cx);
+        self.disk.quit_after_close = true;
         if self.request_window_close(window, cx) {
-            window.remove_window();
+            self.finish_window_close(window, cx);
+        } else if self.disk.quit_prompt.is_none() {
+            self.disk.quit_after_close = false;
         }
     }
 
@@ -3491,5 +3396,91 @@ mod tests {
         assert_eq!(super::parse_macos_alert_output(true, b"exit\n", true), super::RetryChoice::Exit);
         assert_eq!(super::parse_macos_alert_output(true, b"retry\n", false), super::RetryChoice::Exit);
         assert_eq!(super::parse_macos_alert_output(false, b"retry\n", true), super::RetryChoice::Exit);
+    }
+
+    #[test]
+    fn single_instance_guard_drop_bounds_hung_listener_thread() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let guard = super::SingleInstanceGuard {
+            stop: Arc::new(AtomicBool::new(false)),
+            inbox: HandoffInbox::default(),
+            wake_target: String::new(),
+            thread: Some(thread),
+            join_timeout: std::time::Duration::from_millis(120),
+        };
+        let started = std::time::Instant::now();
+        drop(guard);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "guard drop should return boundedly even when listener hangs, took {elapsed:?}"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(80),
+            "guard drop returned before waiting out bounded timeout: {elapsed:?}"
+        );
+        drop(tx);
+    }
+
+    #[test]
+    fn resolve_open_urls_decodes_file_urls_and_ignores_other_schemes() {
+        let urls = vec![
+            "file:///tmp/My%20Notes/%E4%B8%AD%E6%96%87%201.md".to_string(),
+            "file://localhost/tmp/a%23b%3Fc.md?foo=1#bar".to_string(),
+            "FILE:///tmp/upper.md".to_string(),
+            "https://example.com/a.md".to_string(),
+            "marklore://open".to_string(),
+            "file://remote-host/share/a.md".to_string(),
+        ];
+        assert_eq!(
+            super::resolve_open_urls(&urls),
+            vec![
+                PathBuf::from("/tmp/My Notes/中文 1.md"),
+                PathBuf::from("/tmp/a#b?c.md"),
+                PathBuf::from("/tmp/upper.md"),
+            ]
+        );
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn quit_from_tray_sets_quit_after_close_and_cancel_clears_it() {
+        let mut cx = gpui::TestAppContext::single();
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: gpui::px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        };
+        let settings_path =
+            std::env::temp_dir().join(format!("marklore-quit-after-close-test-{}.cfg", std::process::id()));
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            crate::shell::Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+        });
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.disk.quit_prompt = Some(crate::session::QuitPrompt::Dirty);
+                s.disk.quit_after_close = true;
+                s.answer_quit_prompt(crate::session::QuitChoice::Cancel, window, cx);
+                assert!(!s.disk.quit_after_close);
+                assert!(!s.disk.closing);
+
+                s.quit_from_tray(window, cx);
+                assert!(s.disk.quit_after_close);
+                assert!(s.disk.closing);
+            });
+        });
     }
 }
