@@ -1796,6 +1796,7 @@ impl Document {
         if overflows(split) || (col + 1 == width && rows.next().is_some_and(overflows)) {
             return None;
         }
+        let orig_links = cell_empty_label_links(split, col, self.ref_defs());
         let end = self.paste_into_cell_with(caret, text, true).0;
         if end.path.cell.is_some() {
             return None;
@@ -1804,7 +1805,26 @@ impl Document {
         let mut carried = self.clone();
         let carried = carried.carry_split_table_source(&upper, &lower, (row, col), width, &original)
             .map(|()| carried);
-        self.finish_table_edit(before, carried).then_some((self, end))
+        if let Some(carried) = carried && carried.table_insert_round_trips(before) {
+            if !orig_links.is_empty() && !carried.split_cell_keeps_links(&upper, (row, col), &orig_links) {
+                return None;
+            }
+            return Some((carried, end));
+        }
+        if !orig_links.is_empty() && !self.split_cell_keeps_links(&upper, (row, col), &orig_links) {
+            return None;
+        }
+        self.table_insert_round_trips(before).then_some((self, end))
+    }
+
+    fn split_cell_keeps_links(&self, upper: &TextPath, (row, col): (usize, usize), orig_links: &[String]) -> bool {
+        let Some(Block::Raw { source, kind: RawKind::Table }) = self.node(upper) else { return false };
+        let mut lines = source.lines();
+        let Some(header) = lines.next() else { return false };
+        let _ = lines.next();
+        let Some(target_row) = std::iter::once(header).chain(lines).nth(row) else { return false };
+        let kept = cell_empty_label_links(target_row, col, self.ref_defs());
+        keeps_all_links(orig_links, &kept)
     }
 
     fn carry_split_table_source(
@@ -1844,58 +1864,116 @@ impl Document {
             "\n"
         };
 
-        let Block::Raw { source, kind: RawKind::Table } = self.node(upper)? else { return None };
-        let mut lines = source.split_inclusive('\n');
-        let head = lines.next()?;
-        let rule = lines.next()?;
-        let top = if row == 0 {
-            let mut top = carry_cells(head, split_row, &spans, 0..col)?;
-            top.push_str(rule);
-            top
-        } else {
-            let mut top = rows[0].to_owned();
-            top.push_str(rule);
-            if !top.ends_with('\n') {
-                top.push_str(eol);
+        let top = {
+            let Block::Raw { source, kind: RawKind::Table } = self.node(upper)? else { return None };
+            let mut lines = source.split_inclusive('\n');
+            let head = crate::match_crlf(eol, lines.next()?);
+            let rule_raw = lines.next()?;
+            let rule = crate::match_crlf(eol, rule_raw.strip_prefix(indent).unwrap_or(rule_raw));
+            let carry_active_cell = |line: &str| -> Option<String> {
+                let Some(orig_span) = spans.get(col) else { return Some(line.to_owned()) };
+                let orig_raw = &split_row[orig_span.clone()];
+                let orig_trimmed = orig_raw.trim();
+                if orig_trimmed.is_empty() {
+                    return Some(line.to_owned());
+                }
+                let target = crate::table::row_cell_byte_spans(line);
+                let target_span = target.get(col)?;
+                let target_raw = &line[target_span.clone()];
+                let cur_cell = target_raw.trim();
+                let refs = self.ref_defs_arc();
+                let upper_inlines = crate::read::with_ref_defs_arc(refs, || {
+                    self.cell_trees
+                        .get(source)
+                        .and_then(|rows| rows.get(row)?.get(col).cloned())
+                        .or_else(|| crate::cell::grid(source)?.cells.get(row)?.get(col).cloned())
+                })?;
+                let orig_inlines = crate::read::with_ref_defs_arc(refs, || crate::cell::cell_inlines(orig_trimmed));
+                let carried = [false, true].into_iter().find_map(|escape| {
+                    let before = crate::write::write_cell(&orig_inlines, escape);
+                    let after = crate::write::write_cell(&upper_inlines, escape);
+                    crate::merge::splices(orig_trimmed, &before, &after)
+                        .into_iter()
+                        .find(|cand| {
+                            crate::table::row_cell_byte_spans(&format!("| {cand} |")).len() == 1
+                                && crate::read::with_ref_defs_arc(refs, || {
+                                    crate::cell::cell_inlines(cand) == upper_inlines
+                                })
+                        })
+                });
+                let Some(carried) = carried else { return Some(line.to_owned()) };
+                if carried == cur_cell {
+                    return Some(line.to_owned());
+                }
+                let mut written = line.to_owned();
+                if cur_cell.is_empty() {
+                    let lead = &orig_raw[..orig_raw.len() - orig_raw.trim_start().len()];
+                    let trail = &orig_raw[orig_raw.trim_end().len()..];
+                    written.replace_range(target_span.clone(), &format!("{lead}{carried}{trail}"));
+                } else {
+                    let lead = target_raw.len() - target_raw.trim_start().len();
+                    let trail = target_raw.len() - target_raw.trim_end().len();
+                    written.replace_range((target_span.start + lead)..(target_span.end - trail), &carried);
+                }
+                Some(written)
+            };
+            if row == 0 {
+                let mut top = carry_cells(&head, split_row, &spans, 0..col)?;
+                top = carry_active_cell(&top)?;
+                top.push_str(&rule);
+                top
+            } else {
+                let mut top = rows[0].to_owned();
+                top.push_str(&rule);
+                if !top.ends_with('\n') {
+                    top.push_str(eol);
+                }
+                for line in &rows[1..row] {
+                    top.push_str(line);
+                }
+                let split_raw = lines.nth(row - 1)?;
+                let split_line = crate::match_crlf(eol, split_raw.strip_prefix(indent).unwrap_or(split_raw));
+                let mut split_carried = carry_cells(&split_line, split_row, &spans, 0..col)?;
+                split_carried = carry_active_cell(&split_carried)?;
+                top.push_str(&split_carried);
+                top
             }
-            for line in &rows[1..row] {
-                top.push_str(line);
-            }
-            top.push_str(&carry_cells(lines.nth(row - 1)?, split_row, &spans, 0..col)?);
-            top
         };
         self.set_split_table_source(upper, top)?;
 
         let after = &rows[row + 1..];
         if col + 1 < width || !after.is_empty() {
-            let Block::Raw { source, kind: RawKind::Table } = self.node(lower)? else { return None };
-            let mut lines = source.split_inclusive('\n');
-            let header = lines.next()?;
-            let rule = lines.next()?;
-            let (mut bottom, body) = if col + 1 < width {
-                (carry_cells(header, split_row, &spans, col + 1..width)?, after)
-            } else {
-                let (promoted, body) = after.split_first()?;
-                let cells = crate::table::row_cell_byte_spans(promoted);
-                let promoted = if cells.len() == width {
-                    promoted.to_string()
+            let bottom = {
+                let Block::Raw { source, kind: RawKind::Table } = self.node(lower)? else { return None };
+                let mut lines = source.split_inclusive('\n');
+                let header = crate::match_crlf(eol, lines.next()?);
+                let rule = crate::match_crlf(eol, lines.next()?);
+                let (mut bottom, body) = if col + 1 < width {
+                    (carry_cells(&header, split_row, &spans, col + 1..width)?, after)
                 } else {
-                    // The generated header already has empty cells for the
-                    // missing columns. Carry the original cells into it.
-                    carry_cells(header, promoted, &cells, 0..cells.len())?
+                    let (promoted, body) = after.split_first()?;
+                    let cells = crate::table::row_cell_byte_spans(promoted);
+                    let promoted = if cells.len() == width {
+                        promoted.to_string()
+                    } else {
+                        // The generated header already has empty cells for the
+                        // missing columns. Carry the original cells into it.
+                        carry_cells(&header, promoted, &cells, 0..cells.len())?
+                    };
+                    (promoted, body)
                 };
-                (promoted, body)
+                if !bottom.ends_with('\n') {
+                    bottom.push_str(eol);
+                }
+                bottom.push_str(&rule);
+                if !body.is_empty() && !bottom.ends_with('\n') {
+                    bottom.push_str(eol);
+                }
+                for line in body {
+                    bottom.push_str(line);
+                }
+                bottom
             };
-            if !bottom.ends_with('\n') {
-                bottom.push_str(eol);
-            }
-            bottom.push_str(rule);
-            if !body.is_empty() && !bottom.ends_with('\n') {
-                bottom.push_str(eol);
-            }
-            for line in body {
-                bottom.push_str(line);
-            }
             self.set_split_table_source(lower, bottom)?;
         }
         Some(())
@@ -1933,6 +2011,61 @@ impl Document {
         self.tables.insert(written, table);
         Some(())
     }
+
+    fn carry_merged_paragraph_suffix(&mut self, before: &Self, from: &TextPath, to: &TextPath, tail: &Block) -> bool {
+        let Some(old @ Block::Paragraph(_)) = before.node(from) else { return true };
+        let (before_saved, before_ranges) = before.save_with_ranges();
+        let source = &before_saved[before_ranges[from.block].clone()];
+        if !from.steps.is_empty() {
+            return from.block == to.block;
+        }
+        let Some(merged) = self.blocks.get(to.block).map(|e| &e.block) else { return false };
+        let Some(slice) = crate::read::with_ref_defs_arc(before.ref_defs_arc(), || {
+            crate::merge::paragraph_merged_suffix(source, old, tail, merged)
+        }) else { return false };
+        if let Some(slot) = self.matching_slot(to.block) {
+            return slot.text.as_deref() == Some(slice.as_str());
+        }
+        if slice == crate::write::write_block(merged) && !source.contains("\r\n") {
+            return true;
+        }
+        if let Some(origin) = before.blocks[from.block].origin
+            && let Some(slot) = before.slots().get(origin)
+            && let Some(text) = slot.text.as_deref()
+            && crate::read::with_ref_defs_arc(before.ref_defs_arc(), || {
+                crate::merge::merge(text, &slot.node, merged)
+            }) == slice
+        {
+            self.blocks[to.block].origin = Some(origin);
+            return true;
+        }
+        slice == crate::write::write_block(merged)
+    }
+
+    fn keeps_empty_links(&self, from_block: usize, to_block: usize, orig_links: &[String]) -> bool {
+        let (saved, ranges) = self.save_with_ranges();
+        let (Some(start), Some(stop)) = (ranges.get(from_block), ranges.get(to_block)) else { return false };
+        if start.start > stop.end {
+            return false;
+        }
+        let after = crate::merge::empty_label_links(&saved[start.start..stop.end], self.ref_defs());
+        keeps_all_links(orig_links, &after)
+    }
+}
+
+fn keeps_all_links(expected: &[String], actual: &[String]) -> bool {
+    let mut iter = actual.iter();
+    expected.iter().all(|want| iter.any(|got| got == want))
+}
+
+fn cell_empty_label_links(row_line: &str, col: usize, defs: &RefDefs) -> Vec<String> {
+    let spans = crate::table::row_cell_byte_spans(row_line);
+    let Some(span) = spans.get(col) else { return Vec::new() };
+    let trimmed = row_line[span.clone()].trim();
+    if trimmed.is_empty() || !trimmed.contains('[') {
+        return Vec::new();
+    }
+    crate::merge::empty_label_links(&format!("x {}", crate::cell::unescape_pipes(trimmed)), defs)
 }
 
 /// Pastes text at the caret, read as Markdown as the Electron editor
@@ -2032,30 +2165,71 @@ fn try_paste(
         }
     }
 
-    let original = (at < head.text.len()
-        && matches!(doc.node(&caret.path), Some(Block::Paragraph(_)))
-        && blocks.iter().any(crate::merge::contains_table)).then(|| doc.clone());
+    let has_table = blocks.iter().any(crate::merge::contains_table);
+    let split_para = matches!(doc.node(&caret.path), Some(Block::Paragraph(_)))
+        && (at < head.text.len() || head.text.is_empty())
+        && (blocks.len() > 1 || !matches!(blocks.first(), Some(Block::Paragraph(_))));
+    let original = split_para.then(|| doc.clone());
+    let tail_block = split_para.then(|| {
+        let mut h = head;
+        let t = h.split_off(at);
+        Block::Paragraph(t.to_inlines())
+    });
     let end = paste_blocks_impl(doc, caret, blocks);
     let Some(original) = original else { return finish(doc, end) };
-    let carried = if end.at == 0 && end.path != caret.path && matches!(doc.node(&end.path), Some(Block::Paragraph(_))) {
-        let mut candidate = doc.clone();
-        candidate.carry_paragraph_suffix(&original, &caret.path, &end.path).then_some(candidate)
-    } else if let Some(origin) = original.crlf_text_origin(&caret.path)
-        && end.path.steps.is_empty()
-        && matches!(doc.node(&end.path), Some(Block::Paragraph(_) | Block::Heading { .. }))
+    let orig_links = {
+        let (orig_saved, orig_ranges) = original.save_with_ranges();
+        crate::merge::empty_label_links(&orig_saved[orig_ranges[caret.path.block].clone()], original.ref_defs())
+    };
+    let replaced_origin = caret.path.steps.is_empty()
+        && doc.blocks.get(caret.path.block).map(|e| e.origin) != original.blocks.get(caret.path.block).map(|e| e.origin);
+    let carried = if let Some(tail_block) = &tail_block
+        && (end.path != caret.path || replaced_origin)
     {
         let mut candidate = doc.clone();
-        candidate.blocks[end.path.block].origin = Some(origin);
-        Some(candidate)
+        if candidate.carry_merged_paragraph_suffix(&original, &caret.path, &end.path, tail_block) {
+            Some(candidate)
+        } else if let Some(origin) = original.crlf_text_origin(&caret.path)
+            && end.path.steps.is_empty()
+            && matches!(doc.node(&end.path), Some(Block::Paragraph(_) | Block::Heading { .. }))
+        {
+            let mut candidate = doc.clone();
+            candidate.blocks[end.path.block].origin = Some(origin);
+            Some(candidate)
+        } else {
+            None
+        }
     } else {
         None
     };
-    if doc.finish_table_edit(before.unwrap_or(&original), carried) {
-        Some(end)
-    } else {
+    if has_table {
+        let target_before = before.unwrap_or(&original);
+        if let Some(carried) = carried
+            && (orig_links.is_empty() || carried.keeps_empty_links(caret.path.block, end.path.block, &orig_links))
+            && carried.table_insert_round_trips(target_before)
+        {
+            *doc = carried;
+            return Some(end);
+        }
+        if (orig_links.is_empty() || doc.keeps_empty_links(caret.path.block, end.path.block, &orig_links))
+            && doc.table_insert_round_trips(target_before)
+        {
+            return Some(end);
+        }
         *doc = original;
-        None
+        return None;
     }
+    if let Some(carried) = carried
+        && (orig_links.is_empty() || carried.keeps_empty_links(caret.path.block, end.path.block, &orig_links))
+    {
+        *doc = carried;
+        return finish(doc, end);
+    }
+    if !orig_links.is_empty() && !doc.keeps_empty_links(caret.path.block, end.path.block, &orig_links) {
+        *doc = original;
+        return None;
+    }
+    finish(doc, end)
 }
 
 pub(crate) fn paste_blocks_impl(doc: &mut Document, caret: &Caret, mut blocks: Vec<Block>) -> Caret {
@@ -3249,5 +3423,172 @@ mod tests {
 
         let r_cross2 = SelectionRange::between(&Caret { path: p_body, at: 6 }, &Caret { path: TextPath::top(6), at: 5 });
         assert_eq!(doc.copy_markdown_range(&r_cross2), "body text.\n\n<details>\n<summary>Closed sum</summary>\nHidden body.\n</details>\n\n<div><span style=\"color:#c00\">Styled</span> plain.</div>\n\n<center>Centered line</center>\n\n<table><thead><tr><th>H1</th><th>H2</th></tr></thead><tbody><tr><td>C1</td><td>C2</td></tr></tbody></table>\n\nAfter");
+    }
+
+    #[test]
+    fn empty_label_link_survives_paste_ending_in_prose() {
+        let source = "see [](agenda.md) here\n\nKeep _untouched_.\n";
+        for (at, clip, expected_end_block, expected_at, expected_saved) in [
+            (
+                "see".len(),
+                "| New |\n| --- |\n\nNote",
+                2,
+                "Note".len(),
+                "see\n\n| New |\n| --- |\n\nNote [](agenda.md) here\n\nKeep _untouched_.\n",
+            ),
+            (
+                "se".len(),
+                "| New |\n| --- |\n\nNote",
+                2,
+                "Note".len(),
+                "se\n\n| New |\n| --- |\n\nNote e [](agenda.md) here\n\nKeep _untouched_.\n",
+            ),
+            (
+                0,
+                "| New |\n| --- |\n\nNote",
+                1,
+                "Note".len(),
+                "| New |\n| --- |\n\nNotesee [](agenda.md) here\n\nKeep _untouched_.\n",
+            ),
+            (
+                "see".len(),
+                "first\n\nsecond",
+                1,
+                "second".len(),
+                "seefirst\n\nsecond [](agenda.md) here\n\nKeep _untouched_.\n",
+            ),
+            (
+                "see".len(),
+                "added ",
+                0,
+                "seeadded ".len(),
+                "seeadded  [](agenda.md) here\n\nKeep _untouched_.\n",
+            ),
+        ] {
+            let mut doc = Document::open(source);
+            let caret = Caret { path: TextPath::top(0), at };
+            assert!(doc.clone().table_paste_round_trips(&doc, &caret, clip), "at={at} clip={clip:?}");
+            let end = doc.paste(&caret, clip);
+            assert_eq!(end, Caret { path: TextPath::top(expected_end_block), at: expected_at }, "at={at} clip={clip:?}");
+            let saved = doc.save();
+            assert_eq!(saved, expected_saved, "at={at} clip={clip:?}");
+            assert!(saved.contains("[](agenda.md)"), "saved={saved:?}");
+            assert_eq!(Document::open(&saved).save(), saved);
+        }
+
+        // When the retained link cannot be carried into a non-paragraph landing block, refuse cleanly.
+        let refuse_src = "see [](agenda.md) here\n";
+        let mut doc = Document::open(refuse_src);
+        let caret = Caret { path: TextPath::top(0), at: "see".len() };
+        let clip = "| New |\n| --- |\n\n> quoted";
+        assert!(!doc.clone().table_paste_round_trips(&doc, &caret, clip));
+        assert_eq!(doc.paste(&caret, clip), caret);
+        assert_eq!(doc.save(), refuse_src);
+    }
+
+    #[test]
+    fn mixed_table_cell_paste_preserves_empty_label_link() {
+        let cell_1_0 = TextPath { block: 0, steps: vec![], cell: Some((1, 0)) };
+        for table in [
+            "| A | B |\n| --- | --- |\n| [](agenda.md) | keep |\n| r2a | r2b |\n",
+            "| A | B |\n| :--- | ---: |\n| [](agenda.md) | keep |\n| r2a | r2b |\n",
+        ] {
+            for (clip, expect_cell, expect_outro) in [
+                ("intro\n\n| X |\n| --- |", "| [](agenda.md)intro |", false),
+                ("| X |\n| --- |\n\noutro", "| [](agenda.md) |", true),
+                ("intro\n\n| X |\n| --- |\n\noutro", "| [](agenda.md)intro |", true),
+            ] {
+                let mut doc = Document::open(table);
+                let caret = Caret { path: cell_1_0.clone(), at: 0 };
+                assert!(doc.clone().table_paste_round_trips(&doc, &caret, clip), "clip={clip:?}");
+                let end = doc.paste(&caret, clip);
+                assert!(end.path.cell.is_none(), "end={end:?}");
+                let saved = doc.save();
+                assert!(saved.contains(expect_cell), "saved={saved:?}");
+                assert!(saved.contains("| keep |\n"), "saved={saved:?}");
+                assert!(saved.contains("| r2a | r2b |\n"), "saved={saved:?}");
+                if expect_outro {
+                    assert!(saved.contains("\n\noutro\n\n"), "saved={saved:?}");
+                }
+                assert_eq!(Document::open(&saved).save(), saved);
+            }
+        }
+
+        // Caret after the link keeps the retained prefix; caret before it refuses rather than dropping it.
+        let src = "| A | B |\n| --- | --- |\n| see [](agenda.md) here | keep |\n";
+        let clip = "intro\n\n| X |\n| --- |\n\noutro";
+        let mut ok_doc = Document::open(src);
+        let ok_caret = Caret { path: cell_1_0.clone(), at: "see  h".len() };
+        assert!(ok_doc.clone().table_paste_round_trips(&ok_doc, &ok_caret, clip));
+        ok_doc.paste(&ok_caret, clip);
+        let ok_saved = ok_doc.save();
+        assert!(ok_saved.contains("| see [](agenda.md) hintro |"), "ok_saved={ok_saved:?}");
+        assert!(ok_saved.contains("\n\noutroere\n\n"), "ok_saved={ok_saved:?}");
+        assert_eq!(Document::open(&ok_saved).save(), ok_saved);
+
+        let mut refuse_doc = Document::open(src);
+        let refuse_caret = Caret { path: cell_1_0, at: "see".len() };
+        assert!(!refuse_doc.clone().table_paste_round_trips(&refuse_doc, &refuse_caret, clip));
+        assert_eq!(refuse_doc.paste(&refuse_caret, clip), refuse_caret);
+        assert_eq!(refuse_doc.save(), src);
+    }
+
+    #[test]
+    fn mixed_cell_paste_into_crlf_table_keeps_crlf_with_multiple_rows_below() {
+        let assert_all_crlf = |s: &str, ctx: &str| {
+            let bytes = s.as_bytes();
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'\n' {
+                    assert!(i > 0 && bytes[i - 1] == b'\r', "{ctx}: bare \\n at {i} in {s:?}");
+                } else if b == b'\r' {
+                    assert!(bytes.get(i + 1) == Some(&b'\n'), "{ctx}: bare \\r at {i} in {s:?}");
+                }
+            }
+        };
+
+        let two_rows_lf = "| A | B |\n| --- | --- |\n| r1a | r1b |\n| r2a | r2b |\n";
+        let three_rows_lf = "| A | B |\n| --- | --- |\n| r1a | r1b |\n| r2a | r2b |\n| r3a | r3b |\n";
+
+        for (rows_label, table_lf, has_row3) in [
+            ("two-rows", two_rows_lf, false),
+            ("three-rows", three_rows_lf, true),
+        ] {
+            let table_crlf = table_lf.replace('\n', "\r\n");
+            let details_crlf = format!("<details open>\r\n<summary>S</summary>\r\n\r\n{table_crlf}\r\n</details>\r\n");
+            for (kind, src, expect_crlf) in [
+                ("top-crlf", table_crlf.as_str(), true),
+                ("details-crlf", details_crlf.as_str(), true),
+                ("top-lf", table_lf, false),
+            ] {
+                for col in [0usize, 1usize] {
+                    for clip in ["| X |\n| --- |\n\nNote", "intro\n\n| X |\n| --- |\n\nNote"] {
+                        let mut doc = Document::open(src);
+                        let path = doc.places_in(0).into_iter().find(|p| p.cell == Some((0, col))).unwrap();
+                        let caret = Caret { path, at: 1 };
+                        let ctx = format!("{rows_label}/{kind}/col={col}/clip={clip:?}");
+                        assert!(doc.clone().table_paste_round_trips(&doc, &caret, clip), "{ctx}");
+                        let end = doc.paste(&caret, clip);
+                        assert!(end.path.cell.is_none(), "{ctx}: end={end:?}");
+                        let saved = doc.save();
+                        if expect_crlf {
+                            assert_all_crlf(&saved, &ctx);
+                            assert!(saved.contains("| r1a | r1b |\r\n"), "{ctx}: {saved:?}");
+                            assert!(saved.contains("| r2a | r2b |\r\n"), "{ctx}: {saved:?}");
+                            if has_row3 {
+                                assert!(saved.contains("| r3a | r3b |\r\n"), "{ctx}: {saved:?}");
+                            }
+                        } else {
+                            assert!(!saved.contains('\r'), "{ctx}: {saved:?}");
+                            assert!(saved.contains("| r1a | r1b |\n"), "{ctx}: {saved:?}");
+                            assert!(saved.contains("| r2a | r2b |\n"), "{ctx}: {saved:?}");
+                            if has_row3 {
+                                assert!(saved.contains("| r3a | r3b |\n"), "{ctx}: {saved:?}");
+                            }
+                        }
+                        assert_eq!(Document::open(&saved).save(), saved, "{ctx}: roundtrip");
+                    }
+                }
+            }
+        }
     }
 }
