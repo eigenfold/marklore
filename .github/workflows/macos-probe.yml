@@ -425,26 +425,15 @@ jobs:
       - name: Build marklore-gate with AddressSanitizer
         run: |
           set -euo pipefail
+          # Global redzones pad the startup-initializer table, which the linker
+          # refuses ("initializer pointer has no target"); heap checks stay on.
           rc=0
           CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
           CARGO_PROFILE_RELEASE_STRIP=none \
-          RUSTFLAGS="-Zsanitizer=address" \
+          RUSTFLAGS="-Zsanitizer=address -Cllvm-args=-asan-globals=0" \
             cargo build --locked --release --target aarch64-apple-darwin -p marklore-gate --features shot \
             > "$RUNNER_TEMP/asan-build.log" 2>&1 || rc=$?
           tail -n 200 "$RUNNER_TEMP/asan-build.log" | tee asan-build-tail.log
-          # Xcode's new linker refuses the ASan module initializers on this
-          # runner ("initializer pointer has no target"); relink once with the
-          # classic linker before giving up.
-          if [[ "$rc" -ne 0 ]] && grep -q "initializer pointer has no target" "$RUNNER_TEMP/asan-build.log"; then
-            echo "::notice::ASan link refused by ld-prime; retrying with -ld_classic"
-            rc=0
-            CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
-            CARGO_PROFILE_RELEASE_STRIP=none \
-            RUSTFLAGS="-Zsanitizer=address -Clink-arg=-Wl,-ld_classic" \
-              cargo build --locked --release --target aarch64-apple-darwin -p marklore-gate --features shot \
-              > "$RUNNER_TEMP/asan-build2.log" 2>&1 || rc=$?
-            tail -n 200 "$RUNNER_TEMP/asan-build2.log" | tee asan-build2-tail.log
-          fi
           if [[ "$rc" -ne 0 ]]; then
             exit "$rc"
           fi
