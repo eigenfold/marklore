@@ -190,11 +190,21 @@ jobs:
           gmalloc = bool(env.pop("GMALLOC", ""))
           cmd = [exe, note, "--script", script]
           if gmalloc:
-              # Under lldb, so the first touch of freed memory stops with every thread's stack in shot-run.log.
+              # Under lldb, so the first touch of freed/out-of-bounds memory stops with stack,
+              # registers, disassembly, and the faulting buffers in shot-run.log.
               # The environment goes to the app only; lldb itself runs without Guard Malloc.
               cmd = ["lldb", "--batch",
                      "-o", "process launch -E DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib",
-                     "-k", "thread backtrace all", "-k", "register read", "-k", "quit 11",
+                     "-k", "thread backtrace all",
+                     "-k", "register read --all",
+                     "-k", "disassemble --frame",
+                     "-k", "memory read -f x -s 8 -c 6 -- $x8",
+                     "-k", "memory read -f x -s 8 -c 2 -- $x8-16",
+                     "-k", "memory read -f x -s 4 -c 18 -- $x20",
+                     "-k", "memory read -f x -s 8 -c 16 -- $sp",
+                     "-k", "frame select 1",
+                     "-k", "disassemble -s $pc-64 -c 24",
+                     "-k", "quit 11",
                      "--"] + cmd
           proc = subprocess.Popen(
               cmd,
