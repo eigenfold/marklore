@@ -43,7 +43,7 @@ mod suite {
         assert_eq!(result.html.matches("class=\"language-mermaid\" hidden").count(), 2);
         assert!(result.html.contains("ondine-flowchart"));
         assert!(result.html.contains("ondine-sequence"));
-        assert!(result.html.contains("'Microsoft YaHei', 'Segoe UI', sans-serif"));
+        assert!(result.html.contains("'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif"));
         assert!(result.html.contains("#f5f4f0"));
         assert!(result.html.contains("<div class=\"diagram-error\">图表语法错误："));
         assert!(result.html.contains("&lt;invalid&gt;"));
