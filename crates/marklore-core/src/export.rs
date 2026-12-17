@@ -36,6 +36,7 @@ use export_images::{collect_image_alt, render_image_group_html, try_render_image
 #[path = "export_table.rs"]
 mod export_table;
 use export_table::table_head_rules;
+pub(crate) use export_table::table_first_column_is_row_header;
 #[path = "export_html_legacy.rs"]
 mod export_html_legacy;
 use export_html::{

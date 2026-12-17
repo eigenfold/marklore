@@ -896,7 +896,7 @@ fn render_table_rendered(source: &str, row_order: Option<&[usize]>) -> RenderedC
         .collect();
     // A blank header row is left out, as in reading views and export.
     let header = (!grid.table.header_is_blank()).then_some(header);
-    render_table_rows_html_and_text(grid.table.first_column_is_row_header(), header.as_deref(), &body)
+    render_table_rows_html_and_text(crate::export::table_first_column_is_row_header(&grid.table), header.as_deref(), &body)
 }
 
 fn render_html_inlines_rendered(runs: &[HtmlInline], html: &mut String, text: &mut String) {
@@ -1490,7 +1490,7 @@ fn copy_cells_rendered_inner(doc: &Document, rect: &crate::cell::CellRect) -> Op
     let rows_range: Vec<usize> = rect.rows().collect();
     let cols_range: Vec<usize> = rect.cols().collect();
     let first_is_header = rows_range.first() == Some(&0);
-    let row_header = table.first_column_is_row_header() && cols_range.first() == Some(&0);
+    let row_header = cols_range.first() == Some(&0) && crate::export::table_first_column_is_row_header(&table);
     let skip_blank_header = first_is_header && table.header_is_blank();
     let mut header_row = None;
     let mut body_rows = Vec::new();
@@ -2827,6 +2827,92 @@ mod tests {
             assert!(whole.html.contains("&lt;/th&gt;"), "{src:?}: {}", whole.html);
             assert_eq!(whole.html.matches("</th>").count(), 2, "{src:?}: {}", whole.html);
         }
+    }
+
+    #[test]
+    fn copy_rendered_table_row_headers_agree_with_export() {
+        let check = |src: &str, expect_row_header: bool, body_rows: usize| {
+            let html = crate::export::export_html_document(
+                src,
+                &crate::export::ExportOptions::default(),
+                &mut crate::export::PlainFormulaRenderer,
+                &crate::export::NoopHighlighter,
+            )
+            .unwrap()
+            .html;
+            let article = &html[html.find("<article>").unwrap()..html.find("</article>").unwrap()];
+            let export_has_rh = article.contains(r#"<th scope="row">"#);
+            assert_eq!(export_has_rh, expect_row_header, "export mismatch for {src:?}\n{article}");
+
+            let doc = Document::open(src);
+            let whole = doc.copy_node_rendered(Some(&TextPath::top(0)), &|_| None);
+            assert_eq!(
+                whole.html.contains(r#"<th scope="row">"#),
+                export_has_rh,
+                "copy_node_rendered mismatch for {src:?}\n{}",
+                whole.html
+            );
+
+            let rect = crate::cell::CellRect {
+                table: TextPath::top(0),
+                anchor: (0, 0),
+                head: (body_rows, 1),
+            };
+            let cells = doc.copy_cells_rendered(&rect).unwrap();
+            assert_eq!(
+                cells.html.contains(r#"<th scope="row">"#),
+                export_has_rh,
+                "copy_cells_rendered mismatch for {src:?}\n{}",
+                cells.html
+            );
+        };
+
+        // Plain cases keeping existing behavior.
+        check("| Col A | Col B |\n| --- | --- |\n| **Row 1** | 1 |\n| __Row 2__ | 2 |\n", true, 2);
+        check("| Col A | Col B |\n| --- | --- |\n| **Row 1** | 1 |\n| Plain | 2 |\n", false, 2);
+
+        // Reference-style links resolved from note definitions.
+        check(
+            "| Col A | Col B |\n| --- | --- |\n| **[Label][ref]** | 1 |\n| [**Other**][ref] | 2 |\n\n[ref]: https://example.com\n",
+            true,
+            2,
+        );
+        check(
+            "| Col A | Col B |\n| --- | --- |\n| [**Other**][missing] | 1 |\n| **Plain** | 2 |\n",
+            false,
+            2,
+        );
+
+        // CJK emphasis with the toggle enabled.
+        crate::read::with_cjk_emphasis(true, || {
+            check(
+                "| 列 A | 列 B |\n| --- | --- |\n| **定义：**foo**重点** | 1 |\n| **外*内：*外** | 2 |\n",
+                true,
+                2,
+            );
+            check(
+                "| 列 A | 列 B |\n| --- | --- |\n| **定义：****foo** | 1 |\n| **条目：** | 2 |\n",
+                false,
+                2,
+            );
+            check(
+                "| 列 A | 列 B |\n| --- | --- |\n| **定义：**其中 | 1 |\n| **粗体**文字 | 2 |\n",
+                false,
+                2,
+            );
+        });
+
+        // `\(…\)` math containing `*` must not act as bold delimiters.
+        check(
+            "| Col A | Col B |\n| --- | --- |\n| \\(a*b\\) | 1 |\n| \\(**c**\\) | 2 |\n",
+            false,
+            2,
+        );
+        check(
+            "| Col A | Col B |\n| --- | --- |\n| **\\(a**b\\)** | 1 |\n| **\\(c*d\\)** | 2 |\n",
+            true,
+            2,
+        );
     }
 
     #[test]
