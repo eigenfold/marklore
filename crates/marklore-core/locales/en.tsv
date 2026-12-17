@@ -160,6 +160,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 下载的字体大小不符，已删除	The downloaded font has the wrong size and was deleted
 下载的字体校验不符，已删除	The downloaded font failed its checksum and was deleted
 下载的文件校验不符，已放弃更新	The download doesn't match its checksum; the update was cancelled
+下载的更新包过大，已放弃更新	The update package is too large; the update was cancelled
 不从笔记启动程序、脚本或快捷方式；请在文件夹中自行打开。	Programs, scripts and shortcuts are not launched from notes. Open them from their folder yourself.
 不参与搜索	not searched
 不参与搜索和反向链接	Leave out of search & backlinks
@@ -882,6 +883,9 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 更新	Update
 更新 {} 篇笔记的链接	Update links in {} note(s)
 更新到 v{}	Update to v{}
+更新包中的程序文件过大，已放弃更新	The app file in the update package is too large; the update was cancelled
+更新包中缺少 {name}	The update package is missing {name}
+更新包无效或已损坏，已放弃更新	The update package is invalid or corrupted; the update was cancelled
 更新服务器返回 {status}	The update server answered {status}
 更新说明	Changelog
 更新路径	Update path

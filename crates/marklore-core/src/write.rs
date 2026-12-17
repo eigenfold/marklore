@@ -622,7 +622,8 @@ pub fn write_block(block: &Block) -> String {
 mod tests {
     use super::*;
     use crate::Document;
-    use crate::edit::{Caret, TextPath};
+    use crate::block_edit::Structure;
+    use crate::edit::{Caret, Step, TextPath};
 
     #[test]
     fn paste_plain_block_marker_lines_escape_and_reopen_as_paragraphs() {
@@ -764,5 +765,44 @@ mod tests {
             inplace.save(),
             "Now See [Draft][d].\n\n[d]: <docs/x&amp;copy;.md> \"T &amp;copy;\"\n"
         );
+    }
+
+    #[test]
+    fn list_item_rewrite_keeps_code_block_indent_stable() {
+        for sample in [
+            "- item\n\n  ```rust\n  let a = 1;\n  ```",
+            "- outer\n  - inner\n\n    ```rust\n    let a = 1;\n    ```",
+            "- item\n\n  ```rust\n  let a = 1;\n\n  let b = 2;\n  ```",
+            "-     let a = 1;\n      let b = 2;",
+        ] {
+            let mut rewritten = sample.to_string();
+            for round in 0..3 {
+                let parsed = parse_blocks(&rewritten);
+                assert_eq!(parsed.len(), 1, "round {round}: {rewritten:?}");
+                rewritten = write_block(&parsed[0]);
+                assert_eq!(rewritten, sample, "round {round}");
+            }
+        }
+
+        // Inserting a sibling paragraph inside a tight list item forces a full
+        // write_item rewrite without growing code-block indentation.
+        let mut doc = Document::open("- item\n  ```rust\n  let a = 1;\n  ```\n");
+        let code_path = TextPath { block: 0, steps: vec![Step::List(0, 1)], cell: None };
+        let inserted = Block::Paragraph(vec![Inline::Text { text: "more".into(), marks: Default::default() }]);
+        doc.insert_blocks_at(&code_path, true, vec![inserted]);
+        assert_eq!(doc.save(), "- item\n\n  more\n\n  ```rust\n  let a = 1;\n  ```\n");
+
+        // Editing the item text and toggling Ordered <-> Bullet three full cycles
+        // forces write_item on every save without hitting the untouched slot.
+        let mut toggled = Document::open("- item\n\n  ```rust\n  let a = 1;\n  ```\n");
+        let item_p = TextPath { block: 0, steps: vec![Step::List(0, 0)], cell: None };
+        toggled.insert_text(&Caret { path: item_p.clone(), at: 4 }, "!");
+        let p = Caret { path: item_p, at: 0 };
+        for _ in 0..3 {
+            assert!(toggled.toggle_structure(&p, &p, Structure::Ordered).is_some());
+            assert_eq!(toggled.save(), "1. item!\n\n   ```rust\n   let a = 1;\n   ```\n");
+            assert!(toggled.toggle_structure(&p, &p, Structure::Bullet).is_some());
+            assert_eq!(toggled.save(), "- item!\n\n  ```rust\n  let a = 1;\n  ```\n");
+        }
     }
 }

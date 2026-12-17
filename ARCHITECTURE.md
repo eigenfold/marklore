@@ -118,6 +118,7 @@ Builds and checks run on GitHub Actions: `ci.yml` (tests, shot tests, the Window
 | Round trip | `regress.sh`, `treeops-rich.sh` (merge verification) |
 | Chrome literals | `scripts/design-lint.sh` |
 | UI localization (ratchet + key/placeholder parity) | `cargo test -q -p marklore-core --test i18n_check` (`scripts/i18n-check.sh`) |
+| Non-zero tests run (and self-test) | `scripts/cargo-test-nonzero.sh` (`scripts/cargo-test-nonzero-selftest.sh`) |
 | Versioning, reentrancy, identity, write path, feature size | review only |
 
 Allowed disk-write channels in `marklore-gate` are the `#[allow(clippy::disallowed_methods)]` attributes on `mod` declarations (plus the log writer in `main.rs`).

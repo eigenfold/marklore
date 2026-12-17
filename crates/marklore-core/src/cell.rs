@@ -29,7 +29,7 @@ pub fn cell_inlines(text: &str) -> Vec<Inline> {
 }
 
 /// markdown-it's `escapedSplit`: a pipe after a backslash loses it.
-fn unescape_pipes(text: &str) -> String {
+pub(crate) fn unescape_pipes(text: &str) -> String {
     let mut s = String::with_capacity(text.len());
     for c in text.chars() {
         if c == '|' && s.ends_with('\\') {
@@ -769,6 +769,7 @@ impl Document {
         let table = table_of(&caret.path);
         let (Some((r, c)), Some(mut node)) = (caret.path.cell, self.tree_now(&table)) else { return caret.clone() };
         let Some(mut head) = self.flat(&caret.path) else { return caret.clone() };
+        let original_source = self.table_source(&table).unwrap_or("").to_string();
         let tail = head.split_off(caret.at.min(head.text.len()));
         let width = node.width();
         let mut blocks = blocks.into_iter();
@@ -790,6 +791,11 @@ impl Document {
         };
         last.append(&tail);
         rest.push(Block::Paragraph(last.to_inlines()));
+        if original_source.contains("\r\n") {
+            for b in &mut rest {
+                match_block_crlf(&original_source, b);
+            }
+        }
         let caret_after = rest.len();
         // The second table: the caret's row after its cell, then the rows below.
         let mut after: Vec<Vec<(Vec<Inline>, Align, bool)>> = node.rows.split_off(r + 1);
@@ -817,13 +823,44 @@ impl Document {
         }
         if !after.is_empty() {
             let second = Tree { padded: node.padded, rows: after };
-            let text = second.written();
+            let text = crate::match_crlf(&original_source, &second.written());
             self.remember_tree(&text, &second);
             rest.push(Block::Raw { source: text, kind: RawKind::Table });
         }
         self.write_tree(&table, &node);
         self.insert_after_block(&table, rest);
         Caret { path: Self::sibling_after(&table, caret_after), at: end }
+    }
+}
+
+fn match_block_crlf(template: &str, block: &mut Block) {
+    if !template.contains("\r\n") {
+        return;
+    }
+    match block {
+        Block::Raw { source, kind: RawKind::Table | RawKind::Code | RawKind::Html | RawKind::Other } => {
+            *source = crate::match_crlf(template, source);
+        }
+        Block::List { items, .. } => {
+            for item in items {
+                for b in &mut item.blocks {
+                    match_block_crlf(template, b);
+                }
+            }
+        }
+        Block::Details { children, .. } => {
+            for b in children {
+                match_block_crlf(template, b);
+            }
+        }
+        Block::Columns(cols) => {
+            for col in cols {
+                for b in &mut col.blocks {
+                    match_block_crlf(template, b);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

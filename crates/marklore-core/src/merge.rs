@@ -142,49 +142,145 @@ pub fn splices(source: &str, before: &str, after: &str) -> Vec<String> {
 /// Map a paragraph's detached tail back onto its source. Anchor at the end
 /// so a repeated phrase earlier in the paragraph cannot supply the tail.
 pub(crate) fn paragraph_suffix(source: &str, origin: &Block, tail: &Block) -> Option<String> {
-    let (Block::Paragraph(before), Block::Paragraph(after)) = (origin, tail) else { return None };
+    let Block::Paragraph(after) = tail else { return None };
+    if crate::edit::Flat::from_inlines(after).text.is_empty() {
+        return None;
+    }
+    paragraph_merged_suffix(source, origin, tail, tail)
+}
+
+/// Map a paragraph's detached `tail` back onto `source` when `tail` has been
+/// appended onto a pasted prose block to form `merged`.
+pub(crate) fn paragraph_merged_suffix(
+    source: &str, origin: &Block, tail: &Block, merged: &Block,
+) -> Option<String> {
+    let (Block::Paragraph(before), Block::Paragraph(tail_inlines)) = (origin, tail) else { return None };
     let mut flat = crate::edit::Flat::from_inlines(before);
-    let right = crate::edit::Flat::from_inlines(after);
+    let right = crate::edit::Flat::from_inlines(tail_inlines);
     let cut = flat.text.len().checked_sub(right.text.len())?;
-    if right.text.is_empty() || !flat.text.is_char_boundary(cut) || flat.split_off(cut) != right {
+    if !flat.text.is_char_boundary(cut) || flat.split_off(cut) != right {
+        return None;
+    }
+    if right.text.is_empty() {
+        if cut > 0 || source.is_empty() {
+            return None;
+        }
+        if merged == tail {
+            return reads_as(source, merged).then(|| source.to_owned());
+        }
+        for escape in [false, true] {
+            let after = write_with(merged, escape);
+            for candidate in [format!("{after}{source}"), format!("{source}{after}")] {
+                if reads_as(&candidate, merged) {
+                    return Some(candidate);
+                }
+            }
+        }
         return None;
     }
     if cut == 0 {
-        return Some(source.to_owned());
+        if merged == tail {
+            return Some(source.to_owned());
+        }
+        for escape in [false, true] {
+            let before_str = write_with(origin, escape);
+            let after = write_with(merged, escape);
+            if let Some(added) = after.strip_suffix(&before_str) {
+                let candidate = format!("{added}{source}");
+                if reads_as(&candidate, merged) {
+                    return Some(candidate);
+                }
+            }
+        }
     }
 
     let raw: Vec<_> = source.chars().collect();
     let mut repaired = None;
     for escape in [false, true] {
         let before = write_with(origin, escape);
-        let after = write_with(tail, escape);
-        let kept = before.chars().rev().zip(after.chars().rev())
-            .take_while(|(a, b)| a == b).count();
+        let tail_written = write_with(tail, escape);
+        let after = write_with(merged, escape);
+        let kept = before.chars().rev()
+            .zip(tail_written.chars().rev())
+            .zip(after.chars().rev())
+            .take_while(|((b, t), a)| b == t && t == a)
+            .count();
         if kept == 0 {
             continue;
         }
-        let before: Vec<_> = before.chars().collect();
-        let from = before.len() - kept;
-        let offsets = if before == raw {
+        let before_chars: Vec<_> = before.chars().collect();
+        let from = before_chars.len() - kept;
+        let offsets = if before_chars == raw {
             [Some(from), None]
         } else {
-            let Some(runs) = alignment(&before, &raw, 1500) else { continue };
+            let Some(runs) = alignment(&before_chars, &raw, 1500) else { continue };
             [map_offset(&runs, from, true), map_offset(&runs, from, false)]
         };
-        let added: String = after.chars().take(after.chars().count() - kept).collect();
+        let added_chars = after.chars().count() - kept;
+        let added_byte = after.char_indices().nth(added_chars).map_or(after.len(), |(b, _)| b);
+        let added = &after[..added_byte];
         for offset in offsets.into_iter().flatten() {
-            let byte = source.char_indices().nth(offset).map_or(source.len(), |(byte, _)| byte);
+            let byte = source.char_indices().nth(offset).map_or(source.len(), |(b, _)| b);
             let candidate = format!("{added}{}", &source[byte..]);
-            if reads_as(&candidate, tail) {
+            if reads_as(&candidate, merged) {
                 return Some(candidate);
             }
             if repaired.is_none() {
                 repaired = reclose_split_delimiters(candidate, source, byte, &after, added.len())
-                    .filter(|candidate| reads_as(candidate, tail));
+                    .filter(|candidate| reads_as(candidate, merged));
             }
         }
     }
     repaired
+}
+
+/// Returns raw Markdown spans of links whose label has no visible inline content.
+pub(crate) fn empty_label_links(md: &str, defs: &crate::refdefs::RefDefs) -> Vec<String> {
+    if !md.contains('[') {
+        return Vec::new();
+    }
+    let events: Vec<(Event<'_>, Range<usize>)> = if !defs.is_empty() {
+        let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
+            defs.get(&broken.reference).map(|(dest, title)| {
+                (
+                    pulldown_cmark::CowStr::from(dest.to_string()),
+                    pulldown_cmark::CowStr::from(title.to_string()),
+                )
+            })
+        };
+        Parser::new_with_broken_link_callback(md, crate::read::options(), Some(&mut cb))
+            .into_offset_iter()
+            .collect()
+    } else {
+        Parser::new_ext(md, crate::read::options()).into_offset_iter().collect()
+    };
+    let mut out = Vec::new();
+    let mut stack: Vec<(Range<usize>, bool)> = Vec::new();
+    for (event, range) in events {
+        match event {
+            Event::Start(Tag::Link { .. }) => stack.push((range, false)),
+            Event::End(TagEnd::Link) => {
+                if let Some((r, has_content)) = stack.pop() {
+                    if !has_content {
+                        if let Some(raw) = md.get(r) {
+                            out.push(raw.to_owned());
+                        }
+                    } else if let Some((_, parent)) = stack.last_mut() {
+                        *parent = true;
+                    }
+                }
+            }
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough)
+            | Event::End(TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough) => {}
+            Event::Text(ref t) if t.is_empty() => {}
+            _ => {
+                if let Some((_, has)) = stack.last_mut() {
+                    *has = true;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A split can introduce an opening delimiter in the writer's spelling.

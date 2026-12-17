@@ -925,7 +925,7 @@ mod tests {
         let src = "- Item\n\n  ```text\n  sample\n";
         let code = TextPath { steps: vec![Step::List(0, 1)], ..TextPath::top(0) };
         let mut doc = Document::open(src);
-        assert_eq!(doc.code_at(&code).unwrap().text, "  sample");
+        assert_eq!(doc.code_at(&code).unwrap().text, "sample");
         assert_refuses_table_after_fence(&mut doc, src, &code);
     }
 
@@ -935,8 +935,8 @@ mod tests {
         let code = TextPath { steps: vec![Step::List(0, 1)], ..TextPath::top(0) };
         let later = TextPath { steps: vec![Step::List(1, 1)], ..TextPath::top(0) };
         let mut doc = Document::open(src);
-        assert_eq!(doc.code_at(&code).unwrap().text, "  sample");
-        assert_eq!(doc.code_at(&later).unwrap().text, "  next");
+        assert_eq!(doc.code_at(&code).unwrap().text, "sample");
+        assert_eq!(doc.code_at(&later).unwrap().text, "next");
         assert_refuses_table_after_fence(&mut doc, src, &code);
     }
 
@@ -1100,7 +1100,7 @@ mod tests {
 
     #[test]
     fn a_lossy_table_fallback_inside_details_is_refused() {
-        let source = "<details open>\n<summary>Summary</summary>\n\n123. Item\n\n     ```text\n     sample\n     ```\n\n     After\n\n</details>\n";
+        let source = "<details open>\n<summary>Summary</summary>\n\n123.  Item\n\n      ```text\n      sample\n      ```\n\n      After\n\n</details>\n";
         let mut doc = Document::open(source);
         let code = TextPath { steps: vec![Step::Details(1), Step::List(0, 1)], ..TextPath::top(0) };
         let prose = Document::sibling_after(&code, 1);
@@ -1121,7 +1121,7 @@ mod tests {
 
     #[test]
     fn deleting_a_table_before_a_fence_does_not_bypass_the_insertion_guard() {
-        let source = "<details open>\n<summary>Summary</summary>\n\n123. Item\n\n     | Existing |\n     | --- |\n\n     ```text\n     sample\n     ```\n\n     After\n\n</details>\n";
+        let source = "<details open>\n<summary>Summary</summary>\n\n123.  Item\n\n      | Existing |\n      | --- |\n\n      ```text\n      sample\n      ```\n\n      After\n\n</details>\n";
         let child = |i| TextPath { steps: vec![Step::Details(1), Step::List(0, i)], ..TextPath::top(0) };
         let mut doc = Document::open(source);
         assert!(doc.delete_table(&child(1)).is_some());

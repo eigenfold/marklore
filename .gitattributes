@@ -8,3 +8,5 @@ vendor/** linguist-vendored
 # on every checkout. CRLF notes are covered by crates/marklore-core/tests/crlf.rs.
 crates/marklore-core/tests/fixtures/** text eol=lf
 tests/e2e/fixtures/** text=auto eol=lf
+# Diff hunk headers then name the enclosing Rust function.
+*.rs diff=rust

@@ -6,7 +6,7 @@
 #   --only build: only the checks that compile (test, shot, windows);
 #   --only quick: like build, but the gate is compiled for tests once (with shot) and only type-checked
 #     without it; for fix rounds on a temporary branch, never instead of a full run before a merge;
-#   --only scripts: only the script checks (arch, arch-selftest, design, baselines), which need no Rust.
+#   --only scripts: only the script checks (arch, arch-selftest, test-nonzero-selftest, design, baselines), which need no Rust.
 #   BASE (default origin/main): the baselines may not grow relative to the merge base with BASE.
 # Prints "== step" per check, the failing lines of each failed step, and "RESULT fail=N".
 # Exits 0 only when every check passed. Runs on Linux (Windows build via cargo xwin) and on Windows.
@@ -64,19 +64,20 @@ baselines_shrink_only() {
 }
 
 if [ "$only" = quick ]; then
-    step test cargo test -q --locked --no-fail-fast --workspace --exclude marklore-gate
+    step test bash scripts/cargo-test-nonzero.sh -- cargo test -q --locked --no-fail-fast --workspace --exclude marklore-gate
     step gate-check cargo check -q --locked -p marklore-gate --bins --tests
 elif [ "$only" != scripts ]; then
-    step test cargo test -q --locked --workspace
+    step test bash scripts/cargo-test-nonzero.sh -- cargo test -q --locked --workspace
 fi
 if [ "$only" != scripts ]; then
-    step shot cargo test -q --locked -p marklore-gate --bin marklore-gate --features shot
+    step shot bash scripts/cargo-test-nonzero.sh -- cargo test -q --locked -p marklore-gate --bin marklore-gate --features shot
     step windows "${win_cargo[@]}" clippy -q --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
         -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
 fi
 if [ "$only" != build ] && [ "$only" != quick ]; then
     step arch bash scripts/arch-check.sh
     step arch-selftest bash scripts/arch-check-selftest.sh
+    step test-nonzero-selftest bash scripts/cargo-test-nonzero-selftest.sh
     step design bash scripts/design-lint.sh
     step baselines baselines_shrink_only
 fi

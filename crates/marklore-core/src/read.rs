@@ -547,8 +547,21 @@ fn mask_math_pipes(src: &str) -> Option<(String, char)> {
 }
 
 fn push_span(src: &str, spans: &mut Vec<Span>, range: Range<usize>, raw: Option<RawKind>) {
-    let from = range.start;
-    let to = trim_breaks(src, from, range.end.min(src.len()));
+    let from = range.start.min(src.len());
+    let mut end = range.end.min(src.len());
+    // When a container (such as a list item holding an unclosed fence) ends
+    // because the next line has too little indent, pulldown-cmark's range.end
+    // includes the leading spaces/tabs scanned on that next line before the
+    // following block starts. Exclude that partial line so it stays in the
+    // gap between the two spans instead of leaving an empty gap.
+    if end > from && end < src.len() && !matches!(src.as_bytes()[end], b'\n' | b'\r') {
+        if let Some(rel_nl) = src[from..end].rfind('\n') {
+            if src[from + rel_nl + 1..end].bytes().all(|b| b == b' ' || b == b'\t') {
+                end = from + rel_nl;
+            }
+        }
+    }
+    let to = trim_breaks(src, from, end);
     if let Some(last) = spans.last() {
         if from < last.to {
             return;
@@ -656,7 +669,7 @@ fn parse_blocks_depth_inner(
     let mut i = 0;
     let mut out = Vec::new();
     while i < events.len() {
-        i = read_block_into(text, &events, i, quote_depth, &cx, &mut out, heading_spans.as_deref_mut());
+        i = read_block_into(text, &events, i, quote_depth, 0, &cx, &mut out, heading_spans.as_deref_mut());
     }
     crate::details::fold_blocks(out)
 }
@@ -758,6 +771,7 @@ fn read_block_into(
     events: &[(Event, Range<usize>)],
     i: usize,
     quote_depth: usize,
+    list_indent: usize,
     cx: &BlockCx<'_, '_>,
     out: &mut Vec<Block>,
     mut heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
@@ -797,12 +811,14 @@ fn read_block_into(
             let mut tight = true;
             let mut j = i + 1;
             while j < next - 1 {
-                if let Event::Start(Tag::Item) = events[j].0 {
+                if matches!(events[j].0, Event::Start(Tag::Item)) {
                     let end = skip(events, j);
+                    let item_indent = list_item_indent(text, events[j].1.start);
                     let (item, loose) = read_item(
                         text,
                         &events[j + 1..end - 1],
                         quote_depth,
+                        item_indent,
                         cx.containers,
                         heading_spans.as_deref_mut(),
                     );
@@ -848,6 +864,13 @@ fn read_block_into(
             out.push(Block::Raw {
                 source: html_block_source(text, range, &events[i + 1..next - 1]),
                 kind: RawKind::Html,
+            });
+            next
+        }
+        Event::Start(Tag::CodeBlock(_)) => {
+            out.push(Block::Raw {
+                source: code_block_source(text, range, list_indent),
+                kind: RawKind::Code,
             });
             next
         }
@@ -981,11 +1004,133 @@ fn html_block_source(text: &str, range: &Range<usize>, inner: &[(Event, Range<us
     text[from..to].to_string()
 }
 
+/// CommonMark §5.2 continuation column of the list item starting at `item_start`.
+fn list_item_indent(text: &str, item_start: usize) -> usize {
+    let pos = item_start.min(text.len());
+    let line_start = text[..pos].rfind('\n').map_or(0, |k| k + 1);
+    let mut col = 0usize;
+    for ch in text[line_start..pos].chars() {
+        col += if ch == '\t' { 4 - (col % 4) } else { 1 };
+    }
+    let bytes = text.as_bytes();
+    let mut i = pos;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' => {
+                col += 1;
+                i += 1;
+            }
+            b'\t' => {
+                col += 4 - (col % 4);
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    if i < bytes.len() && matches!(bytes[i], b'-' | b'*' | b'+') {
+        col += 1;
+        i += 1;
+    } else {
+        let mut d = i;
+        while d < bytes.len() && bytes[d].is_ascii_digit() {
+            d += 1;
+        }
+        if d > i && d < bytes.len() && matches!(bytes[d], b'.' | b')') {
+            let marker_len = d + 1 - i;
+            col += marker_len;
+            i = d + 1;
+        } else {
+            return col;
+        }
+    }
+    let after_marker = col;
+    let mut ws_cols = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' => {
+                ws_cols += 1;
+                col += 1;
+                i += 1;
+            }
+            b'\t' => {
+                let step = 4 - (col % 4);
+                ws_cols += step;
+                col += step;
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    if i >= bytes.len() || matches!(bytes[i], b'\n' | b'\r') || ws_cols >= 5 {
+        after_marker + 1
+    } else {
+        after_marker + ws_cols.max(1)
+    }
+}
+
+/// Appends `line` to `out` with up to `max_cols` leading indentation columns
+/// (4-column tab stops) removed. When `marker_line` is true, non-whitespace
+/// characters before `max_cols` (list markers on the first line) count toward
+/// the stripped columns; otherwise a short line's content is kept intact.
+pub(crate) fn push_stripped_cols(out: &mut String, line: &str, max_cols: usize, marker_line: bool) {
+    let mut col = 0usize;
+    for (i, ch) in line.char_indices() {
+        if col >= max_cols {
+            out.push_str(&line[i..]);
+            return;
+        }
+        match ch {
+            ' ' => col += 1,
+            '\t' => {
+                let next = col + (4 - (col % 4));
+                if next > max_cols {
+                    for _ in 0..(next - max_cols) {
+                        out.push(' ');
+                    }
+                    out.push_str(&line[i + 1..]);
+                    return;
+                }
+                col = next;
+            }
+            '\r' => {
+                out.push_str(&line[i..]);
+                return;
+            }
+            _ if marker_line => col += 1,
+            _ => {
+                out.push_str(&line[i..]);
+                return;
+            }
+        }
+    }
+}
+
+fn code_block_source(text: &str, range: &Range<usize>, list_indent: usize) -> String {
+    let from = range.start.min(text.len());
+    let to = trim_breaks(text, from, range.end.min(text.len()));
+    if list_indent == 0 {
+        return text[from..to].to_string();
+    }
+    let line_start = text[..from].rfind('\n').map_or(0, |k| k + 1);
+    let mut out = String::with_capacity(to.saturating_sub(line_start));
+    for (k, line) in text[line_start..to].split('\n').enumerate() {
+        if k > 0 {
+            out.push('\n');
+        }
+        push_stripped_cols(&mut out, line, list_indent, k == 0);
+    }
+    while out.ends_with(['\n', '\r']) {
+        out.pop();
+    }
+    out
+}
+
 /// A list item: its blocks, and whether it reads as loose.
 fn read_item(
     text: &str,
     events: &[(Event, Range<usize>)],
     quote_depth: usize,
+    list_indent: usize,
     containers: &crate::columns::Containers<'_>,
     mut heading_spans: Option<&mut Vec<Option<Range<usize>>>>,
 ) -> (ListItem, bool) {
@@ -1026,6 +1171,7 @@ fn read_item(
                     events,
                     j,
                     quote_depth,
+                    list_indent,
                     &cx,
                     &mut blocks,
                     heading_spans.as_deref_mut(),
@@ -1804,5 +1950,166 @@ mod tests {
         assert_eq!(items[1].task, Some(true));
         assert_eq!(doc.flat(&crate::edit::TextPath { block: 0, steps: vec![crate::edit::Step::List(0, 0)], cell: None }).unwrap().text, "a");
         assert_eq!(doc.flat(&crate::edit::TextPath { block: 0, steps: vec![crate::edit::Step::List(1, 0)], cell: None }).unwrap().text, "b");
+    }
+
+    #[test]
+    fn fenced_code_in_list_strips_continuation_indent_and_round_trips() {
+        let code_at_path = |doc: &crate::Document, steps: Vec<crate::edit::Step>| -> String {
+            let p = crate::edit::TextPath { block: 0, steps, cell: None };
+            let Block::Raw { source, kind: RawKind::Code } = doc.node(&p).unwrap() else {
+                panic!("expected raw code block at {p:?}");
+            };
+            source.clone()
+        };
+
+        // Spec primary example: 2-space list item containing a fenced code block.
+        let src = "- item\n  ```rust\n  let a = 1;\n  ```\n";
+        for text in [src.to_string(), src.replace('\n', "\r\n")] {
+            let doc = crate::Document::open(&text);
+            assert!(doc.editable());
+            assert_eq!(doc.save(), text);
+            let steps = vec![crate::edit::Step::List(0, 1)];
+            let nl = if text.contains('\r') { "\r\n" } else { "\n" };
+            assert_eq!(code_at_path(&doc, steps.clone()), "```rust\nlet a = 1;\n```".replace('\n', nl));
+            let p = crate::edit::TextPath { block: 0, steps, cell: None };
+            assert_eq!(doc.code_at(&p).unwrap().text, "let a = 1;");
+        }
+
+        // Nested 2-level lists (including closing fences indented 4+ spaces) and
+        // a 2-space fence-indented block inside a 2-space list item.
+        let nested_cases = [
+            (
+                "- outer\n  - inner\n    ```rust\n    let a = 1;\n    ```\n",
+                vec![crate::edit::Step::List(0, 1), crate::edit::Step::List(0, 1)],
+                "```rust\nlet a = 1;\n```",
+            ),
+            (
+                "1. outer\n   - inner\n     ```rust\n     let a = 1;\n     ```\n",
+                vec![crate::edit::Step::List(0, 1), crate::edit::Step::List(0, 1)],
+                "```rust\nlet a = 1;\n```",
+            ),
+            (
+                "- - inner\n    ```rust\n    let a = 1;\n    ```\n",
+                vec![crate::edit::Step::List(0, 0), crate::edit::Step::List(0, 1)],
+                "```rust\nlet a = 1;\n```",
+            ),
+            (
+                "- item\n\n    ```rust\n    let a = 1;\n    ```\n",
+                vec![crate::edit::Step::List(0, 1)],
+                "  ```rust\n  let a = 1;\n  ```",
+            ),
+        ];
+        for (case, steps, expected_source) in nested_cases {
+            for text in [case.to_string(), case.replace('\n', "\r\n")] {
+                let doc = crate::Document::open(&text);
+                assert!(doc.editable(), "not editable: {text:?}");
+                assert_eq!(doc.save(), text);
+                let nl = if text.contains('\r') { "\r\n" } else { "\n" };
+                assert_eq!(code_at_path(&doc, steps.clone()), expected_source.replace('\n', nl));
+                let cb = crate::codeblock::parse(expected_source).unwrap();
+                assert_eq!(cb.markup, "```");
+                assert_eq!(cb.params, "rust");
+                assert_eq!(cb.text, "let a = 1;");
+            }
+        }
+    }
+
+    #[test]
+    fn indented_tabs_quotes_blank_and_short_lines_in_list_code() {
+        let assert_code = |src: &str, steps: Vec<crate::edit::Step>, expected_src: &str, expected_text: &str| {
+            for text in [src.to_string(), src.replace('\n', "\r\n")] {
+                let doc = crate::Document::open(&text);
+                assert!(doc.editable(), "not editable: {text:?}");
+                assert_eq!(doc.save(), text);
+                let p = crate::edit::TextPath { block: 0, steps: steps.clone(), cell: None };
+                let Block::Raw { source, kind: RawKind::Code } = doc.node(&p).unwrap() else {
+                    panic!("expected code at {p:?} in {text:?}");
+                };
+                // Quoted blocks are read with LF breaks whatever the file uses.
+                let nl = if text.contains('\r') && !text.contains('>') { "\r\n" } else { "\n" };
+                assert_eq!(*source, expected_src.replace('\n', nl), "source mismatch for {text:?}");
+                assert_eq!(doc.code_at(&p).unwrap().text, expected_text, "text mismatch for {text:?}");
+            }
+        };
+
+        // Indented code inside list items (after a paragraph and directly on marker line).
+        assert_code(
+            "- item\n\n      let a = 1;\n      let b = 2;\n",
+            vec![crate::edit::Step::List(0, 1)],
+            "    let a = 1;\n    let b = 2;",
+            "let a = 1;\nlet b = 2;",
+        );
+        assert_code(
+            "-     let a = 1;\n      let b = 2;\n",
+            vec![crate::edit::Step::List(0, 0)],
+            "    let a = 1;\n    let b = 2;",
+            "let a = 1;\nlet b = 2;",
+        );
+
+        // Tabs as list marker gap and crossing a 2-column continuation indent.
+        assert_code(
+            "-\t```rust\n\tlet a = 1;\n\t```\n",
+            vec![crate::edit::Step::List(0, 0)],
+            "```rust\nlet a = 1;\n```",
+            "let a = 1;",
+        );
+        assert_code(
+            "- item\n  ```rust\n\tlet a = 1;\n  ```\n",
+            vec![crate::edit::Step::List(0, 1)],
+            "```rust\n  let a = 1;\n```",
+            "  let a = 1;",
+        );
+
+        // List inside quote and quote inside list.
+        assert_code(
+            "> - item\n>   ```rust\n>   let a = 1;\n>   ```\n",
+            vec![crate::edit::Step::Quote(0), crate::edit::Step::List(0, 1)],
+            "```rust\nlet a = 1;\n```",
+            "let a = 1;",
+        );
+        assert_code(
+            "- item\n\n  > ```rust\n  > let a = 1;\n  > ```\n",
+            vec![crate::edit::Step::List(0, 1), crate::edit::Step::Quote(0)],
+            "```rust\nlet a = 1;\n```",
+            "let a = 1;",
+        );
+
+        // Internal blank lines with 0, 1, 2, 4 spaces.
+        assert_code(
+            "- item\n\n  ```rust\n  let a = 1;\n\n \n  \n    \n  let b = 2;\n  ```\n",
+            vec![crate::edit::Step::List(0, 1)],
+            "```rust\nlet a = 1;\n\n\n\n  \nlet b = 2;\n```",
+            "let a = 1;\n\n\n\n  \nlet b = 2;",
+        );
+
+        // Short/lazy line inside a 4-space fence in a 2-space list, plus a line
+        // indented less than the list continuation indent (closes the item).
+        assert_code(
+            "- item\n\n    ```rust\n    let a = 1;\n  short\n    ```\n",
+            vec![crate::edit::Step::List(0, 1)],
+            "  ```rust\n  let a = 1;\nshort\n  ```",
+            "let a = 1;\nshort",
+        );
+        let lazy_break = "- item\n\n  ```rust\n  let a = 1;\n short\n  ```\n";
+        for text in [lazy_break.to_string(), lazy_break.replace('\n', "\r\n")] {
+            let doc = crate::Document::open(&text);
+            assert_eq!(doc.save(), text);
+        }
+    }
+
+    #[test]
+    fn under_indented_block_after_list_fence_round_trips() {
+        for src in [
+            "- item\n\n  ```rust\n  let a = 1;\n  \n short\n  ```\n",
+            "123. item\n\n     ```rust\n     let a = 1;\n    code\n",
+            "123. item\n\n     ```rust\n     let a = 1;\n\tcode\n",
+            "- item\n\n  # heading\n short\n",
+        ] {
+            for text in [src.to_string(), src.replace('\n', "\r\n")] {
+                let doc = crate::Document::open(&text);
+                assert!(doc.editable(), "not editable: {text:?}");
+                assert_eq!(doc.save(), text);
+            }
+        }
     }
 }
