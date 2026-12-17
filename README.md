@@ -16,7 +16,9 @@ English · [简体中文](README.zh-CN.md)
 
 [![Release](https://img.shields.io/github/v/release/eigenfold/marklore?include_prereleases&label=release)](https://github.com/eigenfold/marklore/releases)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-285e50)
+![macOS](https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon-285e50)
 [![License: MIT](https://img.shields.io/badge/license-MIT-285e50)](LICENSE)
+[![Awesome GPUI](https://img.shields.io/badge/Awesome-GPUI-285e50)](https://zed-industries.github.io/awesome-gpui/)
 
 [Writing Notes with AI](#writing-notes-with-ai) · [Five Pillars](#five-pillars) · [How Marklore Compares](#how-marklore-compares) · [Install & Quick Start](#install-and-quick-start) · [User Guide](docs/user-guide.md) · [0.7.0-preview.3 Notes](docs/release-notes-0.7.0-preview.3.md)
 

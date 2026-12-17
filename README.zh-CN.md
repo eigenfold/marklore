@@ -16,7 +16,9 @@
 
 [![Release](https://img.shields.io/github/v/release/eigenfold/marklore?include_prereleases&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/eigenfold/marklore/releases)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-285e50)
+![macOS](https://img.shields.io/badge/macOS-13%2B%20Apple%20Silicon-285e50)
 [![License: MIT](https://img.shields.io/badge/license-MIT-285e50)](LICENSE)
+[![Awesome GPUI](https://img.shields.io/badge/Awesome-GPUI-285e50)](https://zed-industries.github.io/awesome-gpui/)
 
 [与 AI 一起创作](#与-ai-一起创作笔记) · [主要特点](#主要特点) · [定位对比](#与常见工具的定位对比) · [安装和上手](#安装和上手) · [使用指南](docs/user-guide.zh-CN.md) · [0.7.0-preview.3 发布说明](docs/release-notes-0.7.0-preview.3.md)
 
