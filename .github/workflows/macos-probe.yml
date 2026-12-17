@@ -14,6 +14,7 @@ on:
           - tests
           - package
           - package-gmalloc
+          - package-release
           - asan
 
 permissions:
@@ -86,7 +87,8 @@ jobs:
     # package-gmalloc runs the same steps with Guard Malloc: every allocation gets its own
     # pages and freed memory is unmapped, so the first touch of freed memory crashes at the
     # code that did it (that code may be a system library ASan cannot see).
-    if: ${{ inputs.what == 'package' || inputs.what == 'package-gmalloc' }}
+    # package-release builds as release.yml does (no shot feature) and runs only the normal start.
+    if: ${{ inputs.what == 'package' || inputs.what == 'package-gmalloc' || inputs.what == 'package-release' }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -101,6 +103,7 @@ jobs:
           sw_vers
 
       - name: Gate and core tests for macOS app integration
+        if: ${{ inputs.what != 'package-release' }}
         run: |
           set -euo pipefail
           # Without zed-font-kit in the build GPUI draws no text on macOS.
@@ -117,7 +120,7 @@ jobs:
           CARGO_PROFILE_DIST_STRIP: ${{ inputs.what == 'package-gmalloc' && 'debuginfo' || 'symbols' }}
         run: |
           set -euo pipefail
-          bash scripts/package-mac.sh --features shot 2>&1 | tee package-build.log
+          bash scripts/package-mac.sh ${{ inputs.what != 'package-release' && '--features shot' || '' }} 2>&1 | tee package-build.log
 
       - name: Mount .dmg, copy Marklore.app, and verify signature and Info.plist
         run: |
@@ -145,6 +148,7 @@ jobs:
           plutil -p "$APPS_DIR/Marklore.app/Contents/Info.plist"
 
       - name: Scripted Light/Dark screenshots, menus, and quit smoke test
+        if: ${{ inputs.what != 'package-release' }}
         run: |
           set -euo pipefail
           VERIFY_ROOT="$RUNNER_TEMP/mac-verify"
@@ -398,6 +402,8 @@ jobs:
             exit 1
           fi
 
+          # The log up to here, so a line written while quitting can be told apart.
+          cp "$LOG_FILE" normal-app-before-quit.log
           HOME="$RUN_HOME" "$APP/Contents/MacOS/marklore-gate" --quit
           exited=0
           for _ in $(seq 1 40); do
@@ -425,6 +431,10 @@ jobs:
           echo "== marklore-gate.log =="
           cat "$LOG_FILE"
           cp "$LOG_FILE" normal-app.log
+          if grep -n 'ERROR' normal-app.log; then
+            echo "the app logged an error during the normal start, open or quit" >&2
+            exit 1
+          fi
           codesign --verify --deep --strict --verbose=2 "$APP"
 
       - name: Collect crash reports
