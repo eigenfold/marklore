@@ -149,14 +149,7 @@ fn split_with_frontmatter(src: &str, allow_frontmatter: bool) -> Vec<Span> {
             {
                 display.push(range.clone());
             }
-            Event::Start(Tag::CodeBlock(_)) => {
-            out.push(Block::Raw {
-                source: code_block_source(text, range, list_indent),
-                kind: RawKind::Code,
-            });
-            next
-        }
-        Event::Start(tag) => {
+            Event::Start(tag) => {
                 if depth == 0 {
                     let raw = match tag {
                         Tag::MetadataBlock(_) => Some(RawKind::FrontMatter),
