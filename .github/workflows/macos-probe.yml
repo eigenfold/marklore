@@ -180,16 +180,23 @@ jobs:
               f.write(f"frames 5\napp-menus\nshot {light_png}\nsettings-set color-theme dark\nframes 5\nshot {dark_png}\ntray-quit\nwait 15000\n")
           PY
           ls -l /usr/lib/libgmalloc.dylib || true
+          [[ "${{ inputs.what }}" != package-gmalloc ]] || sudo DevToolsSecurity -enable || true
           GMALLOC="${{ inputs.what == 'package-gmalloc' && '1' || '' }}" \
           HOME="$SHOT_HOME" MARKLORE_DATA_DIR="$SHOT_DATA" python3 - "$APP/Contents/MacOS/marklore-gate" "$NOTE" "$SCRIPT" "$SHOT_DATA/marklore-gate.log" <<'PY'
           import os, signal, subprocess, sys, time
           exe, note, script, app_log_path = sys.argv[1:5]
           env = dict(os.environ)
           gmalloc = bool(env.pop("GMALLOC", ""))
+          cmd = [exe, note, "--script", script]
           if gmalloc:
-              env["DYLD_INSERT_LIBRARIES"] = "/usr/lib/libgmalloc.dylib"
+              # Under lldb, so the first touch of freed memory stops with every thread's stack in shot-run.log.
+              # The environment goes to the app only; lldb itself runs without Guard Malloc.
+              cmd = ["lldb", "--batch",
+                     "-o", "process launch -E DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib",
+                     "-k", "thread backtrace all", "-k", "register read", "-k", "quit 11",
+                     "--"] + cmd
           proc = subprocess.Popen(
-              [exe, note, "--script", script],
+              cmd,
               env=env,
               stdin=subprocess.DEVNULL,
               stdout=open("shot-run.log", "wb"),
@@ -415,7 +422,7 @@ jobs:
           # ReportCrash writes the report a few seconds after the process ends.
           sleep 15
           found=0
-          for f in "$HOME"/Library/Logs/DiagnosticReports/marklore*; do
+          for f in "$HOME"/Library/Logs/DiagnosticReports/marklore* "${RUNNER_TEMP}"/mac-verify/shot-home/Library/Logs/DiagnosticReports/marklore* /Library/Logs/DiagnosticReports/marklore*; do
             [[ -e "$f" ]] || continue
             found=1
             cp "$f" "crash-$(basename "$f").log"
