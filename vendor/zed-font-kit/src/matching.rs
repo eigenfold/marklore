@@ -146,8 +146,8 @@ pub fn find_best_match(
     };
     // Step 4d concerns `font-size`, but fonts in `font-kit` are unsized, so we ignore that.
 
-    // Return the first candidate matching `matching_weight` without calling `Vec::retain`;
-    // the macOS release build miscompiled the `retain` loop and read past the end of the vector.
+    // marklore: the first candidate matching `matching_weight`, in one pass instead of
+    // `retain` then `next` (same result; vendor/PATCHES.md in the marklore repository).
     matching_set
         .into_iter()
         .find(|&index| candidates[index].weight == matching_weight)

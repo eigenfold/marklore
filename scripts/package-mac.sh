@@ -18,8 +18,8 @@ cd "$ROOT"
 export CARGO_TARGET_DIR=/private/tmp/marklore-mac-target
 export MACOSX_DEPLOYMENT_TARGET=13.0
 # The fat-LTO build panics at start: find_best_match in zed-font-kit reads past the end of its
-# vector while matching a font weight, whatever form that loop takes (vendor/PATCHES.md).
-# Without LTO, unless the caller sets CARGO_PROFILE_DIST_LTO.
+# vector while matching a font weight, whatever form that loop takes; the build without LTO
+# starts (vendor/PATCHES.md). A caller may still set CARGO_PROFILE_DIST_LTO.
 export CARGO_PROFILE_DIST_LTO="${CARGO_PROFILE_DIST_LTO:-false}"
 
 CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"

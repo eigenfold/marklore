@@ -328,19 +328,13 @@
 
 - Source: crates.io `zed-font-kit 0.14.1-zed` unpacked verbatim (omitting its
   own `Cargo.lock`) and wired via root `Cargo.toml` `[patch.crates-io]`.
-- `src/matching.rs` `find_best_match` (marklore): replaces the final weight
-  `matching_set.retain(|&index| candidates[index].weight == matching_weight)`
-  and `matching_set.into_iter().next().ok_or(SelectionError::NotFound)` with a
-  single `matching_set.into_iter().find(|&index| candidates[index].weight ==
-  matching_weight).ok_or(SelectionError::NotFound)` pass, returning the same
-  first matching index (or `SelectionError::NotFound`). In the macOS arm64
-  `dist` build (fat LTO, rustc 1.100.0; Guard Malloc crash run 50024330210),
-  the weight `retain` step compiled to two loops without any check of the read
-  index against `matching_set.len()`: `+2136..+2176` (`0x10222fa54..0x10222fa7c`,
-  leading kept run) and `+2180..+2236` (`0x10222fa80..0x10222fab8`, post-drop
-  compaction loop), crashing with `EXC_BAD_ACCESS` at `+2200` (`0x10222fa94`,
-  `ldr x0, [x8, x9, lsl #3]`) reading past the end of the 6-element vector.
-  The earlier stretch (`+1036..+1084`, `+1120..+1168`) and style
-  (`+1460..+1512`, `+1556..+1604`) `retain` loops retain their length checks,
-  and the weight 500/400 search loops (`+1956`, `+2060`) test their remaining
-  count (`cbz`).
+- `src/matching.rs` `find_best_match` (marklore): the final weight step returns
+  the first index whose weight equals `matching_weight` in one `find` pass
+  instead of `retain` followed by `next`; the result is the same. The macOS
+  arm64 `dist` build with fat LTO (rustc 1.100.0) panicked at start reading
+  past the end of `matching_set` in this step: in Guard Malloc run 50024330210
+  the compiled `retain` loops had no test of the read index against the
+  vector's length. The `find` form panicked the same way under fat LTO (run
+  50031636903), so `scripts/package-mac.sh` builds without LTO, which starts
+  (run 50038330080). The change stays because the build without LTO was tested
+  with it; it can go once the fat-LTO build is understood.
