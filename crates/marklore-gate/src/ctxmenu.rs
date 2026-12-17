@@ -3021,7 +3021,7 @@ mod tests {
         use crate::tablemenu::{TableAction, TableSpot};
         use marklore_core::edit::Step;
 
-        let source = "123. Item\n\n     ```text\n     sample\n\n\n\n";
+        let source = "123.  Item\n\n      ```text\n      sample\n\n\n\n";
         let child = |i| TextPath { steps: vec![Step::List(0, i)], ..TextPath::top(0) };
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = shot_editor(&mut cx, source);

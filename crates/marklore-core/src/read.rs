@@ -2012,7 +2012,8 @@ mod tests {
                 let Block::Raw { source, kind: RawKind::Code } = doc.node(&p).unwrap() else {
                     panic!("expected code at {p:?} in {text:?}");
                 };
-                let nl = if text.contains('\r') { "\r\n" } else { "\n" };
+                // Quoted blocks are read with LF breaks whatever the file uses.
+                let nl = if text.contains('\r') && !text.contains('>') { "\r\n" } else { "\n" };
                 assert_eq!(*source, expected_src.replace('\n', nl), "source mismatch for {text:?}");
                 assert_eq!(doc.code_at(&p).unwrap().text, expected_text, "text mismatch for {text:?}");
             }
