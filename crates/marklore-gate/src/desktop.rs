@@ -2259,12 +2259,21 @@ impl crate::shell::Shell {
     }
 
     /// At start (Electron `startUpdates`): how the last update went, then one
-    /// quiet check after 5 s when automatic checks are on.
+    /// quiet check after 5 s when automatic checks are on and due (>= 24 h).
     pub(crate) fn start_updates(&mut self, cx: &mut gpui::Context<Self>) {
         if !self.desktop.status.update.available {
             return;
         }
-        let auto = crate::settings::current().check_updates && !crate::appshell::scripted();
+        let auto_due = || {
+            let s = crate::settings::current();
+            update::should_auto_check(
+                s.check_updates,
+                crate::appshell::scripted(),
+                s.last_update_check,
+                update::now_epoch_secs(),
+            )
+        };
+        let auto = auto_due();
         let settle = cx.background_executor().spawn(async move {
             std::env::current_exe().ok().and_then(|exe| update::settle(&exe))
         });
@@ -2275,7 +2284,11 @@ impl crate::shell::Shell {
             }
             if auto {
                 cx.background_executor().timer(std::time::Duration::from_millis(update::CHECK_DELAY_MS)).await;
-                let _ = shell.update(cx, |shell, cx| shell.check_for_update(true, cx));
+                let _ = shell.update(cx, |shell, cx| {
+                    if auto_due() {
+                        shell.check_for_update(true, cx);
+                    }
+                });
             }
         }).detach();
     }
@@ -2299,6 +2312,9 @@ impl crate::shell::Shell {
     /// Asks GitHub for the latest release. A quiet (automatic) check says
     /// only that a newer version exists, never that the network failed.
     pub(crate) fn check_for_update(&mut self, quiet: bool, cx: &mut gpui::Context<Self>) {
+        if self.desktop.status.portable_busy {
+            return;
+        }
         let status = &mut self.desktop.status.update;
         if !status.available || status.busy() || status.ready.is_some() {
             return;
@@ -2316,24 +2332,36 @@ impl crate::shell::Shell {
         cx.spawn(async move |shell, cx| {
             let (result, writable) = task.await;
             let _ = shell.update(cx, |shell, cx| {
-                let status = &mut shell.desktop.status.update;
-                status.checking = false;
-                let message = match result {
-                    Ok(release) => {
-                        status.set_release(release, writable);
-                        match status.offer() {
-                            // Electron reports a found version after the start-up check;
-                            // a pressed check shows it on the button.
-                            Some(offer) => quiet.then(|| update_found_toast(&offer.version)),
-                            None => (!quiet).then(|| status.note()),
+                let checked_ok = result.is_ok();
+                let message = {
+                    let status = &mut shell.desktop.status.update;
+                    status.checking = false;
+                    let msg = match result {
+                        Ok(release) => {
+                            status.set_release(release, writable);
+                            match status.offer() {
+                                // Electron reports a found version after the start-up check;
+                                // a pressed check shows it on the button.
+                                Some(offer) => quiet.then(|| update_found_toast(&offer.version)),
+                                None => (!quiet).then(|| status.note()),
+                            }
                         }
-                    }
-                    Err(error) => {
-                        status.error = Some(error.clone());
-                        (!quiet).then_some(error)
-                    }
+                        Err(error) => {
+                            status.error = Some(error.clone());
+                            (!quiet).then_some(error)
+                        }
+                    };
+                    crate::log(&format!("update: check → {}", status.summary()));
+                    msg
                 };
-                crate::log(&format!("update: check → {}", status.summary()));
+                if checked_ok
+                    && !shell.desktop.status.portable_busy
+                    && let Some(now) = update::now_epoch_secs()
+                {
+                    if let Err(e) = crate::settings::save_last_update_check(shell.settings_path(), now) {
+                        crate::log(&format!("update: save check time failed: {e}"));
+                    }
+                }
                 if let Some(message) = message {
                     shell.show_toast(message, false, cx);
                 }
