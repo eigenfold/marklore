@@ -294,6 +294,10 @@
   the glyph run once. The default hands back the bitmap only when it is as large
   as the bounds: CoreText draws a glyph with a subpixel offset one pixel wider,
   and using the bounds as its size would shear it.
+- `src/window.rs` `Window::display_changed` (marklore): returns at once when the
+  window is no longer in `App::windows`. macOS delivers a screen change after
+  the window update that caused it, so a window closed in that update (at quit)
+  is gone by then, and the update logged "window not found" as an error.
 
 ## Dropped in the 0.1.22 rebase
 

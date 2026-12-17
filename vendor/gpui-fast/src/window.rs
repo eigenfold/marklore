@@ -3690,6 +3690,11 @@ impl Window {
     }
 
     pub(crate) fn display_changed(handle: AnyWindowHandle, cx: &mut App) {
+        // macOS reports a screen change after the window update that caused it, so a
+        // window closed in that update (at quit, for one) is already gone: nothing to do.
+        if !cx.windows.contains_key(handle.window_id()) {
+            return;
+        }
         let moved_to = handle
             .update(cx, |_, window, _| {
                 let display_id = window.platform_window.display().map(|display| display.id());
