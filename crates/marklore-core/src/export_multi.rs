@@ -1143,9 +1143,6 @@ pub(crate) fn prescan_note(
         );
 
         let mut slugger = Slugger::default();
-        if !matches!(title_source, NoteTitleSource::LeadingH1(_)) {
-            slugger.next(title_source.text());
-        }
         let mut heading_slugs = HashMap::new();
         let mut authored_ids = HashSet::new();
         let mut min_body_heading = 6u8;
@@ -1456,13 +1453,14 @@ pub fn export_multi_html_document_with_assets(
                     ("", source)
                 };
 
-                let mut slugger = Slugger::default();
                 let mut synthesized_heading_html = String::new();
                 let mut synthesized_entry: Option<HeadingEntry> = None;
                 if !matches!(pre.title_source, NoteTitleSource::LeadingH1(_)) {
                     let title_text = pre.title_source.text();
-                    let slug = slugger.next(title_text);
-                    let id = format!("{prefix}-{slug}");
+                    // In-note headings, footnotes, and authored IDs all use `{prefix}-...`
+                    // (and slugs never contain `:`), so `{prefix}:title` cannot collide
+                    // with any body anchor (unlike `{prefix}--title` vs `## -title`).
+                    let id = format!("{prefix}:title");
                     let esc = escape_html(title_text);
                     synthesized_heading_html =
                         format!("<h{title_lvl} id=\"{}\" class=\"note-title\">{esc}</h{title_lvl}>\n", escape_html(&id));
@@ -1520,7 +1518,7 @@ pub fn export_multi_html_document_with_assets(
                     formulas,
                     highlighter,
                     assets,
-                    slugger,
+                    slugger: Slugger::default(),
                     headings: Vec::new(),
                     warnings: Vec::new(),
                     embedded_images,
@@ -1687,7 +1685,7 @@ pub fn export_multi_html_document_with_assets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::export::{NoopHighlighter, PlainFormulaRenderer};
+    use crate::export::{NoopHighlighter, PlainFormulaRenderer, export_html_document};
     use std::cell::Cell;
     use std::collections::BTreeSet;
 
@@ -1766,10 +1764,10 @@ mod tests {
         .unwrap();
         assert!(res.html.contains(r#"<h1 id="n1-章节一" class="note-title">章节一</h1>"#));
         assert!(res.html.contains(r#"<h2 id="n1-背景">背景</h2>"#));
-        assert!(res.html.contains(r#"<h2 id="n2-子页属性标题" class="note-title">子页属性标题</h2>"#));
+        assert!(res.html.contains(r#"<h2 id="n2:title" class="note-title">子页属性标题</h2>"#));
         assert!(res.html.contains(r#"<h3 id="n2-不会成为主标题">不会成为主标题</h3>"#));
         assert!(res.html.contains(r#"<h1 id="f1-title" class="export-folder-title">子目录</h1>"#));
-        assert!(res.html.contains(r#"<h2 id="n3-c" class="note-title">c</h2>"#));
+        assert!(res.html.contains(r#"<h2 id="n3:title" class="note-title">c</h2>"#));
         assert!(res.html.contains(r#"<h3 id="n3-原本三级">原本三级</h3>"#));
         assert!(!res.html.contains("未列入"));
         assert!(!res.html.contains("1.1 小节</a>"));
@@ -2134,7 +2132,7 @@ mod tests {
             |_, _| {},
         )
         .unwrap();
-        assert!(res.html.contains(r#"<h1 id="n1-fmtitle" class="note-title">FmTitle</h1>"#), "{}", res.html);
+        assert!(res.html.contains(r#"<h1 id="n1:title" class="note-title">FmTitle</h1>"#), "{}", res.html);
         assert!(!res.html.contains(r#"<div class="fm-title""#), "{}", res.html);
         assert!(!res.html.contains(r#"title="title""#), "{}", res.html);
         assert!(res.html.contains("Bob"), "{}", res.html);
@@ -2227,7 +2225,7 @@ mod tests {
             |_, _| {},
         )
         .unwrap();
-        assert!(res.html.contains(r#"<h1 id="n1-example" class="note-title">example</h1>"#), "{}", res.html);
+        assert!(res.html.contains(r#"<h1 id="n1:title" class="note-title">example</h1>"#), "{}", res.html);
         assert!(res.html.contains(r#"<h2 id="n1-first">First</h2>"#), "{}", res.html);
         assert!(res.html.contains(r#"<h2 id="n1-second">Second</h2>"#), "{}", res.html);
     }
@@ -2507,5 +2505,131 @@ mod tests {
             child_pos < first_close,
             "H6 child escaped folded H5 parent: {after_parent}"
         );
+    }
+
+    fn heading_id_for_label(html: &str, tag: &str, label: &str) -> String {
+        let prefix = format!("<{tag} id=\"");
+        let suffix = format!(">{label}</{tag}>");
+        let mut rest = html;
+        while let Some(pos) = rest.find(&prefix) {
+            let after = &rest[pos + prefix.len()..];
+            if let Some(q) = after.find('"') {
+                let id = &after[..q];
+                if after[q + 1..].starts_with(&suffix) {
+                    return id.to_string();
+                }
+            }
+            rest = &rest[pos + prefix.len()..];
+        }
+        panic!("missing <{tag} id=\"...\">{label}</{tag}> in html:\n{html}");
+    }
+
+    #[test]
+    fn synthesized_title_does_not_take_heading_slug_and_links_stay_accurate() {
+        let root = std::env::temp_dir().join(format!("marklore-multi-title-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        for (case, title_text) in [("same-title", "Methods"), ("dropped-mark", "Ⓐ Methods")] {
+            let dir = root.join(case);
+            fs::create_dir_all(&dir).unwrap();
+            let first_md = format!("---\ntitle: {title_text}\n---\n\n## Methods\n\nBody\n\n## -title\n");
+            fs::write(dir.join("first.md"), &first_md).unwrap();
+            fs::write(
+                dir.join("second.md"),
+                "# Second\n\n[To heading](first.md#methods) [To note](first.md) [To dash](first.md#-title)\n",
+            )
+            .unwrap();
+
+            let single = export_html_document(
+                &first_md,
+                &ExportOptions {
+                    name: "first".into(),
+                    ..Default::default()
+                },
+                &mut PlainFormulaRenderer,
+                &NoopHighlighter,
+            )
+            .unwrap();
+            let single_heading_id = heading_id_for_label(&single.html, "h2", "Methods");
+            assert_eq!(single_heading_id, "methods");
+
+            let plan = plan_folder_export(&dir, false, true, &HashMap::new());
+            let res = export_multi_html_document_with_assets(
+                &plan,
+                &HashMap::new(),
+                &test_multi_opts("Book", &dir),
+                &mut PlainFormulaRenderer,
+                &NoopHighlighter,
+                &mut (),
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+
+            let combined_heading_id = heading_id_for_label(&res.html, "h2", "Methods");
+            assert_eq!(combined_heading_id, format!("n1-{single_heading_id}"), "{case}");
+            assert!(
+                res.html.contains(&format!(r#"<h1 id="n1:title" class="note-title">{title_text}</h1>"#)),
+                "{case}: {}",
+                res.html
+            );
+            assert!(
+                res.html.contains(&format!(r##"<li class="toc-l1"><a href="#n1:title">{title_text}</a></li>"##)),
+                "{case}: {}",
+                res.html
+            );
+            assert!(
+                res.html.contains(&format!(r##"<a href="#{combined_heading_id}">To heading</a>"##)),
+                "{case}: {}",
+                res.html
+            );
+            assert!(res.html.contains(r##"<a href="#n1">To note</a>"##), "{case}: {}", res.html);
+            assert!(res.html.contains(r#"<section class="export-note depth-0" id="n1">"#), "{case}: {}", res.html);
+            assert!(res.html.contains(r#"<h2 id="n1--title">-title</h2>"#), "{case}: {}", res.html);
+            assert!(res.html.contains(r##"<a href="#n1--title">To dash</a>"##), "{case}: {}", res.html);
+        }
+
+        // Filename fallback title matching a body heading behaves identically.
+        let fb_dir = root.join("fallback");
+        fs::create_dir_all(&fb_dir).unwrap();
+        let fb_first_md = "## Methods\n\nBody\n";
+        fs::write(fb_dir.join("Methods.md"), fb_first_md).unwrap();
+        fs::write(
+            fb_dir.join("second.md"),
+            "# Second\n\n[To heading](Methods.md#methods) [To note](Methods.md)\n",
+        )
+        .unwrap();
+        let fb_single = export_html_document(
+            fb_first_md,
+            &ExportOptions {
+                name: "Methods".into(),
+                ..Default::default()
+            },
+            &mut PlainFormulaRenderer,
+            &NoopHighlighter,
+        )
+        .unwrap();
+        let fb_single_id = heading_id_for_label(&fb_single.html, "h2", "Methods");
+        assert_eq!(fb_single_id, "methods");
+
+        let fb_plan = plan_folder_export(&fb_dir, false, true, &HashMap::new());
+        let fb_res = export_multi_html_document_with_assets(
+            &fb_plan,
+            &HashMap::new(),
+            &test_multi_opts("Book", &fb_dir),
+            &mut PlainFormulaRenderer,
+            &NoopHighlighter,
+            &mut (),
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(heading_id_for_label(&fb_res.html, "h2", "Methods"), format!("n1-{fb_single_id}"));
+        assert!(fb_res.html.contains(r#"<h1 id="n1:title" class="note-title">Methods</h1>"#), "{}", fb_res.html);
+        assert!(fb_res.html.contains(r##"<a href="#n1-methods">To heading</a>"##), "{}", fb_res.html);
+        assert!(fb_res.html.contains(r##"<a href="#n1">To note</a>"##), "{}", fb_res.html);
+        assert!(fb_res.html.contains(r#"<section class="export-note depth-0" id="n1">"#), "{}", fb_res.html);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
