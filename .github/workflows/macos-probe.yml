@@ -13,6 +13,7 @@ on:
         options:
           - tests
           - package
+          - package-gmalloc
           - asan
 
 permissions:
@@ -82,7 +83,10 @@ jobs:
           retention-days: 7
 
   package:
-    if: ${{ inputs.what == 'package' }}
+    # package-gmalloc runs the same steps with Guard Malloc: every allocation gets its own
+    # pages and freed memory is unmapped, so the first touch of freed memory crashes at the
+    # code that did it (that code may be a system library ASan cannot see).
+    if: ${{ inputs.what == 'package' || inputs.what == 'package-gmalloc' }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -106,6 +110,9 @@ jobs:
           cargo test --locked --features shot -p marklore-gate -- desktop parse_args keys:: menu_bar:: winchrome:: diagram:: settings_ui:: macos_default_fonts windows_settings_file_loads ui_font_candidates 2>&1 | tee package-tests.log
 
       - name: Build and package .app and .dmg
+        env:
+          # The Guard Malloc run keeps symbols so the crash report names our frames too.
+          CARGO_PROFILE_DIST_STRIP: ${{ inputs.what == 'package-gmalloc' && 'none' || 'symbols' }}
         run: |
           set -euo pipefail
           bash scripts/package-mac.sh --features shot 2>&1 | tee package-build.log
@@ -171,11 +178,18 @@ jobs:
           with open(script_path, "w", encoding="utf-8") as f:
               f.write(f"frames 5\napp-menus\nshot {light_png}\nsettings-set color-theme dark\nframes 5\nshot {dark_png}\ntray-quit\nwait 15000\n")
           PY
+          ls -l /usr/lib/libgmalloc.dylib || true
+          GMALLOC="${{ inputs.what == 'package-gmalloc' && '1' || '' }}" \
           HOME="$SHOT_HOME" MARKLORE_DATA_DIR="$SHOT_DATA" python3 - "$APP/Contents/MacOS/marklore-gate" "$NOTE" "$SCRIPT" "$SHOT_DATA/marklore-gate.log" <<'PY'
           import os, signal, subprocess, sys, time
           exe, note, script, app_log_path = sys.argv[1:5]
+          env = dict(os.environ)
+          gmalloc = bool(env.pop("GMALLOC", ""))
+          if gmalloc:
+              env["DYLD_INSERT_LIBRARIES"] = "/usr/lib/libgmalloc.dylib"
           proc = subprocess.Popen(
               [exe, note, "--script", script],
+              env=env,
               stdin=subprocess.DEVNULL,
               stdout=open("shot-run.log", "wb"),
               stderr=subprocess.STDOUT,
@@ -188,13 +202,14 @@ jobs:
 
           # Script steps report to the app log, so the quit is timed from there.
           quit_at = None
-          deadline = time.monotonic() + 180
+          limit = 900 if gmalloc else 180
+          deadline = time.monotonic() + limit
           try:
               while proc.poll() is None:
                   if quit_at is None and "tray-quit → quit requested" in read_app_log():
                       quit_at = time.monotonic()
                   if time.monotonic() > deadline:
-                      raise SystemExit(f"scripted run still going after 180s:\n{read_app_log()}")
+                      raise SystemExit(f"scripted run still going after {limit}s:\n{read_app_log()}")
                   time.sleep(0.05)
               ended_at = time.monotonic()
               rc = proc.returncode
@@ -392,6 +407,22 @@ jobs:
           cat "$LOG_FILE"
           cp "$LOG_FILE" normal-app.log
           codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Collect crash reports
+        if: ${{ always() }}
+        run: |
+          # ReportCrash writes the report a few seconds after the process ends.
+          sleep 15
+          found=0
+          for f in "$HOME"/Library/Logs/DiagnosticReports/marklore*; do
+            [[ -e "$f" ]] || continue
+            found=1
+            cp "$f" "crash-$(basename "$f").log"
+            echo "== $f =="
+            head -c 20000 "$f"
+            echo
+          done
+          [[ "$found" == 1 ]] || echo "no crash report"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ always() }}
