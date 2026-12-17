@@ -20,6 +20,14 @@ pub(super) fn table_head_rules(
     buf: &ParseBuf<'_>,
     events: &[(Event<'_>, std::ops::Range<usize>)],
 ) -> (bool, bool) {
+    table_head_rules_raw(buf.parse_src, buf.math_tokens, events)
+}
+
+fn table_head_rules_raw<'a>(
+    parse_src: &str,
+    math_tokens: Option<&'a HashMap<usize, crate::mathdelim::MathToken>>,
+    events: &[(Event<'a>, std::ops::Range<usize>)],
+) -> (bool, bool) {
     let mut head: Vec<&str> = Vec::new();
     let mut first_cells: Vec<Option<bool>> = Vec::new();
     let mut in_head = false;
@@ -38,21 +46,17 @@ pub(super) fn table_head_rules(
                 let inner = &events[i + 1..end - 1];
                 if in_head {
                     let text = match (inner.first(), inner.iter().map(|(_, r)| r.end).max()) {
-                        (Some((_, first)), Some(last)) => buf.parse_src.get(first.start..last).unwrap_or(""),
+                        (Some((_, first)), Some(last)) => parse_src.get(first.start..last).unwrap_or(""),
                         _ => "",
                     };
                     head.push(text);
                 } else if first_pending {
                     if let Some(slot) = first_cells.last_mut() {
                         *slot = Some(crate::table::is_strong_events(inner.iter().map(|(ev, range)| match ev {
-                            Event::DisplayMath(_)
-                                if buf
-                                    .math_tokens
-                                    .and_then(|m| m.get(&range.start))
-                                    .is_some_and(|tok| tok.kind == crate::mathdelim::MathTokenKind::InlineParen) =>
-                            {
-                                Event::InlineMath(buf.math_tokens.unwrap()[&range.start].tex.as_str().into())
-                            }
+                            Event::DisplayMath(_) => math_tokens
+                                .and_then(|m| m.get(&range.start))
+                                .filter(|tok| tok.kind == crate::mathdelim::MathTokenKind::InlineParen)
+                                .map_or_else(|| ev.clone(), |tok| Event::InlineMath(tok.tex.as_str().into())),
                             _ => ev.clone(),
                         })));
                     }
@@ -69,4 +73,44 @@ pub(super) fn table_head_rules(
         !head.is_empty() && crate::table::cells_are_blank(head),
         !first_cells.is_empty() && first_cells.into_iter().all(|c| c == Some(true)),
     )
+}
+
+/// Whether `table`'s first column is a row-header column under the same
+/// export rules (`table_head_rules_raw`), resolving active reference links,
+/// CJK emphasis masking, and `\(…\)` inline math.
+pub(crate) fn table_first_column_is_row_header(table: &crate::table::Table) -> bool {
+    if table.rows.len() <= 1 {
+        return false;
+    }
+    let mut md = String::from("| |\n| - |\n");
+    for row in table.rows.iter().skip(1) {
+        let Some(first) = row.first() else {
+            return false;
+        };
+        let text = first.text.trim();
+        if text.is_empty() || text.contains(['\n', '\r']) {
+            return false;
+        }
+        md.push_str("| ");
+        md.push_str(text);
+        md.push_str(" |\n");
+    }
+    let prepared = prepare_export_source(&md);
+    let opts = read_options();
+    let events: Vec<(Event<'_>, std::ops::Range<usize>)> = if crate::read::has_active_ref_defs() {
+        let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
+            let label = crate::read::unmask_cjk_punct(&broken.reference, &prepared.cjk_map);
+            crate::read::lookup_active_ref_def(&label)
+                .map(|(dest, title)| (pulldown_cmark::CowStr::from(dest), pulldown_cmark::CowStr::from(title)))
+        };
+        Parser::new_with_broken_link_callback(prepared.parse_src.as_str(), opts, Some(&mut cb))
+            .into_offset_iter()
+            .collect()
+    } else {
+        Parser::new_ext(prepared.parse_src.as_str(), opts)
+            .into_offset_iter()
+            .collect()
+    };
+    let math_tokens = (!prepared.math_tokens.is_empty()).then_some(prepared.math_tokens.as_ref());
+    table_head_rules_raw(prepared.parse_src.as_str(), math_tokens, &events).1
 }
