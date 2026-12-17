@@ -3742,7 +3742,7 @@ mod tests {
         vcx.update(|_, cx| {
             let doc = &ed.read(cx).doc;
             assert_eq!(doc.blocks.len(), 2, "nothing goes at the top level");
-            assert_eq!(doc.flat(&quote_intro).map(|f| f.text.as_str()), Some("Quoted intro."));
+            assert_eq!(doc.flat(&quote_intro).map(|f| f.text).as_deref(), Some("Quoted intro."));
             assert!(doc.is_code(&quote_code), "code block stays at quote(1)");
             assert!(doc.table_cells(&quote_after).is_some(), "table goes right after the code block");
         });
