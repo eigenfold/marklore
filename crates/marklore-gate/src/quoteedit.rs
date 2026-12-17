@@ -67,36 +67,46 @@ pub(crate) struct HitEpoch {
     editable: bool,
 }
 
-/// Where a painted code body's text actually shows, for hit-testing: its
-/// `TextBlock` is laid out (and recorded in `painted`) whole, while the card
-/// clips it sideways or cuts it short at a fold.
+/// Where a painted code body sits (and, when clipped, where its text shows),
+/// for hit-testing: its `TextBlock` is laid out (and recorded in `painted`)
+/// whole, while the card pads it, clips it sideways, or cuts it short at a
+/// fold.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum CodeClip {
+    /// A wrapped, unfolded body: nothing is clipped, and its padded bounds
+    /// catch right-clicks outside the text (T332).
+    Body(Bounds<Pixels>),
     /// A body that scrolls sideways: only text inside these bounds shows
     /// (dragfix C5).
     Scroll(Bounds<Pixels>),
-    /// A wrapped body folded (or folding): text from this line down is
+    /// A wrapped body folded (or folding): text from `b.bottom()` down is
     /// hidden under the paragraphs that follow the card (T364).
-    FoldBottom(Pixels),
+    Folded(Bounds<Pixels>),
 }
 
 impl CodeClip {
     pub(crate) fn hides(&self, pos: gpui::Point<Pixels>) -> bool {
         match self {
+            CodeClip::Body(_) => false,
             CodeClip::Scroll(b) => !b.contains(&pos),
-            CodeClip::FoldBottom(bottom) => pos.y >= *bottom,
+            CodeClip::Folded(b) => pos.y >= b.bottom(),
+        }
+    }
+
+    pub(crate) fn bounds(&self) -> Bounds<Pixels> {
+        match self {
+            CodeClip::Body(b) | CodeClip::Scroll(b) | CodeClip::Folded(b) => *b,
         }
     }
 
     fn shift_y(&mut self, dy: Pixels) {
         match self {
-            CodeClip::Scroll(b) => b.origin.y += dy,
-            CodeClip::FoldBottom(bottom) => *bottom += dy,
+            CodeClip::Body(b) | CodeClip::Scroll(b) | CodeClip::Folded(b) => b.origin.y += dy,
         }
     }
 }
 
-pub(crate) type CodeClips = std::rc::Rc<std::cell::RefCell<std::collections::HashMap<TextPath, CodeClip>>>;
+pub(crate) type CodeClips = std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<TextPath, (u64, CodeClip)>>>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReadingPin {
@@ -1149,7 +1159,25 @@ impl Editor {
                 .code_clips
                 .borrow()
                 .get(path)
-                .is_some_and(|clip| clip.hides(pos))
+                .is_some_and(|&(rev, clip)| rev == self.doc_rev && clip.hides(pos))
+    }
+
+    /// The code block whose painted padded body covers `pos` at the current
+    /// document revision, if any (for context-menu hits outside the text).
+    pub(crate) fn code_body_at(&self, pos: gpui::Point<Pixels>) -> Option<TextPath> {
+        if self.painted_doc_rev != self.doc_rev {
+            return None;
+        }
+        self.drag_state()
+            .code_clips
+            .borrow()
+            .iter()
+            .find_map(|(path, &(rev, clip))| {
+                (rev == self.doc_rev
+                    && clip.bounds().contains(&pos)
+                    && self.doc.is_code(path))
+                .then(|| path.clone())
+            })
     }
 
     pub(crate) fn note_drag_head_write(&mut self) {
@@ -2636,7 +2664,7 @@ impl Editor {
                 if after_paint {
                     clips.retain(|p, _| keep.contains(&p.block));
                 }
-                for (p, clip) in clips.iter_mut() {
+                for (p, (_, clip)) in clips.iter_mut() {
                     if let Some(&dy) = deltas.get(&p.block) {
                         clip.shift_y(dy);
                     }
@@ -2938,5 +2966,41 @@ mod tests {
         ));
         assert!(!is_open_state(true, &Some(diag.clone()), &c_diag, &None, &SelEdge::default(), false, true));
         assert!(!is_open_state(false, &Some(diag.clone()), &c_diag, &None, &SelEdge::default(), false, false));
+    }
+
+    #[test]
+    fn code_clip_records_body_bounds_hiding_and_y_shift() {
+        use super::CodeClip;
+
+        let bounds = Bounds::new(point(px(20.0), px(40.0)), size(px(200.0), px(80.0)));
+        let inside = point(px(50.0), px(70.0));
+        let outside_x = point(px(250.0), px(70.0));
+        let below = point(px(50.0), px(120.0));
+
+        let mut body = CodeClip::Body(bounds);
+        assert_eq!(body.bounds(), bounds);
+        assert!(!body.hides(inside));
+        assert!(!body.hides(outside_x));
+        assert!(!body.hides(below));
+        body.shift_y(px(15.0));
+        assert_eq!(body.bounds(), Bounds::new(point(px(20.0), px(55.0)), size(px(200.0), px(80.0))));
+
+        let mut scroll = CodeClip::Scroll(bounds);
+        assert_eq!(scroll.bounds(), bounds);
+        assert!(!scroll.hides(inside));
+        assert!(scroll.hides(outside_x));
+        assert!(scroll.hides(below));
+        scroll.shift_y(px(-10.0));
+        assert_eq!(scroll.bounds(), Bounds::new(point(px(20.0), px(30.0)), size(px(200.0), px(80.0))));
+
+        let mut folded = CodeClip::Folded(bounds);
+        assert_eq!(folded.bounds(), bounds);
+        assert!(!folded.hides(inside));
+        assert!(!folded.hides(outside_x));
+        assert!(folded.hides(below));
+        folded.shift_y(px(25.0));
+        assert_eq!(folded.bounds(), Bounds::new(point(px(20.0), px(65.0)), size(px(200.0), px(80.0))));
+        assert!(!folded.hides(below));
+        assert!(folded.hides(point(px(50.0), px(145.0))));
     }
 }

@@ -5,29 +5,361 @@
 //! into that folder first and the new one takes its name; when that second
 //! step fails the first is undone, so the program is never missing from its
 //! path. No network here: the caller downloads and checks the bytes.
+use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
+use flate2::Crc;
+use flate2::read::DeflateDecoder;
+
 use crate::backups::sha256_hex;
+use crate::export_multi::export_zip::{
+    CENTRAL_DIR_HEADER_SIG, EOCD_SIG, LOCAL_FILE_HEADER_SIG, METHOD_DEFLATE, METHOD_STORE,
+};
 
 const NEW: &str = "new.exe";
 const PENDING: &str = "pending";
 
+/// Executable entry inside the portable Windows release archive.
+pub const PROGRAM_ENTRY: &str = "Marklore.exe";
+/// Hard cap on the uncompressed size of an extracted archive entry (256 MiB).
+pub const MAX_ARCHIVE_ENTRY_BYTES: usize = 256 * 1024 * 1024;
+
+const EOCD_MIN_LEN: usize = 22;
+const CENTRAL_HEADER_LEN: usize = 46;
+const LOCAL_HEADER_LEN: usize = 30;
+const ZIP64_EOCD_LOCATOR_SIG: u32 = 0x0706_4b50;
+const ZIP64_EOCD_SIG: u32 = 0x0606_4b50;
+const ZIP64_EXTRA_ID: u16 = 0x0001;
+const ZIP64_VERSION_MIN: u16 = 45;
+const ENCRYPTED_FLAG_MASK: u16 = (1 << 0) | (1 << 6) | (1 << 13);
+const DATA_DESCRIPTOR_FLAG: u16 = 1 << 3;
+
 /// Expected GitHub release asset filenames for the native Windows build of
-/// `version` (raw exe downloaded and installed as `Marklore.exe`, plus sums).
+/// `version`: the portable `.zip` archive holding `Marklore.exe`, plus sums.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleaseAssets {
-    pub program: String,
+    pub archive: String,
     pub sums: String,
 }
 
 pub fn release_assets(version: &str) -> ReleaseAssets {
     let version = version.strip_prefix('v').unwrap_or(version);
     ReleaseAssets {
-        program: format!("Marklore-v{version}-win-x64.exe"),
+        archive: format!("Marklore-v{version}-win-x64-portable.zip"),
         sums: format!("SHA256SUMS-v{version}.txt"),
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZipError {
+    InvalidArchive(&'static str),
+    Zip64,
+    Encrypted,
+    UnsupportedMethod(u16),
+    MissingEntry(String),
+    TooLarge { size: u64, limit: usize },
+    SizeMismatch,
+    BadCrc,
+}
+
+impl fmt::Display for ZipError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidArchive(why) => write!(f, "invalid zip archive: {why}"),
+            Self::Zip64 => f.write_str("ZIP64 archives are not supported"),
+            Self::Encrypted => f.write_str("encrypted zip entries are not supported"),
+            Self::UnsupportedMethod(m) => write!(f, "unsupported zip compression method {m}"),
+            Self::MissingEntry(name) => write!(f, "missing zip entry {name}"),
+            Self::TooLarge { size, limit } => {
+                write!(f, "zip entry uncompressed size {size} exceeds limit {limit}")
+            }
+            Self::SizeMismatch => f.write_str("zip entry size mismatch"),
+            Self::BadCrc => f.write_str("zip entry CRC-32 mismatch"),
+        }
+    }
+}
+
+impl std::error::Error for ZipError {}
+
+fn read_u16_le(buf: &[u8], at: usize) -> Option<u16> {
+    let b = buf.get(at..at.checked_add(2)?)?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn read_u32_le(buf: &[u8], at: usize) -> Option<u32> {
+    let b = buf.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn has_zip64_extra(extra: &[u8]) -> bool {
+    let mut i = 0usize;
+    while let Some(id) = read_u16_le(extra, i)
+        && let Some(len) = read_u16_le(extra, i + 2)
+    {
+        if id == ZIP64_EXTRA_ID {
+            return true;
+        }
+        let Some(next) = (i + 4).checked_add(len as usize) else {
+            break;
+        };
+        if next > extra.len() {
+            break;
+        }
+        i = next;
+    }
+    false
+}
+
+fn find_eocd(zip: &[u8]) -> Result<usize, ZipError> {
+    if zip.len() < EOCD_MIN_LEN {
+        return Err(ZipError::InvalidArchive("truncated before EOCD"));
+    }
+    let min_pos = zip.len().saturating_sub(EOCD_MIN_LEN + u16::MAX as usize);
+    let mut pos = zip.len() - EOCD_MIN_LEN;
+    loop {
+        if read_u32_le(zip, pos) == Some(EOCD_SIG)
+            && let Some(comment_len) = read_u16_le(zip, pos + 20)
+            && pos + EOCD_MIN_LEN + comment_len as usize == zip.len()
+        {
+            return Ok(pos);
+        }
+        if pos == min_pos {
+            break;
+        }
+        pos -= 1;
+    }
+    Err(ZipError::InvalidArchive("missing EOCD"))
+}
+
+/// Extracts one named entry from verified ZIP bytes, accepting only Stored (0)
+/// or Deflate (8) entries within `max_uncompressed` bytes and refusing ZIP64,
+/// encryption, bad CRC-32, or size mismatches against the central directory.
+pub fn read_zip_entry(
+    zip: &[u8],
+    entry_name: &str,
+    max_uncompressed: usize,
+) -> Result<Vec<u8>, ZipError> {
+    struct MatchedEntry {
+        flags: u16,
+        method: u16,
+        crc32: u32,
+        comp_size: u32,
+        uncomp_size: u32,
+        local_offset: usize,
+    }
+
+    let eocd_pos = find_eocd(zip)?;
+    if eocd_pos >= 20 && read_u32_le(zip, eocd_pos - 20) == Some(ZIP64_EOCD_LOCATOR_SIG) {
+        return Err(ZipError::Zip64);
+    }
+    let disk_num = read_u16_le(zip, eocd_pos + 4).unwrap();
+    let cd_disk = read_u16_le(zip, eocd_pos + 6).unwrap();
+    let disk_entries = read_u16_le(zip, eocd_pos + 8).unwrap();
+    let total_entries = read_u16_le(zip, eocd_pos + 10).unwrap();
+    let cd_size = read_u32_le(zip, eocd_pos + 12).unwrap();
+    let cd_offset = read_u32_le(zip, eocd_pos + 16).unwrap();
+
+    if disk_num == u16::MAX
+        || cd_disk == u16::MAX
+        || disk_entries == u16::MAX
+        || total_entries == u16::MAX
+        || cd_size == u32::MAX
+        || cd_offset == u32::MAX
+    {
+        return Err(ZipError::Zip64);
+    }
+    if disk_num != 0 || cd_disk != 0 || disk_entries != total_entries {
+        return Err(ZipError::InvalidArchive("multi-disk zip not supported"));
+    }
+    let cd_offset_usize = usize::try_from(cd_offset)
+        .map_err(|_| ZipError::InvalidArchive("central directory offset overflow"))?;
+    let cd_size_usize = usize::try_from(cd_size)
+        .map_err(|_| ZipError::InvalidArchive("central directory size overflow"))?;
+    let cd_end = cd_offset_usize
+        .checked_add(cd_size_usize)
+        .ok_or(ZipError::InvalidArchive("central directory overflow"))?;
+    if cd_end > eocd_pos {
+        return Err(ZipError::InvalidArchive("central directory out of bounds"));
+    }
+    if cd_end != eocd_pos {
+        if read_u32_le(zip, cd_end) == Some(ZIP64_EOCD_SIG) {
+            return Err(ZipError::Zip64);
+        }
+        return Err(ZipError::InvalidArchive("unexpected gap before EOCD"));
+    }
+
+    let mut p = cd_offset_usize;
+    let mut matched: Option<MatchedEntry> = None;
+    for _ in 0..(total_entries as usize) {
+        let header_end = p
+            .checked_add(CENTRAL_HEADER_LEN)
+            .filter(|&end| end <= eocd_pos)
+            .ok_or(ZipError::InvalidArchive("truncated central directory header"))?;
+        if read_u32_le(zip, p) != Some(CENTRAL_DIR_HEADER_SIG) {
+            return Err(ZipError::InvalidArchive("bad central directory signature"));
+        }
+        let ver_needed = read_u16_le(zip, p + 6).unwrap();
+        let flags = read_u16_le(zip, p + 8).unwrap();
+        let method = read_u16_le(zip, p + 10).unwrap();
+        let crc32 = read_u32_le(zip, p + 16).unwrap();
+        let comp_size = read_u32_le(zip, p + 20).unwrap();
+        let uncomp_size = read_u32_le(zip, p + 24).unwrap();
+        let name_len = read_u16_le(zip, p + 28).unwrap() as usize;
+        let extra_len = read_u16_le(zip, p + 30).unwrap() as usize;
+        let comment_len = read_u16_le(zip, p + 32).unwrap() as usize;
+        let disk_start = read_u16_le(zip, p + 34).unwrap();
+        let local_offset = read_u32_le(zip, p + 42).unwrap();
+
+        let name_end = header_end
+            .checked_add(name_len)
+            .ok_or(ZipError::InvalidArchive("central directory name overflow"))?;
+        let extra_end = name_end
+            .checked_add(extra_len)
+            .ok_or(ZipError::InvalidArchive("central directory extra overflow"))?;
+        let record_end = extra_end
+            .checked_add(comment_len)
+            .filter(|&end| end <= eocd_pos)
+            .ok_or(ZipError::InvalidArchive("truncated central directory entry"))?;
+
+        let name_bytes = &zip[header_end..name_end];
+        let extra_bytes = &zip[name_end..extra_end];
+        p = record_end;
+
+        if ver_needed >= ZIP64_VERSION_MIN
+            || comp_size == u32::MAX
+            || uncomp_size == u32::MAX
+            || local_offset == u32::MAX
+            || disk_start == u16::MAX
+            || has_zip64_extra(extra_bytes)
+        {
+            return Err(ZipError::Zip64);
+        }
+        if disk_start != 0 {
+            return Err(ZipError::InvalidArchive("multi-disk entry not supported"));
+        }
+        if name_bytes == entry_name.as_bytes() {
+            if matched.is_some() {
+                return Err(ZipError::InvalidArchive("duplicate entry in central directory"));
+            }
+            let local_offset = usize::try_from(local_offset)
+                .map_err(|_| ZipError::InvalidArchive("local offset overflow"))?;
+            matched = Some(MatchedEntry {
+                flags,
+                method,
+                crc32,
+                comp_size,
+                uncomp_size,
+                local_offset,
+            });
+        }
+    }
+    if p != eocd_pos {
+        return Err(ZipError::InvalidArchive("central directory size mismatch"));
+    }
+
+    let Some(entry) = matched else {
+        return Err(ZipError::MissingEntry(entry_name.to_string()));
+    };
+    if (entry.flags & ENCRYPTED_FLAG_MASK) != 0 {
+        return Err(ZipError::Encrypted);
+    }
+    if entry.method != METHOD_STORE && entry.method != METHOD_DEFLATE {
+        return Err(ZipError::UnsupportedMethod(entry.method));
+    }
+    let uncomp_len = usize::try_from(entry.uncomp_size).map_err(|_| ZipError::TooLarge {
+        size: u64::from(entry.uncomp_size),
+        limit: max_uncompressed,
+    })?;
+    if uncomp_len > max_uncompressed {
+        return Err(ZipError::TooLarge {
+            size: u64::from(entry.uncomp_size),
+            limit: max_uncompressed,
+        });
+    }
+    let comp_len = usize::try_from(entry.comp_size)
+        .map_err(|_| ZipError::InvalidArchive("compressed size overflow"))?;
+    if entry.method == METHOD_STORE && comp_len != uncomp_len {
+        return Err(ZipError::SizeMismatch);
+    }
+
+    let local_header_end = entry
+        .local_offset
+        .checked_add(LOCAL_HEADER_LEN)
+        .filter(|&end| end <= cd_offset_usize)
+        .ok_or(ZipError::InvalidArchive("local header out of bounds"))?;
+    if read_u32_le(zip, entry.local_offset) != Some(LOCAL_FILE_HEADER_SIG) {
+        return Err(ZipError::InvalidArchive("bad local file header signature"));
+    }
+    let local_ver = read_u16_le(zip, entry.local_offset + 4).unwrap();
+    let local_flags = read_u16_le(zip, entry.local_offset + 6).unwrap();
+    let local_method = read_u16_le(zip, entry.local_offset + 8).unwrap();
+    let local_crc = read_u32_le(zip, entry.local_offset + 14).unwrap();
+    let local_comp = read_u32_le(zip, entry.local_offset + 18).unwrap();
+    let local_uncomp = read_u32_le(zip, entry.local_offset + 22).unwrap();
+    let local_name_len = read_u16_le(zip, entry.local_offset + 26).unwrap() as usize;
+    let local_extra_len = read_u16_le(zip, entry.local_offset + 28).unwrap() as usize;
+
+    if (local_flags & ENCRYPTED_FLAG_MASK) != 0 {
+        return Err(ZipError::Encrypted);
+    }
+    let local_name_end = local_header_end
+        .checked_add(local_name_len)
+        .ok_or(ZipError::InvalidArchive("local header name overflow"))?;
+    let data_start = local_name_end
+        .checked_add(local_extra_len)
+        .ok_or(ZipError::InvalidArchive("local header extra overflow"))?;
+    let data_end = data_start
+        .checked_add(comp_len)
+        .filter(|&end| end <= cd_offset_usize)
+        .ok_or(ZipError::InvalidArchive("entry payload out of bounds"))?;
+
+    if local_ver >= ZIP64_VERSION_MIN
+        || has_zip64_extra(&zip[local_name_end..data_start])
+    {
+        return Err(ZipError::Zip64);
+    }
+    if &zip[local_header_end..local_name_end] != entry_name.as_bytes() {
+        return Err(ZipError::InvalidArchive("local header name mismatch"));
+    }
+    if local_method != entry.method {
+        return Err(ZipError::InvalidArchive("local header method mismatch"));
+    }
+    if (local_flags & DATA_DESCRIPTOR_FLAG) == 0 {
+        if local_comp == u32::MAX || local_uncomp == u32::MAX {
+            return Err(ZipError::Zip64);
+        }
+        if local_comp != entry.comp_size || local_uncomp != entry.uncomp_size {
+            return Err(ZipError::SizeMismatch);
+        }
+        if local_crc != entry.crc32 {
+            return Err(ZipError::BadCrc);
+        }
+    }
+
+    let payload = &zip[data_start..data_end];
+    let out = if entry.method == METHOD_STORE {
+        payload.to_vec()
+    } else {
+        let mut out = Vec::with_capacity(uncomp_len.min(8 * 1024 * 1024));
+        let cap = (uncomp_len as u64).saturating_add(1);
+        DeflateDecoder::new(payload)
+            .take(cap)
+            .read_to_end(&mut out)
+            .map_err(|_| ZipError::InvalidArchive("corrupt deflate stream"))?;
+        if out.len() != uncomp_len {
+            return Err(ZipError::SizeMismatch);
+        }
+        out
+    };
+
+    let mut crc = Crc::new();
+    crc.update(&out);
+    if crc.sum() != entry.crc32 {
+        return Err(ZipError::BadCrc);
+    }
+    Ok(out)
 }
 
 /// After `install`: the version it put in place and whether the running
@@ -230,20 +562,261 @@ mod tests {
     }
 
     #[test]
-    fn release_assets_match_native_exe_and_sums() {
+    fn release_assets_match_portable_zip_and_sums() {
+        assert_eq!(PROGRAM_ENTRY, "Marklore.exe");
+        assert_eq!(MAX_ARCHIVE_ENTRY_BYTES, 256 * 1024 * 1024);
+
         let plain = release_assets("0.7.0");
-        assert_eq!(plain.program, "Marklore-v0.7.0-win-x64.exe");
+        assert_eq!(plain.archive, "Marklore-v0.7.0-win-x64-portable.zip");
         assert_eq!(plain.sums, "SHA256SUMS-v0.7.0.txt");
-        assert!(!plain.program.contains("-gate-"));
-        assert!(!plain.program.ends_with(".zip"));
+        assert!(!plain.archive.contains("-gate-"));
 
         let pre = release_assets("0.7.0-preview.1");
-        assert_eq!(pre.program, "Marklore-v0.7.0-preview.1-win-x64.exe");
+        assert_eq!(pre.archive, "Marklore-v0.7.0-preview.1-win-x64-portable.zip");
         assert_eq!(pre.sums, "SHA256SUMS-v0.7.0-preview.1.txt");
 
         let with_v = release_assets("v0.7.0-preview.2");
-        assert_eq!(with_v.program, "Marklore-v0.7.0-preview.2-win-x64.exe");
+        assert_eq!(with_v.archive, "Marklore-v0.7.0-preview.2-win-x64-portable.zip");
         assert_eq!(with_v.sums, "SHA256SUMS-v0.7.0-preview.2.txt");
+    }
+
+    fn build_raw_zip(
+        name: &str,
+        raw: &[u8],
+        method: u16,
+        flags: u16,
+        ver_needed: u16,
+        extra: &[u8],
+        file_comment: &[u8],
+        archive_comment: &[u8],
+    ) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+
+        let mut crc_hasher = Crc::new();
+        crc_hasher.update(raw);
+        let crc32 = crc_hasher.sum();
+
+        let payload: Vec<u8> = if method == METHOD_DEFLATE {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+            enc.write_all(raw).unwrap();
+            enc.finish().unwrap()
+        } else {
+            raw.to_vec()
+        };
+
+        let name_b = name.as_bytes();
+        let comp_size = payload.len() as u32;
+        let uncomp_size = raw.len() as u32;
+        let use_dd = (flags & DATA_DESCRIPTOR_FLAG) != 0;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&LOCAL_FILE_HEADER_SIG.to_le_bytes());
+        out.extend_from_slice(&ver_needed.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x5421u16.to_le_bytes());
+        out.extend_from_slice(&(if use_dd { 0 } else { crc32 }).to_le_bytes());
+        out.extend_from_slice(&(if use_dd { 0 } else { comp_size }).to_le_bytes());
+        out.extend_from_slice(&(if use_dd { 0 } else { uncomp_size }).to_le_bytes());
+        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(name_b);
+        out.extend_from_slice(extra);
+        out.extend_from_slice(&payload);
+        if use_dd {
+            out.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+            out.extend_from_slice(&crc32.to_le_bytes());
+            out.extend_from_slice(&comp_size.to_le_bytes());
+            out.extend_from_slice(&uncomp_size.to_le_bytes());
+        }
+
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&CENTRAL_DIR_HEADER_SIG.to_le_bytes());
+        out.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes());
+        out.extend_from_slice(&ver_needed.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x5421u16.to_le_bytes());
+        out.extend_from_slice(&crc32.to_le_bytes());
+        out.extend_from_slice(&comp_size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
+        out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(file_comment.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(name_b);
+        out.extend_from_slice(extra);
+        out.extend_from_slice(file_comment);
+
+        let cd_size = out.len() as u32 - cd_offset;
+        out.extend_from_slice(&EOCD_SIG.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&(archive_comment.len() as u16).to_le_bytes());
+        out.extend_from_slice(archive_comment);
+        out
+    }
+
+    #[test]
+    fn read_zip_entry_reads_export_zip_writer_and_hand_built_deflate() {
+        use crate::export_multi::export_zip::ZipWriter;
+
+        let exe_bytes = b"MZ-FAKE-PE-BINARY-0123456789ABCDEF".repeat(128);
+        let tiny_stored = [0x9a, 0x3b, 0x11, 0xfe, 0x01, 0x77, 0xc4, 0x20];
+
+        let mut archive = Vec::new();
+        {
+            let mut zw = ZipWriter::new(&mut archive);
+            zw.add_file("LICENSE", b"MIT License\n").unwrap();
+            zw.add_file(PROGRAM_ENTRY, &exe_bytes).unwrap();
+            zw.add_file("README.txt", &tiny_stored).unwrap();
+            zw.add_file("THIRD-PARTY-NOTICES.txt", b"Notices\n".repeat(32).as_slice()).unwrap();
+            zw.finish().unwrap();
+        }
+
+        assert_eq!(
+            read_zip_entry(&archive, PROGRAM_ENTRY, MAX_ARCHIVE_ENTRY_BYTES).unwrap(),
+            exe_bytes
+        );
+        assert_eq!(
+            read_zip_entry(&archive, "README.txt", MAX_ARCHIVE_ENTRY_BYTES).unwrap(),
+            tiny_stored
+        );
+        assert_eq!(
+            read_zip_entry(&archive, "Missing.exe", MAX_ARCHIVE_ENTRY_BYTES),
+            Err(ZipError::MissingEntry("Missing.exe".into()))
+        );
+
+        // Hand-built deflate-9 zip with non-empty extra field, file comment, and EOCD comment.
+        let ut_extra = [0x55, 0x54, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
+        let hand_deflate = build_raw_zip(
+            PROGRAM_ENTRY,
+            &exe_bytes,
+            METHOD_DEFLATE,
+            0x0002,
+            20,
+            &ut_extra,
+            b"entry comment",
+            b"portable release archive",
+        );
+        assert_eq!(
+            read_zip_entry(&hand_deflate, PROGRAM_ENTRY, exe_bytes.len()).unwrap(),
+            exe_bytes
+        );
+
+        // Streaming deflate zip with data descriptor flag (bit 3).
+        let streamed = build_raw_zip(
+            PROGRAM_ENTRY,
+            &exe_bytes,
+            METHOD_DEFLATE,
+            DATA_DESCRIPTOR_FLAG,
+            20,
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(
+            read_zip_entry(&streamed, PROGRAM_ENTRY, MAX_ARCHIVE_ENTRY_BYTES).unwrap(),
+            exe_bytes
+        );
+    }
+
+    #[test]
+    fn read_zip_entry_refuses_bad_crc_truncation_oversize_zip64_and_encryption() {
+        let exe_bytes = b"MZ-MARKLORE-PORTABLE-TEST-PAYLOAD-".repeat(64);
+        let valid_deflate = build_raw_zip(PROGRAM_ENTRY, &exe_bytes, METHOD_DEFLATE, 0, 20, &[], &[], &[]);
+
+        // Size over the limit.
+        assert_eq!(
+            read_zip_entry(&valid_deflate, PROGRAM_ENTRY, exe_bytes.len() - 1),
+            Err(ZipError::TooLarge {
+                size: exe_bytes.len() as u64,
+                limit: exe_bytes.len() - 1,
+            })
+        );
+
+        // Lying uncompressed size (stream inflates past declared central-directory size).
+        let mut lying_size = valid_deflate.clone();
+        let small_len = 16u32.to_le_bytes();
+        lying_size[22..26].copy_from_slice(&small_len);
+        let eocd_pos = find_eocd(&lying_size).unwrap();
+        let cd_pos = read_u32_le(&lying_size, eocd_pos + 16).unwrap() as usize;
+        lying_size[cd_pos + 24..cd_pos + 28].copy_from_slice(&small_len);
+        assert_eq!(read_zip_entry(&lying_size, PROGRAM_ENTRY, 1024), Err(ZipError::SizeMismatch));
+
+        // Bad CRC-32 (stored payload byte flipped, and deflated payload with tampered CRC).
+        let mut bad_stored = build_raw_zip(PROGRAM_ENTRY, b"stored executable bytes", METHOD_STORE, 0, 10, &[], &[], &[]);
+        bad_stored[LOCAL_HEADER_LEN + PROGRAM_ENTRY.len()] ^= 0xff;
+        assert_eq!(
+            read_zip_entry(&bad_stored, PROGRAM_ENTRY, MAX_ARCHIVE_ENTRY_BYTES),
+            Err(ZipError::BadCrc)
+        );
+        let mut bad_deflate_crc = valid_deflate.clone();
+        bad_deflate_crc[14] ^= 0x01;
+        bad_deflate_crc[cd_pos + 16] ^= 0x01;
+        assert_eq!(
+            read_zip_entry(&bad_deflate_crc, PROGRAM_ENTRY, MAX_ARCHIVE_ENTRY_BYTES),
+            Err(ZipError::BadCrc)
+        );
+
+        // Truncated archives.
+        for cut in [0, 10, 21, valid_deflate.len() - 25, valid_deflate.len() - 1] {
+            assert!(
+                matches!(
+                    read_zip_entry(&valid_deflate[..cut], PROGRAM_ENTRY, MAX_ARCHIVE_ENTRY_BYTES),
+                    Err(ZipError::InvalidArchive(_))
+                ),
+                "expected InvalidArchive at cut={cut}"
+            );
+        }
+
+        // ZIP64 refused (version 4.5, ZIP64 extra field, 0xFFFF_FFFF size, EOCD sentinel, locator).
+        let zip64_ver = build_raw_zip(PROGRAM_ENTRY, &exe_bytes, METHOD_DEFLATE, 0, 45, &[], &[], &[]);
+        assert_eq!(read_zip_entry(&zip64_ver, PROGRAM_ENTRY, MAX_ARCHIVE_ENTRY_BYTES), Err(ZipError::Zip64));
+
+        let zip64_extra_field = [0x01, 0x00, 0x08, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+        let zip64_extra = build_raw_zip(PROGRAM_ENTRY, &exe_bytes, METHOD_DEFLATE, 0, 20, &zip64_extra_field, &[], &[]);
+        assert_eq!(read_zip_entry(&zip64_extra, PROGRAM_ENTRY, MAX_ARCHIVE_ENTRY_BYTES), Err(ZipError::Zip64));
+
+        let mut zip64_size = valid_deflate.clone();
+        zip64_size[cd_pos + 24..cd_pos + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(read_zip_entry(&zip64_size, PROGRAM_ENTRY, MAX_ARCHIVE_ENTRY_BYTES), Err(ZipError::Zip64));
+
+        let mut zip64_eocd = valid_deflate.clone();
+        zip64_eocd[eocd_pos + 10..eocd_pos + 12].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(read_zip_entry(&zip64_eocd, PROGRAM_ENTRY, MAX_ARCHIVE_ENTRY_BYTES), Err(ZipError::Zip64));
+
+        let mut zip64_loc = valid_deflate[..eocd_pos].to_vec();
+        zip64_loc.extend_from_slice(&ZIP64_EOCD_LOCATOR_SIG.to_le_bytes());
+        zip64_loc.extend_from_slice(&[0u8; 16]);
+        zip64_loc.extend_from_slice(&valid_deflate[eocd_pos..]);
+        assert_eq!(read_zip_entry(&zip64_loc, PROGRAM_ENTRY, MAX_ARCHIVE_ENTRY_BYTES), Err(ZipError::Zip64));
+
+        // Encrypted flags refused (traditional bit 0, strong encryption bit 6, local-only bit 0).
+        for enc_flag in [0x0001u16, 0x0040u16] {
+            let enc = build_raw_zip(PROGRAM_ENTRY, &exe_bytes, METHOD_DEFLATE, enc_flag, 20, &[], &[], &[]);
+            assert_eq!(read_zip_entry(&enc, PROGRAM_ENTRY, MAX_ARCHIVE_ENTRY_BYTES), Err(ZipError::Encrypted));
+        }
+        let mut local_enc = valid_deflate.clone();
+        local_enc[6] |= 0x01;
+        assert_eq!(read_zip_entry(&local_enc, PROGRAM_ENTRY, MAX_ARCHIVE_ENTRY_BYTES), Err(ZipError::Encrypted));
+
+        // Unsupported compression method refused.
+        let bzip2 = build_raw_zip(PROGRAM_ENTRY, &exe_bytes, 12, 0, 20, &[], &[], &[]);
+        assert_eq!(
+            read_zip_entry(&bzip2, PROGRAM_ENTRY, MAX_ARCHIVE_ENTRY_BYTES),
+            Err(ZipError::UnsupportedMethod(12))
+        );
     }
 
     #[test]

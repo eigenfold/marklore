@@ -215,7 +215,9 @@ pub(crate) fn fence_source<'a>(
         }
         let raw = &markdown[range.clone()];
         let trimmed = raw.trim_end_matches(['\r', '\n']);
-        if trimmed != source && !matches_quoted_source(trimmed, source, quote_depth) {
+        if trimmed != source
+            && !matches_container_source(markdown, range.start, trimmed, source, quote_depth)
+        {
             continue;
         }
         if found.is_some() {
@@ -276,19 +278,73 @@ pub(crate) fn fence_source<'a>(
     found
 }
 
-fn matches_quoted_source(raw: &str, source: &str, depth: usize) -> bool {
-    // A quote inside a list also loses the list indent before its marker.
-    // Any list indent after the last quote marker remains in the raw node.
-    let mut raw = raw.lines();
-    let mut source = source.lines();
-    depth > 0 && raw.next() == source.next() && raw.clone().count() == source.clone().count()
-        && raw.zip(source).all(|(mut line, expected)| {
-            for _ in 0..depth {
-                let Some(rest) = line.trim_start_matches([' ', '\t']).strip_prefix('>') else { return false };
-                line = rest.strip_prefix([' ', '\t']).unwrap_or(rest);
-            }
-            line == expected
-        })
+fn col_width(s: &str) -> usize {
+    let mut cols = 0usize;
+    for ch in s.chars() {
+        cols += if ch == '\t' { 4 - (cols % 4) } else { 1 };
+    }
+    cols
+}
+
+fn strip_quote_prefixes(mut line: &str, depth: usize) -> Option<&str> {
+    for _ in 0..depth {
+        let rest = line.trim_start_matches([' ', '\t']).strip_prefix('>')?;
+        line = rest.strip_prefix([' ', '\t']).unwrap_or(rest);
+    }
+    Some(line)
+}
+
+fn matches_container_source(
+    markdown: &str,
+    range_start: usize,
+    raw: &str,
+    source: &str,
+    quote_depth: usize,
+) -> bool {
+    let line_start = markdown[..range_start].rfind('\n').map_or(0, |k| k + 1);
+    let first_prefix = &markdown[line_start..range_start];
+    let Some(after_quotes) = strip_quote_prefixes(first_prefix, quote_depth) else {
+        return false;
+    };
+    let list_cols = col_width(after_quotes);
+    let mut raw_lines = raw.lines();
+    let mut source_lines = source.lines();
+    let Some(raw_first) = raw_lines.next() else {
+        return false;
+    };
+    let Some(source_first) = source_lines.next() else {
+        return false;
+    };
+    let strip_cols = if raw_first == source_first {
+        list_cols
+    } else if let Some(lead) = source_first.strip_suffix(raw_first)
+        && lead.len() <= 3
+        && lead.bytes().all(|b| b == b' ')
+        && list_cols >= lead.len()
+    {
+        list_cols - lead.len()
+    } else {
+        return false;
+    };
+    if quote_depth == 0 && strip_cols == 0 {
+        return false;
+    }
+    if raw_lines.clone().count() != source_lines.clone().count() {
+        return false;
+    }
+    let mut buf = String::new();
+    raw_lines.zip(source_lines).all(|(line, expected)| {
+        let Some(rest) = strip_quote_prefixes(line, quote_depth) else {
+            return false;
+        };
+        if strip_cols > 0 {
+            buf.clear();
+            crate::read::push_stripped_cols(&mut buf, rest, strip_cols, false);
+            buf == expected
+        } else {
+            rest == expected
+        }
+    })
 }
 
 /// Extracts the editable body text of a code block together with per-character
@@ -956,5 +1012,27 @@ mod tests {
         assert!(!doc.set_code_params(&p, ""));
         assert!(doc.set_code_params(&p, "rust"));
         assert_eq!(doc.save(), "```rust\nlet x = 1;\n```\n");
+    }
+
+    #[test]
+    fn fence_source_matches_stripped_code_inside_lists_and_quotes() {
+        let simple = "- item\n  ```rust\n  let a = 1;\n  ```\n";
+        let simple_fence = fence_source(simple, &(0..simple.len()), "```rust\nlet a = 1;\n```", 0).unwrap();
+        assert!(simple_fence.closer.is_some());
+        assert_eq!(simple_fence.text, "let a = 1;\n");
+
+        let nested = "- outer\n  - inner\n    ```rust\n    let a = 1;\n    ```\n";
+        let nested_fence = fence_source(nested, &(0..nested.len()), "```rust\nlet a = 1;\n```", 0).unwrap();
+        assert!(nested_fence.closer.is_some());
+        assert_eq!(nested_fence.text, "let a = 1;\n");
+
+        let quoted_crlf = "> - item\r\n>   ```rust\r\n>   let a = 1;\r\n>   ```\r\n";
+        let quoted_fence = fence_source(quoted_crlf, &(0..quoted_crlf.len()), "```rust\nlet a = 1;\n```", 1).unwrap();
+        assert!(quoted_fence.closer.is_some());
+        assert_eq!(quoted_fence.text, "let a = 1;\n");
+
+        let tabbed = "- Item\n\n  ```text\n  sample\n\tmore\n";
+        let tabbed_fence = fence_source(tabbed, &(0..tabbed.len()), "```text\nsample\n  more", 0).unwrap();
+        assert!(tabbed_fence.closer.is_none());
     }
 }

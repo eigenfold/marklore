@@ -1262,20 +1262,22 @@ impl RenderOnce for CodeCard {
                 } else {
                     fold_wrapped_body(wrapped, is_collapsed, max_fold_h, fold_fade_h, p.code_paper)
                 };
-                if fold_anim.is_some() || is_collapsed {
-                    // The text is laid out whole under the fold: where the
-                    // fold ends, hits go to what follows the card (T364).
-                    div()
-                        .relative()
-                        .w_full()
-                        .child(folded_body)
-                        .child(crate::mathedit::bounds_recorder(move |b| {
-                            clip_sink.borrow_mut().insert(clip_path.clone(), CodeClip::FoldBottom(b.bottom()));
-                        }))
-                        .into_any_element()
-                } else {
-                    folded_body
-                }
+                let folded = fold_anim.is_some() || is_collapsed;
+                // Record the visible padded body bounds for context-menu hits
+                // (T332) and, when folded, the bottom cut-off for drags (T364).
+                div()
+                    .relative()
+                    .w_full()
+                    .child(folded_body)
+                    .child(crate::mathedit::bounds_recorder(move |b| {
+                        let clip = if folded {
+                            CodeClip::Folded(b)
+                        } else {
+                            CodeClip::Body(b)
+                        };
+                        clip_sink.borrow_mut().insert(clip_path.clone(), (paint_rev, clip));
+                    }))
+                    .into_any_element()
             } else {
                 let mut inner = div()
                     .relative()
@@ -1337,7 +1339,7 @@ impl RenderOnce for CodeCard {
                     .w_full()
                     .child(body)
                     .child(crate::mathedit::bounds_recorder(move |b| {
-                        clip_sink.borrow_mut().insert(clip_path.clone(), CodeClip::Scroll(b));
+                        clip_sink.borrow_mut().insert(clip_path.clone(), (paint_rev, CodeClip::Scroll(b)));
                     }))
                     .into_any_element()
             }

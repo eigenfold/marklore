@@ -16,13 +16,13 @@ use super::export_folder::MULTI_FOLDER_MAX_BYTES;
 
 static ZIP_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
-const CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
-const EOCD_SIG: u32 = 0x0605_4b50;
+pub(crate) const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
+pub(crate) const CENTRAL_DIR_HEADER_SIG: u32 = 0x0201_4b50;
+pub(crate) const EOCD_SIG: u32 = 0x0605_4b50;
 const VERSION_NEEDED: u16 = 20;
 const UTF8_FLAG: u16 = 0x0800;
-const METHOD_STORE: u16 = 0;
-const METHOD_DEFLATE: u16 = 8;
+pub(crate) const METHOD_STORE: u16 = 0;
+pub(crate) const METHOD_DEFLATE: u16 = 8;
 const FIXED_DOS_DATE: u16 = 0x5421; // 2022-01-01
 const FIXED_DOS_TIME: u16 = 0;
 
