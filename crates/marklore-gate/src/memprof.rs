@@ -118,6 +118,17 @@ mod inner {
         }
     }
 
+    /// The header and the system allocation start before the pointer the caller got from
+    /// `__rust_alloc`, which the compiler takes to be the start of the allocation. Once fat
+    /// LTO inlines `dealloc` next to that call, stepping back looks like leaving the
+    /// allocation: the macOS build then dropped every normal return from zed-font-kit's
+    /// `find_best_match`, which ran past its vector and panicked at start. `black_box`
+    /// keeps the compiler from tracing the pointer back to that call.
+    #[inline]
+    fn untraced(user_ptr: *mut u8) -> *mut u8 {
+        std::hint::black_box(user_ptr)
+    }
+
     #[inline]
     unsafe fn read_meta(user_ptr: *const u8) -> (usize, usize) {
         unsafe {
@@ -178,6 +189,7 @@ mod inner {
                 unsafe { System.dealloc(ptr, layout) };
                 return;
             }
+            let ptr = untraced(ptr);
             let (hdr, tag) = unsafe { read_meta(ptr) };
             let base = unsafe { ptr.sub(hdr) };
             let padded = unsafe { Layout::from_size_align_unchecked(layout.size() + hdr, hdr) };
@@ -189,6 +201,7 @@ mod inner {
             if layout.size() == 0 || new_size == 0 {
                 return unsafe { System.realloc(ptr, layout, new_size) };
             }
+            let ptr = untraced(ptr);
             let (hdr, tag) = unsafe { read_meta(ptr) };
             let old_base = unsafe { ptr.sub(hdr) };
             let old_padded = unsafe { Layout::from_size_align_unchecked(layout.size() + hdr, hdr) };
