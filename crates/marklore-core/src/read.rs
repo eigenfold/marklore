@@ -1956,7 +1956,8 @@ mod tests {
             assert!(doc.editable());
             assert_eq!(doc.save(), text);
             let steps = vec![crate::edit::Step::List(0, 1)];
-            assert_eq!(code_at_path(&doc, steps.clone()), "```rust\nlet a = 1;\n```");
+            let nl = if text.contains('\r') { "\r\n" } else { "\n" };
+            assert_eq!(code_at_path(&doc, steps.clone()), "```rust\nlet a = 1;\n```".replace('\n', nl));
             let p = crate::edit::TextPath { block: 0, steps, cell: None };
             assert_eq!(doc.code_at(&p).unwrap().text, "let a = 1;");
         }
@@ -1990,7 +1991,8 @@ mod tests {
                 let doc = crate::Document::open(&text);
                 assert!(doc.editable(), "not editable: {text:?}");
                 assert_eq!(doc.save(), text);
-                assert_eq!(code_at_path(&doc, steps.clone()), expected_source);
+                let nl = if text.contains('\r') { "\r\n" } else { "\n" };
+                assert_eq!(code_at_path(&doc, steps.clone()), expected_source.replace('\n', nl));
                 let cb = crate::codeblock::parse(expected_source).unwrap();
                 assert_eq!(cb.markup, "```");
                 assert_eq!(cb.params, "rust");
@@ -2010,7 +2012,8 @@ mod tests {
                 let Block::Raw { source, kind: RawKind::Code } = doc.node(&p).unwrap() else {
                     panic!("expected code at {p:?} in {text:?}");
                 };
-                assert_eq!(source, expected_src, "source mismatch for {text:?}");
+                let nl = if text.contains('\r') { "\r\n" } else { "\n" };
+                assert_eq!(*source, expected_src.replace('\n', nl), "source mismatch for {text:?}");
                 assert_eq!(doc.code_at(&p).unwrap().text, expected_text, "text mismatch for {text:?}");
             }
         };
