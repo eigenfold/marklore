@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the stripped fat-LTO Apple Silicon Marklore.app bundle and .dmg on macOS.
+# Build the stripped Apple Silicon Marklore.app bundle and .dmg on macOS.
 # Usage: bash scripts/package-mac.sh [extra cargo args, e.g. --features shot]
 set -euo pipefail
 
@@ -17,6 +17,10 @@ cd "$ROOT"
 # reaches, so build outside the checkout and the home folder.
 export CARGO_TARGET_DIR=/private/tmp/marklore-mac-target
 export MACOSX_DEPLOYMENT_TARGET=13.0
+# The fat-LTO build panics at start: find_best_match in zed-font-kit reads past the end of its
+# vector while matching a font weight, whatever form that loop takes (vendor/PATCHES.md).
+# Without LTO, unless the caller sets CARGO_PROFILE_DIST_LTO.
+export CARGO_PROFILE_DIST_LTO="${CARGO_PROFILE_DIST_LTO:-false}"
 
 CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
 RUSTUP_HOME_DIR="${RUSTUP_HOME:-$HOME/.rustup}"
