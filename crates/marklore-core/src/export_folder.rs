@@ -1636,6 +1636,7 @@ pub fn export_multi_html_zip_with_assets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::tests::{heading_id_for_label, html_snippet_around};
     use crate::export::{
         ExportFontFile, ExportOptions, NoopHighlighter, PlainFormulaRenderer, export_html_document,
     };
@@ -2236,23 +2237,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    fn heading_id_for_label(html: &str, tag: &str, label: &str) -> String {
-        let prefix = format!("<{tag} id=\"");
-        let suffix = format!(">{label}</{tag}>");
-        let mut rest = html;
-        while let Some(pos) = rest.find(&prefix) {
-            let after = &rest[pos + prefix.len()..];
-            if let Some(q) = after.find('"') {
-                let id = &after[..q];
-                if after[q + 1..].starts_with(&suffix) {
-                    return id.to_string();
-                }
-            }
-            rest = &rest[pos + prefix.len()..];
-        }
-        panic!("missing <{tag} id=\"...\">{label}</{tag}> in html:\n{html}");
-    }
-
     #[test]
     fn synthesized_title_does_not_take_heading_slug_and_links_stay_accurate() {
         let root = std::env::temp_dir().join(format!("marklore-folder-title-id-{}", std::process::id()));
@@ -2310,21 +2294,51 @@ mod tests {
             assert_eq!(heading_id_for_label(&first_html, "h2", "-title"), single_dash_id, "{case}");
             assert!(
                 first_html.contains(&format!(r#"<h1 id="note:title" class="note-title">{title_text}</h1>"#)),
-                "{case}: {first_html}"
+                "{case}: {}",
+                html_snippet_around(&first_html, title_text)
             );
             assert!(
                 first_html.contains(&format!(r##"<li class="toc-l1"><a href="#note:title">{title_text}</a></li>"##)),
-                "{case}: {first_html}"
+                "{case}: {}",
+                html_snippet_around(&first_html, title_text)
             );
-            assert!(first_html.contains(r##"<a href="#methods">Self heading</a>"##), "{case}: {first_html}");
-            assert!(!first_html.contains(r#"id="methods-1""#), "{case}: {first_html}");
+            assert!(
+                first_html.contains(r##"<a href="#methods" rel="noreferrer">Self heading</a>"##),
+                "{case}: {}",
+                html_snippet_around(&first_html, "Self heading")
+            );
+            assert!(
+                !first_html.contains(r#"id="methods-1""#),
+                "{case}: {}",
+                html_snippet_around(&first_html, "methods-1")
+            );
 
             // Leading `# H1` title keeps its normal heading slug.
-            assert_eq!(heading_id_for_label(&second_html, "h1", "Second"), "second", "{case}");
-            assert!(!second_html.contains(r#"id="note:title""#), "{case}: {second_html}");
-            assert!(second_html.contains(r#"<a href="first.html#methods">To heading</a>"#), "{case}: {second_html}");
-            assert!(second_html.contains(r#"<a href="first.html">To note</a>"#), "{case}: {second_html}");
-            assert!(second_html.contains(r#"<a href="first.html#-title">To dash</a>"#), "{case}: {second_html}");
+            assert!(
+                second_html.contains(r#"<h1 id="second" class="note-title">Second</h1>"#),
+                "{case}: {}",
+                html_snippet_around(&second_html, "Second")
+            );
+            assert!(
+                !second_html.contains(r#"id="note:title""#),
+                "{case}: {}",
+                html_snippet_around(&second_html, "note:title")
+            );
+            assert!(
+                second_html.contains(r#"<a href="first.html#methods" rel="noreferrer">To heading</a>"#),
+                "{case}: {}",
+                html_snippet_around(&second_html, "To heading")
+            );
+            assert!(
+                second_html.contains(r#"<a href="first.html" rel="noreferrer">To note</a>"#),
+                "{case}: {}",
+                html_snippet_around(&second_html, "To note")
+            );
+            assert!(
+                second_html.contains(r#"<a href="first.html#-title" rel="noreferrer">To dash</a>"#),
+                "{case}: {}",
+                html_snippet_around(&second_html, "To dash")
+            );
         }
 
         // Filename fallback title matching a body heading behaves identically.
@@ -2369,13 +2383,26 @@ mod tests {
         let fb_first_html = fs::read_to_string(fb_out.join("Methods.html")).unwrap();
         let fb_second_html = fs::read_to_string(fb_out.join("second.html")).unwrap();
         assert_eq!(heading_id_for_label(&fb_first_html, "h2", "Methods"), fb_single_id);
-        assert!(fb_first_html.contains(r#"<h1 id="note:title" class="note-title">Methods</h1>"#), "{fb_first_html}");
+        assert!(
+            fb_first_html.contains(r#"<h1 id="note:title" class="note-title">Methods</h1>"#),
+            "{}",
+            html_snippet_around(&fb_first_html, "Methods")
+        );
         assert!(
             fb_first_html.contains(r##"<li class="toc-l1"><a href="#note:title">Methods</a></li>"##),
-            "{fb_first_html}"
+            "{}",
+            html_snippet_around(&fb_first_html, "Methods")
         );
-        assert!(fb_second_html.contains(r#"<a href="Methods.html#methods">To heading</a>"#), "{fb_second_html}");
-        assert!(fb_second_html.contains(r#"<a href="Methods.html">To note</a>"#), "{fb_second_html}");
+        assert!(
+            fb_second_html.contains(r#"<a href="Methods.html#methods" rel="noreferrer">To heading</a>"#),
+            "{}",
+            html_snippet_around(&fb_second_html, "To heading")
+        );
+        assert!(
+            fb_second_html.contains(r#"<a href="Methods.html" rel="noreferrer">To note</a>"#),
+            "{}",
+            html_snippet_around(&fb_second_html, "To note")
+        );
 
         // Folder index file without a leading `# H1` also uses the reserved title ID
         // instead of colliding with a body heading of the same text.
@@ -2402,13 +2429,27 @@ mod tests {
         .unwrap();
         let idx_html = fs::read_to_string(idx_out.join("index.html")).unwrap();
         assert_eq!(heading_id_for_label(&idx_html, "h2", "Methods"), "methods");
-        assert!(idx_html.contains(r#"<h1 id="note:title" class="note-title">Methods</h1>"#), "{idx_html}");
+        assert!(
+            idx_html.contains(r#"<h1 id="note:title" class="note-title">Methods</h1>"#),
+            "{}",
+            html_snippet_around(&idx_html, "Methods")
+        );
         assert!(
             idx_html.contains(r##"<li class="toc-l1"><a href="#note:title">Methods</a></li>"##),
-            "{idx_html}"
+            "{}",
+            html_snippet_around(&idx_html, "Methods")
         );
-        assert!(idx_html.contains(r##"<a href="#methods">Self heading</a>"##), "{idx_html}");
-        assert_eq!(idx_html.matches(r#"id="methods""#).count(), 1, "{idx_html}");
+        assert!(
+            idx_html.contains(r##"<a href="#methods" rel="noreferrer">Self heading</a>"##),
+            "{}",
+            html_snippet_around(&idx_html, "Self heading")
+        );
+        assert_eq!(
+            idx_html.matches(r#"id="methods""#).count(),
+            1,
+            "{}",
+            html_snippet_around(&idx_html, "Methods")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

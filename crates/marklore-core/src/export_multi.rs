@@ -2507,7 +2507,28 @@ mod tests {
         );
     }
 
-    fn heading_id_for_label(html: &str, tag: &str, label: &str) -> String {
+    pub(super) fn html_snippet_around(html: &str, needle: &str) -> String {
+        if let Some(pos) = html.find(needle) {
+            let mut start = pos.saturating_sub(150);
+            while start > 0 && !html.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut end = (pos + needle.len() + 150).min(html.len());
+            while end < html.len() && !html.is_char_boundary(end) {
+                end += 1;
+            }
+            html[start..end].to_string()
+        } else {
+            let base = html.find("<article").unwrap_or(0);
+            let mut end = (base + 300).min(html.len());
+            while end < html.len() && !html.is_char_boundary(end) {
+                end += 1;
+            }
+            format!("(missing {needle:?}; article={:?})", &html[base..end])
+        }
+    }
+
+    pub(super) fn heading_id_for_label(html: &str, tag: &str, label: &str) -> String {
         let prefix = format!("<{tag} id=\"");
         let suffix = format!(">{label}</{tag}>");
         let mut rest = html;
@@ -2521,7 +2542,10 @@ mod tests {
             }
             rest = &rest[pos + prefix.len()..];
         }
-        panic!("missing <{tag} id=\"...\">{label}</{tag}> in html:\n{html}");
+        panic!(
+            "missing <{tag} id=\"...\">{label}</{tag}> near: {}",
+            html_snippet_around(html, label)
+        );
     }
 
     #[test]
@@ -2571,22 +2595,38 @@ mod tests {
             assert!(
                 res.html.contains(&format!(r#"<h1 id="n1:title" class="note-title">{title_text}</h1>"#)),
                 "{case}: {}",
-                res.html
+                html_snippet_around(&res.html, title_text)
             );
             assert!(
                 res.html.contains(&format!(r##"<li class="toc-l1"><a href="#n1:title">{title_text}</a></li>"##)),
                 "{case}: {}",
-                res.html
+                html_snippet_around(&res.html, title_text)
             );
             assert!(
-                res.html.contains(&format!(r##"<a href="#{combined_heading_id}">To heading</a>"##)),
+                res.html.contains(&format!(r##"<a href="#{combined_heading_id}" rel="noreferrer">To heading</a>"##)),
                 "{case}: {}",
-                res.html
+                html_snippet_around(&res.html, "To heading")
             );
-            assert!(res.html.contains(r##"<a href="#n1">To note</a>"##), "{case}: {}", res.html);
-            assert!(res.html.contains(r#"<section class="export-note depth-0" id="n1">"#), "{case}: {}", res.html);
-            assert!(res.html.contains(r#"<h2 id="n1--title">-title</h2>"#), "{case}: {}", res.html);
-            assert!(res.html.contains(r##"<a href="#n1--title">To dash</a>"##), "{case}: {}", res.html);
+            assert!(
+                res.html.contains(r##"<a href="#n1" rel="noreferrer">To note</a>"##),
+                "{case}: {}",
+                html_snippet_around(&res.html, "To note")
+            );
+            assert!(
+                res.html.contains(r#"<section class="export-note depth-0" id="n1">"#),
+                "{case}: {}",
+                html_snippet_around(&res.html, "export-note")
+            );
+            assert!(
+                res.html.contains(r#"<h2 id="n1--title">-title</h2>"#),
+                "{case}: {}",
+                html_snippet_around(&res.html, "-title")
+            );
+            assert!(
+                res.html.contains(r##"<a href="#n1--title" rel="noreferrer">To dash</a>"##),
+                "{case}: {}",
+                html_snippet_around(&res.html, "To dash")
+            );
         }
 
         // Filename fallback title matching a body heading behaves identically.
@@ -2625,10 +2665,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(heading_id_for_label(&fb_res.html, "h2", "Methods"), format!("n1-{fb_single_id}"));
-        assert!(fb_res.html.contains(r#"<h1 id="n1:title" class="note-title">Methods</h1>"#), "{}", fb_res.html);
-        assert!(fb_res.html.contains(r##"<a href="#n1-methods">To heading</a>"##), "{}", fb_res.html);
-        assert!(fb_res.html.contains(r##"<a href="#n1">To note</a>"##), "{}", fb_res.html);
-        assert!(fb_res.html.contains(r#"<section class="export-note depth-0" id="n1">"#), "{}", fb_res.html);
+        assert!(
+            fb_res.html.contains(r#"<h1 id="n1:title" class="note-title">Methods</h1>"#),
+            "{}",
+            html_snippet_around(&fb_res.html, "Methods")
+        );
+        assert!(
+            fb_res.html.contains(r##"<a href="#n1-methods" rel="noreferrer">To heading</a>"##),
+            "{}",
+            html_snippet_around(&fb_res.html, "To heading")
+        );
+        assert!(
+            fb_res.html.contains(r##"<a href="#n1" rel="noreferrer">To note</a>"##),
+            "{}",
+            html_snippet_around(&fb_res.html, "To note")
+        );
+        assert!(
+            fb_res.html.contains(r#"<section class="export-note depth-0" id="n1">"#),
+            "{}",
+            html_snippet_around(&fb_res.html, "export-note")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
