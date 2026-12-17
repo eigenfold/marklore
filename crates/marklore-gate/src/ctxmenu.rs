@@ -1251,6 +1251,7 @@ impl Editor {
         self.autoscroll = None;
         self.pressed = None;
         self.marked = None;
+        self.sync_cached_hit_positions();
 
         let mut hit_link = None;
         let mut hit_path = None;
@@ -1261,23 +1262,13 @@ impl Editor {
             let local = pos - bounds.origin;
             let at = lay.index_for(local);
             let hit = Caret { path: path.clone(), at };
-            let in_sel = node_sel.as_ref().is_some_and(|np| {
-                np.as_ref().is_none_or(|p| path.block == p.block && path.steps.starts_with(&p.steps))
-            }) || self.sel().is_some_and(|sel| {
-                let rects: Vec<Bounds<Pixels>> = self
-                    .selected_in(&path)
-                    .map(|r| {
-                        lay.rects(r.start..r.end.min(lay.len()))
-                            .into_iter()
-                            .map(|b| Bounds {
-                                origin: bounds.origin + b.origin,
-                                size: b.size,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                caret_in_selection(&sel, &hit, pos, &rects)
-            }) || self.cells.sel.as_ref().is_some_and(|r| {
+            let in_sel = self.text_hit_in_selection(
+                &path,
+                &hit,
+                pos,
+                node_sel.as_ref(),
+                Some((&bounds, &*lay)),
+            ) || self.cells.sel.as_ref().is_some_and(|r| {
                 path.cell.is_some_and(|(row, col)| {
                     marklore_core::edit::TextPath { cell: None, ..path.clone() } == r.table && r.contains(row, col)
                 })
@@ -1328,8 +1319,62 @@ impl Editor {
             }
         }
 
+        // On a code block's padded body (outside its text), target that code
+        // block rather than falling back to the caret's container (T332).
+        if hit_path.is_none()
+            && let Some(path) = self.code_body_at(pos)
+        {
+            let painted_code = self.painted.get(&path);
+            let hit = painted_code
+                .map(|(bounds, lay)| {
+                    let local = pos - bounds.origin;
+                    let y = local.y.max(px(0.0)).min((bounds.size.height - px(1.0)).max(px(0.0)));
+                    Caret { path: path.clone(), at: lay.index_for(point(local.x, y)) }
+                })
+                .unwrap_or_else(|| Caret { path: path.clone(), at: 0 });
+            let in_code_sel = self.text_hit_in_selection(
+                &path,
+                &hit,
+                pos,
+                node_sel.as_ref(),
+                painted_code.map(|(bounds, lay)| (bounds, &**lay)),
+            );
+            if !in_code_sel && self.doc.flat(&path).is_some() {
+                self.move_to(hit, false, cx);
+            }
+            hit_path = Some(path);
+        }
+
         let resolved_target = crate::linkbox::resolve_link_target(&self.doc, &self.caret, self.sel());
         self.finish_open_ctx_menu(pos, hit_path, hit_link, table_cell, resolved_target, false, window, cx);
+    }
+
+    fn text_hit_in_selection(
+        &self,
+        path: &marklore_core::edit::TextPath,
+        hit: &Caret,
+        pos: Point<Pixels>,
+        node_sel: Option<&Option<marklore_core::edit::TextPath>>,
+        painted: Option<(&Bounds<Pixels>, &crate::textblock::BlockLayout)>,
+    ) -> bool {
+        node_sel.is_some_and(|np| {
+            np.as_ref().is_none_or(|p| path.block == p.block && path.steps.starts_with(&p.steps))
+        }) || self.sel().is_some_and(|sel| {
+            let rects: Vec<Bounds<Pixels>> = painted
+                .and_then(|(bounds, lay)| {
+                    self.selected_in(path).map(|r| {
+                        lay.rects(r.start..r.end.min(lay.len()))
+                            .into_iter()
+                            .map(|b| Bounds {
+                                origin: bounds.origin + b.origin,
+                                size: b.size,
+                            })
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+            caret_in_selection(&sel, hit, pos, &rects)
+        })
     }
 
     /// Opens the editor context menu anchored at the active caret or table cell
@@ -3623,5 +3668,83 @@ mod tests {
             e.undo(&crate::editor::Undo, window, cx);
             assert_eq!(e.doc.save(), quote_source);
         }));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_right_click_on_code_padding_targets_the_code_block_in_a_quote() {
+        use marklore_core::edit::Step;
+
+        let quote = |i| TextPath { steps: vec![Step::Quote(i)], ..TextPath::top(1) };
+        let (quote_intro, quote_code, quote_after) = (quote(0), quote(1), quote(2));
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = shot_editor(
+            &mut cx,
+            "First paragraph.\n\n> Quoted intro.\n>\n> ```rust\n> let x = 1;\n> ```\n",
+        );
+
+        let (pad_pos, text_pos) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.caret.path, TextPath::top(0));
+            let (code_text_bounds, _) = e.painted.get(&quote_code).expect("the code block text is painted");
+            let (_, clip) = e
+                .code_clips_sink()
+                .borrow()
+                .get(&quote_code)
+                .copied()
+                .expect("the code block body is recorded");
+            let body_bounds = clip.bounds();
+            let pad_pos = point((body_bounds.left() + code_text_bounds.left()) / 2.0, code_text_bounds.center().y);
+            assert!(body_bounds.contains(&pad_pos), "pad_pos should sit inside the code body");
+            assert!(!code_text_bounds.contains(&pad_pos), "pad_pos should sit outside the code text");
+            assert!(
+                e.painted_for(pad_pos).find(|(_, (b, _))| b.contains(&pad_pos)).is_none(),
+                "plain text hit-test must miss the padding"
+            );
+            assert_eq!(e.code_body_at(pad_pos), Some(quote_code.clone()));
+
+            let (intro_bounds, intro_lay) = e.painted.get(&quote_intro).expect("the quote intro is painted");
+            let r = intro_lay.caret_rect(2, false);
+            let text_pos = intro_bounds.origin + r.origin + point(px(1.0), r.size.height / 2.0);
+            (pad_pos, text_pos)
+        });
+
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_ctx_menu(pad_pos, w, cx)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let m = e.ctx_menu.as_ref().expect("the menu opens on code padding");
+            assert_eq!(m.table_spot, Some(crate::tablemenu::TableSpot::After(quote_code.clone())));
+            assert_eq!(e.caret.path, quote_code);
+        });
+
+        // A right-click on plain text still resolves as before.
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_ctx_menu(text_pos, w, cx)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let m = e.ctx_menu.as_ref().expect("the menu opens on plain text");
+            assert_eq!(m.table_spot, Some(crate::tablemenu::TableSpot::After(quote_intro.clone())));
+            assert_eq!(e.caret.path, quote_intro);
+        });
+
+        // Right-clicking the code padding while the caret is elsewhere in the quote
+        // places the inserted table after the code block, not after the caret's paragraph.
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_ctx_menu(pad_pos, w, cx)));
+        vcx.run_until_parked();
+        let shape = crate::editor::toolbar::markdown::TableShape {
+            columns: 2,
+            rows: 2,
+            header: true,
+            row_header: false,
+        };
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.insert_table_from_ctx(Some(shape), w, cx)));
+        vcx.update(|_, cx| {
+            let doc = &ed.read(cx).doc;
+            assert_eq!(doc.blocks.len(), 2, "nothing goes at the top level");
+            assert_eq!(doc.flat(&quote_intro).map(|f| f.text.as_str()), Some("Quoted intro."));
+            assert!(doc.is_code(&quote_code), "code block stays at quote(1)");
+            assert!(doc.table_cells(&quote_after).is_some(), "table goes right after the code block");
+        });
     }
 }
