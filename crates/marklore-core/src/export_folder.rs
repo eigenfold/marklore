@@ -870,6 +870,11 @@ fn check_no_open_note_under_dest(
 
 const FOLDER_CRUMB_CSS: &str = "\n.export-folder-crumb{margin:0 0 1.2em;font-family:var(--exp-ui-font);font-size:12px;line-height:16px;color:#68716e}\n.export-folder-crumb a{color:#68716e;text-decoration:none}\n.export-folder-crumb a:hover{color:#20675d;text-decoration:underline}\n.export-index-list{margin:1em 0;padding-left:1.4em}\n.export-index-list li{margin:.4em 0}\n.export-folder-footer{margin-top:3em;padding-top:1em;border-top:1px solid #d9ddda;font-family:var(--exp-ui-font);font-size:12px;color:#68716e}\n.export-folder-footer a{color:#68716e;text-decoration:none}\n.export-folder-footer a:hover{color:#20675d;text-decoration:underline}\n@media print{.export-folder-crumb,.export-folder-footer{display:none}}\n";
 
+// Folder/ZIP pages have no per-note ID prefix (`id_prefix: None`), so body headings
+// use raw slugs from `heading_slug` (which never emits `:`), footnotes use `fn*`/`fnref*`,
+// and TOC chrome uses `export-toc-panel`. `note:title` cannot collide with any of them.
+const SYNTHESIZED_TITLE_ID: &str = "note:title";
+
 fn resolve_folder_frag(target: &PrescannedNote, raw_frag: &str) -> String {
     let resolved = resolve_fragment(target, raw_frag);
     resolved.strip_prefix('-').unwrap_or(&resolved).to_string()
@@ -1037,17 +1042,15 @@ pub(crate) fn stage_html_folder_with_assets(
             ("", source)
         };
 
-        let mut slugger = Slugger::default();
         let mut synthesized_heading_html = String::new();
         let mut synthesized_entry: Option<HeadingEntry> = None;
         if !matches!(meta.stub.title_source, NoteTitleSource::LeadingH1(_)) {
             let title_text = meta.stub.title_source.text();
-            let slug = slugger.next(title_text);
             let esc = escape_html(title_text);
             synthesized_heading_html =
-                format!("<h1 id=\"{}\" class=\"note-title\">{esc}</h1>\n", escape_html(&slug));
+                format!("<h1 id=\"{SYNTHESIZED_TITLE_ID}\" class=\"note-title\">{esc}</h1>\n");
             synthesized_entry = Some(HeadingEntry {
-                id: slug,
+                id: SYNTHESIZED_TITLE_ID.to_string(),
                 level: 1,
                 label_html: esc,
             });
@@ -1120,7 +1123,7 @@ pub(crate) fn stage_html_folder_with_assets(
             formulas,
             highlighter,
             assets,
-            slugger,
+            slugger: Slugger::default(),
             headings: Vec::new(),
             warnings: Vec::new(),
             embedded_images: 0,
@@ -1248,7 +1251,6 @@ pub(crate) fn stage_html_folder_with_assets(
             } else {
                 ("", source)
             };
-            let mut slugger = Slugger::default();
             let cur_idx_path = Some(idx_path.as_path());
             let mut link_fn = |raw_href: &str| -> LinkAction {
                 let trimmed = raw_href.trim();
@@ -1353,17 +1355,16 @@ pub(crate) fn stage_html_folder_with_assets(
             let heading_html = if starts_h1 {
                 String::new()
             } else {
-                let slug = slugger.next(&fm.title);
                 let esc = escape_html(&fm.title);
                 idx_headings.insert(
                     0,
                     HeadingEntry {
-                        id: slug.clone(),
+                        id: SYNTHESIZED_TITLE_ID.to_string(),
                         level: 1,
                         label_html: esc.clone(),
                     },
                 );
-                format!("<h1 id=\"{}\" class=\"note-title\">{esc}</h1>\n", escape_html(&slug))
+                format!("<h1 id=\"{SYNTHESIZED_TITLE_ID}\" class=\"note-title\">{esc}</h1>\n")
             };
             if opts.export.toc {
                 nav_html = build_toc_with_title(&idx_headings, t("本文目录")).unwrap_or_default();
@@ -1635,7 +1636,9 @@ pub fn export_multi_html_zip_with_assets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::export::{ExportFontFile, ExportOptions, NoopHighlighter, PlainFormulaRenderer};
+    use crate::export::{
+        ExportFontFile, ExportOptions, NoopHighlighter, PlainFormulaRenderer, export_html_document,
+    };
     use crate::export_multi::{plan_folder_export, plan_tab_group_export};
     use crate::images::ImageGrants;
     use std::cell::Cell;
@@ -2229,6 +2232,183 @@ mod tests {
         assert!(out.join("foo-2.html").is_file());
         assert_eq!(out.join("CON_.v1.html").is_file(), dos);
         assert!(out.join("_assets-4/a.html").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn heading_id_for_label(html: &str, tag: &str, label: &str) -> String {
+        let prefix = format!("<{tag} id=\"");
+        let suffix = format!(">{label}</{tag}>");
+        let mut rest = html;
+        while let Some(pos) = rest.find(&prefix) {
+            let after = &rest[pos + prefix.len()..];
+            if let Some(q) = after.find('"') {
+                let id = &after[..q];
+                if after[q + 1..].starts_with(&suffix) {
+                    return id.to_string();
+                }
+            }
+            rest = &rest[pos + prefix.len()..];
+        }
+        panic!("missing <{tag} id=\"...\">{label}</{tag}> in html:\n{html}");
+    }
+
+    #[test]
+    fn synthesized_title_does_not_take_heading_slug_and_links_stay_accurate() {
+        let root = std::env::temp_dir().join(format!("marklore-folder-title-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+
+        for (case, title_text) in [("same-title", "Methods"), ("dropped-mark", "Ⓐ Methods")] {
+            let src = root.join(case).join("src");
+            let out = root.join(case).join("out");
+            fs::create_dir_all(&src).unwrap();
+            let first_md = format!(
+                "---\ntitle: {title_text}\n---\n\n## Methods\n\n[Self heading](#methods)\n\n## -title\n"
+            );
+            fs::write(src.join("first.md"), &first_md).unwrap();
+            fs::write(
+                src.join("second.md"),
+                "# Second\n\n[To heading](first.md#methods) [To note](first.md) [To dash](first.md#-title)\n",
+            )
+            .unwrap();
+
+            let single = export_html_document(
+                &first_md,
+                &ExportOptions {
+                    name: "first".into(),
+                    ..Default::default()
+                },
+                &mut PlainFormulaRenderer,
+                &NoopHighlighter,
+            )
+            .unwrap();
+            let single_heading_id = heading_id_for_label(&single.html, "h2", "Methods");
+            assert_eq!(single_heading_id, "methods");
+            let single_dash_id = heading_id_for_label(&single.html, "h2", "-title");
+            assert_eq!(single_dash_id, "-title");
+
+            let plan = plan_folder_export(&src, false, true, &HashMap::new());
+            export_multi_html_folder_with_assets(
+                &plan,
+                &HashMap::new(),
+                &out,
+                &folder_test_opts("Book", &src),
+                Some(&src),
+                &[],
+                &mut PlainFormulaRenderer,
+                &NoopHighlighter,
+                &mut (),
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+
+            let first_html = fs::read_to_string(out.join("first.html")).unwrap();
+            let second_html = fs::read_to_string(out.join("second.html")).unwrap();
+
+            assert_eq!(heading_id_for_label(&first_html, "h2", "Methods"), single_heading_id, "{case}");
+            assert_eq!(heading_id_for_label(&first_html, "h2", "-title"), single_dash_id, "{case}");
+            assert!(
+                first_html.contains(&format!(r#"<h1 id="note:title" class="note-title">{title_text}</h1>"#)),
+                "{case}: {first_html}"
+            );
+            assert!(
+                first_html.contains(&format!(r##"<li class="toc-l1"><a href="#note:title">{title_text}</a></li>"##)),
+                "{case}: {first_html}"
+            );
+            assert!(first_html.contains(r##"<a href="#methods">Self heading</a>"##), "{case}: {first_html}");
+            assert!(!first_html.contains(r#"id="methods-1""#), "{case}: {first_html}");
+
+            // Leading `# H1` title keeps its normal heading slug.
+            assert_eq!(heading_id_for_label(&second_html, "h1", "Second"), "second", "{case}");
+            assert!(!second_html.contains(r#"id="note:title""#), "{case}: {second_html}");
+            assert!(second_html.contains(r#"<a href="first.html#methods">To heading</a>"#), "{case}: {second_html}");
+            assert!(second_html.contains(r#"<a href="first.html">To note</a>"#), "{case}: {second_html}");
+            assert!(second_html.contains(r#"<a href="first.html#-title">To dash</a>"#), "{case}: {second_html}");
+        }
+
+        // Filename fallback title matching a body heading behaves identically.
+        let fb_src = root.join("fallback").join("src");
+        let fb_out = root.join("fallback").join("out");
+        fs::create_dir_all(&fb_src).unwrap();
+        let fb_first_md = "## Methods\n\nBody\n";
+        fs::write(fb_src.join("Methods.md"), fb_first_md).unwrap();
+        fs::write(
+            fb_src.join("second.md"),
+            "# Second\n\n[To heading](Methods.md#methods) [To note](Methods.md)\n",
+        )
+        .unwrap();
+        let fb_single = export_html_document(
+            fb_first_md,
+            &ExportOptions {
+                name: "Methods".into(),
+                ..Default::default()
+            },
+            &mut PlainFormulaRenderer,
+            &NoopHighlighter,
+        )
+        .unwrap();
+        let fb_single_id = heading_id_for_label(&fb_single.html, "h2", "Methods");
+        assert_eq!(fb_single_id, "methods");
+
+        let fb_plan = plan_folder_export(&fb_src, false, true, &HashMap::new());
+        export_multi_html_folder_with_assets(
+            &fb_plan,
+            &HashMap::new(),
+            &fb_out,
+            &folder_test_opts("Book", &fb_src),
+            Some(&fb_src),
+            &[],
+            &mut PlainFormulaRenderer,
+            &NoopHighlighter,
+            &mut (),
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+        let fb_first_html = fs::read_to_string(fb_out.join("Methods.html")).unwrap();
+        let fb_second_html = fs::read_to_string(fb_out.join("second.html")).unwrap();
+        assert_eq!(heading_id_for_label(&fb_first_html, "h2", "Methods"), fb_single_id);
+        assert!(fb_first_html.contains(r#"<h1 id="note:title" class="note-title">Methods</h1>"#), "{fb_first_html}");
+        assert!(
+            fb_first_html.contains(r##"<li class="toc-l1"><a href="#note:title">Methods</a></li>"##),
+            "{fb_first_html}"
+        );
+        assert!(fb_second_html.contains(r#"<a href="Methods.html#methods">To heading</a>"#), "{fb_second_html}");
+        assert!(fb_second_html.contains(r#"<a href="Methods.html">To note</a>"#), "{fb_second_html}");
+
+        // Folder index file without a leading `# H1` also uses the reserved title ID
+        // instead of colliding with a body heading of the same text.
+        let idx_src = root.join("index-page").join("src");
+        let idx_out = root.join("index-page").join("out");
+        fs::create_dir_all(&idx_src).unwrap();
+        fs::write(idx_src.join("SUMMARY.md"), "## Methods\n\n[Self heading](#methods)\n\n- [First](first.md)\n")
+            .unwrap();
+        fs::write(idx_src.join("first.md"), "# First\n\nBody\n").unwrap();
+        let idx_plan = plan_folder_export(&idx_src, false, true, &HashMap::new());
+        export_multi_html_folder_with_assets(
+            &idx_plan,
+            &HashMap::new(),
+            &idx_out,
+            &folder_test_opts("Methods", &idx_src),
+            Some(&idx_src),
+            &[],
+            &mut PlainFormulaRenderer,
+            &NoopHighlighter,
+            &mut (),
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+        let idx_html = fs::read_to_string(idx_out.join("index.html")).unwrap();
+        assert_eq!(heading_id_for_label(&idx_html, "h2", "Methods"), "methods");
+        assert!(idx_html.contains(r#"<h1 id="note:title" class="note-title">Methods</h1>"#), "{idx_html}");
+        assert!(
+            idx_html.contains(r##"<li class="toc-l1"><a href="#note:title">Methods</a></li>"##),
+            "{idx_html}"
+        );
+        assert!(idx_html.contains(r##"<a href="#methods">Self heading</a>"##), "{idx_html}");
+        assert_eq!(idx_html.matches(r#"id="methods""#).count(), 1, "{idx_html}");
 
         let _ = fs::remove_dir_all(&root);
     }
