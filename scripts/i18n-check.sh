@@ -26,4 +26,4 @@ while [[ $# -gt 0 ]]; do
 done
 
 cd "$REPO_ROOT"
-exec cargo test -q -p marklore-core --test i18n_check i18n_check_repository -- --nocapture
+exec bash "$SCRIPT_DIR/cargo-test-nonzero.sh" -- cargo test -q -p marklore-core --test i18n_check i18n_check_repository -- --nocapture
