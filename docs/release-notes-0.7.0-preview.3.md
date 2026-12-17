@@ -2,7 +2,7 @@
 
 English · [简体中文](#marklore-070-preview3-预览版发布说明)
 
-The first native macOS preview (for Apple Silicon), along with four fixes across Windows and macOS and one Windows tray fix.
+The first native macOS preview (for Apple Silicon), along with fixes for editing, pasting, export, copying tables and Windows updates.
 
 ## First Native macOS Preview (Apple Silicon)
 
@@ -25,6 +25,12 @@ What differs on a Mac compared with Windows:
 - **Image popover in Edit mode**: clicking an image in Edit mode opens only its own popover, without the selection toolbar covering its rows.
 - **Case-only rename**: renaming a note or folder by changing letter case only now completes reliably.
 - **Windows tray quit**: on Windows, choosing **Quit Marklore** from the system tray always ends the program.
+- **Code block menu**: right-clicking the padding around a code block, including one inside a quote, opens the code block's menu, so you can insert a table there.
+- **Pasting**: a link with an empty label keeps its destination, and text mixed with a table pastes into notes with Windows line endings (CRLF).
+- **Exporting several notes or a folder**: the title added for each note no longer takes the anchor of one of its headings, so links to headings land on the right one.
+- **Copying tables**: a table copied as rich text marks its header cells the way HTML export does.
+- **Code blocks in lists**: a code block inside a list item no longer picks up the list's indentation in its code.
+- **Windows updates**: updating downloads the smaller portable archive, checks it against the release's checksums, and stops if it is larger than 128 MiB; the automatic check runs at most once a day.
 
 ## Install on macOS (Apple Silicon, macOS 13 or newer)
 
@@ -49,7 +55,7 @@ The [known limits of 0.7.0-preview.1](https://github.com/eigenfold/marklore/blob
 
 [English](#marklore-070-preview3-release-notes) · 简体中文
 
-首个原生 macOS 预览版（Apple Silicon），另含四项跨平台修复与一项 Windows 托盘退出修复。
+首个原生 macOS 预览版（Apple Silicon），另含编辑、粘贴、导出、复制表格和 Windows 更新方面的修复。
 
 ## 首个原生 macOS 预览版（Apple Silicon）
 
@@ -72,6 +78,12 @@ Marklore `0.7.0-preview.3` 首次提供适用于 **Apple Silicon（M1 及以上�
 - **编辑模式下的图片浮层**：在编辑模式下点击图片只打开图片自己的浮层，选中工具栏不再遮挡它的操作行。
 - **仅改大小写的重命名**：只改变笔记或文件夹名称字母大小写的重命名现在可以正常完成。
 - **Windows 托盘退出**：在 Windows 上，从系统托盘退出程序时每次都会完全结束进程。
+- **代码块菜单**：右键点击代码块（包括引用里的代码块）周围的空白处，会打开代码块的菜单，可以在那里插入表格。
+- **粘贴**：标签为空的链接会保留链接地址；混有表格的文本可以粘贴进使用 Windows 换行（CRLF）的笔记。
+- **导出多篇笔记或整个文件夹**：为每篇笔记添加的标题不再占用其中某个标题的锚点，指向标题的链接会跳到正确的位置。
+- **复制表格**：以富文本复制表格时，表头单元格的标记方式与 HTML 导出一致。
+- **列表中的代码块**：列表项里的代码块，代码内容不再带上列表的缩进。
+- **Windows 更新**：更新时下载更小的便携压缩包，先按发布的校验值核对，超过 128 MiB 即停止；自动检查更新每天最多一次。
 
 ## 安装（macOS，Apple Silicon / macOS 13 及以上）
 
