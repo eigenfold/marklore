@@ -323,18 +323,3 @@
   folders. Features are upstream's, default `all` (every diagram type, as
   Electron's `all` WebAssembly module).
 - `LICENSE`: upstream's MIT text.
-
-## zed-font-kit 0.14.1-zed (MIT OR Apache-2.0, zed-industries/font-kit)
-
-- Source: crates.io `zed-font-kit 0.14.1-zed` unpacked verbatim (omitting its
-  own `Cargo.lock`) and wired via root `Cargo.toml` `[patch.crates-io]`.
-- `src/matching.rs` `find_best_match` (marklore): the final weight step returns
-  the first index whose weight equals `matching_weight` in one `find` pass
-  instead of `retain` followed by `next`; the result is the same. The macOS
-  arm64 `dist` build with fat LTO (rustc 1.100.0) panicked at start reading
-  past the end of `matching_set` in this step: in Guard Malloc run 50024330210
-  the compiled `retain` loops had no test of the read index against the
-  vector's length. The `find` form panicked the same way under fat LTO (run
-  50031636903), so `scripts/package-mac.sh` builds without LTO, which starts
-  (run 50038330080). The change stays because the build without LTO was tested
-  with it; it can go once the fat-LTO build is understood.

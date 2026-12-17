@@ -79,4 +79,3 @@ lto = "fat"
 gpui-fast = { path = "vendor/gpui-fast" }
 gpui-fast-windows = { path = "vendor/gpui-fast-windows" }
 gpui-fast-d3d11 = { path = "vendor/gpui-fast-d3d11" }
-zed-font-kit = { path = "vendor/zed-font-kit" }
