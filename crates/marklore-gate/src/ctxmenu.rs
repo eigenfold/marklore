@@ -2962,7 +2962,7 @@ mod tests {
     fn refusing_a_lossy_table_fallback_keeps_undo_history() {
         use marklore_core::edit::Step;
 
-        let source = "Before.\n\n<details open>\n<summary>Summary</summary>\n\n123. Item\n\n     ```text\n     sample\n     ```\n\n     After\n\n</details>\n";
+        let source = "Before.\n\n<details open>\n<summary>Summary</summary>\n\n123.  Item\n\n      ```text\n      sample\n      ```\n\n      After\n\n</details>\n";
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = shot_editor(&mut cx, source);
         vcx.update(|window, cx| ed.update(cx, |e, cx| {
@@ -3066,7 +3066,7 @@ mod tests {
         use crate::tablemenu::{TableAction, TableSpot};
         use marklore_core::edit::Step;
 
-        let source = "123. Item\n\n     ```text\n     sample\n\n\n\n";
+        let source = "123.  Item\n\n      ```text\n      sample\n\n\n\n";
         let child = |i| TextPath { steps: vec![Step::List(0, i)], ..TextPath::top(0) };
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = shot_editor(&mut cx, source);

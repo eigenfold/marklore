@@ -1883,11 +1883,16 @@ impl Document {
                 let cur_cell = target_raw.trim();
                 let refs = self.ref_defs_arc();
                 let upper_inlines = crate::read::with_ref_defs_arc(refs, || {
-                    self.cell_trees
-                        .get(source)
-                        .and_then(|rows| rows.get(row)?.get(col).cloned())
-                        .or_else(|| crate::cell::grid(source)?.cells.get(row)?.get(col).cloned())
+                    crate::cell::grid(source)?.cells.get(row)?.get(col).cloned()
                 })?;
+                if self
+                    .cell_trees
+                    .get(source)
+                    .and_then(|rows| rows.get(row)?.get(col))
+                    .is_some_and(|live| live != &upper_inlines)
+                {
+                    return Some(line.to_owned());
+                }
                 let orig_inlines = crate::read::with_ref_defs_arc(refs, || crate::cell::cell_inlines(orig_trimmed));
                 let carried = [false, true].into_iter().find_map(|escape| {
                     let before = crate::write::write_cell(&orig_inlines, escape);
@@ -3562,14 +3567,28 @@ mod tests {
             assert_eq!(Document::open(&saved).save(), saved);
         }
 
-        // When the retained link cannot be carried into a non-paragraph landing block, refuse cleanly.
-        let refuse_src = "see [](agenda.md) here\n";
-        let mut doc = Document::open(refuse_src);
-        let caret = Caret { path: TextPath::top(0), at: "see".len() };
-        let clip = "| New |\n| --- |\n\n> quoted";
-        assert!(!doc.clone().table_paste_round_trips(&doc, &caret, clip));
-        assert_eq!(doc.paste(&caret, clip), caret);
-        assert_eq!(doc.save(), refuse_src);
+        // Pasting a table + blockquote keeps `[](agenda.md)` inside the carried quote.
+        let quote_src = "see [](agenda.md) here\n";
+        let mut qdoc = Document::open(quote_src);
+        let qcaret = Caret { path: TextPath::top(0), at: "see".len() };
+        let qclip = "| New |\n| --- |\n\n> quoted";
+        assert!(qdoc.clone().table_paste_round_trips(&qdoc, &qcaret, qclip));
+        let qend = qdoc.paste(&qcaret, qclip);
+        assert_eq!(qend, Caret { path: TextPath { block: 2, steps: vec![Step::Quote(0)], cell: None }, at: "quoted".len() });
+        let qsaved = qdoc.save();
+        assert_eq!(qsaved, "see\n\n| New |\n| --- |\n\n> quoted [](agenda.md) here\n");
+        assert_eq!(Document::open(&qsaved).save(), qsaved);
+
+        // When an earlier edit prevents carrying the original slot into the merged block, refuse instead of dropping `[](agenda.md)`.
+        let mut refuse_doc = Document::open(quote_src);
+        refuse_doc.insert_text(&Caret { path: TextPath::top(0), at: "see  here".len() }, "!");
+        let edited = refuse_doc.save();
+        assert_eq!(edited, "see [](agenda.md) here!\n");
+        let rcaret = Caret { path: TextPath::top(0), at: "see".len() };
+        let rclip = "| New |\n| --- |\n\nNote";
+        assert!(!refuse_doc.clone().table_paste_round_trips(&refuse_doc, &rcaret, rclip));
+        assert_eq!(refuse_doc.paste(&rcaret, rclip), rcaret);
+        assert_eq!(refuse_doc.save(), edited);
     }
 
     #[test]
@@ -3617,6 +3636,15 @@ mod tests {
         assert!(!refuse_doc.clone().table_paste_round_trips(&refuse_doc, &refuse_caret, clip));
         assert_eq!(refuse_doc.paste(&refuse_caret, clip), refuse_caret);
         assert_eq!(refuse_doc.save(), src);
+
+        // A mixed cell paste whose active-cell head changes meaning on reopen must still be refused.
+        let entity_src = "| A | B | C |\n| --- | --- | ---: |\n| Keep | &amp;copy;AlphaBeta | Tail |";
+        let entity_caret = Caret { path: TextPath { cell: Some((1, 1)), ..TextPath::top(0) }, at: "&copy;Alpha".len() };
+        let entity_clip = "| New |\n| --- |\n\nNote";
+        let mut entity_doc = Document::open(entity_src);
+        assert!(!entity_doc.clone().table_paste_round_trips(&entity_doc, &entity_caret, entity_clip));
+        assert_eq!(entity_doc.paste(&entity_caret, entity_clip), entity_caret);
+        assert_eq!(entity_doc.save(), entity_src);
     }
 
     #[test]
