@@ -389,7 +389,7 @@ pub(super) fn host_card(
         if let Some(base_scale) = fit_scale {
             let (ed_wheel, at_wheel) = (ed.clone(), at.clone());
             body = body.on_scroll(move |ev: &ScrollEvent, _, cx| {
-                if ev.modifiers.control {
+                if crate::keys::primary_or_ctrl(&ev.modifiers) {
                     cx.stop_propagation();
                     if let Some(step) = crate::smooth_scroll::ctrl_wheel_zoom(ev.delta)
                         && !ed_wheel.read(cx).preview_hit_is_stale(rev)

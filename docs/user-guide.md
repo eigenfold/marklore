@@ -1,8 +1,8 @@
 # Marklore User Guide
 
-English · [简体中文](user-guide.zh-CN.md) · [Back to README](../README.md) · [0.7.0-preview.2 Release Notes](release-notes-0.7.0-preview.2.md)
+English · [简体中文](user-guide.zh-CN.md) · [Back to README](../README.md) · [0.7.0-preview.3 Release Notes](release-notes-0.7.0-preview.3.md)
 
-This guide covers daily reading, editing, library organization, AI collaboration, export, installation, and troubleshooting in Marklore (`0.7.0-preview.2` native desktop edition).
+This guide covers daily reading, editing, library organization, AI collaboration, export, installation, and troubleshooting in Marklore (`0.7.0-preview.3` native desktop edition).
 
 ---
 
@@ -18,7 +18,7 @@ Download from [GitHub Releases](https://github.com/eigenfold/marklore/releases).
 Because preview releases are not code-signed, Windows SmartScreen may show an unknown-publisher warning on first launch: choose **More info → Run anyway**. To verify a download against `SHA256SUMS-vX.Y.Z.txt`:
 
 ```powershell
-Get-FileHash .\Marklore-Setup-v0.7.0-preview.2-x64.exe -Algorithm SHA256
+Get-FileHash .\Marklore-Setup-v0.7.0-preview.3-x64.exe -Algorithm SHA256
 ```
 
 Want an interactive tour first? Open `Settings → System & updates → Open sample library` at any time to browse sample notes with equations, sortable tables, diagrams, backlinks, and AI review demos.
@@ -40,17 +40,20 @@ For the portable `.zip` build, turn on `Settings → System & updates → Portab
 
 ### macOS
 
-`0.7.0-preview.2` (the native Rust + GPUI preview) ships for **Windows 10 / 11 (x64) only** and does not include a macOS build. Experimental unsigned macOS `.dmg` builds (`arm64` and `x64`) are published on the **`0.6.x` (Electron) release line** while native macOS support is in progress; because those `0.6.x` `.dmg` builds are **not Apple-notarized**, **macOS Gatekeeper blocks the first launch**:
+`0.7.0-preview.3` adds the first native macOS build (`Marklore-v0.7.0-preview.3-macos-arm64.dmg`) for **Apple Silicon (M1 or later)** on **macOS 13 or newer** (early preview: built and started on GitHub's Macs, with little use by hand yet). Because it has no Apple signature, macOS refuses the first launch:
 
-1. Drag **Marklore.app** to `Applications` and try opening it once.
-2. Open **System Settings → Privacy & Security**, scroll down to the Security message for Marklore, and click **Open Anyway** (or clear the quarantine attribute in Terminal with `xattr -dr com.apple.quarantine /Applications/Marklore.app`; on older macOS releases you can also Control-click **Marklore.app** in Finder and choose **Open**).
+1. Open `Marklore-v0.7.0-preview.3-macos-arm64.dmg`, drag **Marklore.app** to **Applications**, and try opening it once.
+2. Open **System Settings → Privacy & Security**, scroll down to the Security section, and click **Open Anyway**.
+3. To verify the download against `SHA256SUMS-v0.7.0-preview.3.txt`, run `shasum -a 256 Marklore-v0.7.0-preview.3-macos-arm64.dmg`.
 
-### Updates, Windows Integration, and Uninstalling
+User data is stored in `~/Library/Application Support/Marklore` unless overridden by `MARKLORE_DATA_DIR`. Intel Macs are not included in this native build and can continue using the unsigned `.dmg` builds on the **`0.6.x` (Electron) release line**.
 
-- **In-app updates**: open `Settings → System & updates → Version` and click **Check for updates**. When a newer release is available, Marklore downloads it, verifies its SHA-256 digest against the release `SHA256SUMS`, saves open tabs and drafts, replaces the binary in place, and restarts—keeping your shortcuts, file associations, and sign-in startup registration intact. (`Check for updates at startup` is off by default; apart from update checks and optional font downloads that you initiate, Marklore makes no network requests.)
+### Updates, System Integration, and Uninstalling
+
+- **In-app updates**: open `Settings → System & updates → Version` and click **Check for updates**. On Windows, when a newer release is available, Marklore downloads it, verifies its SHA-256 digest against the release `SHA256SUMS`, saves open tabs and drafts, replaces the binary in place, and restarts—keeping your shortcuts, file associations, and sign-in startup registration intact. On macOS, **Check for updates** checks for newer `.dmg` releases and opens the release page to download instead of replacing the app in place. (`Check for updates at startup` is off by default; apart from update checks and optional font downloads that you initiate, Marklore makes no network requests.)
 - **Tabs at startup**: `Settings → System & updates → Restore tabs at startup` decides when your last tabs come back: `Not when opening a file` (default: a window started by opening a file shows only that file, does not keep its tabs, and quits when you close it instead of staying in the tray; its top bar says **Temporary window**, and clicking that label or starting Marklore normally keeps the window and brings your last tabs back), `Always` or `Never`. Unsaved drafts always come back.
-- **Tray and file associations**: `Stay in the tray when the window closes` and `Start in the tray at sign-in` under `Settings → System & updates` are off by default. Registering Markdown files adds Marklore to your user account's **Open with** candidates without hijacking your default app or requiring admin rights; click **Default app…** if you want Windows to make Marklore the default `.md` handler.
-- **Uninstalling**: uninstall the setup build via Windows `Settings → Apps` (or `Uninstall Marklore.exe` in its install folder), which also removes sign-in startup and file registrations pointing to it; for the portable zip, delete its folder. User data in `%APPDATA%\Marklore` (and any preserved `%APPDATA%\Marklore-Electron`) is left intact; remove it manually if you want to erase local drafts and backups.
+- **Tray, Dock, and file associations**: on Windows, `Stay in the tray when the window closes` and `Start in the tray at sign-in` under `Settings → System & updates` are off by default, and registering Markdown files adds Marklore to your user account's **Open with** candidates without hijacking your default app or requiring admin rights (click **Default app…** to make Marklore the default `.md` handler). On macOS, those Windows-only settings are hidden; closing the window keeps Marklore in the Dock until **Quit** (`⌘Q`), and Finder file association comes from **Marklore.app**.
+- **Uninstalling**: on Windows, uninstall the setup build via Windows `Settings → Apps` (or `Uninstall Marklore.exe` in its install folder), which also removes sign-in startup and file registrations pointing to it; for the portable zip, delete its folder. On macOS, move **Marklore.app** to the **Trash**. User data in `%APPDATA%\Marklore` (and any preserved `%APPDATA%\Marklore-Electron`) on Windows or `~/Library/Application Support/Marklore` on macOS is left intact; remove it manually if you want to erase local drafts and backups.
 
 ---
 
@@ -278,6 +281,6 @@ Local `.md` links open inside Marklore; common attachment types (PDF, Office doc
 | **Local image does not display** | Verify the relative path under `assets/`; if the image sits outside the note's folder and library, use the explicit authorization prompt shown on the placeholder. |
 | **Conflict bar appears above an open note** | Another program modified the file on disk while you had unsaved edits; choose **Load disk version**, **Save my copy as…**, or **Keep editing**. |
 | **Formula shows a source error box** | Check for unsupported macros or unclosed braces within RaTeX / KaTeX math syntax; in the floating formula popover, the last valid formula remains rendered while the error is explained below. |
-| **Marklore stays running after closing the window** | Check `Settings → System & updates → Stay in the tray when the window closes`, and use **Quit Marklore** from the system tray icon to exit completely. |
+| **Marklore stays running after closing the window** | On Windows, check `Settings → System & updates → Stay in the tray when the window closes`, and use **Quit Marklore** from the system tray icon to exit completely. On macOS, closing the window keeps the app in the Dock; choose **Marklore → Quit Marklore** (`⌘Q`) to exit. |
 
-When reporting an issue, include your Marklore version, OS build and display scale, reproduction steps, and a minimal synthetic `.md` snippet—never attach personal notes or your `%APPDATA%\Marklore` data folder.
+When reporting an issue, include your Marklore version, OS build and display scale, reproduction steps, and a minimal synthetic `.md` snippet—never attach personal notes or your `%APPDATA%\Marklore` / `~/Library/Application Support/Marklore` data folder.

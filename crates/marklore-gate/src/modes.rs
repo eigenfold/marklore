@@ -34,7 +34,7 @@ use sourcelink::{SourceLayout, SourcePaneLink};
 actions!(modes, [ReadMode, EditMode, SourceMode, FoldLevel, UnfoldLevel, FoldAll]);
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-1", ReadMode, None),
         KeyBinding::new("ctrl-2", EditMode, None),
         KeyBinding::new("ctrl-3", SourceMode, None),

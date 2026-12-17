@@ -1983,6 +1983,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "core-foundation-sys",
  "core-graphics 0.24.0",
+ "core-text",
  "dispatch2",
  "etagere",
  "futures",
@@ -1995,14 +1996,17 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-core-graphics",
+ "objc2-core-text",
  "objc2-core-video",
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-security",
  "parking_lot",
+ "pathfinder_geometry",
  "smallvec",
  "thiserror 2.0.21",
+ "zed-font-kit",
 ]
 
 [[package]]
@@ -3448,7 +3452,7 @@ dependencies = [
 
 [[package]]
 name = "marklore-ai"
-version = "0.7.0-preview.2"
+version = "0.7.0-preview.3"
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
@@ -3464,15 +3468,16 @@ dependencies = [
 
 [[package]]
 name = "marklore-core"
-version = "0.7.0-preview.2"
+version = "0.7.0-preview.3"
 dependencies = [
  "flate2",
+ "objc2-foundation 0.3.2",
  "pulldown-cmark",
 ]
 
 [[package]]
 name = "marklore-gate"
-version = "0.7.0-preview.2"
+version = "0.7.0-preview.3"
 dependencies = [
  "flate2",
  "gpui-fast",
@@ -3498,7 +3503,7 @@ dependencies = [
 
 [[package]]
 name = "marklore-gate-migrate"
-version = "0.7.0-preview.2"
+version = "0.7.0-preview.3"
 dependencies = [
  "chrono",
  "marklore-ai",
@@ -3510,7 +3515,7 @@ dependencies = [
 
 [[package]]
 name = "marklore-index"
-version = "0.7.0-preview.2"
+version = "0.7.0-preview.3"
 dependencies = [
  "fancy-regex",
  "indexmap",
@@ -3521,7 +3526,7 @@ dependencies = [
 
 [[package]]
 name = "marklore-math"
-version = "0.7.0-preview.2"
+version = "0.7.0-preview.3"
 dependencies = [
  "ratex-layout",
  "ratex-parser",
@@ -7360,8 +7365,6 @@ dependencies = [
 [[package]]
 name = "zed-font-kit"
 version = "0.14.1-zed"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3898e450f36f852edda72e3f985c34426042c4951790b23b107f93394f9bff5"
 dependencies = [
  "bitflags 2.13.2",
  "byteorder",

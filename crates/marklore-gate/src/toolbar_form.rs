@@ -1,5 +1,4 @@
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::prelude::*;
 use gpui::{
@@ -23,15 +22,17 @@ actions!(
     [FormTab, FormShiftTab, FormActivate, FormCancel, FormSwallow]
 );
 
-static KEYS_BOUND: AtomicBool = AtomicBool::new(false);
+struct ToolbarFormKeysBound;
+impl gpui::Global for ToolbarFormKeysBound {}
 
-fn ensure_keys_bound(cx: &mut App) {
-    if KEYS_BOUND.swap(true, Ordering::AcqRel) {
+pub(crate) fn ensure_keys_bound(cx: &mut App) {
+    if cx.has_global::<ToolbarFormKeysBound>() {
         return;
     }
+    cx.set_global(ToolbarFormKeysBound);
     let f = Some("InsertForm && !LinkInput");
     let fi = Some("InsertForm > LinkInput");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("tab", FormTab, f),
         KeyBinding::new("shift-tab", FormShiftTab, f),
         KeyBinding::new("enter", FormActivate, f),
@@ -61,7 +62,7 @@ fn ensure_keys_bound(cx: &mut App) {
         "ctrl-i",
         "ctrl-s",
     ] {
-        cx.bind_keys([KeyBinding::new(key, FormSwallow, f)]);
+        crate::keys::bind_keys(cx, [KeyBinding::new(key, FormSwallow, f)]);
     }
 }
 

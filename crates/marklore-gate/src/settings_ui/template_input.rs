@@ -881,9 +881,13 @@ impl Render for TemplateInput {
         let post = this.clone();
         let lines = self.buf.lines();
         let single = matches!(self.kind, InputKind::ProposalReason(_));
-        let hint = match self.kind {
+        let hint: Option<SharedString> = match self.kind {
             InputKind::Template => None,
-            InputKind::Mark(h) | InputKind::ProposalReason(h) => self.buf.text.is_empty().then_some(h),
+            InputKind::Mark(h) if self.buf.text.is_empty() => Some(SharedString::from(
+                crate::keys::adapt_shortcuts_in_text(h).into_owned(),
+            )),
+            InputKind::ProposalReason(h) if self.buf.text.is_empty() => Some(SharedString::from(h)),
+            _ => None,
         };
         let el_id = match self.kind {
             InputKind::Template => "property-template-editor",

@@ -13,7 +13,7 @@ actions!(
 
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some("Library");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("alt-left", NavBack, ctx),
         KeyBinding::new("alt-right", NavForward, ctx),
         KeyBinding::new("back", NavBackHardware, ctx),

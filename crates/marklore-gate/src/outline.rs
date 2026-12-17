@@ -52,7 +52,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     }
     cx.set_global(OutlineKeysBound);
     let list_ctx = Some("OutlineList");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("up", OutlineUp, list_ctx),
         KeyBinding::new("down", OutlineDown, list_ctx),
         KeyBinding::new("home", OutlineHome, list_ctx),
@@ -64,7 +64,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", OutlineEscape, list_ctx),
     ]);
     let fold_ctx = Some("OutlineFoldButton");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("enter", OutlineFoldActivate, fold_ctx),
         KeyBinding::new("space", OutlineFoldActivate, fold_ctx),
         KeyBinding::new("shift-enter", OutlineFoldActivateAll, fold_ctx),

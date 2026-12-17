@@ -150,7 +150,29 @@ pub fn system_locale() -> String {
     }
 }
 
-/// Detects the user's OS UI language tag from standard POSIX locale environment variables.
+/// Extracts the first language tag from `defaults read -g AppleLanguages` output.
+pub fn parse_apple_languages(raw: &str) -> Option<String> {
+    raw.split(['\n', ',']).find_map(|part| {
+        let trimmed = part
+            .trim()
+            .trim_matches(|c| matches!(c, '(' | ')' | '"' | '\'' | ' ' | '\t' | '\r'));
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_apple_languages() -> Option<String> {
+    let out = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleLanguages"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_apple_languages(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Detects the user's OS UI language tag from POSIX locale env vars (and macOS `AppleLanguages`).
 #[cfg(not(windows))]
 pub fn system_locale() -> String {
     for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
@@ -160,6 +182,10 @@ pub fn system_locale() -> String {
                 return trimmed.to_string();
             }
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(lang) = macos_apple_languages() {
+        return lang;
     }
     String::new()
 }
@@ -418,5 +444,20 @@ mod tests {
         assert_eq!(parse_lang("auto"), None);
         assert_eq!(parse_lang("zh-CN"), Some(Lang::Zh));
         assert_eq!(parse_lang("en"), Some(Lang::En));
+
+        let zh_plist = "(\n    \"zh-Hans-CN\",\n    \"en-US\"\n)\n";
+        assert_eq!(parse_apple_languages(zh_plist).as_deref(), Some("zh-Hans-CN"));
+        assert_eq!(
+            resolve_choice("auto", parse_apple_languages(zh_plist).as_deref().unwrap_or("")),
+            Lang::Zh
+        );
+        let en_plist = "(\n    \"en-GB\",\n    \"zh-Hans-CN\"\n)\n";
+        assert_eq!(parse_apple_languages(en_plist).as_deref(), Some("en-GB"));
+        assert_eq!(
+            resolve_choice("auto", parse_apple_languages(en_plist).as_deref().unwrap_or("")),
+            Lang::En
+        );
+        assert_eq!(parse_apple_languages(""), None);
+        assert_eq!(parse_apple_languages("(\n)\n"), None);
     }
 }

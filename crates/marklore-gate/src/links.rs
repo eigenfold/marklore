@@ -50,7 +50,8 @@ pub fn open_web_url(url: &str, cx: &mut App) {
     cx.open_url(url);
 }
 
-/// Electron's executable/script/shortcut block list (`desktop/links.mjs`).
+/// Electron's executable/script/shortcut block list (`desktop/links.mjs`) plus
+/// runnable macOS bundles, scripts, packages, disk images, and internet shortcuts.
 pub fn is_blocked_executable(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
         matches!(
@@ -81,6 +82,25 @@ pub fn is_blocked_executable(path: &Path) -> bool {
                 | "hta"
                 | "dll"
                 | "pif"
+                | "app"
+                | "command"
+                | "terminal"
+                | "tool"
+                | "workflow"
+                | "scpt"
+                | "scptd"
+                | "applescript"
+                | "osax"
+                | "pkg"
+                | "mpkg"
+                | "dmg"
+                | "action"
+                | "inetloc"
+                | "webloc"
+                | "sh"
+                | "zsh"
+                | "bash"
+                | "jar"
         )
     })
 }
@@ -201,7 +221,42 @@ fn shell_execute_open(path: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn safe_open_arg(path: &Path) -> std::ffi::OsString {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        let mut prefixed = std::ffi::OsString::from("./");
+        prefixed.push(path.as_os_str());
+        prefixed
+    } else {
+        path.as_os_str().to_os_string()
+    }
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn open_via_command(open_bin: &Path, path: &Path) -> Result<(), String> {
+    let out = std::process::Command::new(open_bin)
+        .arg(safe_open_arg(path))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !stderr.is_empty() {
+            Err(stderr)
+        } else {
+            Err(format!("open exited with {}", out.status))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn shell_execute_open(path: &Path) -> Result<(), String> {
+    open_via_command(Path::new("/usr/bin/open"), path)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn shell_execute_open(_path: &Path) -> Result<(), String> {
     Err(t("当前平台暂不支持打开本地附件").into())
 }
@@ -390,11 +445,11 @@ pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
         None => target,
     };
     if !is_note_path(&path) {
-        if path.is_dir() {
-            return ResolvedLink::Folder { path, display };
-        }
         if is_blocked_executable(&path) {
             return ResolvedLink::BlockedExecutable { path, display };
+        }
+        if path.is_dir() {
+            return ResolvedLink::Folder { path, display };
         }
         if is_allowed_local_file(&path) {
             return if path.is_file() {
@@ -1815,6 +1870,9 @@ mod tests {
             "exe", "EXE", "com", "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse",
             "wsf", "wsh", "msi", "msp", "scr", "cpl", "reg", "lnk", "url", "appref-ms",
             "application", "scf", "hta", "dll", "pif",
+            "app", "APP", "command", "terminal", "tool", "workflow", "scpt", "scptd",
+            "applescript", "osax", "pkg", "mpkg", "dmg", "action", "inetloc", "webloc",
+            "sh", "zsh", "bash", "jar",
         ] {
             assert!(is_blocked_executable(Path::new(&format!("a.{ext}"))), "{ext}");
         }
@@ -1859,6 +1917,16 @@ mod tests {
         );
         let sub = dir.join("Sub");
         std::fs::create_dir_all(&sub).unwrap();
+        let app_bundle = dir.join("Evil.app");
+        std::fs::create_dir_all(&app_bundle).unwrap();
+        assert_eq!(
+            resolve_link(&main_note, "Evil.app"),
+            ResolvedLink::BlockedExecutable {
+                path: app_bundle.clone(),
+                display: "Evil.app".into(),
+            }
+        );
+        assert!(open_local_file(&app_bundle).is_err());
         assert_eq!(
             resolve_link(&main_note, "Sub/"),
             ResolvedLink::Folder {
@@ -1900,5 +1968,37 @@ mod tests {
             unsupported_link_message("archive.xyz"),
             "此文件类型暂不直接启动，请在文件夹中打开。"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_via_command_passes_dash_safe_arg_and_surfaces_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("marklore-open-attach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("args.txt");
+        let open_ok = dir.join("open-ok");
+        std::fs::write(
+            &open_ok,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&open_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        open_via_command(&open_ok, Path::new("-report.pdf")).unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "./-report.pdf");
+
+        open_via_command(&open_ok, Path::new("/tmp/-report.pdf")).unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), "/tmp/-report.pdf");
+
+        let open_fail = dir.join("open-fail");
+        std::fs::write(&open_fail, "#!/bin/sh\necho 'no default app' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&open_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            open_via_command(&open_fail, Path::new("/tmp/report.pdf")).unwrap_err(),
+            "no default app"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

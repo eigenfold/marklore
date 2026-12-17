@@ -20,7 +20,7 @@ const MESSAGE_UNITS: usize = 300;
 /// first: usvg draws a whole label in the first family it finds and sends
 /// characters that family lacks to any font that has them (DengXian for
 /// Chinese after Segoe UI), not to the next family in the list.
-pub const UI_FONT_STACK: &str = "'Microsoft YaHei', 'Segoe UI', sans-serif";
+pub const UI_FONT_STACK: &str = "'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif";
 /// `--ondine-stroke` and `--ondine-radius` (`src/diagrams.css`), in px.
 pub const STROKE_PX: f32 = 1.25;
 pub const RADIUS_PX: f32 = 4.0;
@@ -891,7 +891,7 @@ mod tests {
             assert!(out.contains("rx=\"4px\""), "{out}");
             assert!(out.contains("stroke-width=\"1.25px\""), "{out}");
             assert!(out.contains("font-size=\"13\""), "{out}");
-            assert!(out.contains("font-family=\"'Microsoft YaHei', 'Segoe UI', sans-serif\""), "{out}");
+            assert!(out.contains("font-family=\"'Microsoft YaHei', 'PingFang SC', 'Segoe UI', sans-serif\""), "{out}");
             assert!(out.contains("font-weight=\"bold\""), "{out}");
             assert!(!out.contains("style="), "{out}");
             // Mixed from the colours as written into the SVG.

@@ -1905,6 +1905,10 @@ impl Shell {
     }
 
     pub(crate) fn save_window_bounds(&self, window: &Window) {
+        // A scripted run's window is hidden; saving it would move the next run's window.
+        if crate::appshell::scripted() {
+            return;
+        }
         let Some(saved) = crate::settings::SavedWindowBounds::from_gpui(window.window_bounds()) else {
             return;
         };
@@ -1946,13 +1950,14 @@ impl Shell {
         match choice {
             QuitChoice::Cancel => {
                 self.disk.closing = false;
+                self.disk.quit_after_close = false;
                 self.restore_focus(window, cx);
                 cx.notify();
             }
             QuitChoice::Quit => {
                 self.save_window_bounds(window);
                 self.disk.closing = true;
-                window.remove_window();
+                self.finish_window_close(window, cx);
             }
         }
     }

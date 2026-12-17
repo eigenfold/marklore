@@ -35,7 +35,8 @@ image = { version = "0.25.1", default-features = false }
 flate2 = "1"
 log = "0.4"
 gpui_fast = { package = "gpui-fast", version = "=0.1.22", optional = true }
-gpui_fast_platform = { package = "gpui-fast-platform", version = "=0.1.22", optional = true }
+# `font-kit` is CoreText on macOS; without it GPUI draws no text there. Other systems ignore it.
+gpui_fast_platform = { package = "gpui-fast-platform", version = "=0.1.22", features = ["font-kit"], optional = true }
 gpui_pre = { package = "gpui-pre", version = "=0.3.16", optional = true }
 gpui_pre_platform = { package = "gpui-pre-platform", version = "=0.3.16", optional = true }
 usvg = { version = "0.46", default-features = false, optional = true }

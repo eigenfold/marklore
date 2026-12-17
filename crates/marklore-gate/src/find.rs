@@ -313,11 +313,11 @@ actions!(
 );
 
 pub(crate) fn bind_swallow(cx: &mut App, c: Option<&str>, keys: &[&'static str]) {
-    cx.bind_keys(keys.iter().map(|&k| KeyBinding::new(k, Swallow, c)));
+    crate::keys::bind_keys(cx, keys.iter().map(|&k| KeyBinding::new(k, Swallow, c)));
 }
 
 pub(crate) fn bind_common_input_keys(cx: &mut App, c: Option<&str>) {
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("backspace", Backspace, c),
         KeyBinding::new("delete", Delete, c),
         KeyBinding::new("left", Left, c),
@@ -351,7 +351,7 @@ pub fn bind_keys(cx: &mut App) {
     for ctx in ["FindInput", "ReplaceInput"] {
         let c = Some(ctx);
         bind_common_input_keys(cx, c);
-        cx.bind_keys([
+        crate::keys::bind_keys(cx, [
             KeyBinding::new("shift-enter", ShiftSubmit, c),
             KeyBinding::new("ctrl-alt-enter", ReplaceAll, c),
             KeyBinding::new("f3", FindNext, c),
@@ -362,12 +362,12 @@ pub fn bind_keys(cx: &mut App) {
         ]);
         bind_swallow(cx, c, &["up", "down"]);
     }
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-f", OpenFind, Some("FindInput")),
         KeyBinding::new("ctrl-f", crate::editor::OpenFind, Some("ReplaceInput")),
     ]);
     let fb = Some("FindBar && !FindInput && !ReplaceInput");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("tab", Tab, fb),
         KeyBinding::new("shift-tab", ShiftTab, fb),
         KeyBinding::new("enter", BarActivate, fb),
@@ -380,7 +380,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-alt-enter", ReplaceAll, fb),
     ]);
     bind_swallow(cx, fb, &["backspace", "delete", "up", "down", "left", "right", "pageup", "pagedown", "ctrl-z", "ctrl-y", "ctrl-shift-z"]);
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-h", OpenReplace, Some("Editor")),
         KeyBinding::new("ctrl-h", OpenReplace, Some("SourceView")),
     ]);
@@ -389,7 +389,7 @@ pub fn bind_keys(cx: &mut App) {
         bind_common_input_keys(cx, c);
         bind_swallow(cx, c, &["shift-enter", "f3", "shift-f3", "ctrl-f"]);
     }
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-s", Save, Some("LinkInput")),
         KeyBinding::new("up", Up, Some("LinkInput")),
         KeyBinding::new("down", Down, Some("LinkInput")),
@@ -402,7 +402,7 @@ pub fn bind_keys(cx: &mut App) {
     ]);
     bind_swallow(cx, Some("PropInput"), &["up", "down", "shift-tab"]);
     bind_swallow(cx, Some("ColorInput"), &["ctrl-s", "up", "down", "tab", "shift-tab"]);
-    bind_swallow(cx, Some("SettingsSearch"), &["ctrl-s", "up", "down", "shift-tab"]);
+    bind_swallow(cx, Some("SettingsSearch"), &["ctrl-s", "up", "down"]);
     bind_swallow(cx, Some("TreeInput"), &["ctrl-s", "shift-tab"]);
 }
 

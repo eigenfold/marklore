@@ -2018,10 +2018,42 @@ pub fn note_size_px(typeface: Typeface, zoom: u16, viewport_width: f32) -> f32 {
     base_note_px(typeface) * fluid_factor(viewport_width) * (zoom as f32 / 100.0)
 }
 
-pub fn apply_to_text_style(style: &mut TextStyle, s: &Settings, dpr: f32, viewport_w: f32, cx: &App) {
+#[derive(Clone, Copy, Default)]
+struct FontPackReady {
+    noto_serif: bool,
+    noto_sans: bool,
+    literata: bool,
+    wenkai: bool,
+    maple: bool,
+}
+
+impl FontPackReady {
+    fn current() -> Self {
+        Self {
+            noto_serif: crate::fonts::is_ready("noto-serif-sc"),
+            noto_sans: crate::fonts::is_ready("noto-sans-sc"),
+            literata: crate::fonts::is_ready("literata"),
+            wenkai: crate::fonts::is_ready("lxgw-wenkai-screen"),
+            maple: crate::fonts::is_ready("maple-mono-cn"),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedFonts {
+    primary: String,
+    fallbacks: Vec<String>,
+    cjk: String,
+    mono_primary: String,
+    mono_fallbacks: Vec<String>,
+}
+
+fn resolve_reading_and_code_fonts<F: Fn(&str) -> bool>(
+    s: &Settings,
+    has: F,
+    ready: FontPackReady,
+) -> ResolvedFonts {
     use marklore_core::font_catalog as cat;
-    let installed = cx.text_system().all_font_names();
-    let has = |name: &str| installed.iter().any(|f| f.eq_ignore_ascii_case(name));
     let resolve_stack = |cands: &[&str], fallback: &str| -> (String, Vec<String>) {
         let mut avail = cands.iter().copied().filter(|c| has(c));
         let primary = avail.next().unwrap_or(fallback).to_string();
@@ -2033,19 +2065,24 @@ pub fn apply_to_text_style(style: &mut TextStyle, s: &Settings, dpr: f32, viewpo
         }
         (primary, fb)
     };
-    let default_cjk = cat::YAHEI_CANDIDATES[0];
-    let noto_serif_ready = crate::fonts::is_ready("noto-serif-sc");
-    let noto_sans_ready = crate::fonts::is_ready("noto-sans-sc");
+    let default_cjk = cat::YAHEI_CANDIDATES
+        .iter()
+        .copied()
+        .find(|c| has(c))
+        .unwrap_or(cat::YAHEI_CANDIDATES[0]);
 
     let (mut primary, mut fallbacks, cjk): (String, Vec<String>, String) = match s.typeface {
-        Typeface::Yahei => (default_cjk.to_string(), vec![], default_cjk.to_string()),
+        Typeface::Yahei => {
+            let (p, fb) = resolve_stack(cat::YAHEI_CANDIDATES, default_cjk);
+            (p, fb, default_cjk.to_string())
+        }
         Typeface::Serif => {
-            let (p, fb, c) = crate::fonts::serif_stack(&has, noto_serif_ready, default_cjk);
+            let (p, fb, c) = crate::fonts::serif_stack(&has, ready.noto_serif, default_cjk);
             (p, fb, c.to_string())
         }
         Typeface::SerifLiterata => {
-            let (base_p, base_fb, c) = crate::fonts::serif_stack(&has, noto_serif_ready, default_cjk);
-            if crate::fonts::is_ready("literata") {
+            let (base_p, base_fb, c) = crate::fonts::serif_stack(&has, ready.noto_serif, default_cjk);
+            if ready.literata {
                 let mut fb = vec![base_p];
                 for f in base_fb {
                     if !fb.contains(&f) {
@@ -2059,7 +2096,7 @@ pub fn apply_to_text_style(style: &mut TextStyle, s: &Settings, dpr: f32, viewpo
         }
         Typeface::Kai => {
             let mut cands: Vec<&str> = Vec::new();
-            if crate::fonts::is_ready("lxgw-wenkai-screen") {
+            if ready.wenkai {
                 cands.push(cat::FAMILY_WENKAI);
             }
             cands.extend_from_slice(cat::KAI_CANDIDATES);
@@ -2069,7 +2106,7 @@ pub fn apply_to_text_style(style: &mut TextStyle, s: &Settings, dpr: f32, viewpo
         }
         Typeface::Balanced => {
             let mut cands: Vec<&str> = Vec::new();
-            if noto_sans_ready {
+            if ready.noto_sans {
                 cands.push(cat::FAMILY_SANS_SC);
             }
             cands.extend_from_slice(cat::BALANCED_CANDIDATES);
@@ -2115,17 +2152,10 @@ pub fn apply_to_text_style(style: &mut TextStyle, s: &Settings, dpr: f32, viewpo
         }
     }
 
-    let mut body = font(SharedString::from(primary));
-    if !fallbacks.is_empty() {
-        body.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
-    }
-    body.weight = s.body_font_weight_px(dpr);
-    body.style = FontStyle::Normal;
-
     let mut mono_cands: Vec<&str> = Vec::new();
     match s.code_font {
         CodeFont::Maple => {
-            if crate::fonts::is_ready("maple-mono-cn") {
+            if ready.maple {
                 mono_cands.push(cat::FAMILY_MAPLE_MONO);
             }
             mono_cands.extend_from_slice(cat::MAPLE_CANDIDATES);
@@ -2140,19 +2170,47 @@ pub fn apply_to_text_style(style: &mut TextStyle, s: &Settings, dpr: f32, viewpo
             mono_cands.extend_from_slice(cat::CODE_DEFAULT_CANDIDATES);
         }
     }
-    if noto_sans_ready {
+    if ready.noto_sans {
         mono_cands.push(cat::FAMILY_SANS_SC);
     }
     mono_cands.extend_from_slice(cat::CODE_CJK_CANDIDATES);
-    let (mono_primary, mono_fb) = resolve_stack(&mono_cands, cat::CODE_DEFAULT_CANDIDATES[1]);
-    style.mono.family = SharedString::from(mono_primary);
-    style.mono.fallbacks = (!mono_fb.is_empty()).then(|| FontFallbacks::from_fonts(mono_fb));
+    let mono_fallback = cat::CODE_DEFAULT_CANDIDATES
+        .iter()
+        .copied()
+        .find(|c| has(c))
+        .unwrap_or(cat::CODE_DEFAULT_CANDIDATES[1]);
+    let (mono_primary, mono_fallbacks) = resolve_stack(&mono_cands, mono_fallback);
+
+    ResolvedFonts {
+        primary,
+        fallbacks,
+        cjk,
+        mono_primary,
+        mono_fallbacks,
+    }
+}
+
+pub fn apply_to_text_style(style: &mut TextStyle, s: &Settings, dpr: f32, viewport_w: f32, cx: &App) {
+    let installed = cx.text_system().all_font_names();
+    let has = |name: &str| installed.iter().any(|f| f.eq_ignore_ascii_case(name));
+    let resolved = resolve_reading_and_code_fonts(s, has, FontPackReady::current());
+
+    let mut body = font(SharedString::from(resolved.primary));
+    if !resolved.fallbacks.is_empty() {
+        body.fallbacks = Some(FontFallbacks::from_fonts(resolved.fallbacks));
+    }
+    body.weight = s.body_font_weight_px(dpr);
+    body.style = FontStyle::Normal;
+
+    style.mono.family = SharedString::from(resolved.mono_primary);
+    style.mono.fallbacks =
+        (!resolved.mono_fallbacks.is_empty()).then(|| FontFallbacks::from_fonts(resolved.mono_fallbacks));
 
     style.font = body;
     style.size = px(note_size_px(s.typeface, s.zoom, viewport_w));
     style.dpr = dpr;
     style.line_height = s.prose_line_height();
-    style.cjk = SharedString::from(cjk);
+    style.cjk = SharedString::from(resolved.cjk);
 }
 
 static CURRENT: LazyLock<RwLock<Settings>> = LazyLock::new(|| RwLock::new(Settings::default()));
@@ -3098,6 +3156,47 @@ mod tests {
             assert!(!parsed.show_source_button, "raw={raw}");
             assert!(!Settings::parse(&parsed.serialize()).show_source_button);
         }
+    }
+
+    #[test]
+    fn macos_default_fonts_resolve_pingfang_and_menlo() {
+        let mut s = Settings::default();
+        s.typeface = Typeface::Yahei;
+        let mac_installed = |name: &str| {
+            matches!(name, "PingFang SC" | "Menlo" | "Songti SC" | "Helvetica")
+        };
+        let resolved = resolve_reading_and_code_fonts(&s, mac_installed, FontPackReady::default());
+        assert_eq!(resolved.primary, "PingFang SC");
+        assert_eq!(resolved.cjk, "PingFang SC");
+        assert_eq!(resolved.mono_primary, "Menlo");
+        assert!(resolved.mono_fallbacks.iter().any(|f| f == "PingFang SC"));
+    }
+
+    #[test]
+    fn windows_settings_file_loads_cleanly_on_macos_fonts() {
+        let win_saved = concat!(
+            "typeface=yahei\n",
+            "reading_cjk=Microsoft YaHei\n",
+            "reading_latin=Segoe UI\n",
+            "code_font=maple\n",
+            "code_family=Consolas\n",
+        );
+        let parsed = Settings::parse(win_saved);
+        assert_eq!(parsed.typeface, Typeface::Yahei);
+        assert_eq!(parsed.reading_cjk, "Microsoft YaHei");
+        assert_eq!(parsed.code_font, CodeFont::Maple);
+        let mac_installed = |name: &str| matches!(name, "PingFang SC" | "Menlo" | "Songti SC");
+        let resolved = resolve_reading_and_code_fonts(&parsed, mac_installed, FontPackReady::default());
+        assert_eq!(resolved.primary, "PingFang SC");
+        assert_eq!(resolved.cjk, "PingFang SC");
+        assert_eq!(resolved.mono_primary, "Menlo");
+
+        let mut sys = parsed;
+        sys.typeface = Typeface::System;
+        let sys_resolved = resolve_reading_and_code_fonts(&sys, mac_installed, FontPackReady::default());
+        assert_eq!(sys_resolved.primary, "PingFang SC");
+        assert_eq!(sys_resolved.cjk, "PingFang SC");
+        assert_eq!(sys_resolved.mono_primary, "Menlo");
     }
 
     #[test]

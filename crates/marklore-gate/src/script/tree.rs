@@ -170,7 +170,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                 if matches!(
                     lower.as_str(),
                     "ok" | "submit" | "confirm" | "apply" | "move" | "rename" | "trash"
-                        | "确定" | "重命名" | "移动" | "移到这里" | "移到回收站" | "建立 _目录.md"
+                        | "确定" | "重命名" | "移动" | "移到这里" | "移到回收站" | "移到废纸篓" | "建立 _目录.md"
                 ) || needle.starts_with("更新")
                 {
                     s.submit_tree_dialog(w, cx);

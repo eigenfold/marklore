@@ -76,7 +76,7 @@ actions!(
 
 pub fn bind_keys(cx: &mut App) {
     let ctx = Some("IndexView");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         gpui::KeyBinding::new("alt-shift-right", IxIndent, ctx),
         gpui::KeyBinding::new("alt-shift-left", IxOutdent, ctx),
         gpui::KeyBinding::new("alt-up", IxMoveUp, ctx),

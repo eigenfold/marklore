@@ -288,6 +288,12 @@
   `enriched_fontdb` directly instead of keeping a duplicate global
   `SYSTEM_FONT_DB` clone, and exposes SVG intrinsic size and file-image-stripped
   parsing.
+- `src/platform.rs`, `src/text_system.rs`, `src/window.rs`, `src/fast/glyphs.rs`,
+  `src/fast/text.rs` (`rasterize_glyph_with_bounds`, marklore): one platform call
+  gives a glyph's bounds and its bitmap, which DirectWrite overrides to analyse
+  the glyph run once. The default hands back the bitmap only when it is as large
+  as the bounds: CoreText draws a glyph with a subpixel offset one pixel wider,
+  and using the bounds as its size would shear it.
 
 ## Dropped in the 0.1.22 rebase
 
@@ -317,3 +323,18 @@
   folders. Features are upstream's, default `all` (every diagram type, as
   Electron's `all` WebAssembly module).
 - `LICENSE`: upstream's MIT text.
+
+## zed-font-kit 0.14.1-zed (MIT OR Apache-2.0, zed-industries/font-kit)
+
+- Source: crates.io `zed-font-kit 0.14.1-zed` unpacked verbatim (omitting its
+  own `Cargo.lock`) and wired via root `Cargo.toml` `[patch.crates-io]`.
+- `src/matching.rs` `find_best_match` (marklore): the final weight step returns
+  the first index whose weight equals `matching_weight` in one `find` pass
+  instead of `retain` followed by `next`; the result is the same. The macOS
+  arm64 `dist` build with fat LTO (rustc 1.100.0) panicked at start reading
+  past the end of `matching_set` in this step: in Guard Malloc run 50024330210
+  the compiled `retain` loops had no test of the read index against the
+  vector's length. The `find` form panicked the same way under fat LTO (run
+  50031636903), so `scripts/package-mac.sh` builds without LTO, which starts
+  (run 50038330080). The change stays because the build without LTO was tested
+  with it; it can go once the fat-LTO build is understood.

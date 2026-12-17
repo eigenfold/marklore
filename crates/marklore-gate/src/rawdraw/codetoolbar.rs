@@ -1777,13 +1777,13 @@ actions!(diagram_toolbar, [DiagramZoomTab, DiagramZoomShiftTab]);
 struct DiagramToolbarKeysBound;
 impl gpui::Global for DiagramToolbarKeysBound {}
 
-fn ensure_zoom_keys_bound(cx: &mut App) {
+pub(crate) fn ensure_zoom_keys_bound(cx: &mut App) {
     if cx.has_global::<DiagramToolbarKeysBound>() {
         return;
     }
     cx.set_global(DiagramToolbarKeysBound);
     let ctx = Some("DiagramToolbar");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("tab", DiagramZoomTab, ctx),
         KeyBinding::new("shift-tab", DiagramZoomShiftTab, ctx),
     ]);

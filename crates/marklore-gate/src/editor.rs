@@ -64,7 +64,7 @@ pub fn bind_keys(cx: &mut App) {
     crate::images::init_grants(cx);
     crate::dialog::bind_keys(cx);
     let c = Some("Editor");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("backspace", Backspace, c),
         KeyBinding::new("delete", Delete, c),
         KeyBinding::new("left", Left, c),
@@ -4901,7 +4901,7 @@ impl Render for Editor {
                                 || zoomer.read(cx).link_picker_bounds().is_some_and(|b| b.contains(&ev.position))
                                 || zoomer.read(cx).math_pop_bounds().is_some_and(|b| b.contains(&ev.position))
                                 || zoomer.read(cx).breadcrumb.menu_bounds.get().is_some_and(|b| b.contains(&ev.position))
-                                || crate::diagram_view::diagram_takes_scroll(zoomer.entity_id(), ev.position, ev.modifiers.control)
+                                || crate::diagram_view::diagram_takes_scroll(zoomer.entity_id(), ev.position, crate::keys::primary_or_ctrl(&ev.modifiers))
                             {
                                 return;
                             }
@@ -4942,7 +4942,7 @@ impl Render for Editor {
                             }
                             // The narrow library overlays this editor. Its wheel must reach the tree.
                             if !editor_hit.should_handle_scroll(window) { return; }
-                            if ev.modifiers.control {
+                            if crate::keys::primary_or_ctrl(&ev.modifiers) {
                                 cx.stop_propagation();
                                 if let Some(step) = crate::smooth_scroll::ctrl_wheel_zoom(ev.delta) {
                                     zoomer.update(cx, |e, cx| e.zoom_by(step, window, cx));

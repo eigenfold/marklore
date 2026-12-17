@@ -1677,7 +1677,33 @@ pub(super) fn send_to_recycle_bin(path: &Path) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub(super) fn trash_item_macos(path: &Path) -> Result<Option<PathBuf>, String> {
+    use objc2_foundation::{NSFileManager, NSURL};
+
+    let is_dir = fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    let url = if is_dir {
+        NSURL::from_directory_path(path)
+    } else {
+        NSURL::from_file_path(path)
+    }
+    .ok_or_else(|| t("无效路径").to_string())?;
+    let fm = NSFileManager::defaultManager();
+    let mut resulting = None;
+    fm.trashItemAtURL_resultingItemURL_error(&url, Some(&mut resulting))
+        .map_err(|err| {
+            let desc = err.localizedDescription().to_string();
+            tf!("无法移到废纸篓（{err}）", err => desc)
+        })?;
+    Ok(resulting.and_then(|u| u.to_file_path()))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn send_to_recycle_bin(path: &Path) -> Result<(), String> {
+    trash_item_macos(path).map(|_| ())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(super) fn send_to_recycle_bin(_path: &Path) -> Result<(), String> {
     Err(t("当前平台不支持移到回收站").to_string())
 }
@@ -1874,14 +1900,45 @@ pub fn recycle_folder_with_index_matching_identity(
     )))
 }
 
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn safe_open_arg(path: &Path) -> std::ffi::OsString {
+    if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        let mut prefixed = std::ffi::OsString::from("./");
+        prefixed.push(path.as_os_str());
+        prefixed
+    } else {
+        path.as_os_str().to_os_string()
+    }
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+pub(super) fn reveal_in_finder_with(open_bin: &Path, path: &Path) -> Result<(), String> {
+    let out = std::process::Command::new(open_bin)
+        .arg("-R")
+        .arg(safe_open_arg(path))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !stderr.is_empty() {
+            Err(stderr)
+        } else {
+            Err(format!("open -R exited with {}", out.status))
+        }
+    }
+}
+
 pub fn reveal_in_explorer(path: &Path, is_dir: bool, script_mode: bool) -> Result<(), String> {
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let clean = crate::paths::strip_verbatim_prefix(&resolved.to_string_lossy());
     if script_mode {
         return Ok(());
     }
     #[cfg(windows)]
     {
+        let clean = crate::paths::strip_verbatim_prefix(&resolved.to_string_lossy());
         let mut cmd = std::process::Command::new("explorer.exe");
         if is_dir {
             cmd.arg(&clean);
@@ -1891,10 +1948,15 @@ pub fn reveal_in_explorer(path: &Path, is_dir: bool, script_mode: bool) -> Resul
         cmd.spawn().map_err(|e| e.to_string())?;
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = (clean, is_dir);
-        Ok(())
+        let _ = is_dir;
+        reveal_in_finder_with(Path::new("/usr/bin/open"), &resolved)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (resolved, is_dir);
+        Err(t("当前平台暂不支持在文件管理器中显示").to_string())
     }
 }
 

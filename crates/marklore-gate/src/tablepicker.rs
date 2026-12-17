@@ -21,7 +21,7 @@ actions!(table_picker, [PickUp, PickDown, PickLeft, PickRight, PickHome, PickCon
 
 pub(crate) fn bind_keys(cx: &mut App) {
     let c = Some("TablePicker");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("up", PickUp, c),
         KeyBinding::new("down", PickDown, c),
         KeyBinding::new("left", PickLeft, c),

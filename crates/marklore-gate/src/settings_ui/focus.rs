@@ -12,14 +12,14 @@ actions!(settings_ui, [SettingsShiftTab]);
 struct SettingsKeysBound;
 impl gpui::Global for SettingsKeysBound {}
 
-/// Binds `Shift+Tab` inside `SettingsSearch` so it overrides `find.rs`'s
-/// `Swallow` binding and moves keyboard focus backward out of the search box.
+/// Binds `Shift+Tab` inside `SettingsSearch` so it overrides `find.rs`
+/// and moves keyboard focus backward out of the search box.
 pub fn bind_keys(cx: &mut App) {
     if cx.has_global::<SettingsKeysBound>() {
         return;
     }
     cx.set_global(SettingsKeysBound);
-    cx.bind_keys([KeyBinding::new(
+    crate::keys::bind_keys(cx, [KeyBinding::new(
         "shift-tab",
         SettingsShiftTab,
         Some("SettingsSearch"),
@@ -388,7 +388,7 @@ pub(crate) fn on_key_down(
                     .map(|o| o.value.clone());
                 Some(val.map(|v| (row_key, v)))
             }
-            "tab" if !mods.control && !mods.alt => {
+            "tab" if !mods.control && !mods.platform && !mods.alt => {
                 panel.open_select = None;
                 cx.notify();
                 tab_settings(shell, mods.shift, window, cx);
@@ -411,14 +411,14 @@ pub(crate) fn on_key_down(
         shell.on_settings_escape(window, cx);
         return;
     }
-    if key == "tab" && !mods.control && !mods.alt {
+    if key == "tab" && !mods.control && !mods.platform && !mods.alt {
         tab_settings(shell, mods.shift, window, cx);
         return;
     }
 
     let cur = current_focus_target(shell, window, cx);
 
-    if !mods.control && !mods.alt && !mods.shift && matches!(key, "up" | "down") {
+    if !mods.control && !mods.platform && !mods.alt && !mods.shift && matches!(key, "up" | "down") {
         let down = key == "down";
         match cur {
             Some(FocusTarget::Nav(page)) => {
@@ -436,7 +436,7 @@ pub(crate) fn on_key_down(
         }
     }
 
-    if !mods.control && !mods.alt && !mods.shift && matches!(key, "space" | "enter") {
+    if !mods.control && !mods.platform && !mods.alt && !mods.shift && matches!(key, "space" | "enter") {
         if let Some(ref target) = cur {
             let act = shell.settings_panel.as_ref().and_then(|panel| {
                 panel

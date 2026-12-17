@@ -123,7 +123,11 @@ impl Tooltip {
     /// A plain text tooltip reading `title`.
     #[allow(dead_code)]
     pub fn text(title: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
-        let title = title.into();
+        let raw = title.into();
+        let title: SharedString = match crate::keys::adapt_shortcuts_in_text(raw.as_ref()) {
+            std::borrow::Cow::Borrowed(_) => raw,
+            std::borrow::Cow::Owned(s) => s.into(),
+        };
         Self::rich(move |_, _| title.clone().into_any_element())
     }
 
@@ -133,7 +137,15 @@ impl Tooltip {
         title: impl Into<SharedString>,
         meta: impl Into<SharedString>,
     ) -> impl Fn(&mut Window, &mut App) -> AnyView {
-        let (title, meta) = (title.into(), meta.into());
+        let (raw_title, raw_meta) = (title.into(), meta.into());
+        let title: SharedString = match crate::keys::adapt_shortcuts_in_text(raw_title.as_ref()) {
+            std::borrow::Cow::Borrowed(_) => raw_title,
+            std::borrow::Cow::Owned(s) => s.into(),
+        };
+        let meta: SharedString = match crate::keys::adapt_shortcuts_in_text(raw_meta.as_ref()) {
+            std::borrow::Cow::Borrowed(_) => raw_meta,
+            std::borrow::Cow::Owned(s) => s.into(),
+        };
         Self::rich(move |_, _| meta_row(title.clone(), meta.clone()).into_any_element())
     }
 

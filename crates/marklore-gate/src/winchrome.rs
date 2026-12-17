@@ -19,7 +19,7 @@ use crate::shell_style::winchrome as css;
 actions!(window_chrome, [ToggleFullScreen]);
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("f11", ToggleFullScreen, None)]);
+    crate::keys::bind_keys(cx, [KeyBinding::new("f11", ToggleFullScreen, None)]);
 }
 
 /// Formats the taskbar / window title to match Electron (`src/app.js`).
@@ -34,6 +34,35 @@ pub fn window_title(active_name: Option<&str>, dirty: bool) -> String {
 /// Electron hides the system title bar and draws its own controls on Windows.
 pub const fn own_window_controls() -> bool {
     cfg!(target_os = "windows")
+}
+
+/// Both Windows (custom controls) and macOS (native traffic lights inside a
+/// full-bleed unified bar) use `TitlebarOptions::appears_transparent`.
+pub const fn transparent_titlebar() -> bool {
+    cfg!(any(target_os = "windows", target_os = "macos"))
+}
+
+pub fn traffic_light_position() -> Option<Point<Pixels>> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(gpui::point(px(css::MACOS_TRAFFIC_LIGHT_X), px(css::MACOS_TRAFFIC_LIGHT_Y)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+pub const fn topbar_left_inset_for(is_macos: bool, fullscreen: bool) -> f32 {
+    if is_macos && !fullscreen {
+        css::MACOS_TRAFFIC_LIGHT_INSET
+    } else {
+        0.0
+    }
+}
+
+pub const fn topbar_left_inset(fullscreen: bool) -> f32 {
+    topbar_left_inset_for(cfg!(target_os = "macos"), fullscreen)
 }
 
 /// Logical hit-test classification for a point in the window.
@@ -486,5 +515,19 @@ mod tests {
             "narrow topbar left only {} px for tabs",
             760.0 - fixed_w
         );
+    }
+
+    #[test]
+    fn macos_titlebar_tokens_and_insets_match_platform_rules() {
+        assert_eq!(own_window_controls(), cfg!(target_os = "windows"));
+        assert_eq!(
+            transparent_titlebar(),
+            cfg!(any(target_os = "windows", target_os = "macos"))
+        );
+        assert_eq!(traffic_light_position().is_some(), cfg!(target_os = "macos"));
+        assert_eq!(topbar_left_inset_for(true, false), 76.0);
+        assert_eq!(topbar_left_inset_for(true, true), 0.0);
+        assert_eq!(topbar_left_inset_for(false, false), 0.0);
+        assert_eq!(topbar_left_inset_for(false, true), 0.0);
     }
 }

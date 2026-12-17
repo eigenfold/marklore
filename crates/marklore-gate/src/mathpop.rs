@@ -51,7 +51,7 @@ actions!(mathpop, [MathCommit, MathCancel, MathSave]);
 /// otherwise shares: the box sits inside the editor's key context).
 pub fn bind_keys(cx: &mut App) {
     let c = Some("MathPop");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-enter", MathCommit, c),
         KeyBinding::new("ctrl-s", MathSave, c),
         KeyBinding::new("escape", MathCancel, c),
@@ -818,14 +818,14 @@ impl Render for MathPopView {
         let has_err = self.error.is_some() && !empty;
         let can_upgrade = self.can_upgrade;
         let is_delete = empty && !self.fresh;
-        let (action_label, action_tip): (&'static str, &'static str) = if can_upgrade && empty {
-            (marklore_core::i18n::t("$ 块级"), marklore_core::i18n::t("输入公式，或再按 $ 切换块级 · Esc 取消"))
+        let (action_label, action_tip): (gpui::SharedString, &'static str) = if can_upgrade && empty {
+            (marklore_core::i18n::t("$ 块级").into(), marklore_core::i18n::t("输入公式，或再按 $ 切换块级 · Esc 取消"))
         } else if is_delete {
-            (marklore_core::i18n::t("删除"), marklore_core::i18n::t("完成后删除此公式 · Esc 取消"))
+            (marklore_core::i18n::t("删除").into(), marklore_core::i18n::t("完成后删除此公式 · Esc 取消"))
         } else if self.display {
-            ("Ctrl+↵", marklore_core::i18n::t("Ctrl+Enter 完成 · Esc 取消"))
+            (crate::keys::shortcut_label("Ctrl+↵").into_owned().into(), marklore_core::i18n::t("Ctrl+Enter 完成 · Esc 取消"))
         } else {
-            ("↵", marklore_core::i18n::t("Enter 或 $ 完成 · Esc 取消"))
+            ("↵".into(), marklore_core::i18n::t("Enter 或 $ 完成 · Esc 取消"))
         };
         let input_btn = self.input.clone();
         let action_btn = div()

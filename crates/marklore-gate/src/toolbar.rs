@@ -32,6 +32,7 @@ mod form;
 pub(crate) mod markdown;
 
 pub(crate) use commands::apply_source_paint;
+pub(crate) use form::ensure_keys_bound as ensure_form_keys_bound;
 use form::FormKind;
 
 gpui::actions!(
@@ -58,7 +59,7 @@ gpui::actions!(
 );
 
 pub(crate) fn bind_keys(cx: &mut gpui::App) {
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-e", ToggleCode, Some("Editor")),
         KeyBinding::new("ctrl-shift-d", ToggleDetails, Some("Editor")),
         KeyBinding::new("ctrl-shift-d", ToggleDetails, Some("SourceView")),

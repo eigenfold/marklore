@@ -19,7 +19,7 @@ actions!(library_shell, [NextTab, PreviousTab, CloseTab, OpenSettings]);
 
 pub fn bind_keys(cx: &mut App) {
     crate::propcard::ensure_keys_bound(cx);
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-tab", NextTab, Some("Library")),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some("Library")),
         KeyBinding::new("ctrl-w", CloseTab, Some("Library")),
@@ -89,7 +89,6 @@ pub struct Shell {
     /// Untitled notes made so far (each gets its own place until Save As).
     pub(crate) untitled_seq: usize,
     pub(crate) win_chrome: crate::winchrome::WinChromeState,
-    pub(crate) single_instance: Option<crate::desktop::SingleInstanceGuard>,
     pub(crate) desktop: crate::desktop::DesktopState,
     fonts: crate::fonts::FontStore,
     note_peek: Entity<crate::linkpreview::NotePeek>,
@@ -205,7 +204,6 @@ impl Shell {
             showcase: Default::default(),
             untitled_seq: 0,
             win_chrome: Default::default(),
-            single_instance: None,
             desktop: crate::desktop::DesktopState::new(crate::appshell::scripted()),
             fonts: crate::fonts::FontStore::default(),
             note_peek,
@@ -1237,6 +1235,26 @@ impl Shell {
         cx.notify();
     }
 
+    pub(crate) fn finish_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let quit = self.disk.quit_after_close;
+        window.remove_window();
+        if quit {
+            cx.defer(|cx| cx.quit());
+        }
+    }
+
+    pub(crate) fn flush_for_app_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disk.closing {
+            return;
+        }
+        if let Some(editor) = self.editor() {
+            editor.update(cx, |e, cx| e.commit_prop_edit(false, window, cx));
+        }
+        let _ = self.flush_session_for_close(cx);
+        self.save_window_bounds(window);
+        self.disk.closing = true;
+    }
+
     pub(crate) fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.desktop.status.portable_busy || !self.accepting_input() {
             return false;
@@ -1338,6 +1356,7 @@ impl Shell {
         }
         if matches!(choice, Choice::Cancel) {
             self.disk.closing = false;
+            self.disk.quit_after_close = false;
             self.disk.closing_session = None;
             self.tab_ext.pending_batch_close.clear();
             self.restore_focus(window, cx);
@@ -1353,7 +1372,9 @@ impl Shell {
                 let untitled = self.tabs[pending.ix].untitled;
                 self.clear_closing_draft(&path, untitled);
                 self.remove(pending.ix, window, cx);
-                if self.request_window_close(window, cx) { window.remove_window(); }
+                if self.request_window_close(window, cx) {
+                    self.finish_window_close(window, cx);
+                }
             }
         }
     }
@@ -1380,24 +1401,6 @@ impl Shell {
 
     pub(crate) fn theme(&self) -> Theme {
         crate::theme::current()
-    }
-
-    pub(crate) fn start_single_instance(
-        &mut self,
-        guard: crate::desktop::SingleInstanceGuard,
-        inbox: crate::desktop::HandoffInbox,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.single_instance = Some(guard);
-        cx.spawn_in(window, async move |this, cx| {
-            while let Some(handoff) = inbox.next().await {
-                let _ = this.update_in(cx, |shell, window, cx| {
-                    shell.handle_second_instance(handoff.paths, handoff.background, window, cx);
-                });
-            }
-        })
-        .detach();
     }
 
     pub(crate) fn handle_second_instance(
@@ -1564,7 +1567,7 @@ impl Shell {
 
         if theme_changed {
             crate::theme::set(next.theme);
-            crate::theme::apply_window_theme(next.theme);
+            crate::theme::apply_window_theme(next.theme, cx);
         }
         if prev.language != next.language { self.apply_language(next.language, window, cx); }
         crate::rawdraw::invalidate_color_caches();
@@ -2795,6 +2798,8 @@ impl Render for Shell {
                 .on_action(cx.listener(|s, _: &NavBackHardware, w, cx| s.hardware_navigate(-1, "key", w, cx)))
                 .on_action(cx.listener(|s, _: &NavForwardHardware, w, cx| s.hardware_navigate(1, "key", w, cx)))
                 .on_action(cx.listener(|s, _: &crate::winchrome::ToggleFullScreen, w, cx| s.toggle_fullscreen(w, cx)))
+                .on_action(cx.listener(|_, _: &crate::menu_bar::MinimizeWindow, w, _| w.minimize_window()))
+                .on_action(cx.listener(|_, _: &crate::menu_bar::ZoomWindow, w, _| w.zoom_window()))
                 .on_action(cx.listener(|s, _: &crate::editor::ToggleBold, _, cx| {
                     if let Some(src) = s.editor().and_then(|e| e.read(cx).toolbar_source()) {
                         src.update(cx, |v, cx| v.format(crate::sourceedit::Format::Bold, cx));

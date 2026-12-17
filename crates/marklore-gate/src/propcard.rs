@@ -127,7 +127,7 @@ pub(crate) fn ensure_keys_bound(cx: &mut App) {
     }
     cx.set_global(PropCardKeysBound);
     let ctx = Some("PropCard");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("tab", PropTab, ctx),
         KeyBinding::new("shift-tab", PropShiftTab, ctx),
         KeyBinding::new("enter", PropActivate, ctx),

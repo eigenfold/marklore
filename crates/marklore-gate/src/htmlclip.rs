@@ -9,7 +9,7 @@ use crate::editor::Editor;
 actions!(htmlclip, [CopyRendered, PastePlain]);
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-shift-c", CopyRendered, Some("Editor")),
         KeyBinding::new("ctrl-shift-v", PastePlain, Some("Editor")),
     ]);

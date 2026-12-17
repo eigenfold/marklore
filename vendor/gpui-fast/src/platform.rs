@@ -1748,6 +1748,11 @@ pub trait PlatformTextSystem: Send + Sync {
     ) -> Result<(Size<DevicePixels>, Vec<u8>)>;
     /// marklore: computes raster bounds and rasterizes a glyph in a single
     /// platform pass (avoiding duplicate glyph run analysis on DirectWrite).
+    ///
+    /// The bytes are returned only when the bitmap is exactly as large as the
+    /// bounds, which is the size callers give it. CoreText draws a glyph with a
+    /// subpixel offset one pixel wider; such a glyph comes back without bytes,
+    /// and `rasterize_glyph` then gives its bitmap together with its size.
     fn rasterize_glyph_with_bounds(
         &self,
         params: &RenderGlyphParams,
@@ -1756,8 +1761,8 @@ pub trait PlatformTextSystem: Send + Sync {
         if bounds.size.width.0 == 0 || bounds.size.height.0 == 0 {
             return Ok((bounds, None));
         }
-        let (_, bytes) = self.rasterize_glyph(params, bounds)?;
-        Ok((bounds, Some(bytes)))
+        let (size, bytes) = self.rasterize_glyph(params, bounds)?;
+        Ok((bounds, (size == bounds.size).then_some(bytes)))
     }
     /// Layout a line of text with the given font runs.
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout;

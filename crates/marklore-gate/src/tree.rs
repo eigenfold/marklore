@@ -2753,7 +2753,7 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bo
                 }
             }
             let m = ev.keystroke.modifiers;
-            if m.control && m.shift && !m.alt && !m.platform && matches!(ev.keystroke.key.as_str(), "." | ">") {
+            if crate::keys::primary_modifier(&m) && m.shift && !m.alt && matches!(ev.keystroke.key.as_str(), "." | ">") {
                 if let Some(tree) = s.tree.as_mut()
                     && let Some(sel) = tree.selected_row.clone()
                     && tree.rows.iter().any(|r| !r.separator && r.entry.directory && r.entry.path == sel)

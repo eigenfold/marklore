@@ -1,9 +1,11 @@
 name: Checks
+run-name: "Checks (${{ inputs.scope || github.event_name }})"
 
 # Every push to main and every pull request runs scripts/check.sh in two jobs at once:
 # on Windows the tests of every crate, the gate's screenshot tests and clippy on the
 # Windows build; on Linux the architecture and design checks and the shrink-only
-# baselines, which need no build. Changes that touch only documentation skip it.
+# baselines, which need no build. Pushes to main also build e2e-exes to keep its cache
+# warm. Changes that touch only unread documentation skip it.
 # Started by hand it also builds the test executables for tests/e2e (window scripts on)
 # and runs the window suites with them (tests/e2e/ci.sh) when its scope is full. Its scope is quick
 # unless full is chosen: the Windows job compiles the gate once (scripts/check.sh --only quick)
@@ -11,9 +13,35 @@ name: Checks
 on:
   push:
     branches: [main]
-    paths-ignore: ["docs/**", "**/*.md"]
+    paths-ignore:
+      - "docs/**"
+      - "CLAUDE.md"
+      - "DESIGN.md"
+      - "GPUI_RULES.md"
+      - "README.md"
+      - "README.zh-CN.md"
+      - "crates/marklore-gate/sample.md"
+      - "scripts/perf/README.md"
+      - "tests/e2e/README.md"
+      - "tools/fontpack/README.md"
+      - "tools/fontpack/release-notes.md"
+      - "vendor/gpui-fast-d3d11/README.md"
+      - "vendor/gpui-fast-windows/README.md"
   pull_request:
-    paths-ignore: ["docs/**", "**/*.md"]
+    paths-ignore:
+      - "docs/**"
+      - "CLAUDE.md"
+      - "DESIGN.md"
+      - "GPUI_RULES.md"
+      - "README.md"
+      - "README.zh-CN.md"
+      - "crates/marklore-gate/sample.md"
+      - "scripts/perf/README.md"
+      - "tests/e2e/README.md"
+      - "tools/fontpack/README.md"
+      - "tools/fontpack/release-notes.md"
+      - "vendor/gpui-fast-d3d11/README.md"
+      - "vendor/gpui-fast-windows/README.md"
   workflow_dispatch:
     inputs:
       exes_run:
@@ -113,10 +141,14 @@ jobs:
           cargo clippy --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
             -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
 
+      # The runner's default temp folder is an 8.3 short path (RUNNER~1); until the tests
+      # handle one, they run in the long-path temp folder.
       - name: Checks
         if: ${{ !cancelled() }}
         shell: bash
-        run: bash scripts/check.sh --only ${{ inputs.scope == 'quick' && 'quick' || 'build' }}
+        run: |
+          export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
+          bash scripts/check.sh --only ${{ inputs.scope == 'quick' && 'quick' || 'build' }}
 
       # Only main saves the cache: a cache saved on another branch can be read only by that branch,
       # and it would push main's out of the 10 GB the repository may keep.
@@ -136,9 +168,10 @@ jobs:
           key: ${{ steps.key.outputs.value }}
 
   # For tests/e2e on a machine without a Rust toolchain: the gate build with window
-  # scripts (`--features shot`) and roundtrip-check. Not release files.
+  # scripts (`--features shot`) and roundtrip-check. Not release files. Also built on
+  # pushes to main to warm its cache without uploading the artifact.
   e2e-exes:
-    if: github.event_name == 'workflow_dispatch' && inputs.exes_run == '' && inputs.scope != 'quick'
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.exes_run == '' && inputs.scope != 'quick')
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -149,14 +182,42 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target x86_64-pc-windows-msvc
           rustup default "$RUST_TOOLCHAIN"
+          rustc -V
 
-      - name: Build
+      - id: key
+        shell: bash
+        env:
+          KEY: e2e-exes-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml', '.cargo/**', '.github/workflows/ci.yml', 'scripts/check.sh', 'scripts/ci-file-times.pl', 'crates/**', 'vendor/**', 'assets/**', '!crates/marklore-gate/src/**') }}
+        run: echo "value=$KEY" >> "$GITHUB_OUTPUT"
+
+      - id: cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/ci-inputs
+            target/gate
+            target/x86_64-pc-windows-msvc/gate
+          key: ${{ steps.key.outputs.value }}
+          restore-keys: |
+            e2e-exes-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}-
+            e2e-exes-${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Line up file times with the restored build
+        shell: bash
+        run: perl scripts/ci-file-times.pl align
+
+      - id: build
+        name: Build
         shell: bash
         run: |
           cargo build --locked --profile gate --target x86_64-pc-windows-msvc -p marklore-core --bin roundtrip-check
           cargo build --locked --profile gate --target x86_64-pc-windows-msvc -p marklore-gate --features shot
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: marklore-e2e-exes
           path: |
@@ -164,6 +225,23 @@ jobs:
             target/x86_64-pc-windows-msvc/gate/roundtrip-check.exe
           if-no-files-found: error
           retention-days: 7
+
+      - id: record
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main' }}
+        shell: bash
+        run: perl scripts/ci-file-times.pl record
+
+      - if: ${{ !cancelled() && steps.record.outcome == 'success' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/ci-inputs
+            target/gate
+            target/x86_64-pc-windows-msvc/gate
+          key: ${{ steps.key.outputs.value }}
 
   # The window suites of tests/e2e (tests/e2e/ci.sh) with those executables, on a clean
   # Windows machine with the fonts of the fonts-v1 release. Outputs and screenshots are
@@ -224,7 +302,9 @@ jobs:
 
       - name: Window suites
         shell: bash
-        run: bash tests/e2e/ci.sh
+        run: |
+          export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
+          bash tests/e2e/ci.sh
 
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

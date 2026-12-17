@@ -18,7 +18,11 @@ pub(super) const ROWS: &[RowDef] = &[
         group: "system-update",
         parent: None,
         name: "版本", // i18n-key
-        note: "从 GitHub 发布页下载新版本，校验后替换程序", // i18n-key
+        note: if cfg!(target_os = "macos") {
+            "有新版本时打开 GitHub 发布页，由你下载安装" // i18n-key
+        } else {
+            "从 GitHub 发布页下载新版本，校验后替换程序" // i18n-key
+        },
         synonyms: "后台与系统 background system", // i18n-ignore
         implemented: true,
     },
@@ -51,7 +55,7 @@ pub(super) const ROWS: &[RowDef] = &[
         name: "关闭窗口后留在托盘", // i18n-key
         note: "后台保留标签与草稿", // i18n-key
         synonyms: "后台与系统 background system tray", // i18n-ignore
-        implemented: true,
+        implemented: !cfg!(target_os = "macos"),
     },
     RowDef {
         key: "start-at-login",
@@ -61,7 +65,7 @@ pub(super) const ROWS: &[RowDef] = &[
         name: "开机启动到托盘", // i18n-key
         note: "登录 Windows 后在托盘启动 Marklore", // i18n-key
         synonyms: "后台与系统 background system startup login", // i18n-ignore
-        implemented: true,
+        implemented: !cfg!(target_os = "macos"),
     },
     RowDef {
         key: "startup-management",
@@ -71,7 +75,7 @@ pub(super) const ROWS: &[RowDef] = &[
         name: "Windows 启动管理", // i18n-key
         note: "在 Windows 设置中查看或启用开机启动项", // i18n-key
         synonyms: "",
-        implemented: true,
+        implemented: !cfg!(target_os = "macos"),
     },
     RowDef {
         key: "tray",
@@ -81,7 +85,7 @@ pub(super) const ROWS: &[RowDef] = &[
         name: "当前窗口", // i18n-key
         note: "隐藏到托盘可保留标签和草稿；完全退出会关闭程序", // i18n-key
         synonyms: "托盘 后台与系统 tray background system quit", // i18n-ignore
-        implemented: true,
+        implemented: !cfg!(target_os = "macos"),
     },
     // File Associations & Data
     RowDef {
@@ -92,7 +96,7 @@ pub(super) const ROWS: &[RowDef] = &[
         name: "Markdown 文件关联", // i18n-key
         note: "加入“打开方式”，不更改默认应用", // i18n-key
         synonyms: "",
-        implemented: true,
+        implemented: !cfg!(target_os = "macos"),
     },
     RowDef {
         key: "other-formats",
@@ -112,7 +116,7 @@ pub(super) const ROWS: &[RowDef] = &[
         name: "便携模式", // i18n-key
         note: "数据随程序放在旁边的 data 文件夹；切换后重启", // i18n-key
         synonyms: "",
-        implemented: true,
+        implemented: !cfg!(target_os = "macos"),
     },
     RowDef {
         key: "data-dir",

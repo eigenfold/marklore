@@ -4,13 +4,24 @@ name: macOS probe
 # build there. Started by hand (it takes about 20 minutes); nothing here is a release file.
 on:
   workflow_dispatch:
+    inputs:
+      what:
+        description: "What to run on macOS"
+        required: false
+        default: tests
+        type: choice
+        options:
+          - tests
+          - package
+          - package-gmalloc
+          - asan
 
 permissions:
   contents: read
 
 # A newer start on the same branch replaces one still running.
 concurrency:
-  group: macos-probe-${{ github.ref }}
+  group: macos-probe-${{ github.ref }}-${{ inputs.what || 'tests' }}
   cancel-in-progress: true
 
 env:
@@ -20,6 +31,7 @@ env:
 
 jobs:
   macos:
+    if: ${{ (inputs.what || 'tests') == 'tests' }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -68,4 +80,563 @@ jobs:
         with:
           name: macos-probe-logs
           path: "*.log"
+          retention-days: 7
+
+  package:
+    # package-gmalloc runs the same steps with Guard Malloc: every allocation gets its own
+    # pages and freed memory is unmapped, so the first touch of freed memory crashes at the
+    # code that did it (that code may be a system library ASan cannot see).
+    if: ${{ inputs.what == 'package' || inputs.what == 'package-gmalloc' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
+          rustup default "$RUST_TOOLCHAIN"
+          rustc -V
+          sw_vers
+
+      - name: Gate and core tests for macOS app integration
+        run: |
+          set -euo pipefail
+          # Without zed-font-kit in the build GPUI draws no text on macOS.
+          cargo tree --locked --target aarch64-apple-darwin -p marklore-gate -i zed-font-kit --depth 1 | tee tree.log
+          grep -q gpui-fast-apple tree.log
+          # Each filter must match at least one test (scripts/cargo-test-nonzero.sh), so a rename cannot empty this list.
+          bash scripts/cargo-test-nonzero.sh --each-filter i18n export_css font_catalog -- cargo test --locked -p marklore-core 2>&1 | tee package-core-tests.log
+          bash scripts/cargo-test-nonzero.sh --each-filter desktop parse_args keys:: menu_bar:: winchrome:: diagram:: settings_ui:: macos_default_fonts windows_settings_file_loads ui_font_candidates -- cargo test --locked --features shot -p marklore-gate 2>&1 | tee package-tests.log
+
+      - name: Build and package .app and .dmg
+        env:
+          # The Guard Malloc run keeps function names (debug info, which holds build paths, still goes)
+          # so the crash report names our frames too.
+          CARGO_PROFILE_DIST_STRIP: ${{ inputs.what == 'package-gmalloc' && 'debuginfo' || 'symbols' }}
+        run: |
+          set -euo pipefail
+          bash scripts/package-mac.sh --features shot 2>&1 | tee package-build.log
+
+      - name: Mount .dmg, copy Marklore.app, and verify signature and Info.plist
+        run: |
+          set -euo pipefail
+          DMG="$(ls target/dist-mac/Marklore-v*-macos-arm64.dmg | head -n 1)"
+          [[ -f "$DMG" ]]
+          VERIFY_ROOT="$RUNNER_TEMP/mac-verify"
+          MOUNT_DIR="$VERIFY_ROOT/mnt"
+          APPS_DIR="$VERIFY_ROOT/Applications"
+          rm -rf "$VERIFY_ROOT"
+          mkdir -p "$MOUNT_DIR" "$APPS_DIR"
+          cleanup() {
+            hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          hdiutil attach "$DMG" -readonly -nobrowse -mountpoint "$MOUNT_DIR"
+          [[ -d "$MOUNT_DIR/Marklore.app" ]]
+          [[ -L "$MOUNT_DIR/Applications" ]]
+          [[ -f "$MOUNT_DIR/LICENSE" ]]
+          [[ -f "$MOUNT_DIR/THIRD-PARTY-NOTICES.txt" ]]
+          ditto "$MOUNT_DIR/Marklore.app" "$APPS_DIR/Marklore.app"
+          hdiutil detach "$MOUNT_DIR"
+          trap - EXIT
+          codesign --verify --deep --strict --verbose=2 "$APPS_DIR/Marklore.app"
+          plutil -p "$APPS_DIR/Marklore.app/Contents/Info.plist"
+
+      - name: Scripted Light/Dark screenshots, menus, and quit smoke test
+        run: |
+          set -euo pipefail
+          VERIFY_ROOT="$RUNNER_TEMP/mac-verify"
+          APP="$VERIFY_ROOT/Applications/Marklore.app"
+          SHOT_HOME="$VERIFY_ROOT/shot-home"
+          SHOT_DATA="$VERIFY_ROOT/shot-data"
+          NOTE="$VERIFY_ROOT/sample.md"
+          SCRIPT="$VERIFY_ROOT/shot.txt"
+          LIGHT_PNG="$GITHUB_WORKSPACE/macos-light.png"
+          DARK_PNG="$GITHUB_WORKSPACE/macos-dark.png"
+          rm -rf "$SHOT_HOME" "$SHOT_DATA" "$LIGHT_PNG" "$DARK_PNG"
+          mkdir -p "$SHOT_HOME" "$SHOT_DATA"
+          python3 - "$NOTE" "$SCRIPT" "$LIGHT_PNG" "$DARK_PNG" <<'PY'
+          import sys, textwrap
+          note_path, script_path, light_png, dark_png = sys.argv[1:5]
+          with open(note_path, "w", encoding="utf-8") as f:
+              f.write(textwrap.dedent("""\
+                  # Marklore 苹果桌面版 Smoke Test
+
+                  这是一段用于验证中文排版、`PingFang SC` 与 `Menlo` 字体的测试正文。
+
+                  ```rust
+                  fn main() {
+                      println!("Marklore on macOS");
+                  }
+                  ```
+
+                  | 项目 | 状态 | 说明 |
+                  |---|---|---|
+                  | 标题栏 | OK | Traffic lights + transparent bar |
+                  | 主题 | OK | Light and Dark themes |
+              """))
+          with open(script_path, "w", encoding="utf-8") as f:
+              f.write(f"frames 5\napp-menus\nshot {light_png}\nsettings-set color-theme dark\nframes 5\nshot {dark_png}\ntray-quit\nwait 15000\n")
+          PY
+          ls -l /usr/lib/libgmalloc.dylib || true
+          [[ "${{ inputs.what }}" != package-gmalloc ]] || sudo DevToolsSecurity -enable || true
+          GMALLOC="${{ inputs.what == 'package-gmalloc' && '1' || '' }}" \
+          HOME="$SHOT_HOME" MARKLORE_DATA_DIR="$SHOT_DATA" python3 - "$APP/Contents/MacOS/marklore-gate" "$NOTE" "$SCRIPT" "$SHOT_DATA/marklore-gate.log" <<'PY'
+          import os, signal, subprocess, sys, time
+          exe, note, script, app_log_path = sys.argv[1:5]
+          env = dict(os.environ)
+          gmalloc = bool(env.pop("GMALLOC", ""))
+          cmd = [exe, note, "--script", script]
+          if gmalloc:
+              # Under lldb, so the first touch of freed/out-of-bounds memory stops with stack,
+              # registers, disassembly, and the faulting buffers in shot-run.log.
+              # The environment goes to the app only; lldb itself runs without Guard Malloc.
+              cmd = ["lldb", "--batch",
+                     "-o", "process launch -E DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib",
+                     "-k", "thread backtrace all",
+                     "-k", "register read --all",
+                     "-k", "disassemble --frame",
+                     "-k", "memory read -f x -s 8 -c 6 -- $x8",
+                     "-k", "memory read -f x -s 8 -c 2 -- $x8-16",
+                     "-k", "memory read -f x -s 4 -c 18 -- $x20",
+                     "-k", "memory read -f x -s 8 -c 16 -- $sp",
+                     "-k", "frame select 1",
+                     "-k", "disassemble -s $pc-64 -c 24",
+                     "-k", "quit 11",
+                     "--"] + cmd
+          proc = subprocess.Popen(
+              cmd,
+              env=env,
+              stdin=subprocess.DEVNULL,
+              stdout=open("shot-run.log", "wb"),
+              stderr=subprocess.STDOUT,
+          )
+
+          def read_app_log():
+              if not os.path.exists(app_log_path):
+                  return ""
+              return open(app_log_path, "r", encoding="utf-8", errors="replace").read()
+
+          # Script steps report to the app log, so the quit is timed from there.
+          quit_at = None
+          limit = 900 if gmalloc else 180
+          deadline = time.monotonic() + limit
+          try:
+              while proc.poll() is None:
+                  if quit_at is None and "tray-quit → quit requested" in read_app_log():
+                      quit_at = time.monotonic()
+                  if time.monotonic() > deadline:
+                      raise SystemExit(f"scripted run still going after {limit}s:\n{read_app_log()}")
+                  time.sleep(0.05)
+              ended_at = time.monotonic()
+              rc = proc.returncode
+          finally:
+              if proc.poll() is None:
+                  try:
+                      os.kill(proc.pid, signal.SIGKILL)
+                  except OSError:
+                      pass
+                  proc.wait()
+              app_log = read_app_log()
+              open("shot-app.log", "w", encoding="utf-8").write(app_log)
+          print(app_log)
+          if rc != 0:
+              raise SystemExit(f"scripted run exited with {rc}")
+          if "no text will be rendered" in app_log:
+              raise SystemExit("GPUI was built without font-kit: the app draws no text")
+          if "menus=6 " not in app_log:
+              raise SystemExit("expected 6 top-level menus in the app log")
+          if "tray-quit → quit requested" not in app_log:
+              raise SystemExit("missing tray-quit confirmation in the app log")
+          if "\nwait 15000" in app_log:
+              raise SystemExit("tray-quit did not exit app before wait 15000 completed")
+          elapsed = ended_at - (quit_at or ended_at)
+          print(f"scripted tray-quit exited cleanly in {elapsed:.2f}s")
+          if elapsed > 10.0:
+              raise SystemExit(f"tray-quit took {elapsed:.2f}s (> 10s)")
+          PY
+          [[ -s "$LIGHT_PNG" && -s "$DARK_PNG" ]]
+          python3 - "$LIGHT_PNG" "$DARK_PNG" <<'PY'
+          import hashlib, struct, sys, zlib
+
+          def inspect_png(path):
+              data = open(path, "rb").read()
+              if data[:8] != b"\x89PNG\r\n\x1a\n":
+                  raise SystemExit(f"{path}: not a PNG")
+              pos = 8
+              ihdr = None
+              idat = bytearray()
+              while pos + 8 <= len(data):
+                  length, ctype = struct.unpack(">I4s", data[pos:pos + 8])
+                  chunk = data[pos + 8:pos + 8 + length]
+                  pos += 12 + length
+                  if ctype == b"IHDR":
+                      ihdr = struct.unpack(">IIBBBBB", chunk)
+                  elif ctype == b"IDAT":
+                      idat.extend(chunk)
+                  elif ctype == b"IEND":
+                      break
+              w, h, depth, color, comp, filt, interlace = ihdr
+              if w == 0 or h == 0 or depth != 8 or comp != 0 or filt != 0 or interlace != 0 or color not in (2, 6):
+                  raise SystemExit(f"{path}: unsupported PNG header: {ihdr}")
+              bpp = 3 if color == 2 else 4
+              stride = w * bpp
+              raw = zlib.decompress(bytes(idat))
+              if len(raw) != h * (1 + stride):
+                  raise SystemExit(f"{path}: unexpected raw size {len(raw)} for {w}x{h} bpp={bpp}")
+              prev = bytearray(stride)
+              colors = set()
+              decoded = bytearray()
+              for y in range(h):
+                  row_off = y * (1 + stride)
+                  ft = raw[row_off]
+                  row = bytearray(raw[row_off + 1:row_off + 1 + stride])
+                  if ft == 1:
+                      for i in range(bpp, stride):
+                          row[i] = (row[i] + row[i - bpp]) & 0xFF
+                  elif ft == 2:
+                      for i in range(stride):
+                          row[i] = (row[i] + prev[i]) & 0xFF
+                  elif ft == 3:
+                      for i in range(stride):
+                          a = row[i - bpp] if i >= bpp else 0
+                          row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+                  elif ft == 4:
+                      for i in range(stride):
+                          a = row[i - bpp] if i >= bpp else 0
+                          b = prev[i]
+                          c = prev[i - bpp] if i >= bpp else 0
+                          p = a + b - c
+                          pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                          pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                          row[i] = (row[i] + pr) & 0xFF
+                  elif ft != 0:
+                      raise SystemExit(f"{path}: unknown PNG filter {ft}")
+                  decoded.extend(row)
+                  if len(colors) <= 1:
+                      for x in range(0, stride, bpp):
+                          colors.add((row[x], row[x + 1], row[x + 2]))
+                  prev = row
+              if len(colors) <= 1:
+                  raise SystemExit(f"{path}: PNG {w}x{h} is a single flat color: {colors}")
+              digest = hashlib.sha256(bytes(decoded)).hexdigest()
+              print(f"{path}: {w}x{h} non-flat sha256={digest[:16]}")
+              return digest
+
+          light_hash = inspect_png(sys.argv[1])
+          dark_hash = inspect_png(sys.argv[2])
+          if light_hash == dark_hash:
+              raise SystemExit("Light and Dark screenshots have identical pixels")
+          PY
+          codesign --verify --deep --strict "$APP"
+
+      - name: Normal start verifies menus, Finder open -a, and clean quit
+        run: |
+          set -euo pipefail
+          VERIFY_ROOT="$RUNNER_TEMP/mac-verify"
+          APP="$VERIFY_ROOT/Applications/Marklore.app"
+          RUN_HOME="$VERIFY_ROOT/run-home"
+          DATA_DIR="$RUN_HOME/Library/Application Support/Marklore"
+          LOG_FILE="$DATA_DIR/marklore-gate.log"
+          FINDER_NOTE="$VERIFY_ROOT/finder-note.md"
+          rm -rf "$RUN_HOME"
+          mkdir -p "$RUN_HOME"
+          printf '# Finder Open Smoke\n\nOpened through Finder on macOS.\n' > "$FINDER_NOTE"
+          unset MARKLORE_DATA_DIR FOLIO_DATA_DIR
+          APP_PID=""
+          stop_app() {
+            if [[ -n "$APP_PID" ]] && kill -0 "$APP_PID" 2>/dev/null; then
+              kill -TERM "$APP_PID" 2>/dev/null || true
+              for _ in $(seq 1 20); do
+                kill -0 "$APP_PID" 2>/dev/null || break
+                sleep 0.25
+              done
+              if kill -0 "$APP_PID" 2>/dev/null; then
+                kill -KILL "$APP_PID" 2>/dev/null || true
+              fi
+              wait "$APP_PID" 2>/dev/null || true
+            fi
+            pkill -f "$VERIFY_ROOT/Applications/Marklore.app" >/dev/null 2>&1 || true
+            APP_PID=""
+          }
+          trap stop_app EXIT
+          HOME="$RUN_HOME" "$APP/Contents/MacOS/marklore-gate" </dev/null >normal-run.log 2>&1 &
+          APP_PID=$!
+          ready=0
+          for _ in $(seq 1 120); do
+            if [[ -s "$LOG_FILE" ]] && grep -q 'data_dir:' "$LOG_FILE" 2>/dev/null && grep -q 'app-menu: 6 top-level menus' "$LOG_FILE" 2>/dev/null; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              break
+            fi
+            sleep 0.5
+          done
+          if [[ "$ready" != "1" ]]; then
+            cat normal-run.log || true
+            [[ -s "$LOG_FILE" ]] && cat "$LOG_FILE" || true
+            echo "Application Support/Marklore log or app-menu entry did not appear within 60s" >&2
+            exit 1
+          fi
+
+          HOME="$RUN_HOME" open -a "$APP" "$FINDER_NOTE"
+          opened=0
+          for _ in $(seq 1 30); do
+            if grep -q 'finder-note.md' "$LOG_FILE" 2>/dev/null; then
+              opened=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [[ "$opened" != "1" ]]; then
+            cat normal-run.log || true
+            cat "$LOG_FILE" || true
+            echo "open -a did not deliver finder-note.md to running instance log within 15s" >&2
+            exit 1
+          fi
+
+          HOME="$RUN_HOME" "$APP/Contents/MacOS/marklore-gate" --quit
+          exited=0
+          for _ in $(seq 1 40); do
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              exited=1
+              break
+            fi
+            sleep 0.25
+          done
+          if [[ "$exited" != "1" ]]; then
+            cat normal-run.log || true
+            cat "$LOG_FILE" || true
+            echo "--quit did not terminate live Marklore.app within 10s" >&2
+            exit 1
+          fi
+          wait "$APP_PID"
+          APP_PID=""
+          pkill -f "$VERIFY_ROOT/Applications/Marklore.app" >/dev/null 2>&1 && { echo "stray Marklore process remained after quit" >&2; exit 1; } || true
+          trap - EXIT
+          echo "== normal-run.log =="
+          cat normal-run.log || true
+          [[ -d "$DATA_DIR" ]]
+          [[ -f "$DATA_DIR/marklore.data" ]]
+          [[ -s "$LOG_FILE" ]]
+          echo "== marklore-gate.log =="
+          cat "$LOG_FILE"
+          cp "$LOG_FILE" normal-app.log
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Collect crash reports
+        if: ${{ always() }}
+        run: |
+          # ReportCrash writes the report a few seconds after the process ends.
+          sleep 15
+          found=0
+          for f in "$HOME"/Library/Logs/DiagnosticReports/marklore* "${RUNNER_TEMP}"/mac-verify/shot-home/Library/Logs/DiagnosticReports/marklore* /Library/Logs/DiagnosticReports/marklore*; do
+            [[ -e "$f" ]] || continue
+            found=1
+            cp "$f" "crash-$(basename "$f").log"
+            echo "== $f =="
+            head -c 20000 "$f"
+            echo
+          done
+          [[ "$found" == 1 ]] || echo "no crash report"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: macos-package
+          path: |
+            target/dist-mac/*.dmg
+            target/dist-mac/*.dmg.sha256
+            macos-light.png
+            macos-dark.png
+            *.log
+          retention-days: 7
+
+  asan:
+    if: ${{ inputs.what == 'asan' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      RUST_NIGHTLY: "nightly-2026-11-12"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Rust nightly toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal --target aarch64-apple-darwin
+          rustup default "$RUST_NIGHTLY"
+          rustc -V
+          sw_vers
+
+      - name: Build marklore-gate with AddressSanitizer
+        run: |
+          set -euo pipefail
+          # Global redzones pad the startup-initializer table, which the linker
+          # refuses ("initializer pointer has no target"); heap checks stay on.
+          rc=0
+          CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+          CARGO_PROFILE_RELEASE_STRIP=none \
+          RUSTFLAGS="-Zsanitizer=address -Cllvm-args=-asan-globals=0" \
+            cargo build --locked --release --target aarch64-apple-darwin -p marklore-gate --features shot \
+            > "$RUNNER_TEMP/asan-build.log" 2>&1 || rc=$?
+          tail -n 200 "$RUNNER_TEMP/asan-build.log" | tee asan-build-tail.log
+          if [[ "$rc" -ne 0 ]]; then
+            exit "$rc"
+          fi
+          [[ -x target/aarch64-apple-darwin/release/marklore-gate ]]
+
+      - name: Scripted run under AddressSanitizer
+        run: |
+          set -euo pipefail
+          VERIFY_ROOT="$RUNNER_TEMP/mac-verify"
+          BIN="target/aarch64-apple-darwin/release/marklore-gate"
+          SHOT_HOME="$VERIFY_ROOT/shot-home"
+          SHOT_DATA="$VERIFY_ROOT/shot-data"
+          NOTE="$VERIFY_ROOT/sample.md"
+          SCRIPT="$VERIFY_ROOT/shot.txt"
+          LIGHT_PNG="$GITHUB_WORKSPACE/macos-light.png"
+          DARK_PNG="$GITHUB_WORKSPACE/macos-dark.png"
+          rm -rf "$SHOT_HOME" "$SHOT_DATA" "$LIGHT_PNG" "$DARK_PNG"
+          mkdir -p "$SHOT_HOME" "$SHOT_DATA"
+          python3 - "$NOTE" "$SCRIPT" "$LIGHT_PNG" "$DARK_PNG" <<'PY'
+          import sys, textwrap
+          note_path, script_path, light_png, dark_png = sys.argv[1:5]
+          with open(note_path, "w", encoding="utf-8") as f:
+              f.write(textwrap.dedent("""\
+                  # Marklore 苹果桌面版 Smoke Test
+
+                  这是一段用于验证中文排版、`PingFang SC` 与 `Menlo` 字体的测试正文。
+
+                  ```rust
+                  fn main() {
+                      println!("Marklore on macOS");
+                  }
+                  ```
+
+                  | 项目 | 状态 | 说明 |
+                  |---|---|---|
+                  | 标题栏 | OK | Traffic lights + transparent bar |
+                  | 主题 | OK | Light and Dark themes |
+              """))
+          with open(script_path, "w", encoding="utf-8") as f:
+              f.write(f"frames 5\napp-menus\nshot {light_png}\nsettings-set color-theme dark\nframes 5\nshot {dark_png}\ntray-quit\nwait 15000\n")
+          PY
+          HOME="$SHOT_HOME" \
+          MARKLORE_DATA_DIR="$SHOT_DATA" \
+          ASAN_OPTIONS="detect_leaks=0:abort_on_error=0:halt_on_error=1:detect_container_overflow=0:symbolize=1" \
+          RUST_BACKTRACE=1 \
+          python3 - "$BIN" "$NOTE" "$SCRIPT" "$SHOT_DATA/marklore-gate.log" <<'PY'
+          import os, signal, subprocess, sys, time
+          exe, note, script, app_log_path = sys.argv[1:5]
+          err_f = open("asan-stderr.log", "wb")
+          proc = subprocess.Popen(
+              [exe, note, "--script", script],
+              stdin=subprocess.DEVNULL,
+              stdout=subprocess.DEVNULL,
+              stderr=err_f,
+          )
+
+          def read_app_log():
+              if not os.path.exists(app_log_path):
+                  return ""
+              return open(app_log_path, "r", encoding="utf-8", errors="replace").read()
+
+          quit_at = None
+          timed_out = False
+          deadline = time.monotonic() + 180
+          try:
+              while proc.poll() is None:
+                  if quit_at is None and "tray-quit → quit requested" in read_app_log():
+                      quit_at = time.monotonic()
+                  if time.monotonic() > deadline:
+                      timed_out = True
+                      break
+                  time.sleep(0.05)
+              ended_at = time.monotonic()
+              rc = proc.returncode
+          finally:
+              if proc.poll() is None:
+                  try:
+                      os.kill(proc.pid, signal.SIGKILL)
+                  except OSError:
+                      pass
+                  proc.wait()
+              err_f.close()
+              app_log = read_app_log()
+              open("shot-app.log", "w", encoding="utf-8").write(app_log)
+          print(app_log)
+          asan_err = open("asan-stderr.log", "r", encoding="utf-8", errors="replace").read()
+          if timed_out:
+              raise SystemExit("scripted ASan run timed out after 180s")
+          if any(tok in asan_err for tok in ("AddressSanitizer", "Sanitizer:", "==ERROR:", "==WARNING:")):
+              raise SystemExit(f"AddressSanitizer reported an issue (rc={rc})")
+          if "PANIC at " in app_log or "panicked at" in asan_err or "fatal runtime error" in asan_err:
+              raise SystemExit(f"app panicked during scripted run (rc={rc})")
+          if rc != 0:
+              raise SystemExit(f"scripted run exited with {rc}")
+          if "start " not in app_log or "data_dir:" not in app_log:
+              raise SystemExit("missing app startup header in the app log")
+          if "no text will be rendered" in app_log:
+              raise SystemExit("GPUI was built without font-kit: the app draws no text")
+          if "menus=6 " not in app_log:
+              raise SystemExit("expected 6 top-level menus in the app log")
+          if "tray-quit → quit requested" not in app_log:
+              raise SystemExit("missing tray-quit confirmation in the app log")
+          if "\nwait 15000" in app_log:
+              raise SystemExit("tray-quit did not exit app before wait 15000 completed")
+          elapsed = ended_at - (quit_at or ended_at)
+          print(f"scripted tray-quit exited cleanly in {elapsed:.2f}s")
+          if elapsed > 10.0:
+              raise SystemExit(f"tray-quit took {elapsed:.2f}s (> 10s)")
+          PY
+          [[ -s "$LIGHT_PNG" && -s "$DARK_PNG" ]]
+
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f asan-stderr.log && ! -f shot-app.log ]]; then
+            echo "No ASan run logs found (build did not reach the scripted run)."
+            exit 0
+          fi
+          if [[ -f asan-stderr.log ]] && grep -q '==ERROR: AddressSanitizer' asan-stderr.log; then
+            echo "== First AddressSanitizer report =="
+            awk '
+              !in_rep && index($0, "==ERROR: AddressSanitizer") {
+                in_rep = 1
+                print
+                next
+              }
+              in_rep {
+                if (index($0, "==ERROR: AddressSanitizer")) exit
+                if ($0 ~ /^Shadow bytes around the buggy address:/ || $0 ~ /^Shadow byte legend/ || $0 ~ /^==[0-9]+==ABORTING/) exit
+                print
+                if ($0 ~ /^SUMMARY: AddressSanitizer:/) exit
+              }
+            ' asan-stderr.log
+          elif { [[ -f shot-app.log ]] && grep -q '^PANIC at ' shot-app.log; } || \
+               { [[ -f asan-stderr.log ]] && grep -qE 'panicked at|fatal runtime error|Sanitizer' asan-stderr.log; }; then
+            echo "== Panic / runtime error lines =="
+            if [[ -f shot-app.log ]] && grep -q '^PANIC at ' shot-app.log; then
+              awk '/^PANIC at / { p = 1 } p && ++n <= 120 { print }' shot-app.log
+            fi
+            if [[ -f asan-stderr.log ]]; then
+              awk '/panicked at|fatal runtime error|Sanitizer/ { p = 1; n = 60 } p && n > 0 { print; n-- }' asan-stderr.log
+            fi
+          else
+            echo "AddressSanitizer and app logs: no ASan report or panic found."
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: macos-asan
+          path: |
+            asan-stderr.log
+            shot-app.log
+            asan-build-tail.log
           retention-days: 7

@@ -40,7 +40,7 @@ pub(super) fn plan_index_btn_key(
 ) -> IndexBtnKeyAction {
     let m = stroke.modifiers;
     let key = stroke.key.as_str();
-    if m.control && !m.shift && !m.alt && !m.platform && key == "enter" {
+    if crate::keys::primary_modifier(&m) && !m.shift && !m.alt && key == "enter" {
         return if has_btn { IndexBtnKeyAction::Open } else { IndexBtnKeyAction::Pass };
     }
     if !m.control && !m.alt && !m.platform && key == "tab" {

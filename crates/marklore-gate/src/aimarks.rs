@@ -90,7 +90,7 @@ actions!(
 );
 
 pub(crate) fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-alt-m", CreateMark, None),
         KeyBinding::new("escape", DismissMarks, Some("AiMarks")),
         KeyBinding::new("escape", DismissMarks, Some("AiMarksPanel")),

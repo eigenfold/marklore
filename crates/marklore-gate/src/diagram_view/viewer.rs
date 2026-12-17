@@ -75,7 +75,7 @@ pub fn bind_keys(cx: &mut App) {
     ] {
         keys.push(KeyBinding::new(k, ViewerIgnore, c));
     }
-    cx.bind_keys(keys);
+    crate::keys::bind_keys(cx, keys);
 }
 
 /// Fitting never enlarges past this.
@@ -819,7 +819,7 @@ impl gpui::Render for ViewerView {
                 cx.stop_propagation();
                 let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
                 if dy != 0.0 {
-                    let step = if ev.modifiers.control { 0.01 } else { 0.0015 };
+                    let step = if crate::keys::primary_or_ctrl(&ev.modifiers) { 0.01 } else { 0.0015 };
                     let animate = crate::motion::enabled(cx);
                     if v.state.borrow_mut().zoom_by((dy * step).exp(), Some(ev.position), window, animate) {
                         cx.notify();

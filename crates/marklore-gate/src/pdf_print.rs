@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use marklore_core::export::ExportError;
 use marklore_core::i18n::t;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, unix, test))]
 use {
     marklore_core::export::{MAX_EXPORT_BYTES, check_export_size},
     std::ffi::OsString,
@@ -18,25 +18,69 @@ use {
 #[path = "pdf_print_windows.rs"]
 mod windows;
 
-pub(crate) fn find_chromium() -> Option<PathBuf> {
-    #[cfg(windows)]
-    for rel in [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe"] {
-        for root in ["ProgramFiles(x86)", "ProgramW6432", "ProgramFiles", "LOCALAPPDATA"] {
-            if let Some(root) = std::env::var_os(root) {
-                let path = PathBuf::from(root).join(rel);
-                if path.is_absolute() && path.is_file() {
-                    return Some(path);
-                }
+#[cfg(unix)]
+#[path = "pdf_print_unix.rs"]
+mod unix;
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn find_chromium_in(roots: &[PathBuf]) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CANDIDATES: &[&str] = &[
+        "Google Chrome.app/Contents/MacOS/Google Chrome",
+        "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "Chromium.app/Contents/MacOS/Chromium",
+    ];
+    for rel in CANDIDATES {
+        for root in roots {
+            let path = root.join(rel);
+            if path.is_absolute()
+                && path.is_file()
+                && fs::metadata(&path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+            {
+                return Some(path);
             }
         }
     }
     None
 }
 
-#[cfg(any(windows, test))]
+pub(crate) fn find_chromium() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        for rel in [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe"] {
+            for root in ["ProgramFiles(x86)", "ProgramW6432", "ProgramFiles", "LOCALAPPDATA"] {
+                if let Some(root) = std::env::var_os(root) {
+                    let path = PathBuf::from(root).join(rel);
+                    if path.is_absolute() && path.is_file() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut roots = vec![PathBuf::from("/Applications")];
+        if let Some(home) = std::env::var_os("HOME") {
+            let home_apps = PathBuf::from(home).join("Applications");
+            if home_apps.is_absolute() {
+                roots.push(home_apps);
+            }
+        }
+        find_chromium_in(&roots)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        None
+    }
+}
+
+#[cfg(any(windows, unix, test))]
 struct PrintDir(PathBuf);
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, unix, test))]
 impl PrintDir {
     fn new() -> io::Result<Self> {
         let path = std::env::temp_dir().join(format!(
@@ -55,7 +99,7 @@ impl PrintDir {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, unix, test))]
 impl Drop for PrintDir {
     fn drop(&mut self) {
         if let Err(err) = fs::remove_dir_all(&self.0) {
@@ -64,7 +108,7 @@ impl Drop for PrintDir {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, unix, test))]
 fn print_args(profile: &Path, input: &Path, output: &Path) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "--headless=new",
@@ -98,7 +142,7 @@ fn print_args(profile: &Path, input: &Path, output: &Path) -> Vec<OsString> {
     args
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, unix, test))]
 fn read_pdf(path: &Path) -> Result<Vec<u8>, ExportError> {
     let file = File::open(path).map_err(print_error)?;
     let size = file.metadata().map_err(print_error)?.len();
@@ -114,7 +158,7 @@ fn read_pdf(path: &Path) -> Result<Vec<u8>, ExportError> {
     Ok(bytes)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, unix, test))]
 fn print_error(err: io::Error) -> ExportError {
     ExportError::new(err.to_string())
 }
@@ -135,24 +179,22 @@ pub(super) fn print_with_options(
     timeout_ms: u32,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, ExportError> {
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     {
         let dir = PrintDir::new().map_err(print_error)?;
         let input = dir.0.join("document.html");
         let output = dir.0.join("document.pdf");
         fs::write(&input, html).map_err(print_error)?;
+        let args = print_args(&dir.0.join("profile"), &input, &output);
         // Chromium handles document load and printing. The export document's
         // policy permits only embedded images and local or embedded fonts.
-        windows::run_with_timeout(
-            chromium,
-            &dir.0,
-            &print_args(&dir.0.join("profile"), &input, &output),
-            timeout_ms,
-            cancel,
-        )?;
+        #[cfg(windows)]
+        windows::run_with_timeout(chromium, &dir.0, &args, timeout_ms, cancel)?;
+        #[cfg(unix)]
+        unix::run_with_timeout(chromium, &dir.0, &args, timeout_ms, cancel)?;
         read_pdf(&output)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = (chromium, html, timeout_ms, cancel);
         Err(ExportError::new(t("找不到可用的 PDF 导出浏览器")))
@@ -235,5 +277,131 @@ mod tests {
         ExportDestination::capture(&output, &[]).unwrap().write(b"pdf").unwrap();
         assert_eq!(fs::read(&output).unwrap(), b"pdf");
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_browser_search_prefers_chrome_edge_chromium_and_requires_exec() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = PrintDir::new().unwrap();
+        let sys_apps = dir.0.join("Applications");
+        let user_apps = dir.0.join("UserApplications");
+        let chrome = sys_apps.join("Google Chrome.app/Contents/MacOS/Google Chrome");
+        let edge = user_apps.join("Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
+        let chromium = sys_apps.join("Chromium.app/Contents/MacOS/Chromium");
+
+        for bin in [&chrome, &edge, &chromium] {
+            fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            fs::write(bin, b"#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let roots = vec![sys_apps.clone(), user_apps.clone()];
+        assert_eq!(find_chromium_in(&roots), None);
+
+        fs::set_permissions(&chromium, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_chromium_in(&roots), Some(chromium));
+
+        fs::set_permissions(&edge, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_chromium_in(&roots), Some(edge));
+
+        fs::set_permissions(&chrome, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_chromium_in(&roots), Some(chrome));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_print_runs_private_profile_with_sandbox_and_reads_pdf() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = PrintDir::new().unwrap();
+        let args_log = dir.0.join("args.txt");
+        let browser = dir.0.join("fake-browser");
+        fs::write(
+            &browser,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+for a in "$@"; do
+  case "$a" in
+    --print-to-pdf=*)
+      out="${{a#--print-to-pdf=}}"
+      printf '%s\n%s\n' '%PDF-1.4' '%%EOF' > "$out"
+      ;;
+  esac
+done
+"#,
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&browser, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bytes = print_with_options(&browser, "<html><body>ok</body></html>", 5_000, None).unwrap();
+        assert!(bytes.starts_with(b"%PDF-"));
+        let recorded: Vec<String> = fs::read_to_string(&args_log).unwrap().lines().map(str::to_string).collect();
+        assert!(!recorded.iter().any(|a| a == "--no-sandbox"));
+        assert!(recorded.iter().any(|a| a.starts_with("--user-data-dir=")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_print_timeout_and_cancel_kill_whole_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        fn alive(pid: i32) -> bool {
+            const EPERM: i32 = 1;
+            unsafe { kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(EPERM) }
+        }
+        fn wait_dead(pid: i32) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if !alive(pid) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            !alive(pid)
+        }
+
+        let dir = PrintDir::new().unwrap();
+        let child_pid_file = dir.0.join("grandchild.pid");
+        let browser = dir.0.join("hang-browser");
+        fs::write(
+            &browser,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nwait\n",
+                child_pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&browser, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = unix::run_with_exact_timeout(&browser, &dir.0, &[], 400, None).unwrap_err();
+        assert!(!err.is_cancelled());
+        let gpid: i32 = fs::read_to_string(&child_pid_file).unwrap().trim().parse().unwrap();
+        assert!(wait_dead(gpid), "grandchild {gpid} survived timeout");
+
+        let _ = fs::remove_file(&child_pid_file);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel2 = cancel.clone();
+        let pid_path = child_pid_file.clone();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline && !pid_path.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancel2.store(true, Ordering::Release);
+        });
+        let cerr = unix::run_with_exact_timeout(&browser, &dir.0, &[], 5_000, Some(&cancel)).unwrap_err();
+        assert!(cerr.is_cancelled());
+        let gpid2: i32 = fs::read_to_string(&child_pid_file).unwrap().trim().parse().unwrap();
+        assert!(wait_dead(gpid2), "grandchild {gpid2} survived cancel");
     }
 }

@@ -73,7 +73,7 @@ actions!(
 pub fn bind_keys(cx: &mut App) {
     crate::extsync::bind_keys(cx);
     let mc = Some("TabContextMenu");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("up", TabMenuUp, mc),
         KeyBinding::new("down", TabMenuDown, mc),
         KeyBinding::new("left", TabMenuLeft, mc),
@@ -85,7 +85,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", TabMenuClose, mc),
     ]);
     let tc = Some("TabItem");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-shift-left", MoveTabLeft, tc),
         KeyBinding::new("ctrl-shift-right", MoveTabRight, tc),
         KeyBinding::new("enter", TabActivate, tc),
@@ -99,7 +99,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", TopbarEscape, tc),
     ]);
     let gc = Some("TabGroupChip");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("ctrl-shift-left", MoveGroupLeft, gc),
         KeyBinding::new("ctrl-shift-right", MoveGroupRight, gc),
         KeyBinding::new("enter", ToggleGroupChip, gc),
@@ -109,7 +109,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", TopbarEscape, gc),
     ]);
     let tb = Some("TopbarButton");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("enter", TopbarActivate, tb),
         KeyBinding::new("space", TopbarActivate, tb),
         KeyBinding::new("tab", TabStripNext, tb),
@@ -118,7 +118,7 @@ pub fn bind_keys(cx: &mut App) {
     ]);
     let gd = Some("GroupDialog");
     let gdi = Some("GroupDialog > TreeInput");
-    cx.bind_keys([
+    crate::keys::bind_keys(cx, [
         KeyBinding::new("shift-tab", GroupDialogShiftTab, gdi),
         KeyBinding::new("tab", GroupDialogTab, gd),
         KeyBinding::new("shift-tab", GroupDialogShiftTab, gd),
@@ -205,7 +205,11 @@ pub fn build_tab_menu_entries_for(
     let mut entries = vec![
         TabMenuEntry::Item {
             id: "tab-ctx-reveal".into(),
-            label: t("在文件夹中显示").into(),
+            label: if cfg!(target_os = "macos") {
+                t("在访达中显示").into()
+            } else {
+                t("在文件夹中显示").into()
+            },
             dot_color: None,
             action: TabMenuAction::RevealInExplorer,
             disabled: !can_reveal,

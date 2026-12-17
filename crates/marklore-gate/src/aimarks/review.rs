@@ -1617,7 +1617,7 @@ impl Proposals {
                     .focus_visible(|s| s.border_color(p.accent))
                     .when(!self.busy, |d| {
                         d.on_key_down(key_shell(&weak, move |s, ev, w, cx| {
-                            if !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.alt
+                            if !ev.keystroke.modifiers.control && !ev.keystroke.modifiers.platform && !ev.keystroke.modifiers.alt
                                 && matches!(ev.keystroke.key.as_str(), "enter" | "space")
                             {
                                 cx.stop_propagation();
