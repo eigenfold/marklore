@@ -111,8 +111,9 @@ jobs:
 
       - name: Build and package .app and .dmg
         env:
-          # The Guard Malloc run keeps symbols so the crash report names our frames too.
-          CARGO_PROFILE_DIST_STRIP: ${{ inputs.what == 'package-gmalloc' && 'none' || 'symbols' }}
+          # The Guard Malloc run keeps function names (debug info, which holds build paths, still goes)
+          # so the crash report names our frames too.
+          CARGO_PROFILE_DIST_STRIP: ${{ inputs.what == 'package-gmalloc' && 'debuginfo' || 'symbols' }}
         run: |
           set -euo pipefail
           bash scripts/package-mac.sh --features shot 2>&1 | tee package-build.log
