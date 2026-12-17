@@ -3441,7 +3441,7 @@ mod tests {
                 "| New |\n| --- |\n\nNote",
                 2,
                 "Note".len(),
-                "se\n\n| New |\n| --- |\n\nNote e [](agenda.md) here\n\nKeep _untouched_.\n",
+                "se\n\n| New |\n| --- |\n\nNotee [](agenda.md) here\n\nKeep _untouched_.\n",
             ),
             (
                 0,
