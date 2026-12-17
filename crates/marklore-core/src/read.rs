@@ -547,8 +547,21 @@ fn mask_math_pipes(src: &str) -> Option<(String, char)> {
 }
 
 fn push_span(src: &str, spans: &mut Vec<Span>, range: Range<usize>, raw: Option<RawKind>) {
-    let from = range.start;
-    let to = trim_breaks(src, from, range.end.min(src.len()));
+    let from = range.start.min(src.len());
+    let mut end = range.end.min(src.len());
+    // When a container (such as a list item holding an unclosed fence) ends
+    // because the next line has too little indent, pulldown-cmark's range.end
+    // includes the leading spaces/tabs scanned on that next line before the
+    // following block starts. Exclude that partial line so it stays in the
+    // gap between the two spans instead of leaving an empty gap.
+    if end > from && end < src.len() && !matches!(src.as_bytes()[end], b'\n' | b'\r') {
+        if let Some(rel_nl) = src[from..end].rfind('\n') {
+            if src[from + rel_nl + 1..end].bytes().all(|b| b == b' ' || b == b'\t') {
+                end = from + rel_nl;
+            }
+        }
+    }
+    let to = trim_breaks(src, from, end);
     if let Some(last) = spans.last() {
         if from < last.to {
             return;
@@ -2081,6 +2094,22 @@ mod tests {
         for text in [lazy_break.to_string(), lazy_break.replace('\n', "\r\n")] {
             let doc = crate::Document::open(&text);
             assert_eq!(doc.save(), text);
+        }
+    }
+
+    #[test]
+    fn under_indented_block_after_list_fence_round_trips() {
+        for src in [
+            "- item\n\n  ```rust\n  let a = 1;\n  \n short\n  ```\n",
+            "123. item\n\n     ```rust\n     let a = 1;\n    code\n",
+            "123. item\n\n     ```rust\n     let a = 1;\n\tcode\n",
+            "- item\n\n  # heading\n short\n",
+        ] {
+            for text in [src.to_string(), src.replace('\n', "\r\n")] {
+                let doc = crate::Document::open(&text);
+                assert!(doc.editable(), "not editable: {text:?}");
+                assert_eq!(doc.save(), text);
+            }
         }
     }
 }
