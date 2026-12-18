@@ -746,11 +746,6 @@ impl SmoothScroller {
         self.start_inner(delta, motion, false, true, None, window, cx);
     }
 
-    /// Follows precision-touchpad input by `delta` pixels, smoothed.
-    pub fn scroll_by_touchpad(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
-        self.start(delta, Motion::Touchpad, false, window, cx);
-    }
-
     /// Smoothly reveals a far-off caret jump (`> 0`: down) and asks for a
     /// final caret-in-view clamp when the glide settles. Callable from paint.
     pub fn scroll_by_reveal(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
