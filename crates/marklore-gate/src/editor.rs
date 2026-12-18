@@ -5034,7 +5034,9 @@ impl Render for Editor {
                                 canvas(
                                     move |bounds, window, cx| {
                                         list_h.set(f32::from(bounds.size.height));
-                                        pre.read(cx).begin_media_paint_frame(window, cx);
+                                        let ed = pre.read(cx);
+                                        ed.note_list_layout_bounds(bounds);
+                                        ed.begin_media_paint_frame(window, cx);
                                     },
                                     |_, _, _, _| {},
                                 )
@@ -5140,8 +5142,13 @@ impl Render for Editor {
                                 e.sync_math_pop_anchor(window, ecx);
                                 e.snapshot_images();
                                 e.last_post_img_state = (e.image_editing(), crate::settings::revision());
+                                #[cfg(all(test, feature = "shot"))]
+                                crate::modes::note_painted_frame(post.entity_id(), e);
                                 e.flush_post_paint_drag_and_pin(width_remeasured, window, ecx);
                             });
+                        } else {
+                            #[cfg(all(test, feature = "shot"))]
+                            crate::modes::note_painted_frame(post.entity_id(), post.read(cx));
                         }
                         if post.read(cx).needs_post_paint(window) {
                             post.update(cx, |e, ecx| {
