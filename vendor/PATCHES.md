@@ -24,8 +24,11 @@
   frame statistics are kept for the app to read (`present_stats::take`), so the
   gate's glide log says how many refreshes each frame stayed on screen.
   `present_stats` also records QPC input/frame/present timestamps,
-  `SyncQPCTime`, DWM timing (`dwm_timing`), `refresh_period`, and optional live
-  swap-chain stats polling (`poll_live_stats`) for input-to-photon measurement.
+  `SyncQPCTime`, DWM timing (`dwm_timing`), `refresh_period`, optional live
+  swap-chain stats polling (`poll_live_stats`) for input-to-photon measurement,
+  and the active frame's draw reason (`DrawReason`, `note_scheduled_draw`,
+  `note_frame_begin`/`note_frame_end`, `active_draw_reason`) plus
+  `last_present_count` for `MARKLORE_FRAME_LOG=1`.
 - `src/window_theme.rs`, `src/directx_renderer.rs`, `src/fast/partial.rs`,
   `src/gpui_d3d11.rs` (marklore, re-exported by `gpui-fast-windows`):
   `window_theme::set` stores the theme clear colour and appearance override so
@@ -118,7 +121,9 @@
   in flight and a DWM VBlank has already elapsed since the last present), it
   invalidates the window immediately instead of sleeping until the next
   `DwmFlush()`, cutting up to one refresh of input-to-present wait while
-  continuing to pace active glides and animations 1:1 with `DwmFlush()`.
+  continuing to pace active glides and animations 1:1 with `DwmFlush()`, and
+  reports whether each frame was VSync-paced, immediate, or an unscheduled
+  refresh to `present_stats`.
 - `src/events.rs` (marklore): `WM_MOUSEWHEEL` deltas that are not a multiple
   of `WHEEL_DELTA` (precision touchpads) are reported as
   `ScrollDelta::Pixels` (100/3 px a line, as Chromium), whole notches still
