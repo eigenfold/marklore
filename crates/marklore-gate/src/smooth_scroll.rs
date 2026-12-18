@@ -112,6 +112,40 @@ pub(crate) fn set_first_item_inset(list: &ListState, inset: &mut Pixels, next: P
     }
 }
 
+/// Why the frame carrying a smooth-scroll tick ran.
+#[cfg_attr(not(all(windows, feature = "fast")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameReason {
+    Paced,
+    Immediate,
+    Refresh,
+    Other,
+}
+
+impl FrameReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Paced => "paced",
+            Self::Immediate => "immediate",
+            Self::Refresh => "refresh",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Per-frame diagnostic sample kept in memory during a glide when `MARKLORE_FRAME_LOG=1`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrameRecord {
+    ms: f64,
+    reason: FrameReason,
+    pos: f64,
+    step: f64,
+    target: f64,
+    present_before: u32,
+    present_count: Option<u32>,
+    shown_refresh: Option<u32>,
+}
+
 /// One glide, in pixels from where it started (the list holds the absolute
 /// position; each frame moves it by the change of `current`).
 struct State {
@@ -134,6 +168,8 @@ struct State {
     last: Option<Instant>,
     /// When each frame of the current glide ran, for the log line at its end.
     frames: Vec<Instant>,
+    /// Detailed per-frame records kept in memory when `MARKLORE_FRAME_LOG=1`.
+    frame_log: Vec<FrameRecord>,
     /// How many refreshes each frame stepped (frame clock), for the log.
     steps: [u32; 3],
 }
@@ -153,6 +189,7 @@ impl State {
             velocity: 0.0,
             last: None,
             frames: Vec::new(),
+            frame_log: Vec::new(),
             steps: [0; 3],
         }
     }
@@ -166,6 +203,7 @@ impl State {
         self.current = 0.0;
         self.target = 0.0;
         self.last = None;
+        self.frame_log.clear();
     }
 
     /// Moves the target by `delta` (`min_delta..=max_delta` from where the
@@ -178,6 +216,7 @@ impl State {
             self.velocity = 0.0;
             self.last = None;
             self.frames.clear();
+            self.frame_log.clear();
             self.steps = [0; 3];
             present_samples();
         }
@@ -227,6 +266,36 @@ impl State {
         let refreshes = frame_step_refreshes(&mut self.last, now, period_ms);
         self.steps[(refreshes as usize - 1).min(2)] += 1;
         (refreshes * period_ms).min(64.0)
+    }
+
+    fn record_frame(
+        &mut self,
+        now: Instant,
+        enabled: bool,
+        reason: FrameReason,
+        step: f64,
+        present_now: u32,
+    ) {
+        self.frames.push(now);
+        if !enabled {
+            return;
+        }
+        if let Some(prev) = self.frame_log.last_mut()
+            && present_now != prev.present_before
+        {
+            prev.present_count = Some(present_now);
+        }
+        let ms = (now - self.frames[0]).as_secs_f64() * 1000.0;
+        self.frame_log.push(FrameRecord {
+            ms,
+            reason,
+            pos: self.current,
+            step,
+            target: self.target,
+            present_before: present_now,
+            present_count: None,
+            shown_refresh: None,
+        });
     }
 
     /// Electron's step: the exact critically damped spring, or exponential
@@ -538,7 +607,6 @@ impl SmoothScroller {
             s.retarget_outline(f64::from(live_rem));
         }
         let now = Instant::now();
-        s.frames.push(now);
         let dt = s.frame_dt(now, refresh_period_ms());
         let prev = s.current;
         let mut animating = s.step(dt);
@@ -553,16 +621,25 @@ impl SmoothScroller {
                 animating = true;
             }
         }
+        let detailed = frame_log_enabled();
+        s.record_frame(
+            now,
+            detailed,
+            if detailed { current_frame_reason() } else { FrameReason::Other },
+            f64::from(step_px),
+            if detailed { current_present_count() } else { 0 },
+        );
         let reveal = if animating {
             s.scheduled = true;
             false
         } else {
             let reveal = s.pending_reveal;
             let frames = std::mem::take(&mut s.frames);
+            let frame_log = std::mem::take(&mut s.frame_log);
             let steps = s.steps;
             let motion = s.motion;
             s.stop();
-            log_glide(&frames, steps, motion);
+            log_glide(&frames, frame_log, steps, motion);
             reveal
         };
         drop(s);
@@ -1047,7 +1124,10 @@ pub(crate) fn smooth_div(id: impl Into<ElementId>, inner: Stateful<Div>) -> Smoo
 
 #[cfg(test)]
 mod tests {
-    use super::{Motion, State, bring_into_view_shift, ctrl_wheel_zoom, wheel_dy};
+    use super::{
+        FrameReason, FrameRecord, Motion, State, bring_into_view_shift, ctrl_wheel_zoom,
+        format_frame_record, wheel_dy,
+    };
     use gpui::{ScrollDelta, point, px};
 
     #[test]
@@ -1339,23 +1419,216 @@ mod tests {
         }
         assert!((s.current - (before - 150.0)).abs() < 1e-6);
     }
+
+    #[test]
+    fn frame_log_formats_paced_immediate_and_refresh_records() {
+        let immediate = FrameRecord {
+            ms: 0.0,
+            reason: FrameReason::Immediate,
+            pos: 12.5,
+            step: 12.5,
+            target: 100.0,
+            present_before: 41,
+            present_count: Some(42),
+            shown_refresh: Some(1000),
+        };
+        assert_eq!(
+            format_frame_record(0, &immediate),
+            "  frame #0: t=0.0ms reason=immediate pos=12.50 step=+12.50 target=100.00 present=42 refresh=1000"
+        );
+
+        let paced = FrameRecord {
+            ms: 16.7,
+            reason: FrameReason::Paced,
+            pos: 31.25,
+            step: 18.75,
+            target: 100.0,
+            present_before: 42,
+            present_count: Some(43),
+            shown_refresh: Some(1001),
+        };
+        assert_eq!(
+            format_frame_record(1, &paced),
+            "  frame #1: t=16.7ms reason=paced pos=31.25 step=+18.75 target=100.00 present=43 refresh=1001"
+        );
+
+        let refresh = FrameRecord {
+            ms: 22.0,
+            reason: FrameReason::Refresh,
+            pos: 26.25,
+            step: -5.0,
+            target: 0.0,
+            present_before: 43,
+            present_count: Some(44),
+            shown_refresh: None,
+        };
+        assert_eq!(
+            format_frame_record(2, &refresh),
+            "  frame #2: t=22.0ms reason=refresh pos=26.25 step=-5.00 target=0.00 present=44"
+        );
+
+        let other = FrameRecord {
+            ms: 27.5,
+            reason: FrameReason::Other,
+            pos: 20.0,
+            step: -6.25,
+            target: 0.0,
+            present_before: 44,
+            present_count: None,
+            shown_refresh: None,
+        };
+        assert_eq!(
+            format_frame_record(3, &other),
+            "  frame #3: t=27.5ms reason=other pos=20.00 step=-6.25 target=0.00"
+        );
+    }
+
+    #[test]
+    fn frame_log_records_only_when_switch_is_on() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+
+        let mut off = State::new();
+        off.by(100.0, Motion::Wheel, -1e4, 1e4);
+        off.step(FRAME);
+        off.record_frame(t0, false, FrameReason::Immediate, off.current, 1);
+        off.step(FRAME);
+        off.record_frame(t0 + Duration::from_millis(16), false, FrameReason::Paced, 10.0, 2);
+        assert_eq!(off.frames.len(), 2);
+        assert!(off.frame_log.is_empty());
+
+        let mut on = State::new();
+        on.by(100.0, Motion::Wheel, -1e4, 1e4);
+        let prev0 = on.current;
+        on.step(FRAME);
+        let step0 = on.current - prev0;
+        on.record_frame(t0, true, FrameReason::Immediate, step0, 10);
+
+        let prev1 = on.current;
+        on.step(FRAME);
+        let step1 = on.current - prev1;
+        on.record_frame(t0 + Duration::from_millis(16), true, FrameReason::Paced, step1, 11);
+
+        let prev2 = on.current;
+        on.step(FRAME);
+        let step2 = on.current - prev2;
+        on.record_frame(t0 + Duration::from_millis(21), true, FrameReason::Other, step2, 11);
+
+        assert_eq!(on.frame_log.len(), 3);
+        assert_eq!(on.frame_log[0].ms, 0.0);
+        assert_eq!(on.frame_log[0].reason, FrameReason::Immediate);
+        assert_eq!(on.frame_log[0].step, step0);
+        assert_eq!(on.frame_log[0].target, 100.0);
+        assert_eq!(on.frame_log[0].present_count, Some(11));
+
+        assert!((on.frame_log[1].ms - 16.0).abs() < 1e-6);
+        assert_eq!(on.frame_log[1].reason, FrameReason::Paced);
+        assert_eq!(on.frame_log[1].step, step1);
+        assert_eq!(on.frame_log[1].present_count, None);
+
+        assert!((on.frame_log[2].ms - 21.0).abs() < 1e-6);
+        assert_eq!(on.frame_log[2].reason, FrameReason::Other);
+        assert_eq!(on.frame_log[2].step, step2);
+        assert_eq!(on.frame_log[2].present_count, None);
+
+        on.stop();
+        assert!(on.frame_log.is_empty());
+    }
+}
+
+fn frame_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MARKLORE_FRAME_LOG").is_some_and(|v| v == "1"))
+}
+
+#[cfg(all(windows, feature = "fast"))]
+fn current_frame_reason() -> FrameReason {
+    match gpui_fast_windows::present_stats::active_draw_reason() {
+        gpui_fast_windows::present_stats::DrawReason::Paced => FrameReason::Paced,
+        gpui_fast_windows::present_stats::DrawReason::Immediate => FrameReason::Immediate,
+        gpui_fast_windows::present_stats::DrawReason::Refresh => FrameReason::Refresh,
+        gpui_fast_windows::present_stats::DrawReason::Other => FrameReason::Other,
+    }
+}
+
+#[cfg(not(all(windows, feature = "fast")))]
+fn current_frame_reason() -> FrameReason {
+    FrameReason::Other
+}
+
+#[cfg(all(windows, feature = "fast"))]
+fn current_present_count() -> u32 {
+    gpui_fast_windows::present_stats::last_present_count()
+}
+
+#[cfg(not(all(windows, feature = "fast")))]
+fn current_present_count() -> u32 {
+    0
+}
+
+#[cfg(all(windows, feature = "fast"))]
+fn attach_present_refreshes(
+    records: &mut [FrameRecord],
+    samples: &[gpui_fast_windows::present_stats::PresentSample],
+) {
+    let mut shown_by_present = std::collections::HashMap::new();
+    for s in samples {
+        if s.ok && s.shown_refresh != 0 {
+            shown_by_present
+                .entry(s.shown_present_count)
+                .or_insert(s.shown_refresh);
+        }
+    }
+    for rec in records {
+        if let Some(pc) = rec.present_count {
+            rec.shown_refresh = shown_by_present.get(&pc).copied();
+        }
+    }
+}
+
+#[cfg(not(all(windows, feature = "fast")))]
+fn attach_present_refreshes(_records: &mut [FrameRecord], _samples: &[()]) {}
+
+fn format_frame_record(index: usize, rec: &FrameRecord) -> String {
+    use std::fmt::Write as _;
+    let mut line = format!(
+        "  frame #{index}: t={:.1}ms reason={} pos={:.2} step={:+.2} target={:.2}",
+        rec.ms,
+        rec.reason.as_str(),
+        rec.pos,
+        rec.step,
+        rec.target,
+    );
+    if let Some(present) = rec.present_count {
+        let _ = write!(line, " present={present}");
+    }
+    if let Some(refresh) = rec.shown_refresh {
+        let _ = write!(line, " refresh={refresh}");
+    }
+    line
 }
 
 /// One line in `marklore-gate.log` per finished glide (the first 30 of a
-/// session): how many frames it drew, the time between them, how many
-/// refreshes each frame stepped, and how the presents reached the screen.
-fn log_glide(frames: &[Instant], steps: [u32; 3], motion: Motion) {
+/// session, or all glides when `MARKLORE_FRAME_LOG=1`): how many frames it
+/// drew, the time between them, how many refreshes each frame stepped, and
+/// how the presents reached the screen.
+fn log_glide(frames: &[Instant], mut frame_log: Vec<FrameRecord>, steps: [u32; 3], motion: Motion) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static LOGGED: AtomicUsize = AtomicUsize::new(0);
-    if frames.len() < 3 || LOGGED.fetch_add(1, Ordering::Relaxed) >= 30 {
+    let detailed = frame_log_enabled();
+    if frames.len() < 3 || (!detailed && LOGGED.fetch_add(1, Ordering::Relaxed) >= 30) {
         return;
     }
-    let shown = present_summary(present_samples());
+    let samples = present_samples();
+    if detailed {
+        attach_present_refreshes(&mut frame_log, &samples);
+    }
+    let shown = present_summary(samples);
     let mut gaps: Vec<f64> = frames.windows(2).map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0).collect();
     let mean = gaps.iter().sum::<f64>() / gaps.len() as f64;
     gaps.sort_by(f64::total_cmp);
     let pick = |q: f64| gaps[((gaps.len() - 1) as f64 * q).round() as usize];
-    crate::log(&format!(
+    let mut out = format!(
         "glide ({motion:?}): {} frames over {:.0} ms; frame gap ms mean {mean:.1} median {:.1} p95 {:.1} max {:.1}; refresh {:.2} ms, frames stepped 1/2/3+ refreshes: {}/{}/{}; {shown}",
         frames.len(),
         (frames[frames.len() - 1] - frames[0]).as_secs_f64() * 1000.0,
@@ -1366,7 +1639,14 @@ fn log_glide(frames: &[Instant], steps: [u32; 3], motion: Motion) {
         steps[0],
         steps[1],
         steps[2],
-    ));
+    );
+    if detailed {
+        for (ix, rec) in frame_log.iter().enumerate() {
+            out.push('\n');
+            out.push_str(&format_frame_record(ix, rec));
+        }
+    }
+    crate::log(&out);
 }
 
 /// The display's refresh period in ms (DWM on Windows), else 60 Hz.

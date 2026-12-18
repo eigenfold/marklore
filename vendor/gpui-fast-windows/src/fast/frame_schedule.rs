@@ -217,7 +217,7 @@ pub(crate) fn next(
     vsync: &crate::vsync::VSyncProvider,
     wake: &FrameWake,
     fallback_period_qpc: i64,
-) -> gpui::FrameRequestSource {
+) -> (gpui::FrameRequestSource, bool) {
     let wait_vsync = should_wait_for_vsync(
         wake.is_in_flight(),
         gpui_d3d11::present_stats::last_present_qpc(),
@@ -225,11 +225,12 @@ pub(crate) fn next(
         gpui_d3d11::present_stats::dwm_timing(),
         fallback_period_qpc,
     );
-    if wait_vsync {
+    let source = if wait_vsync {
         vsync.wait_for_vsync()
     } else {
         gpui::FrameRequestSource::LocalSchedule
-    }
+    };
+    (source, wait_vsync)
 }
 
 #[cfg(not(feature = "d3d11"))]
@@ -237,8 +238,8 @@ pub(crate) fn next(
     vsync: &crate::vsync::VSyncProvider,
     _wake: &FrameWake,
     _fallback_period_qpc: i64,
-) -> gpui::FrameRequestSource {
-    vsync.wait_for_vsync()
+) -> (gpui::FrameRequestSource, bool) {
+    (vsync.wait_for_vsync(), true)
 }
 
 pub(crate) fn stop_vsync(stop: Arc<AtomicBool>, coordinator: &DrawCoordinator) {

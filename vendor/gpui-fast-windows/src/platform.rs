@@ -493,7 +493,8 @@ impl WindowsPlatform {
                     &crate::fast::frame_schedule::WatchedDevice::device(&fast_device),
                 );
                 while crate::fast::frame_schedule::Worker::wait(&fast_worker, &stop) {
-                    let signal_source = crate::fast::frame_schedule::next(
+                    #[cfg_attr(not(feature = "d3d11"), allow(unused_variables))]
+                    let (signal_source, paced) = crate::fast::frame_schedule::next(
                         &vsync_provider,
                         &fast_frame_wake,
                         fallback_period_qpc,
@@ -542,6 +543,14 @@ impl WindowsPlatform {
                                 // paint until shown, so don't latch a signal.
                                 hwnd.frame_signal.take();
                             }
+                        }
+                        #[cfg(feature = "d3d11")]
+                        if presentable {
+                            crate::present_stats::note_scheduled_draw(if paced {
+                                crate::present_stats::DrawReason::Paced
+                            } else {
+                                crate::present_stats::DrawReason::Immediate
+                            });
                         }
                         unsafe {
                             RedrawWindow(Some(hwnd.as_raw()), None, None, RDW_INVALIDATE)

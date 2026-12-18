@@ -80,6 +80,8 @@ impl Drop for DrawWindowGuard<'_> {
     fn drop(&mut self) {
         self.coordinator.drawing.set(false);
         crate::fast::frame_schedule::clear_in_flight(self.coordinator);
+        #[cfg(feature = "d3d11")]
+        crate::present_stats::note_frame_end();
     }
 }
 
@@ -1458,7 +1460,7 @@ impl WindowsWindowInner {
             |(at, source)| (Some(at), source),
         );
         #[cfg(feature = "d3d11")]
-        crate::present_stats::note_frame_begin(crate::present_stats::qpc_now());
+        crate::present_stats::note_frame_begin(crate::present_stats::qpc_now(), force_render);
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,

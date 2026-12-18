@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::sync::{
     Mutex, OnceLock,
-    atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, Ordering},
 };
 
 use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS, IDXGISwapChain1};
@@ -52,6 +52,31 @@ pub struct DwmTiming {
     pub refresh_period_qpc: i64,
 }
 
+/// Why the Windows frame scheduler (or another caller) triggered the current frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DrawReason {
+    /// Outside `WindowsWindowInner::draw_window` (e.g. scripted `simulate_next_frame`).
+    Other = 0,
+    /// Paced by the VSync worker (`DwmFlush` or its interval fallback sleep).
+    Paced = 1,
+    /// Scheduler skipped `DwmFlush` and invalidated immediately (idle wake / input).
+    Immediate = 2,
+    /// `draw_window` ran without a VSync-worker invalidation (OS `WM_PAINT`, show, or forced refresh).
+    Refresh = 3,
+}
+
+impl DrawReason {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Paced,
+            2 => Self::Immediate,
+            3 => Self::Refresh,
+            _ => Self::Other,
+        }
+    }
+}
+
 static SAMPLES: Mutex<Vec<PresentSample>> = Mutex::new(Vec::new());
 static TIMINGS: Mutex<Vec<FrameTiming>> = Mutex::new(Vec::new());
 static LIVE_TRACKING: AtomicBool = AtomicBool::new(false);
@@ -61,6 +86,9 @@ static LAST_FRAME_INPUT_QPC: AtomicI64 = AtomicI64::new(0);
 static LAST_FRAME_BEGIN_QPC: AtomicI64 = AtomicI64::new(0);
 static LAST_FRAME_MSG_AGE_MS: AtomicU32 = AtomicU32::new(0);
 static LAST_PRESENT_QPC: AtomicI64 = AtomicI64::new(0);
+static LAST_PRESENT_COUNT: AtomicU32 = AtomicU32::new(0);
+static PENDING_DRAW_REASON: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_DRAW_REASON: AtomicU8 = AtomicU8::new(0);
 
 thread_local! {
     static LIVE_SWAP_CHAIN: RefCell<Option<IDXGISwapChain1>> = const { RefCell::new(None) };
@@ -101,7 +129,26 @@ pub fn note_input(input_qpc: i64, os_msg_age_ms: u32) {
     }
 }
 
-pub fn note_frame_begin(qpc: i64) {
+pub fn note_scheduled_draw(reason: DrawReason) {
+    let code = reason as u8;
+    if code == 0 {
+        return;
+    }
+    let _ = PENDING_DRAW_REASON.compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+}
+
+pub fn note_frame_begin(qpc: i64, force_render: bool) {
+    let scheduled = PENDING_DRAW_REASON.swap(0, Ordering::AcqRel);
+    let active = if force_render {
+        DrawReason::Refresh
+    } else {
+        match DrawReason::from_u8(scheduled) {
+            DrawReason::Paced => DrawReason::Paced,
+            DrawReason::Immediate => DrawReason::Immediate,
+            DrawReason::Refresh | DrawReason::Other => DrawReason::Refresh,
+        }
+    };
+    ACTIVE_DRAW_REASON.store(active as u8, Ordering::Release);
     let input_qpc = PENDING_INPUT_QPC.swap(0, Ordering::AcqRel);
     let age_ms = if input_qpc != 0 {
         PENDING_MSG_AGE_MS.swap(0, Ordering::AcqRel)
@@ -111,6 +158,18 @@ pub fn note_frame_begin(qpc: i64) {
     LAST_FRAME_INPUT_QPC.store(input_qpc, Ordering::Release);
     LAST_FRAME_MSG_AGE_MS.store(age_ms, Ordering::Release);
     LAST_FRAME_BEGIN_QPC.store(qpc, Ordering::Release);
+}
+
+pub fn note_frame_end() {
+    ACTIVE_DRAW_REASON.store(DrawReason::Other as u8, Ordering::Release);
+}
+
+pub fn active_draw_reason() -> DrawReason {
+    DrawReason::from_u8(ACTIVE_DRAW_REASON.load(Ordering::Acquire))
+}
+
+pub fn last_present_count() -> u32 {
+    LAST_PRESENT_COUNT.load(Ordering::Acquire)
 }
 
 pub fn last_present_qpc() -> i64 {
@@ -161,6 +220,7 @@ pub(crate) fn record(
     let mut stats = DXGI_FRAME_STATISTICS::default();
     let ok = unsafe { swap_chain.GetFrameStatistics(&mut stats) }.is_ok();
     let last = unsafe { swap_chain.GetLastPresentCount() }.unwrap_or(0);
+    LAST_PRESENT_COUNT.store(last, Ordering::Release);
     if let Ok(mut s) = SAMPLES.lock() {
         if s.len() >= 4096 {
             s.drain(..2048);
