@@ -142,6 +142,7 @@ pub(crate) struct DragState {
     pub(crate) last_scale_factor: f32,
     pub(crate) pending_drag_sample: Option<gpui::Point<Pixels>>,
     pub(crate) pending_pin: Option<ReadingPin>,
+    pub(crate) list_bounds: std::cell::Cell<Bounds<Pixels>>,
     pub(crate) diagram_open: Option<TextPath>,
 }
 
@@ -1577,6 +1578,52 @@ impl Editor {
 
     pub(crate) fn has_pending_pin(&self) -> bool {
         self.drag_state().pending_pin.is_some()
+    }
+
+    pub(crate) fn note_list_layout_bounds(&self, bounds: Bounds<Pixels>) {
+        self.drag_state().list_bounds.set(bounds);
+    }
+
+    /// Requests a list autoscroll during `TextBlock::prepaint` so the first painted
+    /// frame of a mode switch already sits at the pinned reading line.
+    pub(crate) fn apply_pre_paint_pin(
+        &self,
+        path: &TextPath,
+        bounds: Bounds<Pixels>,
+        lay: &crate::textblock::BlockLayout,
+        window: &mut Window,
+    ) {
+        let Some(pin) = self.drag_state().pending_pin.as_ref() else {
+            return;
+        };
+        if pin.path != *path
+            || self.zoom_pin.is_some()
+            || self.outline_target.is_some()
+            || self.smooth_scroll.generation() != pin.scroll_gen
+            || pin.attempts_left == 0
+        {
+            return;
+        }
+        let list_bounds = self.drag_state().list_bounds.get();
+        if list_bounds.size.height <= px(0.0) {
+            return;
+        }
+        let cur_y = pin.current_y(bounds, lay);
+        let dy = cur_y - pin.target_y;
+        if f32::from(dy).abs() <= 0.5 {
+            return;
+        }
+        if pin
+            .last_y
+            .is_some_and(|prev| f32::from(cur_y - prev).abs() <= 0.5)
+            && pin.wait_width_frames == 0
+        {
+            return;
+        }
+        window.request_autoscroll(Bounds {
+            origin: point(list_bounds.origin.x, list_bounds.origin.y + dy),
+            size: list_bounds.size,
+        });
     }
 
     /// Whether `pin`'s line is still where it was pinned, as last painted.

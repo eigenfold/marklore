@@ -5034,7 +5034,9 @@ impl Render for Editor {
                                 canvas(
                                     move |bounds, window, cx| {
                                         list_h.set(f32::from(bounds.size.height));
-                                        pre.read(cx).begin_media_paint_frame(window, cx);
+                                        let ed = pre.read(cx);
+                                        ed.note_list_layout_bounds(bounds);
+                                        ed.begin_media_paint_frame(window, cx);
                                     },
                                     |_, _, _, _| {},
                                 )
