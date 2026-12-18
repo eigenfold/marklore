@@ -5469,6 +5469,347 @@ mod outline_jump_tests {
         );
     }
 
+    #[cfg(feature = "shot")]
+    fn outline_test_style() -> crate::textblock::TextStyle {
+        let font = gpui::font("sans");
+        crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    fn outline_long_list_note(cjk: bool) -> String {
+        let item = if cjk {
+            "列表条目记录长行说明 内容摘要测试数据一 补充描述格式校验二 展开细节跨行排布三 核对高度估算偏差四 保持字距稳定测试五 列表条目记录长行说明 内容摘要测试数据六 补充描述格式校验七 展开细节跨行排布八 结尾。"
+        } else {
+            "alpha012 beta3456 gamma789 delta012 epsilon3 zeta4567 eta89012 theta345 iota6789 kappa012 lambda34 mu567890 nu123456 xi789012 omicron3 pi456789 rho01234"
+        };
+        let mut out = String::from("# Outline Jump Long List Note\n\n");
+        for s in 0..14 {
+            out.push_str(&format!("## Section {s:02} Heading\n\n"));
+            for i in 0..19 {
+                if s == 0 && i == 2 {
+                    out.push_str("### Near Subsection\n\n");
+                }
+                if i % 2 == 0 {
+                    out.push_str(&format!("- {item}\n- {item}\n\n"));
+                } else {
+                    out.push_str(&format!("1. {item}\n2. {item}\n\n"));
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(feature = "shot")]
+    fn find_heading_path(ed: &Editor, needle: &str) -> TextPath {
+        let ix = (0..ed.doc.blocks.len())
+            .find(|&ix| {
+                ed.doc
+                    .flat(&TextPath::top(ix))
+                    .is_some_and(|f| f.text.contains(needle))
+            })
+            .unwrap_or_else(|| panic!("missing heading containing {needle:?}"));
+        TextPath::top(ix)
+    }
+
+    #[cfg(feature = "shot")]
+    fn open_outline_test_editor(
+        cx: &mut gpui::TestAppContext,
+        text: String,
+        reduce_motion: bool,
+    ) -> (Entity<Editor>, gpui::VisualTestContext) {
+        cx.update(|cx| cx.set_reduce_motion(reduce_motion));
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text(
+                PathBuf::from("OutlineNote.md"),
+                text,
+                None,
+                outline_test_style(),
+                "test",
+                100,
+                PathBuf::new(),
+                cx,
+            )
+        });
+        vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+        vcx.run_until_parked();
+        for _ in 0..4 {
+            if vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+                break;
+            }
+            vcx.run_until_parked();
+        }
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(
+                e.doc.blocks.len() > 256,
+                "expected >256 blocks to keep unmeasured hints active, got {}",
+                e.doc.blocks.len()
+            );
+            assert!(e.list.viewport_bounds().size.height > px(0.0));
+        });
+        (ed, vcx.clone())
+    }
+
+    #[cfg(feature = "shot")]
+    fn jump_outline_and_check_frames(
+        vcx: &mut gpui::VisualTestContext,
+        ed: &Entity<Editor>,
+        target_path: &TextPath,
+        direction: i8,
+        expect_smooth: bool,
+        label: &str,
+    ) {
+        let (initial_top, initial_gen, target_y) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let (_, top, list_gen) = e
+                .list
+                .scroll_delta_from_untracked(gpui::ListOffset::default(), u64::MAX);
+            let target_y = e.list.viewport_bounds().top() + e.block_jump_inset();
+            (top, list_gen, target_y)
+        });
+
+        let _guard = crate::modes::begin_frame_probe(
+            ed.entity_id(),
+            target_path.clone(),
+            Some((initial_top, initial_gen)),
+        );
+
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.scroll_to_outline_path(target_path, w, cx));
+        });
+        vcx.run_until_parked();
+
+        let mut steps = 0usize;
+        while vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            e.smooth_scroll.is_animating() || e.has_outline_target()
+        }) {
+            assert!(steps < 120, "{label}: outline jump did not settle within 120 frames");
+            let ran = vcx.update(|w, cx| w.simulate_next_frame(cx));
+            vcx.run_until_parked();
+            if ran == 0 {
+                vcx.update(|w, _| w.refresh());
+                vcx.run_until_parked();
+            }
+            steps += 1;
+        }
+
+        for _ in 0..3 {
+            vcx.update(|w, cx| {
+                w.simulate_next_frame(cx);
+                w.refresh();
+            });
+            vcx.run_until_parked();
+        }
+
+        let frames = crate::modes::take_frame_probe();
+        assert!(
+            !frames.is_empty(),
+            "{label}: expected recorded frames during outline jump"
+        );
+
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(
+                !e.smooth_scroll.is_animating() && !e.has_outline_target(),
+                "{label}: outline jump still pending after settle"
+            );
+            if expect_smooth {
+                let anim_frames = frames.iter().filter(|f| f.animating).count();
+                assert!(
+                    anim_frames >= 2,
+                    "{label}: expected multi-frame smooth scroll, got {anim_frames} animating frames ({frames:?})"
+                );
+            } else {
+                assert!(
+                    frames.iter().all(|f| !f.animating),
+                    "{label}: reduce_motion jump should not animate ({frames:?})"
+                );
+            }
+
+            for (ix, frame) in frames.iter().enumerate() {
+                let step = frame.step_px.unwrap_or(0.0);
+                if direction > 0 {
+                    assert!(
+                        step >= -1.0,
+                        "{label}: frame {ix} scrolled backward during downward jump: step={step:.2} frames={frames:?}"
+                    );
+                } else {
+                    assert!(
+                        step <= 1.0,
+                        "{label}: frame {ix} scrolled backward during upward jump: step={step:.2} frames={frames:?}"
+                    );
+                }
+
+                let rem_to_final = e
+                    .list
+                    .scroll_delta_from_untracked(frame.scroll_top, initial_gen)
+                    .0
+                    .map(f32::from)
+                    .expect("same list structure generation during jump");
+                if direction > 0 {
+                    assert!(
+                        rem_to_final >= -1.0,
+                        "{label}: frame {ix} overshot final downward scroll_top by {:.2} px (frames={frames:?})",
+                        -rem_to_final
+                    );
+                } else {
+                    assert!(
+                        rem_to_final <= 1.0,
+                        "{label}: frame {ix} overshot final upward scroll_top by {:.2} px (frames={frames:?})",
+                        rem_to_final
+                    );
+                }
+
+                if let Some(y) = frame.target_top {
+                    let diff = f32::from(y - target_y);
+                    if direction > 0 {
+                        assert!(
+                            diff >= -1.0,
+                            "{label}: frame {ix} overshot target heading above target_y={target_y:?}: y={y:?} (frames={frames:?})"
+                        );
+                    } else {
+                        assert!(
+                            diff <= 1.0,
+                            "{label}: frame {ix} overshot target heading below target_y={target_y:?}: y={y:?} (frames={frames:?})"
+                        );
+                    }
+                }
+            }
+
+            let first_settled_ix = frames
+                .iter()
+                .position(|f| !f.animating)
+                .unwrap_or_else(|| panic!("{label}: missing settled frame ({frames:?})"));
+            let y0 = frames[first_settled_ix].target_top.unwrap_or_else(|| {
+                panic!(
+                    "{label}: target heading {target_path:?} missing on first settled frame {first_settled_ix} (frames={frames:?})"
+                )
+            });
+            assert!(
+                f32::from(y0 - target_y).abs() <= 1.0,
+                "{label}: first settled frame {first_settled_ix} off target: target_y={target_y:?} y0={y0:?} (frames={frames:?})"
+            );
+
+            for (ix, frame) in frames.iter().enumerate().skip(first_settled_ix + 1) {
+                assert!(
+                    !frame.outline_pending,
+                    "{label}: outline target still pending on post-animation frame {ix} (frames={frames:?})"
+                );
+                let step = frame.step_px.unwrap_or(0.0);
+                assert!(
+                    step.abs() <= 1.0,
+                    "{label}: frame {ix} moved scroll_top after animation ended by {step:.2} px (frames={frames:?})"
+                );
+                let y = frame.target_top.unwrap_or_else(|| {
+                    panic!("{label}: target heading missing on post-animation frame {ix} (frames={frames:?})")
+                });
+                assert!(
+                    f32::from(y - target_y).abs() <= 1.0 && f32::from(y - y0).abs() <= 1.0,
+                    "{label}: frame {ix} moved target heading after animation ended: target_y={target_y:?} y0={y0:?} y={y:?} (frames={frames:?})"
+                );
+            }
+
+            let last_y = frames
+                .last()
+                .and_then(|f| f.target_top)
+                .unwrap_or_else(|| panic!("{label}: target heading missing on last frame ({frames:?})"));
+            assert!(
+                f32::from(last_y - target_y).abs() <= 1.0,
+                "{label}: last frame missed target: target_y={target_y:?} last={last_y:?} (frames={frames:?})"
+            );
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn outline_jump_far_below_in_long_list_is_monotonic_and_lands_once() {
+        for (cjk, label) in [
+            (false, "far below ASCII underestimate"),
+            (true, "far below CJK overestimate"),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let (ed, mut vcx) = open_outline_test_editor(&mut cx, outline_long_list_note(cjk), false);
+            let target = vcx.update(|_, cx| find_heading_path(ed.read(cx), "Section 10 Heading"));
+            jump_outline_and_check_frames(&mut vcx, &ed, &target, 1, true, label);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn outline_jump_far_above_in_long_list_is_monotonic_and_lands_once() {
+        for (cjk, label) in [
+            (true, "far above CJK overestimate"),
+            (false, "far above ASCII underestimate"),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let (ed, mut vcx) = open_outline_test_editor(&mut cx, outline_long_list_note(cjk), false);
+            let (start_path, target) = vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                (
+                    find_heading_path(e, "Section 12 Heading"),
+                    find_heading_path(e, "Section 02 Heading"),
+                )
+            });
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| {
+                    e.list.scroll_to(gpui::ListOffset {
+                        item_ix: start_path.block,
+                        offset_in_item: px(0.0),
+                    });
+                    cx.notify();
+                });
+            });
+            vcx.run_until_parked();
+            jump_outline_and_check_frames(&mut vcx, &ed, &target, -1, true, label);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn outline_jump_short_is_monotonic_and_lands_once() {
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, mut vcx) = open_outline_test_editor(&mut cx, outline_long_list_note(false), false);
+        let (near_sub, sec00) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            (
+                find_heading_path(e, "Near Subsection"),
+                find_heading_path(e, "Section 00 Heading"),
+            )
+        });
+        jump_outline_and_check_frames(&mut vcx, &ed, &near_sub, 1, true, "short jump down");
+        jump_outline_and_check_frames(&mut vcx, &ed, &sec00, -1, true, "short jump up");
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn outline_jump_reduce_motion_lands_on_first_frame() {
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, mut vcx) = open_outline_test_editor(&mut cx, outline_long_list_note(true), true);
+        let (sec10, sec02) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            (
+                find_heading_path(e, "Section 10 Heading"),
+                find_heading_path(e, "Section 02 Heading"),
+            )
+        });
+        jump_outline_and_check_frames(&mut vcx, &ed, &sec10, 1, false, "reduce motion far below");
+        jump_outline_and_check_frames(&mut vcx, &ed, &sec02, -1, false, "reduce motion far above");
+    }
+
     #[test]
     fn sanitize_caret_snaps_mid_utf8_and_clamps_missing_paths() {
         let doc = Document::open("中ab\n\n---\n");
