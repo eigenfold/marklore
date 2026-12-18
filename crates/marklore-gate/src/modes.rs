@@ -2021,7 +2021,7 @@ pub(crate) fn script_type(ed: &Entity<Editor>, any: AnyWindowHandle, text: &str,
 }
 
 #[cfg(all(test, feature = "shot"))]
-pub(crate) use tests::note_painted_frame;
+pub(crate) use tests::{begin_frame_probe, note_painted_frame, take_frame_probe};
 
 #[cfg(test)]
 mod tests {
@@ -2646,10 +2646,21 @@ mod tests {
     }
 
     #[cfg(feature = "shot")]
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct PaintedFrame {
+        pub(crate) scroll_top: gpui::ListOffset,
+        pub(crate) step_px: Option<f32>,
+        pub(crate) target_top: Option<gpui::Pixels>,
+        pub(crate) animating: bool,
+        pub(crate) outline_pending: bool,
+    }
+
+    #[cfg(feature = "shot")]
     struct ModePinFrameProbe {
         editor: gpui::EntityId,
         path: marklore_core::edit::TextPath,
-        tops: Vec<Option<gpui::Pixels>>,
+        last_top: Option<(gpui::ListOffset, u64)>,
+        frames: Vec<PaintedFrame>,
     }
 
     #[cfg(feature = "shot")]
@@ -2658,10 +2669,10 @@ mod tests {
     }
 
     #[cfg(feature = "shot")]
-    struct ProbeGuard;
+    pub(crate) struct FrameProbeGuard;
 
     #[cfg(feature = "shot")]
-    impl Drop for ProbeGuard {
+    impl Drop for FrameProbeGuard {
         fn drop(&mut self) {
             MODE_PIN_PROBE.with(|slot| {
                 *slot.borrow_mut() = None;
@@ -2670,12 +2681,47 @@ mod tests {
     }
 
     #[cfg(feature = "shot")]
+    pub(crate) fn begin_frame_probe(
+        editor: gpui::EntityId,
+        path: marklore_core::edit::TextPath,
+        initial_top: Option<(gpui::ListOffset, u64)>,
+    ) -> FrameProbeGuard {
+        MODE_PIN_PROBE.with(|slot| {
+            *slot.borrow_mut() = Some(ModePinFrameProbe {
+                editor,
+                path,
+                last_top: initial_top,
+                frames: Vec::new(),
+            });
+        });
+        FrameProbeGuard
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn take_frame_probe() -> Vec<PaintedFrame> {
+        MODE_PIN_PROBE
+            .with(|slot| slot.borrow_mut().take().map(|p| p.frames).unwrap_or_default())
+    }
+
+    #[cfg(feature = "shot")]
     pub(crate) fn note_painted_frame(editor: gpui::EntityId, ed: &Editor) {
         MODE_PIN_PROBE.with(|slot| {
             if let Some(probe) = &mut *slot.borrow_mut()
                 && probe.editor == editor
             {
-                probe.tops.push(ed.painted.get(&probe.path).map(|(b, _)| b.top()));
+                let (prev_top, prev_gen) = probe
+                    .last_top
+                    .unwrap_or((gpui::ListOffset::default(), u64::MAX));
+                let (delta, scroll_top, cur_gen) =
+                    ed.list.scroll_delta_from_untracked(prev_top, prev_gen);
+                probe.last_top = Some((scroll_top, cur_gen));
+                probe.frames.push(PaintedFrame {
+                    scroll_top,
+                    step_px: delta.map(f32::from),
+                    target_top: ed.painted.get(&probe.path).map(|(b, _)| b.top()),
+                    animating: ed.smooth_scroll.is_animating(),
+                    outline_pending: ed.has_outline_target(),
+                });
             }
         });
     }
@@ -2689,14 +2735,7 @@ mod tests {
         y0: gpui::Pixels,
         label: &str,
     ) {
-        MODE_PIN_PROBE.with(|slot| {
-            *slot.borrow_mut() = Some(ModePinFrameProbe {
-                editor: ed.entity_id(),
-                path: path.clone(),
-                tops: Vec::new(),
-            });
-        });
-        let _guard = ProbeGuard;
+        let _guard = begin_frame_probe(ed.entity_id(), path.clone(), None);
 
         vcx.update(|w, cx| {
             ed.update(cx, |e, cx| e.set_mode(to, w, cx));
@@ -2707,8 +2746,8 @@ mod tests {
             vcx.run_until_parked();
         }
 
-        let frames = MODE_PIN_PROBE
-            .with(|slot| slot.borrow_mut().take().map(|p| p.tops).unwrap_or_default());
+        let frames: Vec<Option<gpui::Pixels>> =
+            take_frame_probe().into_iter().map(|f| f.target_top).collect();
         assert!(
             frames.len() >= 5,
             "{label}: expected at least 5 frames, got {}",
