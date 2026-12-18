@@ -4969,10 +4969,7 @@ impl Render for Editor {
                                     cx.stop_propagation();
                                     let smooth = zoomer.read(cx).smooth_scroll.clone();
                                     zoomer.update(cx, |e, cx| e.note_manual_scroll(cx));
-                                    match motion {
-                                        crate::smooth_scroll::Motion::Wheel => smooth.scroll_by(delta, window, cx),
-                                        _ => smooth.scroll_by_touchpad(delta, window, cx),
-                                    }
+                                    smooth.scroll_wheel(delta, motion, window, cx);
                                 }
                             }
                         });

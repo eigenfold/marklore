@@ -24,16 +24,18 @@
 //! Smooth scrolling for `ListState`, stepped once per frame as Electron's
 //! reader does (`src/smooth-scroll.js`, setting "触控板、滚轮与滚动条"):
 //! wheel notches, PageUp/PageDown, scrollbar track clicks and large caret
-//! reveals glide on a critically damped spring (tau 70 ms), with mid-glide
-//! wheel notches feeding a first-order filtered target (`aim`, tau 70 ms)
-//! so acceleration stays continuous across notches; precision-touchpad input,
-//! which arrives about every 8 ms out of step with the display, is collected
-//! and followed by exponential smoothing (tau 34 ms), so each frame moves by
-//! an even amount instead of by one input in some frames and two in others.
+//! reveals glide on a critically damped spring (tau 70 ms on the first notch;
+//! once a same-direction notch train establishes an interval, `aim` ramps at
+//! the tracked notch rate and the spring tightens to tau 25 ms so the start
+//! stays crisp while steady notches glide without pulses); precision-touchpad
+//! input, which arrives about every 8 ms out of step with the display, is
+//! collected and followed by exponential smoothing (tau 34 ms), with an 80 ms
+//! stickiness window so trailing `Lines` deltas from touchpad inertia are
+//! kept on `Touchpad` and device switches preserve position and velocity.
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -49,9 +51,9 @@ use crate::scrollbar::{estimated_metrics, scroll_to_estimated};
 pub enum Motion {
     /// Exponential smoothing, tau 34 ms: dense touchpad input.
     Touchpad,
-    /// Critically damped spring, tau 70 ms: sparse jumps (wheel notches,
-    /// pages, track clicks, far caret jumps) keeping speed and acceleration
-    /// continuous across mid-glide notches via a filtered target (`aim`).
+    /// Critically damped spring, tau 70 ms on a single notch; steady notch
+    /// trains track the notch rate via a ramping `aim` with tau 25 ms so the
+    /// start stays crisp while steady scrolling has minimal ripple.
     Wheel,
     /// Exponential smoothing, tau 34 ms: the caret moved past the edge of
     /// the view (arrows, typing). Electron jumps there at once; the gate
@@ -70,7 +72,23 @@ impl Motion {
             Motion::Drag => 30.0,
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Motion::Touchpad => "touchpad",
+            Motion::Wheel => "wheel",
+            Motion::Caret => "caret",
+            Motion::Drag => "drag",
+        }
+    }
 }
+
+const WHEEL_TRAIN_TAU_MS: f64 = 25.0;
+const WHEEL_TRAIN_MAX_GAP_MS: f64 = 300.0;
+const WHEEL_TRAIN_GAP_ALPHA: f64 = 0.2;
+const WHEEL_TRAIN_RATE_ALPHA: f64 = 0.4;
+const WHEEL_TRAIN_HEADROOM: f64 = 1.15;
+const TOUCHPAD_STICKY_MS: u64 = 80;
 
 /// Minimal shift along the vertical axis to bring `[target_top, target_bottom]`
 /// inside `[view_top + margin, view_bottom - margin]`, adapted from Ely's
@@ -135,14 +153,66 @@ impl FrameReason {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputKind {
+    Lines,
+    Pixels,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InputTag {
+    kind: InputKind,
+    reclassified: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FrameInputs {
+    lines: bool,
+    pixels: bool,
+    reclassified_lines: bool,
+}
+
+impl FrameInputs {
+    fn record(&mut self, tag: InputTag) {
+        match (tag.kind, tag.reclassified) {
+            (InputKind::Pixels, _) => self.pixels = true,
+            (InputKind::Lines, false) => self.lines = true,
+            (InputKind::Lines, true) => self.reclassified_lines = true,
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        !self.lines && !self.pixels && !self.reclassified_lines
+    }
+
+    fn write_to(self, out: &mut String) {
+        let mut first = true;
+        for (on, label) in [
+            (self.pixels, "Pixels"),
+            (self.lines, "Lines"),
+            (self.reclassified_lines, "Lines(reclassified)"),
+        ] {
+            if on {
+                if !first {
+                    out.push('+');
+                }
+                out.push_str(label);
+                first = false;
+            }
+        }
+    }
+}
+
 /// Per-frame diagnostic sample kept in memory during a glide when `MARKLORE_FRAME_LOG=1`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FrameRecord {
     ms: f64,
     reason: FrameReason,
+    motion: Motion,
     pos: f64,
     step: f64,
     target: f64,
+    inputs: FrameInputs,
     present_before: u32,
     present_count: Option<u32>,
     shown_refresh: Option<u32>,
@@ -164,11 +234,22 @@ struct State {
     motion: Motion,
     current: f64,
     target: f64,
-    /// Filtered intermediate target that the `Wheel` spring follows so
-    /// mid-glide notches do not jump the spring's acceleration.
+    /// Intermediate target that a `Wheel` notch train tracks at `wheel_rate`.
     aim: f64,
     /// px per ms.
     velocity: f64,
+    /// Effective spring time constant (ms) for an active non-outline `Wheel` glide.
+    wheel_tau: f64,
+    /// Steady ramp speed (px/ms) of `aim` toward `target` during a notch train; 0 when stationary.
+    wheel_rate: f64,
+    /// Time (ms) elapsed since the previous wheel notch in the current glide.
+    notch_age: f64,
+    /// Smoothed interval (ms) between consecutive wheel notches in the current train.
+    notch_gap: f64,
+    /// When the last `Pixels` touchpad event arrived, for the stickiness window.
+    last_pixels: Option<Instant>,
+    /// Wheel/touchpad event kinds received since the previous frame tick.
+    pending_inputs: FrameInputs,
     /// When the last frame's callback ran.
     last: Option<Instant>,
     /// When each frame of the current glide ran, for the log line at its end.
@@ -193,6 +274,12 @@ impl State {
             target: 0.0,
             aim: 0.0,
             velocity: 0.0,
+            wheel_tau: Motion::Wheel.tau_ms(),
+            wheel_rate: 0.0,
+            notch_age: 0.0,
+            notch_gap: 0.0,
+            last_pixels: None,
+            pending_inputs: FrameInputs::default(),
             last: None,
             frames: Vec::new(),
             frame_log: Vec::new(),
@@ -209,20 +296,81 @@ impl State {
         self.current = 0.0;
         self.target = 0.0;
         self.aim = 0.0;
+        self.wheel_tau = Motion::Wheel.tau_ms();
+        self.wheel_rate = 0.0;
+        self.notch_age = 0.0;
+        self.notch_gap = 0.0;
+        self.pending_inputs = FrameInputs::default();
         self.last = None;
         self.frame_log.clear();
+    }
+
+    /// Reclassifies a `Lines` event arriving within `TOUCHPAD_STICKY_MS` of
+    /// the last `Pixels` event as `Touchpad`, without extending the window.
+    fn classify_wheel(&mut self, raw: Motion, now: Instant) -> (Motion, InputTag) {
+        match raw {
+            Motion::Touchpad => {
+                self.last_pixels = Some(now);
+                (
+                    Motion::Touchpad,
+                    InputTag {
+                        kind: InputKind::Pixels,
+                        reclassified: false,
+                    },
+                )
+            }
+            Motion::Wheel => {
+                let sticky = self.last_pixels.is_some_and(|t| {
+                    now.saturating_duration_since(t) <= Duration::from_millis(TOUCHPAD_STICKY_MS)
+                });
+                if sticky {
+                    (
+                        Motion::Touchpad,
+                        InputTag {
+                            kind: InputKind::Lines,
+                            reclassified: true,
+                        },
+                    )
+                } else {
+                    (
+                        Motion::Wheel,
+                        InputTag {
+                            kind: InputKind::Lines,
+                            reclassified: false,
+                        },
+                    )
+                }
+            }
+            other => (
+                other,
+                InputTag {
+                    kind: InputKind::Lines,
+                    reclassified: false,
+                },
+            ),
+        }
+    }
+
+    fn note_input(&mut self, tag: InputTag) {
+        self.pending_inputs.record(tag);
     }
 
     /// Moves the target by `delta` (`min_delta..=max_delta` from where the
     /// list is now), as Electron's `by`: a glide under way keeps its speed.
     fn by(&mut self, delta: f64, motion: Motion, min_delta: f64, max_delta: f64) {
         let was_active = self.active;
+        let prev_motion = self.motion;
         if !self.active {
             self.active = true;
             self.current = 0.0;
             self.target = 0.0;
             self.aim = 0.0;
             self.velocity = 0.0;
+            self.wheel_tau = Motion::Wheel.tau_ms();
+            self.wheel_rate = 0.0;
+            self.notch_age = 0.0;
+            self.notch_gap = 0.0;
+            self.pending_inputs = FrameInputs::default();
             self.last = None;
             self.frames.clear();
             self.frame_log.clear();
@@ -230,14 +378,24 @@ impl State {
             present_samples();
         }
         let left = self.target - self.current;
+        let wheel_to_touchpad =
+            was_active && !self.outline && prev_motion == Motion::Wheel && motion == Motion::Touchpad;
+        let touchpad_to_wheel =
+            was_active && !self.outline && prev_motion == Motion::Touchpad && motion == Motion::Wheel;
         // A caret shift is measured from where the list is now, not from the
         // glide's target: a held arrow key re-aims the glide under way (the
         // farther of the two in one direction) rather than adding to it.
-        let wanted = if motion == Motion::Caret && self.motion == Motion::Caret {
+        let wanted = if motion == Motion::Caret && prev_motion == Motion::Caret {
             if left * delta > 0.0 && left.abs() >= delta.abs() { left } else { delta }
         } else if motion == Motion::Drag {
             // The thumb gives where the page should be: a new aim, from
             // where the list is now.
+            delta
+        } else if wheel_to_touchpad {
+            // Match the running Wheel velocity in Touchpad's exponential model
+            // (`(target - current) / tau_tp`) so the newest device takes over smoothly.
+            self.velocity * Motion::Touchpad.tau_ms() + delta
+        } else if touchpad_to_wheel && left * delta < 0.0 {
             delta
         } else {
             left + delta
@@ -248,8 +406,53 @@ impl State {
         self.target = self.current + remaining;
         if !was_active || motion != Motion::Wheel || self.outline {
             self.aim = self.target;
+            self.wheel_tau = Motion::Wheel.tau_ms();
+            self.wheel_rate = 0.0;
+            self.notch_age = 0.0;
+            self.notch_gap = 0.0;
+        } else if touchpad_to_wheel {
+            self.aim = self.target;
+            self.wheel_rate = 0.0;
+            self.notch_age = 0.0;
+            self.notch_gap = 0.0;
+            self.wheel_tau = if self.velocity != 0.0 && remaining * self.velocity > 0.0 {
+                (remaining / self.velocity).clamp(Motion::Touchpad.tau_ms(), Motion::Wheel.tau_ms())
+            } else {
+                Motion::Wheel.tau_ms()
+            };
         } else {
             self.aim = self.aim.clamp(self.current + min_delta, self.current + hi);
+            let same_dir = (self.target - self.aim) * delta > 0.0
+                && self.velocity * delta >= 0.0
+                && (self.wheel_rate == 0.0 || self.wheel_rate * delta > 0.0);
+            let in_train = same_dir
+                && ((self.notch_age > 0.0 && self.notch_age <= WHEEL_TRAIN_MAX_GAP_MS)
+                    || (self.notch_age == 0.0 && self.notch_gap > 0.0));
+            if in_train {
+                if self.notch_age > 0.0 {
+                    self.notch_gap = if self.notch_gap == 0.0 {
+                        self.notch_age
+                    } else {
+                        (1.0 - WHEEL_TRAIN_GAP_ALPHA) * self.notch_gap
+                            + WHEEL_TRAIN_GAP_ALPHA * self.notch_age
+                    };
+                    self.notch_age = 0.0;
+                }
+                self.wheel_tau = WHEEL_TRAIN_TAU_MS;
+                let want_rate = (self.target - self.aim) / (WHEEL_TRAIN_HEADROOM * self.notch_gap);
+                self.wheel_rate = if self.wheel_rate == 0.0 {
+                    want_rate
+                } else {
+                    (1.0 - WHEEL_TRAIN_RATE_ALPHA) * self.wheel_rate
+                        + WHEEL_TRAIN_RATE_ALPHA * want_rate
+                };
+            } else {
+                self.aim = self.target;
+                self.wheel_tau = Motion::Wheel.tau_ms();
+                self.wheel_rate = 0.0;
+                self.notch_age = 0.0;
+                self.notch_gap = 0.0;
+            }
         }
     }
 
@@ -292,6 +495,7 @@ impl State {
         present_now: u32,
     ) {
         self.frames.push(now);
+        let inputs = std::mem::take(&mut self.pending_inputs);
         if !enabled {
             return;
         }
@@ -304,40 +508,78 @@ impl State {
         self.frame_log.push(FrameRecord {
             ms,
             reason,
+            motion: self.motion,
             pos: self.current,
             step,
             target: self.target,
+            inputs,
             present_before: present_now,
             present_count: None,
             shown_refresh: None,
         });
     }
 
-    /// Exact closed-form step over `dt` ms: for `Wheel` with a mid-glide notch,
-    /// `aim` relaxes toward `target` with `tau` while the critically damped
-    /// spring follows `aim`; all other cases reduce to `aim == target`.
-    /// Returns false once at rest on the target.
+    /// Exact closed-form step over `dt` ms: during a `Wheel` notch train, `aim`
+    /// ramps linearly at `wheel_rate` until it reaches `target` and the spring
+    /// follows `(aim, wheel_rate)` with `wheel_tau`; all other cases reduce to
+    /// `aim == target`, `wheel_rate == 0`. Returns false once at rest on `target`.
     fn step(&mut self, dt: f64) -> bool {
         let before = self.current;
-        let tau = self.motion.tau_ms();
         match self.motion {
             Motion::Wheel | Motion::Drag => {
                 if self.motion == Motion::Drag || self.outline {
                     self.aim = self.target;
+                    self.wheel_rate = 0.0;
                 }
+                let tau = if self.motion == Motion::Wheel && !self.outline {
+                    self.wheel_tau
+                } else {
+                    self.motion.tau_ms()
+                };
                 let w = 1.0 / tau;
-                let e = self.current - self.target;
-                let u = self.aim - self.target;
-                let decay = (-w * dt).exp();
-                let drive = self.velocity + w * e;
-                let wdt = w * dt;
-                self.current = self.target + (e + drive * dt + 0.5 * u * wdt * wdt) * decay;
-                self.velocity = (self.velocity - w * drive * dt
-                    + w * u * wdt * (1.0 - 0.5 * wdt))
-                    * decay;
-                self.aim = self.target + u * decay;
+                let mut rem = dt;
+                if self.wheel_rate != 0.0 {
+                    let dist = self.target - self.aim;
+                    if dist * self.wheel_rate > 0.0 {
+                        let t_hit = dist / self.wheel_rate;
+                        let seg = t_hit.min(rem);
+                        let decay = (-w * seg).exp();
+                        let lag = 2.0 * self.wheel_rate / w;
+                        let a = self.current - (self.aim - lag);
+                        let b = (self.velocity - self.wheel_rate) + w * a;
+                        self.aim += self.wheel_rate * seg;
+                        self.current = (self.aim - lag) + (a + b * seg) * decay;
+                        self.velocity = self.wheel_rate + (b - w * (a + b * seg)) * decay;
+                        rem -= seg;
+                        if t_hit <= dt {
+                            self.aim = self.target;
+                            self.wheel_rate = 0.0;
+                        }
+                    } else {
+                        self.aim = self.target;
+                        self.wheel_rate = 0.0;
+                    }
+                }
+                if rem > 0.0 {
+                    let decay = (-w * rem).exp();
+                    let e = self.current - self.target;
+                    let drive = self.velocity + w * e;
+                    self.current = self.target + (e + drive * rem) * decay;
+                    self.velocity = (self.velocity - w * drive * rem) * decay;
+                    self.aim = self.target;
+                }
+                if self.motion == Motion::Wheel && !self.outline {
+                    self.notch_age += dt;
+                }
             }
-            Motion::Touchpad | Motion::Caret => {
+            Motion::Touchpad => {
+                let tau = Motion::Touchpad.tau_ms();
+                self.current += (self.target - self.current) * (1.0 - (-dt / tau).exp());
+                self.velocity = (self.target - self.current) / tau;
+                self.aim = self.target;
+            }
+            Motion::Caret => {
+                let tau = Motion::Caret.tau_ms();
                 self.current += (self.target - self.current) * (1.0 - (-dt / tau).exp());
                 self.velocity = if dt > 0.0 { (self.current - before) / dt } else { 0.0 };
                 self.aim = self.target;
@@ -350,6 +592,8 @@ impl State {
             self.current = self.target;
             self.aim = self.target;
             self.velocity = 0.0;
+            self.wheel_rate = 0.0;
+            self.wheel_tau = Motion::Wheel.tau_ms();
             return false;
         }
         true
@@ -476,6 +720,18 @@ impl SmoothScroller {
         self.list.pause_idle_measure(false);
     }
 
+    /// Routes a `wheel_dy` event through touchpad stickiness and logs its input kind.
+    pub fn scroll_wheel(
+        self: &Rc<Self>,
+        delta: f32,
+        raw_motion: Motion,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (motion, tag) = self.inner.borrow_mut().classify_wheel(raw_motion, Instant::now());
+        self.start_inner(delta, motion, false, false, Some(tag), window, cx);
+    }
+
     /// Starts or extends a spring glide by `delta` pixels (`> 0`: down):
     /// wheel notches, pages, track clicks.
     pub fn scroll_by(self: &Rc<Self>, delta: f32, window: &mut Window, cx: &mut App) {
@@ -487,7 +743,7 @@ impl SmoothScroller {
     /// settle quickly before final heading alignment.
     pub fn scroll_for_outline(self: &Rc<Self>, delta: f32, fast: bool, window: &mut Window, cx: &mut App) {
         let motion = if fast { Motion::Drag } else { Motion::Wheel };
-        self.start_inner(delta, motion, false, true, window, cx);
+        self.start_inner(delta, motion, false, true, None, window, cx);
     }
 
     /// Follows precision-touchpad input by `delta` pixels, smoothed.
@@ -515,7 +771,7 @@ impl SmoothScroller {
     }
 
     fn start(self: &Rc<Self>, delta: f32, motion: Motion, reveal: bool, window: &mut Window, cx: &mut App) {
-        self.start_inner(delta, motion, reveal, false, window, cx);
+        self.start_inner(delta, motion, reveal, false, None, window, cx);
     }
 
     fn start_inner(
@@ -524,6 +780,7 @@ impl SmoothScroller {
         motion: Motion,
         reveal: bool,
         outline: bool,
+        input: Option<InputTag>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -582,6 +839,9 @@ impl SmoothScroller {
         s.pending_reveal |= reveal;
         // Bounds are from where the list is now, which `current` stands for.
         s.by(f64::from(delta), motion, f64::from(min_delta), f64::from(max_delta));
+        if let Some(tag) = input {
+            s.note_input(tag);
+        }
         let epoch = s.epoch;
         if !s.scheduled {
             s.scheduled = true;
@@ -876,10 +1136,7 @@ impl PanelScroller {
                 if clamped == 0.0 && !smooth.is_animating() {
                     return false;
                 }
-                match motion {
-                    Motion::Wheel => smooth.scroll_by(delta, window, cx),
-                    _ => smooth.scroll_by_touchpad(delta, window, cx),
-                }
+                smooth.scroll_wheel(delta, motion, window, cx);
                 true
             }
             ScrollTarget::Handle(handle) => {
@@ -890,6 +1147,7 @@ impl PanelScroller {
                 if clamped == 0.0 && !self.state.active {
                     return false;
                 }
+                let (motion, _tag) = self.state.classify_wheel(motion, Instant::now());
                 if is_instant(motion, cx) {
                     self.state.stop();
                     self.last_placed = None;
@@ -920,6 +1178,7 @@ impl PanelScroller {
                 if clamped == 0.0 && !self.state.active {
                     return false;
                 }
+                let (motion, _tag) = self.state.classify_wheel(motion, Instant::now());
                 if is_instant(motion, cx) {
                     self.state.stop();
                     self.last_placed = None;
@@ -1155,8 +1414,8 @@ pub(crate) fn smooth_div(id: impl Into<ElementId>, inner: Stateful<Div>) -> Smoo
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameReason, FrameRecord, Motion, State, bring_into_view_shift, ctrl_wheel_zoom,
-        format_frame_record, wheel_dy,
+        FrameInputs, FrameReason, FrameRecord, InputKind, InputTag, Motion, State,
+        bring_into_view_shift, ctrl_wheel_zoom, format_frame_record, wheel_dy,
     };
     use gpui::{ScrollDelta, point, px};
 
@@ -1223,66 +1482,104 @@ mod tests {
             assert!(frames < 200);
         }
         assert_eq!(s.current, 100.0);
-        assert!((28..=42).contains(&frames), "{frames} frames");
+        assert_eq!(frames, 35);
     }
 
     #[test]
-    fn wheel_steady_notches_halve_step_ripple() {
-        let mut s = State::new();
-        let mut old_cur = 0.0_f64;
-        let mut old_vel = 0.0_f64;
-        let mut old_target = 0.0_f64;
-        let w = 1.0 / 70.0;
-        let decay = (-w * FRAME).exp();
-
-        let mut new_steps = Vec::with_capacity(120);
-        let mut old_steps = Vec::with_capacity(120);
-        let mut t_in = 0.0_f64;
-        let mut notches = 0_usize;
-
-        for frame in 1..=120 {
-            let t = frame as f64 * FRAME;
-            while t_in <= t {
-                s.by(100.0, Motion::Wheel, -1e5, 1e5);
-                old_target += 100.0;
-                notches += 1;
-                t_in += 125.0;
-            }
-            let prev_new = s.current;
-            s.step(FRAME);
-            new_steps.push(s.current - prev_new);
-
-            let prev_old = old_cur;
-            let e = old_cur - old_target;
-            let drive = old_vel + w * e;
-            old_cur = old_target + (e + drive * FRAME) * decay;
-            old_vel = (old_vel - w * drive * FRAME) * decay;
-            old_steps.push(old_cur - prev_old);
-        }
-
+    fn wheel_steady_notches_match_start_lag_and_cut_ripple() {
         let max_rel_change = |steps: &[f64]| -> f64 {
             steps
                 .windows(2)
                 .map(|win| (win[1] - win[0]).abs() / win[1].abs())
                 .fold(0.0_f64, f64::max)
         };
-        // After the first 300 ms (18 frames at 60 Hz).
-        let old_ripple = max_rel_change(&old_steps[18..]);
-        let new_ripple = max_rel_change(&new_steps[18..]);
-        assert!(old_ripple > 0.15, "baseline ripple {old_ripple:.4}");
-        assert!(
-            new_ripple <= old_ripple * 0.5,
-            "new ripple {new_ripple:.4} vs old {old_ripple:.4}"
-        );
 
-        let total_target = notches as f64 * 100.0;
-        let mut tail_frames = 0;
-        while s.step(FRAME) {
-            assert!(s.current <= total_target + 1e-9);
-            tail_frames += 1;
-            assert!(tail_frames < 200);
+        for gap in [125.0_f64, 80.0_f64] {
+            let mut s = State::new();
+            let mut old_cur = 0.0_f64;
+            let mut old_vel = 0.0_f64;
+            let mut old_target = 0.0_f64;
+            let w = 1.0 / 70.0;
+            let decay = (-w * FRAME).exp();
+
+            let mut new_steps = Vec::with_capacity(120);
+            let mut old_steps = Vec::with_capacity(120);
+            let mut new_lags = Vec::with_capacity(102);
+            let mut old_lags = Vec::with_capacity(102);
+            let mut new_100 = 0.0_f64;
+            let mut old_100 = 0.0_f64;
+            let mut new_250 = 0.0_f64;
+            let mut old_250 = 0.0_f64;
+            let mut new_lag_1s = 0.0_f64;
+            let mut old_lag_1s = 0.0_f64;
+            let mut t_in = 0.0_f64;
+            let mut notches = 0_usize;
+
+            for frame in 1..=120 {
+                let t = frame as f64 * FRAME;
+                while t_in <= t {
+                    s.by(100.0, Motion::Wheel, -1e5, 1e5);
+                    old_target += 100.0;
+                    notches += 1;
+                    t_in += gap;
+                }
+                let prev_new = s.current;
+                s.step(FRAME);
+                new_steps.push(s.current - prev_new);
+
+                let prev_old = old_cur;
+                let e = old_cur - old_target;
+                let drive = old_vel + w * e;
+                old_cur = old_target + (e + drive * FRAME) * decay;
+                old_vel = (old_vel - w * drive * FRAME) * decay;
+                old_steps.push(old_cur - prev_old);
+
+                if frame == 6 {
+                    new_100 = s.current;
+                    old_100 = old_cur;
+                } else if frame == 15 {
+                    new_250 = s.current;
+                    old_250 = old_cur;
+                } else if frame == 60 {
+                    new_lag_1s = s.target - s.current;
+                    old_lag_1s = old_target - old_cur;
+                }
+                if frame > 18 {
+                    new_lags.push(s.target - s.current);
+                    old_lags.push(old_target - old_cur);
+                }
+            }
+
+            assert!(new_100 >= old_100, "gap {gap}: @100ms {new_100:.2} vs old {old_100:.2}");
+            assert!(new_250 >= old_250, "gap {gap}: @250ms {new_250:.2} vs old {old_250:.2}");
+            assert!(
+                new_lag_1s <= old_lag_1s,
+                "gap {gap}: lag@1s {new_lag_1s:.2} vs old {old_lag_1s:.2}"
+            );
+            let new_mean_lag = new_lags.iter().sum::<f64>() / new_lags.len() as f64;
+            let old_mean_lag = old_lags.iter().sum::<f64>() / old_lags.len() as f64;
+            assert!(
+                new_mean_lag <= old_mean_lag,
+                "gap {gap}: mean lag {new_mean_lag:.2} vs old {old_mean_lag:.2}"
+            );
+
+            // After the first 300 ms (18 frames at 60 Hz).
+            let old_ripple = max_rel_change(&old_steps[18..]);
+            let new_ripple = max_rel_change(&new_steps[18..]);
+            assert!(
+                new_ripple <= old_ripple * 0.6,
+                "gap {gap}: new ripple {new_ripple:.4} vs old {old_ripple:.4}"
+            );
+
+            let total_target = notches as f64 * 100.0;
+            let mut tail_frames = 0;
+            while s.step(FRAME) {
+                assert!(s.current <= total_target + 1e-9);
+                tail_frames += 1;
+                assert!(tail_frames < 200);
+            }
+            assert_eq!(s.current, total_target);
         }
-        assert_eq!(s.current, total_target);
     }
 
     #[test]
@@ -1305,6 +1602,7 @@ mod tests {
         assert!((a.current - b.current).abs() < 1e-9);
         assert!((a.velocity - b.velocity).abs() < 1e-9);
         assert!((a.aim - b.aim).abs() < 1e-9);
+        assert!((a.wheel_rate - b.wheel_rate).abs() < 1e-9);
 
         let mut frames = 0;
         while a.step(FRAME) {
@@ -1313,6 +1611,148 @@ mod tests {
             assert!(frames < 200);
         }
         assert_eq!(a.current, 200.0);
+    }
+
+    #[test]
+    fn touchpad_stickiness_reclassifies_lines_within_window() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut s = State::new();
+
+        assert_eq!(
+            s.classify_wheel(Motion::Wheel, t0),
+            (
+                Motion::Wheel,
+                InputTag {
+                    kind: InputKind::Lines,
+                    reclassified: false,
+                }
+            )
+        );
+        assert_eq!(
+            s.classify_wheel(Motion::Touchpad, t0),
+            (
+                Motion::Touchpad,
+                InputTag {
+                    kind: InputKind::Pixels,
+                    reclassified: false,
+                }
+            )
+        );
+        assert_eq!(
+            s.classify_wheel(Motion::Wheel, t0 + Duration::from_millis(40)),
+            (
+                Motion::Touchpad,
+                InputTag {
+                    kind: InputKind::Lines,
+                    reclassified: true,
+                }
+            )
+        );
+        // At the 80 ms boundary, still sticky; reclassified Lines do not extend the window.
+        assert_eq!(
+            s.classify_wheel(Motion::Wheel, t0 + Duration::from_millis(80)),
+            (
+                Motion::Touchpad,
+                InputTag {
+                    kind: InputKind::Lines,
+                    reclassified: true,
+                }
+            )
+        );
+        assert_eq!(
+            s.classify_wheel(Motion::Wheel, t0 + Duration::from_millis(81)),
+            (
+                Motion::Wheel,
+                InputTag {
+                    kind: InputKind::Lines,
+                    reclassified: false,
+                }
+            )
+        );
+
+        // Stickiness persists after a glide finishes so trailing inertia Lines stay Touchpad.
+        let t1 = t0 + Duration::from_millis(200);
+        assert_eq!(s.classify_wheel(Motion::Touchpad, t1).0, Motion::Touchpad);
+        s.stop();
+        assert_eq!(
+            s.classify_wheel(Motion::Wheel, t1 + Duration::from_millis(40)),
+            (
+                Motion::Touchpad,
+                InputTag {
+                    kind: InputKind::Lines,
+                    reclassified: true,
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn device_switch_keeps_speed_continuous() {
+        // Wheel -> Touchpad during an active wheel notch train: speed stays within 25% of prior frame.
+        let mut s = State::new();
+        let mut t_in = 0.0_f64;
+        let mut step_before = 0.0_f64;
+        for frame in 1..=16 {
+            let t = frame as f64 * FRAME;
+            while t_in <= t {
+                s.by(100.0, Motion::Wheel, -1e5, 1e5);
+                t_in += 125.0;
+            }
+            let prev = s.current;
+            s.step(FRAME);
+            step_before = s.current - prev;
+        }
+        let v_before = s.velocity;
+        s.by(4.0, Motion::Touchpad, -1e5, 1e5);
+        let prev = s.current;
+        s.step(FRAME);
+        let step_after = s.current - prev;
+        assert!(step_after > 0.0);
+        assert!(
+            (step_after - step_before).abs() / step_before < 0.25,
+            "W->T step {step_before:.2} -> {step_after:.2}"
+        );
+        assert!(
+            ((step_after / FRAME) - v_before).abs() / v_before < 0.25,
+            "W->T speed {v_before:.3} -> {:.3}",
+            step_after / FRAME
+        );
+        let target = s.target;
+        let mut frames = 0;
+        while s.step(FRAME) {
+            frames += 1;
+            assert!(frames < 200);
+        }
+        assert_eq!(s.current, target);
+
+        // Touchpad -> Wheel across moderate (15 px/frame), fast (50), and flick (200) speeds:
+        // initial spring speed stays within 25% of touchpad velocity and settles without overshoot.
+        for tp_step in [15.0_f64, 50.0_f64, 200.0_f64] {
+            let mut s = State::new();
+            for _ in 0..6 {
+                s.by(tp_step, Motion::Touchpad, -1e5, 1e5);
+                s.step(FRAME);
+            }
+            let v_before = s.velocity;
+            s.by(100.0, Motion::Wheel, -1e5, 1e5);
+            let target = s.target;
+            let prev = s.current;
+            s.step(FRAME);
+            let step_after = s.current - prev;
+            assert!(
+                ((step_after / FRAME) - v_before).abs() / v_before < 0.25,
+                "T->W({tp_step}) speed {v_before:.3} -> {:.3}",
+                step_after / FRAME
+            );
+            let mut frames = 0;
+            while s.step(FRAME) {
+                assert!(s.current <= target + 1e-9, "T->W({tp_step}) overshot {target}");
+                frames += 1;
+                assert!(frames < 200);
+            }
+            assert_eq!(s.current, target);
+        }
     }
 
     #[test]
@@ -1564,61 +2004,81 @@ mod tests {
         let immediate = FrameRecord {
             ms: 0.0,
             reason: FrameReason::Immediate,
+            motion: Motion::Wheel,
             pos: 12.5,
             step: 12.5,
             target: 100.0,
+            inputs: FrameInputs {
+                lines: true,
+                pixels: false,
+                reclassified_lines: false,
+            },
             present_before: 41,
             present_count: Some(42),
             shown_refresh: Some(1000),
         };
         assert_eq!(
             format_frame_record(0, &immediate),
-            "  frame #0: t=0.0ms reason=immediate pos=12.50 step=+12.50 target=100.00 present=42 refresh=1000"
+            "  frame #0: t=0.0ms reason=immediate motion=wheel pos=12.50 step=+12.50 target=100.00 in=Lines present=42 refresh=1000"
         );
 
         let paced = FrameRecord {
             ms: 16.7,
             reason: FrameReason::Paced,
+            motion: Motion::Touchpad,
             pos: 31.25,
             step: 18.75,
             target: 100.0,
+            inputs: FrameInputs {
+                lines: false,
+                pixels: true,
+                reclassified_lines: true,
+            },
             present_before: 42,
             present_count: Some(43),
             shown_refresh: Some(1001),
         };
         assert_eq!(
             format_frame_record(1, &paced),
-            "  frame #1: t=16.7ms reason=paced pos=31.25 step=+18.75 target=100.00 present=43 refresh=1001"
+            "  frame #1: t=16.7ms reason=paced motion=touchpad pos=31.25 step=+18.75 target=100.00 in=Pixels+Lines(reclassified) present=43 refresh=1001"
         );
 
         let refresh = FrameRecord {
             ms: 22.0,
             reason: FrameReason::Refresh,
+            motion: Motion::Caret,
             pos: 26.25,
             step: -5.0,
             target: 0.0,
+            inputs: FrameInputs::default(),
             present_before: 43,
             present_count: Some(44),
             shown_refresh: None,
         };
         assert_eq!(
             format_frame_record(2, &refresh),
-            "  frame #2: t=22.0ms reason=refresh pos=26.25 step=-5.00 target=0.00 present=44"
+            "  frame #2: t=22.0ms reason=refresh motion=caret pos=26.25 step=-5.00 target=0.00 present=44"
         );
 
         let other = FrameRecord {
             ms: 27.5,
             reason: FrameReason::Other,
+            motion: Motion::Drag,
             pos: 20.0,
             step: -6.25,
             target: 0.0,
+            inputs: FrameInputs {
+                lines: false,
+                pixels: false,
+                reclassified_lines: true,
+            },
             present_before: 44,
             present_count: None,
             shown_refresh: None,
         };
         assert_eq!(
             format_frame_record(3, &other),
-            "  frame #3: t=27.5ms reason=other pos=20.00 step=-6.25 target=0.00"
+            "  frame #3: t=27.5ms reason=other motion=drag pos=20.00 step=-6.25 target=0.00 in=Lines(reclassified)"
         );
     }
 
@@ -1629,8 +2089,13 @@ mod tests {
 
         let mut off = State::new();
         off.by(100.0, Motion::Wheel, -1e4, 1e4);
+        off.note_input(InputTag {
+            kind: InputKind::Lines,
+            reclassified: false,
+        });
         off.step(FRAME);
         off.record_frame(t0, false, FrameReason::Immediate, off.current, 1);
+        assert!(off.pending_inputs.is_empty());
         off.step(FRAME);
         off.record_frame(t0 + Duration::from_millis(16), false, FrameReason::Paced, 10.0, 2);
         assert_eq!(off.frames.len(), 2);
@@ -1638,6 +2103,10 @@ mod tests {
 
         let mut on = State::new();
         on.by(100.0, Motion::Wheel, -1e4, 1e4);
+        on.note_input(InputTag {
+            kind: InputKind::Lines,
+            reclassified: false,
+        });
         let prev0 = on.current;
         on.step(FRAME);
         let step0 = on.current - prev0;
@@ -1648,6 +2117,11 @@ mod tests {
         let step1 = on.current - prev1;
         on.record_frame(t0 + Duration::from_millis(16), true, FrameReason::Paced, step1, 11);
 
+        on.by(4.0, Motion::Touchpad, -1e4, 1e4);
+        on.note_input(InputTag {
+            kind: InputKind::Lines,
+            reclassified: true,
+        });
         let prev2 = on.current;
         on.step(FRAME);
         let step2 = on.current - prev2;
@@ -1656,17 +2130,23 @@ mod tests {
         assert_eq!(on.frame_log.len(), 3);
         assert_eq!(on.frame_log[0].ms, 0.0);
         assert_eq!(on.frame_log[0].reason, FrameReason::Immediate);
+        assert_eq!(on.frame_log[0].motion, Motion::Wheel);
+        assert!(on.frame_log[0].inputs.lines);
         assert_eq!(on.frame_log[0].step, step0);
         assert_eq!(on.frame_log[0].target, 100.0);
         assert_eq!(on.frame_log[0].present_count, Some(11));
 
         assert!((on.frame_log[1].ms - 16.0).abs() < 1e-6);
         assert_eq!(on.frame_log[1].reason, FrameReason::Paced);
+        assert_eq!(on.frame_log[1].motion, Motion::Wheel);
+        assert!(on.frame_log[1].inputs.is_empty());
         assert_eq!(on.frame_log[1].step, step1);
         assert_eq!(on.frame_log[1].present_count, None);
 
         assert!((on.frame_log[2].ms - 21.0).abs() < 1e-6);
         assert_eq!(on.frame_log[2].reason, FrameReason::Other);
+        assert_eq!(on.frame_log[2].motion, Motion::Touchpad);
+        assert!(on.frame_log[2].inputs.reclassified_lines);
         assert_eq!(on.frame_log[2].step, step2);
         assert_eq!(on.frame_log[2].present_count, None);
 
@@ -1731,13 +2211,18 @@ fn attach_present_refreshes(_records: &mut [FrameRecord], _samples: &[()]) {}
 fn format_frame_record(index: usize, rec: &FrameRecord) -> String {
     use std::fmt::Write as _;
     let mut line = format!(
-        "  frame #{index}: t={:.1}ms reason={} pos={:.2} step={:+.2} target={:.2}",
+        "  frame #{index}: t={:.1}ms reason={} motion={} pos={:.2} step={:+.2} target={:.2}",
         rec.ms,
         rec.reason.as_str(),
+        rec.motion.as_str(),
         rec.pos,
         rec.step,
         rec.target,
     );
+    if !rec.inputs.is_empty() {
+        line.push_str(" in=");
+        rec.inputs.write_to(&mut line);
+    }
     if let Some(present) = rec.present_count {
         let _ = write!(line, " present={present}");
     }
