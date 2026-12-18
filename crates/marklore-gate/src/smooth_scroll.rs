@@ -24,11 +24,12 @@
 //! Smooth scrolling for `ListState`, stepped once per frame as Electron's
 //! reader does (`src/smooth-scroll.js`, setting "触控板、滚轮与滚动条"):
 //! wheel notches, PageUp/PageDown, scrollbar track clicks and large caret
-//! reveals glide on a critically damped spring (tau 70 ms), so a series of
-//! notches merges into one even glide; precision-touchpad input, which
-//! arrives about every 8 ms out of step with the display, is collected and
-//! followed by exponential smoothing (tau 34 ms), so each frame moves by an
-//! even amount instead of by one input in some frames and two in others.
+//! reveals glide on a critically damped spring (tau 70 ms), with mid-glide
+//! wheel notches feeding a first-order filtered target (`aim`, tau 70 ms)
+//! so acceleration stays continuous across notches; precision-touchpad input,
+//! which arrives about every 8 ms out of step with the display, is collected
+//! and followed by exponential smoothing (tau 34 ms), so each frame moves by
+//! an even amount instead of by one input in some frames and two in others.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -49,7 +50,8 @@ pub enum Motion {
     /// Exponential smoothing, tau 34 ms: dense touchpad input.
     Touchpad,
     /// Critically damped spring, tau 70 ms: sparse jumps (wheel notches,
-    /// pages, track clicks, far caret jumps) with the speed kept across them.
+    /// pages, track clicks, far caret jumps) keeping speed and acceleration
+    /// continuous across mid-glide notches via a filtered target (`aim`).
     Wheel,
     /// Exponential smoothing, tau 34 ms: the caret moved past the edge of
     /// the view (arrows, typing). Electron jumps there at once; the gate
@@ -162,6 +164,9 @@ struct State {
     motion: Motion,
     current: f64,
     target: f64,
+    /// Filtered intermediate target that the `Wheel` spring follows so
+    /// mid-glide notches do not jump the spring's acceleration.
+    aim: f64,
     /// px per ms.
     velocity: f64,
     /// When the last frame's callback ran.
@@ -186,6 +191,7 @@ impl State {
             motion: Motion::Wheel,
             current: 0.0,
             target: 0.0,
+            aim: 0.0,
             velocity: 0.0,
             last: None,
             frames: Vec::new(),
@@ -202,6 +208,7 @@ impl State {
         self.velocity = 0.0;
         self.current = 0.0;
         self.target = 0.0;
+        self.aim = 0.0;
         self.last = None;
         self.frame_log.clear();
     }
@@ -209,10 +216,12 @@ impl State {
     /// Moves the target by `delta` (`min_delta..=max_delta` from where the
     /// list is now), as Electron's `by`: a glide under way keeps its speed.
     fn by(&mut self, delta: f64, motion: Motion, min_delta: f64, max_delta: f64) {
+        let was_active = self.active;
         if !self.active {
             self.active = true;
             self.current = 0.0;
             self.target = 0.0;
+            self.aim = 0.0;
             self.velocity = 0.0;
             self.last = None;
             self.frames.clear();
@@ -234,8 +243,14 @@ impl State {
             left + delta
         };
         self.motion = motion;
-        let remaining = wanted.clamp(min_delta, max_delta.max(min_delta));
+        let hi = max_delta.max(min_delta);
+        let remaining = wanted.clamp(min_delta, hi);
         self.target = self.current + remaining;
+        if !was_active || motion != Motion::Wheel || self.outline {
+            self.aim = self.target;
+        } else {
+            self.aim = self.aim.clamp(self.current + min_delta, self.current + hi);
+        }
     }
 
     /// Re-aims an active outline glide to `remaining` pixels from `current`
@@ -298,27 +313,42 @@ impl State {
         });
     }
 
-    /// Electron's step: the exact critically damped spring, or exponential
-    /// smoothing, over `dt` ms. Returns false once at rest on the target.
+    /// Exact closed-form step over `dt` ms: for `Wheel` with a mid-glide notch,
+    /// `aim` relaxes toward `target` with `tau` while the critically damped
+    /// spring follows `aim`; all other cases reduce to `aim == target`.
+    /// Returns false once at rest on the target.
     fn step(&mut self, dt: f64) -> bool {
         let before = self.current;
         let tau = self.motion.tau_ms();
         match self.motion {
             Motion::Wheel | Motion::Drag => {
+                if self.motion == Motion::Drag || self.outline {
+                    self.aim = self.target;
+                }
                 let w = 1.0 / tau;
                 let e = self.current - self.target;
+                let u = self.aim - self.target;
                 let decay = (-w * dt).exp();
                 let drive = self.velocity + w * e;
-                self.current = self.target + (e + drive * dt) * decay;
-                self.velocity = (self.velocity - w * drive * dt) * decay;
+                let wdt = w * dt;
+                self.current = self.target + (e + drive * dt + 0.5 * u * wdt * wdt) * decay;
+                self.velocity = (self.velocity - w * drive * dt
+                    + w * u * wdt * (1.0 - 0.5 * wdt))
+                    * decay;
+                self.aim = self.target + u * decay;
             }
             Motion::Touchpad | Motion::Caret => {
                 self.current += (self.target - self.current) * (1.0 - (-dt / tau).exp());
                 self.velocity = if dt > 0.0 { (self.current - before) / dt } else { 0.0 };
+                self.aim = self.target;
             }
         }
-        if (self.target - self.current).abs() < 0.25 && self.velocity.abs() < 0.02 {
+        if (self.target - self.current).abs() < 0.25
+            && (self.target - self.aim).abs() < 0.25
+            && self.velocity.abs() < 0.02
+        {
             self.current = self.target;
+            self.aim = self.target;
             self.velocity = 0.0;
             return false;
         }
@@ -1174,6 +1204,115 @@ mod tests {
             assert!(frames < 200);
         }
         assert_eq!(s.current, 200.0);
+    }
+
+    #[test]
+    fn wheel_single_notch_settles_without_overshoot() {
+        let mut s = State::new();
+        s.by(100.0, Motion::Wheel, -1e4, 1e4);
+        let mut last = 0.0;
+        let mut frames = 0;
+        loop {
+            frames += 1;
+            let anim = s.step(FRAME);
+            assert!(s.current > last && s.current <= 100.0, "frame {frames}: {}", s.current);
+            last = s.current;
+            if !anim {
+                break;
+            }
+            assert!(frames < 200);
+        }
+        assert_eq!(s.current, 100.0);
+        assert!((28..=42).contains(&frames), "{frames} frames");
+    }
+
+    #[test]
+    fn wheel_steady_notches_halve_step_ripple() {
+        let mut s = State::new();
+        let mut old_cur = 0.0_f64;
+        let mut old_vel = 0.0_f64;
+        let mut old_target = 0.0_f64;
+        let w = 1.0 / 70.0;
+        let decay = (-w * FRAME).exp();
+
+        let mut new_steps = Vec::with_capacity(120);
+        let mut old_steps = Vec::with_capacity(120);
+        let mut t_in = 0.0_f64;
+        let mut notches = 0_usize;
+
+        for frame in 1..=120 {
+            let t = frame as f64 * FRAME;
+            while t_in <= t {
+                s.by(100.0, Motion::Wheel, -1e5, 1e5);
+                old_target += 100.0;
+                notches += 1;
+                t_in += 125.0;
+            }
+            let prev_new = s.current;
+            s.step(FRAME);
+            new_steps.push(s.current - prev_new);
+
+            let prev_old = old_cur;
+            let e = old_cur - old_target;
+            let drive = old_vel + w * e;
+            old_cur = old_target + (e + drive * FRAME) * decay;
+            old_vel = (old_vel - w * drive * FRAME) * decay;
+            old_steps.push(old_cur - prev_old);
+        }
+
+        let max_rel_change = |steps: &[f64]| -> f64 {
+            steps
+                .windows(2)
+                .map(|win| (win[1] - win[0]).abs() / win[1].abs())
+                .fold(0.0_f64, f64::max)
+        };
+        // After the first 300 ms (18 frames at 60 Hz).
+        let old_ripple = max_rel_change(&old_steps[18..]);
+        let new_ripple = max_rel_change(&new_steps[18..]);
+        assert!(old_ripple > 0.15, "baseline ripple {old_ripple:.4}");
+        assert!(
+            new_ripple <= old_ripple * 0.5,
+            "new ripple {new_ripple:.4} vs old {old_ripple:.4}"
+        );
+
+        let total_target = notches as f64 * 100.0;
+        let mut tail_frames = 0;
+        while s.step(FRAME) {
+            assert!(s.current <= total_target + 1e-9);
+            tail_frames += 1;
+            assert!(tail_frames < 200);
+        }
+        assert_eq!(s.current, total_target);
+    }
+
+    #[test]
+    fn wheel_mid_glide_step_is_exact_for_any_dt() {
+        let make = || {
+            let mut s = State::new();
+            s.by(100.0, Motion::Wheel, -1e4, 1e4);
+            for _ in 0..5 {
+                s.step(FRAME);
+            }
+            s.by(100.0, Motion::Wheel, -1e4, 1e4);
+            s
+        };
+        let mut a = make();
+        let mut b = make();
+        for dt in [FRAME, FRAME, 2.0 * FRAME, FRAME, 3.0 * FRAME] {
+            a.step(dt);
+        }
+        b.step(8.0 * FRAME);
+        assert!((a.current - b.current).abs() < 1e-9);
+        assert!((a.velocity - b.velocity).abs() < 1e-9);
+        assert!((a.aim - b.aim).abs() < 1e-9);
+
+        let mut frames = 0;
+        while a.step(FRAME) {
+            assert!(a.current <= 200.0 + 1e-9);
+            frames += 1;
+            assert!(frames < 200);
+        }
+        assert_eq!(a.current, 200.0);
     }
 
     #[test]
