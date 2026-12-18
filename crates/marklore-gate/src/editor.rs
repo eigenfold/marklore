@@ -2456,18 +2456,26 @@ impl Editor {
         if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() {
             return;
         }
-        if markdown && !self.preflight_table_paste(text, cx) {
-            return;
-        }
+        let mut prepared = if markdown {
+            match self.preflight_table_paste(text, cx) {
+                crate::tablemenu::TablePastePreflight::Refused => return,
+                crate::tablemenu::TablePastePreflight::Prepared(ready) => Some(ready),
+                crate::tablemenu::TablePastePreflight::NotHandled => None,
+            }
+        } else {
+            None
+        };
         self.stored_marks = None;
         if self.node_selection().is_some() {
             self.checkpoint_isolated();
             let Some((lo, hi)) = self.take_node_selection(NodeEdit::ReplaceBlock) else { return };
-            self.caret = if markdown {
-                self.doc.paste(&self.caret, text)
-            } else {
-                self.doc.paste_plain(&self.caret, text)
-            };
+            if !self.commit_prepared_table_paste(&mut prepared) {
+                self.caret = if markdown {
+                    self.doc.paste(&self.caret, text)
+                } else {
+                    self.doc.paste_plain(&self.caret, text)
+                };
+            }
             self.edited_span(lo, hi, cx);
             return;
         }
@@ -2486,7 +2494,7 @@ impl Editor {
                 }
             }
         }
-        if self.paste_cells_with(text, markdown, None, cx) {
+        if self.paste_cells_with_prepared(text, markdown, None, &mut prepared, cx) {
             return;
         }
         let gap_block = self.materialize_quote_gap().or_else(|| self.materialize_block_gap());
@@ -2502,11 +2510,13 @@ impl Editor {
             lo = lo.min(gb);
             hi = hi.max(gb + 1);
         }
-        self.caret = if markdown {
-            self.doc.paste(&self.caret, text)
-        } else {
-            self.doc.paste_plain(&self.caret, text)
-        };
+        if !self.commit_prepared_table_paste(&mut prepared) {
+            self.caret = if markdown {
+                self.doc.paste(&self.caret, text)
+            } else {
+                self.doc.paste_plain(&self.caret, text)
+            };
+        }
         self.edited_span(lo, hi, cx);
     }
 

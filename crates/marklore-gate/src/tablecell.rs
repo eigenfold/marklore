@@ -719,6 +719,17 @@ impl Editor {
     /// it), the result selected; other text over selected cells fills each
     /// of them; in a cell, `paste_in_cell`. `true` when handled here.
     pub(crate) fn paste_cells_with(&mut self, text: &str, markdown: bool, html: Option<&str>, cx: &mut Context<Self>) -> bool {
+        self.paste_cells_with_prepared(text, markdown, html, &mut None, cx)
+    }
+
+    pub(crate) fn paste_cells_with_prepared(
+        &mut self,
+        text: &str,
+        markdown: bool,
+        html: Option<&str>,
+        prepared: &mut Option<crate::tablemenu::PreparedTablePaste>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let sel = self.valid_cell_sel();
         if sel.is_none() && self.caret.path.cell.is_none() {
             return false;
@@ -773,14 +784,20 @@ impl Editor {
             }
             return true;
         }
-        let (caret, rect) = if let Some(html_str) = html {
-            self.doc.paste_html(&self.caret, html_str, text, markdown)
+        let rect = if let Some(html_str) = html {
+            let (caret, rect) = self.doc.paste_html(&self.caret, html_str, text, markdown);
+            self.caret = caret;
+            rect
         } else if markdown && parsed_cells.is_none() {
-            (self.doc.paste(&self.caret, text), None)
+            if !self.commit_prepared_table_paste(prepared) {
+                self.caret = self.doc.paste(&self.caret, text);
+            }
+            None
         } else {
-            self.doc.paste_into_cell_with(&self.caret, text, markdown)
+            let (caret, rect) = self.doc.paste_into_cell_with(&self.caret, text, markdown);
+            self.caret = caret;
+            rect
         };
-        self.caret = caret;
         let (lo, hi) = span.unwrap_or((block, block + 1));
         self.edited_span(lo, hi, cx);
         if let Some(rect) = rect {

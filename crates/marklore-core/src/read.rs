@@ -2104,6 +2104,45 @@ mod tests {
             "123. item\n\n     ```rust\n     let a = 1;\n    code\n",
             "123. item\n\n     ```rust\n     let a = 1;\n\tcode\n",
             "- item\n\n  # heading\n short\n",
+            // Deeper nesting: list inside list (exit inner only; exit both).
+            "- outer\n  - inner\n    ```rust\n    let a = 1;\n  middle\n",
+            "- outer\n  - inner\n    ```rust\n    let a = 1;\n outside\n",
+            // Deeper nesting: fence inside blockquote inside list.
+            "- item\n\n  > ```rust\n  > let a = 1;\n short\n",
+            "- item\n\n  > ```rust\n  > let a = 1;\n  short\n",
+            "- item\n\n  > ```rust\n  > let a = 1;\n > quote\n",
+            // Indents of 2, 3, 5, 6, 7 spaces (4 spaces is covered above).
+            "1. item\n\n   ```rust\n   let a = 1;\n  short\n",
+            "10. item\n\n    ```rust\n    let a = 1;\n   short\n",
+            "1234. item\n\n      ```rust\n      let a = 1;\n     code\n",
+            "12345. item\n\n       ```rust\n       let a = 1;\n      code\n",
+            "123456. item\n\n        ```rust\n        let a = 1;\n       code\n",
+            // Tabs mixed with spaces (including a tab on the list marker line).
+            "123. item\n\n     ```rust\n     let a = 1;\n \tcode\n",
+            "1234. item\n\n      ```rust\n      let a = 1;\n\t code\n",
+            "123456. item\n\n        ```rust\n        let a = 1;\n  \t   code\n",
+            "-\titem\n\n    ```rust\n    let a = 1;\n   short\n",
+            // Under-indented line that is itself a list marker (same, different, or 4-space code).
+            "- item\n\n  ```rust\n  let a = 1;\n - next\n",
+            "- item\n\n  ```rust\n  let a = 1;\n * next\n",
+            "123. item\n\n     ```rust\n     let a = 1;\n   - next\n",
+            "123. item\n\n     ```rust\n     let a = 1;\n    - next\n",
+            // Fences opened with ~~~ and with four backticks, plus an under-indented fence line.
+            "- item\n\n  ~~~rust\n  let a = 1;\n short\n",
+            "- item\n\n  ````rust\n  ```\n  let a = 1;\n short\n",
+            "- item\n\n  ```rust\n  let a = 1;\n ```\n",
+            // Missing final newline.
+            "- item\n\n  ```rust\n  let a = 1;\n short",
+            "123. item\n\n     ```rust\n     let a = 1;\n    code",
+            // Line with only spaces at EOF (unclosed fence, closed fence, and after under-indented line).
+            "- item\n\n  ```rust\n  let a = 1;\n   ",
+            "- item\n\n  ```rust\n  let a = 1;\n \n",
+            "- item\n\n  ```rust\n  let a = 1;\n  ```\n   ",
+            "- item\n\n  ```rust\n  let a = 1;\n short\n   ",
+            // Other mid-line container exits: top-level blockquote, footnote definition, link ref def.
+            "> ```rust\n> let a = 1;\n short\n",
+            "[^a]: item\n\n    ```rust\n    let a = 1;\n  short\n",
+            "- item\n\n  ```rust\n  let a = 1;\n [a]: https://example.com\n",
         ] {
             for text in [src.to_string(), src.replace('\n', "\r\n")] {
                 let doc = crate::Document::open(&text);

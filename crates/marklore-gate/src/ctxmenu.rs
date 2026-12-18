@@ -3632,7 +3632,10 @@ mod tests {
             e.caret = caret.clone();
             let past = e.undo.past.len();
             let revision = e.doc_rev;
-            assert!(e.preflight_table_paste("| New |\n| --- |", cx));
+            assert!(matches!(
+                e.preflight_table_paste("| New |\n| --- |", cx),
+                crate::tablemenu::TablePastePreflight::Prepared(_)
+            ));
             assert_eq!(e.doc.save(), source);
             assert_eq!(e.caret, caret);
             assert_eq!(e.doc_rev, revision);
@@ -3669,6 +3672,125 @@ mod tests {
             assert!(e.doc.table_at(&TextPath::top(1)).is_some());
             e.undo(&crate::editor::Undo, window, cx);
             assert_eq!(e.doc.save(), quote_source);
+        }));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn table_paste_over_selection_in_duplicate_paragraph_round_trips() {
+        let clip = "| New |\n| --- |";
+
+        let mid_source = "left/mid/right\n\nleft/mid/right\n";
+        let mid_expected = "left/\n\n| New |\n| --- |\n\nright\n\nleft/mid/right\n";
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = shot_editor(&mut cx, mid_source);
+        vcx.update(|window, cx| ed.update(cx, |e, cx| {
+            e.anchor = Some(Caret { path: TextPath::top(0), at: "left/".len() });
+            e.caret = Caret { path: TextPath::top(0), at: "left/mid/".len() };
+            let past = e.undo.past.len();
+
+            e.paste_text_with_mode(clip, true, cx);
+
+            let saved = e.doc.save();
+            assert!(e.img_insert.toast.is_none());
+            assert_eq!(saved, mid_expected);
+            assert_eq!(e.doc.table_at(&TextPath::top(1)).unwrap().rows[0][0].text, "New");
+            assert_eq!(e.doc.flat(&TextPath::top(0)).unwrap().text, "left/");
+            assert_eq!(e.doc.flat(&TextPath::top(2)).unwrap().text, "right");
+            assert_eq!(e.doc.flat(&TextPath::top(3)).unwrap().text, "left/mid/right");
+            assert_eq!(e.caret, Caret { path: TextPath::top(2), at: 0 });
+            assert_eq!(marklore_core::Document::open(&saved).save(), saved);
+            assert_eq!(e.undo.past.len(), past + 1);
+            e.undo(&crate::editor::Undo, window, cx);
+            assert_eq!(e.doc.save(), mid_source);
+            e.redo(&crate::editor::Redo, window, cx);
+            assert_eq!(e.doc.save(), saved);
+        }));
+
+        let prefix_source = "left/_right_\n\nleft/_right_\n";
+        let prefix_expected = "| New |\n| --- |\n\n_right_\n\nleft/_right_\n";
+        let (ed, vcx) = shot_editor(&mut cx, prefix_source);
+        vcx.update(|window, cx| ed.update(cx, |e, cx| {
+            e.anchor = Some(Caret { path: TextPath::top(0), at: 0 });
+            e.caret = Caret { path: TextPath::top(0), at: "left/".len() };
+            let past = e.undo.past.len();
+
+            e.paste_text_with_mode(clip, true, cx);
+
+            let saved = e.doc.save();
+            assert!(e.img_insert.toast.is_none());
+            assert_eq!(saved, prefix_expected);
+            assert_eq!(e.doc.table_at(&TextPath::top(0)).unwrap().rows[0][0].text, "New");
+            assert_eq!(e.doc.flat(&TextPath::top(1)).unwrap().text, "right");
+            assert_eq!(e.doc.flat(&TextPath::top(2)).unwrap().text, "left/right");
+            assert_eq!(e.caret, Caret { path: TextPath::top(1), at: 0 });
+            assert_eq!(marklore_core::Document::open(&saved).save(), saved);
+            assert_eq!(e.undo.past.len(), past + 1);
+            e.undo(&crate::editor::Undo, window, cx);
+            assert_eq!(e.doc.save(), prefix_source);
+            e.redo(&crate::editor::Redo, window, cx);
+            assert_eq!(e.doc.save(), saved);
+        }));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn table_paste_into_paragraph_matches_document_paste() {
+        let source = "left/_right_\n\nAfter.\n";
+        let clip = "| New |\n| --- |\n| 1 |";
+        let caret = Caret { path: TextPath::top(0), at: "left/".len() };
+
+        let mut expected_doc = marklore_core::Document::open(source);
+        let expected_caret = expected_doc.paste(&caret, clip);
+        let expected_saved = expected_doc.save();
+
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = shot_editor(&mut cx, source);
+        vcx.update(|window, cx| ed.update(cx, |e, cx| {
+            e.caret = caret.clone();
+            let past = e.undo.past.len();
+
+            e.paste_text_with_mode(clip, true, cx);
+
+            assert_eq!(e.doc.save(), expected_saved);
+            assert_eq!(e.caret, expected_caret);
+            assert_eq!(e.doc.blocks.len(), expected_doc.blocks.len());
+            for (got, want) in e.doc.blocks.iter().zip(&expected_doc.blocks) {
+                assert_eq!(got.block, want.block);
+                assert_eq!(got.origin, want.origin);
+            }
+            assert_eq!(e.undo.past.len(), past + 1);
+            e.undo(&crate::editor::Undo, window, cx);
+            assert_eq!(e.doc.save(), source);
+            e.redo(&crate::editor::Redo, window, cx);
+            assert_eq!(e.doc.save(), expected_saved);
+        }));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn stale_prepared_table_paste_is_ignored_after_doc_rev_change() {
+        let source = "left/_right_\n";
+        let caret = Caret { path: TextPath::top(0), at: "left/".len() };
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = shot_editor(&mut cx, source);
+        vcx.update(|_, cx| ed.update(cx, |e, cx| {
+            e.caret = caret.clone();
+            let crate::tablemenu::TablePastePreflight::Prepared(prepared) =
+                e.preflight_table_paste("| New |\n| --- |", cx)
+            else {
+                panic!("expected prepared table paste");
+            };
+
+            e.paste_text_with_mode("X", false, cx);
+            let edited = e.doc.save();
+            let after_caret = e.caret.clone();
+
+            let mut slot = Some(prepared);
+            assert!(!e.commit_prepared_table_paste(&mut slot));
+            assert!(slot.is_none());
+            assert_eq!(e.doc.save(), edited);
+            assert_eq!(e.caret, after_caret);
         }));
     }
 

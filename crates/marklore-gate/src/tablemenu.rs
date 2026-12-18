@@ -231,21 +231,52 @@ pub(crate) fn remap_after_table_edit(
     (None, Caret { path: cell_path(fallback_coord.0, fallback_coord.1), at: 0 }, None)
 }
 
+/// Validated table paste prepared during preflight, bound to the document
+/// revision it was built from.
+pub(crate) struct PreparedTablePaste {
+    doc: marklore_core::Document,
+    caret: Caret,
+    doc_rev: u64,
+}
+
+/// Result of preflighting a Markdown table paste before mutating the editor.
+pub(crate) enum TablePastePreflight {
+    NotHandled,
+    Prepared(PreparedTablePaste),
+    Refused,
+}
+
 impl Editor {
     /// Validate a Markdown table paste before the editor changes the note
-    /// or starts an undo step.
-    pub(crate) fn preflight_table_paste(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+    /// or starts an undo step. Returns the prepared document and caret on
+    /// acceptance so the shared paste path can commit them directly.
+    pub(crate) fn preflight_table_paste(&mut self, text: &str, cx: &mut Context<Self>) -> TablePastePreflight {
         if !text.contains('|')
             || !marklore_core::read::parse_blocks(text).iter().any(marklore_core::merge::contains_table)
         {
-            return true;
+            return TablePastePreflight::NotHandled;
         }
-        let Some((trial, caret)) = self.table_paste_trial(text) else { return true };
-        if trial.table_paste_round_trips(&self.doc, &caret, text) {
-            return true;
+        let Some((trial, caret)) = self.table_paste_trial(text) else {
+            return TablePastePreflight::NotHandled;
+        };
+        let doc_rev = self.doc_rev;
+        if let Some((doc, caret)) = trial.prepare_table_paste(&self.doc, &caret, text) {
+            return TablePastePreflight::Prepared(PreparedTablePaste { doc, caret, doc_rev });
         }
         self.show_toast(marklore_core::i18n::t("无法在此处粘贴表格。"), cx);
-        false
+        TablePastePreflight::Refused
+    }
+
+    /// Commit a preflighted table paste if it was built from the live document
+    /// revision, keeping `open_raw_block` aligned with `self.raw_block_open`.
+    pub(crate) fn commit_prepared_table_paste(&mut self, prepared: &mut Option<PreparedTablePaste>) -> bool {
+        let Some(ready) = prepared.take().filter(|p| p.doc_rev == self.doc_rev) else {
+            return false;
+        };
+        self.doc = ready.doc;
+        self.doc.set_open_raw_block(self.raw_block_open.clone());
+        self.caret = ready.caret;
+        true
     }
 
     /// Resolve the same replacement or gap as the live paste, on a trial document.
