@@ -5140,8 +5140,13 @@ impl Render for Editor {
                                 e.sync_math_pop_anchor(window, ecx);
                                 e.snapshot_images();
                                 e.last_post_img_state = (e.image_editing(), crate::settings::revision());
+                                #[cfg(all(test, feature = "shot"))]
+                                crate::modes::note_painted_frame(post.entity_id(), e);
                                 e.flush_post_paint_drag_and_pin(width_remeasured, window, ecx);
                             });
+                        } else {
+                            #[cfg(all(test, feature = "shot"))]
+                            crate::modes::note_painted_frame(post.entity_id(), post.read(cx));
                         }
                         if post.read(cx).needs_post_paint(window) {
                             post.update(cx, |e, ecx| {

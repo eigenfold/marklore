@@ -2020,6 +2020,9 @@ pub(crate) fn script_type(ed: &Entity<Editor>, any: AnyWindowHandle, text: &str,
     )
 }
 
+#[cfg(all(test, feature = "shot"))]
+pub(crate) use tests::note_painted_frame;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2627,24 +2630,144 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "shot")]
+    struct SplitHost(Entity<Editor>);
+
+    #[cfg(feature = "shot")]
+    impl gpui::Render for SplitHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let split = self.0.read(cx).is_split_shown();
+            let mut row = div().size_full().flex().flex_row();
+            if split {
+                row = row.child(div().w(px(500.0)).h_full().flex_none());
+            }
+            row.child(div().flex_1().min_w_0().h_full().child(self.0.clone()))
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    struct ModePinFrameProbe {
+        editor: gpui::EntityId,
+        path: marklore_core::edit::TextPath,
+        tops: Vec<Option<gpui::Pixels>>,
+    }
+
+    #[cfg(feature = "shot")]
+    thread_local! {
+        static MODE_PIN_PROBE: RefCell<Option<ModePinFrameProbe>> = const { RefCell::new(None) };
+    }
+
+    #[cfg(feature = "shot")]
+    struct ProbeGuard;
+
+    #[cfg(feature = "shot")]
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            MODE_PIN_PROBE.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn note_painted_frame(editor: gpui::EntityId, ed: &Editor) {
+        MODE_PIN_PROBE.with(|slot| {
+            if let Some(probe) = &mut *slot.borrow_mut()
+                && probe.editor == editor
+            {
+                probe.tops.push(ed.painted.get(&probe.path).map(|(b, _)| b.top()));
+            }
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    fn switch_and_check_every_frame(
+        vcx: &mut gpui::VisualTestContext,
+        ed: &Entity<Editor>,
+        to: Mode,
+        path: &marklore_core::edit::TextPath,
+        y0: gpui::Pixels,
+        label: &str,
+    ) {
+        MODE_PIN_PROBE.with(|slot| {
+            *slot.borrow_mut() = Some(ModePinFrameProbe {
+                editor: ed.entity_id(),
+                path: path.clone(),
+                tops: Vec::new(),
+            });
+        });
+        let _guard = ProbeGuard;
+
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(to, w, cx));
+        });
+        vcx.run_until_parked();
+        for _ in 0..4 {
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+        }
+
+        let frames = MODE_PIN_PROBE
+            .with(|slot| slot.borrow_mut().take().map(|p| p.tops).unwrap_or_default());
+        assert!(
+            frames.len() >= 5,
+            "{label}: expected at least 5 frames, got {}",
+            frames.len()
+        );
+        let first = frames[0].unwrap_or_else(|| {
+            panic!("{label}: reading line {path:?} was not painted on frame 0 (frames={frames:?})")
+        });
+        assert!(
+            f32::from(first - y0).abs() <= 1.0,
+            "{label}: first frame jumped reading line: y0={y0:?} frame0={first:?} frames={frames:?}"
+        );
+        for (ix, top_opt) in frames.iter().enumerate().skip(1) {
+            let y = top_opt.unwrap_or_else(|| {
+                panic!("{label}: reading line {path:?} missing on frame {ix} (frames={frames:?})")
+            });
+            assert!(
+                f32::from(y - y0).abs() <= 1.0 && f32::from(y - first).abs() <= 0.5,
+                "{label}: frame {ix} moved reading line: y0={y0:?} frame0={first:?} frame{ix}={y:?} frames={frames:?}"
+            );
+        }
+        assert!(
+            !vcx.update(|_, cx| ed.read(cx).has_pending_pin()),
+            "{label}: pending pin still active after settling"
+        );
+    }
+
+    #[cfg(feature = "shot")]
+    fn modepin_mixed_note() -> String {
+        let mut out = String::from("# Mixed Note Title\n\n");
+        for i in 0..12 {
+            out.push_str(&format!(
+                "Intro {i:02}: alpha<br>beta<br>gamma [^fn1] extra words across the column.\n\n"
+            ));
+        }
+        out.push_str("```rust\nfn helper(x: usize) -> usize {\n    x + 1\n}\n```\n\n");
+        out.push_str(
+            "| Col A | Col B | Col C |\n| --- | --- | --- |\n| one | two | three |\n| four | five | six |\n\n",
+        );
+        out.push_str("## Mid Section\n\n");
+        out.push_str(
+            "Buffer line 1<br>Buffer line 2<br>Buffer line 3<br>Buffer line 4<br>Buffer line 5 [^fn1] with enough text to wrap cleanly.\n\n",
+        );
+        out.push_str("## Target reading heading\n\n");
+        for i in 0..12 {
+            out.push_str(&format!(
+                "Trailing {i:02}: keeping enough height below the reading line so the scroll position never clamps at the bottom.\n\n"
+            ));
+        }
+        out.push_str("[^fn1]: Footnote definition body for mixed block mode switch test.\n");
+        out
+    }
+
     #[test]
     #[cfg(feature = "shot")]
     fn edit_read_switch_keeps_reading_line_with_split_source_pane() {
         use gpui::size;
         use marklore_core::edit::{Step, TextPath};
         use std::path::PathBuf;
-
-        struct SplitHost(Entity<Editor>);
-        impl gpui::Render for SplitHost {
-            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let split = self.0.read(cx).is_split_shown();
-                let mut row = div().size_full().flex().flex_row();
-                if split {
-                    row = row.child(div().w(px(500.0)).h_full().flex_none());
-                }
-                row.child(div().flex_1().min_w_0().h_full().child(self.0.clone()))
-            }
-        }
 
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| cx.set_reduce_motion(true));
@@ -2854,5 +2977,217 @@ mod tests {
                 assert!(!e.has_pending_pin());
             });
         });
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn edit_read_switch_first_frame_keeps_reading_line_in_long_list() {
+        use gpui::size;
+        use marklore_core::edit::{Step, TextPath};
+        use std::path::PathBuf;
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let text = modepin_list_note();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text(
+                PathBuf::from("Note.md"),
+                text,
+                None,
+                modepin_style(),
+                "test",
+                100,
+                PathBuf::new(),
+                cx,
+            )
+        });
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx));
+        });
+        settle_mode_pin(vcx, &ed);
+
+        let p50 = TextPath { block: 0, steps: vec![Step::List(50, 0)], cell: None };
+        scroll_path_near_top(vcx, &ed, &p50, px(12.0));
+
+        let y0 = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let eff = e.effective_drag_viewport();
+            let b = e.painted.get(&p50).expect("entry 50 painted in Edit").0;
+            assert!(
+                b.top() >= eff.top() - px(4.0) && b.top() < eff.top() + px(40.0),
+                "entry 50 should sit near viewport top: top={:?}, eff={:?}",
+                b.top(),
+                eff.top()
+            );
+            b.top()
+        });
+
+        switch_and_check_every_frame(vcx, &ed, Mode::Read, &p50, y0, "long list Edit -> Read");
+        switch_and_check_every_frame(vcx, &ed, Mode::Edit, &p50, y0, "long list Read -> Edit");
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn edit_read_switch_first_frame_keeps_reading_line_in_mixed_blocks() {
+        use gpui::size;
+        use marklore_core::edit::TextPath;
+        use std::path::PathBuf;
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let text = modepin_mixed_note();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text(
+                PathBuf::from("Mixed.md"),
+                text,
+                None,
+                modepin_style(),
+                "test",
+                100,
+                PathBuf::new(),
+                cx,
+            )
+        });
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx));
+        });
+        settle_mode_pin(vcx, &ed);
+
+        let target_ix = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let ix = (0..e.doc.blocks.len())
+                .find(|&ix| {
+                    e.doc
+                        .flat(&TextPath::top(ix))
+                        .is_some_and(|f| f.text.contains("Target reading heading"))
+                })
+                .expect("target heading block");
+            assert!(
+                ix > e.doc.blocks.len() / 2,
+                "target heading should be in lower half: ix={ix} len={}",
+                e.doc.blocks.len()
+            );
+            ix
+        });
+        let target_path = TextPath::top(target_ix);
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.list.scroll_to(ListOffset {
+                    item_ix: target_ix.saturating_sub(1),
+                    offset_in_item: px(0.0),
+                });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        for _ in 0..4 {
+            let settled = vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| {
+                    let eff_top = e.effective_drag_viewport().top();
+                    if let Some((b, _)) = e.painted.get(&target_path) {
+                        let dy = b.top() - (eff_top + px(12.0));
+                        if f32::from(dy).abs() <= 0.5 {
+                            return true;
+                        }
+                        e.list.scroll_by(dy);
+                        cx.notify();
+                    } else {
+                        e.list.scroll_by(px(120.0));
+                        cx.notify();
+                    }
+                    false
+                })
+            });
+            vcx.run_until_parked();
+            if settled {
+                break;
+            }
+        }
+
+        let y0 = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let eff = e.effective_drag_viewport();
+            let b = e.painted.get(&target_path).expect("target heading painted in Edit").0;
+            assert!(
+                b.top() >= eff.top() - px(4.0) && b.top() < eff.top() + px(40.0),
+                "target heading should sit near viewport top: top={:?}, eff={:?}",
+                b.top(),
+                eff.top()
+            );
+            b.top()
+        });
+
+        switch_and_check_every_frame(vcx, &ed, Mode::Read, &target_path, y0, "mixed blocks Edit -> Read");
+        switch_and_check_every_frame(vcx, &ed, Mode::Edit, &target_path, y0, "mixed blocks Read -> Edit");
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn edit_read_switch_first_frame_keeps_reading_line_with_split_source_pane() {
+        use gpui::size;
+        use marklore_core::edit::{Step, TextPath};
+        use std::path::PathBuf;
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let text = modepin_list_note();
+        let (host, vcx) = cx.add_window_view(|_, cx| {
+            let ed = cx.new(|cx| {
+                Editor::from_text(
+                    PathBuf::from("Note.md"),
+                    text,
+                    None,
+                    modepin_style(),
+                    "test",
+                    100,
+                    PathBuf::new(),
+                    cx,
+                )
+            });
+            cx.observe(&ed, |_, _, cx| cx.notify()).detach();
+            SplitHost(ed)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        let ed = vcx.update(|_, cx| host.read(cx).0.clone());
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.modes.rich_ok = false;
+                e.modes.rich_blocked = true;
+                e.set_mode(Mode::Edit, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        let p50 = TextPath { block: 0, steps: vec![Step::List(50, 0)], cell: None };
+        scroll_path_near_top(vcx, &ed, &p50, px(12.0));
+
+        let (y0, edit_w) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.is_split_shown());
+            let w = e.list.viewport_bounds().size.width;
+            assert!(w < px(600.0), "split preview should be narrowed: {w:?}");
+            (e.painted.get(&p50).expect("entry 50 painted in split Edit").0.top(), w)
+        });
+
+        switch_and_check_every_frame(vcx, &ed, Mode::Read, &p50, y0, "split Edit -> Read");
+        let read_w = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(!e.is_split_shown());
+            e.list.viewport_bounds().size.width
+        });
+        assert!(
+            read_w > edit_w + px(200.0),
+            "Read mode should widen preview: edit_w={edit_w:?} read_w={read_w:?}"
+        );
+
+        switch_and_check_every_frame(vcx, &ed, Mode::Edit, &p50, y0, "Read -> split Edit");
+        let edit_w2 = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.is_split_shown());
+            e.list.viewport_bounds().size.width
+        });
+        assert!(edit_w2 < px(600.0));
     }
 }
