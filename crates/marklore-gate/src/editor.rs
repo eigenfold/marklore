@@ -4058,7 +4058,11 @@ impl Editor {
         );
         let short_limit = (f32::from(view.size.height) * 2.0).max(1200.0);
         let is_short = !unfolded && delta.abs() <= short_limit && (exact_now || path.steps.is_empty());
-        if delta.abs() > 1.0 {
+        let motion = if is_short { crate::smooth_scroll::Motion::Wheel } else { crate::smooth_scroll::Motion::Drag };
+        if crate::smooth_scroll::is_instant(motion, cx) {
+            let offset_in_item = outline_block_offset(path.steps.is_empty(), sa, self.block_jump_inset());
+            self.list.scroll_to(gpui::ListOffset { item_ix: path.block, offset_in_item });
+        } else if delta.abs() > 1.0 {
             self.smooth_scroll.clone().scroll_for_outline(delta, !is_short, window, cx);
         }
         self.outline_target = Some(OutlineJump::new(path.clone(), self.smooth_scroll.generation()));
@@ -4068,7 +4072,7 @@ impl Editor {
         }
     }
 
-    fn is_at_doc_bottom(&self, view: gpui::Bounds<Pixels>) -> bool {
+    pub(crate) fn is_at_doc_bottom(&self, view: gpui::Bounds<Pixels>) -> bool {
         let Some(last) = self.list.item_count().checked_sub(1) else { return true; };
         self.list.bounds_for_item(last).is_some_and(|b| b.bottom() <= view.bottom() + px(1.0))
     }
@@ -4157,12 +4161,8 @@ impl Editor {
                 target.last_adjust_top = None;
                 target.repainted_once = false;
                 let block = target.path.block;
-                let offset = if target.path.steps.is_empty() {
-                    let sa = self.places.get(block).map_or(0.0, |p| p.space_above);
-                    (px(sa) - self.block_jump_inset()).max(px(0.0))
-                } else {
-                    px(0.0)
-                };
+                let sa = self.places.get(block).map_or(0.0, |p| p.space_above);
+                let offset = outline_block_offset(target.path.steps.is_empty(), sa, self.block_jump_inset());
                 self.outline_target = Some(target);
                 self.list.scroll_to(gpui::ListOffset {
                     item_ix: block,

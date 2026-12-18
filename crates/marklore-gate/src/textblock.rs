@@ -2699,6 +2699,7 @@ impl Element for TextBlock {
         };
         let store = self.editor.read(cx).images.clone();
         self.editor.read(cx).apply_pre_paint_pin(&self.path, bounds, &lay, window);
+        self.editor.read(cx).apply_pre_paint_outline(&self.path, bounds, window);
         let mut link_hitboxes = Vec::new();
         for (range, _) in &lay.links {
             for r in lay.rects(range.clone()) {

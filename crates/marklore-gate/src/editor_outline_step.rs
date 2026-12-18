@@ -118,6 +118,14 @@ pub(crate) fn decide_outline_step(
     }
 }
 
+pub(crate) fn outline_block_offset(top_level: bool, space_above: f32, inset: Pixels) -> Pixels {
+    if top_level {
+        (px(space_above) - inset).max(px(0.0))
+    } else {
+        px(0.0)
+    }
+}
+
 pub(crate) fn walk_back_offset(
     current_top: gpui::ListOffset,
     need: Pixels,

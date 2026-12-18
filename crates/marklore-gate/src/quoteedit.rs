@@ -1626,6 +1626,99 @@ impl Editor {
         });
     }
 
+    /// Requests a list autoscroll during `TextBlock::prepaint` so the settled
+    /// frame of an outline jump already lands at the target inset before paint.
+    pub(crate) fn apply_pre_paint_outline(
+        &self,
+        path: &TextPath,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+    ) {
+        let Some(target) = self.outline_target.as_ref() else {
+            return;
+        };
+        if target.path != *path
+            || self.is_index_view()
+            || self.zoom_pin.is_some()
+            || self.smooth_scroll.is_animating()
+            || self.smooth_scroll.generation() != target.smooth_gen
+            || target.tries == 0
+        {
+            return;
+        }
+        let list_bounds = self.drag_state().list_bounds.get();
+        if list_bounds.size.height <= px(0.0) {
+            return;
+        }
+        let dy = bounds.top() - (list_bounds.top() + self.block_jump_inset());
+        if f32::from(dy).abs() <= 0.5 {
+            return;
+        }
+        window.request_autoscroll(Bounds {
+            origin: point(list_bounds.origin.x, list_bounds.origin.y + dy),
+            size: list_bounds.size,
+        });
+    }
+
+    /// Remaining scroll distance `(clamped_px, target_measured, view_h)` for an
+    /// active outline glide using live `ListState` heights.
+    pub(crate) fn outline_live_remaining(&self, smooth_gen: u64) -> Option<(f32, bool, f32)> {
+        if self.is_index_view() {
+            return None;
+        }
+        let target = self.outline_target.as_ref()?;
+        if target.smooth_gen != smooth_gen || target.path.block >= self.doc.blocks.len() {
+            return None;
+        }
+        let view = self.list.viewport_bounds();
+        let view_h = f32::from(view.size.height);
+        if view_h <= 0.0 {
+            return None;
+        }
+        let (top_y, h) = self
+            .list
+            .item_span(target.path.block)
+            .map(|(y, h)| (f32::from(y), f32::from(h)))?;
+        let target_y = f32::from(view.top() + self.block_jump_inset());
+        let painted_y = if self.painted_doc_rev == self.doc_rev {
+            self.painted
+                .get(&target.path)
+                .map(|(b, _)| f32::from(b.origin.y))
+                .filter(|&y| y >= top_y - 2.0 && y <= top_y + h + 2.0)
+        } else {
+            None
+        };
+        let raw = if let Some(y) = painted_y {
+            y - target_y
+        } else {
+            let sa = if target.path.steps.is_empty() {
+                self.places.get(target.path.block).map_or(0.0, |p| p.space_above)
+                    + if target.path.block == 0 {
+                        f32::from(self.note_top_inset)
+                    } else {
+                        0.0
+                    }
+            } else {
+                0.0
+            };
+            top_y + sa - target_y
+        };
+        let current_top = self.list.logical_scroll_top();
+        let at_top = current_top.item_ix == 0 && f32::from(current_top.offset_in_item) <= 0.5;
+        if (raw < 0.0 && at_top) || (raw > 0.0 && self.is_at_doc_bottom(view)) {
+            return Some((0.0, true, view_h));
+        }
+        let (est_offset, est_content, _) = crate::scrollbar::estimated_metrics(&self.list);
+        let max_scroll = f32::from((est_content - view.size.height).max(px(0.0)));
+        let (_, _, clamped) =
+            crate::smooth_scroll::clamp_delta(f32::from(est_offset), max_scroll, raw);
+        let target_measured = painted_y.is_some()
+            || (raw > 0.0
+                && raw <= view_h
+                && self.list.bounds_for_item(target.path.block).is_some());
+        Some((clamped, target_measured, view_h))
+    }
+
     /// Whether `pin`'s line is still where it was pinned, as last painted.
     pub(crate) fn reading_pin_holds(&self, pin: &ReadingPin) -> bool {
         self.painted

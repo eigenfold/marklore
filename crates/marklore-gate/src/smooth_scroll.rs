@@ -119,6 +119,8 @@ struct State {
     pending_reveal: bool,
     /// Current glide belongs to an outline jump (must not merge with user scrolls).
     outline: bool,
+    /// Direction (`-1.0`, `0.0`, `1.0`) of an active outline glide so live retargets never reverse.
+    outline_dir: f64,
     /// Monotonic counter incremented on cancel or new start.
     epoch: u64,
     /// A frame callback is queued (`Window::on_next_frame`).
@@ -142,6 +144,7 @@ impl State {
             active: false,
             pending_reveal: false,
             outline: false,
+            outline_dir: 0.0,
             epoch: 0,
             scheduled: false,
             motion: Motion::Wheel,
@@ -158,6 +161,7 @@ impl State {
         self.active = false;
         self.pending_reveal = false;
         self.outline = false;
+        self.outline_dir = 0.0;
         self.velocity = 0.0;
         self.current = 0.0;
         self.target = 0.0;
@@ -193,6 +197,26 @@ impl State {
         self.motion = motion;
         let remaining = wanted.clamp(min_delta, max_delta.max(min_delta));
         self.target = self.current + remaining;
+    }
+
+    /// Re-aims an active outline glide to `remaining` pixels from `current`
+    /// without reversing direction or overshooting the critically damped spring.
+    fn retarget_outline(&mut self, remaining: f64) {
+        if !self.active || !self.outline || !remaining.is_finite() {
+            return;
+        }
+        if self.outline_dir == 0.0 || remaining * self.outline_dir <= 0.0 {
+            self.target = self.current;
+            self.velocity = 0.0;
+            return;
+        }
+        self.target = self.current + remaining;
+        let max_speed = remaining.abs() / self.motion.tau_ms();
+        self.velocity = if self.outline_dir > 0.0 {
+            self.velocity.clamp(0.0, max_speed)
+        } else {
+            self.velocity.clamp(-max_speed, 0.0)
+        };
     }
 
     /// The time since the last frame, in whole refreshes of `period_ms`:
@@ -455,6 +479,7 @@ impl SmoothScroller {
             s.stop();
         }
         s.outline = outline;
+        s.outline_dir = if outline { f64::from(delta.signum()) } else { 0.0 };
         s.pending_reveal |= reveal;
         // Bounds are from where the list is now, which `current` stands for.
         s.by(f64::from(delta), motion, f64::from(min_delta), f64::from(max_delta));
@@ -479,17 +504,55 @@ impl SmoothScroller {
     /// One frame of the glide: steps the motion by the frame's time and
     /// moves the list by the difference.
     fn tick(self: &Rc<Self>, window: &mut Window, cx: &mut App) {
+        let (active, outline, epoch) = {
+            let s = self.inner.borrow();
+            (s.active, s.outline, s.epoch)
+        };
+        if !active {
+            self.inner.borrow_mut().scheduled = false;
+            return;
+        }
+        let editor = match &self.editor {
+            Some(weak) => match weak.upgrade() {
+                Some(ed) => Some(ed),
+                None => {
+                    let mut s = self.inner.borrow_mut();
+                    s.scheduled = false;
+                    s.stop();
+                    return;
+                }
+            },
+            None => None,
+        };
+        let live_outline = if outline {
+            editor.as_ref().and_then(|e| e.read(cx).outline_live_remaining(epoch))
+        } else {
+            None
+        };
         let mut s = self.inner.borrow_mut();
         s.scheduled = false;
-        if !s.active {
+        if !s.active || s.epoch != epoch {
             return;
+        }
+        if let Some((live_rem, _, _)) = live_outline {
+            s.retarget_outline(f64::from(live_rem));
         }
         let now = Instant::now();
         s.frames.push(now);
         let dt = s.frame_dt(now, refresh_period_ms());
         let prev = s.current;
-        let animating = s.step(dt);
-        let step_px = (s.current - prev) as f32;
+        let mut animating = s.step(dt);
+        let mut step_px = (s.current - prev) as f32;
+        if let Some((live_rem, target_measured, view_h)) = live_outline
+            && !target_measured
+        {
+            let margin = (view_h * 0.6).clamp(200.0, 450.0);
+            if live_rem.abs() > margin + 1.0 && step_px.abs() > live_rem.abs() - margin {
+                step_px = live_rem.signum() * (live_rem.abs() - margin);
+                s.current = prev + f64::from(step_px);
+                animating = true;
+            }
+        }
         let reveal = if animating {
             s.scheduled = true;
             false
@@ -503,18 +566,15 @@ impl SmoothScroller {
             reveal
         };
         drop(s);
-        let editor = match &self.editor {
-            Some(weak) => match weak.upgrade() {
-                Some(ed) => Some(ed),
-                None => return,
-            },
-            None => None,
-        };
         let Some(view) = editor.as_ref().map(|e| e.entity_id()).or(self.view_id) else {
             return;
         };
         if step_px.abs() >= 400.0 {
-            apply_scroll_step(&self.list, step_px);
+            if live_outline.is_some() {
+                self.list.scroll_by(px(step_px));
+            } else {
+                apply_scroll_step(&self.list, step_px);
+            }
             cx.notify(view);
         } else if step_px != 0.0 {
             if !animating && editor.as_ref().is_some_and(|e| e.read(cx).has_outline_target()) {
@@ -620,7 +680,7 @@ fn is_instant_for(
             && matches!(motion, Motion::Wheel | Motion::Drag))
 }
 
-fn clamp_delta(offset: f32, max_scroll: f32, delta: f32) -> (f32, f32, f32) {
+pub(crate) fn clamp_delta(offset: f32, max_scroll: f32, delta: f32) -> (f32, f32, f32) {
     let min_delta = -offset;
     let max_delta = (max_scroll - offset).max(0.0);
     let clamped = delta.clamp(min_delta, max_delta);
@@ -1204,6 +1264,80 @@ mod tests {
         // External scroll (e.g., keyboard paging or scroll_to_item) > 0.5 px cancels glide.
         assert!(!external_scroll_changed(40.2, 40.0));
         assert!(external_scroll_changed(68.0, 40.0));
+    }
+
+    #[test]
+    fn outline_retarget_clamps_velocity_extends_and_stops_without_overshoot() {
+        // Downward glide whose remaining target shrinks (overestimated list):
+        // velocity clamps to remaining/tau so the spring never overshoots or reverses.
+        let mut s = State::new();
+        s.outline = true;
+        s.outline_dir = 1.0;
+        s.by(4000.0, Motion::Drag, -1e6, 1e6);
+        for _ in 0..4 {
+            assert!(s.step(FRAME));
+        }
+        let before = s.current;
+        s.retarget_outline(120.0);
+        assert_eq!(s.target, before + 120.0);
+        assert!(s.velocity <= 120.0 / Motion::Drag.tau_ms() + 1e-9);
+        let mut last = before;
+        while s.step(FRAME) {
+            assert!(s.current >= last, "downward retarget moved backward");
+            assert!(s.current <= before + 120.0 + 1e-9, "downward retarget overshot");
+            last = s.current;
+        }
+        assert!((s.current - (before + 120.0)).abs() < 1e-6);
+
+        // Downward glide whose target expands (underestimated list): extends smoothly.
+        let mut s = State::new();
+        s.outline = true;
+        s.outline_dir = 1.0;
+        s.by(1000.0, Motion::Drag, -1e6, 1e6);
+        s.step(FRAME);
+        let at = s.current;
+        s.retarget_outline(2500.0);
+        assert_eq!(s.target, at + 2500.0);
+        let mut prev = at;
+        while s.step(FRAME) {
+            assert!(s.current >= prev);
+            assert!(s.current <= at + 2500.0 + 1e-9);
+            prev = s.current;
+        }
+        assert!((s.current - (at + 2500.0)).abs() < 1e-6);
+
+        // Zero or opposite-sign remaining stops immediately without reversing.
+        let mut s = State::new();
+        s.outline = true;
+        s.outline_dir = 1.0;
+        s.by(1000.0, Motion::Drag, -1e6, 1e6);
+        s.step(FRAME);
+        let pos = s.current;
+        s.retarget_outline(-20.0);
+        assert_eq!(s.target, pos);
+        assert_eq!(s.velocity, 0.0);
+        assert!(!s.step(FRAME));
+        assert_eq!(s.current, pos);
+
+        // Upward glide mirrors downward behavior.
+        let mut s = State::new();
+        s.outline = true;
+        s.outline_dir = -1.0;
+        s.by(-4000.0, Motion::Drag, -1e6, 1e6);
+        for _ in 0..4 {
+            assert!(s.step(FRAME));
+        }
+        let before = s.current;
+        s.retarget_outline(-150.0);
+        assert_eq!(s.target, before - 150.0);
+        assert!(s.velocity >= -150.0 / Motion::Drag.tau_ms() - 1e-9);
+        let mut last = before;
+        while s.step(FRAME) {
+            assert!(s.current <= last, "upward retarget moved backward");
+            assert!(s.current >= before - 150.0 - 1e-9, "upward retarget overshot");
+            last = s.current;
+        }
+        assert!((s.current - (before - 150.0)).abs() < 1e-6);
     }
 }
 
