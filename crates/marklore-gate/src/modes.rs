@@ -551,6 +551,7 @@ impl Editor {
 
     /// The note's text was replaced (read again, rewritten, taken from Source).
     pub(crate) fn modes_text_applied(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.locate = None;
         *self.modes.source_map.borrow_mut() = None;
         self.modes.rich_ok = !self.is_diff() && rich_ok(&self.doc, text);
         if !self.modes.rich_ok {
@@ -954,6 +955,7 @@ impl Editor {
                 self.show_toast(t(BLOCKED), cx);
             }
         } else if had_source {
+            self.locate = None;
             self.commit_source_composition_to_undo(cx);
             if self.modes.source_pending || self.modes.last_pane == crate::editsplit::ActivePane::Source {
                 if !self.commit_pending_source(cx) {
@@ -1066,6 +1068,7 @@ impl Editor {
         }
         let from = self.modes.mode;
         if from == want { return; }
+        self.locate = None;
         self.commit_source_composition_to_undo(cx);
         self.undo.close();
         self.close_editing_tools(window, cx);
@@ -2052,6 +2055,38 @@ mod tests {
             assert!(!src.update(cx, |s, cx| s.commit_composition(cx)));
             assert_eq!(ed.read(cx).file_text(), "nibody");
             assert_eq!(ed.read(cx).undo.past.len(), 1);
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn location_timer_drops_with_its_split_mode_or_document() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let ed = crate::editor::state_tests::test_editor("a.md".into(), "body", cx);
+            ed.update(cx, |e, cx| {
+                let highlight = |e: &mut Editor, cx: &mut Context<Editor>| {
+                    let loc = crate::editsplit::PreviewLocation::Text {
+                        path: marklore_core::edit::TextPath::top(0),
+                        range: 0..2,
+                    };
+                    e.set_location_highlight(loc, true, cx);
+                    assert!(e.locate.is_some());
+                };
+                e.modes.mode = Mode::Edit;
+                e.ensure_split_source("body".into(), 0, cx);
+                highlight(e, cx);
+                e.apply_document_text("next".into(), false, cx);
+                assert!(e.locate.is_none());
+                highlight(e, cx);
+                e.apply_edit_split_settings(window, cx);
+                assert!(e.modes.source.is_none());
+                assert!(e.locate.is_none());
+                e.ensure_split_source("next".into(), 0, cx);
+                highlight(e, cx);
+                e.set_mode(Mode::Read, window, cx);
+                assert!(e.locate.is_none());
+            });
         });
     }
 
