@@ -37,7 +37,7 @@ done
 is_skipped_module() {
   case "$1" in
     theme.rs|shell_style.rs|icons.rs) return 0 ;;
-    editor.rs|textblock.rs|sections.rs|formula.rs|rawdraw.rs|codeedit.rs|quoteedit.rs|detailsedit.rs|mathedit.rs|propcard.rs|images.rs|htmlstyle.rs|highlight.rs|tablecell.rs|tablewidths.rs|words.rs|smooth_scroll.rs|diagram.rs|undo.rs) return 0 ;;
+    editor.rs|textblock.rs|sections.rs|formula.rs|rawdraw.rs|codeedit.rs|quoteedit.rs|detailsedit.rs|mathedit.rs|propcard.rs|images.rs|htmlstyle.rs|highlight.rs|tablecell.rs|tablewidths.rs|words.rs|smooth_scroll.rs|scroll_trace.rs|diagram.rs|undo.rs) return 0 ;;
     *) return 1 ;;
   esac
 }

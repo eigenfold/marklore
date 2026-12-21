@@ -59,6 +59,7 @@ use crate::{
             reuse,
             scene::{LayerContent, LayerPart, move_primitive},
             tiles::part_tile_hashes,
+            trace,
         },
     },
     point, px,
@@ -1096,7 +1097,9 @@ pub(crate) fn spanned_render_item(
         cx.entities.mark_access_boundary();
         let start = reads_len();
         let states = window.next_frame.accessed_element_states.len();
+        let step = trace::step(window);
         let element = render_item(ix, window, cx);
+        trace::rendered(ix, step);
         RENDERED_ROW.set(Some((ix, start, states)));
         element
     })
@@ -2326,6 +2329,7 @@ pub(crate) fn end_list(
             .collect(),
         Mode::Repaint => BTreeSet::new(),
     };
+    let renewed = frame.mode == Mode::Extend && due_for_repaint;
     if frame.mode == Mode::Extend {
         if due_for_repaint {
             // Painted afresh for having added too many rows while it only
@@ -2350,6 +2354,11 @@ pub(crate) fn end_list(
         // Painted afresh, but for the rows leaving the viewport.
         Mode::Repaint => (BTreeSet::new(), frame.leaving.clone()),
     };
+    trace::note_layer(match frame.mode {
+        Mode::Extend => trace::ListLayerUse::Extended,
+        Mode::Repaint if renewed => trace::ListLayerUse::Renewed,
+        Mode::Repaint => trace::ListLayerUse::Repainted,
+    });
     let plan = plan(&unrendered, needed.clone());
     let slot = |(top, height): (Pixels, Pixels)| Bounds {
         origin: point(anchor_origin.x, top),
@@ -2366,6 +2375,7 @@ pub(crate) fn end_list(
         Mode::Repaint => needed.clone(),
     };
     frame.carried = held.range(frame.retain.clone()).copied().collect();
+    trace::note_kept(frame.carried.len());
     frame.needed = needed;
     let mut painted_region = viewport;
     if let (Some(first), Some(last)) = (tops.values().next(), tops.values().last()) {
@@ -2435,9 +2445,11 @@ pub(crate) fn end_list(
         };
         let origin = point(anchor_origin.x, top);
         let began = begin_row(window, list, row);
+        let step = trace::step(window);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             element.prepaint_at(origin, window, cx);
         });
+        trace::prepainted(window, row, step);
         if began {
             end_row(window, list);
         }
@@ -2579,7 +2591,9 @@ pub(crate) fn end_paint_list(window: &mut Window, cx: &mut App, state: &crate::L
             continue;
         }
         paint_row(window, cx, Some(row), |window, cx| {
-            element.paint(window, cx)
+            let step = trace::step(window);
+            element.paint(window, cx);
+            trace::painted(window, row, step);
         });
     }
     if !skipped.is_empty()
@@ -2590,6 +2604,11 @@ pub(crate) fn end_paint_list(window: &mut Window, cx: &mut App, state: &crate::L
         }
     }
     end_paint_rows(window, cx, Some(&id));
+    if trace::is_enabled() {
+        let layer = window.fast_layers.layers.get(&id);
+        let layer = layer.filter(|layer| layer.record.is_some());
+        trace::note_held(layer.map(|layer| layer.rows.rows.keys().copied().collect()));
+    }
 }
 
 /// Starts painting the rows of the list `id` as its prepaint decided, and

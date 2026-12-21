@@ -1725,9 +1725,11 @@ impl StateInner {
                         item.index,
                         &mut item_origin,
                     );
+                    let step = crate::fast::layers::trace::step(window);
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
                         item.element.prepaint_at(item_origin, window, cx);
                     });
+                    crate::fast::layers::trace::prepainted(window, item.index, step);
 
                     if let Some(autoscroll_bounds) = window.take_autoscroll()
                         && autoscroll
@@ -2027,6 +2029,7 @@ impl Element for List {
             }
         }
 
+        crate::fast::layers::trace::begin_list(state, bounds);
         crate::fast::layers::lists::begin_list(window, cx, state, bounds);
         let mut autoscroll = true;
         crate::fast::list_measure::begin_prepaint(
@@ -2074,6 +2077,7 @@ impl Element for List {
             }
             _ => layout.visible_range.clone(),
         };
+        crate::fast::layers::trace::end_list(state, &layout.scroll_top);
         crate::fast::list_measure::end_prepaint(state, self.state.clone(), window);
         ListPrepaintState { hitbox, layout }
     }
@@ -2115,6 +2119,7 @@ impl Element for List {
             }
         });
 
+        crate::fast::layers::trace::begin_list_paint(&self.state);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             crate::fast::layers::lists::begin_paint_list(window, cx, &self.state);
             for item in &mut prepaint.layout.item_layouts {
@@ -2122,11 +2127,16 @@ impl Element for List {
                     window,
                     cx,
                     Some(item.index),
-                    |window, cx| item.element.paint(window, cx),
+                    |window, cx| {
+                        let step = crate::fast::layers::trace::step(window);
+                        item.element.paint(window, cx);
+                        crate::fast::layers::trace::painted(window, item.index, step);
+                    },
                 );
             }
             crate::fast::layers::lists::end_paint_list(window, cx, &self.state);
         });
+        crate::fast::layers::trace::end_list_paint(&self.state);
     }
 }
 

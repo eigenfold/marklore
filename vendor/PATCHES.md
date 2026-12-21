@@ -187,6 +187,11 @@
   thread-local counters of scroll-layer decisions and of why a container was
   drawn without its layer, exported as `scroll_layer_decisions` and
   `scroll_layer_bypass_reasons`; the gate prints them with `MARKLORE_TRACE=1`.
+- `src/fast/layers/trace.rs`, with calls in `src/fast/layers/lists.rs`,
+  `src/fast/layout_key.rs`, `src/elements/list.rs`, `src/window.rs` and
+  `src/gpui.rs` (marklore, profiling only): what each frame of a `list` and each
+  row it rendered cost, exported as `scroll_trace`; the gate writes it to a file
+  with `MARKLORE_SCROLL_TRACE=1`.
 - `src/platform.rs`, `src/window.rs` (`present_to_image`, `is_dirty`,
   `deferred_draw_count`, marklore, `test-support` only): exposes real-present
   readback and demand/deferred-draw observation to scripted checks without

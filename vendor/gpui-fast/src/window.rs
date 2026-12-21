@@ -4478,6 +4478,7 @@ impl Window {
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        crate::fast::layers::trace::begin_draw(self, cx);
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]
@@ -4657,6 +4658,7 @@ impl Window {
             self.debug_frame_overlay.record_frame(draw_duration);
         }
 
+        crate::fast::layers::trace::end_draw();
         // Exit the scope to obtain the arena-clear token this draw owes; the
         // scope's teardown itself happens in `ElementArenaScope::drop`.
         arena_scope.exit(&cx.element_arena)
@@ -4689,7 +4691,8 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = Instant::now();
-        crate::fast::composition::present(self);
+        let window = self.handle.window_id();
+        crate::fast::layers::trace::present(window, || crate::fast::composition::present(self));
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
