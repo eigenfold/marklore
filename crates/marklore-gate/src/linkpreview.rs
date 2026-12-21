@@ -30,7 +30,7 @@ use crate::links::{HoveredLink, ResolvedLink, resolve_link, split_link};
 use crate::sections::{self, Place};
 use crate::settings::LinkPreviewMode;
 use crate::shell_style::{layout, motion, radius, space, typography};
-use crate::textblock::{BlockLayout, Formulas, TextStyle};
+use crate::textblock::{Formulas, TextStyle};
 use crate::textblock::linkhover::{HoverKey, LinkHover};
 use crate::tooltip::{CTRL_DELAY, DEFAULT_DELAY, REST_SLOP};
 
@@ -189,9 +189,9 @@ pub struct PreviewLoaded {
     /// Frames `card_render::follow_drag` still runs for: set anew by each move,
     /// wheel turn and step of a glide, 0 once the button is up.
     drag_frames: Cell<u8>,
-    /// Where the list was, and its generation, when `painted_flats` was filled.
+    /// Where the list was, and its generation, for `painted_flats` as it is.
     flats_top: Cell<(ListOffset, u64)>,
-    pub(crate) painted_flats: Rc<RefCell<Vec<(TextPath, Bounds<Pixels>, Rc<BlockLayout>)>>>,
+    pub(crate) painted_flats: Rc<RefCell<interact::PaintedFlats>>,
     pending_link_click: Rc<RefCell<Option<(String, Point<Pixels>)>>>,
 }
 
@@ -497,19 +497,27 @@ pub struct NotePeek {
 }
 
 impl PreviewLoaded {
-    fn list_top(&self) -> (ListOffset, u64) {
-        let (_, top, generation) = self.list.scroll_delta_from_untracked(ListOffset::default(), u64::MAX);
-        (top, generation)
+    fn list_top(&self) -> ListOffset {
+        self.list.scroll_delta_from_untracked(ListOffset::default(), u64::MAX).1
+    }
+
+    /// Moves the texts recorded to where the list has them now.
+    fn sync_flats(&self) {
+        let (was, generation) = self.flats_top.get();
+        let (dy, top, now) = self.list.scroll_delta_from_untracked(was, generation);
+        self.flats_top.set((top, now));
+        self.painted_flats.borrow_mut().moved(dy, self.list.retained_item_range());
+    }
+
+    fn text_at(&self, pos: Point<Pixels>) -> Option<(TextPath, usize, Option<String>)> {
+        self.sync_flats();
+        interact::hit_painted_flat(&self.painted_flats.borrow().rows, pos)
     }
 
     fn drag_selection_to(&self, pos: Point<Pixels>) -> bool {
         let mut selection = self.selection.borrow_mut();
         let Some(s) = selection.as_mut().filter(|s| s.dragging) else { return false };
-        // The card may have scrolled since the rows recorded were drawn.
-        let (top, generation) = self.flats_top.get();
-        let scrolled = self.list.scroll_delta_from_untracked(top, generation).0.unwrap_or_default();
-        let pos = point(pos.x, pos.y + scrolled);
-        let Some((path, at, _)) = interact::hit_painted_flat(&self.painted_flats.borrow(), pos) else { return false };
+        let Some((path, at, _)) = self.text_at(pos) else { return false };
         let head = interact::PreviewPoint { path, at };
         if s.head == head { return false; }
         s.head = head;
@@ -887,9 +895,11 @@ impl NotePeek {
     #[cfg(feature = "shot")]
     pub(crate) fn painted_flat_bounds(&self, block: usize) -> Option<Bounds<Pixels>> {
         let loaded = self.loaded.as_ref()?;
+        loaded.sync_flats();
         loaded
             .painted_flats
             .borrow()
+            .rows
             .iter()
             .find(|(p, _, _)| p.block == block)
             .map(|(_, b, _)| *b)
@@ -1493,7 +1503,7 @@ impl NotePeek {
                 is_footnote_preview: true,
                 selection: Rc::new(RefCell::new(None)),
                 drag_pos: Cell::default(), drag_frames: Cell::default(), flats_top: Cell::default(),
-                painted_flats: Rc::new(RefCell::new(Vec::new())),
+                painted_flats: Rc::default(),
                 pending_link_click: Rc::new(RefCell::new(None)),
             };
             loaded.refresh_last_visible();
@@ -1765,7 +1775,7 @@ impl NotePeek {
             is_footnote_preview: false,
             selection: Rc::new(RefCell::new(None)),
             drag_pos: Cell::default(), drag_frames: Cell::default(), flats_top: Cell::default(),
-            painted_flats: Rc::new(RefCell::new(Vec::new())),
+            painted_flats: Rc::default(),
             pending_link_click: Rc::new(RefCell::new(None)),
         };
         if let Some(ix) = loaded.target_block {
@@ -1909,7 +1919,7 @@ impl NotePeek {
             is_footnote_preview: old.is_footnote_preview,
             selection: old.selection,
             drag_pos: Cell::default(), drag_frames: Cell::default(), flats_top: Cell::default(),
-            painted_flats: Rc::new(RefCell::new(Vec::new())),
+            painted_flats: Rc::default(),
             pending_link_click: Rc::new(RefCell::new(None)),
         };
         if loaded.target_path.is_some() && !prev_user_scrolled {

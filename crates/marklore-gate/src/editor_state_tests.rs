@@ -376,7 +376,7 @@ mod drag {
                         // The next wheel comes in the very frame the glide stops in, or one later.
                         let glides = vcx.update(|_, cx| {
                             let e = ed.read(cx);
-                            if source { e.modes.source.as_ref().unwrap().read(cx).smooth.is_animating() } else { e.smooth.is_animating() }
+                            if source { e.modes.source.as_ref().unwrap().read(cx).smooth.is_animating() } else { e.smooth_scroll.is_animating() }
                         });
                         if now == was || (!at_rest && !glides) { break; }
                         was = now;
@@ -418,6 +418,158 @@ mod drag {
                 assert_eq!(end(vcx).0, last, "{mode:?}: the release keeps the end");
             });
         }
+    }
+
+    /// Text that an input method puts in during a held drag replaces what is
+    /// selected; moving on leaves it, and its composition, alone.
+    #[test]
+    fn a_composition_ends_the_drag_it_starts_in() {
+        use gpui::{EntityInputHandler, MouseDownEvent, PlatformInput};
+        let frame = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|w, cx| w.simulate_next_frame(cx));
+            vcx.run_until_parked();
+        };
+        let end = TEXT.find("second").unwrap() + 4;
+        for commit in [true, false] {
+            let expected = if commit { format!("{}\u{4f60}{}", &TEXT[..2], &TEXT[end..]) } else { TEXT.to_string() };
+            in_note(TEXT, Mode::Edit, |ed, vcx| {
+                let start = Caret { path: TextPath::top(0), at: 2 };
+                vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                    e.click(start.clone(), false, 1, None, w, cx);
+                    e.drag_move(&movement(position(e, &TextPath::top(1), 4)), w, cx);
+                }));
+                frame(vcx);
+                vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                    assert_eq!(e.sel(), Some((start, Caret { path: TextPath::top(1), at: 4 })));
+                    e.replace_and_mark_text_in_range(None, "ni", None, w, cx);
+                }));
+                frame(vcx);
+                vcx.update(|w, cx| ed.update(cx, |e, cx| e.drag_move(&movement(position(e, &TextPath::top(1), 6)), w, cx)));
+                frame(vcx);
+                vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                    assert_eq!((e.caret.path.block, e.marked.clone()), (0, Some(2..4)));
+                    if commit {
+                        e.replace_text_in_range(None, "\u{4f60}", w, cx);
+                    } else {
+                        e.replace_and_mark_text_in_range(None, "", None, w, cx);
+                    }
+                    assert_eq!(e.doc.save(), expected);
+                }));
+            });
+            in_note(TEXT, Mode::Source, |ed, vcx| {
+                let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+                let [down, held, on] = vcx.update(|_, cx| [2, end, 6].map(|at| src.read(cx).point_for_offset(at).expect("visible source offset")));
+                vcx.update(|w, cx| w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left, position: down, modifiers: Modifiers::default(),
+                    click_count: 1, first_mouse: false,
+                }), cx));
+                vcx.update(|w, cx| w.dispatch_event(PlatformInput::MouseMove(movement(held)), cx));
+                frame(vcx);
+                vcx.update(|w, cx| src.update(cx, |s, cx| {
+                    assert_eq!(s.buf.sel(), 2..end);
+                    s.replace_and_mark_text_in_range(None, "ni", None, w, cx);
+                }));
+                frame(vcx);
+                vcx.update(|w, cx| w.dispatch_event(PlatformInput::MouseMove(movement(on)), cx));
+                frame(vcx);
+                vcx.update(|w, cx| src.update(cx, |s, cx| {
+                    assert!(s.marked_text_range(w, cx).is_some(), "still composing");
+                    if commit {
+                        s.replace_text_in_range(None, "\u{4f60}", w, cx);
+                    } else {
+                        s.replace_and_mark_text_in_range(None, "", None, w, cx);
+                    }
+                    assert_eq!(s.buf.text, expected);
+                }));
+            });
+        }
+    }
+
+    /// Past the edge of a note that cannot scroll further, a drag still selects
+    /// up to that edge.
+    #[test]
+    fn a_drag_past_the_edge_of_a_short_note_reaches_it() {
+        for above in [true, false] {
+            in_note(TEXT, Mode::Edit, |ed, vcx| {
+                let out = vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                    e.click(Caret { path: TextPath::top(1), at: 3 }, false, 1, None, w, cx);
+                    let view = e.effective_drag_viewport();
+                    let y = if above { view.top() - px(30.0) } else { view.bottom() + px(30.0) };
+                    let out = point(view.center().x, y);
+                    e.drag_move(&movement(out), w, cx);
+                    assert!(!e.autoscroll_step(cx), "nothing to scroll");
+                    out
+                }));
+                vcx.run_until_parked();
+                vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                    e.release_at(&up(out), w, cx);
+                    let (start, end) = e.sel().expect("a selection");
+                    assert_eq!((start.path.block, end.path.block), if above { (0, 1) } else { (1, 2) });
+                }));
+            });
+        }
+    }
+
+    /// A column that changes its width in a window that does not (the sidebar,
+    /// the split) lays the text out anew under a held pointer too.
+    #[test]
+    fn a_new_column_width_looks_the_end_up_again() {
+        with_note(TEXT, Mode::Edit, |ed, w, cx| ed.update(cx, |e, cx| {
+            e.click(Caret { path: TextPath::top(0), at: 1 }, false, 1, None, w, cx);
+            let held = position(e, &TextPath::top(1), 4);
+            e.drag_move(&movement(held), w, cx);
+            e.flush_drag_move(cx);
+            e.begin_hit_frame();
+            e.drag.pending_drag_sample = None;
+            e.begin_hit_frame();
+            assert_eq!(e.drag.pending_drag_sample, None, "nothing changed");
+            e.last_list_w -= 40.0;
+            e.begin_hit_frame();
+            assert_eq!(e.drag.pending_drag_sample, Some(held));
+        }));
+    }
+
+    /// Pressed again at once after a drag let go in a glide: that drag's last
+    /// step does not take the new caret along.
+    #[test]
+    fn a_new_press_in_a_glide_is_not_moved_by_the_last_drag() {
+        use gpui::{MouseDownEvent, PlatformInput, ScrollDelta, ScrollEvent, TouchPhase};
+        let text: String = (0..300).map(|i| format!("paragraph number {i} here\n\n")).collect();
+        in_note(&text, Mode::Source, |ed, vcx| {
+            let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+            let [down, held] = vcx.update(|_, cx| [1, 5].map(|ix| {
+                let at = text.find(&format!("number {ix} ")).unwrap() + 2;
+                src.read(cx).point_for_offset(at).expect("visible line")
+            }));
+            let send = |ev: PlatformInput, vcx: &mut gpui::VisualTestContext| {
+                vcx.update(|w, cx| { w.dispatch_event(ev, cx); });
+                vcx.run_until_parked();
+            };
+            let frame = |vcx: &mut gpui::VisualTestContext| {
+                vcx.update(|w, cx| w.simulate_next_frame(cx));
+                vcx.run_until_parked();
+            };
+            let press = || PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left, position: down, modifiers: Modifiers::default(),
+                click_count: 1, first_mouse: false,
+            });
+            send(press(), vcx);
+            send(PlatformInput::MouseMove(movement(held)), vcx);
+            frame(vcx);
+            send(PlatformInput::Scroll(ScrollEvent {
+                position: held, delta: ScrollDelta::Lines(point(0.0, -30.0)),
+                modifiers: Modifiers::default(), touch_phase: TouchPhase::Moved, source: Default::default(),
+            }), vcx);
+            frame(vcx);
+            frame(vcx);
+            assert!(src.read_with(vcx, |s, _| s.smooth.is_animating()), "the page glides");
+            send(PlatformInput::MouseUp(up(held)), vcx);
+            send(press(), vcx);
+            let caret = src.read_with(vcx, |s, _| s.buf.sel());
+            assert!(caret.is_empty());
+            for _ in 0..5 { frame(vcx); }
+            assert_eq!(src.read_with(vcx, |s, _| s.buf.sel()), caret);
+        });
     }
 
     #[test]

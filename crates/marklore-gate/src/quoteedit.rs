@@ -61,6 +61,7 @@ pub(crate) struct HitEpoch {
     fold_rev: u64,
     zoom_pct: u16,
     vp_w_bits: u32,
+    list_w_bits: u32,
     dpr_bits: u32,
     note_top_inset: Pixels,
     settings_rev: u64,
@@ -135,9 +136,8 @@ pub(crate) struct DragState {
     pub(crate) code_clips: CodeClips,
     pub(crate) head_writes: u64,
     pub(crate) last_pos: Option<gpui::Point<Pixels>>,
-    /// The pointer moved, or the wheel turned, since the press: only then does
-    /// a page that moves under the pointer take the selection's end along (a
-    /// click while the page still glides selects nothing).
+    /// The pointer moved, or the wheel turned, since the press: only then does a
+    /// page moving under it take the selection's end along (a click does not).
     pub(crate) follows_page: bool,
     pub(crate) before_draw: Option<DragMove>,
     pub(crate) gap_origin: Option<(PointerTarget, gpui::Point<Pixels>)>,
@@ -2726,6 +2726,7 @@ impl Editor {
             fold_rev: self.modes.folds.rev(),
             zoom_pct: self.zoom_pct,
             vp_w_bits: self.last_vp_w.to_bits(),
+            list_w_bits: self.last_list_w.to_bits(),
             dpr_bits: self.style.dpr.to_bits(),
             note_top_inset: self.note_top_inset,
             settings_rev: crate::settings::revision(),
@@ -2960,20 +2961,26 @@ impl Editor {
         self.sync_hit_geometry(0.0, false);
     }
 
-    pub(crate) fn reset_pointer_and_hit_state(&mut self) {
+    /// Ends a held drag where it is; later moves leave what is typed then alone.
+    pub(crate) fn stop_drag(&mut self) {
         self.dragging = false;
         self.autoscroll = None;
         self.pressed = None;
         self.math_edit.pressed = None;
         self.cells.press = None;
-        *self.sel_edge_mut() = SelEdge::default();
-        self.painted_doc_rev = u64::MAX;
         let d = self.drag_state_mut();
         d.last_pos = None;
         d.follows_page = false;
         d.before_draw = None;
         d.gap_origin = None;
         d.pending_drag_sample = None;
+    }
+
+    pub(crate) fn reset_pointer_and_hit_state(&mut self) {
+        self.stop_drag();
+        *self.sel_edge_mut() = SelEdge::default();
+        self.painted_doc_rev = u64::MAX;
+        let d = self.drag_state_mut();
         d.pending_pin = None;
         d.hit_epoch = None;
         d.diagram_open = None;

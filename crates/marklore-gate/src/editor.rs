@@ -1869,6 +1869,8 @@ impl Editor {
         let already_clamped = (up && before_top.item_ix == 0 && before_top.offset_in_item <= px(0.0))
             || (!up && self.list.is_scrolled_to_end() == Some(true));
         if already_clamped {
+            self.drag.pending_drag_sample = Some(pos);
+            cx.notify();
             self.autoscroll = None;
             self.autoscroll_task = None;
             return false;
@@ -5248,6 +5250,7 @@ impl EntityInputHandler for Editor {
         {
             return;
         }
+        self.stop_drag();
         // Typing `$` in Edit mode (when popover is enabled for inline formulas
         // and not escaped by `\`) opens the inline formula popover immediately.
         let cfg = crate::settings::current();
@@ -5316,6 +5319,7 @@ impl EntityInputHandler for Editor {
         {
             return;
         }
+        self.stop_drag();
         let clean: String = text.chars().filter(|&c| !matches!(c, '\n' | '\r')).collect();
         if clean.is_empty() {
             if let Some(composition) = self.composition_before.take() {

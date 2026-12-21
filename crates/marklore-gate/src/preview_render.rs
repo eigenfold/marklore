@@ -29,7 +29,7 @@ use super::interact;
 #[derive(Clone)]
 struct CardSelect {
     selection: Rc<RefCell<Option<interact::PreviewSelection>>>,
-    painted_flats: Rc<RefCell<Vec<(TextPath, Bounds<Pixels>, Rc<BlockLayout>)>>>,
+    painted_flats: Rc<RefCell<interact::PaintedFlats>>,
     peek_weak: Option<WeakEntity<super::NotePeek>>,
     hit_highlight: Option<(TextPath, Arc<super::prep::PeekHitHighlight>)>,
 }
@@ -123,7 +123,7 @@ pub(super) fn render_preview_block_selectable(
     style: &TextStyle,
     ctx: &PreviewRenderCtx<'_>,
     selection: Rc<RefCell<Option<interact::PreviewSelection>>>,
-    painted_flats: Rc<RefCell<Vec<(TextPath, Bounds<Pixels>, Rc<BlockLayout>)>>>,
+    painted_flats: Rc<RefCell<interact::PaintedFlats>>,
     peek_weak: Option<WeakEntity<super::NotePeek>>,
     hit_highlight: Option<(TextPath, Arc<super::prep::PeekHitHighlight>)>,
     window: &mut Window,
@@ -1095,7 +1095,7 @@ struct PreviewFlatElement {
     align: TextAlign,
     no_wrap: bool,
     selection: Option<Rc<RefCell<Option<interact::PreviewSelection>>>>,
-    painted_flats: Option<Rc<RefCell<Vec<(TextPath, Bounds<Pixels>, Rc<BlockLayout>)>>>>,
+    painted_flats: Option<Rc<RefCell<interact::PaintedFlats>>>,
     hit_highlight: Option<(Arc<super::prep::PeekHitHighlight>, gpui::Hsla)>,
     target_tint: Option<gpui::Hsla>,
     cell: Rc<RefCell<Option<Rc<BlockLayout>>>>,
@@ -1274,7 +1274,7 @@ impl Element for PreviewFlatElement {
             window.set_cursor_style(*style, hb);
         }
         if let Some(pf) = &self.painted_flats {
-            pf.borrow_mut().push((self.path.clone(), bounds, lay.clone()));
+            pf.borrow_mut().record((self.path.clone(), bounds, lay.clone()));
         }
         lay.paint_backgrounds(bounds.origin, lay.width, TextAlign::Left, window, cx);
         if let Some((hl, bg)) = &self.hit_highlight {

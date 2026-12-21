@@ -512,6 +512,8 @@ pub struct SourceView {
     drag_pos: Point<Pixels>,
     /// A wheel moves the page under a drag: `follow_scroll` runs each frame.
     following_scroll: bool,
+    /// Counts presses: `follow_scroll` ends with the drag it was asked for in.
+    press_no: u64,
     reveal: bool,
     reveal_center: bool,
     reveal_tries: u8,
@@ -588,6 +590,7 @@ impl SourceView {
             pending_drag: None,
             drag_pos: Point::default(),
             following_scroll: false,
+            press_no: 0,
             reveal: false,
             reveal_center: false,
             reveal_tries: 0,
@@ -1326,6 +1329,8 @@ impl SourceView {
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_drag = None;
         self.dragging = false;
+        self.following_scroll = false;
+        self.press_no += 1;
         self.drag_pos = ev.position;
         window.focus(&self.focus, cx);
         let _ = self.editor.update(cx, |e, cx| {
@@ -1432,9 +1437,10 @@ impl SourceView {
     /// selection's end is not scrolled into view.
     fn follow_scroll(&mut self, seen: Option<ListOffset>, window: &Window, cx: &mut Context<Self>) {
         self.following_scroll = true;
-        let view = cx.weak_entity();
+        let (view, press_no) = (cx.weak_entity(), self.press_no);
         window.on_next_frame(move |window, cx| window.defer(cx, move |window, cx| {
             let _ = view.update(cx, |v, cx| {
+                if v.press_no != press_no { return; }
                 let top = v.list.logical_scroll_top();
                 v.following_scroll = false;
                 if v.dragging {
@@ -2347,7 +2353,9 @@ impl EntityInputHandler for SourceView {
 
     fn replace_text_in_range(&mut self, r16: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         if self.read_only { return; }
+        // Later moves leave the new text (or its composition) alone.
         self.flush_drag(cx);
+        self.dragging = false;
         let r = r16.map(|r| self.abs(&r)).or_else(|| self.marked.clone()).unwrap_or_else(|| self.buf.sel());
         let r = clamp_range(&self.buf.text, r);
         if self.compose.is_some() {
@@ -2368,7 +2376,9 @@ impl EntityInputHandler for SourceView {
 
     fn replace_and_mark_text_in_range(&mut self, r16: Option<Range<usize>>, text: &str, new_sel: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
         if self.read_only { return; }
+        // Later moves leave the new text (or its composition) alone.
         self.flush_drag(cx);
+        self.dragging = false;
         let text = text.replace(['\r', '\n'], " ");
         if text.is_empty() {
             self.cancel_composition(cx);
