@@ -506,6 +506,7 @@ impl Editor {
         // Only the reader changes. apply_document_text materializes block
         // snapshots against the old document before discarding it.
         self.undo.close();
+        self.undo.forget_index_effects();
         let rev = self.doc_rev;
         self.diff_offsets = now_diff.then(|| Offsets(Vec::new()));
         // The 源码 view is rebuilt for the new kind; if it held focus, hand
@@ -556,6 +557,45 @@ mod tests {
                 assert!(text.contains("tags: alpha"));
                 let (restored, _) = ed.travel_from_source(false, &text, (0, 0), cx).unwrap();
                 assert_eq!(restored, before);
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_index_page_saved_as_a_diff_cannot_undo_the_page_it_created() {
+        gpui::TestAppContext::single().update(|cx| {
+            let ed = crate::editor::state_tests::test_editor("SUMMARY.md".into(), "- [A](a.md)\n", cx);
+            ed.update(cx, |ed, cx| {
+                let op = crate::indexview::CreatedPageEffect {
+                    folder: PathBuf::new(),
+                    path: "a.md".into(),
+                    title: "A".into(),
+                    initial_text: String::new(),
+                    file_id: None,
+                    add_on_restore: false,
+                    is_folder: false,
+                    starter_index_name: None,
+                    created: None,
+                    recycled: None,
+                };
+                for text in ["", "- [B](b.md)\n"] {
+                    let mut snap = ed.snapshot();
+                    snap.raw_text = Some(text.into());
+                    snap.index_line = Some(0);
+                    snap.index_page_op = Some(op.clone());
+                    ed.push_undo(snap);
+                }
+                let redo = ed.undo.past.pop().unwrap();
+                ed.undo.future.push(redo);
+                ed.set_file_path("a.diff".into(), cx);
+                assert_eq!((ed.undo.past.len(), ed.undo.future.len()), (1, 1));
+                for snap in ed.undo.past.iter().chain(&ed.undo.future) {
+                    assert!(snap.index_line.is_none() && snap.index_page_op.is_none());
+                }
+                let text = ed.file_text();
+                let (restored, _) = ed.travel_from_source(false, &text, (0, 0), cx).unwrap();
+                assert_eq!(restored, "");
             });
         });
     }
