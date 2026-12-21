@@ -534,6 +534,8 @@ impl WindowsPlatform {
                         }
                         if presentable {
                             fast_frame_wake.mark_in_flight();
+                        } else {
+                            fast_frame_wake.note_unpresented();
                         }
                         if let Some(signal_at) = signal_at {
                             if presentable {

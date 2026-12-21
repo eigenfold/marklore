@@ -33,6 +33,10 @@ pub(crate) struct FrameWake {
     pending: parking_lot::Mutex<bool>,
     changed: parking_lot::Condvar,
     in_flight: AtomicBool,
+    /// When a frame in flight last asked for another, or a hidden window's request was dropped.
+    /// Neither need present, so the last present alone would leave such requests unpaced.
+    #[cfg(feature = "d3d11")]
+    last_unpresented_qpc: std::sync::atomic::AtomicI64,
 }
 
 impl FrameWake {
@@ -52,6 +56,12 @@ impl FrameWake {
 
     pub(crate) fn is_in_flight(&self) -> bool {
         self.in_flight.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn note_unpresented(&self) {
+        #[cfg(feature = "d3d11")]
+        self.last_unpresented_qpc
+            .store(gpui_d3d11::present_stats::qpc_now(), Ordering::Release);
     }
 
     pub(crate) fn wait(&self, stopped: &AtomicBool, device_notifications: bool) -> bool {
@@ -90,6 +100,9 @@ impl FrameRequest {
     }
 
     pub(crate) fn request(&self) {
+        if self.wake.is_in_flight() {
+            self.wake.note_unpresented();
+        }
         // A request already pending has woken the worker, which has yet to take it.
         if !self.pending.swap(true, Ordering::AcqRel) {
             self.wake.request();
@@ -218,9 +231,13 @@ pub(crate) fn next(
     wake: &FrameWake,
     fallback_period_qpc: i64,
 ) -> (gpui::FrameRequestSource, bool) {
+    // Read first: a draw notes its request before it stops being in flight.
+    let in_flight = wake.is_in_flight();
+    let last_frame_qpc = gpui_d3d11::present_stats::last_present_qpc()
+        .max(wake.last_unpresented_qpc.load(Ordering::Acquire));
     let wait_vsync = should_wait_for_vsync(
-        wake.is_in_flight(),
-        gpui_d3d11::present_stats::last_present_qpc(),
+        in_flight,
+        last_frame_qpc,
         gpui_d3d11::present_stats::qpc_now(),
         gpui_d3d11::present_stats::dwm_timing(),
         fallback_period_qpc,
@@ -450,5 +467,22 @@ mod tests {
         assert!(should_wait_for_vsync(false, 1_000_500, 1_050_000, dwm, 166_667));
         assert!(!should_wait_for_vsync(false, 800_000, 1_000_000, None, 166_667));
         assert!(should_wait_for_vsync(false, 900_000, 1_000_000, None, 166_667));
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn only_a_frame_in_flight_that_asks_again_is_noted_without_a_present() {
+        let wake = Arc::new(FrameWake::default());
+        let request = FrameRequest::new(wake.clone());
+        let noted = || wake.last_unpresented_qpc.load(Ordering::Acquire);
+
+        request.request();
+        assert_eq!(noted(), 0);
+
+        // The request is still pending, as when an empty draw asks again.
+        wake.mark_in_flight();
+        request.request();
+        wake.clear_in_flight();
+        assert!(noted() > 0);
     }
 }
