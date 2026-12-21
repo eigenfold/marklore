@@ -123,7 +123,9 @@
   `DwmFlush()`, cutting up to one refresh of input-to-present wait while
   continuing to pace active glides and animations 1:1 with `DwmFlush()`, and
   reports whether each frame was VSync-paced, immediate, or an unscheduled
-  refresh to `present_stats`.
+  refresh to `present_stats`. A frame that asks for another without presenting
+  (a finger resting on a touchpad) and a request dropped for a hidden window
+  count like a present, so neither can wake the worker faster than the display.
 - `src/events.rs` (marklore): `WM_MOUSEWHEEL` deltas that are not a multiple
   of `WHEEL_DELTA` (precision touchpads) are reported as
   `ScrollDelta::Pixels` (100/3 px a line, as Chromium), whole notches still
