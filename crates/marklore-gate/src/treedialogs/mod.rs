@@ -2578,7 +2578,6 @@ impl Shell {
         let mut updated_keys = std::collections::HashSet::new();
         let mut patched_keys = std::collections::HashSet::with_capacity(outcome.draft_patches.len());
         for patch in &outcome.draft_patches {
-            patched_count += 1;
             let key = treeops::path_key(&patch.path.to_string_lossy());
             patched_keys.insert(key.clone());
             let mut live_before_and_applied = None;
@@ -2590,6 +2589,7 @@ impl Shell {
                     live_before_and_applied = Some((live_before, applied));
                 }
             }
+            patched_count += usize::from(live_before_and_applied.as_ref().is_some_and(|(_, a)| !a.applied_edits.is_empty()));
             if undo.is_some()
                 && let Some((live_before, applied)) = live_before_and_applied
                 && live_before != patch.base_text
@@ -2659,12 +2659,15 @@ impl Shell {
                             }
                         }
                     }
-                    queue::RewrittenOpenNoteAction::Skip => {}
+                    queue::RewrittenOpenNoteAction::Skip => {
+                        let after = rewrite.map(|(_, _, after)| after);
+                        skipped_conflicts += queue::rewrite_left_out(patched_keys.contains(&key), ed_ent.read(cx).saved_text(), after);
+                    }
                 }
             } else if rewritten_keys.contains(&key) {
-                // Something is being typed: the note keeps its text and the reader is told
-                // (a draft patch counted itself above).
-                skipped_conflicts += usize::from(!patched_keys.contains(&key));
+                // Something is being typed: the note keeps its text and the reader is told.
+                let after = disk_rewrite_map.get(&key).map(|(_, _, after)| *after);
+                skipped_conflicts += queue::rewrite_left_out(patched_keys.contains(&key), ed_ent.read(cx).saved_text(), after);
             } else if let Some((path, text)) = reload
                 && ed_ent.update(cx, |ed, cx| queue::reload_clean_editor(ed, path, None, text, cx))
             {

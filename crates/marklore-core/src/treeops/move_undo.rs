@@ -31,8 +31,7 @@ pub(super) fn prepare_move_link_rewrites(
     drafts: &HashMap<String, String>,
     draft_map: &mut HashMap<String, (PathBuf, String, String)>,
     disk_writes: &mut Vec<PreparedDiskWrite>,
-) -> Result<usize, String> {
-    let mut draft_rewritten_count = 0usize;
+) -> Result<(), String> {
     for note in all_notes {
         let orig_str = note.to_string_lossy().into_owned();
         let now_str = moved_path_of(&orig_str, moves_str);
@@ -56,7 +55,6 @@ pub(super) fn prepare_move_link_rewrites(
                 } else {
                     draft_map.insert(now_key, (now_path, dtext.clone(), res.text));
                 }
-                draft_rewritten_count += 1;
             }
         } else {
             upsert_prepared_disk_write(disk_writes, &note, now_path, None, true, is_idx, |t| {
@@ -69,7 +67,7 @@ pub(super) fn prepare_move_link_rewrites(
             })?;
         }
     }
-    Ok(draft_rewritten_count)
+    Ok(())
 }
 
 pub(super) fn relocate_batch_or_rollback(
@@ -815,11 +813,9 @@ pub(super) fn execute_library_move_inner(
         }
     }
 
-    let draft_rewritten_count = if update_links {
-        prepare_move_link_rewrites(all_notes, &moves_str, drafts, &mut draft_map, &mut disk_writes)?
-    } else {
-        0
-    };
+    if update_links {
+        prepare_move_link_rewrites(all_notes, &moves_str, drafts, &mut draft_map, &mut disk_writes)?;
+    }
 
     let draft_patches = finalize_draft_patches(draft_map);
 
@@ -889,7 +885,7 @@ pub(super) fn execute_library_move_inner(
         case_twins: CaseTwins::read(moves.iter().map(|(from, _)| from)),
         moves,
         rewritten_paths: applied.rewritten_paths,
-        rewritten_count: draft_rewritten_count + applied.link_count,
+        rewritten_count: applied.link_count,
         draft_patches,
         disk_rewrites: applied.disk_rewrites,
         undo,

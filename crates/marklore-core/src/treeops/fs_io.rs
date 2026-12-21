@@ -637,6 +637,7 @@ pub struct OpOutcome {
     pub target_path: PathBuf,
     pub moves: Vec<(PathBuf, PathBuf)>,
     pub rewritten_paths: Vec<PathBuf>,
+    /// Files rewritten on disk; open drafts come as `draft_patches` and are not counted here.
     pub rewritten_count: usize,
     pub draft_patches: Vec<DraftPatch>,
     /// Disk files rewritten during this operation: `(now_path, before_text, after_text)`.

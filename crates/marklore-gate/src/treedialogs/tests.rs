@@ -985,6 +985,23 @@ mod suite {
         });
     }
 
+    #[test]
+    fn a_write_right_after_a_repair_makes_it_no_undo_step() {
+        let base = |disk| repair_base(Some("old\n".into()), Some("new\n"), disk);
+        assert_eq!(base(Some("new\n")).as_deref(), Some("old\n"));
+        assert_eq!(base(Some("\u{feff}new\r\n")).as_deref(), Some("old\n"));
+        assert_eq!(base(Some("new\nadded\n")), None);
+        assert_eq!(base(None), None);
+    }
+
+    #[test]
+    fn a_rewrite_an_open_note_did_not_take_is_told_once() {
+        assert_eq!(rewrite_left_out(false, "old", Some("new")), 1);
+        assert_eq!(rewrite_left_out(false, "old", None), 1);
+        assert_eq!(rewrite_left_out(false, "new", Some("new")), 0, "the watcher had loaded it");
+        assert_eq!(rewrite_left_out(true, "old", Some("new")), 0, "the draft patch counted itself");
+    }
+
     #[cfg(feature = "shot")]
     #[test]
     fn a_repair_left_out_while_typing_is_counted() {

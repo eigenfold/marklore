@@ -568,7 +568,7 @@ mod tests {
             let ed = crate::editor::state_tests::test_editor("SUMMARY.md".into(), "- [A](a.md)\n", cx);
             ed.update(cx, |ed, cx| {
                 let op = crate::indexview::CreatedPageEffect {
-                    folder: PathBuf::new(),
+                    folder: std::path::PathBuf::new(),
                     path: "a.md".into(),
                     title: "A".into(),
                     initial_text: String::new(),

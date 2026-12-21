@@ -373,6 +373,19 @@ pub(super) fn take_repaired_text(
     (true, applied.skipped_conflicts)
 }
 
+/// The text a repair started from, if the file read back after it (`disk`) holds just that repair.
+/// Another program may have written in between; undoing the repair would then take its text away too.
+pub(super) fn repair_base(before: Option<String>, repaired: Option<&str>, disk: Option<&str>) -> Option<String> {
+    let disk = disk?.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    before.filter(|_| repaired == Some(disk.as_str()))
+}
+
+/// 1 when an open note did not take a rewrite of its file, so that the reader is told: neither a
+/// draft patch (which counts for itself) nor a reload (`saved` is the new text already) brought it in.
+pub(super) fn rewrite_left_out(was_patched: bool, saved: &str, after: Option<&str>) -> usize {
+    usize::from(!was_patched && after != Some(saved))
+}
+
 /// Rereads a rewrite with no returned text, using the editor's text at dispatch as the baseline.
 pub(super) fn reread_rewritten_editor(
     id: gpui::EntityId,
@@ -1403,6 +1416,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     }
                                     let was_diff = e.is_diff();
                                     e.set_file_path_with_root(target.clone(), root.clone(), cx);
+                                    if target != old_path {
+                                        // A copy of an index page: the pages stay the index's own.
+                                        e.undo.forget_index_effects();
+                                    }
                                     let switched = was_diff != e.is_diff();
                                     e.apply_save_result(
                                         &text,
@@ -2498,6 +2515,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             });
                         }
                         let mut refused = None;
+                        let mut repaired = None;
                         let written = treeops::rewrite_note(&note_path, &backups, |text| {
                             marklore_core::backlinks::repair_apply_text(
                                 text, &note_path, &href, &action,
@@ -2506,12 +2524,17 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             .ok()
                             .filter(|rw| rw.count > 0)
                             .map(|rw| rw.text)
+                            .inspect(|text| repaired = Some(text.clone()))
                         })?;
                         let Some(write) = written else {
                             return refused.map_or(Ok(BacklinkRepairOutcome::Unchanged), Err);
                         };
-                        let before_text = std::fs::read_to_string(&write.backup).ok();
                         let disk_text = std::fs::read_to_string(&note_path).ok();
+                        let before_text = repair_base(
+                            std::fs::read_to_string(&write.backup).ok(),
+                            repaired.as_deref(),
+                            disk_text.as_deref(),
+                        );
                         let batch = treeops::UndoBatch::repair(&note_path, &target, write);
                         let _ = batch.save(&last_move_path);
                         Ok::<_, String>(BacklinkRepairOutcome::Rewritten {
