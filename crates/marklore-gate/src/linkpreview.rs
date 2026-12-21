@@ -185,6 +185,10 @@ pub struct PreviewLoaded {
     pub is_footnote_preview: bool,
     selection: Rc<RefCell<Option<interact::PreviewSelection>>>,
     pending_drag: Cell<Option<Point<Pixels>>>,
+    /// A wheel moves the card under a drag: `follow_scroll` runs each frame.
+    following_scroll: Cell<bool>,
+    /// Where the list was, and its generation, when `painted_flats` was filled.
+    flats_top: Cell<(ListOffset, u64)>,
     pub(crate) painted_flats: Rc<RefCell<Vec<(TextPath, Bounds<Pixels>, Rc<BlockLayout>)>>>,
     pending_link_click: Rc<RefCell<Option<(String, Point<Pixels>)>>>,
 }
@@ -491,9 +495,18 @@ pub struct NotePeek {
 }
 
 impl PreviewLoaded {
+    fn list_top(&self) -> (ListOffset, u64) {
+        let (_, top, generation) = self.list.scroll_delta_from_untracked(ListOffset::default(), u64::MAX);
+        (top, generation)
+    }
+
     fn drag_selection_to(&self, pos: Point<Pixels>) -> bool {
         let mut selection = self.selection.borrow_mut();
         let Some(s) = selection.as_mut().filter(|s| s.dragging) else { return false };
+        // The card may have scrolled since the rows recorded were drawn.
+        let (top, generation) = self.flats_top.get();
+        let scrolled = self.list.scroll_delta_from_untracked(top, generation).0.unwrap_or_default();
+        let pos = point(pos.x, pos.y + scrolled);
         let Some((path, at, _)) = interact::hit_painted_flat(&self.painted_flats.borrow(), pos) else { return false };
         let head = interact::PreviewPoint { path, at };
         if s.head == head { return false; }
@@ -1477,7 +1490,7 @@ impl NotePeek {
                 user_scrolled: Cell::new(false),
                 is_footnote_preview: true,
                 selection: Rc::new(RefCell::new(None)),
-                pending_drag: Cell::new(None),
+                pending_drag: Cell::new(None), following_scroll: Cell::default(), flats_top: Cell::default(),
                 painted_flats: Rc::new(RefCell::new(Vec::new())),
                 pending_link_click: Rc::new(RefCell::new(None)),
             };
@@ -1749,7 +1762,7 @@ impl NotePeek {
             user_scrolled: Cell::new(user_scrolled_initial),
             is_footnote_preview: false,
             selection: Rc::new(RefCell::new(None)),
-            pending_drag: Cell::new(None),
+            pending_drag: Cell::new(None), following_scroll: Cell::default(), flats_top: Cell::default(),
             painted_flats: Rc::new(RefCell::new(Vec::new())),
             pending_link_click: Rc::new(RefCell::new(None)),
         };
@@ -1893,7 +1906,7 @@ impl NotePeek {
             user_scrolled: Cell::new(prev_user_scrolled),
             is_footnote_preview: old.is_footnote_preview,
             selection: old.selection,
-            pending_drag: Cell::new(None),
+            pending_drag: Cell::new(None), following_scroll: Cell::default(), flats_top: Cell::default(),
             painted_flats: Rc::new(RefCell::new(Vec::new())),
             pending_link_click: Rc::new(RefCell::new(None)),
         };

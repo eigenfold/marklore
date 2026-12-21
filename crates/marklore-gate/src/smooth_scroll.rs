@@ -947,6 +947,12 @@ impl SmoothScroller {
             }
         }
         if step_px != 0.0
+            && let Some(ed) = &editor
+            && ed.read(cx).dragging
+        {
+            ed.update(cx, |e, cx| e.drag_after_scroll(cx));
+        }
+        if step_px != 0.0
             && let Some(ed_weak) = &self.editor
         {
             let shaper = window.text_system().background_shaper();
@@ -1283,6 +1289,10 @@ impl PanelScroller {
         }
         if animating {
             schedule_panel_tick(weak, window);
+        } else if let Some(v) = view_id {
+            // The rows are painted afresh once at rest: what a press hits is
+            // recorded as they are painted, not while a layer holds them.
+            cx.notify(v);
         }
     }
 }

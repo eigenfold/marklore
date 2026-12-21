@@ -507,6 +507,8 @@ pub struct SourceView {
     wrap_w: Rc<Cell<Pixels>>,
     dragging: bool,
     pending_drag: Option<(u64, Point<Pixels>)>,
+    /// A wheel moves the page under a drag: `follow_scroll` runs each frame.
+    following_scroll: bool,
     reveal: bool,
     reveal_center: bool,
     reveal_tries: u8,
@@ -581,6 +583,7 @@ impl SourceView {
             wrap_w: Rc::new(Cell::new(px(0.0))),
             dragging: false,
             pending_drag: None,
+            following_scroll: false,
             reveal: false,
             reveal_center: false,
             reveal_tries: 0,
@@ -1409,6 +1412,50 @@ impl SourceView {
         self.dragging = false;
     }
 
+    /// Keeps the selection's end at the pointer while the page glides under a
+    /// drag: runs after each step of the glide, before that frame is drawn, and
+    /// once more after the last one, for lines drawn only then. The wheel says
+    /// where the page is, so the selection's end is not scrolled into view.
+    fn follow_scroll(&mut self, seen: Option<ListOffset>, window: &Window, cx: &mut Context<Self>) {
+        self.following_scroll = true;
+        let view = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = view.update(cx, |v, cx| {
+                let top = v.list.logical_scroll_top();
+                v.following_scroll = false;
+                if v.dragging {
+                    let reveal = v.reveal;
+                    v.sync_painted();
+                    v.drag_to(window.mouse_position(), cx);
+                    v.reveal = reveal;
+                    if seen != Some(top) || v.smooth.is_animating() {
+                        v.follow_scroll(Some(top), window, cx);
+                    }
+                }
+            });
+        });
+    }
+
+    /// Moves the recorded lines to where the list has them now. A frame that
+    /// only scrolled paints just the lines that came into view (the others stay
+    /// on the list's layer), so what is recorded is kept from frame to frame.
+    fn sync_painted(&self) {
+        if self.painted.get(self.rev).is_none() {
+            self.painted.begin(self.rev);
+            return;
+        }
+        let kept = self.list.retained_item_range();
+        self.painted.record(self.rev, |lines| {
+            lines.retain(|&ix, (b, _)| {
+                let span = self.list.item_span_snapped_untracked(ix, 0.0).filter(|_| kept.contains(&ix));
+                if let Some((y, _)) = span {
+                    b.origin.y = y + if ix == 0 { self.top_inset } else { px(0.0) };
+                }
+                span.is_some()
+            });
+        });
+    }
+
     fn drag_to(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         let hit = self.index_at(pos);
         self.commit_composition(cx);
@@ -1863,7 +1910,7 @@ impl Render for SourceView {
         let _ = self.sync_toolbar_mirror(cx);
         self.ensure_kinds();
         self.pull_find(cx);
-        self.painted.begin(self.rev);
+        self.sync_painted();
         let look = look(&self.style);
         let gutter_w = self.gutter_width(&look, window);
         let (gutter, gutter_rule) = crate::theme::chrome_surface(
@@ -2024,7 +2071,13 @@ impl Render for SourceView {
                 self.smooth.clone(),
                 Some({
                     let ed = self.editor.clone();
-                    Rc::new(move |_, cx| {
+                    let view = cx.weak_entity();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |v, cx| {
+                            if v.dragging && !v.following_scroll {
+                                v.follow_scroll(None, window, cx);
+                            }
+                        });
                         let _ = ed.update(cx, |e, cx| {
                             if e.source_pane_used() {
                                 cx.notify();

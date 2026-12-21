@@ -1483,6 +1483,17 @@ impl Editor {
         }
     }
 
+    /// The page moved under a pointer held down: the selection follows in the
+    /// same frame, and again after the draw for rows that were not drawn yet.
+    pub(crate) fn drag_after_scroll(&mut self, cx: &mut Context<Self>) {
+        if self.autoscroll.is_none()
+            && let Some(pos) = self.drag_state().last_pos
+        {
+            self.drag_state_mut().pending_drag_sample = Some(pos);
+            self.apply_pointer_drag_at(pos, false, cx);
+        }
+    }
+
     pub(crate) fn release_at(&mut self, ev: &gpui::MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let pending = self.drag_state_mut().before_draw.take();
         let moved = self.drag_state().last_pos.is_some_and(|p| p != ev.position);

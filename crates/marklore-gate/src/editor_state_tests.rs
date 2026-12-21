@@ -93,6 +93,10 @@ mod drag {
     use marklore_core::edit::{Caret, TextPath};
 
     fn with_note(text: &str, mode: Mode, test: impl FnOnce(&Entity<Editor>, &mut Window, &mut App)) {
+        in_note(text, mode, |ed, vcx| vcx.update(|w, cx| test(ed, w, cx)));
+    }
+
+    fn in_note(text: &str, mode: Mode, test: impl FnOnce(&Entity<Editor>, &mut gpui::VisualTestContext)) {
         let mut cx = gpui::TestAppContext::single();
         let (ed, vcx) = cx.add_window_view(|_, cx| {
             Editor::from_text("Drag.md".into(), text.into(), None, test_style(), "test", 100, PathBuf::new(), cx)
@@ -100,7 +104,7 @@ mod drag {
         vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
         vcx.run_until_parked();
-        vcx.update(|w, cx| test(&ed, w, cx));
+        test(&ed, vcx);
     }
 
     fn position(ed: &Editor, path: &TextPath, at: usize) -> Point<Pixels> {
@@ -143,6 +147,92 @@ mod drag {
             w.simulate_next_frame(cx);
             assert_eq!(src.read(cx).buf.sel(), start..end);
         });
+    }
+
+    /// Each frame of a wheel glide moves the page under a pointer that is held
+    /// down and still: the selection's end is at the pointer in every one.
+    #[test]
+    fn wheel_during_a_drag_keeps_the_end_at_the_pointer() {
+        use gpui::{MouseDownEvent, PlatformInput, ScrollDelta, ScrollEvent, TouchPhase};
+        let text: String = (0..300).map(|i| format!("paragraph number {i} here\n\n")).collect();
+        for mode in [Mode::Edit, Mode::Read, Mode::Source] {
+            in_note(&text, mode, |ed, vcx| {
+                let source = mode == Mode::Source;
+                // Where byte 12 of paragraph `ix` is.
+                let place = |ix: usize, cx: &App| {
+                    let e = ed.read(cx);
+                    if source {
+                        let at = text.find(&format!("number {ix} ")).unwrap() + 2;
+                        e.modes.source.as_ref().unwrap().read(cx).point_for_offset(at).expect("visible line")
+                    } else {
+                        position(e, &TextPath::top(ix), 12)
+                    }
+                };
+                let end = |vcx: &mut gpui::VisualTestContext| {
+                    vcx.update(|_, cx| {
+                        if source {
+                            let src = ed.read(cx).modes.source.clone().unwrap();
+                            let at = src.read(cx).buf.head;
+                            (at, src.read(cx).point_for_offset(at).expect("the end's line is painted"))
+                        } else {
+                            ed.update(cx, |e, _| {
+                                e.sync_cached_hit_positions();
+                                let end = e.sel().expect("a selection").1;
+                                (end.path.block, position(e, &end.path, end.at))
+                            })
+                        }
+                    })
+                };
+                let top = |vcx: &mut gpui::VisualTestContext| {
+                    vcx.update(|_, cx| {
+                        let e = ed.read(cx);
+                        if source { e.modes.source.as_ref().unwrap().read(cx).list.logical_scroll_top() } else { e.list.logical_scroll_top() }
+                    })
+                };
+                let (down, held) = vcx.update(|_, cx| (place(1, cx), place(5, cx)));
+                let send = |ev: PlatformInput, vcx: &mut gpui::VisualTestContext| {
+                    vcx.update(|w, cx| { w.dispatch_event(ev, cx); });
+                    vcx.run_until_parked();
+                };
+                let frame = |vcx: &mut gpui::VisualTestContext| {
+                    vcx.update(|w, cx| { w.simulate_next_frame(cx); });
+                    vcx.run_until_parked();
+                };
+                send(PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left, position: down, modifiers: Modifiers::default(),
+                    click_count: 1, first_mouse: false,
+                }), vcx);
+                send(PlatformInput::MouseMove(movement(held)), vcx);
+                frame(vcx);
+                let (before, at) = end(vcx);
+                assert!((at.y - held.y).abs() < px(2.0), "{mode:?}: the drag starts at the pointer");
+                let mut last = before;
+                for lines in [-30.0, 12.0] {
+                    send(PlatformInput::Scroll(ScrollEvent {
+                        position: held, delta: ScrollDelta::Lines(point(0.0, lines)),
+                        modifiers: Modifiers::default(), touch_phase: TouchPhase::Moved,
+                        source: Default::default(),
+                    }), vcx);
+                    let (mut frames, mut was) = (0, top(vcx));
+                    loop {
+                        frame(vcx);
+                        frames += 1;
+                        let (_, at) = end(vcx);
+                        assert!((at.y - held.y).abs() < px(45.0), "{mode:?}, frame {frames}: {at:?} is not at {held:?}");
+                        let now = top(vcx);
+                        if now == was { break; }
+                        was = now;
+                        assert!(frames < 200, "{mode:?}: the glide ends");
+                    }
+                    assert!(frames > 3, "{mode:?}: the page glides");
+                    let (now, _) = end(vcx);
+                    assert!(if lines < 0.0 { now > last } else { now < last }, "{mode:?}: {last} to {now}");
+                    last = now;
+                }
+                send(PlatformInput::MouseUp(up(held)), vcx);
+                assert_eq!(end(vcx).0, last, "{mode:?}: the release keeps the end");
+            });
+        }
     }
 
     #[test]

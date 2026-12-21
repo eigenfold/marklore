@@ -48,6 +48,29 @@ impl PeekCtxMenu {
     }
 }
 
+/// Keeps the selection's end at the pointer while the card glides under a drag:
+/// runs after each step of the glide, before that frame is drawn, and once more
+/// after the last one, for rows drawn only then. The notify has every row
+/// painted again, which records where each one is.
+fn follow_scroll(peek: WeakEntity<NotePeek>, seen: Option<gpui::ListOffset>, window: &Window) {
+    window.on_next_frame(move |window, cx| {
+        let Some(ent) = peek.upgrade() else { return };
+        let pk = ent.read(cx);
+        let Some(loaded) = &pk.loaded else { return };
+        let (top, _) = loaded.list_top();
+        let dragging = loaded.selection.borrow().as_ref().is_some_and(|s| s.dragging);
+        let moving = dragging && seen != Some(top);
+        loaded.following_scroll.set(moving);
+        if loaded.drag_selection_to(window.mouse_position()) || moving {
+            let id = pk.card_view_id();
+            cx.notify(id);
+        }
+        if moving {
+            follow_scroll(peek, Some(top), window);
+        }
+    });
+}
+
 fn peek_listener<E>(
     peek: &WeakEntity<NotePeek>,
     f: impl Fn(&mut NotePeek, &E, &mut Window, &mut Context<NotePeek>) + 'static,
@@ -115,6 +138,7 @@ impl NotePeek {
 
         let (hover_list, raw_body) = if let Some(loaded) = &self.loaded {
             loaded.painted_flats.borrow_mut().clear();
+            loaded.flats_top.set(loaded.list_top());
             let doc = loaded.doc.clone();
             let places = loaded.places.clone();
             let footnotes = loaded.footnotes.clone();
@@ -141,12 +165,16 @@ impl NotePeek {
             let last_visible = loaded.last_visible;
             let preview_list = loaded.list.clone();
             let peek_scroll = peek_weak.clone();
-            let on_scroll_preview: crate::smooth_scroll::OnScrollHook = std::rc::Rc::new(move |_, cx| {
+            let on_scroll_preview: crate::smooth_scroll::OnScrollHook = std::rc::Rc::new(move |window, cx| {
                 if let Some(ent) = peek_scroll.upgrade()
                     && let Some(loaded) = &ent.read(cx).loaded
                 {
                     loaded.user_scrolled.set(true);
                     loaded.align_pending.set(false);
+                    let dragging = loaded.selection.borrow().as_ref().is_some_and(|s| s.dragging);
+                    if dragging && !loaded.following_scroll.replace(true) {
+                        follow_scroll(peek_scroll.clone(), None, window);
+                    }
                 }
             });
             let invalid_ed = WeakEntity::new_invalid();
@@ -1405,6 +1433,131 @@ mod tests {
         vcx.simulate_click(row2, gpui::Modifiers::default());
         assert!(vcx.update(|_, cx| !peek.read(cx).has_ctx_menu()));
         assert!(inserted.borrow().is_some());
+    }
+
+    /// Each frame of a wheel glide moves the card's text under a pointer that is
+    /// held down and still: the selection's end is at the pointer in every one.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn wheel_during_a_drag_keeps_the_end_at_the_pointer() {
+        use super::super::{NotePeekHost, PeekPlacement, PeekTrigger};
+        use gpui::{MouseDownEvent, PlatformInput, TouchPhase};
+        use std::{path::Path, sync::Arc};
+
+        let mut text = String::from("See[^a].\n\n[^a]: first\n");
+        for i in 0..200 {
+            text.push_str(&format!("\n    paragraph number {i} here\n"));
+        }
+        let mut cx = gpui::TestAppContext::single();
+        let peek_cell = Rc::new(RefCell::new(None::<Entity<NotePeek>>));
+        let peek_cell_init = peek_cell.clone();
+        let (_host, vcx) = cx.add_window_view(move |_, cx| {
+            let font = gpui::font("sans");
+            let style = crate::textblock::TextStyle {
+                font: font.clone(),
+                mono: font,
+                size: px(16.0),
+                color: gpui::Hsla::default(),
+                muted: gpui::Hsla::default(),
+                link: gpui::Hsla::default(),
+                code_bg: gpui::Hsla::default(),
+                caret: gpui::Hsla::default(),
+                selection: gpui::Hsla::default(),
+                line_height: 1.7,
+                cjk: "".into(),
+                dpr: 1.0,
+            };
+            let host = NotePeekHost {
+                on_open_tab_doc: Rc::new(|_, _, _| None),
+                on_open_note: Rc::new(|_, _, _, _| {}),
+                on_open_link: Rc::new(|_, _, _, _| {}),
+                on_open_diagram: Rc::new(|_, _, _| {}),
+                on_toast: Rc::new(|_, _| {}),
+                active_note_info: Rc::new(|_| (None, true, false)),
+                on_insert_link: Rc::new(|_, _, _, _| false),
+                snap_guides: Rc::new(|_, _| Default::default()),
+            };
+            let peek = cx.new(|cx| {
+                let mut pk = NotePeek::new(style, host, cx);
+                let doc = marklore_core::Document::open(&text);
+                let notes = marklore_core::footnotes::FootnoteIndex::build(&doc);
+                let link = crate::links::HoveredLink {
+                    path: TextPath::top(0),
+                    range: 0..1,
+                    dest: "#fn1".into(),
+                    title: String::new(),
+                    anchor_bounds: Bounds::default(),
+                };
+                let at = PeekPlacement::InlineRect(Bounds::new(point(px(300.0), px(20.0)), size(px(80.0), px(20.0))));
+                let owner = cx.entity_id();
+                pk.show_prose_link(
+                    Path::new("Active.md"), None, &link, at, PeekTrigger::Explicit, owner, None, None,
+                    Some((&notes, &Arc::new(Default::default()))), cx,
+                );
+                pk
+            });
+            let card_view = peek.read(cx).card_view.clone();
+            *peek_cell_init.borrow_mut() = Some(peek);
+            Host(card_view)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        vcx.run_until_parked();
+        let peek = peek_cell.borrow().clone().expect("peek entity");
+
+        // The selection's end, and the row it is in.
+        let end = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let loaded = peek.read(cx).loaded.as_ref().expect("the footnote");
+                let head = loaded.selection.borrow().as_ref().expect("a selection").head.clone();
+                let flats = loaded.painted_flats.borrow();
+                let row = flats.iter().find(|(p, ..)| *p == head.path).expect("the end's row is painted").1;
+                (head.path, row)
+            })
+        };
+        let near = |row: Bounds<Pixels>, y: Pixels| row.top() - px(30.0) < y && y < row.bottom() + px(30.0);
+        let send = |ev: PlatformInput, vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|w, cx| { w.dispatch_event(ev, cx); });
+            vcx.run_until_parked();
+        };
+        let frame = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|w, cx| { w.simulate_next_frame(cx); });
+            vcx.run_until_parked();
+        };
+        let top = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| peek.read(cx).loaded.as_ref().unwrap().list.logical_scroll_top())
+        };
+        let (down, held) = vcx.update(|_, cx| {
+            let flats = peek.read(cx).loaded.as_ref().expect("the footnote").painted_flats.borrow();
+            let place = |ix: usize| flats[ix].1.origin + point(px(20.0), px(10.0));
+            (place(1), place(4))
+        });
+        send(PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left, position: down, modifiers: gpui::Modifiers::default(),
+            click_count: 1, first_mouse: false,
+        }), vcx);
+        send(PlatformInput::MouseMove(MouseMoveEvent {
+            position: held, pressed_button: Some(MouseButton::Left), modifiers: gpui::Modifiers::default(),
+        }), vcx);
+        frame(vcx);
+        let (before, row) = end(vcx);
+        assert!(near(row, held.y), "the drag starts at the pointer");
+        send(PlatformInput::Scroll(ScrollEvent {
+            position: held, delta: ScrollDelta::Lines(point(0.0, -30.0)),
+            modifiers: gpui::Modifiers::default(), touch_phase: TouchPhase::Moved, source: Default::default(),
+        }), vcx);
+        let (mut frames, mut was) = (0, top(vcx));
+        loop {
+            frame(vcx);
+            let (_, row) = end(vcx);
+            assert!(near(row, held.y), "frame {frames}: {row:?} is not at {held:?}");
+            let now = top(vcx);
+            if frames > 0 && now == was { break; }
+            was = now;
+            frames += 1;
+            assert!(frames < 200, "the glide ends");
+        }
+        assert!(frames > 3, "the card glides");
+        assert!(end(vcx).0.block > before.block + 5, "the end moved with the text");
     }
 
     #[cfg(feature = "shot")]
