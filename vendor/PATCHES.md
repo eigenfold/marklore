@@ -154,7 +154,10 @@
   `WM_IME_COMPOSITION` (no flags, or an empty composition string) is dropped
   when the focused input has no marked text. Cancelling a composition whose
   text the app already took (`ImmNotifyIME`) sends one, and it deleted the
-  selection of the input focused by then.
+  selection of the input focused by then. With text marked, an empty message
+  or an empty result string ends the composition as a cancel
+  (`replace_and_mark_text_in_range` with no text) instead of committing an
+  empty string, so the input can restore the selection it replaced.
 
 ## gpui-fast 0.1.22 (Apache-2.0, longbridge/gpui-fast)
 

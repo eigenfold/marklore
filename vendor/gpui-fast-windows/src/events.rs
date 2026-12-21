@@ -765,10 +765,12 @@ impl WindowsWindowInner {
             // Japanese IME may send this message with lparam = 0, which indicates that
             // there is no composition string. A composition cancelled after the
             // app took its text sends it too: with nothing marked, it would
-            // delete the selection of whichever input has focus by then.
+            // delete the selection of whichever input has focus by then. With
+            // text marked it is a cancel: an empty composition, not an empty
+            // result, lets the input put back what the composition replaced.
             self.with_input_handler(|input_handler| {
                 if input_handler.marked_text_range().is_some() {
-                    input_handler.replace_text_in_range(None, "");
+                    input_handler.replace_and_mark_text_in_range(None, "", None);
                 }
             })?;
             Some(0)
@@ -776,8 +778,12 @@ impl WindowsWindowInner {
             if lparam & GCS_RESULTSTR.0 > 0 {
                 let comp_result = parse_ime_composition_string(ctx, GCS_RESULTSTR)?;
                 self.with_input_handler(|input_handler| {
-                    input_handler
-                        .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
+                    if !comp_result.is_empty() {
+                        input_handler
+                            .replace_text_in_range(None, &String::from_utf16_lossy(&comp_result));
+                    } else if input_handler.marked_text_range().is_some() {
+                        input_handler.replace_and_mark_text_in_range(None, "", None);
+                    }
                 })?;
             }
             if lparam & GCS_COMPSTR.0 > 0 {
