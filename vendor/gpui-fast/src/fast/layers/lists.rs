@@ -2607,7 +2607,7 @@ pub(crate) fn end_paint_list(window: &mut Window, cx: &mut App, state: &crate::L
     if trace::is_enabled() {
         let layer = window.fast_layers.layers.get(&id);
         let layer = layer.filter(|layer| layer.record.is_some());
-        trace::note_held(layer.map(|layer| layer.rows.held().collect()));
+        trace::note_held(layer.map(|layer| layer.rows.rows.keys().copied().collect()));
     }
 }
 
