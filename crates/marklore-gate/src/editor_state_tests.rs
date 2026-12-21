@@ -360,7 +360,7 @@ mod drag {
                 let (before, at) = end(vcx);
                 assert!((at.y - held.y).abs() < px(2.0), "{mode:?}: the drag starts at the pointer");
                 let mut last = before;
-                for lines in [-30.0, 12.0] {
+                for (lines, at_rest) in [(-30.0, false), (-12.0, true), (12.0, true)] {
                     send(PlatformInput::Scroll(ScrollEvent {
                         position: held, delta: ScrollDelta::Lines(point(0.0, lines)),
                         modifiers: Modifiers::default(), touch_phase: TouchPhase::Moved,
@@ -373,7 +373,12 @@ mod drag {
                         let (_, at) = end(vcx);
                         assert!((at.y - held.y).abs() < px(44.0), "{mode:?}, frame {frames}: {at:?} is not at {held:?}");
                         let now = top(vcx);
-                        if now == was { break; }
+                        // The next wheel comes in the very frame the glide stops in, or one later.
+                        let glides = vcx.update(|_, cx| {
+                            let e = ed.read(cx);
+                            if source { e.modes.source.as_ref().unwrap().read(cx).smooth.is_animating() } else { e.smooth.is_animating() }
+                        });
+                        if now == was || (!at_rest && !glides) { break; }
                         was = now;
                         assert!(frames < 200, "{mode:?}: the glide ends");
                     }

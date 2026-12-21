@@ -518,7 +518,7 @@ pub struct SourceView {
     sync: Option<Task<()>>,
     blur_sub: Option<gpui::Subscription>,
     scrollbar: Rc<crate::scrollbar::Scrollbar>,
-    smooth: Rc<crate::smooth_scroll::SmoothScroller>,
+    pub(crate) smooth: Rc<crate::smooth_scroll::SmoothScroller>,
     /// The find bar's matches and the current one, as the editor last had them.
     find_hits: Option<(Rc<Vec<Range<usize>>>, Option<usize>)>,
     find_seen: u64,
@@ -1426,13 +1426,14 @@ impl SourceView {
     }
 
     /// Keeps the selection's end at the pointer while the page glides under a
-    /// drag: runs after each step of the glide, before that frame is drawn, and
-    /// once more after the last one, for lines drawn only then. The wheel says
-    /// where the page is, so the selection's end is not scrolled into view.
+    /// drag: runs after each step of the glide (deferred, so whichever was asked
+    /// for first), before that frame is drawn, and once more after the last one,
+    /// for lines drawn only then. The wheel says where the page is, so the
+    /// selection's end is not scrolled into view.
     fn follow_scroll(&mut self, seen: Option<ListOffset>, window: &Window, cx: &mut Context<Self>) {
         self.following_scroll = true;
         let view = cx.weak_entity();
-        window.on_next_frame(move |window, cx| {
+        window.on_next_frame(move |window, cx| window.defer(cx, move |window, cx| {
             let _ = view.update(cx, |v, cx| {
                 let top = v.list.logical_scroll_top();
                 v.following_scroll = false;
@@ -1446,7 +1447,7 @@ impl SourceView {
                     }
                 }
             });
-        });
+        }));
     }
 
     /// Moves the recorded lines to where the list has them now. A frame that

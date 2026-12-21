@@ -60,10 +60,11 @@ fn start_drag_follow(peek: WeakEntity<NotePeek>, loaded: &super::PreviewLoaded, 
     }
 }
 
-/// Runs before a frame is drawn, after the step of a glide that is under way.
-/// The notify has every row painted again, which records where each one is.
+/// Runs before a frame is drawn. Deferred, so that it comes after the step of a
+/// glide whichever of the two was asked for first. The notify has every row
+/// painted again, which records where each one is.
 fn follow_drag(peek: WeakEntity<NotePeek>, seen: gpui::ListOffset, window: &Window) {
-    window.on_next_frame(move |window, cx| {
+    window.on_next_frame(move |window, cx| window.defer(cx, move |window, cx| {
         let Some(ent) = peek.upgrade() else { return };
         let pk = ent.read(cx);
         let Some(loaded) = &pk.loaded else { return };
@@ -81,7 +82,7 @@ fn follow_drag(peek: WeakEntity<NotePeek>, seen: gpui::ListOffset, window: &Wind
             let id = pk.card_view_id();
             cx.notify(id);
         }
-    });
+    }));
 }
 
 fn peek_listener<E>(
