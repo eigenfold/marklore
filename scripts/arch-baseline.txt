@@ -19,4 +19,4 @@ impl-files:Shell 12
 lines:crates/marklore-gate/src/editor.rs 5324
 lines:crates/marklore-gate/src/rawdraw.rs 3235
 pub-fields:Editor 90
-pub-fields:Shell 47
+pub-fields:Shell 46
