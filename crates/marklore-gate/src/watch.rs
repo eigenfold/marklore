@@ -61,8 +61,11 @@ enum Raw {
     Change(Change),
     #[cfg_attr(not(windows), allow(dead_code))]
     Events(Vec<Change>, Vec<(PathBuf, PathBuf)>),
-    // The system lost changes (Windows), or a folder was armed too late to have seen them all.
+    // The system lost changes (Windows only).
+    #[cfg_attr(not(windows), allow(dead_code))]
     Rescan,
+    // A folder was armed too late to have seen them all; what the others saw still holds.
+    Recheck,
 }
 
 /// Pairs `RenamedFrom`/`RenamedTo` records within a single watcher stream so
@@ -91,6 +94,8 @@ pub fn pair_watcher_renames(
 /// after the first one.
 pub struct Coalescer {
     batch: Batch,
+    /// Changes were lost, so the ones gathered tell only part of the story.
+    lost: bool,
     first: Option<Instant>,
     last: Option<Instant>,
     quiet: Duration,
@@ -99,7 +104,7 @@ pub struct Coalescer {
 
 impl Coalescer {
     pub fn new(quiet: Duration, max: Duration) -> Self {
-        Coalescer { batch: Batch::default(), first: None, last: None, quiet, max }
+        Coalescer { batch: Batch::default(), lost: false, first: None, last: None, quiet, max }
     }
 
     fn touch(&mut self, now: Instant) {
@@ -109,7 +114,7 @@ impl Coalescer {
 
     pub fn push_change(&mut self, c: Change, now: Instant) {
         self.touch(now);
-        if self.batch.rescan {
+        if self.lost {
             return;
         }
         // A save reports the same file several times (size, time, data).
@@ -130,7 +135,7 @@ impl Coalescer {
         for c in changes {
             self.push_change(c, now);
         }
-        if self.batch.rescan {
+        if self.lost {
             return;
         }
         for pair in renames {
@@ -141,10 +146,17 @@ impl Coalescer {
     }
 
     pub fn push_rescan(&mut self, now: Instant) {
-        self.touch(now);
-        self.batch.rescan = true;
+        self.push_recheck(now);
+        self.lost = true;
         self.batch.changes.clear();
         self.batch.renames.clear();
+    }
+
+    /// Looks at everything again without dropping the changes seen, so that open notes still
+    /// follow a rename reported by another folder in the same batch.
+    fn push_recheck(&mut self, now: Instant) {
+        self.touch(now);
+        self.batch.rescan = true;
     }
 
     /// When the gathered batch is due, if anything was gathered.
@@ -155,6 +167,7 @@ impl Coalescer {
     pub fn take(&mut self) -> Option<Batch> {
         self.first.take()?;
         self.last = None;
+        self.lost = false;
         Some(std::mem::take(&mut self.batch))
     }
 }
@@ -544,6 +557,7 @@ fn collect(rx: mpsc::Receiver<Raw>, inbox: Inbox) {
             Some(Raw::Change(c)) => co.push_change(c, Instant::now()),
             Some(Raw::Events(cs, rs)) => co.push_events(cs, rs, Instant::now()),
             Some(Raw::Rescan) => co.push_rescan(Instant::now()),
+            Some(Raw::Recheck) => co.push_recheck(Instant::now()),
             None => {
                 if let Some(b) = co.take() {
                     inbox.push(b);
@@ -571,7 +585,7 @@ fn watch_dir(dir: PathBuf, recursive: bool, tx: mpsc::Sender<Raw>, stop: Arc<Sto
 fn poll_dir(dir: &Path, recursive: bool, tx: &mpsc::Sender<Raw>, stop: &Stop, start: &WatchStart) {
     let mut before = snapshot(dir, recursive);
     if start.signal() {
-        let _ = tx.send(Raw::Rescan);
+        let _ = tx.send(Raw::Recheck);
     }
     while !stop.wait(POLL) {
         let now = snapshot(dir, recursive);
@@ -771,7 +785,7 @@ mod win {
             }
             if first {
                 if start.signal() {
-                    let _ = tx.send(Raw::Rescan);
+                    let _ = tx.send(Raw::Recheck);
                 }
                 first = false;
             }
@@ -877,6 +891,27 @@ mod tests {
     }
 
     #[test]
+    fn a_late_folder_keeps_the_renames_of_the_others() {
+        let t0 = Instant::now();
+        let mut co = Coalescer::new(QUIET, MAX_WAIT);
+        let pair = |n: &str| (PathBuf::from(format!("{n}.md")), PathBuf::from(format!("{n}2.md")));
+        co.push_events(vec![ch("a.md", Action::RenamedFrom)], vec![pair("a")], t0);
+        co.push_recheck(t0);
+        co.push_events(vec![ch("b.md", Action::RenamedFrom)], vec![pair("b")], t0);
+        let b = co.take().unwrap();
+        assert!(b.rescan);
+        assert_eq!(b.renames, [pair("a"), pair("b")]);
+        assert_eq!(b.changes.len(), 2);
+        // Lost changes still drop the partial story.
+        co.push_events(vec![ch("a.md", Action::RenamedFrom)], vec![pair("a")], t0);
+        co.push_recheck(t0);
+        co.push_rescan(t0);
+        co.push_events(vec![ch("b.md", Action::RenamedFrom)], vec![pair("b")], t0);
+        let b = co.take().unwrap();
+        assert!(b.rescan && b.renames.is_empty() && b.changes.is_empty());
+    }
+
+    #[test]
     fn coalescer_drops_repeats_and_overflows_to_a_rescan() {
         let t0 = Instant::now();
         let mut co = Coalescer::new(QUIET, MAX_WAIT);
@@ -978,7 +1013,7 @@ mod tests {
         stop.signal();
         let late = WatchStart { deadline: Instant::now(), ..WatchStart::new() };
         poll_dir(Path::new("no-such-folder"), false, &tx, &stop, &late);
-        assert!(matches!(rx.try_recv(), Ok(Raw::Rescan)));
+        assert!(matches!(rx.try_recv(), Ok(Raw::Recheck)));
     }
 
     #[test]
