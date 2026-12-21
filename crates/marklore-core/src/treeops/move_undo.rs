@@ -31,7 +31,8 @@ pub(super) fn prepare_move_link_rewrites(
     drafts: &HashMap<String, String>,
     draft_map: &mut HashMap<String, (PathBuf, String, String)>,
     disk_writes: &mut Vec<PreparedDiskWrite>,
-) -> Result<(), String> {
+) -> Result<HashSet<String>, String> {
+    let mut rewritten_drafts = HashSet::new();
     for note in all_notes {
         let orig_str = note.to_string_lossy().into_owned();
         let now_str = moved_path_of(&orig_str, moves_str);
@@ -50,6 +51,7 @@ pub(super) fn prepare_move_link_rewrites(
                 rewrite_links(base, &now_str, &orig_str, moves_str, &[])
             };
             if res.count > 0 {
+                rewritten_drafts.insert(now_key.clone());
                 if let Some((_, _, cur)) = draft_map.get_mut(&now_key) {
                     *cur = res.text;
                 } else {
@@ -67,7 +69,7 @@ pub(super) fn prepare_move_link_rewrites(
             })?;
         }
     }
-    Ok(())
+    Ok(rewritten_drafts)
 }
 
 pub(super) fn relocate_batch_or_rollback(
@@ -631,6 +633,7 @@ pub(super) fn upsert_prepared_disk_write(
             && let Some(final_text) = apply_text(&raw_text)
         {
             existing.after_bytes = encode_tree_text(bom, &final_text);
+            existing.counts_as_link_rewrite |= counts_as_link_rewrite;
         }
         existing.now_path = now_path;
         if !may_hold_through_batch(&existing.orig_path, &existing.now_path)
@@ -638,7 +641,6 @@ pub(super) fn upsert_prepared_disk_write(
         {
             h.release();
         }
-        existing.counts_as_link_rewrite |= counts_as_link_rewrite;
         return Ok(());
     }
     let (before_bytes, actual_id, held) = match read_file_held(orig_path) {
@@ -813,11 +815,13 @@ pub(super) fn execute_library_move_inner(
         }
     }
 
-    if update_links {
+    let rewritten_drafts =
         prepare_move_link_rewrites(all_notes, &moves_str, drafts, &mut draft_map, &mut disk_writes)?;
+    let mut draft_patches = finalize_draft_patches(draft_map);
+    for patch in &mut draft_patches {
+        // Adding or removing an index entry also changes destinations, but rewrites no reference.
+        patch.counts_as_link_rewrite &= rewritten_drafts.contains(&path_key(&patch.path.to_string_lossy()));
     }
-
-    let draft_patches = finalize_draft_patches(draft_map);
 
     let to_label = plan
         .to_dir

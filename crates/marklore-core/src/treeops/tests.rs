@@ -1333,6 +1333,48 @@ mod suite {
     }
 
     #[test]
+    fn move_counts_rewritten_references_but_not_index_entry_changes() {
+        let dir = temp_dir("move-link-count").canonicalize().unwrap();
+        for draft_index in ["SUMMARY.md", "Sub/SUMMARY.md"] {
+            let root = dir.join(if draft_index == "SUMMARY.md" { "remove" } else { "insert" });
+            let from = "# Contents\n\n- [A](A.md)\n";
+            let to = "# Sub\n";
+            write_tree(&root, &[
+                ("A.md", "# A\n"), ("SUMMARY.md", from), ("Sub/SUMMARY.md", to), ("Ref.md", "# Ref\n"),
+            ]);
+            let index = root.join(draft_index);
+            let reference = root.join("Ref.md");
+            let drafts = HashMap::from([
+                (path_key(&index.to_string_lossy()), format!("Draft\n\n{}", fs::read_to_string(&index).unwrap())),
+                (path_key(&reference.to_string_lossy()), "See [A](A.md).\n".to_owned()),
+            ]);
+            let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+            let plan = plan_library_move(&root, &root.join("A.md"), &root.join("Sub"), &drafts, scope).unwrap();
+            let out = execute_library_move_with_undo(scope, &plan, false, true, &drafts, &dir.join("backups"), None).unwrap();
+            assert!(out.failed.is_empty());
+            assert_eq!(out.draft_patches.len(), 2);
+            for patch in &out.draft_patches {
+                let applied = apply_draft_patch_preserving_edits(&patch.base_text, patch);
+                assert!(!applied.applied_edits.is_empty());
+                assert_eq!(patch.applied_links(&patch.base_text, &applied), patch.path == reference);
+                if patch.path == reference {
+                    assert_eq!(applied.text, "See [A](Sub/A.md).\n");
+                    let live = "See [A](Custom.md).\n";
+                    let skipped = apply_draft_patch_preserving_edits(live, patch);
+                    assert_eq!(skipped.text, live);
+                    assert!(!patch.applied_links(live, &skipped));
+                } else {
+                    assert_eq!(patch.path, index);
+                    assert_eq!(applied.text.contains("(A.md)"), draft_index == "Sub/SUMMARY.md");
+                }
+            }
+            assert_eq!(out.disk_rewrites.len(), 1);
+            assert_eq!(out.rewritten_count, 0);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn draft_rename_counts_only_applied_destination_changes() {
         let before = "# Old\n\nSee [page](#old).\n";
         let patch = DraftPatch::from_texts(

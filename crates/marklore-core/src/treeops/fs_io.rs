@@ -109,7 +109,7 @@ pub struct DraftPatch {
     pub base_text: String,
     pub text: String,
     pub edits: Vec<TextPatchEdit>,
-    changes_links: bool,
+    pub(super) counts_as_link_rewrite: bool,
 }
 
 impl DraftPatch {
@@ -117,8 +117,8 @@ impl DraftPatch {
         let before = find_destinations(&base_text);
         let after = find_destinations(&text);
         let edits = diff_text_edits_with_dests(&base_text, &text, &before, &after);
-        let changes_links = destinations_differ(&base_text, &before, &text, &after);
-        Self { path, base_text, text, edits, changes_links }
+        let counts_as_link_rewrite = destinations_differ(&base_text, &before, &text, &after);
+        Self { path, base_text, text, edits, counts_as_link_rewrite }
     }
 
     pub fn from_edits(
@@ -127,13 +127,13 @@ impl DraftPatch {
         text: String,
         edits: Vec<TextPatchEdit>,
     ) -> Self {
-        let changes_links = destinations_differ(&base_text, &find_destinations(&base_text), &text, &find_destinations(&text));
-        Self { path, base_text, text, edits, changes_links }
+        let counts_as_link_rewrite = destinations_differ(&base_text, &find_destinations(&base_text), &text, &find_destinations(&text));
+        Self { path, base_text, text, edits, counts_as_link_rewrite }
     }
 
     /// A rename may have applied the heading but skipped the link edits.
     pub fn applied_links(&self, live_before: &str, applied: &AppliedDraftPatch) -> bool {
-        self.changes_links && !applied.applied_edits.is_empty()
+        self.counts_as_link_rewrite && !applied.applied_edits.is_empty()
             && (applied.skipped_conflicts == 0 || destinations_differ(
                 live_before, &find_destinations(live_before), &applied.text, &find_destinations(&applied.text),
             ))

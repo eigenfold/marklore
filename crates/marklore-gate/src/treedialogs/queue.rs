@@ -1113,6 +1113,9 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
     let failed = outcome.failed.clone();
     let move_id_before = with_tree_queue(this_shell, |q| q.last_move_id());
     let applied = this_shell.apply_outcome_with_reloads(outcome, reloads, window, cx);
+    let (recorded_move, move_id) = with_tree_queue(this_shell, |q| {
+        (q.has_last_move() && q.last_move_id() != move_id_before, q.last_move_id())
+    });
     let (patched, conflicts) = (applied.patched_count, applied.skipped_conflicts);
     let recovery_msg = crate::indexview::format_case_recovery_toast(&plan.case_recovery);
 
@@ -1128,9 +1131,6 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
                     .canonicalize()
                     .unwrap_or_else(|_| orig.folder.clone());
                 let is_active = this_shell.editor().is_some_and(|a| a.entity_id() == orig.editor_id);
-                let (recorded_move, move_id) = with_tree_queue(this_shell, |q| {
-                    (q.has_last_move() && q.last_move_id() != move_id_before, q.last_move_id())
-                });
                 if let Some(ed) = this_shell.tabs.iter().find(|t| t.editor_id() == Some(orig.editor_id)).and_then(|t| t.editor().cloned()) {
                     ed.update(cx, |e, cx| {
                         let same_folder = e.is_index_view()
@@ -1191,9 +1191,9 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
             (moved || total > 0).then(|| updated(total))
         }
     }
-    .or_else(|| (conflicts > 0).then(|| updated(0)));
+    .or_else(|| (conflicts > 0 || !failed.is_empty()).then(|| updated(0)));
     let full = msg.map(|m| Shell::with_conflicts(Shell::with_failed(m, &failed), conflicts));
-    show_rename_toast(this_shell, full, recovery_msg, ai_err, true, cx);
+    show_rename_toast(this_shell, full, recovery_msg, ai_err, recorded_move, cx);
     applied.deferred_undo
 }
 
@@ -2053,7 +2053,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 cx,
                             );
                             deferred_undo = applied.deferred_undo;
-                            let total = count + applied.patched_count;
+                            let total = count + applied.patched_links;
                             let msg = if !tree_drop && update_links && total > 0 {
                                 tf!("已移到“{to_name}”，{total} 篇笔记中的链接已更新", to_name => to_name, total => total)
                             } else {

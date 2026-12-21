@@ -1104,6 +1104,74 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn failed_rename_and_saved_heading_report_files_without_offering_undo_of_an_earlier_move() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-rename-fail-{}", std::process::id()));
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let backups = dir.join(".backups");
+        let drafts = std::collections::HashMap::new();
+        let scope = treeops::LinkScope { roots: std::slice::from_ref(&dir), excluded: &[] };
+        let earlier = dir.join("Earlier.md");
+        std::fs::write(&earlier, "# Earlier\n").unwrap();
+        let plan = treeops::plan_library_move(&dir, &earlier, &dest, &drafts, scope).unwrap();
+        let moved = treeops::execute_library_move_with_undo(scope, &plan, false, true, &drafts, &backups, None).unwrap();
+
+        // A directory at the backup file path makes just this write fail on every platform.
+        let note = dir.join("New.md");
+        let old = b"# Old\n";
+        std::fs::write(&note, old).unwrap();
+        std::fs::create_dir_all(marklore_core::backups::backup_path(&backups, &note, old)).unwrap();
+        let plan = treeops::plan_library_rename(&dir, &dir, "New.md", "New", &drafts, scope).unwrap();
+        let treeops::CommitRenameOutcome::Committed(outcome) = treeops::execute_library_rename(
+            &dir, scope, &plan, true, &drafts, &backups, None,
+        ).unwrap() else { panic!("unchanged plan") };
+        assert_eq!(outcome.failed, ["New.md"]);
+        assert!(outcome.undo.is_none());
+
+        // Saving the heading succeeds, but its only backlink is on disk and cannot be updated.
+        let other = dir.join("Other.md");
+        let link = b"See [page](New.md#old)\n";
+        std::fs::write(&note, "# New\n").unwrap();
+        std::fs::write(&other, link).unwrap();
+        std::fs::create_dir_all(marklore_core::backups::backup_path(&backups, &other, link)).unwrap();
+        let (saved_plan, saved) = treeops::execute_saved_heading_rename(
+            &dir, &note, "New", "Old", treeops::path_identity(&note).as_ref(),
+            scope, true, &drafts, &backups, None,
+        ).unwrap().unwrap();
+        assert_eq!(saved.failed, ["Other.md"]);
+        assert!(saved.undo.is_none() && saved.draft_patches.is_empty());
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, window, cx| {
+            let previous = with_tree_queue(s, |q| q.record_move(moved.undo.unwrap()));
+            let _ = apply_rename_committed(s, &plan, outcome, OutcomeReloads::new(), None,
+                RenameSuccessKind::TreeOrIndex { affected_len: plan.affected.len(), update_links: true },
+                None, None, window, cx);
+            let toast = s.toast.as_ref().unwrap();
+            assert!(toast.message.contains("New.md"));
+            assert!(!toast.can_undo);
+            assert_eq!(s.last_move_token(), Some(previous));
+
+            let ed = reload_test_editor(note.clone(), "# New\n", cx);
+            s.insert_tab(note, ed.clone(), false, cx);
+            let zero = t_plural(0, "已更新 {n} 篇笔记", "{n} note updated", "{n} notes updated");
+            let expected = Shell::with_failed(zero, &saved.failed);
+            let _ = apply_rename_committed(s, &saved_plan, saved, OutcomeReloads::new(), None,
+                RenameSuccessKind::SavedHeading { editor_id: ed.entity_id() }, None, None, window, cx);
+            let toast = s.toast.as_ref().unwrap();
+            assert_eq!(toast.message, expected);
+            assert!(toast.message.contains("Other.md"));
+            assert!(!toast.can_undo);
+            assert_eq!(s.last_move_token(), Some(previous));
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn skipped_anchor_patch_alone_still_reports_the_conflict() {
         let _guard = tree_write_test_guard();
         let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-anchor-skip-{}", std::process::id()));
@@ -1184,6 +1252,7 @@ mod suite {
                     tf!("已改名，{total} 篇笔记中的链接已更新", total => links)
                 };
                 assert_eq!(s.toast.as_ref().unwrap().message, Shell::with_conflicts(expected, usize::from(body != live_body)));
+                assert!(s.toast.as_ref().unwrap().can_undo);
             }).unwrap();
             drop(cx);
         }
