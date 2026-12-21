@@ -1260,7 +1260,11 @@ impl Shell {
     }
 
     pub(crate) fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.desktop.status.portable_busy || !self.accepting_input() {
+        if self.desktop.status.portable_busy {
+            self.show_toast(t("正在迁移数据，完成后重启 Marklore"), false, cx);
+            return false;
+        }
+        if !self.accepting_input() {
             return false;
         }
         if self.disk.closing {

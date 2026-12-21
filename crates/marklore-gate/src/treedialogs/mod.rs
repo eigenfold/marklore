@@ -32,7 +32,7 @@ use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, ROW_H, SEP_H, step_list_cu
 use crate::find::SearchEvent;
 use crate::shell::Shell;
 
-pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveReport, ShellApply, TreeOpJob, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, sync_ai_moves};
+pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveReport, ShellApply, TreeOpJob, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, remap_queued_paths, sync_ai_moves};
 // Live once shell.rs moves its 5 queue fields into `TreeWriteQueue`.
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use queue::TreeWriteQueue;
@@ -2544,13 +2544,7 @@ impl Shell {
             }
         }
         if !moves_str.is_empty() {
-            // Image inserts and index page writes waiting for their turn follow the same moves.
-            queue::remap_queued_paths(self, &moves_str, &outcome.case_twins);
-            for tab in &self.tabs {
-                if let Some(ed) = tab.editor() {
-                    ed.update(cx, |ed, _| ed.remap_image_jobs(&moves_str));
-                }
-            }
+            queue::remap_queued_paths(self, &moves_str, &outcome.case_twins, cx);
         }
         if !outcome.moves.is_empty() {
             let moves_for_peek = outcome.moves.clone();

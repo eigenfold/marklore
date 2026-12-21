@@ -1979,7 +1979,7 @@ impl crate::shell::Shell {
     fn close_or_hide(
         &mut self, to_tray: bool, window: &mut gpui::Window, cx: &mut gpui::Context<Self>,
     ) -> bool {
-        if self.desktop.status.portable_busy || !self.accepting_input() {
+        if !self.accepting_input() {
             return false;
         }
         let hide = to_tray && !self.disk.closing && self.disk.kept_session.is_none();
@@ -2020,15 +2020,16 @@ impl crate::shell::Shell {
     }
 
     pub(crate) fn quit_from_pipe(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
-        if self.desktop.status.portable_busy || self.disk.closing {
+        if self.disk.closing {
             return;
         }
-        if self.has_pending_save_close() || self.tree_ops_busy() {
+        if self.desktop.status.portable_busy || self.has_pending_save_close() || self.tree_ops_busy() {
             self.desktop.restore_hidden_window();
             if !self.desktop.dry_run && !crate::appshell::scripted() {
                 window.activate_window();
             }
-            self.show_toast(t("文件正在保存，请完成后再关闭"), false, cx);
+            // Refused: says what is still going on.
+            self.request_window_close(window, cx);
             return;
         }
         if let Some(editor) = self.editor() {
@@ -2052,9 +2053,6 @@ impl crate::shell::Shell {
     }
 
     pub(crate) fn quit_from_tray(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
-        if self.desktop.status.portable_busy {
-            return;
-        }
         self.desktop.restore_hidden_window();
         if !self.desktop.dry_run && !crate::appshell::scripted() {
             window.activate_window();
@@ -3253,6 +3251,17 @@ mod tests {
                 s.answer_quit_prompt(crate::session::QuitChoice::Cancel, window, cx);
                 assert!(!s.disk.quit_after_close);
                 assert!(!s.disk.closing);
+
+                // While the data moves a quit is refused, and says why.
+                s.desktop.status.portable_busy = true;
+                for quit in [crate::shell::Shell::quit_from_tray, crate::shell::Shell::quit_from_pipe] {
+                    s.toast = None;
+                    quit(s, window, cx);
+                    let said = s.toast.as_ref().map(|t| t.message.clone());
+                    assert_eq!(said.as_deref(), Some(t("正在迁移数据，完成后重启 Marklore")));
+                    assert!(!s.disk.quit_after_close && !s.disk.closing);
+                }
+                s.desktop.status.portable_busy = false;
 
                 s.quit_from_tray(window, cx);
                 assert!(s.disk.quit_after_close);

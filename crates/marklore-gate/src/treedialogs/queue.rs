@@ -166,8 +166,18 @@ impl TreeWriteQueue {
     }
 }
 
-pub(super) fn remap_queued_paths(shell: &mut Shell, moves: &[(String, String)], twins: &treeops::CaseTwins) {
+/// Everything still waiting for its turn follows `moves`: index page writes and
+/// image inserts in the queue, and the inserts each editor keeps behind them.
+pub(crate) fn remap_queued_paths(
+    shell: &mut Shell,
+    moves: &[(String, String)],
+    twins: &treeops::CaseTwins,
+    cx: &mut Context<Shell>,
+) {
     with_tree_queue(shell, |q| q.remap_queued_paths(moves, twins));
+    for ed in shell.tabs.iter().filter_map(|t| t.editor()) {
+        ed.update(cx, |ed, _| ed.remap_image_jobs(moves));
+    }
 }
 
 /// Where the tree stands for a queued index page write in its turn: the

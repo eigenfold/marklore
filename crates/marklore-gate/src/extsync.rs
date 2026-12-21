@@ -153,6 +153,8 @@ pub struct Plan {
     pub check: BTreeSet<usize>,
     /// Open notes renamed or moved by another program: their new paths.
     pub moved: Vec<(usize, PathBuf)>,
+    /// The renames that took an open note along, in the order they happened.
+    pub followed: Vec<(PathBuf, PathBuf)>,
     /// Non-hidden renames within the library roots, for repair suggestions.
     pub renames: Vec<(PathBuf, PathBuf)>,
     /// Folders whose own index changed, inside a library folder: their
@@ -234,17 +236,26 @@ pub fn plan(batch: &Batch, roots: &[PathBuf], tabs: &[PathBuf]) -> Plan {
             }
         }
     }
-    for (i, t) in tabs.iter().enumerate() {
-        let mut p = t.clone();
-        for (f, to) in &batch.renames {
-            if same_path(&p, f) {
-                p = to.clone();
-            } else if is_within(f, &p) {
+    let mut now = tabs.to_vec();
+    for (f, to) in &batch.renames {
+        let mut took = false;
+        for p in &mut now {
+            if same_path(p, f) {
+                *p = to.clone();
+                took = true;
+            } else if is_within(f, p) {
                 let depth = p.components().count() - f.components().count();
                 let parts: Vec<_> = p.components().collect();
-                p = parts[parts.len() - depth..].iter().fold(to.clone(), |acc, c| acc.join(c));
+                let next = parts[parts.len() - depth..].iter().fold(to.clone(), |acc, c| acc.join(c));
+                *p = next;
+                took = true;
             }
         }
+        if took {
+            out.followed.push((f.clone(), to.clone()));
+        }
+    }
+    for (i, (p, t)) in now.into_iter().zip(tabs).enumerate() {
         if p != *t {
             out.moved.push((i, p));
             out.check.insert(i);
@@ -843,7 +854,7 @@ impl Shell {
         }
     }
 
-    fn on_disk_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_disk_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
         let roots = self.roots();
         let paths: Vec<PathBuf> = self
             .tabs
@@ -874,6 +885,11 @@ impl Shell {
                 });
                 self.attach_missing_library_index(&ed, cx);
             }
+        }
+        // One at a time: a second rename may start where the first one ended.
+        for (from, to) in &plan.followed {
+            let step = [(from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())];
+            crate::treedialogs::remap_queued_paths(self, &step, &Default::default(), cx);
         }
         if !moved_pairs.is_empty() {
             self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(&moved_pairs, cx));
@@ -1731,6 +1747,8 @@ mod tests {
         );
         assert_eq!(p.moved, vec![(0, PathBuf::from("/lib/b.md")), (1, PathBuf::from("/lib/e/c.md"))]);
         assert_eq!(p.check, BTreeSet::from([0, 1, 2]));
+        let pair = |f: &str, t: &str| (PathBuf::from(f), PathBuf::from(t));
+        assert_eq!(p.followed, vec![pair("/lib/a.md", "/lib/b.md"), pair("/lib/d", "/lib/e")]);
         // The folder renamed: every note's place is looked at again.
         assert!(p.index_rescan);
         assert_eq!(p.notes, vec![PathBuf::from("/lib/a.md"), PathBuf::from("/lib/b.md"), PathBuf::from("/lib/z.md")]);
