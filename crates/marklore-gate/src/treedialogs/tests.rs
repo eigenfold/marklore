@@ -897,6 +897,35 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn save_as_resolves_breadcrumb_with_the_destination_root() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-save-as-root-{}", std::process::id()));
+        let lib = dir.join("library");
+        std::fs::create_dir_all(&lib).unwrap();
+        let root = lib.canonicalize().unwrap();
+        let target = root.join("saved.md");
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![root.clone()]), false);
+        let ed = shell.update(&mut cx, |s, window, cx| {
+            let path = dir.join("outside.diff");
+            let ed = reload_test_editor(path.clone(), "body\n", cx);
+            let ix = s.insert_tab(path, ed.clone(), false, cx);
+            s.enqueue_save_as_to(ix, &target, None, None, window, cx);
+            ed
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.file, target);
+            assert_eq!(e.library_root.as_ref(), Some(&root));
+            assert!(e.breadcrumb.active_roots().contains(&root));
+        });
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn index_edit_completion_keeps_a_newer_clean_reload() {
         gpui::TestAppContext::single().update(|cx| {
             let path = PathBuf::from("SUMMARY.md");
@@ -965,6 +994,23 @@ mod suite {
                 assert!(!reload_clean_editor(ed, &path, Some(before), written, cx));
                 assert_eq!(ed.saved_text().as_str(), before);
                 assert_eq!(ed.file_text(), before);
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn unchanged_move_reread_keeps_saved_history() {
+        gpui::TestAppContext::single().update(|cx| {
+            let path = PathBuf::from("a.diff");
+            let ed = reload_test_editor("a.md".into(), "before\n", cx);
+            ed.update(cx, |ed, cx| {
+                ed.replace_whole_document_text("after\n", cx);
+                ed.apply_save_result("after\n", None, cx);
+                ed.set_file_path(path.clone(), cx);
+                assert!(reload_clean_editor(ed, &path, None, "after\n", cx));
+                let (text, _) = ed.travel_from_source(false, "after\n", (0, 0), cx).unwrap();
+                assert_eq!(text, "before\n");
             });
         });
     }

@@ -870,8 +870,9 @@ impl Shell {
                     if e.library_root != next_root {
                         root_changed = true;
                     }
-                    e.set_file_path(to, cx);
+                    e.set_file_path_with_root(to, next_root, cx);
                 });
+                self.attach_missing_library_index(&ed, cx);
             }
         }
         if !moved_pairs.is_empty() {
@@ -1687,6 +1688,30 @@ mod tests {
         let p = plan(&batch(vec![ch("/else/n.md", Action::Modified)]), &roots, &[PathBuf::from("/else/n.md")]);
         assert!(p.relist.is_empty() && p.notes.is_empty());
         assert_eq!(p.check, BTreeSet::from([0]));
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn disk_rename_from_diff_attaches_the_existing_library_index() {
+        let dir = std::env::temp_dir().join(format!("marklore-diff-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![root.clone()]), false);
+        shell.update(&mut cx, |s, window, cx| {
+            s.sync_library_services(cx);
+            let lib = s.library_index.as_ref().unwrap().entity_id();
+            let from = root.join("a.diff");
+            let to = root.join("b.md");
+            let ed = s.make_editor(from.clone(), "body".into(), Some(root.clone()), cx);
+            s.insert_tab(from.clone(), ed.clone(), false, cx);
+            assert!(ed.read(cx).library_index.is_none());
+            s.on_disk_batch(Batch { renames: vec![(from, to.clone())], ..Batch::default() }, window, cx);
+            assert_eq!(ed.read(cx).file, to);
+            assert_eq!(ed.read(cx).library_index.as_ref().unwrap().entity_id(), lib);
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

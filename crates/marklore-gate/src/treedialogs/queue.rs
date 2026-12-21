@@ -330,6 +330,10 @@ pub(super) fn reload_clean_editor(
     {
         return false;
     }
+    // A move can reread the very same bytes after changing the reader.
+    if ed.saved_text() == text {
+        return true;
+    }
     ed.undo.clear();
     ed.apply_document_text(text.to_owned(), false, cx);
     true
@@ -1363,10 +1367,8 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     if after.is_some() {
                                         e.commit_pending_edits(window, cx);
                                     }
-                                    // set_file_path reconciles a .diff/.md kind change itself.
                                     let was_diff = e.is_diff();
-                                    e.set_file_path(target.clone(), cx);
-                                    e.library_root = root.clone();
+                                    e.set_file_path_with_root(target.clone(), root.clone(), cx);
                                     let switched = was_diff != e.is_diff();
                                     e.apply_save_result(
                                         &text,
@@ -1375,12 +1377,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     );
                                     switched
                                 });
-                                if !crate::diffview::is_diff(&target)
-                                    && ed.read(cx).library_index.is_none()
-                                    && let Some(lib) = shell.library_index.clone()
-                                {
-                                    ed.update(cx, |e, cx| e.attach_library_index(lib, cx));
-                                }
+                                shell.attach_missing_library_index(&ed, cx);
                                 if switched_diff && after.is_none() {
                                     shell.restore_focus(window, cx);
                                 }

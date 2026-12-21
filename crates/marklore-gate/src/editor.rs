@@ -3130,16 +3130,16 @@ impl Editor {
         library_root: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        let now_diff = crate::diffview::is_diff(&path);
+        let switching = self.is_diff() != now_diff;
+        if switching {
+            self.commit_edits_quiet(cx);
+        }
         let old_file = std::mem::replace(&mut self.file, path);
         self.library_root = library_root;
         let inv = [old_file, self.file.clone()];
         crate::breadcrumb::invalidate_breadcrumb_cache(Some(&inv));
-        if self.is_diff() != crate::diffview::is_diff(&self.file) {
-            let text = self.note_text();
-            let dirty = self.dirty;
-            self.reconcile_diff_for_path(&text, dirty, cx);
-        }
-        let want = !self.is_diff() && crate::indexview::is_index_file(&self.file);
+        let want = !now_diff && crate::indexview::is_index_file(&self.file);
         if want && self.index_view.is_none() {
             self.index_view = Some(crate::indexview::IndexViewState::new());
         } else if !want {
@@ -3150,6 +3150,10 @@ impl Editor {
             }
         } else if let Some(ix) = &mut self.index_view {
             ix.invalidate_folder();
+        }
+        if switching {
+            if now_diff { (self.library_index, self._lib_sub) = (None, None); }
+            self.reconcile_diff_for_path(&self.note_text(), self.dirty, cx);
         }
         self.refresh_breadcrumb(cx);
         cx.notify();
@@ -3443,11 +3447,7 @@ impl Editor {
         if !self.can_save() {
             return None;
         }
-        self.commit_prop_edit_quiet(cx);
-        self.commit_index_title_edit_quiet(cx);
-        self.flush_source_before_save(cx);
-        self.finish_composition(cx);
-        self.finish_math_pop(true, cx);
+        self.commit_edits_quiet(cx);
         self.stamp_modified_before_save(cx);
         Some((
             self.library_root.clone(),
@@ -3480,11 +3480,7 @@ impl Editor {
     }
 
     pub(crate) fn save_file(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        self.commit_prop_edit_quiet(cx);
-        self.commit_index_title_edit_quiet(cx);
-        self.flush_source_before_save(cx);
-        self.finish_composition(cx);
-        self.finish_math_pop(true, cx);
+        self.commit_edits_quiet(cx);
         self.stamp_modified_before_save(cx);
         let result = self.write_file();
         if result.is_ok() {

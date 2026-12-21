@@ -745,6 +745,14 @@ impl Editor {
         true
     }
 
+    pub(crate) fn commit_edits_quiet(&mut self, cx: &mut Context<Self>) {
+        self.commit_prop_edit_quiet(cx);
+        self.commit_index_title_edit_quiet(cx);
+        self.flush_source_before_save(cx);
+        self.finish_composition(cx);
+        self.finish_math_pop(true, cx);
+    }
+
     /// Flushes any pending un-debounced source-pane edit before saving.
     pub(crate) fn flush_source_before_save(&mut self, cx: &mut Context<Self>) {
         self.commit_source_composition_to_undo(cx);
