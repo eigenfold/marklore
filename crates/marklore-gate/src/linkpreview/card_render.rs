@@ -1634,12 +1634,20 @@ mod tests {
         frame(vcx);
         frame(vcx);
         send(press(down), vcx);
-        // Rows that only moved with the list are found where they are now.
+        // Rows that only moved with the list are found where they are now. The
+        // press may fall between two rows and take the nearer one.
         vcx.update(|_, cx| {
             let loaded = peek.read(cx).loaded.as_ref().expect("the footnote");
             let at = loaded.selection.borrow().as_ref().expect("a selection").anchor.path.block;
             let (y, h) = loaded.list.item_span_snapped_untracked(at, 1.0).expect("a row on screen");
-            assert!(y - px(1.0) <= down.y && down.y <= y + h + px(1.0), "row {at} at {y:?} is not at {down:?}");
+            loaded.sync_flats();
+            let flats = loaded.painted_flats.borrow();
+            let rec = flats.rows.iter().find(|(p, ..)| p.block == at).expect("the row is recorded").1;
+            assert!(
+                y - px(1.0) <= rec.top() && rec.bottom() <= y + h + px(1.0),
+                "row {at} is recorded at {rec:?}, the list has it at {y:?} + {h:?}"
+            );
+            assert!(near(rec, down.y), "row {at} at {rec:?} is not at {down:?}");
         });
         let drag_to_held = || PlatformInput::MouseMove(MouseMoveEvent {
             position: held, pressed_button: Some(MouseButton::Left), modifiers: gpui::Modifiers::default(),
