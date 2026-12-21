@@ -61,8 +61,7 @@ enum Raw {
     Change(Change),
     #[cfg_attr(not(windows), allow(dead_code))]
     Events(Vec<Change>, Vec<(PathBuf, PathBuf)>),
-    // The system lost changes (Windows only).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    // The system lost changes (Windows), or a folder was armed too late to have seen them all.
     Rescan,
 }
 
@@ -318,9 +317,12 @@ impl WatchStart {
         }
     }
 
-    fn signal(&self) {
-        *self.ready.lock().unwrap() = true;
+    /// True the first time when it comes after the deadline: target polling has stopped by then, so
+    /// a change made since went unseen and the caller asks for a rescan.
+    fn signal(&self) -> bool {
+        let first = !std::mem::replace(&mut *self.ready.lock().unwrap(), true);
         self.changed.notify_all();
+        first && Instant::now() >= self.deadline
     }
 
     pub(crate) fn wait(&self) {
@@ -568,7 +570,9 @@ fn watch_dir(dir: PathBuf, recursive: bool, tx: mpsc::Sender<Raw>, stop: Arc<Sto
 /// Every `POLL`, the folder's entries compared with the last look.
 fn poll_dir(dir: &Path, recursive: bool, tx: &mpsc::Sender<Raw>, stop: &Stop, start: &WatchStart) {
     let mut before = snapshot(dir, recursive);
-    start.signal();
+    if start.signal() {
+        let _ = tx.send(Raw::Rescan);
+    }
     while !stop.wait(POLL) {
         let now = snapshot(dir, recursive);
         for c in diff(&before, &now) {
@@ -766,7 +770,9 @@ mod win {
                 break;
             }
             if first {
-                start.signal();
+                if start.signal() {
+                    let _ = tx.send(Raw::Rescan);
+                }
                 first = false;
             }
             let handles = [ev, stop.event];
@@ -957,6 +963,22 @@ mod tests {
         assert!(watcher.poll_coverage().1.is_empty());
         assert!(update(&mut watcher).is_empty());
         assert!(watcher.polled_targets().is_empty());
+    }
+
+    #[test]
+    fn a_folder_armed_after_the_deadline_asks_for_a_rescan_once() {
+        let on_time = WatchStart::new();
+        assert!(!on_time.signal());
+        let late = WatchStart { deadline: Instant::now(), ..WatchStart::new() };
+        assert!(late.signal());
+        assert!(!late.signal());
+
+        let (tx, rx) = mpsc::channel();
+        let stop = Stop::new();
+        stop.signal();
+        let late = WatchStart { deadline: Instant::now(), ..WatchStart::new() };
+        poll_dir(Path::new("no-such-folder"), false, &tx, &stop, &late);
+        assert!(matches!(rx.try_recv(), Ok(Raw::Rescan)));
     }
 
     #[test]
