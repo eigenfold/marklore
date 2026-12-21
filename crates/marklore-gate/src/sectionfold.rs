@@ -345,7 +345,7 @@ pub fn summary(count: usize) -> String {
 struct RailLayerState {
     hot: Cell<Option<usize>>,
     tweens: RefCell<HashMap<usize, motion::Tween<f32>>>,
-    tweens_rev: Cell<(u64, u64)>,
+    tweens_doc_rev: Cell<u64>,
     head0_offset: Cell<Option<(u64, u64, u32, bool, Pixels)>>,
     head0_inner_top: Cell<Option<(u64, u64, u32, bool, Pixels)>>,
     last_block_h: Cell<Option<(u64, u64, usize, u32, Pixels)>>,
@@ -1735,9 +1735,10 @@ impl gpui::Render for SectionRailView {
                 let mut any_running = false;
                 let mut amounts: Vec<f32> = Vec::with_capacity(rails.len());
                 if animate {
-                    if rails_state.tweens_rev.get() != (doc_rev, fold_rev) {
+                    // Section indices survive a fold and its settlement. Keep
+                    // the current hover tint across both layout revisions.
+                    if rails_state.tweens_doc_rev.replace(doc_rev) != doc_rev {
                         rails_state.tweens.borrow_mut().clear();
-                        rails_state.tweens_rev.set((doc_rev, fold_rev));
                     }
                     let any_need_tick = {
                         let tweens = rails_state.tweens.borrow();

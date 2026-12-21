@@ -245,6 +245,14 @@ pub(super) fn render_clip_non_prose_slot(
     render_slot_inner(this_ed, this, ix, 0, slot, col_w, true, window, cx)
 }
 
+pub(super) fn slot_bottom_pad(viewport_h: f32, slot_ix: usize, count: usize) -> Pixels {
+    if slot_ix + 1 == count {
+        px((viewport_h * 0.25).clamp(80.0, 200.0))
+    } else {
+        px(0.0)
+    }
+}
+
 pub(super) fn render_index_slot(this_ed: &Editor,
     this: &Entity<Editor>,
     slot_ix: usize,
@@ -347,12 +355,7 @@ pub(super) fn render_index_slot(this_ed: &Editor,
         )
     });
 
-    let is_last = slot_ix + 1 == ix.slots.len();
-    let bottom_pad = if is_last {
-        px((this_ed.viewport_h * 0.25).clamp(80.0, 200.0))
-    } else {
-        px(0.0)
-    };
+    let bottom_pad = slot_bottom_pad(this_ed.viewport_h, slot_ix, ix.slots.len());
 
     div()
         .w_full()

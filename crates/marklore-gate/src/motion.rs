@@ -832,7 +832,13 @@ impl OwnerFolds {
         let (cur_h, start_opacity, natural_h) = if let Some((h, _, nat)) = prior {
             (h.max(collapsed_h), 1.0, nat.or(known_open_h))
         } else if target_expanded {
-            let nat = known_open_h.or_else(|| self.last_heights.get(&key).copied());
+            // A section's collapse hint may be a viewport estimate. Its rows
+            // can also reflow while folded without changing the document.
+            // Measure the rebuilt clip on a fresh expansion, not on reversal.
+            let nat = known_open_h.or_else(|| match &key {
+                FoldKey::Section(_) => None,
+                _ => self.last_heights.get(&key).copied(),
+            });
             (collapsed_h, 1.0, nat)
         } else {
             let open_h = known_open_h.or_else(|| self.last_heights.get(&key).copied());
@@ -2745,6 +2751,43 @@ mod tests {
             assert!(seq_ix < 30);
         }
         assert!(prev_ix < 100.0);
+    }
+
+    #[test]
+    fn expanding_section_never_reveals_more_than_the_rebuilt_body() {
+        let period = Duration::from_secs_f64(1.0 / DEFAULT_REFRESH_HZ);
+        let key = FoldKey::Section("last".into());
+        let mut owner = OwnerFolds::default();
+        // Collapse with a viewport estimate, then reopen the shorter section
+        // at the same revision. The index rebuild moves its heading twice.
+        assert!(owner.start(1, 0, key.clone(), false, 5, 5..6, 0.0, Some(800.0), 800.0, true));
+        for seq in 1..=20 {
+            owner.step(1, 0, 0, true, Some(tick(seq, seq, period)));
+        }
+        assert!(owner.active.is_empty());
+        assert!(owner.start(1, 0, key.clone(), true, 5, 5..6, 0.0, None, 800.0, true));
+        let body = 96.0;
+        let mut prev = 0.0;
+        let mut frames = 0;
+        for seq in 21..=40 {
+            if seq == 21 || seq == 24 {
+                owner.retarget(&key, if seq == 21 { 4 } else { 2 });
+            }
+            let result = owner.step(1, 0, 0, true, Some(tick(seq, seq, period)));
+            let Some(frame) = owner.active.get(&key).map(FoldAnim::frame) else {
+                assert!(result.sections_settled);
+                assert!(frames > 2 && prev > body - 1.0);
+                return;
+            };
+            // FoldClip::prepaint only reports the child height when asked.
+            if frame.need_measure {
+                owner.seed_natural(&key, body);
+            }
+            assert!(frame.cur_h >= prev && frame.cur_h <= body, "frame {seq}: {}", frame.cur_h);
+            prev = frame.cur_h;
+            frames += 1;
+        }
+        panic!("section did not settle");
     }
 
     #[test]

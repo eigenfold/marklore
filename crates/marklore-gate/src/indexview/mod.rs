@@ -1509,7 +1509,8 @@ impl Editor {
             if b > head && b < end {
                 slots_out.push(slot.clone());
                 if let Some(bounds) = self.list.bounds_for_item(slot_ix) {
-                    let h = f32::from(bounds.size.height);
+                    let pad = render::slot_bottom_pad(self.viewport_h, slot_ix, ix.slots.len());
+                    let h = f32::from(bounds.size.height - pad);
                     if h > 0.5 {
                         sum_h += h;
                     } else {
