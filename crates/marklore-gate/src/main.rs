@@ -117,6 +117,8 @@ mod startcontents;
 mod textblock;
 mod watch;
 mod winchrome;
+#[cfg(windows)]
+mod win_ime;
 mod winresize;
 mod words;
 

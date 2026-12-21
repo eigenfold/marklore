@@ -150,6 +150,11 @@
   (`take_save_dialog_overwrite`) with an explicit confirmation prompt so
   approved target identities are scoped to the accepted submission and cleared
   when declined or changed.
+- `src/events.rs` `handle_ime_composition_inner` (marklore): an empty
+  `WM_IME_COMPOSITION` (no flags, or an empty composition string) is dropped
+  when the focused input has no marked text. Cancelling a composition whose
+  text the app already took (`ImmNotifyIME`) sends one, and it deleted the
+  selection of the input focused by then.
 
 ## gpui-fast 0.1.22 (Apache-2.0, longbridge/gpui-fast)
 

@@ -708,6 +708,13 @@ impl Editor {
         self.modes.source_link.record_sync_cost(t0.elapsed().as_secs_f32() * 1000.0);
     }
 
+    /// Takes what is being composed in Source into the note before its tab is left.
+    pub(crate) fn end_source_composition(&mut self, cx: &mut Context<Self>) {
+        if self.commit_source_composition_to_undo(cx) {
+            self.commit_pending_source(cx);
+        }
+    }
+
     fn commit_source_composition_to_undo(&mut self, cx: &mut Context<Self>) -> bool {
         let committed_ime = self
             .modes
@@ -2026,6 +2033,27 @@ pub(crate) use tests::{begin_frame_probe, note_painted_frame, take_frame_probe};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn leaving_tab_commits_source_preedit_once_before_blur() {
+        use gpui::EntityInputHandler;
+        let mut cx = gpui::TestAppContext::single();
+        let vcx = cx.add_empty_window();
+        vcx.update(|window, cx| {
+            let ed = crate::editor::state_tests::test_editor("a.md".into(), "body", cx);
+            let src = ed.update(cx, |e, cx| {
+                e.open_source("body".into(), 0, cx);
+                e.modes.source.clone().unwrap()
+            });
+            src.update(cx, |s, cx| s.replace_and_mark_text_in_range(None, "ni", None, window, cx));
+            ed.update(cx, |e, cx| e.leave_tab(window, cx));
+            assert!(src.read(cx).marked.is_none());
+            assert!(!src.update(cx, |s, cx| s.commit_composition(cx)));
+            assert_eq!(ed.read(cx).file_text(), "nibody");
+            assert_eq!(ed.read(cx).undo.past.len(), 1);
+        });
+    }
 
     #[test]
     fn source_synced_clears_the_pending_edit_and_its_start_together() {

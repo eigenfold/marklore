@@ -988,11 +988,11 @@ impl FindInput {
 
     fn finish_ime_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(windows)]
-        if win_ime::os_composition(false) {
+        if let Some(ime) = crate::win_ime::Composition::current() {
             let any_win = window.window_handle();
             cx.spawn(async move |this, cx| {
                 // Run outside `Entity::update`: `ImmNotifyIME` sends `WM_IME_COMPOSITION` synchronously.
-                let completed = win_ime::os_composition(true);
+                let completed = ime.complete();
                 let _ = cx.update_window(any_win, |_, window, cx| {
                     let _ = this.update(cx, |f, cx| {
                         if !completed || f.marked.is_some() {
@@ -1070,34 +1070,6 @@ impl FindInput {
         range8(&self.text, r)
     }
 }
-
-#[cfg(windows)]
-mod win_ime {
-    const NI_COMPOSITIONSTR: u32 = 0x0015;
-    const CPS_COMPLETE: u32 = 0x0001;
-    const GCS_COMPSTR: u32 = 0x0008;
-    #[link(name = "user32")]
-    unsafe extern "system" { fn GetFocus() -> isize; }
-    #[link(name = "imm32")]
-    unsafe extern "system" {
-        fn ImmGetContext(hwnd: isize) -> isize;
-        fn ImmReleaseContext(hwnd: isize, himc: isize) -> i32;
-        fn ImmGetCompositionStringW(himc: isize, index: u32, buf: *mut core::ffi::c_void, len: u32) -> i32;
-        fn ImmNotifyIME(himc: isize, action: u32, index: u32, value: u32) -> i32;
-    }
-    pub(super) fn os_composition(complete: bool) -> bool {
-        unsafe {
-            let hwnd = GetFocus();
-            let himc = if hwnd != 0 { ImmGetContext(hwnd) } else { 0 };
-            if himc == 0 { return false; }
-            let has = ImmGetCompositionStringW(himc, GCS_COMPSTR, core::ptr::null_mut(), 0) > 0;
-            let ok = has && (!complete || ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0) != 0);
-            let _ = ImmReleaseContext(hwnd, himc);
-            ok
-        }
-    }
-}
-
 
 impl EntityInputHandler for FindInput {
     fn text_for_range(

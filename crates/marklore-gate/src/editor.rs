@@ -728,6 +728,7 @@ impl Editor {
     pub(crate) fn set_note_peek(&mut self, peek: Entity<crate::linkpreview::NotePeek>) { self.note_peek = Some(peek); }
     pub(crate) fn note_peek(&self) -> Option<&Entity<crate::linkpreview::NotePeek>> { self.note_peek.as_ref() }
     pub(crate) fn leave_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_source_composition(cx);
         self.close_editing_tools(window, cx);
         self.close_ctx_menu(false, window, cx);
         self.close_breadcrumb_menu(cx);

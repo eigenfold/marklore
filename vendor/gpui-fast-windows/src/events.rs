@@ -763,9 +763,13 @@ impl WindowsWindowInner {
         let lparam = lparam.0 as u32;
         if lparam == 0 {
             // Japanese IME may send this message with lparam = 0, which indicates that
-            // there is no composition string.
+            // there is no composition string. A composition cancelled after the
+            // app took its text sends it too: with nothing marked, it would
+            // delete the selection of whichever input has focus by then.
             self.with_input_handler(|input_handler| {
-                input_handler.replace_text_in_range(None, "");
+                if input_handler.marked_text_range().is_some() {
+                    input_handler.replace_text_in_range(None, "");
+                }
             })?;
             Some(0)
         } else {
@@ -789,6 +793,9 @@ impl WindowsWindowInner {
                         pos..pos
                     });
                 self.with_input_handler(|input_handler| {
+                    if comp_string.is_empty() && input_handler.marked_text_range().is_none() {
+                        return;
+                    }
                     input_handler.replace_and_mark_text_in_range(
                         None,
                         &String::from_utf16_lossy(&comp_string),

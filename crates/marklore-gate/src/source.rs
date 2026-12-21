@@ -493,6 +493,8 @@ pub struct SourceView {
     /// A composition under way: where it started, what it replaced, the
     /// selection before it.
     compose: Option<(usize, String, (usize, usize))>,
+    #[cfg(windows)]
+    native_preedit: Option<crate::win_ime::Composition>,
     goal_x: Option<Pixels>,
     pub list: ListState,
     top_inset: Pixels,
@@ -567,6 +569,8 @@ impl SourceView {
             shared,
             marked: None,
             compose: None,
+            #[cfg(windows)]
+            native_preedit: None,
             goal_x: None,
             list,
             top_inset: px(0.0),
@@ -2169,6 +2173,8 @@ impl SourceView {
     }
 
     fn commit(&mut self) -> bool {
+        #[cfg(windows)]
+        { self.native_preedit = None; }
         ime_commit(&mut self.buf, &mut self.marked, &mut self.compose)
     }
 
@@ -2196,11 +2202,24 @@ impl SourceView {
         true
     }
 
+    // Only local commits end the OS preedit. A native result or unmark
+    // already ended it and goes straight to commit_edit.
+    #[cfg(windows)]
+    fn end_native_preedit(&mut self, cx: &mut Context<Self>) {
+        if self.marked.is_some() && let Some(ime) = self.native_preedit.take() {
+            cx.spawn(async move |_, _| ime.cancel()).detach();
+        }
+    }
+
     pub(crate) fn commit_composition(&mut self, cx: &mut Context<Self>) -> bool {
+        #[cfg(windows)]
+        self.end_native_preedit(cx);
         self.commit_edit(false, cx)
     }
 
     pub(crate) fn commit_composition_for_editor(&mut self, cx: &mut Context<Self>) -> Option<SourceCompositionEdit> {
+        #[cfg(windows)]
+        self.end_native_preedit(cx);
         let edit = self.take_ime_edit();
         if self.commit() {
             self.rev += 1;
@@ -2213,6 +2232,8 @@ impl SourceView {
     }
 
     pub(crate) fn cancel_composition(&mut self, cx: &mut Context<Self>) -> bool {
+        #[cfg(windows)]
+        { self.native_preedit = None; }
         if let Some(splice) = ime_cancel(&mut self.buf, &mut self.marked, &mut self.compose) {
             self.splice(splice);
             self.edit(None, |_| {}, cx);
@@ -2274,6 +2295,8 @@ impl EntityInputHandler for SourceView {
             return;
         }
         let r = r16.map(|r| self.abs(&r)).or_else(|| self.marked.clone()).unwrap_or_else(|| self.buf.sel());
+        #[cfg(windows)]
+        { self.native_preedit = crate::win_ime::Composition::current(); }
         let new_r = self.compose_into(r, &text);
         self.marked = Some(new_r.clone());
         if let Some(ns) = new_sel {
