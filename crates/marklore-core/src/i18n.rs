@@ -28,12 +28,28 @@ impl Lang {
     }
 }
 
-static ACTIVE_LANG: AtomicU8 = AtomicU8::new(Lang::Zh as u8);
+/// The active language: one for the process, or one per thread in this crate's unit tests,
+/// which run in parallel and must not see each other's `set_lang`.
+#[inline]
+fn with_active_lang<R>(f: impl FnOnce(&AtomicU8) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        static ACTIVE_LANG: AtomicU8 = AtomicU8::new(Lang::Zh as u8);
+        f(&ACTIVE_LANG)
+    }
+    #[cfg(test)]
+    {
+        thread_local! {
+            static ACTIVE_LANG: AtomicU8 = const { AtomicU8::new(Lang::Zh as u8) };
+        }
+        ACTIVE_LANG.with(f)
+    }
+}
 
 /// Returns the active interface language.
 #[inline]
 pub fn lang() -> Lang {
-    if ACTIVE_LANG.load(Ordering::Relaxed) == Lang::En as u8 {
+    if with_active_lang(|active| active.load(Ordering::Relaxed)) == Lang::En as u8 {
         Lang::En
     } else {
         Lang::Zh
@@ -43,7 +59,7 @@ pub fn lang() -> Lang {
 /// Switches the active interface language.
 #[inline]
 pub fn set_lang(next: Lang) {
-    ACTIVE_LANG.store(next as u8, Ordering::Relaxed);
+    with_active_lang(|active| active.store(next as u8, Ordering::Relaxed));
 }
 
 /// Returns `true` when English UI is active.
@@ -357,9 +373,6 @@ pub use crate::tf;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static LANG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn table_is_sorted_and_seeded_with_electron_entries() {
@@ -376,8 +389,16 @@ mod tests {
     }
 
     #[test]
+    fn a_language_switch_in_one_test_thread_is_not_seen_by_another() {
+        let prev = lang();
+        set_lang(Lang::En);
+        let other = std::thread::spawn(|| t("界面语言")).join().unwrap();
+        assert_eq!((t("界面语言"), other), ("Language", "界面语言"));
+        set_lang(prev);
+    }
+
+    #[test]
     fn t_switches_language_and_falls_back_on_missing_key() {
-        let _g = LANG_TEST_LOCK.lock().unwrap();
         let prev = lang();
         set_lang(Lang::Zh);
         assert_eq!(t("界面语言"), "界面语言");
@@ -391,7 +412,6 @@ mod tests {
 
     #[test]
     fn tf_formats_named_positional_and_reordered_args() {
-        let _g = LANG_TEST_LOCK.lock().unwrap();
         let prev = lang();
 
         set_lang(Lang::Zh);
@@ -410,7 +430,6 @@ mod tests {
 
     #[test]
     fn t_plural_picks_singular_and_plural_in_english() {
-        let _g = LANG_TEST_LOCK.lock().unwrap();
         let prev = lang();
 
         set_lang(Lang::Zh);
