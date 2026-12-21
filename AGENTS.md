@@ -37,7 +37,7 @@ Local-first Markdown notebook desktop app built in Rust and vendored GPUI (`gpui
 | editor-state | `crates/marklore-gate/src/editor.rs`, `crates/marklore-gate/src/editor_savebase.rs` | Open-note document, view state, `dirty`/`doc_rev` writers, and `SaveBaseline` |
 | mode-state | `crates/marklore-gate/src/modes.rs` | Split target pane and Source-pane sync revision state (`ModeState`) |
 | settings-session | `crates/marklore-gate/src/settings.rs`, `crates/marklore-gate/src/ai_settings.rs`, `crates/marklore-gate/src/session.rs` | App settings, AI settings, and window session persistence |
-| desktop-io | `crates/marklore-gate/src/desktop.rs`, `crates/marklore-gate/src/desktop_portable.rs`, `crates/marklore-gate/src/desktop_tray.rs` | Single-instance pipe, portable data directory, file associations, and tray |
+| desktop-io | `crates/marklore-gate/src/desktop.rs`, `crates/marklore-gate/src/desktop_handoff.rs`, `crates/marklore-gate/src/desktop_portable.rs`, `crates/marklore-gate/src/desktop_tray.rs` | Single-instance pipe and handoff protocol, portable data directory, file associations, and tray |
 | raster-cache | `crates/marklore-gate/src/raster_cache.rs` | Versioned image and diagram raster cache |
 | chrome-tokens | `crates/marklore-gate/src/theme.rs`, `crates/marklore-gate/src/shell_style.rs`, `crates/marklore-gate/src/icons.rs` | Chrome color palette, spacing/radius/elevation/motion tokens, and icons |
 | overlays-dialogs | `crates/marklore-gate/src/dialog.rs`, `crates/marklore-gate/src/floating.rs`, `crates/marklore-gate/src/tooltip.rs`, `crates/marklore-gate/src/ctxmenu.rs` | Modal frames, anchored popovers, tooltips, and context menus |
