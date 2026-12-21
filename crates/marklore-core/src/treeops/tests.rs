@@ -1333,6 +1333,23 @@ mod suite {
     }
 
     #[test]
+    fn draft_rename_counts_only_applied_destination_changes() {
+        let before = "# Old\n\nSee [page](#old).\n";
+        let patch = DraftPatch::from_texts(
+            "New.md".into(), before.into(), "# New\n\nSee [page](#new).\n".into(),
+        );
+        for (live, expected, changed_link) in [
+            ("# Old\n\nSee [page](#custom).\n", "# New\n\nSee [page](#custom).\n", false),
+            ("# Custom\n\nSee [page](#old).\n", "# Custom\n\nSee [page](#new).\n", true),
+        ] {
+            let applied = apply_draft_patch_preserving_edits(live, &patch);
+            assert_eq!(applied.text, expected);
+            assert_eq!(applied.skipped_conflicts, 1);
+            assert_eq!(patch.applied_links(live, &applied), changed_link);
+        }
+    }
+
+    #[test]
     fn apply_draft_patch_never_splices_inside_link_destination() {
         let base = "# Note\n\nSee [L](A-mid-A.md) and [R](Keep.md).\n".to_string();
         let patched = "# Note\n\nSee [L](B-mid-B.md) and [R](NewKeep.md).\n".to_string();

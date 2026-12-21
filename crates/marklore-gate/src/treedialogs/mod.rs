@@ -2523,6 +2523,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AppliedOutcome {
         let mut patched_count = 0usize;
+        let mut patched_links = 0usize;
         let mut skipped_conflicts = 0usize;
         self.recent_moved(&outcome.moves);
         let moves_str = queue::outcome_move_paths(&outcome);
@@ -2583,7 +2584,12 @@ impl Shell {
                     live_before_and_applied = Some((live_before, applied));
                 }
             }
-            patched_count += usize::from(live_before_and_applied.as_ref().is_some_and(|(_, a)| !a.applied_edits.is_empty()));
+            if let Some((before, applied)) = &live_before_and_applied
+                && !applied.applied_edits.is_empty()
+            {
+                patched_count += 1;
+                patched_links += usize::from(patch.applied_links(before, applied));
+            }
             if undo.is_some()
                 && let Some((live_before, applied)) = live_before_and_applied
                 && live_before != patch.base_text
@@ -2689,7 +2695,7 @@ impl Shell {
         } else {
             None
         };
-        AppliedOutcome { patched_count, skipped_conflicts, deferred_undo }
+        AppliedOutcome { patched_count, patched_links, skipped_conflicts, deferred_undo }
     }
 
     pub(crate) fn with_conflicts(mut msg: String, skipped_conflicts: usize) -> String {
