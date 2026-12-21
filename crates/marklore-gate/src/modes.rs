@@ -802,6 +802,7 @@ impl Editor {
             self.modes.source_pending = false;
             self.modes.edits_pending_since = None;
             self.modes.sync_echo_guard.set(true);
+            self.clear_image_on_history(cx);
             self.replace_whole_document_text_from_source(&target, cx);
             self.modes.last_synced_doc_rev = self.doc_rev;
             self.modes.sync_echo_guard.set(false);
@@ -817,6 +818,7 @@ impl Editor {
         here: &mut crate::undo::Snapshot,
         cx: &mut Context<Self>,
     ) {
+        self.clear_image_on_history(cx);
         if let Some(src) = &self.modes.source {
             let b = &src.read(cx).buf;
             here.source_sel = Some((b.anchor, b.head));

@@ -1592,6 +1592,7 @@ impl Editor {
     ) {
         let (index_page_op, index_line, cur_line) =
             (snap.index_page_op.clone(), snap.index_line, self.index_focused_entry_line());
+        self.clear_image_on_history(cx);
         self.restore(snap, cx);
         if let Some(op) = index_page_op {
             here.index_page_op = self.apply_index_page_op_for_snapshot(op, cx);

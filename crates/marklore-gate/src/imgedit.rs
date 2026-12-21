@@ -214,8 +214,9 @@ pub struct ImgEdit {
     pub hits: ImageHits,
     /// The selected image: its block and place in the line.
     selected: Option<ImagePlace>,
-    /// The selected image's address when it was picked: after an undo its place may hold another image.
-    selected_src: Option<String>,
+    /// The selected image's address, alt text and title when it was picked:
+    /// after a change its place may hold another image.
+    selected_id: Option<(String, String, Option<String>)>,
     /// The images of lines of images drawn in the last frame.
     shown: Vec<ShownImage>,
     columns: Vec<ShownColumns>,
@@ -290,13 +291,18 @@ impl Editor {
             let settings_rev = crate::settings::revision();
             let same_epoch = self.img_edit.shown_doc_rev == self.doc_rev
                 && self.img_edit.shown_settings_rev == settings_rev;
-            // A divider dragged while the note changed (an undo) may stand between other images now.
-            if self.img_edit.shown_doc_rev != self.doc_rev
-                && let Some(drag) = self.img_edit.divider_drag.take()
-            {
-                self.img_edit.hits.preview.take();
-                self.set_img_drag_fast(false);
-                self.remeasure_doc_block(drag.start.divider.block());
+            // An edit while the note changed (an undo, or another edit) may move or replace the image under a gesture.
+            if self.img_edit.shown_doc_rev != self.doc_rev {
+                let mut cancelled = self.img_edit.drag.take().is_some();
+                cancelled |= self.img_edit.moving.take().is_some();
+                if let Some(drag) = self.img_edit.divider_drag.take() {
+                    self.img_edit.hits.preview.take();
+                    self.remeasure_doc_block(drag.start.divider.block());
+                    cancelled = true;
+                }
+                if cancelled {
+                    self.set_img_drag_fast(false);
+                }
             }
             self.img_edit.shown_doc_rev = self.doc_rev;
             self.img_edit.shown_settings_rev = settings_rev;
@@ -395,25 +401,41 @@ impl Editor {
         }
         let keep = self.image_editing()
             && self.img_edit.selected.as_ref().is_some_and(|at| {
-                let src = self.image_src(at);
-                src.is_some() && src == self.img_edit.selected_src
+                let id = self.image_identity(at);
+                id.is_some() && id == self.img_edit.selected_id
             });
         if !keep {
             self.img_edit.selected = None;
+            self.img_edit.selected_id = None;
             self.img_edit.drag = None;
             self.img_edit.moving = None;
             self.set_img_drag_fast(false);
         }
     }
 
-    fn image_src(&self, at: &ImagePlace) -> Option<String> {
-        Some(imglayout::document_line(&self.doc, &at.line)?.images.into_iter().nth(at.index)?.src)
+    fn image_identity(&self, at: &ImagePlace) -> Option<(String, String, Option<String>)> {
+        let img = imglayout::document_line(&self.doc, &at.line)?.images.into_iter().nth(at.index)?;
+        Some((img.src, img.alt, img.title))
+    }
+
+    /// Undo or redo replaced the document: end any active image gesture and
+    /// drop the old image selection so a release or later action cannot hit
+    /// another image that now stands at the same place.
+    pub(crate) fn clear_image_on_history(&mut self, cx: &mut Context<Self>) {
+        self.cancel_image_gesture(cx);
+        self.img_edit.hovered_divider = None;
+        let had_sel = self.img_edit.selected.take().is_some();
+        self.img_edit.selected_id = None;
+        if had_sel {
+            cx.notify();
+        }
     }
 
     pub(crate) fn clear_folded_image(&mut self, cx: &mut Context<Self>) {
         if self.img_edit.selected.as_ref().is_some_and(|at| self.doc.is_folded_away(&at.line)) {
             self.cancel_image_gesture(cx);
             self.img_edit.selected = None;
+            self.img_edit.selected_id = None;
         }
     }
 
@@ -679,7 +701,7 @@ impl Editor {
     /// over that image's inline atom (or its node when HTML-only) so Backspace/Delete
     /// deletes the selected image rather than the block before it.
     fn select_image(&mut self, at: ImagePlace, cx: &mut Context<Self>) {
-        self.img_edit.selected_src = self.image_src(&at);
+        self.img_edit.selected_id = self.image_identity(&at);
         self.img_edit.selected = Some(at.clone());
         self.sync_image_box_inputs(at.clone(), cx);
         let path = at.line;
@@ -762,6 +784,7 @@ impl Editor {
         if self.img_edit.selected.is_some() {
             self.apply_image_box_inputs(cx);
             self.img_edit.selected = None;
+            self.img_edit.selected_id = None;
             cx.notify();
         }
         None
@@ -971,6 +994,7 @@ impl Editor {
             self.select_image(at, cx);
         } else {
             self.img_edit.selected = None;
+            self.img_edit.selected_id = None;
             self.anchor = None;
             self.active = None;
             let block = range.start.min(self.doc.blocks.len().saturating_sub(1));
@@ -2024,6 +2048,142 @@ mod tests {
                 ed.select_image(ImagePlace { line, index: 0 }, cx);
                 assert_eq!(ed.anchor.as_ref().map(|a| a.at), Some(0));
                 assert_eq!(ed.caret.at, marklore_core::edit::ATOM.len_utf8());
+            });
+        });
+    }
+
+    #[test]
+    fn undo_and_redo_cancel_image_gestures_and_drop_selection_before_next_frame() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            // Resize drag + undo with same src and different alt text.
+            let src = "- ![A](same.png) ![B](same.png)\n";
+            let editor = crate::editor::state_tests::test_editor("resize-undo.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::List(0, 0)], cell: None };
+                let first = ImagePlace { line: line.clone(), index: 0 };
+                let edit = imglayout::remove_image(&ed.doc, first.clone());
+                assert!(ed.apply_image_layout(edit, cx));
+                ed.select_image(first, cx);
+                ed.img_edit.drag = Some(Drag {
+                    image: ShownImage {
+                        block: 0,
+                        steps: line.steps.clone(),
+                        index: 0,
+                        bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(100.0), px(80.0))),
+                        caption_bounds: None,
+                        rel_y: px(0.0),
+                        caption_rel_y: px(0.0),
+                        room: px(600.0),
+                        row: false,
+                    },
+                    x0: px(100.0),
+                    dir: 1.0,
+                    factor: 1.0,
+                    share: Some(50.0),
+                });
+                ed.undo(&crate::editor::Undo, window, cx);
+                assert!(ed.img_edit.drag.is_none());
+                assert!(ed.img_edit.selected.is_none());
+                assert!(ed.img_edit.selected_id.is_none());
+                ed.image_mouse_up(point(px(100.0), px(0.0)), cx);
+                assert_eq!(ed.file_text(), src);
+                ed.snapshot_images();
+                assert!(ed.img_edit.selected.is_none());
+            });
+
+            // Move drag + redo without waiting for snapshot_images.
+            let src = "![A](same.png)\n\n![B](same.png)\n";
+            let editor = crate::editor::state_tests::test_editor("move-redo.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let first = ImagePlace { line: TextPath::top(0), index: 0 };
+                let edit = imglayout::remove_image(&ed.doc, first.clone());
+                assert!(ed.apply_image_layout(edit, cx));
+                ed.undo(&crate::editor::Undo, window, cx);
+                ed.select_image(first.clone(), cx);
+                ed.img_edit.moving = Some(MoveImage {
+                    source: first,
+                    start: point(px(10.0), px(10.0)),
+                    active: true,
+                    marker: None,
+                });
+                ed.redo(&crate::editor::Redo, window, cx);
+                assert!(ed.img_edit.moving.is_none());
+                assert!(ed.img_edit.selected.is_none());
+                ed.image_mouse_up(point(px(10.0), px(10.0)), cx);
+                assert_eq!(ed.file_text(), "![B](same.png)\n");
+            });
+
+            // Divider drag + undo without waiting for snapshot_images.
+            let src = "<img src=\"a.png\" alt=\"A\" width=\"49%\"> <img src=\"b.png\" alt=\"B\" width=\"49%\">\n";
+            let editor = crate::editor::state_tests::test_editor("divider-undo.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let line = ImageLine::top(0);
+                let edit = imglayout::set_row_shares(&ed.doc, line.clone(), 0, [30.0, 68.0]);
+                assert!(ed.apply_image_layout(edit, cx));
+                let divider = Divider { layout: DividerLayout::Row(line), left: 0 };
+                let start = ShownDivider {
+                    divider: divider.clone(),
+                    bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(8.0), px(80.0))),
+                    rel_y: px(0.0),
+                    room: px(600.0),
+                    shares: [30.0, 68.0],
+                };
+                ed.img_edit.divider_drag = Some(DividerDrag { start, x: px(0.0) });
+                ed.img_edit.hits.preview.replace(Some((divider, [70.0, 28.0])));
+                ed.undo(&crate::editor::Undo, window, cx);
+                assert!(ed.img_edit.divider_drag.is_none());
+                assert!(ed.img_edit.hits.preview.borrow().is_none());
+                ed.image_mouse_up(point(px(0.0), px(0.0)), cx);
+                assert_eq!(ed.file_text(), src);
+            });
+
+            // Non-undo document revision change cancels drag and moving in snapshot_images,
+            // and identity check drops same-src image with different alt text.
+            let src = "- ![A](same.png) ![B](same.png)\n";
+            let editor = crate::editor::state_tests::test_editor("rev-and-id.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                ed.snapshot_images();
+                let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::List(0, 0)], cell: None };
+                let first = ImagePlace { line: line.clone(), index: 0 };
+                ed.img_edit.drag = Some(Drag {
+                    image: ShownImage {
+                        block: 0,
+                        steps: line.steps.clone(),
+                        index: 0,
+                        bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(100.0), px(80.0))),
+                        caption_bounds: None,
+                        rel_y: px(0.0),
+                        caption_rel_y: px(0.0),
+                        room: px(600.0),
+                        row: false,
+                    },
+                    x0: px(100.0),
+                    dir: 1.0,
+                    factor: 1.0,
+                    share: Some(50.0),
+                });
+                ed.img_edit.moving = Some(MoveImage {
+                    source: first.clone(),
+                    start: point(px(10.0), px(10.0)),
+                    active: true,
+                    marker: None,
+                });
+                ed.bump_rev();
+                ed.snapshot_images();
+                assert!(ed.img_edit.drag.is_none());
+                assert!(ed.img_edit.moving.is_none());
+
+                let edit = imglayout::remove_image(&ed.doc, first.clone());
+                assert!(ed.apply_image_layout(edit, cx));
+                ed.select_image(first, cx);
+                ed.doc = marklore_core::Document::open(src);
+                ed.snapshot_images();
+                assert!(ed.img_edit.selected.is_none(), "same src with different alt must drop selection");
             });
         });
     }
