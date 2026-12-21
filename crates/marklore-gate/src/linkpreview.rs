@@ -497,33 +497,6 @@ pub struct NotePeek {
 }
 
 impl PreviewLoaded {
-    fn list_top(&self) -> ListOffset {
-        self.list.scroll_delta_from_untracked(ListOffset::default(), u64::MAX).1
-    }
-
-    /// Moves the texts recorded to where the list has them now.
-    fn sync_flats(&self) {
-        let (was, generation) = self.flats_top.get();
-        let (dy, top, now) = self.list.scroll_delta_from_untracked(was, generation);
-        self.flats_top.set((top, now));
-        self.painted_flats.borrow_mut().moved(dy, self.list.retained_item_range());
-    }
-
-    fn text_at(&self, pos: Point<Pixels>) -> Option<(TextPath, usize, Option<String>)> {
-        self.sync_flats();
-        interact::hit_painted_flat(&self.painted_flats.borrow().rows, pos)
-    }
-
-    fn drag_selection_to(&self, pos: Point<Pixels>) -> bool {
-        let mut selection = self.selection.borrow_mut();
-        let Some(s) = selection.as_mut().filter(|s| s.dragging) else { return false };
-        let Some((path, at, _)) = self.text_at(pos) else { return false };
-        let head = interact::PreviewPoint { path, at };
-        if s.head == head { return false; }
-        s.head = head;
-        true
-    }
-
     /// The last row drawn (not folded away, not an anchor, not a footnote
     /// definition); worked out when the card loads and when a fold changes,
     /// not on every render.
@@ -2240,6 +2213,8 @@ impl NotePeek {
             loaded.refresh_last_visible();
             loaded.user_scrolled.set(true);
             loaded.align_pending.set(false);
+            // Rows folded away paint nothing that would replace their texts.
+            loaded.painted_flats.borrow_mut().rows.clear();
             loaded.list.remeasure();
             cx.notify();
         }
@@ -2249,6 +2224,7 @@ impl NotePeek {
         if let Some(loaded) = &mut self.loaded {
             let next = !loaded.details_folds.get(path).copied().unwrap_or(default_folded);
             loaded.details_folds.insert(path.clone(), next);
+            loaded.painted_flats.borrow_mut().rows.retain(|(p, ..)| p.block != path.block);
             if path.block < loaded.list.item_count() {
                 loaded.list.remeasure_items(path.block..path.block + 1);
             }

@@ -2719,14 +2719,14 @@ impl Editor {
         d.fresh_blocks.borrow_mut().clear();
     }
 
-    pub(crate) fn begin_hit_frame(&mut self) {
+    pub(crate) fn begin_hit_frame(&mut self, list_w: f32) {
         let epoch = HitEpoch {
             doc_rev: self.doc_rev,
             mode: self.modes.mode,
             fold_rev: self.modes.folds.rev(),
             zoom_pct: self.zoom_pct,
             vp_w_bits: self.last_vp_w.to_bits(),
-            list_w_bits: self.last_list_w.to_bits(),
+            list_w_bits: list_w.to_bits(),
             dpr_bits: self.style.dpr.to_bits(),
             note_top_inset: self.note_top_inset,
             settings_rev: crate::settings::revision(),
@@ -3074,6 +3074,7 @@ mod tests {
             fold_rev: 1,
             zoom_pct: 100,
             vp_w_bits: 1280.0f32.to_bits(),
+            list_w_bits: 900.0f32.to_bits(),
             dpr_bits: 1.0f32.to_bits(),
             note_top_inset: px(0.0),
             settings_rev: 2,
@@ -3082,6 +3083,7 @@ mod tests {
         assert_eq!(base, base);
         assert_ne!(base, HitEpoch { dpr_bits: 1.5f32.to_bits(), ..base });
         assert_ne!(base, HitEpoch { vp_w_bits: 900.0f32.to_bits(), ..base });
+        assert_ne!(base, HitEpoch { list_w_bits: 860.0f32.to_bits(), ..base });
         assert_ne!(base, HitEpoch { editable: false, ..base });
         assert_ne!(base, HitEpoch { note_top_inset: px(36.0), ..base });
         assert_ne!(base, HitEpoch { mode: crate::modes::Mode::Read, ..base });

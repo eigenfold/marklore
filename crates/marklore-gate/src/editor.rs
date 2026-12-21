@@ -1866,8 +1866,10 @@ impl Editor {
             self.smooth_scroll.cancel();
         }
         let before_top = self.list.logical_scroll_top();
+        // A note that fits has no end to be scrolled to (`None`).
+        let (_, content, shown) = self.list.estimated_scroll_metrics();
         let already_clamped = (up && before_top.item_ix == 0 && before_top.offset_in_item <= px(0.0))
-            || (!up && self.list.is_scrolled_to_end() == Some(true));
+            || (!up && (content <= shown || self.list.is_scrolled_to_end() == Some(true)));
         if already_clamped {
             self.drag.pending_drag_sample = Some(pos);
             cx.notify();
@@ -4523,7 +4525,7 @@ impl Render for Editor {
         let inset = px(self.toolbar_note_top(window).max(Self::breadcrumb_bar_height()));
         crate::smooth_scroll::set_first_item_inset(&self.list, &mut self.note_top_inset, inset);
         self.sync_cached_hit_positions();
-        self.begin_hit_frame();
+        self.begin_hit_frame(self.last_list_w);
         self.snapshot_bubble_anchor();
         // Recompute section places only when document content or zoom size changes.
         let font_px = f32::from(self.style.size);

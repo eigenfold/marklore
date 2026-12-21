@@ -519,12 +519,12 @@ mod drag {
             let held = position(e, &TextPath::top(1), 4);
             e.drag_move(&movement(held), w, cx);
             e.flush_drag_move(cx);
-            e.begin_hit_frame();
+            let wide = e.last_list_w;
+            e.begin_hit_frame(wide);
             e.drag.pending_drag_sample = None;
-            e.begin_hit_frame();
+            e.begin_hit_frame(wide);
             assert_eq!(e.drag.pending_drag_sample, None, "nothing changed");
-            e.last_list_w -= 40.0;
-            e.begin_hit_frame();
+            e.begin_hit_frame(wide - 40.0);
             assert_eq!(e.drag.pending_drag_sample, Some(held));
         }));
     }

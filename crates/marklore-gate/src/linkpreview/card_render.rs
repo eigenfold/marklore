@@ -53,6 +53,35 @@ impl PeekCtxMenu {
 /// ends is not missed.
 const DRAG_FRAMES: u8 = 3;
 
+impl super::PreviewLoaded {
+    fn list_top(&self) -> gpui::ListOffset {
+        self.list.scroll_delta_from_untracked(gpui::ListOffset::default(), u64::MAX).1
+    }
+
+    /// Moves the texts recorded to where the list has them now.
+    pub(super) fn sync_flats(&self) {
+        let (was, generation) = self.flats_top.get();
+        let (dy, top, now) = self.list.scroll_delta_from_untracked(was, generation);
+        self.flats_top.set((top, now));
+        self.painted_flats.borrow_mut().moved(dy, self.list.retained_item_range());
+    }
+
+    fn text_at(&self, pos: Point<Pixels>) -> Option<(TextPath, usize, Option<String>)> {
+        self.sync_flats();
+        interact::hit_painted_flat(&self.painted_flats.borrow().rows, pos)
+    }
+
+    pub(super) fn drag_selection_to(&self, pos: Point<Pixels>) -> bool {
+        let mut selection = self.selection.borrow_mut();
+        let Some(s) = selection.as_mut().filter(|s| s.dragging) else { return false };
+        let Some((path, at, _)) = self.text_at(pos) else { return false };
+        let head = interact::PreviewPoint { path, at };
+        if s.head == head { return false; }
+        s.head = head;
+        true
+    }
+}
+
 /// Puts the selection's end at the pointer before each of the next frames.
 fn start_drag_follow(peek: WeakEntity<NotePeek>, loaded: &super::PreviewLoaded, window: &Window) {
     if loaded.drag_frames.replace(DRAG_FRAMES) == 0 {
@@ -333,7 +362,9 @@ impl NotePeek {
                 // are recorded beside the others where the list has them.
                 .child(canvas(
                     move |_, _, cx| {
-                        if let Some(loaded) = peek_flats.upgrade().and_then(|ent| ent.read(cx).loaded.as_ref()) {
+                        if let Some(ent) = peek_flats.upgrade()
+                            && let Some(loaded) = &ent.read(cx).loaded
+                        {
                             loaded.sync_flats();
                         }
                     },
@@ -1646,6 +1677,20 @@ mod tests {
         let (_, row) = end(vcx);
         assert!(near(row, held.y) && row.top() > down.y, "{row:?} is not at {held:?}");
         assert!(!head(vcx).expect("a selection").0, "the drag is over");
+
+        // What a fold hides is not found where it was.
+        let block = end(vcx).0.block;
+        let count = |pk: &NotePeek| {
+            let flats = pk.loaded.as_ref().expect("the footnote").painted_flats.borrow();
+            flats.rows.iter().filter(|(p, ..)| p.block == block).count()
+        };
+        vcx.update(|_, cx| peek.update(cx, |pk, cx| {
+            assert_eq!(count(pk), 1);
+            pk.toggle_details(&TextPath::top(block), false, cx);
+            assert_eq!(count(pk), 0, "forgotten until it is painted again");
+        }));
+        frame(vcx);
+        vcx.update(|_, cx| assert_eq!(count(peek.read(cx)), 1));
     }
 
     #[cfg(feature = "shot")]
