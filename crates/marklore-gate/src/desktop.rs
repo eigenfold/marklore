@@ -14,7 +14,9 @@ use marklore_core::i18n::{t, tf};
 mod handoff;
 pub use handoff::{Handoff, decode_handoff, encode_handoff, resolve_handoff, resolve_handoff_paths};
 pub(crate) use handoff::QUIT_ARG;
-use handoff::{MAX_HANDOFF_BYTES, decode_handoff_len, encode_handoff_args};
+use handoff::{decode_handoff_len, encode_handoff_args};
+#[cfg(windows)]
+use handoff::MAX_HANDOFF_BYTES;
 
 #[cfg(windows)]
 #[path = "desktop_tray.rs"]
@@ -3257,5 +3259,136 @@ mod tests {
                 assert!(s.disk.closing);
             });
         });
+    }
+
+    #[test]
+    fn pipe_handoff_transfers_arguments_to_primary() {
+        let pipe = format!("marklore-test-{}-{}", std::process::id(), 1);
+        let cwd = PathBuf::from(r"/tmp/marklore-handoff-cwd");
+        let primary = try_acquire_named(&pipe, &cwd, false, &[]);
+        let (guard, inbox) = match primary {
+            SingleInstance::Primary(g, i) => (g, i),
+            SingleInstance::Forwarded => panic!("unexpected forwarded"),
+            SingleInstance::Contended => panic!("unexpected contended"),
+            SingleInstance::Disabled => panic!("single instance disabled in test"),
+        };
+
+        let second = try_acquire_named(
+            &pipe,
+            &cwd,
+            false,
+            &[PathBuf::from("rel.md"), PathBuf::from("-ignored"), PathBuf::from("/abs/note.md")],
+        );
+        assert!(matches!(second, SingleInstance::Forwarded));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let received = loop {
+            let item = {
+                let mut s = inbox.0.lock().unwrap();
+                s.queue.pop_front()
+            };
+            if let Some(handoff) = item {
+                break handoff;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for pipe message");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(
+            received,
+            Handoff {
+                paths: vec![cwd.join("rel.md"), PathBuf::from("/abs/note.md")],
+                background: false,
+                quit: false,
+            }
+        );
+        drop(guard);
+    }
+
+    #[test]
+    fn background_second_instance_handoff_preserves_flag_and_show_decision() {
+        assert!(!should_show_on_second_instance(true, &[]));
+        assert!(!should_show_on_second_instance(true, &[PathBuf::from("image.png")]));
+        assert!(should_show_on_second_instance(true, &[PathBuf::from("note.md")]));
+        assert!(should_show_on_second_instance(false, &[]));
+
+        let pipe = format!("marklore-test-bg-{}", std::process::id());
+        let cwd = PathBuf::from(r"/tmp/marklore-handoff-cwd");
+        let (guard, inbox) = match try_acquire_named(&pipe, &cwd, false, &[]) {
+            SingleInstance::Primary(g, i) => (g, i),
+            _ => panic!("expected primary"),
+        };
+
+        assert!(matches!(try_acquire_named(&pipe, &cwd, true, &[]), SingleInstance::Forwarded));
+        assert!(matches!(
+            try_acquire_named(&pipe, &cwd, true, &[PathBuf::from("open.md")]),
+            SingleInstance::Forwarded
+        ));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut received = Vec::new();
+        while received.len() < 2 {
+            if let Some(h) = inbox.0.lock().unwrap().queue.pop_front() {
+                received.push(h);
+                continue;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for background handoffs");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(received[0], Handoff { paths: vec![], background: true, quit: false });
+        assert!(!should_show_on_second_instance(received[0].background, &received[0].paths));
+        assert_eq!(received[1], Handoff { paths: vec![cwd.join("open.md")], background: true, quit: false });
+        assert!(should_show_on_second_instance(received[1].background, &received[1].paths));
+        drop(guard);
+    }
+
+    #[test]
+    fn pipe_quit_request_delivers_quit_without_opening_paths() {
+        let cwd = PathBuf::from(r"/tmp/marklore-quit-cwd");
+        assert_eq!(
+            resolve_handoff(&cwd, &[QUIT_ARG.into()]),
+            Handoff { paths: vec![], background: false, quit: true }
+        );
+
+        let pipe = format!("marklore-test-quit-{}", std::process::id());
+        let (guard, inbox) = match try_acquire_named(&pipe, &cwd, false, &[]) {
+            SingleInstance::Primary(g, i) => (g, i),
+            _ => panic!("expected primary"),
+        };
+
+        assert!(send_quit_to_pipe(&pipe));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let s = inbox.0.lock().unwrap();
+            assert!(s.queue.is_empty(), "quit must not enter open-paths queue");
+            if s.quit_requested {
+                break;
+            }
+            drop(s);
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for pipe quit");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        drop(guard);
+        assert!(!send_quit_to_pipe(&pipe));
+    }
+
+    #[test]
+    fn resolve_open_urls_decodes_file_urls_and_ignores_other_schemes() {
+        let urls = vec![
+            "file:///tmp/My%20Notes/%E4%B8%AD%E6%96%87%201.md".to_string(),
+            "file://localhost/tmp/a%23b%3Fc.md?foo=1#bar".to_string(),
+            "FILE:///tmp/upper.md".to_string(),
+            "https://example.com/a.md".to_string(),
+            "marklore://open".to_string(),
+            "file://remote-host/share/a.md".to_string(),
+        ];
+        assert_eq!(
+            super::resolve_open_urls(&urls),
+            vec![
+                PathBuf::from("/tmp/My Notes/中文 1.md"),
+                PathBuf::from("/tmp/a#b?c.md"),
+                PathBuf::from("/tmp/upper.md"),
+            ]
+        );
     }
 }
