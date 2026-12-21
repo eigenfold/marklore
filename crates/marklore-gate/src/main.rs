@@ -873,6 +873,35 @@ async fn settle_startup_note(handle: gpui::WindowHandle<Shell>, cx: &mut gpui::A
     ));
 }
 
+/// Registration order matters: later bindings can override earlier ones (e.g. LinkBox).
+fn bind_all(cx: &mut App) {
+    crate::editor::bind_keys(cx);
+    crate::shell::bind_keys(cx);
+    crate::appshell::bind_keys(cx);
+    crate::history::bind_keys(cx);
+    crate::treedialogs::bind_keys(cx);
+    crate::find::bind_keys(cx);
+    crate::libsearch::bind_keys(cx);
+    crate::ctxmenu::bind_keys(cx);
+    crate::tablepicker::bind_keys(cx);
+    crate::export_ui::bind_keys(cx);
+    crate::diagram_view::bind_keys(cx);
+    crate::modes::bind_keys(cx);
+    crate::tabbar_ext::bind_keys(cx);
+    crate::htmlclip::bind_keys(cx);
+    crate::winchrome::bind_keys(cx);
+    crate::indexview::bind_keys(cx);
+    crate::breadcrumb::bind_keys(cx);
+    crate::settings_ui::bind_keys(cx);
+    crate::colorpicker::ensure_keys_bound(cx);
+    crate::linkbox::ensure_keys_bound(cx);
+    crate::editor::toolbar::ensure_form_keys_bound(cx);
+    crate::imgedit::ensure_keys_bound(cx);
+    crate::outline::bind_keys(cx);
+    crate::rawdraw::codetoolbar::ensure_zoom_keys_bound(cx);
+    crate::menu_bar::bind_keys(cx);
+}
+
 fn main() {
     startup::begin();
     if std::env::args_os().skip(1).any(|arg| arg == "--mcp") {
@@ -1070,7 +1099,7 @@ fn main() {
         let font_errors = formula::load_katex_fonts(cx);
         log(&format!("KaTeX fonts: {}", if font_errors.is_empty() { "all loaded".into() } else { font_errors.join("; ") }));
         startup::mark("KaTeX fonts loaded");
-        keys::bind_all(cx);
+        bind_all(cx);
         menu_bar::register_global_actions(cx);
         menu_bar::install(cx);
 
@@ -1852,5 +1881,189 @@ mod tests {
 
         let err2 = parse_args(os(&["-psn_0_1", "--bad"])).unwrap_err();
         assert!(err2.contains("unknown option --bad"));
+    }
+}
+
+#[cfg(all(test, feature = "shot"))]
+mod keymap_tests {
+    use super::bind_all;
+    use crate::keys::{KeyOs, KeyOsOverride, bind_keys};
+    use gpui::{KeyBinding, OperatingSystem};
+
+    // One action per registration, in precedence order. Other bindings can change freely.
+    fn assert_registration_order(bindings: &[(String, String, String)], os: KeyOs) {
+        let mut actions = bindings.iter().map(|(_, _, action)| action.as_str());
+        for expected in [
+            "gate::ToggleBold",
+            "library_shell::NextTab",
+            "app_shell::OpenFile",
+            "nav_history::NavBack",
+            "tree_menu::TreeMenuUp",
+            "find_input::OpenReplace",
+            "library_search::SearchLibrary",
+            "ctx_menu::CtxMenuUp",
+            "table_picker::PickUp",
+            "multi_export::MultiExportTab",
+            "diagram_viewer::ViewerClose",
+            "modes::ReadMode",
+            "tab_bar::TabMenuUp",
+            "htmlclip::CopyRendered",
+            "window_chrome::ToggleFullScreen",
+            "indexview::IxIndent",
+            "breadcrumb::BreadcrumbSegActivate",
+            "settings_ui::SettingsShiftTab",
+            "colorpicker::PickerLeft",
+            "link_box::LinkBoxTab",
+            "insert_form::FormTab",
+            "marklore_image_box::ImageBoxTab",
+            "outline::OutlineUp",
+            "diagram_toolbar::DiagramZoomTab",
+        ] {
+            assert!(
+                actions.any(|action| action == expected),
+                "{os:?}: missing or out-of-order binding for {expected}"
+            );
+        }
+        if os == KeyOs::Mac {
+            assert!(actions.any(|action| action == "app_menu::QuitApp"));
+        }
+    }
+
+    #[test]
+    fn macos_bindings_have_no_collisions_and_match_conventions() {
+        use std::collections::BTreeMap;
+
+        let cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_global(KeyOsOverride(KeyOs::Mac));
+            bind_all(cx);
+        });
+
+        let keymap = cx.update(|cx| cx.key_bindings());
+        let guard = keymap.borrow();
+        let mut seen: BTreeMap<(String, String), String> = BTreeMap::new();
+        let mut all = Vec::new();
+        for binding in guard.bindings() {
+            let stroke = binding
+                .keystrokes()
+                .iter()
+                .map(|k| k.unparse(KeyOs::Mac.gpui_os()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let pred = binding
+                .predicate()
+                .map_or_else(|| "<global>".to_string(), |p| p.to_string());
+            let action = binding.action().name().to_string();
+            all.push((stroke.clone(), pred.clone(), action.clone()));
+            if let Some(prev) = seen.insert((stroke.clone(), pred.clone()), action.clone()) {
+                panic!(
+                    "duplicate macOS binding for ({stroke:?}, {pred:?}): {prev} vs {action}"
+                );
+            }
+        }
+        assert_registration_order(&all, KeyOs::Mac);
+        assert!(all.len() > 300, "expected full keymap, got {}", all.len());
+
+        // Check system clashes: no Cmd+Tab, no Cmd+Space; Cmd+H/M/Q only on app menu actions.
+        for (stroke, _pred, action) in &all {
+            assert_ne!(stroke, "cmd-tab", "Cmd+Tab clash on {action}");
+            assert_ne!(stroke, "cmd-space", "Cmd+Space clash on {action}");
+            if stroke == "cmd-h" {
+                assert_eq!(action, "app_menu::HideApp");
+            }
+            if stroke == "cmd-m" {
+                assert_eq!(action, "app_menu::MinimizeWindow");
+            }
+            if stroke == "cmd-q" {
+                assert_eq!(action, "app_menu::QuitApp");
+            }
+        }
+
+        let has = |stroke: &str, pred: &str, action: &str| {
+            all.iter()
+                .any(|(s, p, a)| s == stroke && p == pred && a == action)
+        };
+        assert!(has("cmd-b", "Editor", "gate::ToggleBold"));
+        assert!(has("ctrl-tab", "Library", "library_shell::NextTab"));
+        assert!(has("ctrl-shift-tab", "Library", "library_shell::PreviousTab"));
+        assert!(has("alt-left", "Editor", "gate::WordLeft"));
+        assert!(has("cmd-left", "Editor", "gate::Home"));
+        assert!(has("cmd-up", "Editor", "gate::DocStart"));
+        assert!(has("alt-up", "Editor", "gate::ParaUp"));
+        assert!(has("alt-backspace", "Editor", "gate::DeleteWordLeft"));
+        assert!(has("ctrl-cmd-f", "<global>", "window_chrome::ToggleFullScreen"));
+        assert!(has("alt-cmd-f", "Editor", "find_input::OpenReplace"));
+        assert!(has("alt-cmd-shift-f", "Editor", "toolbar::InsertFootnote"));
+        assert!(has("cmd-[", "Library", "nav_history::NavBack"));
+        assert!(has("cmd-]", "Library", "nav_history::NavForward"));
+    }
+
+    #[test]
+    fn windows_linux_bindings_are_unchanged_byte_for_byte() {
+        let cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_global(KeyOsOverride(KeyOs::WindowsLinux));
+            bind_all(cx);
+        });
+        let keymap = cx.update(|cx| cx.key_bindings());
+        let guard = keymap.borrow();
+        let mut pairs: Vec<(String, String, String)> = Vec::new();
+        for binding in guard.bindings() {
+            let stroke = binding
+                .keystrokes()
+                .iter()
+                .map(|k| k.unparse(KeyOs::WindowsLinux.gpui_os()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let pred = binding
+                .predicate()
+                .map_or_else(|| "<global>".to_string(), |p| p.to_string());
+            let action = binding.action().name().to_string();
+            assert!(
+                !binding.keystrokes().iter().any(|k| k.modifiers().platform),
+                "unexpected platform modifier on Windows/Linux: {stroke:?} -> {action}"
+            );
+            pairs.push((stroke, pred, action));
+        }
+        assert_registration_order(&pairs, KeyOs::WindowsLinux);
+        assert!(pairs.iter().any(|(s, p, a)| s == "ctrl-b" && p == "Editor" && a == "gate::ToggleBold"));
+        assert!(pairs.iter().any(|(s, p, a)| s == "ctrl-h" && p == "Editor" && a == "find_input::OpenReplace"));
+        assert!(pairs.iter().any(|(s, p, a)| s == "ctrl-left" && p == "Editor" && a == "gate::WordLeft"));
+        assert!(pairs.iter().any(|(s, p, a)| s == "ctrl-home" && p == "Editor" && a == "gate::DocStart"));
+        assert!(pairs.iter().any(|(s, p, a)| s == "f11" && p == "<global>" && a == "window_chrome::ToggleFullScreen"));
+        assert!(!pairs.iter().any(|(_, _, a)| a.starts_with("app_menu::")));
+
+        // Verify `bind_keys` on WindowsLinux passes raw KeyBinding::new specs untouched.
+        let sample = [
+            KeyBinding::new("ctrl-b", crate::editor::ToggleBold, Some("Editor")),
+            KeyBinding::new("ctrl-tab", crate::shell::NextTab, Some("Library")),
+            KeyBinding::new("f11", crate::winchrome::ToggleFullScreen, None),
+        ];
+        let ref_cx = gpui::TestAppContext::single();
+        ref_cx.update(|cx| cx.bind_keys(sample.clone()));
+        let via_keys_cx = gpui::TestAppContext::single();
+        via_keys_cx.update(|cx| {
+            cx.set_global(KeyOsOverride(KeyOs::WindowsLinux));
+            bind_keys(cx, sample);
+        });
+        let raw_km = ref_cx.update(|cx| cx.key_bindings());
+        let routed_km = via_keys_cx.update(|cx| cx.key_bindings());
+        let dump = |km: &std::rc::Rc<std::cell::RefCell<gpui::Keymap>>| -> Vec<(String, String, String)> {
+            km.borrow()
+                .bindings()
+                .map(|b| {
+                    (
+                        b.keystrokes()
+                            .iter()
+                            .map(|k| k.unparse(OperatingSystem::Windows))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        b.predicate().map_or_else(String::new, |p| p.to_string()),
+                        b.action().name().to_string(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(dump(&routed_km), dump(&raw_km));
     }
 }
