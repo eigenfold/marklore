@@ -309,6 +309,20 @@ fn replace_line(
     Some(empty)
 }
 
+/// Whether the block at `path` is all its list item or quote holds, or stands before the item's
+/// sublist: without it the item or quote would go with its image, or the sublist run into the marker.
+fn holds_its_container(doc: &Document, path: &ImageLine) -> bool {
+    let mut next = path.clone();
+    match next.steps.last_mut() {
+        Some(Step::List(_, child) | Step::Quote(child)) if *child == 0 => *child = 1,
+        _ => return false,
+    }
+    match doc.node(&next) {
+        None => true,
+        Some(block) => matches!(path.steps.last(), Some(Step::List(..))) && matches!(block, Block::List { .. }),
+    }
+}
+
 fn remove(doc: &Document, at: &ImagePlace, mut line: Line) -> Option<Vec<Entry>> {
     line.images.get(at.index)?;
     line.images.remove(at.index);
@@ -322,7 +336,9 @@ fn remove(doc: &Document, at: &ImagePlace, mut line: Line) -> Option<Vec<Entry>>
         let mut subtree = Document::from_blocks(vec![root.block.clone()]);
         subtree.blocks[0].origin = root.origin;
         let path = ImageLine { block: 0, ..at.line.clone() };
-        if line.images.is_empty() {
+        if line.images.is_empty() && holds_its_container(&subtree, &path) {
+            *subtree.node_mut(&path)? = Block::empty_paragraph();
+        } else if line.images.is_empty() {
             subtree.remove_text_block(&path);
         } else {
             *subtree.node_mut(&path)? = patch_row(doc, &at.line, [(at.index, String::new())])?;
@@ -435,7 +451,12 @@ fn patch_row(doc: &Document, path: &ImageLine, changes: impl IntoIterator<Item =
     let mut source = write::write_block(doc.node(path)?);
     read::with_ref_defs_arc(doc.ref_defs_arc(), || {
         for (index, replacement) in changes {
-            let span = super::line_image_span(&source, index)?;
+            let mut span = super::line_image_span(&source, index)?;
+            if replacement.is_empty() {
+                // The gap after a removed image goes too: at the start of the line it would indent the rest.
+                let rest = &source[span.end..];
+                span.end += rest.len() - rest.trim_start().len();
+            }
             source.replace_range(span, &replacement);
         }
         Some(())
@@ -689,6 +710,34 @@ mod tests {
     }
 
     #[test]
+    fn removing_the_only_image_keeps_the_task_and_the_quote() {
+        let removed = |src: &str, step: Step| {
+            let mut doc = Document::open(src);
+            let line = ImageLine { block: 0, steps: vec![step], cell: None };
+            remove_image(&doc, ImagePlace { line, index: 0 }).expect("removal").apply(&mut doc);
+            doc
+        };
+        let task = removed("- [x] ![A](a.png)\n- [ ] Next\n", Step::List(0, 0));
+        assert_eq!(task.save(), "- [x] \n- [ ] Next\n");
+        let parent = removed("- [x] ![A](a.png)\n  - Sub\n", Step::List(0, 0));
+        assert_eq!(parent.save(), "- [x] \n  - Sub\n");
+        let quote = removed("> ![A](a.png)\n", Step::Quote(0));
+        assert!(matches!(&quote.blocks[0].block, Block::Quote(children) if children.len() == 1));
+    }
+
+    #[test]
+    fn removing_the_first_image_takes_the_gap_that_would_indent_the_rest() {
+        for gap in ["    ", "\n", "\n   "] {
+            let src = format!("<details open>\n<summary>S</summary>\n\n![A](a.png){gap}![B](b.png)\n\n</details>\n");
+            let mut doc = Document::open(&src);
+            let line = ImageLine { block: 0, steps: vec![Step::Details(1)], cell: None };
+            remove_image(&doc, ImagePlace { line: line.clone(), index: 0 }).expect("removal").apply(&mut doc);
+            let left = document_line(&doc, &line).expect("still a line of images");
+            assert_eq!(left.images.iter().map(|i| i.src.as_str()).collect::<Vec<_>>(), ["b.png"]);
+        }
+    }
+
+    #[test]
     fn editing_one_nested_image_keeps_the_other_tag_verbatim() {
         let other = r#"<img width="31%" alt="Keep" src="b.png"/>"#;
         let first = r#"<img src="a.png" alt="A" width="49%">"#;
@@ -699,7 +748,7 @@ mod tests {
             line.images[0].width = Some("55%".into());
             replace_document_line(doc, path.clone(), line, Some(0))
         });
-        check(&src, &src.replace(first, ""), |doc| {
+        check(&src, &src.replace(&format!("{first}  "), ""), |doc| {
             remove_image(doc, ImagePlace { line: path, index: 0 })
         });
     }
