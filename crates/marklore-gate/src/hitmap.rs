@@ -121,6 +121,23 @@ impl<T: HitItems> HitMap<T> {
     }
 }
 
+/// Runs `flush` before the next frame is drawn, and before any key pressed until
+/// then: pointer moves wait for the frame, input must not overtake them. Dropping
+/// what is returned ends the part for keys.
+pub(crate) fn before_frame_or_key<T: 'static>(
+    flush: fn(&mut T, &mut gpui::Context<T>),
+    window: &gpui::Window,
+    cx: &mut gpui::Context<T>,
+) -> gpui::Subscription {
+    let (frame, keys) = (cx.weak_entity(), cx.weak_entity());
+    window.on_next_frame(move |_, cx| {
+        let _ = frame.update(cx, flush);
+    });
+    cx.intercept_keystrokes(move |_, _, cx| {
+        let _ = keys.update(cx, flush);
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{HitMap, PaintRev};

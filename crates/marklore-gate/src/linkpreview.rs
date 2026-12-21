@@ -184,9 +184,11 @@ pub struct PreviewLoaded {
     pub user_scrolled: Cell<bool>,
     pub is_footnote_preview: bool,
     selection: Rc<RefCell<Option<interact::PreviewSelection>>>,
-    pending_drag: Cell<Option<Point<Pixels>>>,
-    /// A wheel moves the card under a drag: `follow_scroll` runs each frame.
-    following_scroll: Cell<bool>,
+    /// Where the pointer was last seen in this drag.
+    drag_pos: Cell<Point<Pixels>>,
+    /// Frames `card_render::follow_drag` still runs for: set anew by each move,
+    /// wheel turn and step of a glide, 0 once the button is up.
+    drag_frames: Cell<u8>,
     /// Where the list was, and its generation, when `painted_flats` was filled.
     flats_top: Cell<(ListOffset, u64)>,
     pub(crate) painted_flats: Rc<RefCell<Vec<(TextPath, Bounds<Pixels>, Rc<BlockLayout>)>>>,
@@ -1490,7 +1492,7 @@ impl NotePeek {
                 user_scrolled: Cell::new(false),
                 is_footnote_preview: true,
                 selection: Rc::new(RefCell::new(None)),
-                pending_drag: Cell::new(None), following_scroll: Cell::default(), flats_top: Cell::default(),
+                drag_pos: Cell::default(), drag_frames: Cell::default(), flats_top: Cell::default(),
                 painted_flats: Rc::new(RefCell::new(Vec::new())),
                 pending_link_click: Rc::new(RefCell::new(None)),
             };
@@ -1762,7 +1764,7 @@ impl NotePeek {
             user_scrolled: Cell::new(user_scrolled_initial),
             is_footnote_preview: false,
             selection: Rc::new(RefCell::new(None)),
-            pending_drag: Cell::new(None), following_scroll: Cell::default(), flats_top: Cell::default(),
+            drag_pos: Cell::default(), drag_frames: Cell::default(), flats_top: Cell::default(),
             painted_flats: Rc::new(RefCell::new(Vec::new())),
             pending_link_click: Rc::new(RefCell::new(None)),
         };
@@ -1906,7 +1908,7 @@ impl NotePeek {
             user_scrolled: Cell::new(prev_user_scrolled),
             is_footnote_preview: old.is_footnote_preview,
             selection: old.selection,
-            pending_drag: Cell::new(None), following_scroll: Cell::default(), flats_top: Cell::default(),
+            drag_pos: Cell::default(), drag_frames: Cell::default(), flats_top: Cell::default(),
             painted_flats: Rc::new(RefCell::new(Vec::new())),
             pending_link_click: Rc::new(RefCell::new(None)),
         };
@@ -2063,6 +2065,9 @@ impl NotePeek {
         let text = {
             let pk = peek.read(cx);
             let loaded = pk.loaded.as_ref()?;
+            if loaded.drag_frames.get() > 0 {
+                loaded.drag_selection_to(loaded.drag_pos.get());
+            }
             let sel = loaded.selection.borrow().clone()?;
             interact::extract_selected_text(&loaded.doc, &sel)
         };

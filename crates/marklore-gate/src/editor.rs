@@ -1613,6 +1613,7 @@ impl Editor {
         self.clear_pointer_competing_scroll();
         self.drag.gap_origin = None;
         self.drag.last_pos = press_pos;
+        self.drag.follows_page = false;
         self.drag.before_draw = None;
         self.dismiss_link_tooltip(true, cx);
         // The formula being edited: a single press leaves the popover as it is;
@@ -1759,6 +1760,7 @@ impl Editor {
         self.autoscroll = None;
         self.autoscroll_task = None;
         self.drag.last_pos = None;
+        self.drag.follows_page = false;
         self.drag.gap_origin = None;
         self.drag.before_draw = None;
         self.drag.pending_drag_sample = None;
@@ -1876,8 +1878,7 @@ impl Editor {
         let at_clamp = (up && after_top.item_ix == 0 && after_top.offset_in_item <= px(0.0))
             || (!up && (self.list.is_scrolled_to_end() == Some(true) || after_top.item_ix >= self.list.item_count()))
             || after_top == before_top;
-        let edge = if up { view.top() + px(2.0) } else { (view.bottom() - px(2.0)).max(view.top()) };
-        self.drag.pending_drag_sample = Some(gpui::point(pos.x, edge));
+        self.drag.pending_drag_sample = Some(pos);
         cx.notify();
         if at_clamp {
             self.autoscroll = None;
@@ -3967,6 +3968,7 @@ impl Editor {
         self.drag.pending_pin = None;
         if self.dragging {
             self.drag.pending_drag_sample = self.drag.last_pos;
+            self.drag.follows_page = true;
         }
         self.emit_event(EditorEvent::ManualScroll, cx);
     }
@@ -5230,6 +5232,7 @@ impl EntityInputHandler for Editor {
     }
 
     fn replace_text_in_range(&mut self, range_utf16: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_drag_move(cx);
         if self.editable && !(self.library_root.is_some() && !self.focus.is_focused(window)) {
             self.commit_pending_source(cx);
         }
@@ -5297,6 +5300,7 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.flush_drag_move(cx);
         if self.editable && !(self.library_root.is_some() && !self.focus.is_focused(window)) {
             self.commit_pending_source(cx);
         }

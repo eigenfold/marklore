@@ -500,13 +500,16 @@ pub struct SourceView {
     style: TextStyle,
     kinds: Vec<LineKind>,
     fence_after: Vec<FenceOpen>,
-    rev: u64,
+    pub(crate) rev: u64,
     shaped: RefCell<HashMap<usize, (u64, Rc<WrappedLine>)>>,
     /// Each line painted in the last frame (at `rev`): its text box and layout.
     pub(crate) painted: HitMap<HashMap<usize, (Bounds<Pixels>, Rc<WrappedLine>)>>,
     wrap_w: Rc<Cell<Pixels>>,
     dragging: bool,
-    pending_drag: Option<(u64, Point<Pixels>)>,
+    /// The last move, applied before the next frame or key.
+    pending_drag: Option<(u64, Point<Pixels>, gpui::Subscription)>,
+    /// Where the pointer was last seen in this drag.
+    drag_pos: Point<Pixels>,
     /// A wheel moves the page under a drag: `follow_scroll` runs each frame.
     following_scroll: bool,
     reveal: bool,
@@ -583,6 +586,7 @@ impl SourceView {
             wrap_w: Rc::new(Cell::new(px(0.0))),
             dragging: false,
             pending_drag: None,
+            drag_pos: Point::default(),
             following_scroll: false,
             reveal: false,
             reveal_center: false,
@@ -1322,6 +1326,7 @@ impl SourceView {
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_drag = None;
         self.dragging = false;
+        self.drag_pos = ev.position;
         window.focus(&self.focus, cx);
         let _ = self.editor.update(cx, |e, cx| {
             e.close_ctx_menu(false, window, cx);
@@ -1389,16 +1394,20 @@ impl SourceView {
             self.dragging = false;
             return;
         }
-        if self.pending_drag.replace((self.rev, ev.position)).is_none() {
-            let view = cx.weak_entity();
-            window.on_next_frame(move |_, cx| {
-                let _ = view.update(cx, |v, cx| v.flush_drag(cx));
-            });
+        if ev.position == self.drag_pos {
+            return;
+        }
+        self.drag_pos = ev.position;
+        let before_keys = self.pending_drag.take().map(|(_, _, keys)| keys)
+            .unwrap_or_else(|| crate::editor::hitmap::before_frame_or_key(Self::flush_drag, window, cx));
+        self.pending_drag = Some((self.rev, ev.position, before_keys));
+        if self.smooth.is_animating() && !self.following_scroll {
+            self.follow_scroll(None, window, cx);
         }
     }
 
     fn flush_drag(&mut self, cx: &mut Context<Self>) {
-        if let Some((rev, pos)) = self.pending_drag.take()
+        if let Some((rev, pos, _)) = self.pending_drag.take()
             && self.dragging && rev == self.rev
         {
             self.drag_to(pos, cx);
@@ -1406,7 +1415,11 @@ impl SourceView {
     }
 
     fn mouse_up(&mut self, ev: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.dragging && self.pending_drag.take().is_none_or(|(rev, _)| rev == self.rev) {
+        // A press may scroll its line clear of the edge: the text under a
+        // pointer that did not move is then another line, which is not selected.
+        let queued = self.pending_drag.take();
+        let moved = queued.is_some() || ev.position != self.drag_pos || self.following_scroll;
+        if self.dragging && moved && queued.is_none_or(|(rev, ..)| rev == self.rev) {
             self.drag_to(ev.position, cx);
         }
         self.dragging = false;
@@ -1425,7 +1438,7 @@ impl SourceView {
                 v.following_scroll = false;
                 if v.dragging {
                     let reveal = v.reveal;
-                    v.sync_painted();
+                    v.sync_painted(window.scale_factor());
                     v.drag_to(window.mouse_position(), cx);
                     v.reveal = reveal;
                     if seen != Some(top) || v.smooth.is_animating() {
@@ -1439,7 +1452,9 @@ impl SourceView {
     /// Moves the recorded lines to where the list has them now. A frame that
     /// only scrolled paints just the lines that came into view (the others stay
     /// on the list's layer), so what is recorded is kept from frame to frame.
-    fn sync_painted(&self) {
+    /// Run after the paint too: lines the layout moved out of view (a narrower
+    /// window) are dropped before anything is looked up.
+    fn sync_painted(&self, dpr: f32) {
         if self.painted.get(self.rev).is_none() {
             self.painted.begin(self.rev);
             return;
@@ -1447,7 +1462,7 @@ impl SourceView {
         let kept = self.list.retained_item_range();
         self.painted.record(self.rev, |lines| {
             lines.retain(|&ix, (b, _)| {
-                let span = self.list.item_span_snapped_untracked(ix, 0.0).filter(|_| kept.contains(&ix));
+                let span = self.list.item_span_snapped_untracked(ix, dpr).filter(|_| kept.contains(&ix));
                 if let Some((y, _)) = span {
                     b.origin.y = y + if ix == 0 { self.top_inset } else { px(0.0) };
                 }
@@ -1682,6 +1697,7 @@ impl SourceView {
 
     /// After the frame: the caret brought into view (or centered after layout).
     fn after_paint(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        self.sync_painted(window.scale_factor());
         if self.reveal {
             let at = self
                 .find_reveal
@@ -1910,7 +1926,7 @@ impl Render for SourceView {
         let _ = self.sync_toolbar_mirror(cx);
         self.ensure_kinds();
         self.pull_find(cx);
-        self.sync_painted();
+        self.sync_painted(window.scale_factor());
         let look = look(&self.style);
         let gutter_w = self.gutter_width(&look, window);
         let (gutter, gutter_rule) = crate::theme::chrome_surface(
@@ -2330,6 +2346,7 @@ impl EntityInputHandler for SourceView {
 
     fn replace_text_in_range(&mut self, r16: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         if self.read_only { return; }
+        self.flush_drag(cx);
         let r = r16.map(|r| self.abs(&r)).or_else(|| self.marked.clone()).unwrap_or_else(|| self.buf.sel());
         let r = clamp_range(&self.buf.text, r);
         if self.compose.is_some() {
@@ -2350,6 +2367,7 @@ impl EntityInputHandler for SourceView {
 
     fn replace_and_mark_text_in_range(&mut self, r16: Option<Range<usize>>, text: &str, new_sel: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
         if self.read_only { return; }
+        self.flush_drag(cx);
         let text = text.replace(['\r', '\n'], " ");
         if text.is_empty() {
             self.cancel_composition(cx);

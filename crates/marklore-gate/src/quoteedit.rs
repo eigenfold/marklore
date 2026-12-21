@@ -135,6 +135,10 @@ pub(crate) struct DragState {
     pub(crate) code_clips: CodeClips,
     pub(crate) head_writes: u64,
     pub(crate) last_pos: Option<gpui::Point<Pixels>>,
+    /// The pointer moved, or the wheel turned, since the press: only then does
+    /// a page that moves under the pointer take the selection's end along (a
+    /// click while the page still glides selects nothing).
+    pub(crate) follows_page: bool,
     pub(crate) before_draw: Option<DragMove>,
     pub(crate) gap_origin: Option<(PointerTarget, gpui::Point<Pixels>)>,
     pub(crate) hit_epoch: Option<HitEpoch>,
@@ -151,6 +155,8 @@ pub(crate) struct DragMove {
     rev: u64,
     pos: gpui::Point<Pixels>,
     crossed_cell: bool,
+    /// A key pressed before the frame finds the selection as the pointer left it.
+    before_keys: gpui::Subscription,
 }
 
 impl DragState {
@@ -1306,7 +1312,8 @@ impl Editor {
     }
 
     pub(crate) fn note_drag_position(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        self.drag_state_mut().last_pos = Some(ev.position);
+        let last = self.drag_state_mut().last_pos.replace(ev.position);
+        self.drag_state_mut().follows_page |= last != Some(ev.position);
         if let Some(p) = self.pressed.as_mut()
             && let Some(down) = p.press_pos
         {
@@ -1466,13 +1473,9 @@ impl Editor {
                 crossed_cell = p.block == table.block && p.steps == table.steps && p.cell != Some((r, c));
             }
         }
-        let sample = DragMove { rev: self.doc_rev, pos, crossed_cell };
-        if self.drag_state_mut().before_draw.replace(sample).is_none() {
-            let ed = cx.weak_entity();
-            window.on_next_frame(move |_, cx| {
-                let _ = ed.update(cx, |e, cx| e.flush_drag_move(cx));
-            });
-        }
+        let before_keys = self.drag_state_mut().before_draw.take().map(|m| m.before_keys)
+            .unwrap_or_else(|| crate::editor::hitmap::before_frame_or_key(Self::flush_drag_move, window, cx));
+        self.drag_state_mut().before_draw = Some(DragMove { rev: self.doc_rev, pos, crossed_cell, before_keys });
     }
 
     pub(crate) fn flush_drag_move(&mut self, cx: &mut Context<Self>) {
@@ -1487,6 +1490,7 @@ impl Editor {
     /// same frame, and again after the draw for rows that were not drawn yet.
     pub(crate) fn drag_after_scroll(&mut self, cx: &mut Context<Self>) {
         if self.autoscroll.is_none()
+            && self.drag_state().follows_page
             && let Some(pos) = self.drag_state().last_pos
         {
             self.drag_state_mut().pending_drag_sample = Some(pos);
@@ -1509,9 +1513,15 @@ impl Editor {
         self.release(window, cx);
     }
 
-    fn apply_pointer_drag_at(&mut self, pos: gpui::Point<Pixels>, crossed_cell: bool, cx: &mut Context<Self>) {
+    fn apply_pointer_drag_at(&mut self, mut pos: gpui::Point<Pixels>, crossed_cell: bool, cx: &mut Context<Self>) {
         if !self.dragging {
             return;
+        }
+        // Past the top or bottom of the view a drag ends at that edge: text not
+        // on screen is not selected.
+        let view = self.effective_drag_viewport();
+        if view.size.height > px(0.0) && !(view.top()..view.bottom()).contains(&pos.y) {
+            pos.y = if pos.y < view.top() { view.top() + px(2.0) } else { (view.bottom() - px(2.0)).max(view.top()) };
         }
         self.sync_cached_hit_positions();
         self.promote_gap_drag_if_needed(pos, cx);
@@ -2724,6 +2734,11 @@ impl Editor {
         let d = self.drag_state_mut();
         d.fresh_blocks.borrow_mut().clear();
         if d.hit_epoch != Some(epoch) {
+            // The same text laid out anew (a resize, a zoom) under a held drag:
+            // its end is looked up again once this frame is painted.
+            if d.follows_page && d.hit_epoch.is_some_and(|was| was.doc_rev == epoch.doc_rev) {
+                d.pending_drag_sample = d.last_pos;
+            }
             d.hit_epoch = Some(epoch);
             self.clear_all_hit_geometry();
             self.painted_doc_rev = u64::MAX;
@@ -2955,6 +2970,7 @@ impl Editor {
         self.painted_doc_rev = u64::MAX;
         let d = self.drag_state_mut();
         d.last_pos = None;
+        d.follows_page = false;
         d.before_draw = None;
         d.gap_origin = None;
         d.pending_drag_sample = None;

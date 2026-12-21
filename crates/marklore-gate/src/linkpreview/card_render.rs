@@ -48,25 +48,38 @@ impl PeekCtxMenu {
     }
 }
 
-/// Keeps the selection's end at the pointer while the card glides under a drag:
-/// runs after each step of the glide, before that frame is drawn, and once more
-/// after the last one, for rows drawn only then. The notify has every row
-/// painted again, which records where each one is.
-fn follow_scroll(peek: WeakEntity<NotePeek>, seen: Option<gpui::ListOffset>, window: &Window) {
+/// Frames a drag is followed after the last move of the pointer or the card:
+/// one for rows drawn only then, the others so that a wheel turned as a glide
+/// ends is not missed.
+const DRAG_FRAMES: u8 = 3;
+
+/// Puts the selection's end at the pointer before each of the next frames.
+fn start_drag_follow(peek: WeakEntity<NotePeek>, loaded: &super::PreviewLoaded, window: &Window) {
+    if loaded.drag_frames.replace(DRAG_FRAMES) == 0 {
+        follow_drag(peek, loaded.list_top().0, window);
+    }
+}
+
+/// Runs before a frame is drawn, after the step of a glide that is under way.
+/// The notify has every row painted again, which records where each one is.
+fn follow_drag(peek: WeakEntity<NotePeek>, seen: gpui::ListOffset, window: &Window) {
     window.on_next_frame(move |window, cx| {
         let Some(ent) = peek.upgrade() else { return };
         let pk = ent.read(cx);
         let Some(loaded) = &pk.loaded else { return };
+        let left = loaded.drag_frames.get();
+        if left == 0 {
+            return;
+        }
         let (top, _) = loaded.list_top();
-        let dragging = loaded.selection.borrow().as_ref().is_some_and(|s| s.dragging);
-        let moving = dragging && seen != Some(top);
-        loaded.following_scroll.set(moving);
-        if loaded.drag_selection_to(window.mouse_position()) || moving {
+        let glides = seen != top;
+        loaded.drag_frames.set(if glides { DRAG_FRAMES } else { left - 1 });
+        if left > 1 || glides {
+            follow_drag(peek, top, window);
+        }
+        if loaded.drag_selection_to(window.mouse_position()) || glides {
             let id = pk.card_view_id();
             cx.notify(id);
-        }
-        if moving {
-            follow_scroll(peek, Some(top), window);
         }
     });
 }
@@ -172,8 +185,8 @@ impl NotePeek {
                     loaded.user_scrolled.set(true);
                     loaded.align_pending.set(false);
                     let dragging = loaded.selection.borrow().as_ref().is_some_and(|s| s.dragging);
-                    if dragging && !loaded.following_scroll.replace(true) {
-                        follow_scroll(peek_scroll.clone(), None, window);
+                    if dragging {
+                        start_drag_follow(peek_scroll.clone(), loaded, window);
                     }
                 }
             });
@@ -752,7 +765,8 @@ impl NotePeek {
                             let notify_id = if let Some(loaded) = &pk.loaded {
                                 loaded.user_scrolled.set(true);
                                 loaded.align_pending.set(false);
-                                loaded.pending_drag.set(None);
+                                loaded.drag_frames.set(0);
+                                loaded.drag_pos.set(ev.position);
                                 let flats = loaded.painted_flats.borrow();
                                 let hit = interact::hit_painted_flat(&flats, ev.position);
                                 drop(flats);
@@ -814,37 +828,22 @@ impl NotePeek {
                         if ev.pressed_button != Some(MouseButton::Left) {
                             return;
                         }
-                        {
-                            let pk = ent.read(cx);
-                            let Some(loaded) = &pk.loaded else { return };
-                            let dragging = loaded.selection.borrow().as_ref().is_some_and(|s| s.dragging);
-                            if !dragging {
-                                return;
-                            }
-                            let moved = loaded.pending_link_click.borrow().as_ref().is_some_and(|(_, p)| {
-                                let dx = f32::from(ev.position.x - p.x);
-                                let dy = f32::from(ev.position.y - p.y);
-                                dx.hypot(dy) > motion::LINK_PREVIEW_REST_SLOP_PX
-                            });
-                            if moved {
-                                *loaded.pending_link_click.borrow_mut() = None;
-                            }
-                            if loaded.pending_drag.replace(Some(ev.position)).is_some() {
-                                return;
-                            }
+                        let pk = ent.read(cx);
+                        let Some(loaded) = &pk.loaded else { return };
+                        let dragging = loaded.selection.borrow().as_ref().is_some_and(|s| s.dragging);
+                        if !dragging {
+                            return;
                         }
-                        let peek = ent.downgrade();
-                        window.on_next_frame(move |_, cx| {
-                            let Some(ent) = peek.upgrade() else { return };
-                            let pk = ent.read(cx);
-                            if let Some(loaded) = &pk.loaded
-                                && let Some(pos) = loaded.pending_drag.take()
-                                && loaded.drag_selection_to(pos)
-                            {
-                                let id = pk.card_view_id();
-                                cx.notify(id);
-                            }
+                        let moved = loaded.pending_link_click.borrow().as_ref().is_some_and(|(_, p)| {
+                            let dx = f32::from(ev.position.x - p.x);
+                            let dy = f32::from(ev.position.y - p.y);
+                            dx.hypot(dy) > motion::LINK_PREVIEW_REST_SLOP_PX
                         });
+                        if moved {
+                            *loaded.pending_link_click.borrow_mut() = None;
+                        }
+                        loaded.drag_pos.set(ev.position);
+                        start_drag_follow(ent.downgrade(), loaded, window);
                     }))
                     .on_mouse_up(MouseButton::Left, {
                         let peek_up = peek_weak.clone();
@@ -853,8 +852,9 @@ impl NotePeek {
                             let (click, card_id) = {
                                 let pk = ent.read(cx);
                                 let Some(loaded) = &pk.loaded else { return };
-                                loaded.pending_drag.set(None);
-                                loaded.drag_selection_to(ev.position);
+                                if loaded.drag_frames.replace(0) > 0 || ev.position != loaded.drag_pos.get() {
+                                    loaded.drag_selection_to(ev.position);
+                                }
                                 if let Some(s) = loaded.selection.borrow_mut().as_mut() {
                                     s.dragging = false;
                                 }
@@ -873,6 +873,15 @@ impl NotePeek {
                             }
                         }
                     })
+                    // Let go outside the card: the drag ends where it was.
+                    .on_mouse_up_out(MouseButton::Left, peek_entity_listener(&peek_weak, |ent, _: &gpui::MouseUpEvent, _, cx| {
+                        let Some(loaded) = &ent.read(cx).loaded else { return };
+                        loaded.drag_frames.set(0);
+                        loaded.pending_link_click.borrow_mut().take();
+                        if let Some(s) = loaded.selection.borrow_mut().as_mut() {
+                            s.dragging = false;
+                        }
+                    }))
                     .child(
                         div()
                             .absolute()
@@ -1541,23 +1550,71 @@ mod tests {
         frame(vcx);
         let (before, row) = end(vcx);
         assert!(near(row, held.y), "the drag starts at the pointer");
-        send(PlatformInput::Scroll(ScrollEvent {
-            position: held, delta: ScrollDelta::Lines(point(0.0, -30.0)),
+        let wheel = |lines: f32| PlatformInput::Scroll(ScrollEvent {
+            position: held, delta: ScrollDelta::Lines(point(0.0, lines)),
             modifiers: gpui::Modifiers::default(), touch_phase: TouchPhase::Moved, source: Default::default(),
+        });
+        let glide = |vcx: &mut gpui::VisualTestContext| {
+            let (mut frames, mut was) = (0, top(vcx));
+            loop {
+                frame(vcx);
+                let (_, row) = end(vcx);
+                assert!(near(row, held.y), "frame {frames}: {row:?} is not at {held:?}");
+                let now = top(vcx);
+                if frames > 0 && now == was { break; }
+                was = now;
+                frames += 1;
+                assert!(frames < 200, "the glide ends");
+            }
+            assert!(frames > 3, "the card glides");
+        };
+        send(wheel(-30.0), vcx);
+        glide(vcx);
+        let first = end(vcx).0.block;
+        assert!(first > before.block + 5, "the end moved with the text");
+        // Turned again in the very frame in which the first glide came to rest.
+        send(wheel(-6.0), vcx);
+        glide(vcx);
+        let second = end(vcx).0.block;
+        assert!(second > first, "the end moved again");
+
+        // A drag begun while the card still glides follows it too.
+        let press = |at: Point<Pixels>| PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left, position: at, modifiers: gpui::Modifiers::default(),
+            click_count: 1, first_mouse: false,
+        });
+        let release = |at: Point<Pixels>| PlatformInput::MouseUp(gpui::MouseUpEvent {
+            button: MouseButton::Left, position: at, modifiers: gpui::Modifiers::default(), click_count: 1,
+        });
+        send(release(held), vcx);
+        send(wheel(-15.0), vcx);
+        frame(vcx);
+        frame(vcx);
+        send(press(down), vcx);
+        send(PlatformInput::MouseMove(MouseMoveEvent {
+            position: held, pressed_button: Some(MouseButton::Left), modifiers: gpui::Modifiers::default(),
         }), vcx);
-        let (mut frames, mut was) = (0, top(vcx));
-        loop {
-            frame(vcx);
-            let (_, row) = end(vcx);
-            assert!(near(row, held.y), "frame {frames}: {row:?} is not at {held:?}");
-            let now = top(vcx);
-            if frames > 0 && now == was { break; }
-            was = now;
-            frames += 1;
-            assert!(frames < 200, "the glide ends");
-        }
-        assert!(frames > 3, "the card glides");
-        assert!(end(vcx).0.block > before.block + 5, "the end moved with the text");
+        glide(vcx);
+
+        // Let go outside the card in the middle of a glide: the end stays.
+        send(wheel(-15.0), vcx);
+        frame(vcx);
+        frame(vcx);
+        let head = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let loaded = peek.read(cx).loaded.as_ref().expect("the footnote");
+                loaded.selection.borrow().as_ref().map(|s| (s.dragging, s.head.path.clone(), s.head.at))
+            })
+        };
+        send(release(point(px(990.0), px(690.0))), vcx);
+        let left = head(vcx).expect("a selection");
+        assert!(!left.0, "the drag is over");
+        let was = top(vcx);
+        for _ in 0..5 { frame(vcx); }
+        assert_ne!(top(vcx), was, "the card glides on");
+        send(wheel(10.0), vcx);
+        for _ in 0..5 { frame(vcx); }
+        assert_eq!(head(vcx), Some(left));
     }
 
     #[cfg(feature = "shot")]
