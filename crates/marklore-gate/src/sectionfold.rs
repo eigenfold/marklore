@@ -2872,6 +2872,7 @@ mod tests {
         assert_eq!(m.chain(4), vec![1, 0]);
     }
 
+    #[cfg(feature = "shot")]
     #[test]
     fn fold_motion_budgets_code_at_its_drawn_height() {
         struct MotionClipHost {

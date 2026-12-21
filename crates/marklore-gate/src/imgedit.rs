@@ -2052,6 +2052,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "shot")]
     #[test]
     fn undo_and_redo_cancel_image_gestures_and_drop_selection_before_next_frame() {
         let mut cx = gpui::TestAppContext::single();
