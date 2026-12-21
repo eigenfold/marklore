@@ -580,6 +580,8 @@ pub(crate) struct IndexViewState {
     pub(crate) sub_tasks: HashMap<PathBuf, Task<()>>,
     pub(crate) too_large_sig: Option<(String, usize)>,
     pub(crate) fold_clips: HashMap<crate::motion::FoldKey, Vec<IndexSlot>>,
+    /// Rows of motions cut short, until the rebuilt list holds them again.
+    pub(crate) finished_clips: HashMap<crate::motion::FoldKey, Vec<IndexSlot>>,
     /// Groups (or the unlisted tray) whose unfold motion starts once their
     /// rows are built: one for a click, a level for the outline's unfold.
     pub(crate) pending_expand_folds: Vec<String>,
@@ -659,6 +661,7 @@ impl IndexViewState {
             sub_tasks: HashMap::new(),
             too_large_sig: None,
             fold_clips: HashMap::new(),
+            finished_clips: HashMap::new(),
             pending_expand_folds: Vec::new(),
             section_fold_anchor: None,
             group_fold_anchor: None,
@@ -1030,7 +1033,7 @@ pub(crate) fn clear_fold_motions(ed: &mut Editor) {
         ix.section_fold_anchor = None;
         ix.group_fold_anchor = None;
         if !ix.fold_clips.is_empty() || !ix.pending_expand_folds.is_empty() {
-            ix.fold_clips.clear();
+            ix.finished_clips = std::mem::take(&mut ix.fold_clips);
             ix.pending_expand_folds.clear();
             ix.mark_dirty();
         }
@@ -1493,6 +1496,7 @@ impl Editor {
 
     pub(crate) fn collect_section_clip_slots_for(
         &self,
+        key: &str,
         head: usize,
         end: usize,
     ) -> (Vec<IndexSlot>, Option<f32>) {
@@ -1520,6 +1524,11 @@ impl Editor {
                     all_measured = false;
                 }
             }
+        }
+        if slots_out.is_empty()
+            && let Some(rows) = ix.finished_clips.get(&crate::motion::FoldKey::Section(key.to_string()))
+        {
+            return (rows.clone(), None);
         }
         let open_h = (all_measured && !slots_out.is_empty() && sum_h > 0.5).then_some(sum_h);
         (slots_out, open_h)

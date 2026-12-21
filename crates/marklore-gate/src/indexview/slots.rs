@@ -1908,6 +1908,7 @@ fn sync_slot_fold_clips(
     let Some(ix) = &mut this_ed.index_view else {
         return Vec::new();
     };
+    ix.finished_clips.clear();
     ix.fold_clips
         .retain(|k, _| crate::motion::fold_state(owner, k).is_some());
     let pending = std::mem::take(&mut ix.pending_expand_folds);

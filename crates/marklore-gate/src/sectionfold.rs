@@ -779,7 +779,7 @@ impl Editor {
         let (clip_slots, open_h) = if target_expanded {
             (Vec::new(), None)
         } else if in_index {
-            let (slots, h) = self.collect_section_clip_slots_for(sec.head, sec.end);
+            let (slots, h) = self.collect_section_clip_slots_for(&sec.key, sec.head, sec.end);
             (slots, h.map(|v| v.min(viewport_h)))
         } else {
             (Vec::new(), self.section_open_height_hint(map, s, &before, viewport_h))
@@ -895,7 +895,7 @@ impl Editor {
                 let (clip_slots, open_h) = if target_expanded {
                     (Vec::new(), None)
                 } else if in_index {
-                    let (slots, h) = self.collect_section_clip_slots_for(sec.head, sec.end);
+                    let (slots, h) = self.collect_section_clip_slots_for(&sec.key, sec.head, sec.end);
                     (slots, h.map(|v| v.min(viewport_h)))
                 } else {
                     (Vec::new(), self.section_open_height_hint(&map, s, &before, viewport_h))
@@ -2209,14 +2209,17 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                     .child(block_el)
                     .children(nested_summary)
                     .into_any_element();
-                let block_h = place.space_above
-                    + crate::sections::block_height_hint(
-                        &entry.block,
-                        size,
-                        ed.style.line_height,
-                        f32::from(block_w),
-                    );
-                Some((el, block_h))
+                let mut body_h = crate::sections::block_height_hint(
+                    &entry.block,
+                    size,
+                    ed.style.line_height,
+                    f32::from(block_w),
+                );
+                if self.frame.need_measure && matches!(entry.block, Block::Raw { kind: marklore_core::RawKind::Code, .. }) {
+                    // Long code may stand collapsed: counting all its lines would leave out the blocks after it.
+                    body_h = body_h.min(size * crate::rawdraw::codetoolbar::FOLD_COLLAPSED_EM);
+                }
+                Some((el, place.space_above + body_h))
             };
             if ed.is_index_view()
                 && let Some(clip_slots) = ed.index_view.as_ref().and_then(|ix| ix.fold_clips.get(&fold_key))

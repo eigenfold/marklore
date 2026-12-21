@@ -45,7 +45,7 @@ const MENU_MAX_HEIGHT: f32 = 240.0;
 const FIELD_WIDTH: f32 = 132.0;
 const FOLD_MAX_LINES: usize = 30;
 const FOLD_MAX_CHARS: usize = 4000;
-const FOLD_COLLAPSED_EM: f32 = 18.0;
+pub(crate) const FOLD_COLLAPSED_EM: f32 = 18.0;
 const FOLD_FADE_EM: f32 = 7.0;
 
 pub(crate) fn code_line_count(source: &str) -> usize {
