@@ -1850,10 +1850,6 @@ pub(crate) fn begin_list(
     } else {
         Mode::Repaint
     };
-    trace::note_layer(match mode {
-        Mode::Extend => trace::ListLayerUse::Extended,
-        Mode::Repaint => trace::ListLayerUse::Repainted,
-    });
     let frame = RowsFrame {
         mode,
         list: Some(version.id()),
@@ -2333,6 +2329,7 @@ pub(crate) fn end_list(
             .collect(),
         Mode::Repaint => BTreeSet::new(),
     };
+    let renewed = frame.mode == Mode::Extend && due_for_repaint;
     if frame.mode == Mode::Extend {
         if due_for_repaint {
             // Painted afresh for having added too many rows while it only
@@ -2357,6 +2354,11 @@ pub(crate) fn end_list(
         // Painted afresh, but for the rows leaving the viewport.
         Mode::Repaint => (BTreeSet::new(), frame.leaving.clone()),
     };
+    trace::note_layer(match frame.mode {
+        Mode::Extend => trace::ListLayerUse::Extended,
+        Mode::Repaint if renewed => trace::ListLayerUse::Renewed,
+        Mode::Repaint => trace::ListLayerUse::Repainted,
+    });
     let plan = plan(&unrendered, needed.clone());
     let slot = |(top, height): (Pixels, Pixels)| Bounds {
         origin: point(anchor_origin.x, top),
@@ -2373,6 +2375,7 @@ pub(crate) fn end_list(
         Mode::Repaint => needed.clone(),
     };
     frame.carried = held.range(frame.retain.clone()).copied().collect();
+    trace::note_kept(frame.carried.len());
     frame.needed = needed;
     let mut painted_region = viewport;
     if let (Some(first), Some(last)) = (tops.values().next(), tops.values().last()) {
@@ -2601,6 +2604,11 @@ pub(crate) fn end_paint_list(window: &mut Window, cx: &mut App, state: &crate::L
         }
     }
     end_paint_rows(window, cx, Some(&id));
+    if trace::is_enabled() {
+        let layer = window.fast_layers.layers.get(&id);
+        let layer = layer.filter(|layer| layer.record.is_some());
+        trace::note_held(layer.map(|layer| layer.rows.held().collect()));
+    }
 }
 
 /// Starts painting the rows of the list `id` as its prepaint decided, and

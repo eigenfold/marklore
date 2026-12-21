@@ -2119,8 +2119,7 @@ impl Element for List {
             }
         });
 
-        let traced = self.state.0.borrow().version.id();
-        crate::fast::layers::trace::begin_list_paint(traced);
+        crate::fast::layers::trace::begin_list_paint(&self.state);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             crate::fast::layers::lists::begin_paint_list(window, cx, &self.state);
             for item in &mut prepaint.layout.item_layouts {
@@ -2137,7 +2136,7 @@ impl Element for List {
             }
             crate::fast::layers::lists::end_paint_list(window, cx, &self.state);
         });
-        crate::fast::layers::trace::end_list_paint(traced);
+        crate::fast::layers::trace::end_list_paint(&self.state);
     }
 }
 
