@@ -1,0 +1,4 @@
+# Inherent impls of Editor and Shell count by file, also written as a path;
+# trait impls, a longer type name and a second block in the same file do not.
+impl-files:Editor 1
+impl-files:Shell 2
