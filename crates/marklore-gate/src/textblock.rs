@@ -2438,17 +2438,7 @@ fn build(
         let (img_ctx, img_rev, vh_px) = if has_img {
             let mut ctx = ed.image_context(path.block);
             if ctx.hits.is_some() && path.cell.is_none() {
-                let inside = match path.steps.as_slice() {
-                    [] => Some(None),
-                    [marklore_core::edit::Step::Column(col, b)] => Some(Some((*col, *b))),
-                    _ => None,
-                };
-                if let Some(inside) = inside {
-                    ctx.layout = Some(marklore_core::imglayout::ImagePlace {
-                        line: marklore_core::imglayout::ImageLine { block: path.block, inside },
-                        index: 0,
-                    });
-                }
+                ctx.layout = Some(marklore_core::imglayout::ImagePlace { line: path.clone(), index: 0 });
             }
             let rev = ctx.store.read(cx).rev();
             let vh = ctx.viewport_h.round().max(0.0) as u32;
@@ -2502,7 +2492,7 @@ fn build(
         note: ctx.note_path.clone(),
         library: ctx.library_root.clone(),
         row: ctx.block_ix,
-        preview: ctx.hits.as_ref().and_then(|hits| hits.row_preview(ctx.layout?.line))
+        preview: ctx.hits.as_ref().and_then(|hits| hits.row_preview(&ctx.layout.as_ref()?.line))
             .map(|(left, pair)| (left, pair.map(f32::to_bits))),
     });
     // Bold runs take their weight from the settings (`font_for`), not `style`.

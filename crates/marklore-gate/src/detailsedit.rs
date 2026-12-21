@@ -471,6 +471,9 @@ impl Editor {
         if !self.doc.set_folded(fold_path, next_folded) {
             return;
         }
+        if next_folded {
+            self.clear_folded_image(cx);
+        }
         if next_folded
             && fold_hides_focus(
                 &self.doc,

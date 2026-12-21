@@ -57,13 +57,13 @@ const DIVIDER_LINE: f32 = 2.0;
 const DIVIDER_TOP_TOLERANCE: f32 = 1.0;
 const DROP_LINE: f32 = 3.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum DropTarget {
     Side(SideTarget, bool),
     Gap(usize),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct DropMarker {
     target: DropTarget,
     line: Bounds<Pixels>,
@@ -82,7 +82,7 @@ struct MoveImage {
 pub struct ImageHits {
     images: Rc<RefCell<Vec<ShownImage>>>,
     columns: Rc<RefCell<Vec<ShownColumns>>>,
-    preview: Rc<Cell<Option<(Divider, [f32; 2])>>>,
+    preview: Rc<RefCell<Option<(Divider, [f32; 2])>>>,
 }
 
 impl ImageHits {
@@ -96,7 +96,7 @@ impl ImageHits {
     ) {
         self.images.borrow_mut().push(ShownImage {
             block: place.line.block,
-            inside: place.line.inside,
+            steps: place.line.steps,
             index: place.index,
             bounds,
             caption_bounds,
@@ -111,14 +111,16 @@ impl ImageHits {
         self.columns.borrow_mut().push(ShownColumns { block, boxes, rel_ys: Vec::new(), side_by_side });
     }
 
-    pub fn row_preview(&self, line: ImageLine) -> Option<(usize, [f32; 2])> {
-        let (divider, shares) = self.preview.get()?;
-        (divider.layout == DividerLayout::Row(line)).then_some((divider.left, shares))
+    pub fn row_preview(&self, line: &ImageLine) -> Option<(usize, [f32; 2])> {
+        let preview = self.preview.borrow();
+        let (divider, shares) = preview.as_ref()?;
+        matches!(&divider.layout, DividerLayout::Row(row) if row == line).then_some((divider.left, *shares))
     }
 
     pub fn column_preview(&self, block: usize) -> Option<(usize, [f32; 2])> {
-        let (divider, shares) = self.preview.get()?;
-        (divider.layout == DividerLayout::Columns(block)).then_some((divider.left, shares))
+        let preview = self.preview.borrow();
+        let (divider, shares) = preview.as_ref()?;
+        (divider.layout == DividerLayout::Columns(block)).then_some((divider.left, *shares))
     }
 
     pub(crate) fn has_pending(&self) -> bool {
@@ -133,28 +135,28 @@ struct ShownColumns {
     side_by_side: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum DividerLayout {
     Row(ImageLine),
     Columns(usize),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Divider {
     layout: DividerLayout,
     left: usize,
 }
 
 impl Divider {
-    fn block(self) -> usize {
-        match self.layout {
+    fn block(&self) -> usize {
+        match &self.layout {
             DividerLayout::Row(line) => line.block,
-            DividerLayout::Columns(block) => block,
+            DividerLayout::Columns(block) => *block,
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ShownDivider {
     divider: Divider,
     bounds: Bounds<Pixels>,
@@ -170,10 +172,10 @@ struct DividerDrag {
 
 /// An image of a line of images as drawn: image `index` of top-level block
 /// `block`, and the width of the text column.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ShownImage {
     pub block: usize,
-    pub inside: Option<(usize, usize)>,
+    pub steps: Vec<marklore_core::edit::Step>,
     pub index: usize,
     pub bounds: Bounds<Pixels>,
     pub caption_bounds: Option<Bounds<Pixels>>,
@@ -184,8 +186,8 @@ pub struct ShownImage {
 }
 
 impl ShownImage {
-    pub fn place(self) -> ImagePlace {
-        ImagePlace { line: ImageLine { block: self.block, inside: self.inside }, index: self.index }
+    pub fn place(&self) -> ImagePlace {
+        ImagePlace { line: ImageLine { block: self.block, steps: self.steps.clone(), cell: None }, index: self.index }
     }
 }
 
@@ -323,11 +325,6 @@ impl Editor {
                 if path.cell.is_some() {
                     continue;
                 }
-                let inside = match path.steps.as_slice() {
-                    [] => None,
-                    [marklore_core::edit::Step::Column(col, b)] => Some((*col, *b)),
-                    _ => continue,
-                };
                 if !matches!(self.doc.node(path), Some(Block::Paragraph(_))) && !self.doc.is_html_image_line(path) {
                     continue;
                 }
@@ -335,10 +332,9 @@ impl Editor {
                 if figures.is_empty() {
                     continue;
                 }
-                let line = ImageLine { block: path.block, inside };
-                let Some(layout) = imglayout::document_line(&self.doc, line) else { continue };
+                let Some(layout) = imglayout::document_line(&self.doc, path) else { continue };
                 let matches_prev = same_epoch && {
-                    let mut prev_iter = prev_shown.iter().filter(|p| p.place().line == line);
+                    let mut prev_iter = prev_shown.iter().filter(|p| p.block == path.block && p.steps == path.steps);
                     let mut count = 0usize;
                     let ok = figures.iter().all(|(r, c)| {
                         count += 1;
@@ -351,16 +347,16 @@ impl Editor {
                 if matches_prev {
                     continue;
                 }
-                replaced_lines.insert(line);
+                replaced_lines.insert(path.clone());
                 let row = layout.images.len() > 1 && layout.images.iter().all(|i| i.width.is_some());
                 for (index, (bounds, caption_bounds)) in figures.into_iter().enumerate() {
                     let rel_y = rel_y_for(path.block, bounds);
                     let caption_rel_y = caption_bounds.map_or(px(0.0), |cb| rel_y_for(path.block, cb));
-                    fresh.push(ShownImage { block: path.block, inside, index, bounds, caption_bounds, rel_y, caption_rel_y, room: lay.width, row });
+                    fresh.push(ShownImage { block: path.block, steps: path.steps.clone(), index, bounds, caption_bounds, rel_y, caption_rel_y, room: lay.width, row });
                 }
             }
             let mut shown = merge_preserved_shown(prev_shown, fresh, &replaced_lines, &self.doc);
-            shown.sort_unstable_by_key(|s| (s.block, s.inside, s.index));
+            shown.sort_unstable_by(|a, b| (a.block, &a.steps, a.index).cmp(&(b.block, &b.steps, b.index)));
 
             let mut col_blocks = HashSet::new();
             for c in &mut hits_columns {
@@ -384,12 +380,12 @@ impl Editor {
             self.img_edit.dividers.clear();
             self.img_edit.hovered_divider = None;
             self.img_edit.divider_drag = None;
-            self.img_edit.hits.preview.set(None);
+            self.img_edit.hits.preview.take();
             self.set_img_drag_fast(false);
         }
         let keep = self.image_editing()
-            && self.img_edit.selected.is_some_and(|at| {
-                imglayout::document_line(&self.doc, at.line).is_some_and(|l| at.index < l.images.len())
+            && self.img_edit.selected.as_ref().is_some_and(|at| {
+                imglayout::document_line(&self.doc, &at.line).is_some_and(|l| at.index < l.images.len())
             });
         if !keep {
             self.img_edit.selected = None;
@@ -399,12 +395,19 @@ impl Editor {
         }
     }
 
+    pub(crate) fn clear_folded_image(&mut self, cx: &mut Context<Self>) {
+        if self.img_edit.selected.as_ref().is_some_and(|at| self.doc.is_folded_away(&at.line)) {
+            self.cancel_image_gesture(cx);
+            self.img_edit.selected = None;
+        }
+    }
+
     fn image_dividers(&self, shown: &[ShownImage]) -> Vec<ShownDivider> {
         let mut dividers = Vec::new();
         for pair in shown.windows(2) {
             let [a, b] = [
-                live_shown_untracked(pair[0], &self.list, self.style.dpr),
-                live_shown_untracked(pair[1], &self.list, self.style.dpr),
+                live_shown_untracked(pair[0].clone(), &self.list, self.style.dpr),
+                live_shown_untracked(pair[1].clone(), &self.list, self.style.dpr),
             ];
             let line = a.place().line;
             if !a.row || !b.row || line != b.place().line || a.index + 1 != b.index {
@@ -471,12 +474,12 @@ impl Editor {
 
     /// The selected image resolved to current scroll position.
     pub(crate) fn selected_image(&self) -> Option<ShownImage> {
-        let at = self.img_edit.selected?;
+        let at = self.img_edit.selected.as_ref()?;
         self.img_edit
             .shown
             .iter()
-            .copied()
-            .find(|s| s.place() == at)
+            .find(|s| &s.place() == at)
+            .cloned()
             .map(|s| live_shown(s, &self.list, self.style.dpr))
     }
 
@@ -485,7 +488,7 @@ impl Editor {
         self.img_edit
             .shown
             .iter()
-            .copied()
+            .cloned()
             .map(|s| live_shown(s, &self.list, self.style.dpr))
             .collect()
     }
@@ -535,11 +538,11 @@ impl Editor {
             .img_edit
             .box_inputs
             .as_ref()
-            .is_some_and(|bx| bx.loaded == Some((at, self.doc_rev)));
+            .is_some_and(|bx| bx.loaded.as_ref().is_some_and(|(p, rev)| p == &at && *rev == self.doc_rev));
         if already {
             return;
         }
-        let (src, alt, title) = imglayout::document_image_raw_attrs(&self.doc, at).unwrap_or_default();
+        let (src, alt, title) = imglayout::document_image_raw_attrs(&self.doc, &at).unwrap_or_default();
         src_ent.update(cx, |inp, cx| inp.set_text(&src, cx));
         alt_ent.update(cx, |inp, cx| inp.set_text(&alt, cx));
         title_ent.update(cx, |inp, cx| inp.set_text(&title, cx));
@@ -570,7 +573,7 @@ impl Editor {
     }
 
     fn reload_image_box_inputs(&mut self, cx: &mut Context<Self>) {
-        if let Some(at) = self.img_edit.selected {
+        if let Some(at) = self.img_edit.selected.clone() {
             if let Some(bx) = &mut self.img_edit.box_inputs {
                 bx.loaded = None;
             }
@@ -624,7 +627,7 @@ impl Editor {
     }
 
     fn apply_image_box_inputs(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(at) = self.img_edit.selected else {
+        let Some(at) = self.img_edit.selected.clone() else {
             return false;
         };
         let Some(bx) = &self.img_edit.box_inputs else {
@@ -642,7 +645,7 @@ impl Editor {
     }
 
     pub(crate) fn remove_selected_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(at) = self.img_edit.selected else {
+        let Some(at) = self.img_edit.selected.clone() else {
             return false;
         };
         if let Some(bx) = &mut self.img_edit.box_inputs {
@@ -661,16 +664,9 @@ impl Editor {
     /// over that image's inline atom (or its node when HTML-only) so Backspace/Delete
     /// deletes the selected image rather than the block before it.
     fn select_image(&mut self, at: ImagePlace, cx: &mut Context<Self>) {
-        self.img_edit.selected = Some(at);
-        self.sync_image_box_inputs(at, cx);
-        let path = match at.line.inside {
-            Some((col, item)) => TextPath {
-                block: at.line.block,
-                steps: vec![marklore_core::edit::Step::Column(col, item)],
-                cell: None,
-            },
-            None => TextPath::top(at.line.block),
-        };
+        self.img_edit.selected = Some(at.clone());
+        self.sync_image_box_inputs(at.clone(), cx);
+        let path = at.line;
         if let Some(flat) = self.doc.flat(&path) {
             if let Some((off, _)) = flat
                 .objects()
@@ -712,7 +708,7 @@ impl Editor {
         if let Some(sel) = self.selected_image() {
             for (k, h) in handles(sel.bounds).into_iter().enumerate() {
                 if grab(h).contains(&pos) {
-                    let line = imglayout::document_line(&self.doc, sel.place().line);
+                    let line = imglayout::document_line(&self.doc, &sel.place().line);
                     let alone = line.as_ref().is_some_and(|l| l.images.len() == 1);
                     let centred = line.is_some_and(|l| l.images.get(sel.index).is_some_and(|i| i.align.is_none()));
                     self.img_edit.drag = Some(Drag {
@@ -728,24 +724,18 @@ impl Editor {
                 }
             }
         }
-        let shown: Vec<ShownImage> = self
-            .img_edit
-            .shown
-            .iter()
-            .copied()
-            .map(|s| live_shown(s, &self.list, self.style.dpr))
-            .collect();
-        if let Some(hit) = shown.iter().copied().find(|s| s.bounds.contains(&pos)) {
-            self.select_image(hit.place(), cx);
-            self.img_edit.moving = Some(MoveImage {
-                source: hit.place(), start: pos, active: false, marker: None,
-            });
-            self.set_img_drag_fast(true);
+        let shown = self.shown_images();
+        if let Some(hit) = shown.iter().find(|s| s.bounds.contains(&pos)) {
+            let source = hit.place();
+            self.select_image(source.clone(), cx);
+            if source.can_move() {
+                self.img_edit.moving = Some(MoveImage { source, start: pos, active: false, marker: None });
+                self.set_img_drag_fast(true);
+            }
             return Some(self.focus.clone());
         }
         if let Some(hit) = shown
             .iter()
-            .copied()
             .find(|s| s.caption_bounds.is_some_and(|cb| cb.contains(&pos)))
         {
             self.select_image(hit.place(), cx);
@@ -763,10 +753,11 @@ impl Editor {
 
     fn image_mouse_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         if let Some(d) = self.img_edit.divider_drag.as_ref() {
-            let divider = d.start.divider;
+            let divider = &d.start.divider;
             let delta = f32::from(pos.x - d.x) / f32::from(d.start.room) * 100.0;
-            let preview = imglayout::divider_shares(d.start.shares, delta).map(|shares| (divider, shares));
-            if self.img_edit.hits.preview.replace(preview) != preview {
+            let preview = imglayout::divider_shares(d.start.shares, delta).map(|shares| (divider.clone(), shares));
+            if *self.img_edit.hits.preview.borrow() != preview {
+                self.img_edit.hits.preview.replace(preview);
                 let block = divider.block();
                 self.remeasure_doc_block(block);
                 cx.notify();
@@ -781,7 +772,7 @@ impl Editor {
         } else if let Some(drag) = self.img_edit.moving.as_ref() {
             let delta = pos - drag.start;
             if drag.active || delta.x.abs().max(delta.y.abs()) >= px(space::S1) {
-                let marker = self.image_drop_marker(drag.source, pos);
+                let marker = self.image_drop_marker(&drag.source, pos);
                 if let Some(drag) = self.img_edit.moving.as_mut() {
                     drag.active = true;
                     drag.marker = marker;
@@ -801,7 +792,7 @@ impl Editor {
         self.set_img_drag_fast(false);
         if let Some(drag) = self.img_edit.moving.take() {
             if drag.active {
-                let edit = self.image_drop_marker(drag.source, pos)
+                let edit = self.image_drop_marker(&drag.source, pos)
                     .and_then(|marker| self.image_drop_edit(drag.source, marker.target));
                 self.apply_image_layout(edit, cx);
                 cx.notify();
@@ -835,7 +826,7 @@ impl Editor {
         let resize_cancelled = self.img_edit.drag.take().is_some();
         let divider = self.img_edit.divider_drag.take();
         if let Some(drag) = &divider {
-            self.img_edit.hits.preview.set(None);
+            self.img_edit.hits.preview.take();
             let block = drag.start.divider.block();
             self.remeasure_doc_block(block);
         }
@@ -853,7 +844,7 @@ impl Editor {
         }
     }
 
-    fn image_drop_marker(&self, source: ImagePlace, pos: Point<Pixels>) -> Option<DropMarker> {
+    fn image_drop_marker(&self, source: &ImagePlace, pos: Point<Pixels>) -> Option<DropMarker> {
         let view = self.list.viewport_bounds();
         if !view.contains(&pos) {
             return None;
@@ -861,7 +852,7 @@ impl Editor {
         let side = |target, bounds: Bounds<Pixels>| {
             let right = near_image_side(pos, bounds)?;
             let target = DropTarget::Side(target, right);
-            self.image_drop_edit(source, target)?;
+            self.image_drop_edit(source.clone(), target.clone())?;
             let x = if right { bounds.right() } else { bounds.left() };
             Some(DropMarker {
                 target,
@@ -872,11 +863,11 @@ impl Editor {
             .img_edit
             .shown
             .iter()
-            .copied()
+            .cloned()
             .map(|s| live_shown(s, &self.list, self.style.dpr))
             .find(|s| s.bounds.contains(&pos));
         if let Some(image) = image {
-            if image.place() == source {
+            if &image.place() == source {
                 return None;
             }
             if let Some(marker) = side(SideTarget::Image(image.place()), image.bounds) {
@@ -919,7 +910,7 @@ impl Editor {
         let (block, bounds) = nearest?;
         let after = pos.y > bounds.center().y;
         let target = DropTarget::Gap(block + usize::from(after));
-        self.image_drop_edit(source, target)?;
+        self.image_drop_edit(source.clone(), target.clone())?;
         let y = if after { bounds.bottom() } else { bounds.top() };
         Some(DropMarker {
             target,
@@ -929,7 +920,7 @@ impl Editor {
 
     /// Image `index` of block `block` given `width` (`None`: its own size).
     fn resize_image(&mut self, at: ImagePlace, width: Option<String>, cx: &mut Context<Self>) -> bool {
-        let edit = imglayout::document_line(&self.doc, at.line).and_then(|mut line| {
+        let edit = imglayout::document_line(&self.doc, &at.line).and_then(|mut line| {
             let image = line.images.get_mut(at.index)?;
             if image.width == width { return None; }
             image.width = width;
@@ -940,7 +931,7 @@ impl Editor {
 
     /// The image alone on block `block`'s line aligned (`None`: centred).
     fn align_image(&mut self, at: ImagePlace, align: &str, cx: &mut Context<Self>) -> bool {
-        let edit = imglayout::document_line(&self.doc, at.line).and_then(|mut line| {
+        let edit = imglayout::document_line(&self.doc, &at.line).and_then(|mut line| {
             let [image] = line.images.as_mut_slice() else { return None };
             let align = (align != "center").then(|| align.to_owned());
             if image.align == align { return None; }
@@ -957,7 +948,7 @@ impl Editor {
         }
         let Some(edit) = edit else { return false };
         let range = edit.range.clone();
-        let selected = edit.selected;
+        let selected = edit.selected.clone();
         let snap = self.snapshot();
         edit.apply(&mut self.doc);
         if let Some(at) = selected {
@@ -978,7 +969,7 @@ impl Editor {
         }
         self.push_undo(snap);
         self.edited_span(range.start, range.end, cx);
-        if let Some(at) = self.img_edit.selected {
+        if let Some(at) = self.img_edit.selected.clone() {
             self.sync_image_box_inputs(at, cx);
         }
         true
@@ -991,7 +982,7 @@ impl Editor {
         self.img_edit
             .dividers
             .iter()
-            .copied()
+            .cloned()
             .map(|d| live_divider(d, &self.list, self.style.dpr))
             .find(|d| d.bounds.contains(&pos))
     }
@@ -1002,7 +993,7 @@ impl Editor {
         if !self.image_editing() {
             return None;
         }
-        if let Some(at) = self.img_edit.selected {
+        if let Some(at) = self.img_edit.selected.clone() {
             self.sync_image_box_inputs(at, cx);
         }
         let ed = this.clone();
@@ -1087,20 +1078,21 @@ impl Editor {
         .size_full();
 
         let moving = self.img_edit.moving.as_ref().filter(|drag| drag.active);
-        let moving_marker = moving.and_then(|drag| drag.marker).map(|m| m.line);
+        let moving_marker = moving.and_then(|drag| drag.marker.as_ref()).map(|m| m.line);
         let div_drag = self.img_edit.divider_drag.as_ref();
-        let divider_key = div_drag.map(|d| d.start.divider).or(self.img_edit.hovered_divider);
+        let divider_key = div_drag.map(|d| &d.start.divider).or(self.img_edit.hovered_divider.as_ref());
         let active_divider = self
             .img_edit
             .dividers
             .iter()
-            .copied()
-            .find(|d| Some(d.divider) == divider_key)
+            .find(|d| Some(&d.divider) == divider_key)
+            .cloned()
             .map(|d| (d, div_drag.is_some()));
         let selected = self
             .img_edit
             .selected
-            .and_then(|at| self.img_edit.shown.iter().copied().find(|s| s.place() == at));
+            .as_ref()
+            .and_then(|at| self.img_edit.shown.iter().find(|s| &s.place() == at).cloned());
         let box_inputs = self
             .img_edit
             .box_inputs
@@ -1409,7 +1401,7 @@ impl gpui::Render for ImageOverlayView {
                 image_bar_element(
                     ed,
                     doc,
-                    sel,
+                    &sel,
                     p.box_inputs.as_ref(),
                     p.bar_cell.clone(),
                     p.layout_bar_cell.clone(),
@@ -1419,8 +1411,8 @@ impl gpui::Render for ImageOverlayView {
                 )
             };
             if let Some((bar, row_count)) = bar {
-                if self.bar_for != Some(raw_sel.place()) {
-                    self.bar_for = Some(raw_sel.place());
+                if self.bar_for != Some(sel.place()) {
+                    self.bar_for = Some(sel.place());
                     p.bar_slot.reset();
                 }
                 let rows_h = layout::ROW_H * (row_count as f32) + space::S1 * (row_count.saturating_sub(1) as f32) + 2.0 * space::S2;
@@ -1442,7 +1434,7 @@ impl gpui::Render for ImageOverlayView {
 fn image_bar_element(
     ed: &Entity<Editor>,
     doc: &marklore_core::Document,
-    sel: ShownImage,
+    sel: &ShownImage,
     box_inputs: Option<&(Entity<FindInput>, Entity<FindInput>, Entity<FindInput>)>,
     cell: Rc<Cell<Option<Bounds<Pixels>>>>,
     layout_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1451,12 +1443,12 @@ fn image_bar_element(
     cx: &App,
 ) -> Option<(Stateful<Div>, usize)> {
     let at = sel.place();
-    let line = imglayout::document_line(doc, at.line)?;
+    let line = imglayout::document_line(doc, &at.line)?;
     let image = line.images.get(sel.index)?;
     let alone = line.images.len() == 1;
     let reset = alone && image.width.is_some();
-    let beside = alone && imglayout::beside_before(doc, at).is_some();
-    let take_out = !alone || at.line.inside.is_some();
+    let beside = alone && imglayout::beside_before(doc, at.clone()).is_some();
+    let take_out = at.can_move() && (!alone || !at.line.steps.is_empty());
     let has_layout_row = alone || reset || beside || take_out;
     let p = crate::theme::palette();
     let bp = crate::theme::bubble_palette();
@@ -1570,6 +1562,7 @@ fn image_bar_element(
                 let on = current == name;
                 let color = if on { p.accent } else { p.muted };
                 let ed_cb = ed.clone();
+                let at = at.clone();
                 row = row.child(
                     div()
                         .id(name)
@@ -1586,7 +1579,7 @@ fn image_bar_element(
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| {
                             ed_cb.update(cx, |e, cx| {
-                                e.align_image(at, name, cx);
+                                e.align_image(at.clone(), name, cx);
                             });
                         })
                         .child(icons::icon(glyph, icons::STANDARD_GLYPH, color)),
@@ -1594,6 +1587,7 @@ fn image_bar_element(
             }
         }
         if reset {
+            let at = at.clone();
             let ed_cb = ed.clone();
             row = row.child(
                 div()
@@ -1611,7 +1605,7 @@ fn image_bar_element(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         ed_cb.update(cx, |e, cx| {
-                            e.resize_image(at, None, cx);
+                            e.resize_image(at.clone(), None, cx);
                         });
                     })
                     .child(marklore_core::i18n::t("原始大小")),
@@ -1623,6 +1617,7 @@ fn image_bar_element(
         ] {
             if show {
                 let ed_cb = ed.clone();
+                let at = at.clone();
                 row = row.child(
                     div()
                         .id(id)
@@ -1639,7 +1634,7 @@ fn image_bar_element(
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, cx| {
                             ed_cb.update(cx, |e, cx| {
-                                let edit = make(&e.doc, at);
+                                let edit = make(&e.doc, at.clone());
                                 e.apply_image_layout(edit, cx);
                             });
                         })
@@ -1700,7 +1695,7 @@ fn image_bar_element(
 impl Editor {
     /// The open image bar, as last drawn (other popups keep clear of it).
     pub(crate) fn image_bar_bounds(&self) -> Option<Bounds<Pixels>> {
-        self.img_edit.selected.and(self.img_edit.bar.get())
+        self.img_edit.selected.as_ref().and(self.img_edit.bar.get())
     }
 
     /// For the step runner: the image layout state.
@@ -1708,13 +1703,7 @@ impl Editor {
     pub(crate) fn image_layout_state(&self) -> String {
         let sel = self.selected_image();
         let bar = self.img_edit.bar.get();
-        let shown: Vec<ShownImage> = self
-            .img_edit
-            .shown
-            .iter()
-            .copied()
-            .map(|s| live_shown(s, &self.list, self.style.dpr))
-            .collect();
+        let shown = self.shown_images();
         format!(
             "selected={:?} frame={} bar={} drag={} images=[{}]",
             self.img_edit.selected,
@@ -1809,7 +1798,7 @@ impl Editor {
     #[cfg(feature = "shot")]
     pub(crate) fn image_layout_geometry(&self) -> String {
         let dividers = self.img_edit.dividers.iter().map(|d| {
-            let ld = live_divider(*d, &self.list, self.style.dpr);
+            let ld = live_divider(d.clone(), &self.list, self.style.dpr);
             format!("{:?}.{}@{}", ld.divider.layout, ld.divider.left, fmt_bounds(ld.bounds))
         }).collect::<Vec<_>>().join(" ");
         let columns = self.img_edit.columns.iter().flat_map(|c| {
@@ -1819,7 +1808,7 @@ impl Editor {
                 format!("{}.{}@{}", c.block, i, fmt_bounds(bounds))
             })
         }).collect::<Vec<_>>().join(" ");
-        let marker = self.img_edit.moving.as_ref().and_then(|d| d.marker)
+        let marker = self.img_edit.moving.as_ref().and_then(|d| d.marker.as_ref())
             .map_or_else(|| "none".into(), |m| fmt_bounds(m.line));
         format!("dividers=[{dividers}] columns=[{columns}] marker={marker}")
     }
@@ -1893,16 +1882,8 @@ fn merge_preserved_shown(
     doc: &marklore_core::Document,
 ) -> Vec<ShownImage> {
     let mut out = fresh;
-    for s in prev {
-        let line = s.place().line;
-        if replaced_lines.contains(&line) {
-            continue;
-        }
-        if imglayout::document_line(doc, line).is_some_and(|l| s.index < l.images.len()) {
-            out.push(s);
-        }
-    }
-    out.retain(|s| imglayout::document_line(doc, s.place().line).is_some_and(|l| s.index < l.images.len()));
+    out.extend(prev.into_iter().filter(|s| !replaced_lines.contains(&s.place().line)));
+    out.retain(|s| imglayout::document_line(doc, &s.place().line).is_some_and(|l| s.index < l.images.len()));
     out
 }
 
@@ -1960,13 +1941,56 @@ pub(crate) fn paint_image_selection(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_painted_fold_image_is_selectable_until_its_fold_closes() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let src = "<details open>\n<summary>S</summary>\n\n![A](a.png)\n\n</details>\n";
+            let editor = crate::editor::state_tests::test_editor("fold.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let path = TextPath { block: 0, steps: vec![marklore_core::edit::Step::Details(1)], cell: None };
+                let flat = ed.doc.flat(&path).unwrap();
+                let lay = crate::textblock::layout(&flat, &ed.style, px(600.0), &ed.formulas, None, None, None, window);
+                let bounds = Bounds::new(point(px(0.0), px(0.0)), size(lay.width, lay.height));
+                ed.painted.insert(path.clone(), (bounds, Rc::new(lay)));
+                ed.snapshot_images();
+                let image = ed.shown_images().first().expect("fold image").place();
+                assert_eq!(image.line, path);
+                ed.select_image(image, cx);
+                assert_eq!(ed.caret.path, path);
+                assert!(ed.image_owns_selection());
+                assert!(ed.img_edit.box_inputs.is_some());
+                ed.toggle_fold(&TextPath::top(0), cx);
+                assert!(ed.img_edit.selected.is_none());
+                ed.snapshot_images();
+                assert!(ed.shown_images().is_empty());
+                crate::motion::fold_finish_all(cx.entity_id(), false);
+            });
+        });
+    }
+
+    #[test]
+    fn folding_discards_a_cached_image_hit_even_without_a_document_edit() {
+        let mut doc = marklore_core::Document::open("<details open>\n<summary>S</summary>\n\n![A](a.png)\n\n</details>\n");
+        let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::Details(1)], cell: None };
+        let hits = ImageHits::default();
+        let bounds = Bounds::new(point(px(5.0), px(20.0)), size(px(100.0), px(80.0)));
+        hits.record(ImagePlace { line: line.clone(), index: 0 }, bounds, None, px(600.0), false);
+        let shown = merge_preserved_shown(Vec::new(), hits.images.take(), &HashSet::new(), &doc);
+        assert_eq!(shown[0].place().line, line);
+        assert!(doc.set_folded(&TextPath::top(0), true));
+        assert!(merge_preserved_shown(shown, Vec::new(), &HashSet::new(), &doc).is_empty());
+    }
+
     #[test]
     fn merge_preserved_shown_keeps_unpainted_blocks_and_replaces_painted_lines() {
         let doc = marklore_core::Document::open("![a](a.png)\n\n![b](b.png)\n");
         let prev = vec![
             ShownImage {
                 block: 0,
-                inside: None,
+                steps: Vec::new(),
                 index: 0,
                 bounds: Bounds::new(point(px(10.0), px(20.0)), size(px(100.0), px(80.0))),
                 caption_bounds: None,
@@ -1977,7 +2001,7 @@ mod tests {
             },
             ShownImage {
                 block: 1,
-                inside: None,
+                steps: Vec::new(),
                 index: 0,
                 bounds: Bounds::new(point(px(10.0), px(120.0)), size(px(100.0), px(80.0))),
                 caption_bounds: None,
@@ -1988,10 +2012,10 @@ mod tests {
             },
         ];
         let mut replaced = HashSet::new();
-        replaced.insert(ImageLine { block: 0, inside: None });
+        replaced.insert(ImageLine::top(0));
         let fresh = vec![ShownImage {
             block: 0,
-            inside: None,
+            steps: Vec::new(),
             index: 0,
             bounds: Bounds::new(point(px(10.0), px(30.0)), size(px(100.0), px(80.0))),
             caption_bounds: None,

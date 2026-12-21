@@ -191,7 +191,7 @@ impl Element for HtmlImageElement {
 
         // Where it is drawn, for resizing it (`imgedit.rs`).
         let hits = self.ctx.as_ref().filter(|_| !local_problem)
-            .and_then(|c| Some((c.hits.clone()?, c.layout?)));
+            .and_then(|c| Some((c.hits.clone()?, c.layout.clone()?)));
         let built = match (cap, hits) {
             (Some(cap), Some((hits, image))) => {
                 let room = px(col_w);
@@ -210,7 +210,7 @@ impl Element for HtmlImageElement {
                     .child(super::caption::render_caption_canvas(cap))
                     .on_children_prepainted(move |b, _, _| {
                         if let Some(img_b) = b.first() {
-                            hits.record(image, *img_b, b.get(1).copied(), room, row);
+                            hits.record(image.clone(), *img_b, b.get(1).copied(), room, row);
                         }
                     })
                     .into_any_element()
@@ -238,7 +238,7 @@ impl Element for HtmlImageElement {
                     .child(built)
                     .on_children_prepainted(move |b, _, _| {
                         if let Some(b) = b.first() {
-                            hits.record(image, *b, None, room, row);
+                            hits.record(image.clone(), *b, None, room, row);
                         }
                     })
                     .into_any_element()

@@ -1500,7 +1500,7 @@ fn location_rects(ed: &Editor, loc: &PreviewLocation) -> Vec<(Bounds<Pixels>, bo
                 LocatedBlockKind::Image(img_ix) => ed
                     .shown_images()
                     .into_iter()
-                    .find(|s| s.block == path.block && s.index == img_ix)
+                    .find(|s| s.block == path.block && s.steps == path.steps && s.index == img_ix)
                     .map(|s| s.bounds)
                     .or_else(item_bounds),
                 LocatedBlockKind::TableCell(row, col) => ed

@@ -2879,7 +2879,9 @@ pub(super) fn render_columns(
                 ctx.layout = marklore_core::imglayout::line_of(b).map(|_| {
                     marklore_core::imglayout::ImagePlace {
                         line: marklore_core::imglayout::ImageLine {
-                            block: ctx.block_ix, inside: Some((column, i)),
+                            block: ctx.block_ix,
+                            steps: vec![marklore_core::edit::Step::Column(column, i)],
+                            cell: None,
                         },
                         index: 0,
                     }
