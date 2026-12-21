@@ -632,10 +632,13 @@ impl SourceView {
     /// calling back into the editor.
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
         self.sync = None;
+        self.reveal = false;
+        self.reveal_center = false;
         if text == self.buf.text {
             *self.shared.borrow_mut() = self.buf.text.clone();
             return;
         }
+        let top = self.top_offset();
         let (anchor, head) = (self.buf.anchor, self.buf.head);
         self.buf = Buffer::with_shared(text, self.shared.clone());
         self.buf.move_to(anchor, false);
@@ -646,10 +649,9 @@ impl SourceView {
         self.fence_after.clear();
         self.shaped.borrow_mut().clear();
         self.list.reset(self.buf.lines());
+        self.scroll_to_offset_quiet(top);
         self.rev += 1;
         self.goal_x = None;
-        self.reveal = true;
-        self.reveal_center = false;
         cx.notify();
     }
 

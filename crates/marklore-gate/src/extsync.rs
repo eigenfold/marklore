@@ -1359,10 +1359,9 @@ impl Shell {
 
 /// Applies the already-read disk text into a note without re-reading the file
 /// on the UI thread, preserving the reading position (`Electron's loadFromDisk`).
-fn reload_keeping_place(ed: &Entity<Editor>, text: String, window: &mut Window, cx: &mut Context<Shell>) {
+fn reload_keeping_place(ed: &Entity<Editor>, text: String, window: &mut Window, cx: &mut App) {
     ed.update(cx, |e, cx| {
         let anchor = e.nav_anchor(None);
-        let source_top = e.modes.source.as_ref().map(|s| s.read(cx).top_offset());
         e.undo.clear();
         if let Some(src) = e.modes.source.clone() {
             src.update(cx, |s, cx| s.set_text(text.clone(), cx));
@@ -1383,12 +1382,8 @@ fn reload_keeping_place(ed: &Entity<Editor>, text: String, window: &mut Window, 
             ));
             e.outline_dirty = true;
         }
-        match (source_top, e.modes.source.clone()) {
-            (Some(top), Some(src)) => src.update(cx, |s, cx| {
-                s.show_offset(top);
-                cx.notify();
-            }),
-            _ => e.restore_nav_anchor_preserving_folds(&anchor, window, cx),
+        if !e.modes.is_source() {
+            e.restore_nav_anchor_preserving_folds(&anchor, window, cx);
         }
     });
 }
@@ -1506,6 +1501,35 @@ mod tests {
         let mut pending = None;
         let (changes, renames) = crate::watch::pair_watcher_renames(changes, &mut pending);
         Batch { changes, renames, rescan: false }
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn disk_reload_preserves_source_selection_and_both_split_scroll_positions() {
+        use crate::modes::Mode;
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let text = "one\n\ntwo\n\nthree\n\nfour\n";
+            let ed = crate::editor::state_tests::test_editor("a.md".into(), text, cx);
+            let src = ed.update(cx, |e, cx| {
+                e.modes.mode = Mode::Edit;
+                e.modes.rich_blocked = true;
+                e.apply_edit_split_settings(window, cx);
+                assert!(e.is_split_shown());
+                e.list.scroll_to(gpui::ListOffset { item_ix: 2, offset_in_item: px(0.0) });
+                e.modes.source.clone().unwrap()
+            });
+            src.update(cx, |s, _| {
+                s.show_offset(5);
+                s.buf.move_to(10, false);
+                s.buf.move_to(15, true);
+            });
+            reload_keeping_place(&ed, format!("{text}\nfive\n"), window, cx);
+            let s = src.read(cx);
+            assert_eq!((s.buf.anchor, s.buf.head), (10, 15));
+            assert_eq!(s.top_offset(), 5);
+            assert_eq!(ed.read(cx).list.logical_scroll_top().item_ix, 2);
+        });
     }
 
     #[test]
