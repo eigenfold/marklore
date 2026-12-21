@@ -60,6 +60,7 @@ pub(crate) const FOCUS_CHECK_THROTTLE: std::time::Duration =
 #[derive(Default)]
 pub struct DiskState {
     watcher: Option<Watcher>,
+    handoff: Option<Task<()>>,
     /// Open notes changed on disk while they had unsaved edits.
     pub(crate) conflicts: HashMap<EntityId, Conflict>,
     /// Open notes whose file is gone (reported once).
@@ -801,9 +802,26 @@ impl Shell {
                     .map(|(p, was, via, obs_gen)| (p, TargetRule::Badge, was, obs_gen, via)),
             )
             .collect();
-        let polled = uncovered_targets(&want, all_targets.iter().map(|(p, r, w, g, v)| (*p, r.clone(), *w, *g, *v)));
         let dropped = if let Some(w) = self.disk.watcher.as_mut() {
             w.follow(&want);
+            let (covered, pending) = w.poll_coverage();
+            let polled = uncovered_targets(&covered, all_targets.iter().map(|(p, r, w, g, v)| (*p, r.clone(), *w, *g, *v)));
+            if !pending.is_empty() && !polled.is_empty() && self.disk.handoff.is_none() {
+                let wait = cx.background_executor().spawn(async move {
+                    for start in pending {
+                        start.wait();
+                    }
+                });
+                self.disk.handoff = Some(cx.spawn(async move |this, cx| {
+                    wait.await;
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.disk.handoff = None;
+                        // Recompute against live tabs and watches, including
+                        // the final structural recheck for dropped targets.
+                        shell.follow_disk(cx);
+                    });
+                }));
+            }
             w.poll_targets(polled)
         } else {
             Vec::new()

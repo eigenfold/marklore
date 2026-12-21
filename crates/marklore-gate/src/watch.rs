@@ -298,11 +298,42 @@ impl Drop for TargetPoll {
 struct DirWatch {
     key: (PathBuf, bool),
     stop: Arc<Stop>,
+    start: Arc<WatchStart>,
+}
+
+/// A thread existing does not mean that it has armed its first read.
+/// Bound the overlap with target polling even on a hung network share.
+pub(crate) struct WatchStart {
+    ready: Mutex<bool>,
+    changed: std::sync::Condvar,
+    deadline: Instant,
+}
+
+impl WatchStart {
+    fn new() -> Self {
+        Self {
+            ready: Mutex::new(false),
+            changed: std::sync::Condvar::new(),
+            deadline: Instant::now() + POLL * 2,
+        }
+    }
+
+    fn signal(&self) {
+        *self.ready.lock().unwrap() = true;
+        self.changed.notify_all();
+    }
+
+    pub(crate) fn wait(&self) {
+        let ready = self.ready.lock().unwrap();
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        drop(self.changed.wait_timeout_while(ready, remaining, |done| !*done).unwrap());
+    }
 }
 
 impl Drop for DirWatch {
     fn drop(&mut self) {
         self.stop.signal();
+        self.start.signal();
     }
 }
 
@@ -389,13 +420,28 @@ impl Watcher {
             let stop = Stop::new();
             let (dir, recursive) = key.clone();
             let (tx, thread_stop) = (tx.clone(), stop.clone());
+            let start = Arc::new(WatchStart::new());
+            let thread_start = start.clone();
             let spawned = std::thread::Builder::new()
                 .name("marklore-watch-dir".into())
-                .spawn(move || watch_dir(dir, recursive, tx, thread_stop));
+                .spawn(move || watch_dir(dir, recursive, tx, thread_stop, &thread_start));
             if spawned.is_ok() {
-                self.dirs.push(DirWatch { key: key.clone(), stop });
+                self.dirs.push(DirWatch { key: key.clone(), stop, start });
             }
         }
+    }
+
+    pub(crate) fn poll_coverage(&self) -> (BTreeSet<(PathBuf, bool)>, Vec<Arc<WatchStart>>) {
+        let mut covered = BTreeSet::new();
+        let mut pending = Vec::new();
+        for dir in &self.dirs {
+            if *dir.start.ready.lock().unwrap() || Instant::now() >= dir.start.deadline {
+                covered.insert(dir.key.clone());
+            } else {
+                pending.push(dir.start.clone());
+            }
+        }
+        (covered, pending)
     }
 
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
@@ -509,19 +555,20 @@ fn collect(rx: mpsc::Receiver<Raw>, inbox: Inbox) {
     inbox.close();
 }
 
-fn watch_dir(dir: PathBuf, recursive: bool, tx: mpsc::Sender<Raw>, stop: Arc<Stop>) {
+fn watch_dir(dir: PathBuf, recursive: bool, tx: mpsc::Sender<Raw>, stop: Arc<Stop>, start: &WatchStart) {
     #[cfg(windows)]
-    if win::watch(&dir, recursive, &tx, &stop) {
+    if win::watch(&dir, recursive, &tx, &stop, start) {
         return;
     }
     #[cfg(windows)]
     crate::log(&format!("watch: {} is polled every {} ms", dir.display(), POLL.as_millis()));
-    poll_dir(&dir, recursive, &tx, &stop);
+    poll_dir(&dir, recursive, &tx, &stop, start);
 }
 
 /// Every `POLL`, the folder's entries compared with the last look.
-fn poll_dir(dir: &Path, recursive: bool, tx: &mpsc::Sender<Raw>, stop: &Stop) {
+fn poll_dir(dir: &Path, recursive: bool, tx: &mpsc::Sender<Raw>, stop: &Stop, start: &WatchStart) {
     let mut before = snapshot(dir, recursive);
+    start.signal();
     while !stop.wait(POLL) {
         let now = snapshot(dir, recursive);
         for c in diff(&before, &now) {
@@ -687,7 +734,7 @@ mod win {
 
     /// Watches until stopped (`true`), or `false` when the folder cannot be
     /// watched this way (the caller then polls it).
-    pub fn watch(dir: &Path, recursive: bool, tx: &mpsc::Sender<Raw>, stop: &Stop) -> bool {
+    pub fn watch(dir: &Path, recursive: bool, tx: &mpsc::Sender<Raw>, stop: &Stop, start: &super::WatchStart) -> bool {
         if stop.event == 0 {
             return false;
         }
@@ -708,6 +755,7 @@ mod win {
         let mut buf = vec![0u32; BUFFER / 4];
         let mut stopped = false;
         let mut pending_from = None;
+        let mut first = true;
         loop {
             let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: ev };
             let ok = unsafe {
@@ -716,6 +764,10 @@ mod win {
             };
             if ok == 0 {
                 break;
+            }
+            if first {
+                start.signal();
+                first = false;
             }
             let handles = [ev, stop.event];
             let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
@@ -877,6 +929,34 @@ mod tests {
         let flat = snapshot(&dir, false);
         assert_eq!(flat.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn target_polling_overlaps_watch_start_until_ready_or_timeout() {
+        let key = (PathBuf::from("outside"), false);
+        let target = key.0.join("note.md");
+        let start = Arc::new(WatchStart::new());
+        let (mut watcher, _inbox) = Watcher::new();
+        let update = |w: &mut Watcher| {
+            let (covered, _) = w.poll_coverage();
+            w.poll_targets(crate::extsync::uncovered_targets(
+                &covered, std::iter::once((target.as_path(), TargetRule::Badge, false, 1, false)),
+            ))
+        };
+        assert!(update(&mut watcher).is_empty());
+        watcher.dirs.push(DirWatch { key, stop: Stop::new(), start: start.clone() });
+        assert!(update(&mut watcher).is_empty());
+        assert_eq!(watcher.polled_targets(), vec![target.clone()]);
+        let wanted = watcher.targets.as_ref().unwrap().wanted.lock().unwrap().clone();
+        let changes = target_changes(&mut HashMap::new(), &wanted, |_, _| (true, false));
+        assert_eq!(changes, vec![Change { path: target.clone(), action: Action::Added }]);
+        start.signal();
+        assert_eq!(update(&mut watcher), vec![target.clone()]);
+        assert!(watcher.polled_targets().is_empty());
+        watcher.dirs[0].start = Arc::new(WatchStart { deadline: Instant::now(), ..WatchStart::new() });
+        assert!(watcher.poll_coverage().1.is_empty());
+        assert!(update(&mut watcher).is_empty());
+        assert!(watcher.polled_targets().is_empty());
     }
 
     #[test]
