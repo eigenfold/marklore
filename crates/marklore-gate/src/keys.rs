@@ -1,5 +1,4 @@
-//! Single owner of keyboard binding registration, macOS `⌘` translation,
-//! primary modifier checks, and shortcut display labels.
+//! OS-aware key binding translation, primary modifier checks, and shortcut labels.
 
 use std::borrow::Cow;
 
@@ -23,7 +22,7 @@ impl KeyOs {
     }
 
     #[cfg(all(test, feature = "shot"))]
-    const fn gpui_os(self) -> OperatingSystem {
+    pub(crate) const fn gpui_os(self) -> OperatingSystem {
         match self {
             Self::Mac => OperatingSystem::Mac,
             Self::WindowsLinux => OperatingSystem::Windows,
@@ -32,7 +31,7 @@ impl KeyOs {
 }
 
 #[cfg(test)]
-struct KeyOsOverride(KeyOs);
+pub(crate) struct KeyOsOverride(pub(crate) KeyOs);
 
 #[cfg(test)]
 impl gpui::Global for KeyOsOverride {}
@@ -259,35 +258,6 @@ pub(crate) fn bind_keys(cx: &mut App, bindings: impl IntoIterator<Item = KeyBind
     cx.bind_keys(out);
 }
 
-/// Registers every key binding in the application.
-pub(crate) fn bind_all(cx: &mut App) {
-    crate::editor::bind_keys(cx);
-    crate::shell::bind_keys(cx);
-    crate::appshell::bind_keys(cx);
-    crate::history::bind_keys(cx);
-    crate::treedialogs::bind_keys(cx);
-    crate::find::bind_keys(cx);
-    crate::libsearch::bind_keys(cx);
-    crate::ctxmenu::bind_keys(cx);
-    crate::tablepicker::bind_keys(cx);
-    crate::export_ui::bind_keys(cx);
-    crate::diagram_view::bind_keys(cx);
-    crate::modes::bind_keys(cx);
-    crate::tabbar_ext::bind_keys(cx);
-    crate::htmlclip::bind_keys(cx);
-    crate::winchrome::bind_keys(cx);
-    crate::indexview::bind_keys(cx);
-    crate::breadcrumb::bind_keys(cx);
-    crate::settings_ui::bind_keys(cx);
-    crate::colorpicker::ensure_keys_bound(cx);
-    crate::linkbox::ensure_keys_bound(cx);
-    crate::editor::toolbar::ensure_form_keys_bound(cx);
-    crate::imgedit::ensure_keys_bound(cx);
-    crate::outline::bind_keys(cx);
-    crate::rawdraw::codetoolbar::ensure_zoom_keys_bound(cx);
-    crate::menu_bar::bind_keys(cx);
-}
-
 pub(crate) fn shortcut_label_for(win_label: &str, os: KeyOs) -> Cow<'_, str> {
     if os == KeyOs::WindowsLinux || win_label.is_empty() {
         return Cow::Borrowed(win_label);
@@ -442,143 +412,5 @@ mod tests {
             adapt_nav_shortcuts_in_text_for("隐藏后仍可用鼠标侧键或 Alt+← / →", KeyOs::Mac),
             "隐藏后仍可用鼠标侧键或 ⌘[ / ⌘]"
         );
-    }
-
-    #[cfg(feature = "shot")]
-    #[test]
-    fn macos_bindings_have_no_collisions_and_match_conventions() {
-        use std::collections::BTreeMap;
-
-        let cx = gpui::TestAppContext::single();
-        cx.update(|cx| {
-            cx.set_global(KeyOsOverride(KeyOs::Mac));
-            bind_all(cx);
-        });
-
-        let keymap = cx.update(|cx| cx.key_bindings());
-        let guard = keymap.borrow();
-        let mut seen: BTreeMap<(String, String), String> = BTreeMap::new();
-        let mut all = Vec::new();
-        for binding in guard.bindings() {
-            let stroke = binding
-                .keystrokes()
-                .iter()
-                .map(|k| k.unparse(KeyOs::Mac.gpui_os()))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let pred = binding
-                .predicate()
-                .map_or_else(|| "<global>".to_string(), |p| p.to_string());
-            let action = binding.action().name().to_string();
-            all.push((stroke.clone(), pred.clone(), action.clone()));
-            if let Some(prev) = seen.insert((stroke.clone(), pred.clone()), action.clone()) {
-                panic!(
-                    "duplicate macOS binding for ({stroke:?}, {pred:?}): {prev} vs {action}"
-                );
-            }
-        }
-        assert!(all.len() > 300, "expected full keymap, got {}", all.len());
-
-        // Check system clashes: no Cmd+Tab, no Cmd+Space; Cmd+H/M/Q only on app menu actions.
-        for (stroke, _pred, action) in &all {
-            assert_ne!(stroke, "cmd-tab", "Cmd+Tab clash on {action}");
-            assert_ne!(stroke, "cmd-space", "Cmd+Space clash on {action}");
-            if stroke == "cmd-h" {
-                assert_eq!(action, "app_menu::HideApp");
-            }
-            if stroke == "cmd-m" {
-                assert_eq!(action, "app_menu::MinimizeWindow");
-            }
-            if stroke == "cmd-q" {
-                assert_eq!(action, "app_menu::QuitApp");
-            }
-        }
-
-        let has = |stroke: &str, pred: &str, action: &str| {
-            all.iter()
-                .any(|(s, p, a)| s == stroke && p == pred && a == action)
-        };
-        assert!(has("cmd-b", "Editor", "gate::ToggleBold"));
-        assert!(has("ctrl-tab", "Library", "library_shell::NextTab"));
-        assert!(has("ctrl-shift-tab", "Library", "library_shell::PreviousTab"));
-        assert!(has("alt-left", "Editor", "gate::WordLeft"));
-        assert!(has("cmd-left", "Editor", "gate::Home"));
-        assert!(has("cmd-up", "Editor", "gate::DocStart"));
-        assert!(has("alt-up", "Editor", "gate::ParaUp"));
-        assert!(has("alt-backspace", "Editor", "gate::DeleteWordLeft"));
-        assert!(has("ctrl-cmd-f", "<global>", "window_chrome::ToggleFullScreen"));
-        assert!(has("alt-cmd-f", "Editor", "find_input::OpenReplace"));
-        assert!(has("alt-cmd-shift-f", "Editor", "toolbar::InsertFootnote"));
-        assert!(has("cmd-[", "Library", "nav_history::NavBack"));
-        assert!(has("cmd-]", "Library", "nav_history::NavForward"));
-    }
-
-    #[cfg(feature = "shot")]
-    #[test]
-    fn windows_linux_bindings_are_unchanged_byte_for_byte() {
-        let cx = gpui::TestAppContext::single();
-        cx.update(|cx| {
-            cx.set_global(KeyOsOverride(KeyOs::WindowsLinux));
-            bind_all(cx);
-        });
-        let keymap = cx.update(|cx| cx.key_bindings());
-        let guard = keymap.borrow();
-        let mut pairs: Vec<(String, String, String)> = Vec::new();
-        for binding in guard.bindings() {
-            let stroke = binding
-                .keystrokes()
-                .iter()
-                .map(|k| k.unparse(KeyOs::WindowsLinux.gpui_os()))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let pred = binding
-                .predicate()
-                .map_or_else(|| "<global>".to_string(), |p| p.to_string());
-            let action = binding.action().name().to_string();
-            assert!(
-                !binding.keystrokes().iter().any(|k| k.modifiers().platform),
-                "unexpected platform modifier on Windows/Linux: {stroke:?} -> {action}"
-            );
-            pairs.push((stroke, pred, action));
-        }
-        assert!(pairs.iter().any(|(s, p, a)| s == "ctrl-b" && p == "Editor" && a == "gate::ToggleBold"));
-        assert!(pairs.iter().any(|(s, p, a)| s == "ctrl-h" && p == "Editor" && a == "find_input::OpenReplace"));
-        assert!(pairs.iter().any(|(s, p, a)| s == "ctrl-left" && p == "Editor" && a == "gate::WordLeft"));
-        assert!(pairs.iter().any(|(s, p, a)| s == "ctrl-home" && p == "Editor" && a == "gate::DocStart"));
-        assert!(pairs.iter().any(|(s, p, a)| s == "f11" && p == "<global>" && a == "window_chrome::ToggleFullScreen"));
-        assert!(!pairs.iter().any(|(_, _, a)| a.starts_with("app_menu::")));
-
-        // Verify `bind_keys` on WindowsLinux passes raw KeyBinding::new specs untouched.
-        let sample = [
-            KeyBinding::new("ctrl-b", crate::editor::ToggleBold, Some("Editor")),
-            KeyBinding::new("ctrl-tab", crate::shell::NextTab, Some("Library")),
-            KeyBinding::new("f11", crate::winchrome::ToggleFullScreen, None),
-        ];
-        let ref_cx = gpui::TestAppContext::single();
-        ref_cx.update(|cx| cx.bind_keys(sample.clone()));
-        let via_keys_cx = gpui::TestAppContext::single();
-        via_keys_cx.update(|cx| {
-            cx.set_global(KeyOsOverride(KeyOs::WindowsLinux));
-            bind_keys(cx, sample);
-        });
-        let raw_km = ref_cx.update(|cx| cx.key_bindings());
-        let routed_km = via_keys_cx.update(|cx| cx.key_bindings());
-        let dump = |km: &std::rc::Rc<std::cell::RefCell<gpui::Keymap>>| -> Vec<(String, String, String)> {
-            km.borrow()
-                .bindings()
-                .map(|b| {
-                    (
-                        b.keystrokes()
-                            .iter()
-                            .map(|k| k.unparse(OperatingSystem::Windows))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                        b.predicate().map_or_else(String::new, |p| p.to_string()),
-                        b.action().name().to_string(),
-                    )
-                })
-                .collect()
-        };
-        assert_eq!(dump(&routed_km), dump(&raw_km));
     }
 }

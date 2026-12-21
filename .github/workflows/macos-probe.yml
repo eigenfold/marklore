@@ -111,7 +111,7 @@ jobs:
           grep -q gpui-fast-apple tree.log
           # Each filter must match at least one test (scripts/cargo-test-nonzero.sh), so a rename cannot empty this list.
           bash scripts/cargo-test-nonzero.sh --each-filter i18n export_css font_catalog -- cargo test --locked -p marklore-core 2>&1 | tee package-core-tests.log
-          bash scripts/cargo-test-nonzero.sh --each-filter desktop parse_args keys:: menu_bar:: winchrome:: diagram:: settings_ui:: macos_default_fonts windows_settings_file_loads ui_font_candidates -- cargo test --locked --features shot -p marklore-gate 2>&1 | tee package-tests.log
+          bash scripts/cargo-test-nonzero.sh --each-filter desktop parse_args keys:: keymap_tests:: menu_bar:: winchrome:: diagram:: settings_ui:: macos_default_fonts windows_settings_file_loads ui_font_candidates -- cargo test --locked --features shot -p marklore-gate 2>&1 | tee package-tests.log
 
       - name: Build and package .app and .dmg
         env:
