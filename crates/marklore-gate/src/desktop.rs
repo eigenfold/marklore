@@ -2057,7 +2057,10 @@ impl crate::shell::Shell {
         if !self.desktop.dry_run && !crate::appshell::scripted() {
             window.activate_window();
         }
-        self.close_settings(window, cx);
+        // Settings show a data move under way; they stay open when the quit is refused for it.
+        if !self.desktop.status.portable_busy {
+            self.close_settings(window, cx);
+        }
         self.disk.quit_after_close = true;
         if self.request_window_close(window, cx) {
             self.finish_window_close(window, cx);
