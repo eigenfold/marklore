@@ -309,8 +309,8 @@ fn replace_line(
     Some(empty)
 }
 
-/// Whether the block at `path` is all its list item or quote holds, or stands before the item's
-/// sublist: without it the item or quote would go with its image, or the sublist run into the marker.
+/// Whether the block at `path` is all its list item or quote holds, or stands before a block
+/// that would run into the marker or task checkbox without it.
 fn holds_its_container(doc: &Document, path: &ImageLine) -> bool {
     let mut next = path.clone();
     match next.steps.last_mut() {
@@ -319,7 +319,21 @@ fn holds_its_container(doc: &Document, path: &ImageLine) -> bool {
     }
     match doc.node(&next) {
         None => true,
-        Some(block) => matches!(path.steps.last(), Some(Step::List(..))) && matches!(block, Block::List { .. }),
+        Some(block) => {
+            let Some(&Step::List(item_ix, 0)) = path.steps.last() else {
+                return false;
+            };
+            if matches!(block, Block::List { .. }) {
+                return true;
+            }
+            let mut list_path = path.clone();
+            list_path.steps.pop();
+            let is_task = matches!(
+                doc.node(&list_path),
+                Some(Block::List { items, .. }) if items.get(item_ix).is_some_and(|i| i.task.is_some())
+            );
+            is_task && !matches!(block, Block::Paragraph(_))
+        }
     }
 }
 
@@ -723,6 +737,39 @@ mod tests {
         assert_eq!(parent.save(), "- [x] \n  - Sub\n");
         let quote = removed("> ![A](a.png)\n", Step::Quote(0));
         assert!(matches!(&quote.blocks[0].block, Block::Quote(children) if children.len() == 1));
+    }
+
+    #[test]
+    fn removing_the_only_image_of_a_task_keeps_a_following_quote_code_or_heading() {
+        let remove_first = |src: &str| {
+            let mut doc = Document::open(src);
+            let line = ImageLine { block: 0, steps: vec![Step::List(0, 0)], cell: None };
+            remove_image(&doc, ImagePlace { line, index: 0 }).expect("removal").apply(&mut doc);
+            doc
+        };
+        for (body, kind) in [
+            ("  > Quote\n", "quote"),
+            ("  ```rs\n  let x = 1;\n  ```\n", "code"),
+            ("  ## Sub\n", "heading"),
+        ] {
+            let src = format!("- [x] ![A](a.png)\n\n{body}");
+            let saved = remove_first(&src).save();
+            assert_eq!(saved, format!("- [x] \n\n{body}"), "{kind}");
+            let reopened = Document::open(&saved);
+            let Block::List { items, .. } = &reopened.blocks[0].block else {
+                panic!("expected list for {kind}: {:?}", reopened.blocks[0].block);
+            };
+            assert_eq!(items[0].task, Some(true), "{kind}");
+            let kept = items[0].blocks.iter().any(|b| match kind {
+                "quote" => matches!(b, Block::Quote(_)),
+                "code" => matches!(b, Block::Raw { kind: crate::model::RawKind::Code, .. }),
+                "heading" => matches!(b, Block::Heading { level: 2, .. }),
+                _ => unreachable!(),
+            });
+            assert!(kept, "missing {kind} block in {:?}", items[0].blocks);
+        }
+        let para = remove_first("- [x] ![A](a.png)\n\n  Body\n");
+        assert_eq!(para.save(), "- [x] Body\n");
     }
 
     #[test]
