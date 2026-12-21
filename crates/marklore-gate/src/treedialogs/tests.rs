@@ -916,6 +916,40 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn backlink_repair_does_not_replace_an_active_composition() {
+        gpui::TestAppContext::single().update(|cx| {
+            let before = "a [T](old.md)\n";
+            let ed = reload_test_editor("Note.md".into(), before, cx);
+            ed.update(cx, |ed, cx| {
+                ed.marked = Some(0..1);
+                assert!(!ed.has_changes());
+                ed.reload_external_text("a [T](new.md)\n", cx);
+                assert_eq!(ed.marked, Some(0..1));
+                assert_eq!(ed.saved_text().as_str(), before);
+                assert_eq!(ed.file_text(), before);
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn draft_link_patch_cannot_drop_an_active_composition() {
+        gpui::TestAppContext::single().update(|cx| {
+            let before = "a [T](old.md)\n";
+            let patch = treeops::DraftPatch::from_texts("Note.md".into(), before.into(), "a [T](new.md)\n".into());
+            let ed = reload_test_editor(patch.path.clone(), before, cx);
+            ed.update(cx, |ed, cx| {
+                ed.marked = Some(0..1);
+                let applied = ed.apply_draft_patch(&patch, cx);
+                assert!(applied.skipped_conflicts > 0);
+                assert_eq!(ed.marked, Some(0..1));
+                assert_eq!(ed.file_text(), before);
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn completion_reload_keeps_an_inline_edit_in_progress() {
         gpui::TestAppContext::single().update(|cx| {
             let path = PathBuf::from("Note.md");

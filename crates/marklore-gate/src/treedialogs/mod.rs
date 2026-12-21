@@ -2615,7 +2615,7 @@ impl Shell {
         for (tab, ed_ent, ed_id) in self.tabs.iter().filter_map(|t| t.editor().map(|e| (t, e, e.entity_id()))) {
             let key = treeops::path_key(&tab.path.to_string_lossy());
             let reload = reloads.get(&ed_id).filter(|(path, _)| path == &tab.path);
-            if rewritten_keys.contains(&key) {
+            if rewritten_keys.contains(&key) && !ed_ent.read(cx).has_active_input(cx) {
                 let rewrite = disk_rewrite_map.get(&key).copied();
                 let (has_changes, saved_matches) = {
                     let ed = ed_ent.read(cx);

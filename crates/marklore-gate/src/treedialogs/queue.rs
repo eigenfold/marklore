@@ -2500,11 +2500,12 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 let np = np.clone();
                                 ed.update(cx, |e, cx| {
                                     if let Some(text) = disk_text {
-                                        if !e.has_changes() {
-                                            e.reload_external_text(&text, cx);
+                                        if e.reload_external_text(&text, cx) {
                                             e.notify_index_saved(&text, cx);
                                             shell.disk.conflicts.remove(&editor_id);
-                                        } else if let Some(bt) = before_text
+                                        } else if !e.has_active_input(cx)
+                                            && e.has_changes()
+                                            && let Some(bt) = before_text
                                             && *e.saved_text() == bt
                                         {
                                             let patch = treeops::DraftPatch::from_texts(

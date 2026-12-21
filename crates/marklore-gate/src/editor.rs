@@ -612,11 +612,11 @@ impl Editor {
         patch: &marklore_core::treeops::DraftPatch,
         cx: &mut Context<Self>,
     ) -> marklore_core::treeops::AppliedDraftPatch {
-        if self.is_diff() {
+        if self.is_diff() || self.has_active_input(cx) {
             return marklore_core::treeops::AppliedDraftPatch {
-                text: self.saved_text().clone(),
+                text: if self.is_diff() { self.saved_text().clone() } else { self.file_text() },
                 applied_edits: Vec::new(),
-                skipped_conflicts: 0,
+                skipped_conflicts: if self.is_diff() { 0 } else { patch.edits.len() },
             };
         }
         if !self.modes.is_source() && !self.modes.sync_echo_guard.get() {
@@ -3074,10 +3074,14 @@ impl Editor {
     /// the file this note saved against: forget its identity so a later save never compares against a stale one.
     pub(crate) fn forget_saved_identity(&mut self) { self.baseline.forget_saved_id(); }
     /// Backlink repair rewrote a file with no unsaved edits: take its text whole, then clear the file id.
-    pub(crate) fn reload_external_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub(crate) fn reload_external_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if crate::extsync::editor_dirty_for_sync(self, cx) || self.has_changes() {
+            return false;
+        }
         self.baseline.rebase_keep_id(text.to_string());
         self.replace_whole_document_text(text, cx);
         self.forget_saved_identity();
+        true
     }
     /// Replaces the document and its baseline together (generated folder index title); file id kept.
     /// Only a generated folder index: in any other editor it would drop the draft, so it does nothing.

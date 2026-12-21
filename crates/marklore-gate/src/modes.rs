@@ -505,6 +505,13 @@ impl Editor {
             || self.index_view.as_ref().is_some_and(|ix| ix.title_edit.is_some())
     }
 
+    /// A text patch can merge ordinary draft edits, but rebuilding the
+    /// document would discard a live input session or its marked range.
+    pub(crate) fn has_active_input(&self, cx: &App) -> bool {
+        self.has_uncommitted_inline_edit()
+            || self.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some())
+    }
+
     /// The note's text as saving writes it.
     pub(crate) fn note_text(&self) -> String {
         if self.modes.is_source() || self.modes.source_pending {
