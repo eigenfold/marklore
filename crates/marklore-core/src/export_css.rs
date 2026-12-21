@@ -462,6 +462,17 @@ details:not(.front-matter):not(.fm-more):not(.note-section) > summary::before {
 details:not(.front-matter):not(.fm-more):not(.note-section)[open] > summary::before {
   transform: rotate(90deg);
 }
+/* The triangle's clip-path also clips hits. Cover the inset independently. */
+@media screen {
+  body:not(.export-folds-expanded) details:not(.front-matter):not(.fm-more):not(.note-section) > summary::after {
+    content: "";
+    position: absolute;
+    left: -24px;
+    top: calc(var(--exp-lh) * 0.5em - 12px);
+    width: 24px;
+    height: 24px;
+  }
+}
 details:not(.front-matter):not(.fm-more):not(.note-section) > summary:hover::before {
   background: var(--accent);
 }

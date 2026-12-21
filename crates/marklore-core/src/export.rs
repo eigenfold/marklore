@@ -3978,6 +3978,22 @@ mod tests {
     }
 
     #[test]
+    fn interactive_fold_hit_box_covers_the_inset_without_moving_the_triangle() {
+        let md = "<details>\n<summary>Label</summary>\n\nBody\n\n</details>\n";
+        let out = export_html_document(md, &test_opts(), &mut PlainFormulaRenderer, &NoopHighlighter).unwrap();
+        let fold = "details[data-export-fold]:not(.front-matter):not(.fm-more):not(.note-section) > summary";
+        let rule = |selector: &str| out.html.split_once(selector).unwrap().1.split_once('}').unwrap().0;
+        let hit = rule(&format!("body:not(.export-folds-expanded) {fold}::after {{"));
+        assert!(hit.contains("position: absolute;") && hit.contains("content: \"\";"));
+        assert!(hit.contains("left: -24px;") && hit.contains("top: calc(var(--exp-lh) * 0.5em - 12px);"));
+        assert!(hit.contains("width: 24px;") && hit.contains("height: 24px;"));
+        assert!(!hit.contains("clip-path") && !hit.contains("pointer-events: none"));
+        let arrow = rule(&format!("{fold}::before {{"));
+        assert!(arrow.contains("left: -18px;") && arrow.contains("top: calc(var(--exp-lh) * 0.5em - 6px);"));
+        assert!(arrow.contains("width: 12px;") && arrow.contains("height: 12px;"));
+    }
+
+    #[test]
     fn details_respect_open_attr_and_match_prose_fold_css() {
         let md = "<details>\n<summary>Closed <code>code</code></summary>\n\nHidden\n\n</details>\n\n<details open>\n<summary>Open **bold**</summary>\n\nShown\n\n</details>\n";
         let interactive = export_html_document(md, &test_opts(), &mut PlainFormulaRenderer, &NoopHighlighter).unwrap();
