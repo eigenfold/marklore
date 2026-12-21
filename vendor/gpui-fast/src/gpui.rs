@@ -149,6 +149,8 @@ pub use fast::stats::LayoutStats;
 /// marklore: scroll-layer decisions so far (without layer, painted, composited).
 pub use fast::layers::policy::decision_counts as scroll_layer_decisions;
 pub use fast::layers::policy::bypass_reasons as scroll_layer_bypass_reasons;
+/// marklore: what each frame of a scrolled `list` and each row it rendered cost.
+pub use fast::layers::trace as scroll_trace;
 /// marklore: thread-safe pre-shaper warming `RecentShapes` off the UI thread.
 pub use fast::text::BackgroundTextShaper;
 pub use geometry::*;

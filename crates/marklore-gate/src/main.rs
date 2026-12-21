@@ -76,6 +76,7 @@ mod rawdraw;
 #[cfg_attr(feature = "fast", allow(dead_code))]
 mod save_dialog_pre;
 mod scroll_prefetch;
+mod scroll_trace;
 mod scrollbar;
 mod sectionfold;
 mod sections;
@@ -1061,6 +1062,7 @@ fn main() {
     app.run(move |cx: &mut App| {
         startup::mark("app running");
         ai_runs::recover(cx);
+        scroll_trace::start(cx);
         let guard = single_guard.take();
         let backend = if cfg!(feature = "fast") { "gpui-fast 0.1.22" } else { "gpui-pre 0.3.16" };
         cx.set_global(AppHost {

@@ -59,6 +59,7 @@ use crate::{
             reuse,
             scene::{LayerContent, LayerPart, move_primitive},
             tiles::part_tile_hashes,
+            trace,
         },
     },
     point, px,
@@ -1096,7 +1097,9 @@ pub(crate) fn spanned_render_item(
         cx.entities.mark_access_boundary();
         let start = reads_len();
         let states = window.next_frame.accessed_element_states.len();
+        let step = trace::step(window);
         let element = render_item(ix, window, cx);
+        trace::rendered(ix, step);
         RENDERED_ROW.set(Some((ix, start, states)));
         element
     })
@@ -1847,6 +1850,10 @@ pub(crate) fn begin_list(
     } else {
         Mode::Repaint
     };
+    trace::note_layer(match mode {
+        Mode::Extend => trace::ListLayerUse::Extended,
+        Mode::Repaint => trace::ListLayerUse::Repainted,
+    });
     let frame = RowsFrame {
         mode,
         list: Some(version.id()),
@@ -2435,9 +2442,11 @@ pub(crate) fn end_list(
         };
         let origin = point(anchor_origin.x, top);
         let began = begin_row(window, list, row);
+        let step = trace::step(window);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             element.prepaint_at(origin, window, cx);
         });
+        trace::prepainted(window, row, step);
         if began {
             end_row(window, list);
         }
@@ -2579,7 +2588,9 @@ pub(crate) fn end_paint_list(window: &mut Window, cx: &mut App, state: &crate::L
             continue;
         }
         paint_row(window, cx, Some(row), |window, cx| {
-            element.paint(window, cx)
+            let step = trace::step(window);
+            element.paint(window, cx);
+            trace::painted(window, row, step);
         });
     }
     if !skipped.is_empty()
