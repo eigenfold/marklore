@@ -962,6 +962,49 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn a_repair_is_undoable_only_over_the_text_the_note_was_read_from() {
+        gpui::TestAppContext::single().update(|cx| {
+            let path = PathBuf::from("Note.md");
+            let (before, repaired) = ("a [T](old.md)\n", "a [T](new.md)\n");
+            let ed = reload_test_editor(path.clone(), before, cx);
+            ed.update(cx, |ed, cx| {
+                assert_eq!(take_repaired_text(ed, &path, Some(before.into()), repaired, cx), (true, 0));
+                assert_eq!((ed.saved_text().as_str(), ed.file_text().as_str()), (repaired, repaired));
+                assert_eq!(ed.undo.past.len(), 1);
+            });
+
+            // Another program had added a line that this note never read.
+            let (other, repaired) = ("a [T](old.md)\nadded\n", "a [T](new.md)\nadded\n");
+            let ed = reload_test_editor(path.clone(), before, cx);
+            ed.update(cx, |ed, cx| {
+                assert_eq!(take_repaired_text(ed, &path, Some(other.into()), repaired, cx), (true, 0));
+                assert_eq!((ed.saved_text().as_str(), ed.file_text().as_str()), (repaired, repaired));
+                assert!(ed.undo.past.is_empty(), "undo must not bring back text without the added line");
+                assert!(!ed.has_changes());
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_repair_left_out_while_typing_is_counted() {
+        gpui::TestAppContext::single().update(|cx| {
+            let path = PathBuf::from("Note.md");
+            let (before, repaired) = ("a [T](old.md)\n", "a [T](new.md)\n");
+            for read_from in [before, "another text\n"] {
+                let ed = reload_test_editor(path.clone(), before, cx);
+                ed.update(cx, |ed, cx| {
+                    ed.marked = Some(0..1);
+                    assert_eq!(take_repaired_text(ed, &path, Some(read_from.into()), repaired, cx), (false, 1));
+                    assert_eq!(ed.marked, Some(0..1));
+                    assert_eq!((ed.saved_text().as_str(), ed.file_text().as_str()), (before, before));
+                });
+            }
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn draft_link_patch_cannot_drop_an_active_composition() {
         gpui::TestAppContext::single().update(|cx| {
             let before = "a [T](old.md)\n";

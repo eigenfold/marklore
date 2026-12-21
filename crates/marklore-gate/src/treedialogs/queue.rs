@@ -339,6 +339,40 @@ pub(super) fn reload_clean_editor(
     true
 }
 
+/// Gives an open note the text a backlink repair wrote. The repair is an undo step only when the note
+/// was read from the very text the repair started with (`before`): undoing it over a file another
+/// program had changed meanwhile would put the stale text back. Returns whether the note now follows
+/// the file, and how many edits were left out because of what is being typed.
+pub(super) fn take_repaired_text(
+    ed: &mut crate::editor::Editor,
+    path: &Path,
+    before: Option<String>,
+    text: &str,
+    cx: &mut Context<crate::editor::Editor>,
+) -> (bool, usize) {
+    if ed.file.as_path() == path && ed.saved_text() == text {
+        return (true, 0);
+    }
+    let before = before.filter(|before| ed.file.as_path() == path && ed.saved_text() == before);
+    let Some(before) = before else {
+        let taken = reload_clean_editor(ed, path, None, text, cx);
+        if taken {
+            ed.forget_saved_identity();
+        }
+        return (taken, usize::from(!taken));
+    };
+    if ed.reload_external_text(text, cx) {
+        return (true, 0);
+    }
+    if ed.has_active_input(cx) || !ed.has_changes() {
+        return (false, 1);
+    }
+    let patch = treeops::DraftPatch::from_texts(path.to_path_buf(), before, text.to_owned());
+    let applied = ed.apply_draft_patch(&patch, cx);
+    ed.mark_saved_external(text.to_owned());
+    (true, applied.skipped_conflicts)
+}
+
 /// Rereads a rewrite with no returned text, using the editor's text at dispatch as the baseline.
 pub(super) fn reread_rewritten_editor(
     id: gpui::EntityId,
@@ -2497,22 +2531,9 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 let np = np.clone();
                                 ed.update(cx, |e, cx| {
                                     if let Some(text) = disk_text {
-                                        if e.reload_external_text(&text, cx) {
-                                            e.notify_index_saved(&text, cx);
-                                            shell.disk.conflicts.remove(&editor_id);
-                                        } else if !e.has_active_input(cx)
-                                            && e.has_changes()
-                                            && let Some(bt) = before_text
-                                            && *e.saved_text() == bt
-                                        {
-                                            let patch = treeops::DraftPatch::from_texts(
-                                                np,
-                                                bt,
-                                                text.clone(),
-                                            );
-                                            let applied = e.apply_draft_patch(&patch, cx);
-                                            conflicts += applied.skipped_conflicts;
-                                            e.mark_saved_external(text.clone());
+                                        let (taken, skipped) = take_repaired_text(e, &np, before_text, &text, cx);
+                                        conflicts += skipped;
+                                        if taken {
                                             e.notify_index_saved(&text, cx);
                                             shell.disk.conflicts.remove(&editor_id);
                                         }
