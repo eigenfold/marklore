@@ -74,6 +74,7 @@ struct MoveImage {
     start: Point<Pixels>,
     active: bool,
     marker: Option<DropMarker>,
+    doc_rev: u64,
 }
 
 /// HTML images drawn in the last frame: their block, where, and the width
@@ -168,6 +169,7 @@ struct ShownDivider {
 struct DividerDrag {
     start: ShownDivider,
     x: Pixels,
+    doc_rev: u64,
 }
 
 /// An image of a line of images as drawn: image `index` of top-level block
@@ -198,6 +200,7 @@ struct Drag {
     /// A centred image alone grows on both sides at once.
     factor: f32,
     share: Option<f32>,
+    doc_rev: u64,
 }
 
 pub(crate) struct ImageBoxInputs {
@@ -738,7 +741,7 @@ impl Editor {
             return None;
         }
         if let Some(start) = self.divider_at(pos) {
-            self.img_edit.divider_drag = Some(DividerDrag { start, x: pos.x });
+            self.img_edit.divider_drag = Some(DividerDrag { start, x: pos.x, doc_rev: self.doc_rev });
             self.set_img_drag_fast(true);
             cx.notify();
             return Some(self.focus.clone());
@@ -755,6 +758,7 @@ impl Editor {
                         dir: if k == 1 { 1.0 } else { -1.0 },
                         factor: if alone && centred { 2.0 } else { 1.0 },
                         share: None,
+                        doc_rev: self.doc_rev,
                     });
                     self.set_img_drag_fast(true);
                     cx.notify();
@@ -767,7 +771,7 @@ impl Editor {
             let source = hit.place();
             self.select_image(source.clone(), cx);
             if source.can_move() {
-                self.img_edit.moving = Some(MoveImage { source, start: pos, active: false, marker: None });
+                self.img_edit.moving = Some(MoveImage { source, start: pos, active: false, marker: None, doc_rev: self.doc_rev });
                 self.set_img_drag_fast(true);
             }
             return Some(self.focus.clone());
@@ -790,7 +794,17 @@ impl Editor {
         None
     }
 
+    fn image_gesture_stale(&self) -> bool {
+        self.img_edit.moving.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev)
+            || self.img_edit.divider_drag.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev)
+            || self.img_edit.drag.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev)
+    }
+
     fn image_mouse_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.image_gesture_stale() {
+            self.cancel_image_gesture(cx);
+            return;
+        }
         if let Some(d) = self.img_edit.divider_drag.as_ref() {
             let divider = &d.start.divider;
             let delta = f32::from(pos.x - d.x) / f32::from(d.start.room) * 100.0;
@@ -828,6 +842,10 @@ impl Editor {
     }
 
     fn image_mouse_up(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.image_gesture_stale() {
+            self.cancel_image_gesture(cx);
+            return;
+        }
         self.set_img_drag_fast(false);
         if let Some(drag) = self.img_edit.moving.take() {
             if drag.active {
@@ -864,12 +882,13 @@ impl Editor {
         let move_cancelled = self.img_edit.moving.take().is_some();
         let resize_cancelled = self.img_edit.drag.take().is_some();
         let divider = self.img_edit.divider_drag.take();
+        let preview_cancelled = self.img_edit.hits.preview.take().is_some();
         if let Some(drag) = &divider {
-            self.img_edit.hits.preview.take();
+            self.img_edit.hovered_divider = None;
             let block = drag.start.divider.block();
             self.remeasure_doc_block(block);
         }
-        let cancelled = move_cancelled || resize_cancelled || divider.is_some();
+        let cancelled = move_cancelled || resize_cancelled || divider.is_some() || preview_cancelled;
         if cancelled {
             cx.notify();
         }
@@ -2083,6 +2102,7 @@ mod tests {
                     dir: 1.0,
                     factor: 1.0,
                     share: Some(50.0),
+                    doc_rev: ed.doc_rev,
                 });
                 ed.undo(&crate::editor::Undo, window, cx);
                 assert!(ed.img_edit.drag.is_none());
@@ -2109,6 +2129,7 @@ mod tests {
                     start: point(px(10.0), px(10.0)),
                     active: true,
                     marker: None,
+                    doc_rev: ed.doc_rev,
                 });
                 ed.redo(&crate::editor::Redo, window, cx);
                 assert!(ed.img_edit.moving.is_none());
@@ -2133,7 +2154,7 @@ mod tests {
                     room: px(600.0),
                     shares: [30.0, 68.0],
                 };
-                ed.img_edit.divider_drag = Some(DividerDrag { start, x: px(0.0) });
+                ed.img_edit.divider_drag = Some(DividerDrag { start, x: px(0.0), doc_rev: ed.doc_rev });
                 ed.img_edit.hits.preview.replace(Some((divider, [70.0, 28.0])));
                 ed.undo(&crate::editor::Undo, window, cx);
                 assert!(ed.img_edit.divider_drag.is_none());
@@ -2167,12 +2188,14 @@ mod tests {
                     dir: 1.0,
                     factor: 1.0,
                     share: Some(50.0),
+                    doc_rev: ed.doc_rev,
                 });
                 ed.img_edit.moving = Some(MoveImage {
                     source: first.clone(),
                     start: point(px(10.0), px(10.0)),
                     active: true,
                     marker: None,
+                    doc_rev: ed.doc_rev,
                 });
                 ed.bump_rev();
                 ed.snapshot_images();
@@ -2185,6 +2208,117 @@ mod tests {
                 ed.doc = marklore_core::Document::open(src);
                 ed.snapshot_images();
                 assert!(ed.img_edit.selected.is_none(), "same src with different alt must drop selection");
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn ordinary_edit_cancels_image_gestures_and_preview_on_release_before_next_frame() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            // Select A, start a resize, delete A by an ordinary edit, release without a frame:
+            // B shifts to index 0 and its source must remain unchanged.
+            let src = "![A](a.png) ![B](b.png)\n";
+            let editor = crate::editor::state_tests::test_editor("edit-resize.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let first = ImagePlace { line: TextPath::top(0), index: 0 };
+                ed.select_image(first.clone(), cx);
+                assert_eq!(ed.img_edit.selected, Some(first));
+                assert!(ed.img_edit.selected_id.is_some());
+                assert!(ed.selection_range().is_some());
+                ed.img_edit.drag = Some(Drag {
+                    image: ShownImage {
+                        block: 0,
+                        steps: Vec::new(),
+                        index: 0,
+                        bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(100.0), px(80.0))),
+                        caption_bounds: None,
+                        rel_y: px(0.0),
+                        caption_rel_y: px(0.0),
+                        room: px(600.0),
+                        row: false,
+                    },
+                    x0: px(100.0),
+                    dir: 1.0,
+                    factor: 1.0,
+                    share: None,
+                    doc_rev: ed.doc_rev,
+                });
+                ed.image_mouse_move(point(px(300.0), px(40.0)), cx);
+                assert_eq!(ed.img_edit.drag.as_ref().and_then(|d| d.share), Some(50.0));
+
+                let rev_before = ed.doc_rev;
+                assert!(ed.delete_selection_and_land(cx));
+                assert_ne!(ed.doc_rev, rev_before);
+                let after_delete = ed.file_text();
+                assert!(after_delete.contains("![B](b.png)"));
+                assert!(!after_delete.contains("a.png"));
+
+                ed.image_mouse_up(point(px(300.0), px(40.0)), cx);
+                assert!(ed.img_edit.drag.is_none());
+                assert_eq!(ed.file_text(), after_delete);
+            });
+
+            // Divider drag + preview + ordinary edit, then release without a frame:
+            // cancels the divider drag and preview so B and C keep their widths.
+            let src = "<img src=\"a.png\" alt=\"A\" width=\"32%\"> <img src=\"b.png\" alt=\"B\" width=\"32%\"> <img src=\"c.png\" alt=\"C\" width=\"32%\">\n";
+            let editor = crate::editor::state_tests::test_editor("edit-divider.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let line = ImageLine::top(0);
+                ed.select_image(ImagePlace { line: line.clone(), index: 0 }, cx);
+                let divider = Divider { layout: DividerLayout::Row(line), left: 0 };
+                let start = ShownDivider {
+                    divider,
+                    bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(8.0), px(80.0))),
+                    rel_y: px(0.0),
+                    room: px(600.0),
+                    shares: [32.0, 32.0],
+                };
+                ed.img_edit.divider_drag = Some(DividerDrag { start, x: px(0.0), doc_rev: ed.doc_rev });
+                ed.image_mouse_move(point(px(60.0), px(40.0)), cx);
+                assert!(ed.img_edit.hits.preview.borrow().is_some());
+
+                assert!(ed.delete_selection_and_land(cx));
+                let after_delete = ed.file_text();
+                assert!(after_delete.contains("alt=\"B\" width=\"32%\""));
+                assert!(after_delete.contains("alt=\"C\" width=\"32%\""));
+                assert!(!after_delete.contains("a.png"));
+
+                ed.image_mouse_up(point(px(60.0), px(40.0)), cx);
+                assert!(ed.img_edit.divider_drag.is_none());
+                assert!(ed.img_edit.hits.preview.borrow().is_none());
+                assert_eq!(ed.file_text(), after_delete);
+            });
+
+            // Move drag + ordinary edit, then release without a frame:
+            // cancels the move gesture and its drop marker without touching B.
+            let src = "![A](a.png) ![B](b.png)\n";
+            let editor = crate::editor::state_tests::test_editor("edit-move.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let first = ImagePlace { line: TextPath::top(0), index: 0 };
+                ed.select_image(first.clone(), cx);
+                ed.img_edit.moving = Some(MoveImage {
+                    source: first,
+                    start: point(px(10.0), px(10.0)),
+                    active: true,
+                    marker: Some(DropMarker {
+                        target: DropTarget::Gap(1),
+                        line: Bounds::new(point(px(0.0), px(80.0)), size(px(100.0), px(3.0))),
+                    }),
+                    doc_rev: ed.doc_rev,
+                });
+                assert!(ed.delete_selection_and_land(cx));
+                let after_delete = ed.file_text();
+                assert!(after_delete.contains("![B](b.png)"));
+                assert!(!after_delete.contains("a.png"));
+
+                ed.image_mouse_up(point(px(10.0), px(10.0)), cx);
+                assert!(ed.img_edit.moving.is_none());
+                assert_eq!(ed.file_text(), after_delete);
             });
         });
     }
