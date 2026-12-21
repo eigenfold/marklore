@@ -153,8 +153,9 @@ while IFS= read -r f; do
   if (( n > LINE_LIMIT )); then echo "lines:$rel $n" >> "$cur"; fi
 done < <(find "$ROOT/crates" -name '*.rs' -path '*/src/*')
 
-# God objects: files carrying `impl Editor` / `impl Shell`, and their pub fields.
-count_impl_files() { grep -rlE "^impl(<[^>]*>)? $1( |\{|$)" "$GATE" --include='*.rs' | wc -l | tr -d ' '; }
+# God objects: files carrying `impl Editor` / `impl Shell` (also by path, `impl crate::shell::Shell`),
+# and their pub fields.
+count_impl_files() { grep -rlE "^impl(<[^>]*>)? ([A-Za-z_][A-Za-z0-9_]*::)*$1( |\{|$)" "$GATE" --include='*.rs' | wc -l | tr -d ' '; }
 # Any visibility (`pub`, `pub(crate)`, `pub(in ...)`), attributes on the same line, raw names,
 # and a visibility alone on its line with the field below it (comments and attributes between).
 count_pub_fields() {
