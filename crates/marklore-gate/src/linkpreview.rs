@@ -184,6 +184,7 @@ pub struct PreviewLoaded {
     pub user_scrolled: Cell<bool>,
     pub is_footnote_preview: bool,
     selection: Rc<RefCell<Option<interact::PreviewSelection>>>,
+    pending_drag: Cell<Option<Point<Pixels>>>,
     pub(crate) painted_flats: Rc<RefCell<Vec<(TextPath, Bounds<Pixels>, Rc<BlockLayout>)>>>,
     pending_link_click: Rc<RefCell<Option<(String, Point<Pixels>)>>>,
 }
@@ -490,6 +491,16 @@ pub struct NotePeek {
 }
 
 impl PreviewLoaded {
+    fn drag_selection_to(&self, pos: Point<Pixels>) -> bool {
+        let mut selection = self.selection.borrow_mut();
+        let Some(s) = selection.as_mut().filter(|s| s.dragging) else { return false };
+        let Some((path, at, _)) = interact::hit_painted_flat(&self.painted_flats.borrow(), pos) else { return false };
+        let head = interact::PreviewPoint { path, at };
+        if s.head == head { return false; }
+        s.head = head;
+        true
+    }
+
     /// The last row drawn (not folded away, not an anchor, not a footnote
     /// definition); worked out when the card loads and when a fold changes,
     /// not on every render.
@@ -1466,6 +1477,7 @@ impl NotePeek {
                 user_scrolled: Cell::new(false),
                 is_footnote_preview: true,
                 selection: Rc::new(RefCell::new(None)),
+                pending_drag: Cell::new(None),
                 painted_flats: Rc::new(RefCell::new(Vec::new())),
                 pending_link_click: Rc::new(RefCell::new(None)),
             };
@@ -1737,6 +1749,7 @@ impl NotePeek {
             user_scrolled: Cell::new(user_scrolled_initial),
             is_footnote_preview: false,
             selection: Rc::new(RefCell::new(None)),
+            pending_drag: Cell::new(None),
             painted_flats: Rc::new(RefCell::new(Vec::new())),
             pending_link_click: Rc::new(RefCell::new(None)),
         };
@@ -1880,6 +1893,7 @@ impl NotePeek {
             user_scrolled: Cell::new(prev_user_scrolled),
             is_footnote_preview: old.is_footnote_preview,
             selection: old.selection,
+            pending_drag: Cell::new(None),
             painted_flats: Rc::new(RefCell::new(Vec::new())),
             pending_link_click: Rc::new(RefCell::new(None)),
         };

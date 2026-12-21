@@ -2552,8 +2552,9 @@ impl TableHits {
 
     /// Whether `pos` is on a part of cell `path` scrolled out of view.
     pub fn hides(&self, path: &TextPath, pos: gpui::Point<Pixels>) -> bool {
+        if path.cell.is_none() { return false; }
         let table = TextPath { cell: None, ..path.clone() };
-        path.cell.is_some() && self.0.borrow().get(&table).is_some_and(|b| !b.shows(pos))
+        self.0.borrow().get(&table).is_some_and(|b| !b.shows(pos))
     }
 
     /// The drawn tables in reading order.

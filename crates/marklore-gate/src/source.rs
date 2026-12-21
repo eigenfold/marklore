@@ -506,6 +506,7 @@ pub struct SourceView {
     pub(crate) painted: HitMap<HashMap<usize, (Bounds<Pixels>, Rc<WrappedLine>)>>,
     wrap_w: Rc<Cell<Pixels>>,
     dragging: bool,
+    pending_drag: Option<(u64, Point<Pixels>)>,
     reveal: bool,
     reveal_center: bool,
     reveal_tries: u8,
@@ -579,6 +580,7 @@ impl SourceView {
             painted: HitMap::default(),
             wrap_w: Rc::new(Cell::new(px(0.0))),
             dragging: false,
+            pending_drag: None,
             reveal: false,
             reveal_center: false,
             reveal_tries: 0,
@@ -1315,6 +1317,8 @@ impl SourceView {
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_drag = None;
+        self.dragging = false;
         window.focus(&self.focus, cx);
         let _ = self.editor.update(cx, |e, cx| {
             e.close_ctx_menu(false, window, cx);
@@ -1376,12 +1380,37 @@ impl SourceView {
         self.moved(cx);
     }
 
-    fn mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn mouse_move(&mut self, ev: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
         if !self.dragging || ev.pressed_button != Some(MouseButton::Left) {
+            self.flush_drag(cx);
             self.dragging = false;
             return;
         }
-        let hit = self.index_at(ev.position);
+        if self.pending_drag.replace((self.rev, ev.position)).is_none() {
+            let view = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = view.update(cx, |v, cx| v.flush_drag(cx));
+            });
+        }
+    }
+
+    fn flush_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some((rev, pos)) = self.pending_drag.take()
+            && self.dragging && rev == self.rev
+        {
+            self.drag_to(pos, cx);
+        }
+    }
+
+    fn mouse_up(&mut self, ev: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.dragging && self.pending_drag.take().is_none_or(|(rev, _)| rev == self.rev) {
+            self.drag_to(ev.position, cx);
+        }
+        self.dragging = false;
+    }
+
+    fn drag_to(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let hit = self.index_at(pos);
         self.commit_composition(cx);
         if let Some(at) = hit {
             if at != self.buf.head {
@@ -1977,9 +2006,9 @@ impl Render for SourceView {
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, w, cx| v.mouse_down(ev, w, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|v, ev: &MouseDownEvent, w, cx| v.right_mouse_down(ev, w, cx)))
-            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| v.mouse_move(ev, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
+            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, w, cx| v.mouse_move(ev, w, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             // The line numbers' column, down the whole view (`.cm-gutters`).
             .child(div().absolute().top_0().bottom_0().left_0().w(gutter_w).bg(gutter).border_r_1().border_color(gutter_rule))
             .child(

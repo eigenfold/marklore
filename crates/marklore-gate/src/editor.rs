@@ -1612,6 +1612,8 @@ impl Editor {
         self.clear_index_focus();
         self.clear_pointer_competing_scroll();
         self.drag.gap_origin = None;
+        self.drag.last_pos = press_pos;
+        self.drag.before_draw = None;
         self.dismiss_link_tooltip(true, cx);
         // The formula being edited: a single press leaves the popover as it is;
         // a double click cancels it so the formula is selected whole.
@@ -1758,6 +1760,7 @@ impl Editor {
         self.autoscroll_task = None;
         self.drag.last_pos = None;
         self.drag.gap_origin = None;
+        self.drag.before_draw = None;
         self.drag.pending_drag_sample = None;
         if self.release_atom_press(window, cx) {
             return;
@@ -1803,33 +1806,24 @@ impl Editor {
 
     /// The pointer moved with a drag going on: past the top or bottom of the
     /// view, scroll that way (as a browser does) until it comes back.
-    pub(crate) fn drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+    pub(crate) fn drag_move(&mut self, ev: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
         if ev.pressed_button != Some(MouseButton::Left) {
             self.autoscroll = None;
             return;
         }
-        self.drag.last_pos = Some(ev.position);
-        if let Some(p) = self.pressed.as_mut()
-            && let Some(down) = p.press_pos
-        {
-            let dx = f32::from(ev.position.x - down.x).abs();
-            let dy = f32::from(ev.position.y - down.y).abs();
-            if dx > 4.0 || dy > 4.0 {
-                p.moved = true;
-            }
-        }
-        self.promote_pending_atom_drag(ev, cx);
+        self.note_drag_position(ev, cx);
         let view = self.effective_drag_viewport();
         let y = ev.position.y;
         if y >= view.top() && y < view.bottom() {
             self.autoscroll = None;
             self.drag.pending_drag_sample = None;
-            self.drag_pointer_in_viewport(ev, cx);
+            self.drag_pointer_in_viewport(ev.position, window, cx);
             return;
         }
         if !self.dragging {
             return;
         }
+        self.flush_drag_move(cx);
         self.autoscroll = Some(ev.position);
         if self.smooth_scroll.is_animating() {
             self.smooth_scroll.cancel();
@@ -4698,10 +4692,10 @@ impl Render for Editor {
                 e.focus_bubble(window, cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|e, ev: &gpui::MouseUpEvent, window, cx| {
-                if !e.handle_index_drag_up(ev.position, cx) { e.release(window, cx); }
+                if !e.handle_index_drag_up(ev.position, cx) { e.release_at(ev, window, cx); }
             }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|e, ev: &gpui::MouseUpEvent, window, cx| {
-                if !e.handle_index_drag_up(ev.position, cx) { e.release(window, cx); }
+                if !e.handle_index_drag_up(ev.position, cx) { e.release_at(ev, window, cx); }
             }))
             // A drag past the window's edge: the window holds the mouse, but
             // no element is under the pointer there, so this listens to every

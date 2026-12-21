@@ -85,3 +85,137 @@ fn swap_document_retitles_a_generated_folder_index() {
         });
     });
 }
+
+mod drag {
+    use super::*;
+    use crate::modes::Mode;
+    use gpui::{Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window, point, px};
+    use marklore_core::edit::{Caret, TextPath};
+
+    fn with_note(text: &str, mode: Mode, test: impl FnOnce(&Entity<Editor>, &mut Window, &mut App)) {
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text("Drag.md".into(), text.into(), None, test_style(), "test", 100, PathBuf::new(), cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| test(&ed, w, cx));
+    }
+
+    fn position(ed: &Editor, path: &TextPath, at: usize) -> Point<Pixels> {
+        let (bounds, layout) = &ed.painted[path];
+        let r = layout.caret_rect(at, false);
+        let pos = bounds.origin + r.origin + point(px(1.0), r.size.height * 0.5);
+        assert!(ed.effective_drag_viewport().contains(&pos));
+        pos
+    }
+
+    fn movement(position: Point<Pixels>) -> MouseMoveEvent {
+        MouseMoveEvent { position, pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() }
+    }
+
+    fn up(position: Point<Pixels>) -> MouseUpEvent {
+        MouseUpEvent { position, button: MouseButton::Left, modifiers: Modifiers::default(), click_count: 1 }
+    }
+
+    const TEXT: &str = "first paragraph\n\nsecond paragraph\n\nthird paragraph\n";
+
+    #[test]
+    fn source_release_replaces_queued_moves_through_window_dispatch() {
+        use gpui::{MouseDownEvent, PlatformInput};
+        with_note(TEXT, Mode::Source, |ed, w, cx| {
+            let src = ed.read(cx).modes.source.clone().unwrap();
+            let start = TEXT.find("second").unwrap() + 1;
+            let end = TEXT.find("third").unwrap() + 3;
+            let [down, middle, last, release] = [start, start + 3, end - 2, end]
+                .map(|at| src.read(cx).point_for_offset(at).expect("visible source offset"));
+            w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left, position: down, modifiers: Modifiers::default(),
+                click_count: 1, first_mouse: false,
+            }), cx);
+            for point in [middle, last] {
+                w.dispatch_event(PlatformInput::MouseMove(movement(point)), cx);
+            }
+            assert_eq!(src.read(cx).buf.sel(), start..start);
+            w.dispatch_event(PlatformInput::MouseUp(up(release)), cx);
+            assert_eq!(src.read(cx).buf.sel(), start..end);
+            w.simulate_next_frame(cx);
+            assert_eq!(src.read(cx).buf.sel(), start..end);
+        });
+    }
+
+    #[test]
+    fn mouse_up_supersedes_a_move_before_the_frame() {
+        with_note(TEXT, Mode::Edit, |ed, w, cx| {
+            let start = Caret { path: TextPath::top(0), at: 1 };
+            let end = Caret { path: TextPath::top(2), at: 5 };
+            ed.update(cx, |e, cx| {
+                e.click(start.clone(), false, 1, None, w, cx);
+                e.drag_move(&movement(position(e, &TextPath::top(1), 3)), w, cx);
+                assert_eq!(e.caret, start);
+                e.release_at(&up(position(e, &end.path, end.at)), w, cx);
+                assert!(!e.dragging);
+                assert_eq!(e.sel(), Some((start.clone(), end.clone())));
+            });
+            w.simulate_next_frame(cx);
+            assert_eq!(ed.read(cx).sel(), Some((start, end)));
+        });
+    }
+
+    #[test]
+    fn one_write_matches_every_move_across_blocks_in_both_modes() {
+        for mode in [Mode::Edit, Mode::Read] {
+            with_note(TEXT, mode, |ed, w, cx| {
+                let start = Caret { path: TextPath::top(0), at: 2 };
+                let moves = [(0, 6), (2, 4), (1, 3), (2, 7)]
+                    .map(|(ix, at)| movement(position(ed.read(cx), &TextPath::top(ix), at)));
+                let run = |every: bool, w: &mut Window, cx: &mut App| {
+                    ed.update(cx, |e, cx| e.click(start.clone(), false, 1, None, w, cx));
+                    let before = ed.read(cx).drag_state().head_writes;
+                    for ev in &moves {
+                        ed.update(cx, |e, cx| e.drag_move(ev, w, cx));
+                        if every { w.simulate_next_frame(cx); }
+                    }
+                    if !every {
+                        assert_eq!(ed.read(cx).drag_state().head_writes, before);
+                        w.simulate_next_frame(cx);
+                        assert_eq!(ed.read(cx).drag_state().head_writes, before + 1);
+                    }
+                    ed.update(cx, |e, cx| {
+                        e.release(w, cx);
+                        (e.sel(), e.sel_edge().clone(), e.upstream)
+                    })
+                };
+                let reference = run(true, w, cx);
+                assert_eq!(reference.0, Some((start.clone(), Caret { path: TextPath::top(2), at: 7 })));
+                assert_eq!(run(false, w, cx), reference);
+            });
+        }
+    }
+
+    #[test]
+    fn crossing_a_cell_and_returning_before_draw_still_selects_cells() {
+        with_note("| left | right |\n| --- | --- |\n| alpha | bravo |\n", Mode::Edit, |ed, w, cx| {
+            let cell = |col| TextPath { cell: Some((1, col)), ..TextPath::top(0) };
+            let run = |every: bool, w: &mut Window, cx: &mut App| {
+                ed.update(cx, |e, cx| e.click(Caret { path: cell(0), at: 1 }, false, 1, None, w, cx));
+                let before = ed.read(cx).drag_state().head_writes;
+                for col in [1, 0] {
+                    let ev = movement(position(ed.read(cx), &cell(col), 2));
+                    ed.update(cx, |e, cx| e.drag_move(&ev, w, cx));
+                    if every { w.simulate_next_frame(cx); }
+                }
+                w.simulate_next_frame(cx);
+                ed.update(cx, |e, cx| {
+                    if !every { assert_eq!(e.drag_state().head_writes, before + 1); }
+                    e.release(w, cx);
+                    e.cells.sel.clone().expect("a rectangle, not text")
+                })
+            };
+            let reference = run(true, w, cx);
+            assert_eq!((reference.anchor, reference.head), ((1, 0), (1, 0)));
+            assert_eq!(run(false, w, cx), reference);
+        });
+    }
+}

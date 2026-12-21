@@ -135,6 +135,7 @@ pub(crate) struct DragState {
     pub(crate) code_clips: CodeClips,
     pub(crate) head_writes: u64,
     pub(crate) last_pos: Option<gpui::Point<Pixels>>,
+    pub(crate) before_draw: Option<DragMove>,
     pub(crate) gap_origin: Option<(PointerTarget, gpui::Point<Pixels>)>,
     pub(crate) hit_epoch: Option<HitEpoch>,
     pub(crate) row_ys: std::collections::HashMap<usize, Pixels>,
@@ -144,6 +145,12 @@ pub(crate) struct DragState {
     pub(crate) pending_pin: Option<ReadingPin>,
     pub(crate) list_bounds: std::cell::Cell<Bounds<Pixels>>,
     pub(crate) diagram_open: Option<TextPath>,
+}
+
+pub(crate) struct DragMove {
+    rev: u64,
+    pos: gpui::Point<Pixels>,
+    crossed_cell: bool,
 }
 
 impl DragState {
@@ -1298,7 +1305,14 @@ impl Editor {
         }
     }
 
-    pub(crate) fn promote_pending_atom_drag(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+    pub(crate) fn note_drag_position(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        self.drag_state_mut().last_pos = Some(ev.position);
+        if let Some(p) = self.pressed.as_mut()
+            && let Some(down) = p.press_pos
+        {
+            p.moved |= f32::from(ev.position.x - down.x).abs() > 4.0
+                || f32::from(ev.position.y - down.y).abs() > 4.0;
+        }
         if !self.dragging
             && let Some((path, down_pos, false)) = self.math_edit.pressed.clone()
         {
@@ -1335,7 +1349,7 @@ impl Editor {
         let in_view = |b: &Bounds<Pixels>| -> bool {
             view.size.height <= px(0.0) || (b.bottom() > view.top() && b.top() < view.bottom())
         };
-        let text_items: Vec<(TextPath, Bounds<Pixels>, &crate::textblock::BlockLayout)> = self
+        let text_items: Vec<_> = self
             .painted_for(pos)
             .filter(|(p, (b, _))| {
                 in_view(b)
@@ -1343,11 +1357,11 @@ impl Editor {
                     && !self.doc.is_folded_away(p)
                     && (!for_drag || self.may_select_to(p))
             })
-            .map(|(p, (b, lay))| (p.clone(), *b, lay.as_ref()))
+            .map(|(p, (b, lay))| (p, *b, lay.as_ref()))
             .collect();
         let math_hits = self.math_edit.hits.borrow();
         let atom_hits = self.math_edit.atom_hits.borrow();
-        let atom_items: Vec<(TextPath, Bounds<Pixels>)> = math_hits
+        let atom_items: Vec<_> = math_hits
             .iter()
             .chain(atom_hits.iter())
             .filter(|(p, b)| {
@@ -1361,7 +1375,7 @@ impl Editor {
                     && !self.doc.is_folded_away(p)
                     && (!for_drag || self.may_select_to(p))
             })
-            .map(|(p, b)| (p.clone(), *b))
+            .map(|(p, b)| (p, *b))
             .collect();
         resolve_target_from_items(&text_items, &atom_items, pos)
     }
@@ -1432,11 +1446,59 @@ impl Editor {
         }
     }
 
-    pub(crate) fn drag_pointer_in_viewport(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        self.apply_pointer_drag_at(ev.position, cx);
+    pub(crate) fn drag_pointer_in_viewport(&mut self, pos: gpui::Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        if !self.dragging { return; }
+        // Unit/atom presses can ignore the last hit inside the original range.
+        // Leaving a gap or closing an open formula also depends on the path.
+        if self.pressed.is_some() || self.drag_state().gap_origin.is_some() || self.open_block.is_some() {
+            self.apply_pointer_drag_at(pos, false, cx);
+            return;
+        }
+        // Once another cell has been entered, returning to the press selects
+        // that cell as a rectangle, even if both moves precede the same draw.
+        let mut crossed_cell = self.drag_state().before_draw.as_ref()
+            .is_some_and(|m| m.rev == self.doc_rev && m.crossed_cell);
+        if !crossed_cell && self.cells.sel.is_none() && self.cells.press.is_some() {
+            self.sync_cached_hit_positions();
+            if let Some(p) = &self.cells.press
+                && let Some((table, r, c)) = self.table_hits.cell_at(pos)
+            {
+                crossed_cell = p.block == table.block && p.steps == table.steps && p.cell != Some((r, c));
+            }
+        }
+        let sample = DragMove { rev: self.doc_rev, pos, crossed_cell };
+        if self.drag_state_mut().before_draw.replace(sample).is_none() {
+            let ed = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = ed.update(cx, |e, cx| e.flush_drag_move(cx));
+            });
+        }
     }
 
-    pub(crate) fn apply_pointer_drag_at(&mut self, pos: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+    pub(crate) fn flush_drag_move(&mut self, cx: &mut Context<Self>) {
+        if let Some(m) = self.drag_state_mut().before_draw.take()
+            && m.rev == self.doc_rev
+        {
+            self.apply_pointer_drag_at(m.pos, m.crossed_cell, cx);
+        }
+    }
+
+    pub(crate) fn release_at(&mut self, ev: &gpui::MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = self.drag_state_mut().before_draw.take();
+        let moved = self.drag_state().last_pos.is_some_and(|p| p != ev.position);
+        let scrolled = self.autoscroll.is_some() || self.drag_state().pending_drag_sample.is_some();
+        if (self.dragging && (pending.is_some() || moved || scrolled)) || self.math_edit.pressed.is_some() {
+            self.note_drag_position(&MouseMoveEvent {
+                position: ev.position, pressed_button: Some(ev.button), modifiers: ev.modifiers,
+            }, cx);
+            if pending.as_ref().is_none_or(|m| m.rev == self.doc_rev) {
+                self.apply_pointer_drag_at(ev.position, pending.is_some_and(|m| m.crossed_cell), cx);
+            }
+        }
+        self.release(window, cx);
+    }
+
+    fn apply_pointer_drag_at(&mut self, pos: gpui::Point<Pixels>, crossed_cell: bool, cx: &mut Context<Self>) {
         if !self.dragging {
             return;
         }
@@ -1448,11 +1510,11 @@ impl Editor {
                 && table == press_table
             {
                 let cell_path = TextPath { cell: Some((r, c)), ..table };
-                if cell_path != press || self.cells.sel.is_some() {
+                if cell_path != press || crossed_cell || self.cells.sel.is_some() {
                     self.drag_over_cell(&cell_path, cx);
                     return;
                 }
-            } else if self.cells.sel.is_some() {
+            } else if crossed_cell || self.cells.sel.is_some() {
                 if let Some(cell_path) = self.nearest_cell_in(&press_table, pos) {
                     self.drag_over_cell(&cell_path, cx);
                 }
@@ -1824,7 +1886,7 @@ impl Editor {
             && let Some(pos) = sample
         {
             let before = (self.caret.clone(), self.anchor.clone(), self.sel_edge().clone(), self.cells.sel.clone());
-            self.apply_pointer_drag_at(pos, cx);
+            self.apply_pointer_drag_at(pos, false, cx);
             let after = (&self.caret, &self.anchor, self.sel_edge(), &self.cells.sel);
             if (&before.0, &before.1, &before.2, &before.3) != after {
                 window.refresh();
@@ -2406,9 +2468,9 @@ impl<'a> GapCandidate<'a> {
     }
 }
 
-pub(crate) fn resolve_target_from_items(
-    text_items: &[(TextPath, Bounds<Pixels>, &crate::textblock::BlockLayout)],
-    atom_items: &[(TextPath, Bounds<Pixels>)],
+pub(crate) fn resolve_target_from_items<P: std::borrow::Borrow<TextPath> + Ord>(
+    text_items: &[(P, Bounds<Pixels>, &crate::textblock::BlockLayout)],
+    atom_items: &[(P, Bounds<Pixels>)],
     pos: gpui::Point<Pixels>,
 ) -> Option<PointerTarget> {
     if let Some((p, b, lay)) = text_items
@@ -2422,7 +2484,7 @@ pub(crate) fn resolve_target_from_items(
         })
     {
         let (at, upstream) = lay.hit_for(pos - b.origin);
-        return Some(PointerTarget::Text(Caret { path: p.clone(), at }, upstream));
+        return Some(PointerTarget::Text(Caret { path: p.borrow().clone(), at }, upstream));
     }
 
     if let Some((p, _)) = atom_items
@@ -2435,7 +2497,7 @@ pub(crate) fn resolve_target_from_items(
                 .then_with(|| a.0.cmp(&b.0))
         })
     {
-        return Some(PointerTarget::Atom(p.clone()));
+        return Some(PointerTarget::Atom(p.borrow().clone()));
     }
 
     if let Some((p, b)) = atom_items
@@ -2449,16 +2511,16 @@ pub(crate) fn resolve_target_from_items(
         })
     {
         return Some(if pos.x < b.left() {
-            PointerTarget::BeforeAtom(p.clone())
+            PointerTarget::BeforeAtom(p.borrow().clone())
         } else {
-            PointerTarget::AfterAtom(p.clone())
+            PointerTarget::AfterAtom(p.borrow().clone())
         });
     }
 
     let all: Vec<GapCandidate<'_>> = text_items
         .iter()
-        .map(|(p, b, lay)| GapCandidate::Text(p, *b, *lay))
-        .chain(atom_items.iter().map(|(p, b)| GapCandidate::Atom(p, *b)))
+        .map(|(p, b, lay)| GapCandidate::Text(p.borrow(), *b, *lay))
+        .chain(atom_items.iter().map(|(p, b)| GapCandidate::Atom(p.borrow(), *b)))
         .collect();
 
     let above = all
@@ -2882,6 +2944,7 @@ impl Editor {
         self.painted_doc_rev = u64::MAX;
         let d = self.drag_state_mut();
         d.last_pos = None;
+        d.before_draw = None;
         d.gap_origin = None;
         d.pending_drag_sample = None;
         d.pending_pin = None;

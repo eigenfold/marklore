@@ -724,6 +724,7 @@ impl NotePeek {
                             let notify_id = if let Some(loaded) = &pk.loaded {
                                 loaded.user_scrolled.set(true);
                                 loaded.align_pending.set(false);
+                                loaded.pending_drag.set(None);
                                 let flats = loaded.painted_flats.borrow();
                                 let hit = interact::hit_painted_flat(&flats, ev.position);
                                 drop(flats);
@@ -781,24 +782,16 @@ impl NotePeek {
                         }
                         w.focus(&card_focus, cx);
                     }))
-                    .on_mouse_move(peek_entity_listener(&peek_weak, |ent, ev: &MouseMoveEvent, _, cx| {
+                    .on_mouse_move(peek_entity_listener(&peek_weak, |ent, ev: &MouseMoveEvent, window, cx| {
                         if ev.pressed_button != Some(MouseButton::Left) {
                             return;
                         }
-                        let notify_id = {
+                        {
                             let pk = ent.read(cx);
                             let Some(loaded) = &pk.loaded else { return };
                             let dragging = loaded.selection.borrow().as_ref().is_some_and(|s| s.dragging);
                             if !dragging {
                                 return;
-                            }
-                            let flats = loaded.painted_flats.borrow();
-                            let hit = interact::hit_painted_flat(&flats, ev.position);
-                            drop(flats);
-                            if let Some((path, at, _)) = hit {
-                                if let Some(s) = loaded.selection.borrow_mut().as_mut() {
-                                    s.head = interact::PreviewPoint { path, at };
-                                }
                             }
                             let moved = loaded.pending_link_click.borrow().as_ref().is_some_and(|(_, p)| {
                                 let dx = f32::from(ev.position.x - p.x);
@@ -808,9 +801,22 @@ impl NotePeek {
                             if moved {
                                 *loaded.pending_link_click.borrow_mut() = None;
                             }
-                            pk.card_view_id()
-                        };
-                        cx.notify(notify_id);
+                            if loaded.pending_drag.replace(Some(ev.position)).is_some() {
+                                return;
+                            }
+                        }
+                        let peek = ent.downgrade();
+                        window.on_next_frame(move |_, cx| {
+                            let Some(ent) = peek.upgrade() else { return };
+                            let pk = ent.read(cx);
+                            if let Some(loaded) = &pk.loaded
+                                && let Some(pos) = loaded.pending_drag.take()
+                                && loaded.drag_selection_to(pos)
+                            {
+                                let id = pk.card_view_id();
+                                cx.notify(id);
+                            }
+                        });
                     }))
                     .on_mouse_up(MouseButton::Left, {
                         let peek_up = peek_weak.clone();
@@ -819,6 +825,8 @@ impl NotePeek {
                             let (click, card_id) = {
                                 let pk = ent.read(cx);
                                 let Some(loaded) = &pk.loaded else { return };
+                                loaded.pending_drag.set(None);
+                                loaded.drag_selection_to(ev.position);
                                 if let Some(s) = loaded.selection.borrow_mut().as_mut() {
                                     s.dragging = false;
                                 }
