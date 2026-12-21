@@ -30,7 +30,7 @@ use crate::links::{HoveredLink, ResolvedLink, resolve_link, split_link};
 use crate::sections::{self, Place};
 use crate::settings::LinkPreviewMode;
 use crate::shell_style::{layout, motion, radius, space, typography};
-use crate::textblock::{BlockLayout, Formulas, TextStyle};
+use crate::textblock::{Formulas, TextStyle};
 use crate::textblock::linkhover::{HoverKey, LinkHover};
 use crate::tooltip::{CTRL_DELAY, DEFAULT_DELAY, REST_SLOP};
 
@@ -184,7 +184,14 @@ pub struct PreviewLoaded {
     pub user_scrolled: Cell<bool>,
     pub is_footnote_preview: bool,
     selection: Rc<RefCell<Option<interact::PreviewSelection>>>,
-    pub(crate) painted_flats: Rc<RefCell<Vec<(TextPath, Bounds<Pixels>, Rc<BlockLayout>)>>>,
+    /// Where the pointer was last seen in this drag.
+    drag_pos: Cell<Point<Pixels>>,
+    /// Frames `card_render::follow_drag` still runs for: set anew by each move,
+    /// wheel turn and step of a glide, 0 once the button is up.
+    drag_frames: Cell<u8>,
+    /// Where the list was, and its generation, for `painted_flats` as it is.
+    flats_top: Cell<(ListOffset, u64)>,
+    pub(crate) painted_flats: Rc<RefCell<interact::PaintedFlats>>,
     pending_link_click: Rc<RefCell<Option<(String, Point<Pixels>)>>>,
 }
 
@@ -861,9 +868,11 @@ impl NotePeek {
     #[cfg(feature = "shot")]
     pub(crate) fn painted_flat_bounds(&self, block: usize) -> Option<Bounds<Pixels>> {
         let loaded = self.loaded.as_ref()?;
+        loaded.sync_flats();
         loaded
             .painted_flats
             .borrow()
+            .rows
             .iter()
             .find(|(p, _, _)| p.block == block)
             .map(|(_, b, _)| *b)
@@ -1466,7 +1475,8 @@ impl NotePeek {
                 user_scrolled: Cell::new(false),
                 is_footnote_preview: true,
                 selection: Rc::new(RefCell::new(None)),
-                painted_flats: Rc::new(RefCell::new(Vec::new())),
+                drag_pos: Cell::default(), drag_frames: Cell::default(), flats_top: Cell::default(),
+                painted_flats: Rc::default(),
                 pending_link_click: Rc::new(RefCell::new(None)),
             };
             loaded.refresh_last_visible();
@@ -1737,7 +1747,8 @@ impl NotePeek {
             user_scrolled: Cell::new(user_scrolled_initial),
             is_footnote_preview: false,
             selection: Rc::new(RefCell::new(None)),
-            painted_flats: Rc::new(RefCell::new(Vec::new())),
+            drag_pos: Cell::default(), drag_frames: Cell::default(), flats_top: Cell::default(),
+            painted_flats: Rc::default(),
             pending_link_click: Rc::new(RefCell::new(None)),
         };
         if let Some(ix) = loaded.target_block {
@@ -1880,7 +1891,8 @@ impl NotePeek {
             user_scrolled: Cell::new(prev_user_scrolled),
             is_footnote_preview: old.is_footnote_preview,
             selection: old.selection,
-            painted_flats: Rc::new(RefCell::new(Vec::new())),
+            drag_pos: Cell::default(), drag_frames: Cell::default(), flats_top: Cell::default(),
+            painted_flats: Rc::default(),
             pending_link_click: Rc::new(RefCell::new(None)),
         };
         if loaded.target_path.is_some() && !prev_user_scrolled {
@@ -2036,6 +2048,9 @@ impl NotePeek {
         let text = {
             let pk = peek.read(cx);
             let loaded = pk.loaded.as_ref()?;
+            if loaded.drag_frames.get() > 0 {
+                loaded.drag_selection_to(loaded.drag_pos.get());
+            }
             let sel = loaded.selection.borrow().clone()?;
             interact::extract_selected_text(&loaded.doc, &sel)
         };
@@ -2198,6 +2213,8 @@ impl NotePeek {
             loaded.refresh_last_visible();
             loaded.user_scrolled.set(true);
             loaded.align_pending.set(false);
+            // Rows folded away paint nothing that would replace their texts.
+            loaded.painted_flats.borrow_mut().rows.clear();
             loaded.list.remeasure();
             cx.notify();
         }
@@ -2207,6 +2224,7 @@ impl NotePeek {
         if let Some(loaded) = &mut self.loaded {
             let next = !loaded.details_folds.get(path).copied().unwrap_or(default_folded);
             loaded.details_folds.insert(path.clone(), next);
+            loaded.painted_flats.borrow_mut().rows.retain(|(p, ..)| p.block != path.block);
             if path.block < loaded.list.item_count() {
                 loaded.list.remeasure_items(path.block..path.block + 1);
             }

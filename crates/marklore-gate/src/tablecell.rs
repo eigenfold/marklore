@@ -525,9 +525,8 @@ impl Editor {
             return;
         }
         let anchor = press.cell.unwrap_or(head);
-        if anchor == head && self.cells.sel.is_none() {
-            return;
-        }
+        // The caller has already distinguished text drags from cell drags,
+        // including a return to the anchor before the first frame.
         if self.cells.sel.as_ref().is_some_and(|s| s.anchor == anchor && s.head == head) {
             return;
         }

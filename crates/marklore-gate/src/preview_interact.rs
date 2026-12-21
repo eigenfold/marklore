@@ -2,10 +2,11 @@
 //! floating link preview card (`linkpreview.rs`), kept UI-free from `Editor`
 //! and `Shell` state ownership.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui::{Bounds, Pixels, Point};
+use gpui::{Bounds, Pixels, Point, px};
 use marklore_core::edit::{ATOM, Flat, Step, TextPath};
 use marklore_core::{Block, Document, RawKind};
 
@@ -268,8 +269,40 @@ pub(super) fn word_range_in(text: &str, at: usize) -> Range<usize> {
     start..end
 }
 
+pub(crate) type PaintedFlat = (TextPath, Bounds<Pixels>, Rc<BlockLayout>);
+
+/// The card's texts as painted, and where. A frame that only scrolled paints
+/// just the rows that came into view (the others stay on the list's layer), so
+/// what is recorded is kept from frame to frame and moved along.
+#[derive(Default)]
+pub(crate) struct PaintedFlats {
+    pub(crate) rows: Vec<PaintedFlat>,
+    /// The rows painted since the last `moved`: their older records are gone.
+    fresh: HashSet<usize>,
+}
+
+impl PaintedFlats {
+    pub(crate) fn record(&mut self, flat: PaintedFlat) {
+        let block = flat.0.block;
+        if self.fresh.insert(block) {
+            self.rows.retain(|(p, ..)| p.block != block);
+        }
+        self.rows.push(flat);
+    }
+
+    /// The list scrolled down by `dy` (`None`: its rows are others now) and
+    /// holds the rows `held`.
+    pub(crate) fn moved(&mut self, dy: Option<Pixels>, held: Range<usize>) {
+        self.fresh.clear();
+        self.rows.retain(|(p, ..)| dy.is_some() && held.contains(&p.block));
+        for (_, bounds, _) in &mut self.rows {
+            bounds.origin.y -= dy.unwrap_or(px(0.0));
+        }
+    }
+}
+
 pub(super) fn hit_painted_flat(
-    flats: &[(TextPath, Bounds<Pixels>, Rc<BlockLayout>)],
+    flats: &[PaintedFlat],
     pos: Point<Pixels>,
 ) -> Option<(TextPath, usize, Option<String>)> {
     if flats.is_empty() {

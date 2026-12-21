@@ -835,7 +835,7 @@ pub(crate) fn dispatch_editor_pointer_move(
     };
     if needs_update {
         ed.update(cx, |e, cx| {
-            e.drag_move(ev, cx);
+            e.drag_move(ev, window, cx);
             e.on_link_pointer_move(ev, over, cx);
             e.on_backlinks_pointer_move(
                 ev.position,
@@ -852,7 +852,7 @@ impl Editor {
     pub(crate) fn needs_post_paint(&self, window: &Window) -> bool {
         self.painted_doc_rev != self.doc_rev
             || (!self.bubble.is_shown() && self.bubble.focus.is_focused(window))
-            || self.sel().is_some()
+            || (!self.dragging && self.sel().is_some())
             || self.bubble.anchor.is_some()
             || self.bubble.is_shown()
             || self.has_pending_heading()

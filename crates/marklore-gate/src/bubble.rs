@@ -459,7 +459,7 @@ impl Editor {
     }
 
     pub(crate) fn snapshot_bubble_anchor(&mut self) {
-        self.bubble.anchor = if self.sel().is_some() {
+        self.bubble.anchor = if !self.dragging && self.sel().is_some() {
             self.compute_selection_anchor()
         } else {
             None
@@ -470,7 +470,7 @@ impl Editor {
         if !self.bubble.is_shown() && self.bubble.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
-        if self.sel().is_none() {
+        if self.dragging || self.sel().is_none() {
             if self.bubble.anchor.take().is_some() || self.bubble.is_shown() {
                 self.bubble.clear_shown();
                 cx.notify();
@@ -640,7 +640,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let bubble_focused = self.bubble.focus.is_focused(window);
-        let can_show = self.can_format()
+        let can_show = !self.dragging && self.can_format()
             && !self.doc.is_code(&self.caret.path)
             && !self.doc.is_frontmatter(&self.caret.path)
             && self.doc.frontmatter_card_slot(&self.caret.path).is_none()
@@ -654,7 +654,6 @@ impl Editor {
             // An image click selects the image for its popover, which has its own rows.
             && !self.image_owns_selection()
             && self.sel().is_some()
-            && !self.dragging
             && self.marked.is_none()
             && !self.smooth_scroll.is_animating()
             && self.modal_dialog.is_none()

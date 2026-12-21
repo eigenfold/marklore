@@ -1074,6 +1074,9 @@ impl Shell {
         }
         s._query = None;
         s.query_ms = Some(ms);
+        // Notes that changed while a new query was being looked up started it
+        // again, to keep the place: that place is the last query's.
+        let keep = keep && s.shown.as_ref().is_some_and(|sh| sh.query == query);
         if !keep {
             s.expanded.clear();
         }
@@ -3435,6 +3438,33 @@ mod tests {
             );
             let ed = sh.editor().unwrap().read(cx);
             assert_eq!(ed.find_input.read(cx).text, "alpha");
+        });
+
+        // A new query starts at the top also when the notes change before its results are in.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.select_library_result(Some(4), w, cx);
+                s.search.as_ref().unwrap().scroll.set_offset(gpui::point(px(0.0), px(-24.0)));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            shell.update(cx, |sh, cx| {
+                let s = sh.search.as_mut().unwrap();
+                assert!(s.scroll_offset_y().unwrap() > 0.0);
+                s.query = "target".into();
+                s.epoch += 1;
+                let epoch = s.epoch;
+                sh.run_library_search(epoch, false, cx);
+                sh.library_search_refresh(cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let s = shell.read(cx).search.as_ref().unwrap();
+            assert_eq!(s.shown.as_ref().unwrap().query, "target");
+            assert_eq!(s.selected, None);
+            assert_eq!(s.scroll_offset_y(), Some(0.0));
         });
     }
 }

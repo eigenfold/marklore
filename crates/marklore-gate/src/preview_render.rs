@@ -29,7 +29,7 @@ use super::interact;
 #[derive(Clone)]
 struct CardSelect {
     selection: Rc<RefCell<Option<interact::PreviewSelection>>>,
-    painted_flats: Rc<RefCell<Vec<(TextPath, Bounds<Pixels>, Rc<BlockLayout>)>>>,
+    painted_flats: Rc<RefCell<interact::PaintedFlats>>,
     peek_weak: Option<WeakEntity<super::NotePeek>>,
     hit_highlight: Option<(TextPath, Arc<super::prep::PeekHitHighlight>)>,
 }
@@ -123,7 +123,7 @@ pub(super) fn render_preview_block_selectable(
     style: &TextStyle,
     ctx: &PreviewRenderCtx<'_>,
     selection: Rc<RefCell<Option<interact::PreviewSelection>>>,
-    painted_flats: Rc<RefCell<Vec<(TextPath, Bounds<Pixels>, Rc<BlockLayout>)>>>,
+    painted_flats: Rc<RefCell<interact::PaintedFlats>>,
     peek_weak: Option<WeakEntity<super::NotePeek>>,
     hit_highlight: Option<(TextPath, Arc<super::prep::PeekHitHighlight>)>,
     window: &mut Window,
@@ -1095,7 +1095,7 @@ struct PreviewFlatElement {
     align: TextAlign,
     no_wrap: bool,
     selection: Option<Rc<RefCell<Option<interact::PreviewSelection>>>>,
-    painted_flats: Option<Rc<RefCell<Vec<(TextPath, Bounds<Pixels>, Rc<BlockLayout>)>>>>,
+    painted_flats: Option<Rc<RefCell<interact::PaintedFlats>>>,
     hit_highlight: Option<(Arc<super::prep::PeekHitHighlight>, gpui::Hsla)>,
     target_tint: Option<gpui::Hsla>,
     cell: Rc<RefCell<Option<Rc<BlockLayout>>>>,
@@ -1103,7 +1103,8 @@ struct PreviewFlatElement {
 
 impl Element for PreviewFlatElement {
     type RequestLayoutState = ();
-    type PrepaintState = Option<(Rc<BlockLayout>, Vec<AnyElement>)>;
+    /// The layout, the images' cards, and where the cursor changes: the text to select, then each link.
+    type PrepaintState = Option<(Rc<BlockLayout>, Vec<AnyElement>, Vec<(CursorStyle, gpui::Hitbox)>)>;
 
     fn id(&self) -> Option<gpui::ElementId> {
         None
@@ -1230,9 +1231,10 @@ impl Element for PreviewFlatElement {
                 })
             }
         };
+        let mut cursors = Vec::new();
         if self.selection.is_some() {
             let hb = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);
-            window.set_cursor_style(CursorStyle::IBeam, &hb);
+            cursors.push((CursorStyle::IBeam, hb));
         }
         for (range, _) in &lay.links {
             for r in lay.rects(range.clone()) {
@@ -1243,7 +1245,7 @@ impl Element for PreviewFlatElement {
                     },
                     gpui::HitboxBehavior::Normal,
                 );
-                window.set_cursor_style(CursorStyle::PointingHand, &hb);
+                cursors.push((CursorStyle::PointingHand, hb));
             }
         }
         let cards = self
@@ -1251,7 +1253,7 @@ impl Element for PreviewFlatElement {
             .as_ref()
             .map(|ctx| lay.prepaint_images(&ctx.store, &self.path, bounds.origin, window, cx))
             .unwrap_or_default();
-        Some((lay, cards))
+        Some((lay, cards, cursors))
     }
 
     fn paint(
@@ -1264,12 +1266,15 @@ impl Element for PreviewFlatElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some((lay, cards)) = state else {
+        let Some((lay, cards, cursors)) = state else {
             return;
         };
         let lay = lay.clone();
+        for (style, hb) in cursors {
+            window.set_cursor_style(*style, hb);
+        }
         if let Some(pf) = &self.painted_flats {
-            pf.borrow_mut().push((self.path.clone(), bounds, lay.clone()));
+            pf.borrow_mut().record((self.path.clone(), bounds, lay.clone()));
         }
         lay.paint_backgrounds(bounds.origin, lay.width, TextAlign::Left, window, cx);
         if let Some((hl, bg)) = &self.hit_highlight {
