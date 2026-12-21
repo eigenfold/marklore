@@ -12,7 +12,7 @@ mod script;
 pub(crate) use script::{run_wait_reached, script_step};
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -261,6 +261,8 @@ pub(crate) struct AiMarks {
     positions: Option<(EntityId, u64, Positions)>,
     passages: HashMap<String, Vec<(TextPath, Range<usize>)>>,
     raw_blocks: HashMap<String, TextPath>,
+    /// Marks of the active document whose passage is no longer in it.
+    lost: HashSet<String>,
     context: Option<ContextTarget>,
     context_task: Option<Task<()>>,
     context_serial: Arc<(AtomicU64, Mutex<()>)>,
@@ -370,6 +372,7 @@ impl AiMarks {
             positions: None,
             passages: HashMap::new(),
             raw_blocks: HashMap::new(),
+            lost: HashSet::new(),
             context: None,
             context_task: None,
             context_serial: Arc::default(),
@@ -500,6 +503,7 @@ impl Shell {
             self.ai_marks.placed = placed;
             self.ai_marks.passages.clear();
             self.ai_marks.raw_blocks.clear();
+            let was_lost = std::mem::take(&mut self.ai_marks.lost);
             if let (Some(editor), Some((id, _, hidden))) = (&editor, info) {
                 let marks: Vec<_> = self.ai_marks.records.iter().filter(|m| {
                     !hidden && file.as_deref().is_some_and(|f| same_note(f, &m.file))
@@ -508,6 +512,7 @@ impl Shell {
                 let mut raw: HashMap<TextPath, RawMarkMap> = HashMap::new();
                 let mut passages = Vec::new();
                 let mut raw_blocks = Vec::new();
+                let mut lost = HashSet::new();
                 let ed = editor.read(cx);
                 for mark in marks {
                     let positions = self.ai_marks.positions(id, ed);
@@ -536,8 +541,11 @@ impl Shell {
                                 taken,
                             });
                         }
+                    } else {
+                        lost.insert(mark.id.clone());
                     }
                 }
+                self.ai_marks.lost = lost;
                 for (id, rich) in passages {
                     self.ai_marks.passages.insert(id, rich);
                 }
@@ -553,6 +561,9 @@ impl Shell {
                         cx.notify();
                     });
                 }
+            }
+            if self.ai_marks.lost != was_lost && (self.ai_marks.panel || self.ai_marks.card.is_some()) {
+                cx.notify();
             }
         }
         if self.ai_marks.card.as_ref().is_some_and(|card| {
@@ -1202,6 +1213,9 @@ impl Shell {
             .text_size(px(sm.size)).line_height(px(sm.line_height)).text_color(p.muted)
             .child(anchor.quote.clone()));
         if let Some(mark) = mark {
+            if self.ai_marks.lost.contains(&mark.id) {
+                body = body.child(lost_line("ai-mark-card-lost"));
+            }
             for (owner, text) in &mark.earlier {
                 body = body.child(turn(*owner, text.clone()));
             }
@@ -2151,6 +2165,7 @@ impl Shell {
                     .on_click(cx.listener(move |s, _, w, cx| s.reveal_ai_mark(&id, w, cx)))
                     .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis()
                         .text_size(px(sm.size)).line_height(px(sm.line_height)).text_color(p.muted).child(one_line(&mark.anchor.quote, 60)))
+                    .when(self.ai_marks.lost.contains(&mark.id), |d| d.child(lost_line("ai-mark-row-lost")))
                     .child(div().overflow_hidden().max_h(px(md.line_height * 2.0)).child(mark.text.clone()))
                     .when(mark.state != State::Open, |d| d.child(
                         div().text_size(px(sm.size)).line_height(px(sm.line_height)).text_color(if mark.state == State::Replied { p.accent } else { p.muted })
@@ -2342,6 +2357,15 @@ fn status(state: State) -> &'static str {
         State::Background => t("后台 AI 正在处理"),
         State::Replied => t("AI 回复了"),
     }
+}
+
+/// Says that a mark's passage is gone from the note; its quote stays above.
+fn lost_line(selector: &'static str) -> Div {
+    let sm = typography::CHROME_SM;
+    div().debug_selector(move || selector.into())
+        .text_size(px(sm.size)).line_height(px(sm.line_height))
+        .text_color(crate::theme::palette().danger)
+        .child(t("笔记里找不到这段原文，可能已改写或删除"))
 }
 
 fn one_line(text: &str, max: usize) -> String {
@@ -2842,6 +2866,39 @@ mod tests {
         vcx.simulate_mouse_up(point(px(40.0), px(700.0)), MouseButton::Left, Modifiers::default());
         vcx.run_until_parked();
         assert!(vcx.update(|_, cx| shell.read(cx).ai_marks.card.is_none()));
+
+        // 4) A mark whose passage is gone from the note says so in its panel row and its card.
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_ai_marks_panel(w, cx)));
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| shell.read(cx).ai_marks.lost.is_empty()));
+        assert!(vcx.debug_bounds("ai-mark-row-lost").is_none());
+        store
+            .change_marks(&plain_note, |list| {
+                list[1]["quote"] = serde_json::json!("Sentence no longer here.");
+                Ok(())
+            })
+            .unwrap();
+        let snap = marks::snapshot(&store).unwrap();
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.take_ai_marks(snap, w, cx)));
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| shell.read(cx).ai_marks.lost.iter().cloned().collect::<Vec<_>>()),
+            ["m2"]
+        );
+        assert!(vcx.debug_bounds("ai-mark-row-lost").is_some());
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_ai_mark("m1", w, cx)));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("ai-mark-card-lost").is_none());
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_ai_mark("m2", w, cx)));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("ai-mark-card-lost").is_some());
+        // The Source view places no marks, so it calls none of them lost.
+        vcx.update(|w, cx| {
+            let editor = shell.read(cx).editor().cloned().unwrap();
+            editor.update(cx, |ed, cx| ed.set_mode(crate::modes::Mode::Source, w, cx));
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| shell.read(cx).ai_marks.lost.is_empty()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

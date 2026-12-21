@@ -1117,6 +1117,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 笔记的名字是它开头的一级标题；没有标题的笔记取目录条目或文件名作为标题。文件名、目录条目和属性 title 都改为这个名字。	A note's name is its leading level-1 heading; a note without one gets its index entry or file name as its heading. File names, index entries and the title property all become that name.
 笔记较多（{note_count} 篇），生成和排版可能需要更长时间	Many notes ({note_count}); building and laying out may take longer
 笔记较多（{note_count} 篇），生成文件夹可能需要更长时间	Many notes ({note_count}); building the folder may take longer
+笔记里找不到这段原文，可能已改写或删除	This passage is no longer in the note; it may have been reworded or removed
 第 {line_no} 行	Line {line_no}
 第 {} / {} 处	Change {} of {}
 第 {} 处	Change {}
