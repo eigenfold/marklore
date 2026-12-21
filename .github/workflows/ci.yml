@@ -10,6 +10,9 @@ run-name: "Checks (${{ inputs.scope || github.event_name }})"
 # and runs the window suites with them (tests/e2e/ci.sh) when its scope is full. Its scope is quick
 # unless full is chosen: the Windows job compiles the gate once (scripts/check.sh --only quick)
 # and the e2e jobs are skipped. A merge into main is asked for with a full run in hand.
+# A push to main whose files a passed full run already checked (a branch merged into a main
+# that did not move meanwhile) skips the checks; the Windows job still builds to keep the
+# cache warm, since only main saves it.
 on:
   push:
     branches: [main]
@@ -67,7 +70,33 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  # The id of a passed full run (scope full, started by hand) of the same files as this push,
+  # found by tree hash among the latest 50 such runs, or empty. If the lookup fails the
+  # checks run.
+  prior:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ github.event.head_commit.tree_id }}
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=workflow_dispatch&status=success&per_page=50" \
+            --jq '[.workflow_runs[] | select(.display_title == "Checks (full)" and .head_commit.tree_id == env.TREE) | .id][0] // empty')
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ -n "$run" ]; then
+            echo "::notice::Run $run passed these files with a full check; this push skips the checks"
+          fi
+
   scripts:
+    needs: prior
+    if: ${{ !cancelled() && needs.prior.outputs.run == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -84,6 +113,8 @@ jobs:
         run: bash scripts/check.sh --only scripts "$BASE"
 
   windows:
+    needs: prior
+    if: ${{ !cancelled() }}
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -144,7 +175,7 @@ jobs:
       # The runner's default temp folder is an 8.3 short path (RUNNER~1); until the tests
       # handle one, they run in the long-path temp folder.
       - name: Checks
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && needs.prior.outputs.run == '' }}
         shell: bash
         run: |
           export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
