@@ -1411,7 +1411,7 @@ fn layout_full(
                     top,
                     baseline,
                     bottom,
-                    x0: px(0.0),
+                    x0: px(0.0), highlights: Vec::new(),
                 });
                 prev_was_block_img = true;
             }
