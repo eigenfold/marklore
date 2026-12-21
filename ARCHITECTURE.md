@@ -45,6 +45,7 @@ Builds and checks run on GitHub Actions: `ci.yml` (tests, shot tests, the Window
 - core <- index, ai, math <- gate. Lower layers never import higher ones; nothing below `marklore-gate` depends on GPUI. (checked)
 - In `marklore-gate`, `main.rs` owns the order of feature key registrations (`bind_all`). Features route bindings through `keys::bind_keys` for OS translation. `keys` does not depend on features.
 - Logic that can run without a window (parsing, planning a rename, rewriting links, deciding what changed) lives in core or a gate module with no GPUI types, and is unit-tested there.
+- In `marklore-gate`, `desktop_handoff.rs` owns single-instance framing, arguments, path resolution and visibility policy. `desktop.rs` owns transport and directory checks. `desktop_startup.rs` decodes file URLs and shares the handoff path resolver.
 
 ## State owners
 
