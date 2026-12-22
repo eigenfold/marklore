@@ -2411,7 +2411,7 @@ impl Editor {
                 });
             }));
         }
-        self.prose_peek.pending = Some(list_peek::after_rest(delay, true, window, cx, move |this, pointer, window, cx| {
+        self.prose_peek.pending = Some(list_peek::after_rest(delay, Some(ContentsSurface::Page), window, cx, move |this, pointer, window, cx| {
             let _ = this.update(cx, |ed, cx| {
                 if ed.prose_peek.hover_gen != gen_id {
                     return;

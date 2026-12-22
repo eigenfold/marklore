@@ -2023,7 +2023,7 @@ mod tests {
             ed.update(cx, |e, cx| {
                 let data = BreadcrumbData {
                     root_name: "Vault".into(),
-                    root_path: lib_c.to_string_lossy().into_owned(),
+                    root_path: lib_c.clone(),
                     kind: SegmentKind::Note,
                     segments: vec![
                         seg("Vault", SegmentKind::Root, &[]),
