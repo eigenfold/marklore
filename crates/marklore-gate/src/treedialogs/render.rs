@@ -971,7 +971,7 @@ pub(super) fn render_shell_toast(this_shell: &Shell, cx: &Context<Shell>) -> Opt
     }
     let toast = this_shell.toast.as_ref()?;
     let p = crate::theme::palette();
-    let can_undo = toast.can_undo && this_shell.last_move.is_some();
+    let undo = toast.move_id.filter(|&id| this_shell.last_move_token() == Some(id));
     let sm = typography::CHROME_SM;
     let pill = toast_frame(this_shell.theme(), cx)
         .id("shell-toast")
@@ -985,7 +985,7 @@ pub(super) fn render_shell_toast(this_shell: &Shell, cx: &Context<Shell>) -> Opt
             #[cfg(not(feature = "shot"))]
             d
         })
-        .when(can_undo, |d| {
+        .when_some(undo, |d, move_id| {
             d.child(
                 div()
                     .id("shell-toast-undo")
@@ -1000,10 +1000,10 @@ pub(super) fn render_shell_toast(this_shell: &Shell, cx: &Context<Shell>) -> Opt
                     .hover(move |s| s.bg(p.toast_fg.opacity(0.14)))
                     .active(move |s| s.bg(p.toast_fg.opacity(0.22)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|s, _, w, cx| {
+                    .on_click(cx.listener(move |s, _, w, cx| {
                         cx.stop_propagation();
                         s.toast = None;
-                        s.perform_undo_move(w, cx);
+                        s.enqueue_tree_op(TreeOpJob::UndoLastMove { move_id, index_origin: None }, w, cx);
                     }))
                     .child(t("撤销")),
             )

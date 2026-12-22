@@ -43,7 +43,7 @@ pub(crate) use link_rewrite::{
     DestKind, DestMatch, InlineSpan, find_destinations, parse_destination, rewrite_destination,
 };
 pub use move_undo::{
-    MovePlan, RecycleCheckedError, copy_note_link, execute_library_move_with_undo,
+    BatchError, MovePlan, RecycleCheckedError, copy_note_link, execute_library_move_with_undo,
     execute_tree_move, plan_library_move, plan_tree_move, recycle_file_matching_identity,
     recycle_folder_with_index_matching_identity, reveal_in_explorer, trash_entry,
     undo_last_move_recoverable,

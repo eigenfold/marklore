@@ -29,7 +29,7 @@ mod suite {
         backups: &Path,
     ) -> Result<OpOutcome, String> {
         let scope = LinkScope { roots: &[root.to_owned()], excluded: &[] };
-        match execute_library_rename(root, scope, plan, update_links, drafts, backups, None)? {
+        match execute_library_rename(root, scope, plan, update_links, drafts, backups, None).map_err(|e| e.to_string())? {
             CommitRenameOutcome::Committed(out) => Ok(out),
             CommitRenameOutcome::LinksChanged(_) => {
                 Err("引用链接已变化，请重新确认".to_string())
@@ -570,7 +570,7 @@ mod suite {
         let k0 = unify_key(&p0.notes);
         fs::write(kb.join("第二章 极限.md"), "# 第二章：极限\n").unwrap();
         let err = execute_unify_with_undo(&kb, &kb, false, None, Some(&k0), &drafts, &backups, None).unwrap_err();
-        assert_eq!(err, "文件夹在检查后有变化，请重新统一名字");
+        assert_eq!(err.to_string(), "文件夹在检查后有变化，请重新统一名字");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1375,6 +1375,44 @@ mod suite {
     }
 
     #[test]
+    fn rename_counts_index_references_but_not_the_entry_itself() {
+        let dir = temp_dir("rename-index-count").canonicalize().unwrap();
+        for draft in [false, true] {
+            for reference in [false, true] {
+                let root = dir.join(format!("kb-{draft}-{reference}"));
+                let mut text = String::from("- [Old](Old.md)\n");
+                if reference {
+                    text.push_str("\nSee [section](Old.md#old).\n");
+                }
+                write_tree(&root, &[("Old.md", "# Old\n"), ("SUMMARY.md", &text)]);
+                let index = root.join("SUMMARY.md");
+                let mut drafts = HashMap::new();
+                if draft {
+                    drafts.insert(path_key(&index.to_string_lossy()), format!("Draft\n\n{text}"));
+                }
+                let plan = test_plan_rename(&root, &root, "Old.md", "New", &drafts).unwrap();
+                let out = test_exec_rename(&root, &plan, true, &drafts, &dir.join("backups")).unwrap();
+                assert!(out.failed.is_empty());
+                let after = if draft {
+                    assert_eq!(out.draft_patches.len(), 1);
+                    let patch = &out.draft_patches[0];
+                    let applied = apply_draft_patch_preserving_edits(&patch.base_text, patch);
+                    assert_eq!(patch.applied_links(&patch.base_text, &applied), reference);
+                    applied.text
+                } else {
+                    assert_eq!(out.rewritten_count, usize::from(reference));
+                    fs::read_to_string(&index).unwrap()
+                };
+                assert!(after.contains("[New](New.md)"));
+                if reference {
+                    assert!(after.contains("(New.md#new)"));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn draft_rename_counts_only_applied_destination_changes() {
         let before = "# Old\n\nSee [page](#old).\n";
         let patch = DraftPatch::from_texts(
@@ -1444,7 +1482,7 @@ mod suite {
         fs::remove_file(&a).unwrap();
         fs::write(&a, "# Replacement\n").unwrap();
         let err = execute_library_rename(&root, scope, &plan, true, &HashMap::new(), &backups, None).unwrap_err();
-        assert!(err.contains("修改或替换"), "unexpected: {err}");
+        assert!(err.to_string().contains("修改或替换"), "unexpected: {err}");
         assert_eq!(fs::read_to_string(&a).unwrap(), "# Replacement\n");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1486,7 +1524,7 @@ mod suite {
         let blocked_lmp = dir.join("blocked-lmp");
         fs::create_dir_all(&blocked_lmp).unwrap();
         let err = execute_library_rename(&root, scope, &plan2, true, &drafts, &backups, Some(&blocked_lmp)).unwrap_err();
-        assert!(err.contains("撤销记录"), "unexpected: {err}");
+        assert!(err.to_string().contains("撤销记录"), "unexpected: {err}");
         assert!(a.exists());
         assert!(!root.join("B.md").exists());
         assert_eq!(fs::read_to_string(&ref_note).unwrap(), "# Ref\n\nSee [A](A.md) and [A](A.md).\n");
@@ -2651,7 +2689,7 @@ mod suite {
             ),
         )
         .unwrap_err();
-        assert!(err.contains("修改或替换"), "unexpected: {err}");
+        assert!(err.to_string().contains("修改或替换"), "unexpected: {err}");
         assert_eq!(fs::read_to_string(&a).unwrap(), replacement);
 
         let _ = fs::remove_dir_all(&dir);
@@ -2761,7 +2799,7 @@ mod suite {
             ),
         )
         .unwrap_err();
-        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        assert!(err.to_string().contains("刚被修改"), "unexpected: {err}");
         assert!(a.exists());
         assert!(!root.join("B.md").exists());
         assert_eq!(fs::read_to_string(&r).unwrap(), external);
@@ -2882,7 +2920,7 @@ mod suite {
             ),
         )
         .unwrap_err();
-        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        assert!(err.to_string().contains("刚被修改"), "unexpected: {err}");
         assert!(a.exists());
         assert!(!root.join("B.md").exists());
         let drifted = drifted.expect("second write should run");
@@ -3081,7 +3119,7 @@ mod suite {
             ),
         )
         .unwrap_err();
-        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        assert!(err.to_string().contains("刚被修改"), "unexpected: {err}");
         assert!(a.exists());
         assert!(!root.join("B.md").exists());
         assert_eq!(fs::read_to_string(&unlinked).unwrap(), added_link);
@@ -3108,7 +3146,7 @@ mod suite {
             ),
         )
         .unwrap_err();
-        assert!(err2.contains("刚被修改"), "unexpected: {err2}");
+        assert!(err2.to_string().contains("刚被修改"), "unexpected: {err2}");
         assert!(a.exists());
         assert!(!root.join("B.md").exists());
         assert_eq!(fs::read_to_string(&synced).unwrap(), synced_text);
@@ -3138,7 +3176,7 @@ mod suite {
             ),
         )
         .unwrap_err();
-        assert!(err3.contains("刚被修改"), "unexpected: {err3}");
+        assert!(err3.to_string().contains("刚被修改"), "unexpected: {err3}");
         assert!(a.exists());
         assert!(!root.join("B.md").exists());
         assert_eq!(fs::read_to_string(&idx).unwrap(), idx_synced);
@@ -3751,7 +3789,7 @@ mod suite {
             },
         )
         .unwrap_err();
-        assert!(err.contains("修改") || err.contains("替换"), "unexpected: {err}");
+        assert!(err.to_string().contains("修改") || err.to_string().contains("替换"), "unexpected: {err}");
         assert!(swapped.is_some());
         assert_eq!(path_identity(&r), swapped);
         assert_eq!(fs::read_to_string(&r).unwrap(), text);
@@ -3809,7 +3847,7 @@ mod suite {
                     before_write: |_: usize, _: &Path| {},
                 },
             ).unwrap_err();
-            assert!(err.contains("刚被修改"), "unexpected: {err}");
+            assert!(err.to_string().contains("刚被修改"), "unexpected: {err}");
             assert_eq!(found.len(), 1);
             if replace_with_link {
                 assert!(fs::symlink_metadata(&idx).unwrap().file_type().is_symlink());
@@ -3903,7 +3941,7 @@ mod suite {
                 }
             }),
         ).unwrap_err();
-        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        assert!(err.to_string().contains("刚被修改"), "unexpected: {err}");
         let drifted = drifted.expect("the second chunk should run");
         assert!(a.exists());
         assert!(!root.join("B.md").exists());
@@ -3951,7 +3989,7 @@ mod suite {
             },
         )
         .unwrap_err();
-        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        assert!(err.to_string().contains("刚被修改"), "unexpected: {err}");
         let drifted = drifted.expect("the second write should run");
         assert!(a.exists());
         assert!(!root.join("Dest").join("A.md").exists());
@@ -3999,7 +4037,7 @@ mod suite {
             || {},
         )
         .unwrap_err();
-        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        assert!(err.to_string().contains("刚被修改"), "unexpected: {err}");
         let drifted = drifted.expect("a later write should run");
         assert!(old_note.exists());
         assert!(!new_note.exists());
@@ -4052,17 +4090,124 @@ mod suite {
                     // Saved again by another program: not rolled back.
                     fs::write(&written, "Saved elsewhere.\n").unwrap();
                     fs::write(path, "Externally changed.\n").unwrap();
+                    // The old name is taken again: the note cannot move back.
+                    fs::write(&a, "# Taken\n").unwrap();
                     edited = true;
                 }
             }),
         );
         let err = res.map(|_| ()).unwrap_err();
         assert!(edited);
-        assert!(err.contains("已保留撤销记录"), "unexpected: {err}");
+        assert!(err.to_string().contains("已保留撤销记录"), "unexpected: {err}");
         let partial = UndoBatch::load(&previous_undo).expect("a partial undo record");
+        let BatchError::Incomplete { undo, .. } = err else { panic!("missing rollback state") };
+        assert_eq!(undo.as_deref(), Some(&partial));
+        assert_eq!(partial.moves.len(), 1);
         assert!(partial.draft_undos.is_empty(), "unexpected: {} draft edits", partial.draft_undos.len());
         assert_eq!(fs::read_to_string(&open_note).unwrap(), text);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A rollback that leaves only what another program saved leaves nothing
+    /// of the rename to undo: the undo record from before it stays.
+    #[test]
+    fn a_rollback_stopped_only_by_outside_edits_keeps_the_earlier_undo() {
+        let dir = temp_dir("rollback-outside-edits");
+        let root = dir.join("kb");
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let a = root.join("A.md");
+        fs::write(&a, "# A\n").unwrap();
+        let refs = ["Ref0.md", "Ref1.md"].map(|name| root.join(name));
+        for r in &refs {
+            fs::write(r, "See [A](A.md).\n").unwrap();
+        }
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let lmp = dir.join("last-move.txt");
+        let earlier = move_batch(&dir, "Earlier");
+        earlier.save(&lmp).unwrap();
+        let mut first: Option<PathBuf> = None;
+        let mut edited = false;
+        let res = execute_library_rename_with_hooks(
+            Some(&root), scope, &plan, true, &drafts, true, &dir.join("backups"), Some(&lmp),
+            hooks(|| {}, || {}, |_, path| {
+                if !refs.iter().any(|r| same_path_ci(r, path)) {
+                    return;
+                }
+                if let Some(first) = &first {
+                    fs::write(first, "Saved elsewhere.\n").unwrap();
+                    fs::write(path, "Externally changed.\n").unwrap();
+                    edited = true;
+                } else {
+                    first = Some(path.to_path_buf());
+                }
+            }),
+        );
+        let err = res.map(|_| ()).unwrap_err();
+        assert!(edited);
+        let first = first.unwrap();
+        // `Failed` keeps the undo record in memory and offers no undo.
+        let BatchError::Failed(msg) = err else { panic!("nothing is left to undo") };
+        assert!(msg.contains("刚被修改") && msg.contains(&file_label(&first)), "unexpected: {msg}");
+        assert!(!msg.contains("已保留撤销记录"), "unexpected: {msg}");
+        assert_eq!(UndoBatch::load(&lmp), Some(earlier));
+        assert_eq!(fs::read_to_string(&first).unwrap(), "Saved elsewhere.\n");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "# A\n");
+        assert!(!root.join("B.md").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// When a later move of a batch fails, a file that cannot go back to its
+    /// old place stays in the undo record; with all of them back, the record
+    /// from before the batch returns.
+    #[test]
+    fn a_move_that_cannot_go_back_after_a_later_one_failed_can_still_be_undone() {
+        for taken in [false, true] {
+            let dir = temp_dir("batch-move-back");
+            let (a, b) = (dir.join("A.md"), dir.join("Dest").join("A.md"));
+            fs::create_dir_all(dir.join("Dest")).unwrap();
+            fs::write(&a, "# A\n").unwrap();
+            // The second note is gone when its turn comes.
+            let missing = dir.join("Missing.md");
+            let moves = [(a.clone(), b.clone()), (missing.clone(), dir.join("Dest").join("Missing.md"))];
+            let ids = [path_identity(&a), None];
+            let lmp = dir.join("last-move.txt");
+            let earlier = move_batch(&dir, "Earlier");
+            earlier.save(&lmp).unwrap();
+            let _guard = lock_tree_writes();
+            let ahead = UndoBatch { moves: moves.to_vec(), move_ids: ids.to_vec(), ..move_batch(&dir, "Now") };
+            let previous = UndoBatch::save_ahead(Some(&lmp), Some(&ahead)).unwrap();
+            let err = relocate_batch_or_rollback(
+                &moves, &ids, Some(&lmp), previous,
+                |moves, move_ids, writes| UndoBatch { moves, move_ids, writes, ..move_batch(&dir, "Now") },
+                |i| {
+                    if i == 1 && taken {
+                        fs::write(&a, "# Taken\n").unwrap();
+                    }
+                },
+            )
+            .unwrap_err();
+            drop(_guard);
+            if taken {
+                assert!(!err.to_string().contains("未改动任何文件"), "unexpected: {err}");
+                assert!(err.to_string().contains("1 个移动回滚失败（A.md）"), "unexpected: {err}");
+                let BatchError::Incomplete { undo, .. } = err else { panic!("the moved note is lost from undo") };
+                let mut undo = *undo.unwrap();
+                assert_eq!(undo.moves, [(a.clone(), b.clone())]);
+                assert_eq!(UndoBatch::load(&lmp).as_ref(), Some(&undo));
+                assert!(b.exists());
+                fs::remove_file(&a).unwrap();
+                undo_last_move_recoverable(&mut undo, &HashMap::new(), &dir.join("backups")).unwrap();
+            } else {
+                assert!(matches!(err, BatchError::Failed(_)), "unexpected: {err}");
+                assert_eq!(UndoBatch::load(&lmp), Some(earlier));
+            }
+            assert_eq!(fs::read_to_string(&a).unwrap(), "# A\n");
+            assert!(!b.exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// When the record of what stays applied after drift cannot be saved,
@@ -4103,6 +4248,8 @@ mod suite {
                 {
                     fs::write(&written, "Saved elsewhere.\n").unwrap();
                     fs::write(path, "Externally changed.\n").unwrap();
+                    // The old name is taken again: the note cannot move back.
+                    fs::write(root.join("A.md"), "# Taken\n").unwrap();
                     // No record can be saved from here on.
                     fs::set_permissions(&undo_dir, fs::Permissions::from_mode(0o555)).unwrap();
                     edited = true;
@@ -4113,7 +4260,8 @@ mod suite {
         let err = res.map(|_| ()).unwrap_err();
         assert!(edited);
         assert!(UndoBatch::load(&last_move).is_none(), "the record saved before the rename is still usable");
-        assert!(err.contains("撤销记录未能保存"), "unexpected: {err}");
+        assert!(err.to_string().contains("撤销记录未能保存"), "unexpected: {err}");
+        assert!(matches!(err, BatchError::Incomplete { undo: None, .. }));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4228,7 +4376,7 @@ mod suite {
             return;
         }
         let err = res.map(|_| ()).unwrap_err();
-        assert!(err.contains("刚被修改"), "unexpected: {err}");
+        assert!(err.to_string().contains("刚被修改"), "unexpected: {err}");
         assert_eq!(fs::read_to_string(&victim).unwrap(), text);
         assert_eq!(path_identity(&victim), victim_id);
         assert!(a.exists());
@@ -4276,6 +4424,8 @@ mod suite {
                     reused = recreate_reusing_inode(&written, rewritten.as_bytes());
                     victim = Some((written.clone(), path_identity(&written)));
                     fs::write(path, "Externally changed.\n").unwrap();
+                    // The old name is taken again: the note cannot move back.
+                    fs::write(&a, "# Taken\n").unwrap();
                 }
             }),
         );
@@ -4286,7 +4436,7 @@ mod suite {
             return;
         }
         let err = res.map(|_| ()).unwrap_err();
-        assert!(err.contains("已保留撤销记录"), "unexpected: {err}");
+        assert!(err.to_string().contains("已保留撤销记录"), "unexpected: {err}");
         assert_eq!(fs::read_to_string(&victim).unwrap(), rewritten);
         assert_eq!(path_identity(&victim), victim_id);
         let _ = fs::remove_dir_all(&dir);
@@ -4355,6 +4505,82 @@ mod suite {
         }
     }
 
+    #[test]
+    fn unreadable_previous_undo_stops_rename_before_preflight() {
+        let dir = temp_dir("unreadable-previous-undo");
+        let root = dir.join("kb");
+        write_tree(&root, &[("A.md", "# A\n")]);
+        let root = root.canonicalize().unwrap();
+        let lmp = dir.join("last-move");
+        #[cfg(windows)]
+        let locked = {
+            use std::os::windows::fs::OpenOptionsExt;
+            move_batch(&dir, "Previous").save(&lmp).unwrap();
+            // FILE_SHARE_DELETE allows replacement but denies a snapshot read.
+            fs::OpenOptions::new().read(true).share_mode(4).open(&lmp).unwrap()
+        };
+        #[cfg(not(windows))]
+        fs::create_dir(&lmp).unwrap();
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let err = execute_library_rename(&root, scope, &plan, true, &drafts, &dir.join("backups"), Some(&lmp)).unwrap_err();
+        assert!(err.to_string().contains("无法读取之前的撤销记录"), "unexpected: {err}");
+        #[cfg(windows)]
+        {
+            drop(locked);
+            assert_eq!(UndoBatch::load(&lmp), Some(move_batch(&dir, "Previous")));
+        }
+        assert!(root.join("A.md").exists() && !root.join("B.md").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_final_save_disables_preflight_but_keeps_completed_undo() {
+        let dir = temp_dir("failed-final-undo");
+        let root = dir.join("kb");
+        write_tree(&root, &[("SUMMARY.md", "- [Wrong](Right.md)\n"), ("Right.md", "# Right\n")]);
+        let root = root.canonicalize().unwrap();
+        let backups = dir.join("backups");
+        let lmp = dir.join("last-move");
+        let mark = dir.join("last-move.stale");
+        let drafts = HashMap::new();
+        let (out, _) = execute_unify_with_undo_hook(
+            &root, &root, false, None, None, &drafts, &backups, Some(&lmp),
+            |_, _| {}, || {
+                assert_eq!(UndoBatch::load(&lmp).unwrap().writes.len(), 1);
+                // An unreadable marker prevents the final save on every platform.
+                fs::create_dir(&mark).unwrap();
+            },
+        ).unwrap();
+        fs::remove_dir(&mark).unwrap();
+        assert!(UndoBatch::load(&lmp).is_none());
+        assert!(out.notices.iter().any(|s| s.contains("撤销记录未能保存")));
+        assert_eq!(fs::read_to_string(root.join("SUMMARY.md")).unwrap(), "- [Right](Right.md)\n");
+        let mut batch = out.undo.unwrap();
+        undo_last_move_recoverable(&mut batch, &drafts, &backups).unwrap();
+        assert_eq!(fs::read_to_string(root.join("SUMMARY.md")).unwrap(), "- [Wrong](Right.md)\n");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_restore_marks_the_locked_preflight_stale() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_dir("failed-undo-restore");
+        let lmp = dir.join("last-move");
+        let _guard = lock_tree_writes();
+        move_batch(&dir, "Previous").save_locked(&lmp).unwrap();
+        let previous = UndoBatch::save_ahead(Some(&lmp), Some(&move_batch(&dir, "Preflight"))).unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&lmp).unwrap();
+        let notices = keep_last_move(Some(&lmp), true, None, previous);
+        drop(lock);
+        assert!(notices.iter().any(|s| s.contains("之前的撤销记录无法恢复")));
+        assert!(UndoBatch::load(&lmp).is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// A record that must never be undone but can be neither removed nor
     /// emptied (a sharing lock holds it) is marked stale beside it: it is
     /// never loaded again, after a restart too, while a record saved later
@@ -4407,8 +4633,10 @@ mod suite {
                     0 => written = Some(path.to_path_buf()),
                     1 => {
                         // An unrelated save makes the first write impossible
-                        // to roll back. The second file takes the planned
-                        // bytes from an editor and is never written by us.
+                        // to roll back, and a new note at the old name the
+                        // move. The second file takes the planned bytes from
+                        // an editor and is never written by us.
+                        fs::write(&a, "# Taken\n").unwrap();
                         let written = written.as_ref().unwrap();
                         assert_eq!(fs::read_to_string(written).unwrap(), after);
                         fs::write(written, "Saved elsewhere.\n").unwrap();
@@ -4424,8 +4652,8 @@ mod suite {
             .unwrap_err()
         };
         drop(locked.take().expect("the preflight record was locked"));
-        assert!(err.contains("撤销记录未能保存"), "unexpected: {err}");
-        assert!(!err.contains("之前的撤销记录也未能作废"), "unexpected: {err}");
+        assert!(err.to_string().contains("撤销记录未能保存"), "unexpected: {err}");
+        assert!(!err.to_string().contains("之前的撤销记录也未能作废"), "unexpected: {err}");
         assert_eq!(fs::read(&lmp).unwrap(), preflight);
         let raw = UndoBatch::parse(std::str::from_utf8(&preflight).unwrap()).unwrap();
         let never_written = never_written.unwrap();
@@ -4444,8 +4672,7 @@ mod suite {
 
     #[test]
     fn a_failed_later_operation_does_not_revive_a_stale_undo_snapshot() {
-        // Move reads the stale-aware snapshot directly. Rename still takes
-        // a raw snapshot and uses the shared check when rolling back.
+        // Both operations check the raw snapshot against the mark removed at preflight.
         for rename in [false, true] {
             let dir = temp_dir("stale-undo-later-operation");
             let lmp = dir.join("last-move.txt");
@@ -4487,7 +4714,7 @@ mod suite {
                 )
                 .unwrap_err()
             };
-            assert!(err.contains("刚被修改"), "unexpected: {err}");
+            assert!(err.to_string().contains("刚被修改"), "unexpected: {err}");
             assert_eq!(fs::read_to_string(&a).unwrap(), "# A\n");
             assert!(!root.join("Dest").join("A.md").exists());
             assert!(!root.join("B.md").exists());
@@ -4581,7 +4808,7 @@ mod suite {
             assert_eq!(fs::read(&lmp).unwrap(), stale_bytes);
             assert_eq!(fs::read(&mark).unwrap(), marker_bytes);
             assert!(UndoBatch::load(&lmp).is_none());
-            assert!(err.contains("无法保存撤销记录"), "unexpected: {err}");
+            assert!(err.to_string().contains("无法保存撤销记录"), "unexpected: {err}");
             assert!(!ran_past_preflight);
             assert_eq!(fs::read_to_string(&note).unwrap(), note_text);
             assert_eq!(fs::read_to_string(&index).unwrap(), index_text);
@@ -4622,8 +4849,8 @@ mod suite {
             let _ = fs::remove_dir_all(&dir);
             return;
         }
-        assert!(msg.contains("撤销记录未能保存"), "unexpected: {msg}");
-        assert!(msg.contains("之前的撤销记录也未能作废"), "unexpected: {msg}");
+        assert!(msg.to_string().contains("撤销记录未能保存"), "unexpected: {msg}");
+        assert!(msg.to_string().contains("之前的撤销记录也未能作废"), "unexpected: {msg}");
         let _ = fs::remove_dir_all(&dir);
     }
 
