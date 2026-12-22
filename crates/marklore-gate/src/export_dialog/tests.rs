@@ -675,6 +675,68 @@ mod short_window {
     }
 
     #[test]
+    fn unused_keys_leave_the_body_where_the_wheel_put_it() {
+        let mut cx = gpui::TestAppContext::single();
+        let (dlg, vcx) = open(&mut cx, 200, true, true);
+        resize(vcx, 400.0);
+        vcx.update(|_, cx| dlg.update(cx, |d, cx| {
+            d.pdf_available = false;
+            d.toggle_select_all_visible();
+            assert!(!d.can_export());
+            cx.notify();
+        }));
+        let card = vcx.debug_bounds("multi-export-dialog").unwrap();
+        for focus in [MultiExportFocus::Format, MultiExportFocus::Toc] {
+            vcx.simulate_keystrokes("tab");
+            settle(vcx);
+            assert_eq!(vcx.update(|_, cx| dlg.read(cx).kb_focus), Some(focus));
+            wheel(vcx, card, -720.0);
+            settle(vcx);
+            let bottom = vcx.update(|_, cx| dlg.read(cx).list_bounds());
+            assert!(bottom.bottom() < vcx.debug_bounds("multi-export-ok").unwrap().top());
+            let keys = if focus == MultiExportFocus::Format { "space" } else { "left right up down home end enter" };
+            for key in keys.split_whitespace() {
+                vcx.simulate_keystrokes(key);
+                settle(vcx);
+                assert_eq!(vcx.update(|_, cx| dlg.read(cx).list_bounds()), bottom, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn scrolling_a_clicked_menu_away_releases_the_arrow_and_escape_keys() {
+        let mut cx = gpui::TestAppContext::single();
+        let (dlg, vcx) = open(&mut cx, 200, true, true);
+        resize(vcx, 400.0);
+        let closed = Rc::new(std::cell::Cell::new(false));
+        vcx.update(|_, cx| dlg.update(cx, |d, cx| {
+            let closed = closed.clone();
+            d.on_close = Rc::new(move |_, _, _| closed.set(true));
+            d.kb_focus = Some(MultiExportFocus::Theme);
+            d.reveal_focus = true;
+            cx.notify();
+        }));
+        settle(vcx);
+        let anchor = vcx.update(|_, cx| dlg.read(cx).theme_select_bounds.get().unwrap());
+        vcx.simulate_click(anchor.center(), gpui::Modifiers::none());
+        settle(vcx);
+        assert!(vcx.debug_bounds("export-advanced-popup").is_some());
+        let highlight = vcx.update(|_, cx| dlg.read(cx).dropdown_highlight);
+        let card = vcx.debug_bounds("multi-export-dialog").unwrap();
+        let side = Bounds::new(card.origin, size(px(40.0), card.size.height));
+        wheel(vcx, side, 720.0);
+        settle(vcx);
+        assert!(vcx.update(|_, cx| dlg.read(cx).theme_select_bounds.get()).is_none());
+        assert!(vcx.debug_bounds("export-advanced-popup").is_none());
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| dlg.read(cx).dropdown_highlight), highlight);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(closed.get());
+    }
+
+    #[test]
     fn nested_wheel_tab_and_arrows_reveal_controls_and_refresh_popup_anchors() {
         let mut cx = gpui::TestAppContext::single();
         let (dlg, vcx) = open(&mut cx, 200, true, true);
@@ -706,12 +768,44 @@ mod short_window {
                     assert!(anchor.top() >= card.top() + px(60.0));
                     let tip = vcx.debug_bounds("export-info-tooltip").unwrap();
                     assert_eq!(tip.origin, render::place_export_info_tip(anchor, size(px(1000.0), px(400.0))));
+                    let side = Bounds::new(card.origin, size(px(40.0), card.size.height));
+                    wheel(vcx, side, -720.0);
+                    settle(vcx);
+                    assert!(vcx.update(|_, cx| dlg.read(cx).folds_info_bounds.get()).is_none());
+                    assert!(vcx.debug_bounds("export-info-tooltip").is_none());
+                    vcx.simulate_keystrokes("enter");
+                    settle(vcx);
+                    assert!(vcx.debug_bounds("export-info-tooltip").is_some());
                 }
                 MultiExportFocus::Theme => {
                     let anchor = vcx.update(|_, cx| dlg.read(cx).theme_select_bounds.get().unwrap());
                     assert!(anchor.bottom() < footer.top());
                     vcx.simulate_keystrokes("enter");
                     vcx.run_until_parked();
+                    let popup = vcx.debug_bounds("export-advanced-popup").unwrap();
+                    let (origin, _) = render::place_advanced_dropdown(anchor, 3, size(px(1000.0), px(400.0)));
+                    assert_eq!(popup.origin, origin);
+                    vcx.simulate_keystrokes("escape");
+                    vcx.run_until_parked();
+
+                    // Wheeled out of the body, the open popup goes too, and Enter
+                    // brings the control back before it opens again.
+                    vcx.simulate_keystrokes("enter");
+                    vcx.run_until_parked();
+                    // Beside the popup, which keeps the wheel over it to itself.
+                    let side = Bounds::new(card.origin, size(px(40.0), card.size.height));
+                    let hidden = [720.0, -720.0].into_iter().any(|dy| {
+                        wheel(vcx, side, dy);
+                        settle(vcx);
+                        vcx.update(|_, cx| dlg.read(cx).theme_select_bounds.get()).is_none()
+                    });
+                    assert!(hidden);
+                    assert!(vcx.debug_bounds("export-advanced-popup").is_none());
+                    assert!(vcx.update(|_, cx| dlg.read(cx).open_dropdown).is_none());
+                    vcx.simulate_keystrokes("enter");
+                    vcx.run_until_parked();
+                    settle(vcx);
+                    let anchor = vcx.update(|_, cx| dlg.read(cx).theme_select_bounds.get().unwrap());
                     let popup = vcx.debug_bounds("export-advanced-popup").unwrap();
                     let (origin, _) = render::place_advanced_dropdown(anchor, 3, size(px(1000.0), px(400.0)));
                     assert_eq!(popup.origin, origin);

@@ -525,7 +525,7 @@ fn cuts_only(before: &str, after: &str, is_image: impl Fn(&str) -> bool, beside:
 
 /// Whether the opened note `now` is `was` without `image`, the only one of the list item or
 /// quote at `at`: the same link definitions and blocks, but for how tight the list around the
-/// image is. An item left empty has no blocks, an empty quote an empty paragraph.
+/// image is. An item or quote left empty has an empty paragraph.
 /// `was` is the note as saved before, not the one being edited, whose other blocks need not read
 /// back as they are (a space typed at a line's end). A top-level block may stand at another
 /// index there.
@@ -538,7 +538,11 @@ fn lacks_only(was: &Document, now: &Document, at: &ImageLine, image: &Block) -> 
     let Some((&last, holder)) = at.steps.split_last() else { return false };
     match (last, block_at_mut(&mut want, holder), block_at(now, holder)) {
         (Step::List(item, child), Some(Block::List { items, tight, .. }), Some(Block::List { tight: tight_now, .. })) => {
-            items[item].blocks.remove(child);
+            let blocks = &mut items[item].blocks;
+            blocks.remove(child);
+            if blocks.is_empty() {
+                blocks.push(Block::empty_paragraph());
+            }
             *tight = *tight_now;
         }
         (Step::Quote(child), Some(Block::Quote(children)), _) => {
@@ -952,6 +956,25 @@ mod tests {
     }
 
     #[test]
+    fn splitting_after_image_removal_keeps_the_other_items_in_a_fold() {
+        for eol in ["\n", "\r\n"] {
+            let head = "<details open>\n<summary>S</summary>\n\n";
+            let tail = "- [ref]: /url\n  _b_\n- last\n\n</details>\n\n[go][ref]\n";
+            let src = format!("{head}- ![A](a.png)\n\n  xy\n{tail}").replace('\n', eol);
+            let mut doc = Document::open(&src);
+            let line = ImageLine { block: 0, steps: vec![Step::Details(1), Step::List(0, 0)], cell: None };
+            let at = ImagePlace { line: line.clone(), index: 0 };
+            remove_image(&doc, at, Document::open).expect("removal").apply(&mut doc);
+            assert_eq!(doc.save(), format!("{head}- xy\n{tail}").replace('\n', eol));
+            doc.enter(&crate::edit::Caret { path: line, at: 1 });
+            let saved = doc.save();
+            assert_eq!(saved, format!("{head}- x\n\n- y\n{tail}").replace('\n', eol));
+            let back = Document::open(&saved);
+            assert_eq!(back.flat(&ImageLine::top(1)).unwrap().link_ranges()[0].1.dest, "/url");
+        }
+    }
+
+    #[test]
     fn removing_the_only_image_keeps_the_task_and_the_quote() {
         let removed = |src: &str, step: Step| {
             let mut doc = Document::open(src);
@@ -1012,19 +1035,11 @@ mod tests {
         let refused = |src: &str, steps: &[Step]| refused_in(0, src, steps);
         let first = [Step::List(0, 0)];
         let nested = [Step::List(0, 1), Step::List(0, 0)];
-        // The items around the image would be written anew.
-        refused("- [x] ![A](a.png)\n- [ ] Next _b_\n", &first);
-        refused("- [x] \n  ## H\n- ![A](a.png)\n- b\n\n- c\n", &[Step::List(1, 0)]);
         // `a` over a lone `-` is a heading.
         refused("- a\n  - ![A](a.png)\n", &nested);
         refused_in(1, "Text\n- ![A](a.png)\n", &first);
-        // What is left is the block further down, and would be saved with that one's text:
-        // without the link's address, or with the other spelling.
-        let twin = "- keep\n\n  [r]: /url\n\n- b\n- c\n\n  ![A](a.png)\n\n# H\n\n- keep\n- b\n\n- c\n\n[go][r]\n";
-        refused(twin, &[Step::List(2, 1)]);
+        // What is left is the block further down, and would be saved with that one's spelling.
         refused("> ![A](a.png)\n>\n> keep _b_\n\n> keep *b*\n", &[Step::Quote(0)]);
-        // The blank line parts the emptied item from the next one, and the list is loose by it.
-        refused("- b\n- ![A](a.png)\n\n- b\n", &[Step::List(1, 0)]);
         // What is left is the quote further down, which has fewer blank lines after it.
         refused("> keep\n>\n> ![A](a.png)\n\n\n# H\n\n> keep\n\n# Z\n", &[Step::Quote(1)]);
     }
@@ -1082,6 +1097,18 @@ mod tests {
     }
 
     #[test]
+    fn a_list_left_equal_to_one_further_down_keeps_its_link_address() {
+        let list = "- keep\n\n  [r]: /url\n\n- b\n- c\n";
+        let rest = "\n# H\n\n- keep\n- b\n\n- c\n\n[go][r]\n";
+        for eol in ["\n", "\r\n"] {
+            let mut doc = Document::open(&format!("{list}\n  ![A](a.png)\n{rest}").replace('\n', eol));
+            let line = ImageLine { block: 0, steps: vec![Step::List(2, 1)], cell: None };
+            remove_image(&doc, ImagePlace { line, index: 0 }, Document::open).expect("removal").apply(&mut doc);
+            assert_eq!(doc.save(), format!("{list}{rest}").replace('\n', eol));
+        }
+    }
+
+    #[test]
     fn a_removal_opens_the_whole_note_no_more_than_it_needs() {
         let opened = |src: &str, step: Step, edited: bool| {
             let mut doc = Document::open(src);
@@ -1096,9 +1123,9 @@ mod tests {
             });
             (edit.is_some(), count.get())
         };
-        let respelled = "- [x] ![A](a.png)\n- [ ] Next _b_\n\nEnd\n";
-        assert_eq!(opened(respelled, Step::List(0, 0), false), (false, 0));
-        assert_eq!(opened(respelled, Step::List(0, 0), true), (false, 0));
+        let respelled = "> ![A](a.png)\n>\n> keep _b_\n\nEnd\n\n> keep *b*\n";
+        assert_eq!(opened(respelled, Step::Quote(0), false), (false, 0));
+        assert_eq!(opened(respelled, Step::Quote(0), true), (false, 0));
         let plain = "> ![A](a.png)\n>\n> Body\n\nEnd\n";
         assert_eq!(opened(plain, Step::Quote(0), false), (true, 1));
         assert_eq!(opened(plain, Step::Quote(0), true), (true, 2));
@@ -1110,6 +1137,10 @@ mod tests {
         let quoted = [Step::Quote(0), Step::List(0, 0)];
         for (src, steps, saved) in [
             ("- [x] ![A](a.png)\n", &first[..], "- [x] \n"),
+            // The other items keep their spelling and the blank lines between them.
+            ("- [x] ![A](a.png)\n- [ ] Next _b_\n", &first[..], "- [x] \n- [ ] Next _b_\n"),
+            ("- [x] \n  ## H\n- ![A](a.png)\n- b\n\n- c\n", &[Step::List(1, 0)][..], "- [x] \n  ## H\n- \n- b\n\n- c\n"),
+            ("- b\n- ![A](a.png)\n\n- b\n", &[Step::List(1, 0)][..], "- b\n- \n\n- b\n"),
             ("- ![A](a.png)\n\n- ![B](b.png)\n", &first[..], "- \n\n- ![B](b.png)\n"),
             ("- [x] ![A](a.png)\n\n  Body\n", &first[..], "- [x] Body\n"),
             ("- [x] ![A](a.png)\n\n  Body a_b\n\n- [ ] Next _b_\n", &first[..], "- [x] Body a_b\n\n- [ ] Next _b_\n"),
@@ -1134,6 +1165,9 @@ mod tests {
             match (last, block_at_mut(&mut want, holder), block_at(&reopened.blocks[0].block, holder)) {
                 (Step::List(item, child), Some(Block::List { items, tight, .. }), Some(Block::List { tight: now, .. })) => {
                     items[*item].blocks.remove(*child);
+                    if items[*item].blocks.is_empty() {
+                        items[*item].blocks.push(Block::empty_paragraph());
+                    }
                     *tight = *now;
                 }
                 (Step::Quote(_), Some(Block::Quote(children)), _) if children.len() == 1 => {

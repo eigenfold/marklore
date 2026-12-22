@@ -143,13 +143,9 @@ pub fn splices(source: &str, before: &str, after: &str) -> Vec<String> {
             from -= 1;
         }
     } else if from > 0 && src[from - 1] == '\r' && src.get(from) == Some(&'\n') {
-        if from == to {
-            from += 1;
-            to += 1;
-        } else {
-            // Text put in at a line's end: it goes before the whole pair.
-            from -= 1;
-        }
+        // Text put in at a line's end: it goes before the whole pair.
+        from -= 1;
+        to = to.min(from);
     }
     let at = |a: usize, b: usize| format!("{}{}{}", text(&src[..a]), put, text(&src[b..]));
     if from <= to {
@@ -646,14 +642,25 @@ pub(crate) fn same_table_edit(expected: &Block, parsed: &Block) -> bool {
 pub(crate) fn same_table_edit_with(
     expected: &Block, parsed: &Block, same_table: &impl Fn(&str, &str) -> bool,
 ) -> bool {
+    same_writing(expected, parsed, Some(same_table))
+}
+
+/// Blank lines needed to separate blocks determine list tightness on read.
+/// Only table edits also allow table source and task spacing to differ.
+pub(crate) fn same_writing(
+    expected: &Block, parsed: &Block, same_table: Option<&dyn Fn(&str, &str) -> bool>,
+) -> bool {
     let same_children = |expected: &[Block], parsed: &[Block]| {
         expected.len() == parsed.len()
-            && expected.iter().zip(parsed).all(|(a, b)| same_table_edit_with(a, b, same_table))
+            && expected.iter().zip(parsed).all(|(a, b)| same_writing(a, b, same_table))
     };
     match (expected, parsed) {
         (Block::List { start, marker, items, .. }, Block::List { start: n, marker: m, items: other, .. }) => {
             start == n && marker == m && items.len() == other.len()
-                && items.iter().zip(other).all(|(a, b)| a.task == b.task && same_children(&a.blocks, &b.blocks))
+                && items.iter().zip(other).all(|(a, b)| {
+                    a.task == b.task && (same_table.is_some() || a.task_gap_removed == b.task_gap_removed)
+                        && same_children(&a.blocks, &b.blocks)
+                })
         }
         (Block::Quote(a), Block::Quote(b)) => same_children(a, b),
         (Block::Details { fold: a, children }, Block::Details { fold: b, children: other }) => {
@@ -662,8 +669,8 @@ pub(crate) fn same_table_edit_with(
         (Block::Columns(a), Block::Columns(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.width == b.width && same_children(&a.blocks, &b.blocks))
         }
-        _ => match (raw_table(expected), raw_table(parsed)) {
-            (Some(a), Some(b)) => same_table(a, b),
+        _ => match (same_table, raw_table(expected), raw_table(parsed)) {
+            (Some(compare), Some(a), Some(b)) => compare(a, b),
             _ => expected == parsed,
         },
     }
@@ -722,6 +729,91 @@ fn has_inserted_table(origin: &Block, node: &Block) -> bool {
         (_, Block::Raw { kind: RawKind::Table, .. }) => raw_table(origin).is_none(),
         _ => contains_table(node),
     }
+}
+
+/// One splice can span several edits. Put matching items between them back
+/// verbatim, including definitions with no node. Keep automatic renumbering.
+fn keep_list_items(source: &str, written: &str, origin: &Block, node: &Block) -> Option<String> {
+    fn items<'a>(block: &'a Block, out: &mut Vec<(char, &'a crate::model::ListItem)>) {
+        match block {
+            Block::List { marker, items: list, .. } => {
+                for item in list {
+                    out.push((*marker, item));
+                    for child in &item.blocks {
+                        items(child, out);
+                    }
+                }
+            }
+            Block::Quote(children) | Block::Details { children, .. } => {
+                for child in children {
+                    items(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn spans(text: &str) -> Vec<Range<usize>> {
+        Parser::new_ext(text, crate::read::options()).into_offset_iter()
+            .filter_map(|(event, range)| matches!(event, Event::Start(Tag::Item)).then_some(range))
+            .collect()
+    }
+
+    /// An item without the blank lines under it, which belong to the gap. In a quote they hold `>`.
+    fn body(text: &str) -> &str {
+        let mut text = text.trim_end_matches(['\r', '\n']);
+        while let Some(at) = text.rfind('\n')
+            && text[at..].chars().all(|c| matches!(c, '\n' | ' ' | '\t' | '>'))
+        {
+            text = text[..at].trim_end_matches(['\r', '\n']);
+        }
+        text
+    }
+
+    // A change confined to one source line cannot cross another item.
+    let left = source.bytes().zip(written.bytes()).take_while(|(a, b)| a == b).count();
+    let right = source.bytes().rev().zip(written.bytes().rev()).take_while(|(a, b)| a == b).count();
+    if !source.as_bytes().get(left..source.len() - right)?.contains(&b'\n') {
+        return None;
+    }
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    items(origin, &mut old);
+    items(node, &mut new);
+    if old.is_empty() || new.is_empty() {
+        return None;
+    }
+    let (before, after) = (spans(source), spans(written));
+    if before.len() != old.len() || after.len() != new.len() {
+        return None;
+    }
+    let mut result = String::new();
+    let mut cursor = 0;
+    for (from, to, next) in sibling_matches(&old, &new)? {
+        for i in from..to {
+            let j = next + (i - from);
+            let range = &after[j];
+            if range.start < cursor {
+                continue; // Already kept with its enclosing item.
+            }
+            let was = body(source.get(before[i].clone())?);
+            let now = body(written.get(range.clone())?);
+            if was != now {
+                result.push_str(&written[cursor..range.start]);
+                if i != j && matches!(old[i].0, '.' | ')') {
+                    let digits = |c: char| c.is_ascii_digit();
+                    result.push_str(&now[..now.len() - now.trim_start_matches(digits).len()]);
+                    result.push_str(was.trim_start_matches(digits));
+                } else {
+                    result.push_str(was);
+                }
+                cursor = range.start + now.len();
+            }
+        }
+    }
+    if cursor == 0 {
+        return None;
+    }
+    result.push_str(&written[cursor..]);
+    reads_as(&result, node).then_some(result)
 }
 
 /// When a table insertion needs the writer, accept its output only if the
@@ -791,7 +883,14 @@ pub fn merge(source: &str, origin: &Block, node: &Block) -> String {
     if inserting_table && let Some(merged) = merge_table_after_code(source, origin, node) {
         return merged;
     }
-    merge_regular(source, origin, node, inserting_table).unwrap_or_else(|| source.to_owned())
+    let mut written = merge_regular(source, origin, node, inserting_table).unwrap_or_else(|| source.to_owned());
+    if matches!(origin, Block::List { .. } | Block::Quote(_) | Block::Details { .. } | Block::Columns(_)) {
+        if !inserting_table && let Some(kept) = keep_list_items(source, &written, origin, node) {
+            written = kept;
+        }
+        crate::refdefs::keep_missing(source, &mut written);
+    }
+    written
 }
 
 fn merge_regular(source: &str, origin: &Block, node: &Block, inserting_table: bool) -> Option<String> {
@@ -829,6 +928,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn edits_on_both_sides_of_an_item_keep_its_source() {
+        for eol in ["\n", "\r\n"] {
+            let src = "- first\n- [r]: /url\n  _b_\n-   foo_bar\n- last\n\n[go][r]\n".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            for item in [0, 3] {
+                let path = crate::edit::TextPath { block: 0, steps: vec![Step::List(item, 0)], cell: None };
+                doc.insert_text(&crate::edit::Caret { path, at: 0 }, "x");
+            }
+            let saved = doc.save();
+            assert_eq!(saved, src.replace("first", "xfirst").replace("last", "xlast"));
+            let back = crate::Document::open(&saved);
+            assert_eq!(back.flat(&crate::edit::TextPath::top(1)).unwrap().link_ranges()[0].1.dest, "/url");
+        }
+    }
+
+    #[test]
+    fn renumbering_keeps_an_items_definition_and_emphasis() {
+        for eol in ["\n", "\r\n"] {
+            let src = "1. xy\n2. [r]: /url\n   _b_\n3. last\n\n[go][r]\n".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            let path = crate::edit::TextPath { block: 0, steps: vec![Step::List(0, 0)], cell: None };
+            doc.enter(&crate::edit::Caret { path, at: 1 });
+            let saved = doc.save();
+            assert_eq!(saved, "1. x\n2. y\n3. [r]: /url\n   _b_\n4. last\n\n[go][r]\n".replace('\n', eol));
+            let back = crate::Document::open(&saved);
+            assert_eq!(back.flat(&crate::edit::TextPath::top(1)).unwrap().link_ranges()[0].1.dest, "/url");
+        }
+    }
+
+    #[test]
+    fn replacing_a_list_keeps_definitions_missing_from_the_new_writing() {
+        for eol in ["\n", "\r\n"] {
+            let src = "- [r]: /url \"title\"\n  old\n\n[go][r]\n".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            doc.blocks[0].block = crate::read::parse_blocks("+ new").remove(0);
+            let saved = doc.save();
+            assert_eq!(saved, "+ new\n\n[r]: /url \"title\"\n\n[go][r]\n".replace('\n', eol));
+            let back = crate::Document::open(&saved);
+            let links = back.flat(&crate::edit::TextPath::top(2)).unwrap().link_ranges();
+            assert_eq!(links[0].1.dest, "/url");
+            assert_eq!(links[0].1.title, "title");
+        }
+    }
+
+    #[test]
     fn splices_carry_an_edit_into_differently_written_source() {
         // Source writes emphasis with underscores; the writer uses stars.
         let out = splices("a _b_ c", "a *b* c", "a *b* cd");
@@ -839,6 +983,9 @@ mod tests {
     fn text_added_at_a_crlf_line_end_stays_on_its_line() {
         let out = splices("- one\r\n- two", "- one\n- two", "- one!\n- two");
         assert_eq!(out, vec!["- one!\r\n- two".to_string()]);
+        // Also where the text before it is written differently.
+        let out = splices("- a _b_\r\n- c", "- a *b*\n- c", "- a *b*!\n- c");
+        assert_eq!(out, vec!["- a _b_!\r\n- c".to_string()]);
     }
 
     #[test]
