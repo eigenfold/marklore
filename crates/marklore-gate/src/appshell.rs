@@ -732,6 +732,7 @@ impl Shell {
             dirty: false,
             untitled: false,
             index_heading: None,
+            index_heading_rev: None,
             group_id: None,
             focus: cx.focus_handle(),
             _observer: None,

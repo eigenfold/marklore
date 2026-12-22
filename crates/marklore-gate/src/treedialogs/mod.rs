@@ -32,7 +32,7 @@ use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, ROW_H, SEP_H, step_list_cu
 use crate::find::SearchEvent;
 use crate::shell::Shell;
 
-pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveReport, ShellApply, TreeOpJob, TreeWriteQueue, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, remap_queued_paths, sync_ai_moves};
+pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveReport, ShellApply, TreeOpJob, TreeWriteQueue, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, remap_queued_paths, remap_tabs_for_moves, sync_ai_moves};
 
 pub(crate) fn should_stamp_save_as_target(target: &Path) -> bool {
     !crate::diffview::is_diff(target)
@@ -2540,22 +2540,7 @@ impl Shell {
         self.recent_moved(&outcome.moves);
         let moves_str = queue::outcome_move_paths(&outcome);
         let rewritten_keys = queue::outcome_rewritten_keys(&outcome);
-        for tab in &mut self.tabs {
-            let old_str = tab.path.to_string_lossy().into_owned();
-            // Matched without touching the disk: the case twins came from the worker.
-            let next_str = outcome.case_twins.moved_path(&old_str, &moves_str);
-            let forget_id = queue::open_note_identity_changed(&old_str, &next_str, &rewritten_keys);
-            if next_str != old_str {
-                let next_path = PathBuf::from(&next_str);
-                tab.path = next_path.clone();
-                if let Some(ed) = tab.editor() {
-                    ed.update(cx, |ed, cx| ed.set_file_path(next_path, cx));
-                }
-            }
-            if forget_id && let Some(ed) = tab.editor() {
-                ed.update(cx, |ed, _| ed.forget_saved_identity());
-            }
-        }
+        queue::remap_tabs_for_moves(self, &moves_str, &outcome.case_twins, &rewritten_keys, cx);
         if !moves_str.is_empty() {
             queue::remap_queued_paths(self, &moves_str, &outcome.case_twins, cx);
         }

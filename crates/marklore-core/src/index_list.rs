@@ -129,7 +129,51 @@ fn strip_frontmatter_lines(lines: &[&str]) -> usize {
     0
 }
 
-fn index_skips(lines: &[&str]) -> Vec<bool> {
+fn is_atx_heading_line(line: &str) -> bool {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && i < 3 && b[i] == b' ' {
+        i += 1;
+    }
+    let hashes = b[i..].iter().take_while(|&&x| x == b'#').count();
+    (1..=6).contains(&hashes) && matches!(b.get(i + hashes), None | Some(b' ' | b'\t'))
+}
+
+fn find_html_comment_open(line: &str) -> Option<usize> {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if i + 1 < b.len() && b[i + 1].is_ascii_punctuation() => {
+                i += 2;
+            }
+            b'`' => {
+                let tick_len = b[i..].iter().take_while(|&&x| x == b'`').count();
+                let after_open = i + tick_len;
+                let mut j = after_open;
+                let mut closed = None;
+                while j < b.len() {
+                    if b[j] == b'`' {
+                        let run = b[j..].iter().take_while(|&&x| x == b'`').count();
+                        if run == tick_len {
+                            closed = Some(j + run);
+                            break;
+                        }
+                        j += run;
+                    } else {
+                        j += 1;
+                    }
+                }
+                i = closed.unwrap_or(after_open);
+            }
+            b'<' if b[i..].starts_with(b"<!--") => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+pub(crate) fn index_skips(lines: &[&str]) -> Vec<bool> {
     let mut skip = vec![false; lines.len()];
     let mut i = strip_frontmatter_lines(lines);
     for s in &mut skip[..i] {
@@ -163,7 +207,16 @@ fn index_skips(lines: &[&str]) -> Vec<bool> {
             i += 1;
             continue;
         }
-        if let Some(at) = line.find("<!--") {
+        if let Some(item) = parse_item(line) {
+            let rest = &line[item.total_end..];
+            if let Some(at) = find_html_comment_open(rest)
+                && !rest[at + 4..].contains("-->")
+            {
+                comment = true;
+            }
+        } else if let Some(at) = find_html_comment_open(line)
+            && !is_atx_heading_line(line)
+        {
             skip[i] = true;
             if !line[at + 4..].contains("-->") {
                 comment = true;
@@ -301,7 +354,9 @@ pub fn unescape_label(label: &str) -> String {
     while let Some(c) = chars.next() {
         if c == '\\' {
             if let Some(n) = chars.next() {
-                if matches!(n, '\\' | '[' | ']') {
+                if matches!(n, '\\' | '[' | ']')
+                    || (n == '!' && out.ends_with('<') && chars.as_str().starts_with("--"))
+                {
                     out.push(n);
                 } else {
                     out.push('\\');
@@ -317,11 +372,14 @@ pub fn unescape_label(label: &str) -> String {
 
 pub fn escape_label(title: &str) -> String {
     let mut out = String::with_capacity(title.len());
-    for c in title.chars() {
+    for (i, c) in title.char_indices() {
         if matches!(c, '\\' | '[' | ']') {
             out.push('\\');
         }
         out.push(c);
+        if c == '<' && title[i..].starts_with("<!--") {
+            out.push('\\');
+        }
     }
     out
 }
@@ -2462,5 +2520,46 @@ mod tests {
         );
         // Out-of-bounds run index returns None instead of appending to last run
         assert!(insert_entry_in_run(two, "Nope", "nope.md", 2).is_none());
+    }
+
+    #[test]
+    fn comment_open_in_label_roundtrips_and_does_not_swallow_following_entries() {
+        for raw in ["Notes <!--", r"Notes <\!--", r"Notes \<!--", "a <!--- b", r"a \! b"] {
+            let escaped = escape_label(raw);
+            assert!(!escaped.contains("<!--"), "{raw} -> {escaped}");
+            assert_eq!(unescape_label(&escaped), raw);
+        }
+        assert_eq!(unescape_label(r"a \! b"), r"a \! b");
+        assert_eq!(escape_label("Notes <!--"), r"Notes <\!--");
+
+        let index = [
+            "# Notes `<!--`",
+            "",
+            "Prose with `<!--` inline code and \\<!-- escaped.",
+            "",
+            "- [Escaped <\\!--](escaped/_目录.md)",
+            "- [Literal <!--](literal/_目录.md)",
+            "<!-- - [Commented](Out.md) -->",
+            "<!--",
+            "- [Hidden](Hidden.md)",
+            "-->",
+            "- [After](After.md)",
+            "",
+        ]
+        .join("\n");
+        let scan = scan_index(&index);
+        let got: Vec<(&str, Option<&str>)> = scan
+            .entries
+            .iter()
+            .map(|e| (e.title.as_str(), e.href.as_str().into()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Escaped <!--", Some("escaped/_目录.md")),
+                ("Literal <!--", Some("literal/_目录.md")),
+                ("After", Some("After.md")),
+            ]
+        );
     }
 }

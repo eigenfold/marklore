@@ -89,7 +89,6 @@ use move_undo::{
     relocate_batch_or_rollback, restore_previous_last_move, upsert_prepared_disk_write,
     write_prepared_disk_chunks,
 };
-use naming::strip_frontmatter_lines;
 use rename::{compute_affected_notes, relocate_path_checked};
 use undo_io::undo_escape;
 use unify_repair::resolve_index_link_target;

@@ -966,6 +966,84 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn save_as_to_and_from_index_page_updates_tab_display_name() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-save-as-index-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let src = root.join("a.md");
+        let idx_target = root.join("sub").join("_目录.md");
+        let copy_target = root.join("sub").join("copy.md");
+        std::fs::write(&src, "# Saved Guide\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![root.clone()]), false);
+        let ix = shell
+            .update(&mut cx, |s, window, cx| {
+                let ed = reload_test_editor(src.clone(), "# Saved Guide\n", cx);
+                let ix = s.insert_tab(src.clone(), ed, false, cx);
+                s.enqueue_save_as_to(ix, &idx_target, None, None, window, cx);
+                ix
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, window, cx| {
+                assert!(s.tabs[ix].is_index_page());
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "Saved Guide");
+                s.enqueue_save_as_to(ix, &copy_target, None, None, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, _, _| {
+                assert!(!s.tabs[ix].is_index_page());
+                assert!(s.tabs[ix].index_heading.is_none());
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "copy.md");
+            })
+            .unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn upgrade_generated_folder_tab_switches_display_name_to_index_heading() {
+        let dir = std::env::temp_dir().join(format!("marklore-upgrade-gen-tab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("gen-dir");
+        std::fs::create_dir_all(&folder).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let folder = root.join("gen-dir");
+        let index_path = folder.join("_目录.md");
+        let text = "# Upgraded Title\n\n- [A](a.md)\n".to_string();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![root]), false);
+        shell
+            .update(&mut cx, |s, window, cx| {
+                let (tab, ed) = s.make_generated_folder_tab(folder.clone(), cx);
+                let ed_id = ed.entity_id();
+                s.tabs.push(tab);
+                let ix = s.tabs.len() - 1;
+                s.activate(ix, window, cx);
+                assert!(s.tabs[ix].is_generated_folder(cx));
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "gen-dir");
+
+                super::queue::upgrade_generated_editor_tab(s, ed_id, index_path.clone(), text.clone(), window, cx);
+                assert!(!s.tabs[ix].is_generated_folder(cx));
+                assert!(s.tabs[ix].is_index_page());
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "Upgraded Title");
+            })
+            .unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn index_edit_completion_keeps_a_newer_clean_reload() {
         gpui::TestAppContext::single().update(|cx| {
             let path = PathBuf::from("SUMMARY.md");

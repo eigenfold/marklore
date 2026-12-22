@@ -974,6 +974,7 @@ impl Shell {
             dirty: false,
             untitled,
             index_heading: None,
+            index_heading_rev: None,
             group_id: None,
             focus: cx.focus_handle(),
             _observer: Some(observer),
@@ -1383,13 +1384,14 @@ impl Shell {
         }
     }
 
+    pub(crate) fn close_prompt_message(&self, ix: usize) -> String {
+        let mut msg = crate::tabbar_ext::tab_display_name(&self.tabs[ix]);
+        if let Some(error) = &self.message { msg.push('\n'); msg.push_str(error); }
+        msg
+    }
+
     fn prompt(&self, ix: usize, cx: &Context<Self>) -> AnyElement {
-        let mut message = if self.tabs[ix].untitled {
-            t(crate::appshell::UNTITLED).to_string()
-        } else {
-            self.tabs[ix].path.file_name().unwrap_or_default().to_string_lossy().into_owned()
-        };
-        if let Some(error) = &self.message { message.push('\n'); message.push_str(error); }
+        let message = self.close_prompt_message(ix);
         let buttons = [("save-cancel", t("取消"), Choice::Cancel, ButtonTone::Secondary),
             ("save-discard", t("放弃修改"), Choice::Discard, ButtonTone::Secondary), ("save-save", t("保存"), Choice::Save, ButtonTone::Primary)]
             .into_iter().map(|(id, label, choice, tone)| {

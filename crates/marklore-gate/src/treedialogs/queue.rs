@@ -181,6 +181,39 @@ pub(crate) fn remap_queued_paths(
     }
 }
 
+pub(crate) fn remap_tabs_for_moves(
+    shell: &mut Shell,
+    moves_str: &[(String, String)],
+    case_twins: &treeops::CaseTwins,
+    rewritten_keys: &std::collections::HashSet<String>,
+    cx: &mut Context<Shell>,
+) {
+    let mut moved = false;
+    for tab in &mut shell.tabs {
+        let old_str = tab.path.to_string_lossy().into_owned();
+        // Matched without touching the disk: the case twins came from the worker.
+        let next_str = case_twins.moved_path(&old_str, moves_str);
+        let forget_id = open_note_identity_changed(&old_str, &next_str, rewritten_keys);
+        if next_str != old_str {
+            let was_index = tab.is_index_page();
+            let next_path = PathBuf::from(&next_str);
+            tab.path = next_path.clone();
+            if let Some(ed) = tab.editor().cloned() {
+                ed.update(cx, |ed, cx| ed.set_file_path(next_path, cx));
+                tab.invalidate_index_heading();
+                tab.sync_index_heading(cx);
+            } else if was_index != tab.is_index_page() {
+                tab.sync_lazy_index_heading();
+            }
+            moved = true;
+        }
+        if forget_id && let Some(ed) = tab.editor() {
+            ed.update(cx, |ed, _| ed.forget_saved_identity());
+        }
+    }
+    if moved { cx.notify(); }
+}
+
 /// Where the tree stands for a queued index page write in its turn: the
 /// confirmed moves and recycle-bin trashes applied while it waited (oldest
 /// first) and the library roots when it starts. The write reads the paths
@@ -1463,6 +1496,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 }
                                 shell.tabs[cur_ix].path = target.clone();
                                 shell.tabs[cur_ix].untitled = false;
+                                shell.tabs[cur_ix].invalidate_index_heading();
                                 let switched_diff = ed.update(cx, |e, cx| {
                                     if after.is_some() {
                                         e.commit_pending_edits(window, cx);
@@ -1484,6 +1518,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     );
                                     switched
                                 });
+                                shell.tabs[cur_ix].sync_index_heading(cx);
                                 shell.attach_missing_library_index(&ed, cx);
                                 if switched_diff && after.is_none() {
                                     shell.restore_focus(window, cx);
@@ -2919,6 +2954,7 @@ pub(crate) fn upgrade_generated_editor_tab(
         this_shell.tabs[cur_ix].path = index_path.clone();
         this_shell.tabs[cur_ix].dirty = false;
         this_shell.tabs[cur_ix].untitled = false;
+        this_shell.tabs[cur_ix].invalidate_index_heading();
         ed.update(cx, |e, cx| {
             e.upgrade_generated_to_index_file(
                 index_path.clone(),
@@ -2928,6 +2964,7 @@ pub(crate) fn upgrade_generated_editor_tab(
                 cx,
             );
         });
+        this_shell.tabs[cur_ix].sync_index_heading(cx);
         if let Some(lib) = this_shell.library_index.clone().filter(|_| lib_root.is_some()) {
             lib.update(cx, |l, cx| l.on_file_created(&index_path, &text, cx));
         }

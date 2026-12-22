@@ -3405,6 +3405,190 @@ mod suite {
     }
 
     #[test]
+    fn a_new_index_page_handles_markdown_comments_frontmatter_encoded_names_and_unreadable_child() {
+        let root = temp_dir("new-index-heading-edges");
+        let folder = |name: &str, index: Option<(&str, &str)>| {
+            fs::create_dir_all(root.join(name)).unwrap();
+            if let Some((file, text)) = index {
+                fs::write(root.join(name).join(file), text).unwrap();
+            }
+        };
+        folder(
+            "01-rich",
+            Some(("_目录.md", "# Notes **bold** `<!--` <span>tag</span>\n\n- [A](a.md)\n")),
+        );
+        folder(
+            "02-frontmatter",
+            Some(("_目录.md", "---\ntitle: Meta\n---\n\n# Real Heading\n")),
+        );
+        folder("03-unreadable", Some(("_目录.md", "# Hidden Heading\n")));
+        folder("Part (1) Draft", Some(("_目录.md", "# Own (1)\n")));
+        fs::write(root.join("after.md"), "# After\n").unwrap();
+
+        let unreadable_idx = root.join("03-unreadable").join("_目录.md");
+        #[cfg(windows)]
+        let (blocked, locked) = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&unreadable_idx)
+                .unwrap();
+            (true, Some(f))
+        };
+        #[cfg(unix)]
+        let blocked = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&unreadable_idx, fs::Permissions::from_mode(0o000)).unwrap();
+            File::open(&unreadable_idx).is_err()
+        };
+        #[cfg(not(any(windows, unix)))]
+        let blocked = false;
+
+        let index = create_index(&root, &root).unwrap();
+        #[cfg(windows)]
+        drop(locked);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&unreadable_idx, fs::Permissions::from_mode(0o644));
+        }
+
+        let text = fs::read_to_string(&index).unwrap();
+        assert!(!text.contains("<!--"), "generated index must not contain raw comment open:\n{text}");
+        let third_title = if blocked { "03-unreadable" } else { "Hidden Heading" };
+        let expected_lines = [
+            r"- [Notes bold <\!-- tag](01-rich/_目录.md)",
+            "- [Real Heading](02-frontmatter/_目录.md)",
+            &format!("- [{third_title}](03-unreadable/_目录.md)"),
+            "- [Own (1)](Part%20%281%29%20Draft/_目录.md)",
+            "- [after](after.md)",
+        ];
+        let entries: Vec<&str> = text.lines().filter(|l| l.starts_with("- ")).collect();
+        assert_eq!(entries, expected_lines);
+
+        let expected_titles = [
+            "Notes bold <!-- tag",
+            "Real Heading",
+            third_title,
+            "Own (1)",
+            "after",
+        ];
+        let parsed_titles: Vec<_> = parse_index(&text)
+            .entries
+            .iter()
+            .map(|e| unescape_index_title(&e.text))
+            .collect();
+        assert_eq!(parsed_titles, expected_titles);
+        let scan_titles: Vec<_> = crate::index_list::scan_index(&text)
+            .entries
+            .iter()
+            .map(|e| e.title.as_str())
+            .collect();
+        assert_eq!(scan_titles, expected_titles);
+        let bc_entries = crate::breadcrumb::parse_folder_index(&text);
+        assert_eq!(bc_entries.len(), expected_titles.len());
+
+        // CommonMark parse reads all five list items and their link labels cleanly.
+        let blocks = crate::read::parse_blocks(&text);
+        let list_links: Vec<String> = blocks
+            .iter()
+            .find_map(|b| match b {
+                crate::model::Block::List { items, .. } => Some(items),
+                _ => None,
+            })
+            .expect("generated index has a list")
+            .iter()
+            .map(|item| match item.blocks.first() {
+                Some(crate::model::Block::Paragraph(inlines)) => match inlines.first() {
+                    Some(crate::model::Inline::Link { children, .. }) => {
+                        crate::model::label_text(children)
+                    }
+                    other => panic!("expected link inline, got {other:?}"),
+                },
+                other => panic!("expected paragraph block, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(list_links, expected_titles);
+
+        // An index already written with a literal `<!--` inside a link label is still read whole.
+        let existing = "- [Notes <!--](sub/_目录.md)\n- [After](After.md)\n";
+        let ex_treeops: Vec<_> = parse_index(existing)
+            .entries
+            .iter()
+            .map(|e| unescape_index_title(&e.text))
+            .collect();
+        assert_eq!(ex_treeops, ["Notes <!--", "After"]);
+        let ex_list: Vec<_> = crate::index_list::scan_index(existing)
+            .entries
+            .iter()
+            .map(|e| e.title.as_str())
+            .collect();
+        assert_eq!(ex_list, ["Notes <!--", "After"]);
+        let ex_bc: Vec<_> = crate::breadcrumb::parse_folder_index(existing)
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(ex_bc, ["Notes <!--", "After"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_new_index_children_reads_each_subfolder_index_heading_once() {
+        let root = temp_dir("new-index-single-scan");
+        fs::create_dir_all(root.join("b10")).unwrap();
+        fs::create_dir_all(root.join("b2")).unwrap();
+        fs::create_dir_all(root.join("plain")).unwrap();
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        let b2_idx = root.join("b2").join("_目录.md");
+        let b10_idx = root.join("b10").join("SUMMARY.md");
+        fs::write(&b2_idx, "# Two\n").unwrap();
+        fs::write(&b10_idx, "# Ten\n").unwrap();
+        fs::write(root.join("a10.md"), "# Note 10\n").unwrap();
+        fs::write(root.join("a2.md"), "# Note 2\n").unwrap();
+        fs::write(root.join("extra.txt"), "skip\n").unwrap();
+        fs::write(root.join("pic.png"), "skip\n").unwrap();
+
+        let mut reads = Vec::new();
+        let children = collect_new_index_children_with(&root, &mut |idx| {
+            reads.push(idx.to_path_buf());
+            library::file_leading_heading(idx)
+        })
+        .unwrap();
+        assert_eq!(reads, vec![b2_idx.clone(), b10_idx.clone()]);
+        let summary: Vec<(&str, bool, Option<&str>, Option<&str>)> = children
+            .iter()
+            .map(|c| (c.name.as_str(), c.folder, c.index.as_deref(), c.heading.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("b2", true, Some("_目录.md"), Some("Two")),
+                ("b10", true, Some("SUMMARY.md"), Some("Ten")),
+                ("plain", true, None, None),
+                ("a2.md", false, None, None),
+                ("a10.md", false, None, None),
+            ]
+        );
+
+        // When the folder already has an index, no subfolder heading is read.
+        fs::write(root.join("_目录.md"), "# Existing\n").unwrap();
+        let mut refused_reads = Vec::new();
+        let err = collect_new_index_children_with(&root, &mut |idx| {
+            refused_reads.push(idx.to_path_buf());
+            library::file_leading_heading(idx)
+        })
+        .err()
+        .expect("existing index must refuse");
+        assert!(refused_reads.is_empty());
+        assert_eq!(err, crate::i18n::t("这个文件夹已有目录文件"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn create_folder_with_index_and_checked_recycle() {
         assert_eq!(starter_index_name_for(None), "_目录.md");
         assert_eq!(starter_index_name_for(Some("_目录.md")), "_目录.md");
