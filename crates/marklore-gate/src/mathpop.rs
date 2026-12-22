@@ -21,9 +21,9 @@ use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, Context, Element, ElementId, ElementInputHandler,
+    AnyElement, App, AvailableSpace, Bounds, Context, Element, ElementId,
     Entity, EntityInputHandler, FocusHandle, Focusable, Font, GlobalElementId, InspectorElementId, KeyBinding, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, SharedString, Style, TextAlign, TextRun, UTF16Selection,
+    MouseButton, MouseDownEvent, Pixels, Point, SharedString, Style, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, WeakEntity, Window, WrappedLine, actions, canvas, div, fill, point, px, relative,
     size,
 };
@@ -40,6 +40,7 @@ use crate::editor::hitmap::HitMap;
 use crate::settings_ui::TemplateInput;
 use crate::floating::{Align, AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side};
 use crate::shell_style::{layout, radius, space, typography};
+use crate::find::input_drag::{Drag, DragInput, Field};
 use crate::source::wrapgeom::{self, PaintedLine, painted_index_at, row_edge_offset, vertical_target};
 use crate::source::{from16, to16};
 use crate::sourcebuf::{Buffer, Kind, Splice};
@@ -744,6 +745,7 @@ impl Editor {
             pop.window_anchor.set(next);
             if next.is_none() {
                 pop.bounds.set(None);
+                pop.input.update(cx, |v, _| v.drag.stop());
             }
             let view = pop.view.downgrade();
             window.defer(cx, move |_, cx| {
@@ -963,7 +965,7 @@ pub struct MathInput {
     /// Each line as last painted (at `rev`): its box and layout.
     painted: HitMap<Vec<PaintedLine>>,
     rev: u64,
-    dragging: bool,
+    drag: Drag,
     draft: Rc<RefCell<String>>,
 }
 
@@ -999,12 +1001,13 @@ impl MathInput {
             line_h: px(typography::CHROME_MD.line_height),
             painted: HitMap::default(),
             rev: 0,
-            dragging: false,
+            drag: Drag::default(),
             draft,
         }
     }
 
     fn invalidate_painted(&mut self) {
+        self.drag.stop();
         self.rev = self.rev.wrapping_add(1);
         self.painted.invalidate();
     }
@@ -1117,6 +1120,7 @@ impl MathInput {
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        self.drag.stop();
         window.focus(&self.focus, cx);
         let committed = TemplateInput::commit_ime_composition(&mut self.buf, &mut self.marked, &mut self.compose);
         let Some(at) = self.index_at(ev.position) else {
@@ -1134,24 +1138,10 @@ impl MathInput {
             ev.modifiers.shift,
         );
         if start_drag {
-            self.dragging = true;
+            self.drag.start(&self.focus, window, cx);
         }
         self.goal_x = None;
         cx.notify();
-    }
-
-    fn mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if !self.dragging || ev.pressed_button != Some(MouseButton::Left) {
-            self.dragging = false;
-            return;
-        }
-        let committed = TemplateInput::commit_ime_composition(&mut self.buf, &mut self.marked, &mut self.compose);
-        if let Some(at) = self.index_at(ev.position).filter(|&at| at != self.buf.head) {
-            self.buf.move_to(at, true);
-            cx.notify();
-        } else if committed {
-            cx.notify();
-        }
     }
 
     fn copy(&mut self, cut: bool, cx: &mut Context<Self>) {
@@ -1339,10 +1329,21 @@ impl EntityInputHandler for MathInput {
     }
 }
 
+impl DragInput for MathInput {
+    fn drag(&mut self) -> &mut Drag {
+        &mut self.drag
+    }
+
+    fn extend(&mut self, pos: Point<Pixels>, seconds: f32, cx: &mut Context<Self>) -> bool {
+        let Some(painted) = self.painted.get(self.rev) else { return false };
+        // The box grows with its wrapped text: nothing is hidden.
+        self.drag.buffer(&mut self.buf, &painted, self.line_h, Field::Wrapped(None), pos, seconds, cx)
+    }
+}
+
 impl Render for MathInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
-        let post = this.clone();
         let lines = self.buf.lines();
         self.painted.begin(self.rev).resize(lines, None);
         div()
@@ -1430,27 +1431,9 @@ impl Render for MathInput {
             .on_action(cx.listener(|_, _: &FindNext, _, _| {}))
             .on_action(cx.listener(|_, _: &FindPrev, _, _| {}))
             .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, w, cx| v.mouse_down(ev, w, cx)))
-            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| v.mouse_move(ev, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, cx| {
-                v.dragging = false;
-                cx.stop_propagation();
-            }))
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children((0..lines).map(|ix| PopLine { input: this.clone(), ix, cell: Rc::new(RefCell::new(None)) }))
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, cx| {
-                        let focus = post.read(cx).focus.clone();
-                        if focus.is_focused(window) {
-                            window.handle_input(&focus, ElementInputHandler::new(bounds, post.clone()), cx);
-                        }
-                    },
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            )
+            .child(Drag::handlers(this.clone()))
     }
 }
 

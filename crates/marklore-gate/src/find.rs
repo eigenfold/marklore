@@ -31,10 +31,10 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
-    ElementInputHandler, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla,
-    InspectorElementId, KeyBinding, LayoutId, ListOffset, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, WeakEntity, Window, actions, canvas, div, fill, point, px,
+    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla,
+    InspectorElementId, KeyBinding, LayoutId, ListOffset, MouseButton, MouseDownEvent,
+    Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, WeakEntity, Window, actions, div, fill, point, px,
     size,
 };
 #[cfg(test)]
@@ -48,6 +48,10 @@ pub use crate::find_replace::{FindMatch, HitSpan, MatchLocation, find_in_str};
 pub(crate) use crate::find_replace::search_document;
 use crate::find_replace::{search_blocks_with, search_document_with};
 use crate::textblock::TextStyle;
+
+#[path = "input_drag.rs"]
+pub(crate) mod input_drag;
+use input_drag::{Drag, DragInput};
 
 #[path = "find_input_text.rs"]
 mod input_text;
@@ -435,7 +439,7 @@ pub struct FindInput {
     editor: Option<WeakEntity<Editor>>,
     scroll_x: Rc<Cell<Pixels>>,
     last_layout: Rc<RefCell<Option<(Bounds<Pixels>, ShapedLine)>>>,
-    selecting: bool,
+    drag: Drag,
     /// Text cannot change (a name waiting for its write); selecting and
     /// copying still work.
     read_only: bool,
@@ -475,7 +479,7 @@ impl FindInput {
             editor,
             scroll_x: Rc::new(Cell::new(px(0.0))),
             last_layout: Rc::new(RefCell::new(None)),
-            selecting: false,
+            drag: Drag::default(),
             read_only: false,
         }
     }
@@ -548,6 +552,8 @@ impl FindInput {
     }
 
     pub fn set_text(&mut self, s: &str, cx: &mut Context<Self>) {
+        self.drag.stop();
+        self.last_layout.borrow_mut().take();
         self.text = s.replace(['\r', '\n'], " ");
         self.sel = self.text.len()..self.text.len();
         self.reversed = false;
@@ -644,6 +650,7 @@ impl FindInput {
         if !input_replace(&mut self.text, &mut self.sel, &mut self.reversed, self.read_only, range, s) {
             return;
         }
+        self.drag.stop();
         self.emit_editor(FindInputEvent::Changed, window, cx);
         cx.notify();
     }
@@ -859,6 +866,7 @@ impl FindInput {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        self.drag.stop();
         let ev = ime_cancel(&mut self.text, &mut self.sel, &mut self.reversed, &mut self.marked);
         self.emit_editor(ev, window, cx);
         cx.notify();
@@ -1021,6 +1029,7 @@ impl FindInput {
     }
 
     fn on_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.drag.stop();
         window.focus(&self.focus, cx);
         if ime_unmark(&mut self.marked) {
             self.emit_editor(FindInputEvent::Changed, window, cx);
@@ -1037,26 +1046,12 @@ impl FindInput {
             cx.notify();
             return;
         }
-        self.selecting = true;
+        self.drag.start(&self.focus, window, cx);
         if ev.modifiers.shift {
             self.select_to(i, cx);
         } else {
             self.move_to(i, cx);
         }
-    }
-
-    fn on_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selecting && ev.pressed_button == Some(MouseButton::Left) {
-            if ime_unmark(&mut self.marked) {
-                self.emit_editor(FindInputEvent::Changed, window, cx);
-            }
-            let i = self.index_for(ev.position);
-            self.select_to(i, cx);
-        }
-    }
-
-    fn on_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.selecting = false;
     }
 
     fn to16(&self, o: usize) -> usize {
@@ -1069,6 +1064,27 @@ impl FindInput {
 
     fn range8(&self, r: &Range<usize>) -> Range<usize> {
         range8(&self.text, r)
+    }
+}
+
+impl DragInput for FindInput {
+    fn drag(&mut self) -> &mut Drag {
+        &mut self.drag
+    }
+
+    fn extend(&mut self, pos: Point<Pixels>, seconds: f32, cx: &mut Context<Self>) -> bool {
+        let (at, more) = {
+            let layout = self.last_layout.borrow();
+            let Some((bounds, line)) = layout.as_ref() else { return false };
+            if self.text.is_empty() || &*line.text != self.text.as_str() {
+                return false;
+            }
+            self.drag.horizontal(*bounds, line, self.scroll_x.get(), pos.x, seconds)
+        };
+        if at != self.cursor() {
+            self.select_to(at, cx);
+        }
+        more
     }
 }
 
@@ -1122,6 +1138,7 @@ impl EntityInputHandler for FindInput {
         if self.read_only {
             return;
         }
+        self.drag.stop();
         if ime_replace_commit(
             &mut self.text,
             &mut self.sel,
@@ -1146,6 +1163,7 @@ impl EntityInputHandler for FindInput {
         if self.read_only {
             return;
         }
+        self.drag.stop();
         if ime_replace_and_mark(
             &mut self.text,
             &mut self.sel,
@@ -1330,17 +1348,7 @@ impl Element for FindInputElement {
         if show_placeholder {
             self.scroll_x.set(px(0.0));
         } else {
-            let caret_x = f32::from(shaped.x_for_index(self.caret.min(self.text.len())));
-            let view_w = f32::from(bounds.size.width).max(1.0);
-            let mut sx = f32::from(self.scroll_x.get());
-            if caret_x - sx > view_w - 2.0 {
-                sx = caret_x - (view_w - 2.0);
-            }
-            if caret_x - sx < 0.0 {
-                sx = caret_x;
-            }
-            let max_sx = (f32::from(shaped.width) - view_w + 2.0).max(0.0);
-            self.scroll_x.set(px(sx.clamp(0.0, max_sx)));
+            input_drag::reveal(bounds, &shaped, self.caret, &self.scroll_x);
         }
 
         *self.last_layout.borrow_mut() = Some((bounds, shaped.clone()));
@@ -1400,8 +1408,6 @@ impl Element for FindInputElement {
 impl Render for FindInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        let entity = cx.entity();
-        let focus = self.focus.clone();
         let h = self.custom_size_px.map(|sz| (sz * 1.35).max(20.0)).unwrap_or(20.0);
         let el = FindInputElement {
             id: self.id.clone(),
@@ -1463,26 +1469,8 @@ impl Render for FindInput {
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::swallow))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
-            .on_mouse_move(cx.listener(Self::on_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_up))
             .child(el.into_any())
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, cx| {
-                        if focus.is_focused(window) {
-                            window.handle_input(
-                                &focus,
-                                ElementInputHandler::new(bounds, entity.clone()),
-                                cx,
-                            );
-                        }
-                    },
-                )
-                .absolute()
-                .size_full(),
-            )
+            .child(Drag::handlers(cx.entity()))
     }
 }
 

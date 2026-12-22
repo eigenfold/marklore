@@ -1,12 +1,13 @@
 use gpui::prelude::*;
-use gpui::{App, AvailableSpace, Bounds, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, WeakEntity, Window, WrappedLine, canvas, div, fill, point, px, relative, size};
+use gpui::{App, AvailableSpace, Bounds, Context, CursorStyle, Element, ElementId, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, WeakEntity, Window, WrappedLine, div, fill, point, px, relative, size};
 use crate::editor::hitmap::HitMap;
 use crate::shell::Shell;
 use crate::shell_style::ui_font;
 use crate::source::{from16, to16};
+use crate::find::input_drag::{self, Drag, DragInput, Field};
 use crate::source::wrapgeom::{self, PaintedLine, painted_index_at, row_edge_offset, vertical_target};
 use crate::sourcebuf::{Buffer, Kind, Splice};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::ops::Range;
 use std::time::Instant;
@@ -53,7 +54,9 @@ pub struct TemplateInput {
     line_h: Pixels,
     painted: HitMap<Vec<PaintedLine>>,
     rev: u64,
-    dragging: bool,
+    drag: Drag,
+    scroll_x: Cell<Pixels>,
+    scroll: gpui::ScrollHandle,
 }
 
 impl Focusable for TemplateInput {
@@ -81,11 +84,14 @@ impl TemplateInput {
             line_h: px(sm.line_height),
             painted: HitMap::default(),
             rev: 0,
-            dragging: false,
+            drag: Drag::default(),
+            scroll_x: Cell::default(),
+            scroll: gpui::ScrollHandle::new(),
         }
     }
 
     fn invalidate_painted(&mut self) {
+        self.drag.stop();
         self.rev = self.rev.wrapping_add(1);
         self.painted.invalidate();
     }
@@ -418,6 +424,7 @@ impl TemplateInput {
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        self.drag.stop();
         window.focus(&self.focus, cx);
         let committed = Self::commit_ime_composition(&mut self.buf, &mut self.marked, &mut self.compose);
         let Some(at) = self.index_at(ev.position) else {
@@ -435,24 +442,10 @@ impl TemplateInput {
             ev.modifiers.shift,
         );
         if start_drag {
-            self.dragging = true;
+            self.drag.start(&self.focus, window, cx);
         }
         self.goal_x = None;
         cx.notify();
-    }
-
-    fn mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if !self.dragging || ev.pressed_button != Some(MouseButton::Left) {
-            self.dragging = false;
-            return;
-        }
-        let committed = Self::commit_ime_composition(&mut self.buf, &mut self.marked, &mut self.compose);
-        if let Some(at) = self.index_at(ev.position).filter(|&at| at != self.buf.head) {
-            self.buf.move_to(at, true);
-            cx.notify();
-        } else if committed {
-            cx.notify();
-        }
     }
 
     fn copy(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -694,9 +687,10 @@ impl TemplateInput {
                 .collect(),
             None => vec![run(line.len(), false)],
         };
+        let wrap = (!matches!(self.kind, InputKind::ProposalReason(_))).then_some(width);
         let shaped = window
             .text_system()
-            .shape_text(shown, self.size, &runs, Some(width), None)
+            .shape_text(shown, self.size, &runs, wrap, None)
             .ok()
             .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
             .unwrap_or_default();
@@ -856,12 +850,27 @@ impl EntityInputHandler for TemplateInput {
     }
 }
 
+impl DragInput for TemplateInput {
+    fn drag(&mut self) -> &mut Drag {
+        &mut self.drag
+    }
+
+    fn extend(&mut self, pos: Point<Pixels>, seconds: f32, cx: &mut Context<Self>) -> bool {
+        let Some(painted) = self.painted.get(self.rev) else { return false };
+        let field = if matches!(self.kind, InputKind::ProposalReason(_)) {
+            Field::Single(self.scroll_x.get())
+        } else {
+            Field::Wrapped(Some(&self.scroll))
+        };
+        self.drag.buffer(&mut self.buf, &painted, self.line_h, field, pos, seconds, cx)
+    }
+}
+
 impl Render for TemplateInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::theme::palette();
         let focused = self.focus.is_focused(window);
         let this = cx.entity();
-        let post = this.clone();
         let lines = self.buf.lines();
         let single = matches!(self.kind, InputKind::ProposalReason(_));
         let hint: Option<SharedString> = match self.kind {
@@ -894,9 +903,6 @@ impl Render for TemplateInput {
             .bg(p.bg)
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, w, cx| v.mouse_down(ev, w, cx)))
-            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| v.mouse_move(ev, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, w, cx| v.on_key_down(ev, w, cx)))
             .child(
                 div()
@@ -912,28 +918,15 @@ impl Render for TemplateInput {
                     }))
                     .children(hint.map(|hint| div().absolute().top_0().left_0()
                         .text_size(self.size).line_height(self.line_h).text_color(p.muted).child(hint)))
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, cx| {
-                                let focus = post.read(cx).focus.clone();
-                                if focus.is_focused(window) {
-                                    window.handle_input(&focus, ElementInputHandler::new(bounds, post.clone()), cx);
-                                }
-                            },
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    ),
+                    .child(Drag::handlers(this.clone())),
             );
-        let inner = if single {
+        if single {
             box_div.into_any_element()
         } else {
-            crate::smooth_scroll::smooth_div(format!("{el_id}-smooth"), box_div).into_any_element()
-        };
-        inner
+            box_div.track_scroll(&self.scroll)
+                .child(crate::smooth_scroll::wheel_for_handle(format!("{el_id}-smooth"), self.scroll.clone(), None))
+                .into_any_element()
+        }
     }
 }
 
@@ -1008,13 +1001,19 @@ impl Element for TemplateLine {
     ) {
         let Some(w) = state.clone() else { return };
         let p = crate::theme::palette();
-        let (r, sel, head, caret_here, line_h, size_px, painted, rev) = {
+        let (bounds, r, sel, head, caret_here, line_h, size_px, painted, rev) = {
             let v = self.input.read(cx);
             if self.ix >= v.buf.lines() {
                 return;
             }
             let head = v.buf.head;
+            let bounds = if matches!(v.kind, InputKind::ProposalReason(_)) {
+                input_drag::reveal(bounds, &w.unwrapped_layout, head, &v.scroll_x)
+            } else {
+                bounds
+            };
             (
+                bounds,
                 v.buf.line_range(self.ix),
                 v.buf.sel(),
                 head,
