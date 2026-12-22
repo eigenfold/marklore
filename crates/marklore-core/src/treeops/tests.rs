@@ -4090,6 +4090,8 @@ mod suite {
                     // Saved again by another program: not rolled back.
                     fs::write(&written, "Saved elsewhere.\n").unwrap();
                     fs::write(path, "Externally changed.\n").unwrap();
+                    // The old name is taken again: the note cannot move back.
+                    fs::write(&a, "# Taken\n").unwrap();
                     edited = true;
                 }
             }),
@@ -4100,9 +4102,112 @@ mod suite {
         let partial = UndoBatch::load(&previous_undo).expect("a partial undo record");
         let BatchError::Incomplete { undo, .. } = err else { panic!("missing rollback state") };
         assert_eq!(undo.as_deref(), Some(&partial));
+        assert_eq!(partial.moves.len(), 1);
         assert!(partial.draft_undos.is_empty(), "unexpected: {} draft edits", partial.draft_undos.len());
         assert_eq!(fs::read_to_string(&open_note).unwrap(), text);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A rollback that leaves only what another program saved leaves nothing
+    /// of the rename to undo: the undo record from before it stays.
+    #[test]
+    fn a_rollback_stopped_only_by_outside_edits_keeps_the_earlier_undo() {
+        let dir = temp_dir("rollback-outside-edits");
+        let root = dir.join("kb");
+        fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let a = root.join("A.md");
+        fs::write(&a, "# A\n").unwrap();
+        let refs = ["Ref0.md", "Ref1.md"].map(|name| root.join(name));
+        for r in &refs {
+            fs::write(r, "See [A](A.md).\n").unwrap();
+        }
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: &[root.clone()], excluded: &[] };
+        let plan = test_plan_rename(&root, &root, "A.md", "B", &drafts).unwrap();
+        let lmp = dir.join("last-move.txt");
+        let earlier = move_batch(&dir, "Earlier");
+        earlier.save(&lmp).unwrap();
+        let mut first: Option<PathBuf> = None;
+        let mut edited = false;
+        let res = execute_library_rename_with_hooks(
+            Some(&root), scope, &plan, true, &drafts, true, &dir.join("backups"), Some(&lmp),
+            hooks(|| {}, || {}, |_, path| {
+                if !refs.iter().any(|r| same_path_ci(r, path)) {
+                    return;
+                }
+                if let Some(first) = &first {
+                    fs::write(first, "Saved elsewhere.\n").unwrap();
+                    fs::write(path, "Externally changed.\n").unwrap();
+                    edited = true;
+                } else {
+                    first = Some(path.to_path_buf());
+                }
+            }),
+        );
+        let err = res.map(|_| ()).unwrap_err();
+        assert!(edited);
+        let first = first.unwrap();
+        // `Failed` keeps the undo record in memory and offers no undo.
+        let BatchError::Failed(msg) = err else { panic!("nothing is left to undo") };
+        assert!(msg.contains("刚被修改") && msg.contains(&file_label(&first)), "unexpected: {msg}");
+        assert!(!msg.contains("已保留撤销记录"), "unexpected: {msg}");
+        assert_eq!(UndoBatch::load(&lmp), Some(earlier));
+        assert_eq!(fs::read_to_string(&first).unwrap(), "Saved elsewhere.\n");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "# A\n");
+        assert!(!root.join("B.md").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// When a later move of a batch fails, a file that cannot go back to its
+    /// old place stays in the undo record; with all of them back, the record
+    /// from before the batch returns.
+    #[test]
+    fn a_move_that_cannot_go_back_after_a_later_one_failed_can_still_be_undone() {
+        for taken in [false, true] {
+            let dir = temp_dir("batch-move-back");
+            let (a, b) = (dir.join("A.md"), dir.join("Dest").join("A.md"));
+            fs::create_dir_all(dir.join("Dest")).unwrap();
+            fs::write(&a, "# A\n").unwrap();
+            // The second note is gone when its turn comes.
+            let missing = dir.join("Missing.md");
+            let moves = [(a.clone(), b.clone()), (missing.clone(), dir.join("Dest").join("Missing.md"))];
+            let ids = [path_identity(&a), None];
+            let lmp = dir.join("last-move.txt");
+            let earlier = move_batch(&dir, "Earlier");
+            earlier.save(&lmp).unwrap();
+            let _guard = lock_tree_writes();
+            let ahead = UndoBatch { moves: moves.to_vec(), move_ids: ids.to_vec(), ..move_batch(&dir, "Now") };
+            let previous = UndoBatch::save_ahead(Some(&lmp), Some(&ahead)).unwrap();
+            let err = relocate_batch_or_rollback(
+                &moves, &ids, Some(&lmp), previous,
+                |moves, move_ids, writes| UndoBatch { moves, move_ids, writes, ..move_batch(&dir, "Now") },
+                |i| {
+                    if i == 1 && taken {
+                        fs::write(&a, "# Taken\n").unwrap();
+                    }
+                },
+            )
+            .unwrap_err();
+            drop(_guard);
+            if taken {
+                assert!(!err.to_string().contains("未改动任何文件"), "unexpected: {err}");
+                assert!(err.to_string().contains("1 个移动回滚失败（A.md）"), "unexpected: {err}");
+                let BatchError::Incomplete { undo, .. } = err else { panic!("the moved note is lost from undo") };
+                let mut undo = *undo.unwrap();
+                assert_eq!(undo.moves, [(a.clone(), b.clone())]);
+                assert_eq!(UndoBatch::load(&lmp).as_ref(), Some(&undo));
+                assert!(b.exists());
+                fs::remove_file(&a).unwrap();
+                undo_last_move_recoverable(&mut undo, &HashMap::new(), &dir.join("backups")).unwrap();
+            } else {
+                assert!(matches!(err, BatchError::Failed(_)), "unexpected: {err}");
+                assert_eq!(UndoBatch::load(&lmp), Some(earlier));
+            }
+            assert_eq!(fs::read_to_string(&a).unwrap(), "# A\n");
+            assert!(!b.exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// When the record of what stays applied after drift cannot be saved,
@@ -4143,6 +4248,8 @@ mod suite {
                 {
                     fs::write(&written, "Saved elsewhere.\n").unwrap();
                     fs::write(path, "Externally changed.\n").unwrap();
+                    // The old name is taken again: the note cannot move back.
+                    fs::write(root.join("A.md"), "# Taken\n").unwrap();
                     // No record can be saved from here on.
                     fs::set_permissions(&undo_dir, fs::Permissions::from_mode(0o555)).unwrap();
                     edited = true;
@@ -4317,6 +4424,8 @@ mod suite {
                     reused = recreate_reusing_inode(&written, rewritten.as_bytes());
                     victim = Some((written.clone(), path_identity(&written)));
                     fs::write(path, "Externally changed.\n").unwrap();
+                    // The old name is taken again: the note cannot move back.
+                    fs::write(&a, "# Taken\n").unwrap();
                 }
             }),
         );
@@ -4524,8 +4633,10 @@ mod suite {
                     0 => written = Some(path.to_path_buf()),
                     1 => {
                         // An unrelated save makes the first write impossible
-                        // to roll back. The second file takes the planned
-                        // bytes from an editor and is never written by us.
+                        // to roll back, and a new note at the old name the
+                        // move. The second file takes the planned bytes from
+                        // an editor and is never written by us.
+                        fs::write(&a, "# Taken\n").unwrap();
                         let written = written.as_ref().unwrap();
                         assert_eq!(fs::read_to_string(written).unwrap(), after);
                         fs::write(written, "Saved elsewhere.\n").unwrap();

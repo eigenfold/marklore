@@ -1256,7 +1256,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 返回全部文件夹 (Esc / Alt+←)	Back to all folders (Esc / Alt+←)
 还原	Restore
 这次操作已无法撤销	This operation can no longer be undone
-还原“{failed_name}”失败（{err}）；回滚未完成（{details}），撤销记录未能保存（{save_err}），这次操作无法撤销	Failed to restore “{failed_name}” ({err}); rollback incomplete ({details}), and the undo record could not be saved ({save_err}), so this operation cannot be undone
+操作在“{failed_name}”处失败（{err}）；回滚未完成（{details}），已保留撤销记录	The operation failed at “{failed_name}” ({err}); rollback incomplete ({details}), undo record kept
+操作在“{failed_name}”处失败（{err}）；回滚未完成（{details}），撤销记录未能保存（{save_err}），这次操作无法撤销	The operation failed at “{failed_name}” ({err}); rollback incomplete ({details}), and the undo record could not be saved ({save_err}), so this operation cannot be undone
 之前的撤销记录也未能作废（{e}），请勿用它撤销	the previous undo record could not be invalidated either ({e}); do not use it to undo
 这一列右对齐	Align column right
 这一列居中	Center column

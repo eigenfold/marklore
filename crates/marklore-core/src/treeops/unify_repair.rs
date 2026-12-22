@@ -422,25 +422,26 @@ pub(super) fn execute_unify_with_undo_hook(
         });
     let prev_last_move = UndoBatch::save_ahead(last_move_path, pre_undo.as_ref())?;
 
-    relocate_batch_or_rollback(&planned_moves, &pre_move_ids, last_move_path, prev_last_move.clone())?;
+    let partial_undo = |moves, move_ids, writes| UndoBatch {
+        kind: UndoKind::Unify { name: file_label(&plan.folder) },
+        moves,
+        move_ids,
+        writes,
+        // Draft patches are applied only once the operation succeeds.
+        draft_undos: Vec::new(),
+        links: true,
+        anchors: Vec::new(),
+    };
+    relocate_batch_or_rollback(
+        &planned_moves, &pre_move_ids, last_move_path, prev_last_move.clone(), partial_undo, |_| {},
+    )?;
     let moves = planned_moves;
 
     let applied = match apply_prepared_disk_writes(&disk_writes, planned_backups, true, before_write) {
         Ok(applied) => applied,
         Err(mut drift) => {
             let remaining = roll_back_moves(&moves, &pre_move_ids, &mut drift);
-            return Err(drift_error(drift, remaining, last_move_path, prev_last_move, |moves, move_ids, writes| {
-                UndoBatch {
-                    kind: UndoKind::Unify { name: file_label(&plan.folder) },
-                    moves,
-                    move_ids,
-                    writes,
-                    // Draft patches are applied only once the operation succeeds.
-                    draft_undos: Vec::new(),
-                    links: true,
-                    anchors: Vec::new(),
-                }
-            }));
+            return Err(drift_error(drift, remaining, last_move_path, prev_last_move, partial_undo));
         }
     };
     after_writes_hook();

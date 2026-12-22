@@ -72,24 +72,28 @@ pub(super) fn prepare_move_link_rewrites(
     Ok(rewritten_drafts)
 }
 
+/// Makes the moves in order. When one fails, those before it are moved back;
+/// one that cannot go back stays in the undo record (`batch_error`).
 pub(super) fn relocate_batch_or_rollback(
     planned_moves: &[(PathBuf, PathBuf)],
     pre_move_ids: &[Option<FileIdentity>],
     last_move_path: Option<&Path>,
     prev_last_move: Option<Vec<u8>>,
-) -> Result<(), String> {
-    let mut done_moves: Vec<(PathBuf, PathBuf, Option<FileIdentity>)> = Vec::new();
-    for ((src, dst), exp_id) in planned_moves.iter().zip(pre_move_ids.iter()) {
+    partial_undo: impl FnOnce(Vec<(PathBuf, PathBuf)>, Vec<Option<FileIdentity>>, Vec<FileRewriteRecord>) -> UndoBatch,
+    mut before_move: impl FnMut(usize),
+) -> Result<(), BatchError> {
+    for (i, ((src, dst), exp_id)) in planned_moves.iter().zip(pre_move_ids).enumerate() {
+        before_move(i);
         if let Err(e) = relocate_path_checked(src, dst, exp_id.as_ref()) {
-            for (f, t, mid) in done_moves.into_iter().rev() {
-                let _ = relocate_path_checked(&t, &f, mid.as_ref());
-            }
-            if let Some(lmp) = last_move_path {
-                restore_previous_last_move(lmp, prev_last_move)?;
-            }
-            return Err(e);
+            let mut stopped = WriteDrift {
+                file: file_label(src),
+                report: RollbackReport::default(),
+                rolled_back_ids: Vec::new(),
+                remaining_writes: Vec::new(),
+            };
+            let remaining = roll_back_moves(&planned_moves[..i], &pre_move_ids[..i], &mut stopped);
+            return Err(batch_error(stopped, &e, &e, remaining, last_move_path, prev_last_move, partial_undo));
         }
-        done_moves.push((src.clone(), dst.clone(), exp_id.clone()));
     }
     Ok(())
 }
@@ -275,10 +279,7 @@ impl std::fmt::Display for BatchError {
     }
 }
 
-/// The error a batch ends with after `drift` and its rollback. All put back,
-/// the undo record from before the batch returns; else what stays applied is
-/// kept as the undo record (`partial_undo` gets the moves, their identities
-/// and the writes that stay).
+/// `batch_error` after a file was found changed by another program.
 pub(super) fn drift_error(
     drift: WriteDrift,
     remaining: (Vec<(PathBuf, PathBuf)>, Vec<Option<FileIdentity>>),
@@ -286,27 +287,48 @@ pub(super) fn drift_error(
     prev_last_move: Option<Vec<u8>>,
     partial_undo: impl FnOnce(Vec<(PathBuf, PathBuf)>, Vec<Option<FileIdentity>>, Vec<FileRewriteRecord>) -> UndoBatch,
 ) -> BatchError {
-    if drift.report.is_clean() {
-        if let Some(lmp) = last_move_path
-            && let Err(msg) = restore_previous_last_move(lmp, prev_last_move)
-        {
-            return msg.into();
+    let (reason, undone) = (t("文件在写入前变化"), t("关联文件刚被修改，请重试"));
+    batch_error(drift, reason, undone, remaining, last_move_path, prev_last_move, partial_undo)
+}
+
+/// The error a batch ends with after its rollback: `undone` when nothing of
+/// the batch is left, and the undo record from before it returns, also where
+/// a file keeps what another program saved. Else what stays applied is kept
+/// as the undo record (`partial_undo` gets the moves, their identities and
+/// the writes that stay), and the error names `drift.file` with `reason`.
+fn batch_error(
+    drift: WriteDrift,
+    reason: &str,
+    undone: &str,
+    remaining: (Vec<(PathBuf, PathBuf)>, Vec<Option<FileIdentity>>),
+    last_move_path: Option<&Path>,
+    prev_last_move: Option<Vec<u8>>,
+    partial_undo: impl FnOnce(Vec<(PathBuf, PathBuf)>, Vec<Option<FileIdentity>>, Vec<FileRewriteRecord>) -> UndoBatch,
+) -> BatchError {
+    // Each failure of the rollback leaves its move or write in the record.
+    if drift.report.failed_files.is_empty() && drift.report.failed_moves.is_empty() {
+        let mut parts = vec![undone.to_string()];
+        if !drift.report.is_clean() {
+            parts.push(drift.report.details());
         }
-        return t("关联文件刚被修改，请重试").into();
+        if let Some(lmp) = last_move_path {
+            parts.extend(restore_previous_last_move(lmp, prev_last_move).err());
+        }
+        return parts.join(t("；")).into();
     }
     let (moves, move_ids) = remaining;
     let batch = partial_undo(moves, move_ids, drift.remaining_writes);
     if let Some(lmp) = last_move_path
         && let Err(e) = batch.save_locked(lmp)
     {
-        let msg = drift.report.format_unsaved_error(&drift.file, t("文件在写入前变化"), &e.to_string());
+        let msg = drift.report.format_unsaved_error(&drift.file, reason, &e.to_string());
         return BatchError::Incomplete {
             message: UndoBatch::invalidate_preflight(lmp, msg),
             undo: None,
         };
     }
     BatchError::Incomplete {
-        message: drift.report.format_undo_error(&drift.file, t("文件在写入前变化")),
+        message: drift.report.format_kept_error(&drift.file, reason),
         undo: Some(Box::new(batch)),
     }
 }
@@ -891,24 +913,23 @@ pub(super) fn execute_library_move_inner(
     };
     let prev_last_move = UndoBatch::save_ahead(last_move_path, Some(&pre_undo))?;
 
-    relocate_batch_or_rollback(&moves, &pre_move_ids, last_move_path, prev_last_move.clone())?;
+    let partial_undo = |moves, move_ids, writes| UndoBatch {
+        kind: UndoKind::Move { name: plan.name.clone(), to: to_label.clone() },
+        moves,
+        move_ids,
+        writes,
+        // Draft patches are applied only once the operation succeeds.
+        draft_undos: Vec::new(),
+        links: update_links,
+        anchors: Vec::new(),
+    };
+    relocate_batch_or_rollback(&moves, &pre_move_ids, last_move_path, prev_last_move.clone(), partial_undo, |_| {})?;
 
     let applied = match apply_prepared_disk_writes(&disk_writes, planned_backups, false, before_write) {
         Ok(applied) => applied,
         Err(mut drift) => {
             let remaining = roll_back_moves(&moves, &pre_move_ids, &mut drift);
-            return Err(drift_error(drift, remaining, last_move_path, prev_last_move, |moves, move_ids, writes| {
-                UndoBatch {
-                    kind: UndoKind::Move { name: plan.name.clone(), to: to_label.clone() },
-                    moves,
-                    move_ids,
-                    writes,
-                    // Draft patches are applied only once the operation succeeds.
-                    draft_undos: Vec::new(),
-                    links: update_links,
-                    anchors: Vec::new(),
-                }
-            }));
+            return Err(drift_error(drift, remaining, last_move_path, prev_last_move, partial_undo));
         }
     };
 
@@ -1019,11 +1040,21 @@ impl RollbackReport {
         )
     }
 
-    /// `format_undo_error` where the record of what stays applied could not
+    /// A batch stopped at `failed_name` whose rollback left something applied.
+    fn format_kept_error(&self, failed_name: &str, err: &str) -> String {
+        tf!(
+            "操作在“{failed_name}”处失败（{err}）；回滚未完成（{details}），已保留撤销记录",
+            failed_name => failed_name,
+            err => err,
+            details => self.details(),
+        )
+    }
+
+    /// `format_kept_error` where the record of what stays applied could not
     /// be saved (`save_err`): nothing is left to undo it with.
     pub(super) fn format_unsaved_error(&self, failed_name: &str, err: &str, save_err: &str) -> String {
         tf!(
-            "还原“{failed_name}”失败（{err}）；回滚未完成（{details}），撤销记录未能保存（{save_err}），这次操作无法撤销",
+            "操作在“{failed_name}”处失败（{err}）；回滚未完成（{details}），撤销记录未能保存（{save_err}），这次操作无法撤销",
             failed_name => failed_name,
             err => err,
             details => self.details(),
