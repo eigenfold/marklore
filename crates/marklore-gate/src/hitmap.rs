@@ -33,7 +33,7 @@ impl PaintRev {
 }
 
 /// `PaintRev::is_stale` for callers that keep the stamp as a bare `u64`
-/// (ctxmenu.rs, modes.rs, settings_ui/template_input.rs).
+/// (ctxmenu.rs, modes.rs).
 pub(crate) fn is_preview_paint_stale(source_pending: bool, painted_doc_rev: u64, doc_rev: u64) -> bool {
     PaintRev::at(painted_doc_rev).is_stale(source_pending, doc_rev)
 }
