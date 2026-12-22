@@ -67,3 +67,59 @@ fn a_level_of_section_folds_moves_from_the_rebuilt_rows() {
         });
     });
 }
+
+#[test]
+fn an_index_section_with_a_footnote_definition_animates_on_its_first_fold() {
+    let font = gpui::font("sans");
+    let style = crate::textblock::TextStyle {
+        font: font.clone(),
+        mono: font,
+        size: px(16.0),
+        color: gpui::Hsla::default(),
+        muted: gpui::Hsla::default(),
+        link: gpui::Hsla::default(),
+        code_bg: gpui::Hsla::default(),
+        caret: gpui::Hsla::default(),
+        selection: gpui::Hsla::default(),
+        line_height: 1.7,
+        cjk: "".into(),
+        dpr: 1.0,
+    };
+    let src = "## Top\n\np\n\n### Sub\n\nq[^a]\n\n[^a]: note\n\n---\n\n## Next\n\nr\n";
+    let mut cx = gpui::TestAppContext::single();
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let (ed, vcx) = cx.add_window_view(|_, cx| {
+        let path = PathBuf::from("Folder").join("index.md");
+        let mut ed = crate::editor::Editor::from_text(path, src.into(), None, style, "test", 100, Default::default(), cx);
+        ed.index_view = Some(super::IndexViewState::new());
+        ed
+    });
+    vcx.simulate_resize(gpui::size(px(1000.0), px(900.0)));
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            assert!(e.is_index_view() && e.footnotes.is_def_block(4));
+            assert!(e.collect_section_clip_slots_for("sub", 2, 6).1.is_some());
+            e.toggle_section(1, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, _| {
+        motion::fold_has_active(ed.entity_id())
+            && motion::fold_animating_sections(ed.entity_id()).contains("sub")
+    }));
+
+    let mut frames = 0;
+    while vcx.update(|_, _| motion::fold_has_active(ed.entity_id())) {
+        assert!(frames < 400, "the fold did not end");
+        frames += 1;
+        vcx.update(|w, cx| {
+            w.simulate_next_frame(cx);
+            w.refresh();
+        });
+        vcx.run_until_parked();
+    }
+    assert!(frames > 0);
+}
