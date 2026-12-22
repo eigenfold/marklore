@@ -1104,6 +1104,8 @@ mod tests {
 
         // Arrow keys keep stepping the picker while the preview is open.
         vcx.simulate_keystrokes("down");
+        assert_eq!(vcx.update(|_, cx| ed.read(cx).link_picker.active), Some(0));
+        vcx.simulate_keystrokes("down");
         assert_eq!(vcx.update(|_, cx| ed.read(cx).link_picker.active), Some(1));
 
         // Escape closes the card first while keeping the picker open.

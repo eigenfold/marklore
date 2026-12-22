@@ -846,23 +846,15 @@ pub fn folder_page_count(folder: &Path) -> Option<usize> {
 fn needs_more_for_heading(buf: &[u8]) -> bool {
     let text = String::from_utf8_lossy(buf);
     let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let lines: Vec<&str> = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let complete = lines.len().saturating_sub(1);
-    if complete == 0 {
+    if crate::properties::has_unclosed_front(body) {
         return true;
     }
-    let mut i = if lines[0].trim_end_matches([' ', '\t']) == "---" {
-        match (2..complete).find(|&k| matches!(lines[k].trim_end_matches([' ', '\t']), "---" | "...")) {
-            Some(end) => end + 1,
-            None => return true,
-        }
-    } else {
-        0
-    };
-    while i < complete && lines[i].trim().is_empty() {
-        i += 1;
-    }
-    i + 1 >= complete
+    let after_front = crate::properties::split_front(body).map_or(0, |front| front.close_end);
+    // The last line may be cut off, and a heading may need the line below it.
+    let lines: Vec<&str> = body[after_front..].split('\n').collect();
+    let complete = lines.len() - 1;
+    let first = lines[..complete].iter().position(|line| !line.trim().is_empty()).unwrap_or(complete);
+    first + 1 >= complete
 }
 
 fn read_meta_prefix(file: &mut File) -> io::Result<Vec<u8>> {
@@ -1902,11 +1894,11 @@ mod tests {
     #[test]
     fn save_note_handles_verbatim_root_and_plain_path() {
         assert_eq!(
-            relative_to_root(Path::new("//?/Lib"), Path::new("Lib/Sub/a.md")).unwrap(),
+            relative_to_root(Path::new("//?/C:/Lib"), Path::new("C:/Lib/Sub/a.md")).unwrap(),
             PathBuf::from("Sub/a.md")
         );
         assert_eq!(
-            relative_to_root(Path::new("Lib"), Path::new("//?/Lib/a.md")).unwrap(),
+            relative_to_root(Path::new("C:/Lib"), Path::new("//?/C:/Lib/a.md")).unwrap(),
             PathBuf::from("a.md")
         );
         #[cfg(windows)]

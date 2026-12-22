@@ -965,6 +965,13 @@ pub fn split_front(text: &str) -> Option<NoteFront<'_>> {
     None
 }
 
+/// Whether `text` opens front matter that it does not close.
+pub(crate) fn has_unclosed_front(text: &str) -> bool {
+    let first = crate::strip_eol(text.split_inclusive('\n').next().unwrap_or_default());
+    let opens = first.strip_prefix("---").is_some_and(|rest| rest.bytes().all(|b| b == b' ' || b == b'\t'));
+    opens && split_front(text).is_none()
+}
+
 /// Replaces the note's front-matter YAML, preserving the note's line endings
 /// (`src/properties.js::withFront`).
 fn replace_front(text: &str, front: NoteFront<'_>, yaml: &str) -> String {
