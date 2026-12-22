@@ -975,7 +975,7 @@ mod suite {
         });
     }
 
-    /// Every field that hands its text to a host (image box, insert form, code language): the host
+    /// Every field that hands its text to a host (insert form, code language): the host
     /// reads the field, which must not happen while the field handles the key.
     #[cfg(feature = "shot")]
     #[test]
