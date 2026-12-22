@@ -1104,6 +1104,66 @@ mod render_io {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// However many in-note links are broken or written in an older form, one sync reads the
+    /// note's heading lines once, for backlinks and marks together; after an edit the next
+    /// sync reads the new text.
+    #[test]
+    fn a_sync_reads_the_note_once_for_all_its_in_note_links() {
+        use crate::links::{AnchorLookup, HEADING_READS};
+        use marklore_core::backlinks::BacklinkEntry;
+        use marklore_core::edit::{Step, TextPath};
+        let text = "# Note\n\n[a](#gone) [b](#lost) [c](#nowhere) [d](#see-foobarmd) [e](#claimxmd) \
+                    [f](#targetxmd) [g](#otherymd) [h](#note)\n\n## See [Foo](bar.md)\n\n## [Claim](x.md)\n\n\
+                    - item\n\n  ## [Target](x.md)\n\n  ## [Other](y.md)\n";
+        let cx = gpui::TestAppContext::single();
+        let ed = cx.update(|cx| crate::editor::state_tests::test_editor(PathBuf::new(), text, cx));
+        let gone = LinkStatus::MissingAnchor;
+        cx.update(|cx| {
+            ed.update(cx, |e, cx| {
+                let before = HEADING_READS.get();
+                e.sync_backlinks_if_needed(cx);
+                assert_eq!(HEADING_READS.get(), (before.0 + 1, before.1));
+                assert_eq!(broken(e), missing(&[("#gone", gone), ("#lost", gone), ("#nowhere", gone)]));
+
+                // Edit the list, so its headings are read again, and the heading `#claimxmd` names.
+                let item = TextPath { block: 4, steps: vec![Step::List(0, 0)], cell: None };
+                for path in [item, TextPath::top(3)] {
+                    let mut flat = e.doc.flat(&path).unwrap();
+                    flat.insert(flat.text.len(), " edited");
+                    e.doc.set_flat(&path, &flat);
+                }
+                e.bump_rev();
+                e.invalidate_backlinks();
+                let before = HEADING_READS.get();
+                e.sync_backlinks_if_needed(cx);
+                assert_eq!(HEADING_READS.get(), (before.0 + 1, before.1 + 1));
+                assert_eq!(
+                    broken(e),
+                    missing(&[("#claimxmd", gone), ("#gone", gone), ("#lost", gone), ("#nowhere", gone)])
+                );
+
+                // Links from other notes share the read as well.
+                let incoming: Vec<_> = ["gone", "see-foobarmd", "targetxmd", "gone"]
+                    .iter()
+                    .map(|fragment| BacklinkEntry {
+                        source: PathBuf::from("other.md"),
+                        name: "other".into(),
+                        fragment: fragment.to_string(),
+                        section: String::new(),
+                        snippet: String::new(),
+                        line: 1,
+                        column: 1,
+                    })
+                    .collect();
+                let before = HEADING_READS.get();
+                let targets = super::super::resolve_backlink_targets(&AnchorLookup::new(&e.doc), &incoming);
+                assert_eq!(HEADING_READS.get(), (before.0 + 1, before.1 + 1));
+                let own: Vec<_> = targets.iter().map(|t| (t.block_ix, t.own_count, t.has_missing)).collect();
+                assert_eq!(own, vec![(0, 0, true), (2, 1, false), (4, 1, false)]);
+            })
+        });
+    }
+
     /// The disk is read by the background check, not by sync or the UI executor:
     /// a target created after sync returns is probed while polling only background
     /// tasks, and marks publish once the UI executor drains.

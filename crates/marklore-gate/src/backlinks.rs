@@ -49,7 +49,7 @@ use crate::linkpreview::{
     PeekLocation, PeekPlacement, PeekRequest, PeekSourceKind, PeekStepControl, PeekTrigger,
     list_peek_pointer_inside,
 };
-use crate::links::find_heading_block;
+use crate::links::AnchorLookup;
 use crate::shell_style::{elevation, layout, motion, space};
 use crate::textblock::{Formulas, TextStyle};
 
@@ -1287,10 +1287,11 @@ fn block_display_label(doc: &Document, block_ix: usize, fallback_name: &str) -> 
     }
 }
 
-fn resolve_backlink_targets(doc: &Document, incoming: &[BacklinkEntry]) -> Vec<BacklinkTarget> {
+fn resolve_backlink_targets(anchors: &AnchorLookup, incoming: &[BacklinkEntry]) -> Vec<BacklinkTarget> {
     if incoming.is_empty() {
         return Vec::new();
     }
+    let doc = anchors.doc();
     let title_ix = title_block_of(doc);
 
     // Map each anchor id -> top-level block index
@@ -1314,7 +1315,7 @@ fn resolve_backlink_targets(doc: &Document, incoming: &[BacklinkEntry]) -> Vec<B
         anchor_map
             .get(frag)
             .map(|&ix| (ix, None))
-            .or_else(|| find_heading_block(doc, frag).map(|(ix, h)| (ix, Some(h))))
+            .or_else(|| anchors.block(frag).map(|(ix, h)| (ix, Some(h))))
     };
 
     let mut groups: HashMap<usize, Vec<BacklinkEntry>> = HashMap::new();
@@ -1450,7 +1451,8 @@ impl Editor {
             .iter()
             .map(|t| (t.block_ix, t.own_count))
             .collect();
-        self.backlinks.targets = resolve_backlink_targets(&self.doc, &incoming);
+        let anchors = AnchorLookup::new(&self.doc);
+        self.backlinks.targets = resolve_backlink_targets(&anchors, &incoming);
         let next_counts: Vec<(usize, usize)> = self
             .backlinks
             .targets
@@ -1473,7 +1475,7 @@ impl Editor {
         let mut broken: HashMap<String, LinkStatus> = HashMap::new();
         let mut leaving = Vec::new();
         for href in status::collect_note_hrefs(&self.doc) {
-            match status::anchor_status(&self.doc, &href) {
+            match status::anchor_status(&anchors, &href) {
                 Some(LinkStatus::Ok) => {}
                 Some(st) => {
                     broken.insert(href, st);
