@@ -583,7 +583,7 @@ mod suite {
         let commented = "  <!--\n  </div>\n  <div class=\"column\">\n\n  <details>\n  <summary>Commented</summary>\n  </details>\n\n  -->\n\n";
         for before in ["", commented] {
             let page = |tag: &str| format!(
-                "- Item\n\n  <div class=\"columns\">\n  <div class=\"column\">\n\n{before}    {tag}\n    <summary>S</summary>\n\n    Body\n\n    </details>\n\n</div>\n</div>\n"
+                "- Item\n\n  <div class=\"columns\">\n  <div class=\"column\">\n\n{before}  {tag}\n  <summary>S</summary>\n\n  Body\n\n  </details>\n\n</div>\n</div>\n"
             );
             let src = page("<details>");
             let mut doc = marklore_core::Document::open(&src);
