@@ -3754,7 +3754,8 @@ mod tests {
                 "<div title='{marker}'>Raw HTML</div>\n\n",
                 "<details>\n<summary>**After**</summary>\n</details>\n"
             ), marker = marker);
-            assert_folds(&md, (2, 0), &["<strong>Before</strong>", "Raw HTML</div>", "<strong>After</strong>"]);
+            // The plain one is the heading's own section.
+            assert_folds(&md, (2, 1), &["<strong>Before</strong>", "Raw HTML</div>", "<strong>After</strong>"]);
         }
         let fold = "<details>\n<summary>**Before**</summary>\n</details>\n\n";
         for (rest, kept) in [
