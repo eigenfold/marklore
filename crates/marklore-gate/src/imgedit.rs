@@ -211,6 +211,8 @@ pub(crate) struct ImageBoxInputs {
     loaded: Option<ImagePlace>,
     /// The fields' texts as loaded: a field that still reads so was not changed.
     shown: [String; 3],
+    /// The fields hold what the note is being given: do not load them again.
+    keep_typed: bool,
     focus_rev: u64,
     suppress_blur_apply: bool,
 }
@@ -445,10 +447,10 @@ impl Editor {
     }
 
     /// Writes what is typed in the image box into the note, for a save that comes before the
-    /// box loses the focus.
+    /// box loses the focus. The fields may still be typed in, so they are left as they are.
     pub(crate) fn commit_image_box(&mut self, cx: &mut Context<Self>) {
         if self.image_box_typed(cx) {
-            self.apply_image_box_inputs(cx);
+            self.write_image_box(true, cx);
         }
     }
 
@@ -582,14 +584,14 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> bool {
         if let Some(at) = self.selected_image_only() {
-            let Some(edit) = imglayout::remove_image(&self.doc, at, |text| Self::open_doc_for_file(&self.file, text)) else {
+            let Some(edit) = imglayout::remove_image(&self.doc, at.clone(), |text| Self::open_doc_for_file(&self.file, text)) else {
                 self.tell_image_kept(cx);
                 return true;
             };
             if copy {
                 self.copy_with_html(cx);
             }
-            self.apply_image_layout(Some(edit), cx);
+            self.apply_image_removal(edit, &at, cx);
             return true;
         }
         if self.selection_range().is_none() && self.node_selection().is_none() {
@@ -668,6 +670,7 @@ impl Editor {
             title: title.clone(),
             loaded: None,
             shown: Default::default(),
+            keep_typed: false,
             focus_rev: 0,
             suppress_blur_apply: false,
         });
@@ -682,6 +685,10 @@ impl Editor {
             .as_ref()
             .is_some_and(|bx| bx.loaded.as_ref() == Some(&at));
         if already {
+            return;
+        }
+        if let Some(bx) = self.img_edit.box_inputs.as_mut().filter(|bx| bx.keep_typed) {
+            bx.loaded = Some(at);
             return;
         }
         let (src, alt, title) = imglayout::document_image_raw_attrs(&self.doc, &at).unwrap_or_default();
@@ -773,31 +780,53 @@ impl Editor {
     /// Writes the fields the user changed to the image they were loaded from; when that image
     /// no longer stands there, what was typed is dropped.
     fn apply_image_box_inputs(&mut self, cx: &mut Context<Self>) -> bool {
+        self.write_image_box(false, cx)
+    }
+
+    /// `saving`: the box stays as it is, with its cursor and selection, and a field in the middle
+    /// of a composition is written by a later save or when the box is left.
+    fn write_image_box(&mut self, saving: bool, cx: &mut Context<Self>) -> bool {
         let (Some(bx), Some(at)) = (&self.img_edit.box_inputs, self.current_image()) else {
             return false;
         };
         let (src, alt, title) = imglayout::document_image_raw_attrs(&self.doc, at).unwrap_or_default();
         let field = |input: &Entity<FindInput>, shown: &str, raw: String| {
-            let text = input.read(cx).committed_text();
-            if text == shown { raw } else { text.into_owned() }
+            let input = input.read(cx);
+            let text = input.committed_text();
+            if text == shown || saving && input.marked.is_some() { raw } else { text.into_owned() }
         };
         let src = field(&bx.src, &bx.shown[0], src);
         let alt = field(&bx.alt, &bx.shown[1], alt);
         let title = field(&bx.title, &bx.shown[2], title);
         let edit = imglayout::edit_image_attrs(&self.doc, at.clone(), &src, &alt, &title);
+        if let Some(bx) = &mut self.img_edit.box_inputs {
+            bx.keep_typed = saving;
+        }
         let applied = self.apply_image_layout(edit, cx);
-        if !applied {
+        if let Some(bx) = &mut self.img_edit.box_inputs {
+            bx.keep_typed = false;
+            if applied && saving {
+                for (input, shown) in [&bx.src, &bx.alt, &bx.title].into_iter().zip(&mut bx.shown) {
+                    let input = input.read(cx);
+                    // A field in the middle of a composition was not written.
+                    if input.marked.is_none() {
+                        shown.clone_from(&input.text);
+                    }
+                }
+            }
+        }
+        if !applied && !saving {
             self.reload_image_box_inputs(cx);
         }
         applied
     }
 
     fn remove_image(&mut self, at: ImagePlace, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let edit = imglayout::remove_image(&self.doc, at, |text| Self::open_doc_for_file(&self.file, text));
+        let edit = imglayout::remove_image(&self.doc, at.clone(), |text| Self::open_doc_for_file(&self.file, text));
         if edit.is_none() {
             self.tell_image_kept(cx);
         }
-        let removed = self.apply_image_layout(edit, cx);
+        let removed = edit.is_some_and(|edit| self.apply_image_removal(edit, &at, cx));
         if removed {
             window.focus(&self.focus, cx);
             cx.notify();
@@ -1119,8 +1148,40 @@ impl Editor {
         self.apply_image_layout(edit, cx)
     }
 
+    /// Takes image `at` out as one undo step. In a list or quote the caret stays where the image
+    /// was: in what is left of its line, else in the text next to it.
+    fn apply_image_removal(&mut self, edit: LayoutEdit, at: &ImagePlace, cx: &mut Context<Self>) -> bool {
+        let off = self.image_atom_offset(at).unwrap_or(0);
+        self.apply_image_layout_landing(Some(edit), Some((&at.line, off)), cx)
+    }
+
+    /// The caret for a line of images in a list or quote that lost the one at `off`.
+    fn landing_after_image(&self, line: &TextPath, off: usize) -> Option<Caret> {
+        let (_, holder) = line.steps.split_last()?;
+        let len = |path: &TextPath| self.doc.flat(path).map(|flat| flat.text.len());
+        if let Some(len) = len(line) {
+            return Some(Caret { path: line.clone(), at: off.min(len) });
+        }
+        let texts = self.doc.text_paths_in(line.block);
+        let next = texts.iter().find(|path| *path > line);
+        let prev = texts.iter().rev().find(|path| *path < line);
+        if let Some(path) = next.filter(|path| prev.is_none() || path.steps.starts_with(holder)) {
+            return Some(Caret { path: path.clone(), at: 0 });
+        }
+        prev.map(|path| Caret { path: path.clone(), at: len(path).unwrap_or(0) })
+    }
+
     /// One undo step: the block written again as `make` gives it.
     fn apply_image_layout(&mut self, edit: Option<LayoutEdit>, cx: &mut Context<Self>) -> bool {
+        self.apply_image_layout_landing(edit, None, cx)
+    }
+
+    fn apply_image_layout_landing(
+        &mut self,
+        edit: Option<LayoutEdit>,
+        removed: Option<(&TextPath, usize)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.image_editing() {
             return false;
         }
@@ -1137,13 +1198,13 @@ impl Editor {
             self.anchor = None;
             self.active = None;
             let block = range.start.min(self.doc.blocks.len().saturating_sub(1));
-            self.caret = self
-                .doc
-                .leaf_paths()
-                .into_iter()
-                .find(|p| p.block >= block)
-                .or_else(|| self.doc.leaf_paths().into_iter().next())
-                .map(|path| Caret { path, at: 0 })
+            self.caret = removed
+                .and_then(|(line, off)| self.landing_after_image(line, off))
+                .or_else(|| {
+                    let leaves = self.doc.leaf_paths();
+                    let path = leaves.iter().find(|p| p.block >= block).or(leaves.first())?.clone();
+                    Some(Caret { path, at: 0 })
+                })
                 .unwrap_or_else(|| Caret { path: TextPath::top(0), at: 0 });
         }
         self.push_undo(snap);
@@ -2558,7 +2619,7 @@ mod tests {
     fn keyboard_delete_and_cut_match_the_image_remove_button() {
         let mut cx = gpui::TestAppContext::single();
         cx.add_empty_window().update(|window, cx| {
-            crate::editor_clipboard::enable_test_clipboard();
+            crate::editor::enable_test_clipboard();
             let first = [marklore_core::edit::Step::List(0, 0)];
             for (block, src) in [
                 (0, "- [x] ![A](a.png)\n- [ ] Next _b_\n"),
@@ -2572,7 +2633,7 @@ mod tests {
                     (ed.doc_rev, (ed.undo.past.len(), ed.undo.future.len()), ed.caret.clone(), ed.anchor.clone())
                 });
                 for op in [0, 1, 2] {
-                    crate::editor_clipboard::write_test_clipboard_item(gpui::ClipboardItem::new_string("KEEP".into()));
+                    crate::editor::write_test_clipboard_item(gpui::ClipboardItem::new_string("KEEP".into()));
                     editor.update(cx, |ed, cx| {
                         match op {
                             0 => ed.delete_back(cx),
@@ -2586,7 +2647,7 @@ mod tests {
                         assert!(ed.caret == caret && ed.anchor == anchor, "selection kept op={op}");
                     });
                     assert_eq!(
-                        crate::editor_clipboard::read_test_clipboard_text().as_deref(),
+                        crate::editor::read_test_clipboard_text().as_deref(),
                         Some("KEEP"),
                         "clipboard untouched op={op}"
                     );
@@ -2597,7 +2658,7 @@ mod tests {
             let want = "- [x] \n  > Quote\n\n- [ ] Next _b_\n";
             let at = ImagePlace { line: TextPath { block: 0, steps: first.to_vec(), cell: None }, index: 0 };
             for op in [0, 1, 2] {
-                crate::editor_clipboard::write_test_clipboard_item(gpui::ClipboardItem::new_string("KEEP".into()));
+                crate::editor::write_test_clipboard_item(gpui::ClipboardItem::new_string("KEEP".into()));
                 let editor = crate::editor::state_tests::test_editor("kbd-accepted.md".into(), accepted, cx);
                 editor.update(cx, |ed, cx| {
                     ed.set_mode(crate::modes::Mode::Edit, window, cx);
@@ -2612,7 +2673,7 @@ mod tests {
                     ed.undo(&crate::editor::Undo, window, cx);
                     assert_eq!(ed.file_text(), accepted, "undo restores op={op}");
                 });
-                let clip = crate::editor_clipboard::read_test_clipboard_text();
+                let clip = crate::editor::read_test_clipboard_text();
                 if op == 2 {
                     assert!(clip.as_deref().is_some_and(|t| t.contains("a.png")), "cut copied image: {clip:?}");
                 } else {
@@ -2620,16 +2681,47 @@ mod tests {
                 }
             }
 
-            // Expanded selection covering text after the image uses ordinary deletion.
-            let editor = crate::editor::state_tests::test_editor("kbd-expanded.md".into(), "![A](a.png) tail\n", cx);
+            // A selection drawn out over the next image uses ordinary deletion.
+            let row = "![A](a.png) ![B](b.png)\n";
+            let editor = crate::editor::state_tests::test_editor("kbd-expanded.md".into(), row, cx);
             editor.update(cx, |ed, cx| {
                 ed.set_mode(crate::modes::Mode::Edit, window, cx);
-                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
-                let len = ed.flat().text.len();
-                ed.caret.at = len;
+                let at = ImagePlace { line: TextPath::top(0), index: 0 };
+                ed.select_image(at.clone(), cx);
+                assert_eq!(ed.selected_image_only(), Some(at));
+                ed.caret.at = ed.doc.flat(&ed.caret.path).unwrap().text.len();
+                assert!(ed.current_image().is_some());
                 ed.delete_back(cx);
-                assert_eq!(ed.file_text(), "\n");
+                assert!(!ed.file_text().contains(".png"));
+                ed.undo(&crate::editor::Undo, window, cx);
+                assert_eq!(ed.file_text(), row);
             });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_caret_stays_where_a_deleted_image_was() {
+        use marklore_core::edit::Step;
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let gap = marklore_core::edit::ATOM.len_utf8();
+            for (src, step, index, want) in [
+                ("- First\n- ![A](a.png)\n- Last\n", Step::List(1, 0), 0, (Step::List(1, 0), 0)),
+                ("- First\n- ![A](a.png) ![B](b.png)\n- Last\n", Step::List(1, 0), 0, (Step::List(1, 0), 0)),
+                ("- First\n- ![A](a.png) ![B](b.png)\n- Last\n", Step::List(1, 0), 1, (Step::List(1, 0), gap)),
+                ("> First\n>\n> ![A](a.png)\n", Step::Quote(1), 0, (Step::Quote(0), 5)),
+            ] {
+                let editor = crate::editor::state_tests::test_editor("land.md".into(), src, cx);
+                let at = ImagePlace { line: TextPath { block: 0, steps: vec![step], cell: None }, index };
+                editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.select_image(at, cx);
+                    ed.delete_forward(cx);
+                    assert_ne!(ed.file_text(), src);
+                    assert_eq!((ed.caret.path.steps.as_slice(), ed.caret.at), ([want.0].as_slice(), want.1), "{src:?} {index}");
+                });
+            }
         });
     }
 
@@ -2884,6 +2976,23 @@ mod tests {
                 ed.prepare_for_save(cx).expect("can be saved").3
             });
             assert_eq!(saved, "![Typed](a.png)\n\nText\n");
+
+            // The save leaves the field as it is typed in, and a composition is not cut off.
+            let save = |cx: &mut App| editor.update(cx, |ed, cx| ed.prepare_for_save(cx).expect("can be saved").3);
+            alt.update(cx, |input, cx| {
+                input.set_text("Type more", cx);
+                input.select_range(2..4, cx);
+            });
+            assert_eq!(save(cx), "![Type more](a.png)\n\nText\n");
+            assert_eq!(alt.read(cx).selected_text(), "pe");
+            alt.update(cx, |input, _| {
+                input.text = "Type ni".into();
+                input.marked = Some(5..7);
+            });
+            assert_eq!(save(cx), "![Type more](a.png)\n\nText\n");
+            assert_eq!((alt.read(cx).text.as_str(), alt.read(cx).marked.clone()), ("Type ni", Some(5..7)));
+            alt.update(cx, |input, _| input.marked = None);
+            assert_eq!(save(cx), "![Type ni](a.png)\n\nText\n");
         });
     }
 
