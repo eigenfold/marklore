@@ -60,6 +60,7 @@ pub(crate) const FOCUS_CHECK_THROTTLE: std::time::Duration =
 #[derive(Default)]
 pub struct DiskState {
     watcher: Option<Watcher>,
+    handoff: Option<Task<()>>,
     /// Open notes changed on disk while they had unsaved edits.
     pub(crate) conflicts: HashMap<EntityId, Conflict>,
     /// Open notes whose file is gone (reported once).
@@ -152,6 +153,8 @@ pub struct Plan {
     pub check: BTreeSet<usize>,
     /// Open notes renamed or moved by another program: their new paths.
     pub moved: Vec<(usize, PathBuf)>,
+    /// The renames that took an open note along, in the order they happened.
+    pub followed: Vec<(PathBuf, PathBuf)>,
     /// Non-hidden renames within the library roots, for repair suggestions.
     pub renames: Vec<(PathBuf, PathBuf)>,
     /// Folders whose own index changed, inside a library folder: their
@@ -233,17 +236,26 @@ pub fn plan(batch: &Batch, roots: &[PathBuf], tabs: &[PathBuf]) -> Plan {
             }
         }
     }
-    for (i, t) in tabs.iter().enumerate() {
-        let mut p = t.clone();
-        for (f, to) in &batch.renames {
-            if same_path(&p, f) {
-                p = to.clone();
-            } else if is_within(f, &p) {
+    let mut now = tabs.to_vec();
+    for (f, to) in &batch.renames {
+        let mut took = false;
+        for p in &mut now {
+            if same_path(p, f) {
+                *p = to.clone();
+                took = true;
+            } else if is_within(f, p) {
                 let depth = p.components().count() - f.components().count();
                 let parts: Vec<_> = p.components().collect();
-                p = parts[parts.len() - depth..].iter().fold(to.clone(), |acc, c| acc.join(c));
+                let next = parts[parts.len() - depth..].iter().fold(to.clone(), |acc, c| acc.join(c));
+                *p = next;
+                took = true;
             }
         }
+        if took {
+            out.followed.push((f.clone(), to.clone()));
+        }
+    }
+    for (i, (p, t)) in now.into_iter().zip(tabs).enumerate() {
         if p != *t {
             out.moved.push((i, p));
             out.check.insert(i);
@@ -801,9 +813,26 @@ impl Shell {
                     .map(|(p, was, via, obs_gen)| (p, TargetRule::Badge, was, obs_gen, via)),
             )
             .collect();
-        let polled = uncovered_targets(&want, all_targets.iter().map(|(p, r, w, g, v)| (*p, r.clone(), *w, *g, *v)));
         let dropped = if let Some(w) = self.disk.watcher.as_mut() {
             w.follow(&want);
+            let (covered, pending) = w.poll_coverage();
+            let polled = uncovered_targets(&covered, all_targets.iter().map(|(p, r, w, g, v)| (*p, r.clone(), *w, *g, *v)));
+            if !pending.is_empty() && !polled.is_empty() && self.disk.handoff.is_none() {
+                let wait = cx.background_executor().spawn(async move {
+                    for start in pending {
+                        start.wait();
+                    }
+                });
+                self.disk.handoff = Some(cx.spawn(async move |this, cx| {
+                    wait.await;
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.disk.handoff = None;
+                        // Recompute against live tabs and watches, including
+                        // the final structural recheck for dropped targets.
+                        shell.follow_disk(cx);
+                    });
+                }));
+            }
             w.poll_targets(polled)
         } else {
             Vec::new()
@@ -825,7 +854,7 @@ impl Shell {
         }
     }
 
-    fn on_disk_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_disk_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
         let roots = self.roots();
         let paths: Vec<PathBuf> = self
             .tabs
@@ -852,9 +881,15 @@ impl Shell {
                     if e.library_root != next_root {
                         root_changed = true;
                     }
-                    e.set_file_path(to, cx);
+                    e.set_file_path_with_root(to, next_root, cx);
                 });
+                self.attach_missing_library_index(&ed, cx);
             }
+        }
+        // One at a time: a second rename may start where the first one ended.
+        for (from, to) in &plan.followed {
+            let step = [(from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())];
+            crate::treedialogs::remap_queued_paths(self, &step, &Default::default(), cx);
         }
         if !moved_pairs.is_empty() {
             self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(&moved_pairs, cx));
@@ -1341,10 +1376,9 @@ impl Shell {
 
 /// Applies the already-read disk text into a note without re-reading the file
 /// on the UI thread, preserving the reading position (`Electron's loadFromDisk`).
-fn reload_keeping_place(ed: &Entity<Editor>, text: String, window: &mut Window, cx: &mut Context<Shell>) {
+fn reload_keeping_place(ed: &Entity<Editor>, text: String, window: &mut Window, cx: &mut App) {
     ed.update(cx, |e, cx| {
         let anchor = e.nav_anchor(None);
-        let source_top = e.modes.source.as_ref().map(|s| s.read(cx).top_offset());
         e.undo.clear();
         if let Some(src) = e.modes.source.clone() {
             src.update(cx, |s, cx| s.set_text(text.clone(), cx));
@@ -1365,12 +1399,8 @@ fn reload_keeping_place(ed: &Entity<Editor>, text: String, window: &mut Window, 
             ));
             e.outline_dirty = true;
         }
-        match (source_top, e.modes.source.clone()) {
-            (Some(top), Some(src)) => src.update(cx, |s, cx| {
-                s.show_offset(top);
-                cx.notify();
-            }),
-            _ => e.restore_nav_anchor_preserving_folds(&anchor, window, cx),
+        if !e.modes.is_source() {
+            e.restore_nav_anchor_preserving_folds(&anchor, window, cx);
         }
     });
 }
@@ -1488,6 +1518,35 @@ mod tests {
         let mut pending = None;
         let (changes, renames) = crate::watch::pair_watcher_renames(changes, &mut pending);
         Batch { changes, renames, rescan: false }
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn disk_reload_preserves_source_selection_and_both_split_scroll_positions() {
+        use crate::modes::Mode;
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let text = "one\n\ntwo\n\nthree\n\nfour\n";
+            let ed = crate::editor::state_tests::test_editor("a.md".into(), text, cx);
+            let src = ed.update(cx, |e, cx| {
+                e.modes.mode = Mode::Edit;
+                e.modes.rich_blocked = true;
+                e.apply_edit_split_settings(window, cx);
+                assert!(e.is_split_shown());
+                e.list.scroll_to(gpui::ListOffset { item_ix: 2, offset_in_item: px(0.0) });
+                e.modes.source.clone().unwrap()
+            });
+            src.update(cx, |s, _| {
+                s.show_offset(5);
+                s.buf.move_to(10, false);
+                s.buf.move_to(15, true);
+            });
+            reload_keeping_place(&ed, format!("{text}\nfive\n"), window, cx);
+            let s = src.read(cx);
+            assert_eq!((s.buf.anchor, s.buf.head), (10, 15));
+            assert_eq!(s.top_offset(), 5);
+            assert_eq!(ed.read(cx).list.logical_scroll_top().item_ix, 2);
+        });
     }
 
     #[test]
@@ -1648,6 +1707,30 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "shot")]
+    fn disk_rename_from_diff_attaches_the_existing_library_index() {
+        let dir = std::env::temp_dir().join(format!("marklore-diff-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![root.clone()]), false);
+        shell.update(&mut cx, |s, window, cx| {
+            s.sync_library_services(cx);
+            let lib = s.library_index.as_ref().unwrap().entity_id();
+            let from = root.join("a.diff");
+            let to = root.join("b.md");
+            let ed = s.make_editor(from.clone(), "body".into(), Some(root.clone()), cx);
+            s.insert_tab(from.clone(), ed.clone(), false, cx);
+            assert!(ed.read(cx).library_index.is_none());
+            s.on_disk_batch(Batch { renames: vec![(from, to.clone())], ..Batch::default() }, window, cx);
+            assert_eq!(ed.read(cx).file, to);
+            assert_eq!(ed.read(cx).library_index.as_ref().unwrap().entity_id(), lib);
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn renames_by_other_programs_move_open_notes() {
         let roots = vec![PathBuf::from("/lib")];
         let tabs = vec![PathBuf::from("/lib/a.md"), PathBuf::from("/lib/d/c.md"), PathBuf::from("/lib/z.md")];
@@ -1664,6 +1747,8 @@ mod tests {
         );
         assert_eq!(p.moved, vec![(0, PathBuf::from("/lib/b.md")), (1, PathBuf::from("/lib/e/c.md"))]);
         assert_eq!(p.check, BTreeSet::from([0, 1, 2]));
+        let pair = |f: &str, t: &str| (PathBuf::from(f), PathBuf::from(t));
+        assert_eq!(p.followed, vec![pair("/lib/a.md", "/lib/b.md"), pair("/lib/d", "/lib/e")]);
         // The folder renamed: every note's place is looked at again.
         assert!(p.index_rescan);
         assert_eq!(p.notes, vec![PathBuf::from("/lib/a.md"), PathBuf::from("/lib/b.md"), PathBuf::from("/lib/z.md")]);

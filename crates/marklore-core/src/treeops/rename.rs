@@ -1184,7 +1184,6 @@ pub(super) fn execute_library_rename_with_hooks(
 
     let mut current_affected = Vec::new();
     let mut current_checks = Vec::new();
-    let mut draft_rewritten_count = 0usize;
 
     if update_links && (!moves_str.is_empty() || !plan.anchors.is_empty()) {
         for note in scope.notes() {
@@ -1240,7 +1239,6 @@ pub(super) fn execute_library_rename_with_hooks(
                     } else {
                         draft_map.insert(now_key, (now_path, before_text, after_text));
                     }
-                    draft_rewritten_count += 1;
                 }
                 PreparedNoteLink::Disk {
                     orig_path,
@@ -1443,7 +1441,7 @@ pub(super) fn execute_library_rename_with_hooks(
     let mut writes: Vec<FileRewriteRecord> = Vec::new();
     let mut written_entries: Vec<(&PreparedDiskWrite, FileRewriteRecord)> = Vec::new();
     let mut rewritten_paths = Vec::new();
-    let mut rewritten_count = draft_rewritten_count;
+    let mut rewritten_count = 0usize;
     let mut disk_rewrites: Vec<(PathBuf, String, String)> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
 
@@ -1504,8 +1502,8 @@ pub(super) fn execute_library_rename_with_hooks(
             anchors: plan.anchors.clone(),
         }
     });
-    if let (Some(lmp), Some(u)) = (last_move_path, &undo) {
-        let _ = u.save_locked(lmp);
+    if let Some(lmp) = last_move_path {
+        keep_last_move(lmp, pre_undo.is_some(), undo.as_ref(), prev_last_move)?;
     }
 
     Ok(CommitRenameOutcome::Committed(OpOutcome {

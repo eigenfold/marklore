@@ -505,6 +505,13 @@ impl Editor {
             || self.index_view.as_ref().is_some_and(|ix| ix.title_edit.is_some())
     }
 
+    /// A text patch can merge ordinary draft edits, but rebuilding the
+    /// document would discard a live input session or its marked range.
+    pub(crate) fn has_active_input(&self, cx: &App) -> bool {
+        self.has_uncommitted_inline_edit()
+            || self.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some())
+    }
+
     /// The note's text as saving writes it.
     pub(crate) fn note_text(&self) -> String {
         if self.modes.is_source() || self.modes.source_pending {
@@ -551,6 +558,7 @@ impl Editor {
 
     /// The note's text was replaced (read again, rewritten, taken from Source).
     pub(crate) fn modes_text_applied(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.locate = None;
         *self.modes.source_map.borrow_mut() = None;
         self.modes.rich_ok = !self.is_diff() && rich_ok(&self.doc, text);
         if !self.modes.rich_ok {
@@ -708,6 +716,13 @@ impl Editor {
         self.modes.source_link.record_sync_cost(t0.elapsed().as_secs_f32() * 1000.0);
     }
 
+    /// Takes what is being composed in Source into the note before its tab is left.
+    pub(crate) fn end_source_composition(&mut self, cx: &mut Context<Self>) {
+        if self.commit_source_composition_to_undo(cx) {
+            self.commit_pending_source(cx);
+        }
+    }
+
     fn commit_source_composition_to_undo(&mut self, cx: &mut Context<Self>) -> bool {
         let committed_ime = self
             .modes
@@ -728,6 +743,14 @@ impl Editor {
         );
         self.modes.source_pending = true;
         true
+    }
+
+    pub(crate) fn commit_edits_quiet(&mut self, cx: &mut Context<Self>) {
+        self.commit_prop_edit_quiet(cx);
+        self.commit_index_title_edit_quiet(cx);
+        self.flush_source_before_save(cx);
+        self.finish_composition(cx);
+        self.finish_math_pop(true, cx);
     }
 
     /// Flushes any pending un-debounced source-pane edit before saving.
@@ -947,6 +970,7 @@ impl Editor {
                 self.show_toast(t(BLOCKED), cx);
             }
         } else if had_source {
+            self.locate = None;
             self.commit_source_composition_to_undo(cx);
             if self.modes.source_pending || self.modes.last_pane == crate::editsplit::ActivePane::Source {
                 if !self.commit_pending_source(cx) {
@@ -1059,6 +1083,7 @@ impl Editor {
         }
         let from = self.modes.mode;
         if from == want { return; }
+        self.locate = None;
         self.commit_source_composition_to_undo(cx);
         self.undo.close();
         self.close_editing_tools(window, cx);
@@ -2026,6 +2051,59 @@ pub(crate) use tests::{begin_frame_probe, note_painted_frame, take_frame_probe};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn leaving_tab_commits_source_preedit_once_before_blur() {
+        use gpui::EntityInputHandler;
+        let mut cx = gpui::TestAppContext::single();
+        let vcx = cx.add_empty_window();
+        vcx.update(|window, cx| {
+            let ed = crate::editor::state_tests::test_editor("a.md".into(), "body", cx);
+            let src = ed.update(cx, |e, cx| {
+                e.open_source("body".into(), 0, cx);
+                e.modes.source.clone().unwrap()
+            });
+            src.update(cx, |s, cx| s.replace_and_mark_text_in_range(None, "ni", None, window, cx));
+            ed.update(cx, |e, cx| e.leave_tab(window, cx));
+            assert!(src.read(cx).marked.is_none());
+            assert!(!src.update(cx, |s, cx| s.commit_composition(cx)));
+            assert_eq!(ed.read(cx).file_text(), "nibody");
+            assert_eq!(ed.read(cx).undo.past.len(), 1);
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn location_timer_drops_with_its_split_mode_or_document() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let ed = crate::editor::state_tests::test_editor("a.md".into(), "body", cx);
+            ed.update(cx, |e, cx| {
+                let highlight = |e: &mut Editor, cx: &mut Context<Editor>| {
+                    let loc = crate::editsplit::PreviewLocation::Text {
+                        path: marklore_core::edit::TextPath::top(0),
+                        range: 0..2,
+                    };
+                    e.set_location_highlight(loc, true, cx);
+                    assert!(e.locate.is_some());
+                };
+                e.modes.mode = Mode::Edit;
+                e.ensure_split_source("body".into(), 0, cx);
+                highlight(e, cx);
+                e.apply_document_text("next".into(), false, cx);
+                assert!(e.locate.is_none());
+                highlight(e, cx);
+                e.apply_edit_split_settings(window, cx);
+                assert!(e.modes.source.is_none());
+                assert!(e.locate.is_none());
+                e.ensure_split_source("next".into(), 0, cx);
+                highlight(e, cx);
+                e.set_mode(Mode::Read, window, cx);
+                assert!(e.locate.is_none());
+            });
+        });
+    }
 
     #[test]
     fn source_synced_clears_the_pending_edit_and_its_start_together() {

@@ -401,11 +401,9 @@ pub(super) fn execute_unify_with_undo_hook(
         }
     }
 
-    let links_rewritten_count = if !moves_str.is_empty() {
-        prepare_move_link_rewrites(all_notes, &moves_str, drafts, &mut draft_map, &mut disk_writes)?
-    } else {
-        0
-    };
+    if !moves_str.is_empty() {
+        prepare_move_link_rewrites(all_notes, &moves_str, drafts, &mut draft_map, &mut disk_writes)?;
+    }
 
     let draft_patches = finalize_draft_patches(draft_map);
 
@@ -464,8 +462,8 @@ pub(super) fn execute_unify_with_undo_hook(
             anchors: Vec::new(),
         }
     });
-    if let (Some(lmp), Some(u)) = (last_move_path, &undo) {
-        let _ = u.save_locked(lmp);
+    if let Some(lmp) = last_move_path {
+        keep_last_move(lmp, pre_undo.is_some(), undo.as_ref(), prev_last_move)?;
     }
 
     Ok((
@@ -474,7 +472,7 @@ pub(super) fn execute_unify_with_undo_hook(
             case_twins: CaseTwins::read(moves.iter().map(|(from, _)| from)),
             moves,
             rewritten_paths: applied.rewritten_paths,
-            rewritten_count: links_rewritten_count + applied.link_count + applied.other_count,
+            rewritten_count: applied.link_count + applied.other_count,
             draft_patches,
             disk_rewrites: applied.disk_rewrites,
             undo,

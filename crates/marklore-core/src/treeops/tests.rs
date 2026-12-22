@@ -1333,6 +1333,65 @@ mod suite {
     }
 
     #[test]
+    fn move_counts_rewritten_references_but_not_index_entry_changes() {
+        let dir = temp_dir("move-link-count").canonicalize().unwrap();
+        for draft_index in ["SUMMARY.md", "Sub/SUMMARY.md"] {
+            let root = dir.join(if draft_index == "SUMMARY.md" { "remove" } else { "insert" });
+            let from = "# Contents\n\n- [A](A.md)\n";
+            let to = "# Sub\n";
+            write_tree(&root, &[
+                ("A.md", "# A\n"), ("SUMMARY.md", from), ("Sub/SUMMARY.md", to), ("Ref.md", "# Ref\n"),
+            ]);
+            let index = root.join(draft_index);
+            let reference = root.join("Ref.md");
+            let drafts = HashMap::from([
+                (path_key(&index.to_string_lossy()), format!("Draft\n\n{}", fs::read_to_string(&index).unwrap())),
+                (path_key(&reference.to_string_lossy()), "See [A](A.md).\n".to_owned()),
+            ]);
+            let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+            let plan = plan_library_move(&root, &root.join("A.md"), &root.join("Sub"), &drafts, scope).unwrap();
+            let out = execute_library_move_with_undo(scope, &plan, false, true, &drafts, &dir.join("backups"), None).unwrap();
+            assert!(out.failed.is_empty());
+            assert_eq!(out.draft_patches.len(), 2);
+            for patch in &out.draft_patches {
+                let applied = apply_draft_patch_preserving_edits(&patch.base_text, patch);
+                assert!(!applied.applied_edits.is_empty());
+                assert_eq!(patch.applied_links(&patch.base_text, &applied), patch.path == reference);
+                if patch.path == reference {
+                    assert_eq!(applied.text, "See [A](Sub/A.md).\n");
+                    let live = "See [A](Custom.md).\n";
+                    let skipped = apply_draft_patch_preserving_edits(live, patch);
+                    assert_eq!(skipped.text, live);
+                    assert!(!patch.applied_links(live, &skipped));
+                } else {
+                    assert_eq!(patch.path, index);
+                    assert_eq!(applied.text.contains("(A.md)"), draft_index == "Sub/SUMMARY.md");
+                }
+            }
+            assert_eq!(out.disk_rewrites.len(), 1);
+            assert_eq!(out.rewritten_count, 0);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_rename_counts_only_applied_destination_changes() {
+        let before = "# Old\n\nSee [page](#old).\n";
+        let patch = DraftPatch::from_texts(
+            "New.md".into(), before.into(), "# New\n\nSee [page](#new).\n".into(),
+        );
+        for (live, expected, changed_link) in [
+            ("# Old\n\nSee [page](#custom).\n", "# New\n\nSee [page](#custom).\n", false),
+            ("# Custom\n\nSee [page](#old).\n", "# Custom\n\nSee [page](#new).\n", true),
+        ] {
+            let applied = apply_draft_patch_preserving_edits(live, &patch);
+            assert_eq!(applied.text, expected);
+            assert_eq!(applied.skipped_conflicts, 1);
+            assert_eq!(patch.applied_links(live, &applied), changed_link);
+        }
+    }
+
+    #[test]
     fn apply_draft_patch_never_splices_inside_link_destination() {
         let base = "# Note\n\nSee [L](A-mid-A.md) and [R](Keep.md).\n".to_string();
         let patched = "# Note\n\nSee [L](B-mid-B.md) and [R](NewKeep.md).\n".to_string();
@@ -2708,6 +2767,75 @@ mod suite {
         assert_eq!(fs::read_to_string(&r).unwrap(), external);
         assert_eq!(fs::read_to_string(&lmp).unwrap(), "previous-undo");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The backups succeed and the replacements fail: on Windows the file is
+    /// open in another program, elsewhere its folder is away when they start.
+    #[test]
+    fn a_batch_that_wrote_nothing_keeps_the_earlier_undo_record() {
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-wrote-nothing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (root, away) = (dir.join("kb"), dir.join("away"));
+        let (backups, lmp) = (dir.join("backups"), dir.join("last-move.txt"));
+        write_tree(&root, &[
+            ("Earlier.md", "# Earlier\n"), ("Dest/", ""), ("New.md", "# Old\n"),
+            ("Names/SUMMARY.md", "- [Wrong](Right.md)\n"), ("Names/Right.md", "# Right\n"),
+        ]);
+        #[cfg(windows)]
+        let open_elsewhere = |file: &Path| {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(file).unwrap()
+        };
+        #[cfg(not(windows))]
+        let open_elsewhere = |file: &Path| File::open(file).unwrap();
+        let bring_back = || {
+            if cfg!(not(windows)) {
+                fs::rename(&away, &root).unwrap();
+            }
+        };
+
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+        let plan = plan_library_move(&root, &root.join("Earlier.md"), &root.join("Dest"), &drafts, scope).unwrap();
+        execute_library_move_with_undo(scope, &plan, false, true, &drafts, &backups, Some(&lmp)).unwrap();
+        let earlier = UndoBatch::load(&lmp).unwrap();
+        let take_away = |_: usize, _: &Path| {
+            // The backup was made: this batch's own record is on disk already.
+            assert_ne!(UndoBatch::load(&lmp).unwrap(), earlier);
+            if cfg!(not(windows)) {
+                fs::rename(&root, &away).unwrap();
+            }
+        };
+
+        let plan = test_plan_rename(&root, &root, "New.md", "New", &drafts).unwrap();
+        let held = open_elsewhere(&root.join("New.md"));
+        let CommitRenameOutcome::Committed(out) = execute_library_rename_with_hooks(
+            Some(&root), scope, &plan, true, &drafts, true, &backups, Some(&lmp),
+            hooks(|| {}, || {}, take_away),
+        ).unwrap() else { panic!("unchanged plan") };
+        drop(held);
+        bring_back();
+        assert_eq!(out.failed, ["New.md"]);
+        assert!(out.undo.is_none());
+        assert_eq!(UndoBatch::load(&lmp).as_ref(), Some(&earlier));
+
+        let held = open_elsewhere(&root.join("Names/SUMMARY.md"));
+        let (out, _) = execute_unify_with_undo_hook(
+            &root, &root.join("Names"), false, None, None, &drafts, &backups, Some(&lmp),
+            take_away, || {},
+        ).unwrap();
+        drop(held);
+        bring_back();
+        assert_eq!(out.failed, ["SUMMARY.md"]);
+        assert!(out.undo.is_none());
+        let mut kept = UndoBatch::load(&lmp).unwrap();
+        assert_eq!(kept, earlier);
+
+        undo_last_move_recoverable(&mut kept, &drafts, &backups).unwrap();
+        assert!(root.join("Earlier.md").exists());
+        assert!(!root.join("Dest/Earlier.md").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -109,12 +109,16 @@ pub struct DraftPatch {
     pub base_text: String,
     pub text: String,
     pub edits: Vec<TextPatchEdit>,
+    pub(super) counts_as_link_rewrite: bool,
 }
 
 impl DraftPatch {
     pub fn from_texts(path: PathBuf, base_text: String, text: String) -> Self {
-        let edits = diff_text_edits(&base_text, &text);
-        Self { path, base_text, text, edits }
+        let before = find_destinations(&base_text);
+        let after = find_destinations(&text);
+        let edits = diff_text_edits_with_dests(&base_text, &text, &before, &after);
+        let counts_as_link_rewrite = destinations_differ(&base_text, &before, &text, &after);
+        Self { path, base_text, text, edits, counts_as_link_rewrite }
     }
 
     pub fn from_edits(
@@ -123,8 +127,21 @@ impl DraftPatch {
         text: String,
         edits: Vec<TextPatchEdit>,
     ) -> Self {
-        Self { path, base_text, text, edits }
+        let counts_as_link_rewrite = destinations_differ(&base_text, &find_destinations(&base_text), &text, &find_destinations(&text));
+        Self { path, base_text, text, edits, counts_as_link_rewrite }
     }
+
+    /// A rename may have applied the heading but skipped the link edits.
+    pub fn applied_links(&self, live_before: &str, applied: &AppliedDraftPatch) -> bool {
+        self.counts_as_link_rewrite && !applied.applied_edits.is_empty()
+            && (applied.skipped_conflicts == 0 || destinations_differ(
+                live_before, &find_destinations(live_before), &applied.text, &find_destinations(&applied.text),
+            ))
+    }
+}
+
+fn destinations_differ(old: &str, before: &[DestMatch], new: &str, after: &[DestMatch]) -> bool {
+    before.iter().map(|d| &old[d.from..d.to]).ne(after.iter().map(|d| &new[d.from..d.to]))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -637,6 +654,7 @@ pub struct OpOutcome {
     pub target_path: PathBuf,
     pub moves: Vec<(PathBuf, PathBuf)>,
     pub rewritten_paths: Vec<PathBuf>,
+    /// Files rewritten on disk; open drafts come as `draft_patches` and are not counted here.
     pub rewritten_count: usize,
     pub draft_patches: Vec<DraftPatch>,
     /// Disk files rewritten during this operation: `(now_path, before_text, after_text)`.

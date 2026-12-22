@@ -527,6 +527,15 @@ impl UndoLog {
         }
     }
 
+    /// The note stopped being the index page its steps were made in: undo and
+    /// redo travel its text, but no longer recycle or restore pages created from it.
+    pub(crate) fn forget_index_effects(&mut self) {
+        for snap in self.past.iter_mut().chain(self.future.iter_mut()) {
+            snap.index_line = None;
+            snap.index_page_op = None;
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.past.clear();
         self.future.clear();

@@ -1235,6 +1235,51 @@ mod tests {
         assert!(!st.busy);
     }
 
+    /// Another program renames the folder, then the note, while two inserts wait:
+    /// both the one in the write queue and the one behind it copy for the note
+    /// where it is now, which is what the tab shows.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn waiting_image_inserts_follow_a_rename_by_another_program() {
+        use crate::treedialogs::TreeOpJob;
+        let dir = std::env::temp_dir().join(format!("marklore-image-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let settings = dir.join("settings.json");
+        let shell = crate::showcase::tests::headless_shell(&mut cx, settings, Some(vec![root.clone()]), false);
+        shell.update(&mut cx, |s, window, cx| {
+            let from = root.join("Old").join("a.md");
+            let to = root.join("New").join("b.md");
+            let ed = s.make_editor(from.clone(), "body".into(), Some(root.clone()), cx);
+            s.insert_tab(from.clone(), ed.clone(), false, cx);
+            s.tree_op_queue.push_back(TreeOpJob::ImportAssets {
+                editor: ed.downgrade(),
+                note: from.clone(),
+                start: Box::new(|_, _, _| unreachable!("only its note is looked at")),
+            });
+            ed.update(cx, |e, _| {
+                e.img_insert.enqueue(PendingImageJob {
+                    note_path: from.clone(),
+                    kind: ImageJobKind::Files { paths: vec![PathBuf::from("two.png")], read_drop_block: None },
+                });
+            });
+            let renames = vec![
+                (root.join("Old"), root.join("New")),
+                (root.join("New").join("a.md"), to.clone()),
+            ];
+            s.on_disk_batch(crate::watch::Batch { renames, ..Default::default() }, window, cx);
+            assert_eq!(ed.read(cx).file, to);
+            let Some(TreeOpJob::ImportAssets { note, .. }) = s.tree_op_queue.pop_front() else {
+                panic!("the insert still waits");
+            };
+            assert_eq!(image_job_target(&note, &ed.read(cx).file, true), ImageTarget::Note(to.clone()));
+            assert_eq!(ed.read(cx).img_insert.queue[0].note_path, to);
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn pasted_image_label_follows_language_and_keeps_unique_filenames() {
         assert_eq!(pasted_image_label(), "粘贴图片");

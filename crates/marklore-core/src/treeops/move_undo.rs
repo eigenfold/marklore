@@ -31,8 +31,8 @@ pub(super) fn prepare_move_link_rewrites(
     drafts: &HashMap<String, String>,
     draft_map: &mut HashMap<String, (PathBuf, String, String)>,
     disk_writes: &mut Vec<PreparedDiskWrite>,
-) -> Result<usize, String> {
-    let mut draft_rewritten_count = 0usize;
+) -> Result<HashSet<String>, String> {
+    let mut rewritten_drafts = HashSet::new();
     for note in all_notes {
         let orig_str = note.to_string_lossy().into_owned();
         let now_str = moved_path_of(&orig_str, moves_str);
@@ -51,12 +51,12 @@ pub(super) fn prepare_move_link_rewrites(
                 rewrite_links(base, &now_str, &orig_str, moves_str, &[])
             };
             if res.count > 0 {
+                rewritten_drafts.insert(now_key.clone());
                 if let Some((_, _, cur)) = draft_map.get_mut(&now_key) {
                     *cur = res.text;
                 } else {
                     draft_map.insert(now_key, (now_path, dtext.clone(), res.text));
                 }
-                draft_rewritten_count += 1;
             }
         } else {
             upsert_prepared_disk_write(disk_writes, &note, now_path, None, true, is_idx, |t| {
@@ -69,7 +69,7 @@ pub(super) fn prepare_move_link_rewrites(
             })?;
         }
     }
-    Ok(draft_rewritten_count)
+    Ok(rewritten_drafts)
 }
 
 pub(super) fn relocate_batch_or_rollback(
@@ -375,6 +375,24 @@ pub(super) fn restore_previous_last_move(lmp: &Path, prev: Option<Vec<u8>>) -> s
     }
 }
 
+/// Keeps the undo record a batch ends with. A batch that changed nothing has
+/// none: the record from before it takes the place of the one saved ahead
+/// (`saved_ahead`), which lists writes never made.
+pub(super) fn keep_last_move(
+    lmp: &Path,
+    saved_ahead: bool,
+    undo: Option<&UndoBatch>,
+    prev: Option<Vec<u8>>,
+) -> Result<(), String> {
+    if let Some(undo) = undo {
+        let _ = undo.save_locked(lmp);
+    } else if saved_ahead {
+        restore_previous_last_move(lmp, prev)
+            .map_err(|e| tf!("未改动任何文件，但之前的撤销记录无法恢复：{e}", e => e))?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct MovePlan {
     pub source: PathBuf,
@@ -633,6 +651,7 @@ pub(super) fn upsert_prepared_disk_write(
             && let Some(final_text) = apply_text(&raw_text)
         {
             existing.after_bytes = encode_tree_text(bom, &final_text);
+            existing.counts_as_link_rewrite |= counts_as_link_rewrite;
         }
         existing.now_path = now_path;
         if !may_hold_through_batch(&existing.orig_path, &existing.now_path)
@@ -640,7 +659,6 @@ pub(super) fn upsert_prepared_disk_write(
         {
             h.release();
         }
-        existing.counts_as_link_rewrite |= counts_as_link_rewrite;
         return Ok(());
     }
     let (before_bytes, actual_id, held) = match read_file_held(orig_path) {
@@ -815,13 +833,13 @@ pub(super) fn execute_library_move_inner(
         }
     }
 
-    let draft_rewritten_count = if update_links {
-        prepare_move_link_rewrites(all_notes, &moves_str, drafts, &mut draft_map, &mut disk_writes)?
-    } else {
-        0
-    };
-
-    let draft_patches = finalize_draft_patches(draft_map);
+    let rewritten_drafts =
+        prepare_move_link_rewrites(all_notes, &moves_str, drafts, &mut draft_map, &mut disk_writes)?;
+    let mut draft_patches = finalize_draft_patches(draft_map);
+    for patch in &mut draft_patches {
+        // Adding or removing an index entry also changes destinations, but rewrites no reference.
+        patch.counts_as_link_rewrite &= rewritten_drafts.contains(&path_key(&patch.path.to_string_lossy()));
+    }
 
     let to_label = plan
         .to_dir
@@ -889,7 +907,7 @@ pub(super) fn execute_library_move_inner(
         case_twins: CaseTwins::read(moves.iter().map(|(from, _)| from)),
         moves,
         rewritten_paths: applied.rewritten_paths,
-        rewritten_count: draft_rewritten_count + applied.link_count,
+        rewritten_count: applied.link_count,
         draft_patches,
         disk_rewrites: applied.disk_rewrites,
         undo,
