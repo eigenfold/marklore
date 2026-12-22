@@ -1003,7 +1003,7 @@ mod suite {
         let (host, vcx) = cx.add_window_view(|_, cx| {
             let handed = steps.clone();
             let input = cx.new(|cx| {
-                let field = cx.weak_entity();
+                let field: gpui::WeakEntity<FindInput> = cx.weak_entity();
                 let on_event = move |ev: FindInputEvent, _: &mut Window, cx: &mut gpui::App| {
                     if ev == FindInputEvent::Submit {
                         handed.borrow_mut().push(field.upgrade().unwrap().read(cx).text.clone());
