@@ -730,6 +730,7 @@ impl Editor {
     pub(crate) fn set_note_peek(&mut self, peek: Entity<crate::linkpreview::NotePeek>) { self.note_peek = Some(peek); }
     pub(crate) fn note_peek(&self) -> Option<&Entity<crate::linkpreview::NotePeek>> { self.note_peek.as_ref() }
     pub(crate) fn leave_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_image_box(cx);
         self.end_source_composition(cx);
         self.close_editing_tools(window, cx);
         self.close_ctx_menu(false, window, cx);
@@ -812,6 +813,7 @@ impl Editor {
     }
 
     pub(crate) fn open_dialog(&mut self, dlg: crate::dialog::ModalDialog, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_image_box(cx);
         self.modal_dialog = Some(dlg);
         self.dialog_focus.sync(true, &self.focus, window, cx);
         cx.notify();
@@ -2476,6 +2478,12 @@ impl Editor {
         self.commit_image_box(cx);
         self.commit_prop_edit(false, window, cx);
         self.flush_source_before_save(cx);
+    }
+
+    /// Takes what is typed in an open field into the note before its tab or window closes.
+    pub(crate) fn commit_before_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_image_box(cx);
+        self.commit_prop_edit(false, window, cx);
     }
 
     pub(crate) fn prepare_for_save(

@@ -454,6 +454,24 @@ impl Editor {
         }
     }
 
+    /// Writes what is typed in the image box before the note is left or its images stop being
+    /// editable: the box hears of the lost focus only later. A composition ends as it stands.
+    pub(crate) fn leave_image_box(&mut self, cx: &mut Context<Self>) {
+        if !self.image_box_typed(cx) {
+            return;
+        }
+        if let Some(bx) = &self.img_edit.box_inputs {
+            for input in [&bx.src, &bx.alt, &bx.title] {
+                input.update(cx, |input, cx| {
+                    if input.marked.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            }
+        }
+        self.commit_image_box(cx);
+    }
+
     fn tell_image_kept(&mut self, cx: &mut Context<Self>) {
         self.show_toast(marklore_core::i18n::t("没有删除图片：删除会改动笔记的其他内容，可在源码模式中删除"), cx);
     }
@@ -3004,6 +3022,157 @@ mod tests {
             alt.update(cx, |input, _| input.marked = None);
             assert_eq!(save(cx), "![Type ni](a.png)\n\nText\n");
         });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn leaving_the_note_or_its_images_writes_what_is_typed_in_the_box() {
+        use crate::modes::Mode;
+        type Leave = fn(&mut Editor, &mut Window, &mut Context<Editor>);
+        let ways: [(&str, Leave); 4] = [
+            ("reading", |ed, window, cx| ed.set_mode(Mode::Read, window, cx)),
+            ("source", |ed, window, cx| ed.set_mode(Mode::Source, window, cx)),
+            ("another tab", |ed, window, cx| ed.leave_tab(window, cx)),
+            ("a dialog of the window", |ed, window, cx| ed.begin_shell_modal(window, cx)),
+        ];
+        for (way, leave) in ways {
+            let mut cx = gpui::TestAppContext::single();
+            let (editor, win) = drawn_editor("![A](a.png)\n\nText\n", &mut cx);
+            cx.update_window(win, |_, window, cx| {
+                editor.update(cx, |ed, cx| {
+                    ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                    let alt = ed.img_edit.box_inputs.as_ref().unwrap().alt.clone();
+                    window.focus(&alt.read(cx).focus_handle(cx), cx);
+                    // The end of the text is still being composed.
+                    alt.update(cx, |input, _| {
+                        input.text = "Typed ni".into();
+                        input.marked = Some(6..8);
+                    });
+                    leave(ed, window, cx);
+                    assert_eq!(ed.file_text(), "![Typed ni](a.png)\n\nText\n", "{way}");
+                    assert!(ed.has_changes(), "{way}");
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let text = cx.update(|cx| editor.read(cx).file_text());
+            assert_eq!(text, "![Typed ni](a.png)\n\nText\n", "{way}, after the box heard of it");
+        }
+    }
+
+    /// A window with one note in Edit, its first image picked and "Typed" in the box, the caret there.
+    #[cfg(feature = "shot")]
+    fn shell_with_typed_box(
+        dir: &std::path::Path,
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::WindowHandle<crate::shell::Shell>, Entity<Editor>, Entity<FindInput>) {
+        std::fs::create_dir_all(dir).unwrap();
+        let note = dir.join("note.md");
+        std::fs::write(&note, "![A](a.png)\n\nText\n").unwrap();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::find::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings = dir.join("settings.cfg");
+        let win = cx.add_window(move |window, cx| {
+            window.set_scroll_layers(false);
+            crate::shell::Shell::new(Some(note), Default::default(), style, "test", 100, settings, window, cx)
+        });
+        let editor = win.update(cx, |shell, window, cx| {
+            let editor = shell.editor().cloned().expect("the note is open");
+            editor.update(cx, |ed, cx| ed.set_mode(crate::modes::Mode::Edit, window, cx));
+            editor
+        }).unwrap();
+        cx.run_until_parked();
+        win.update(cx, |_, _, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                cx.notify();
+            });
+        }).unwrap();
+        for _ in 0..2 {
+            cx.run_until_parked();
+            win.update(cx, |_, window, _| window.refresh()).unwrap();
+        }
+        cx.run_until_parked();
+        let alt = win.update(cx, |_, window, cx| {
+            let alt = editor.read(cx).img_edit.box_inputs.as_ref().unwrap().alt.clone();
+            alt.update(cx, |input, cx| input.set_text("Typed", cx));
+            window.focus(&alt.read(cx).focus_handle(cx), cx);
+            alt
+        }).unwrap();
+        cx.run_until_parked();
+        (win, editor, alt)
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn closing_the_tab_or_the_window_writes_what_is_typed_in_the_box() {
+        use crate::shell::Shell;
+        type Close = fn(&mut Shell, &mut Window, &mut Context<Shell>);
+        let ways: [(&str, bool, Close); 6] = [
+            ("the tab", true, |shell, window, cx| shell.close(0, window, cx)),
+            ("several tabs", true, |shell, window, cx| {
+                let id = shell.tabs[0].id;
+                shell.tab_ext.pending_batch_close.push_back(id);
+                shell.continue_batch_close(window, cx);
+            }),
+            ("the window", true, |shell, window, cx| assert!(!shell.request_window_close(window, cx))),
+            ("to the tray", false, |shell, window, cx| assert!(shell.hide_to_tray_with_flush(window, cx))),
+            ("the app", false, |shell, window, cx| shell.flush_for_app_quit(window, cx)),
+            ("an update", false, |shell, _, cx| {
+                // Nothing is ready to start: only what comes before that is looked at.
+                assert!(!shell.restart_for_update(cx));
+            }),
+        ];
+        let dir = std::env::temp_dir().join(format!("marklore-box-close-{}", std::process::id()));
+        for (way, asks, close) in ways {
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cx = gpui::TestAppContext::single();
+            let (win, editor, _) = shell_with_typed_box(&dir, &mut cx);
+            win.update(&mut cx, |shell, window, cx| {
+                close(shell, window, cx);
+                assert_eq!(editor.read(cx).file_text(), "![Typed](a.png)\n\nText\n", "{way}");
+                assert!(shell.tabs[0].has_changes(cx), "{way}");
+                assert_eq!(shell.has_pending_confirm(), asks, "{way}");
+            })
+            .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The window takes Ctrl+S before the field does: a composition and the caret stay where they are.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn ctrl_s_in_the_box_leaves_a_composition_and_the_focus_there() {
+        let dir = std::env::temp_dir().join(format!("marklore-box-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cx = gpui::TestAppContext::single();
+        let (win, editor, alt) = shell_with_typed_box(&dir, &mut cx);
+        let mut vcx = gpui::VisualTestContext::from_window(win.into(), &cx);
+        vcx.simulate_keystrokes("ctrl-s");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert_eq!(editor.read(cx).file_text(), "![Typed](a.png)\n\nText\n");
+            assert!(alt.read(cx).is_focused(window));
+            alt.update(cx, |input, _| {
+                input.text = "Typed ni".into();
+                input.marked = Some(6..8);
+            });
+        });
+        vcx.simulate_keystrokes("ctrl-s");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let input = alt.read(cx);
+            assert_eq!((input.text.as_str(), input.marked.clone()), ("Typed ni", Some(6..8)));
+            assert!(input.is_focused(window));
+        });
+        let saved = std::fs::read_to_string(dir.join("note.md")).unwrap();
+        assert_eq!(saved, "![Typed](a.png)\n\nText\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The first of two equal images is removed by another program, or in the Source pane.

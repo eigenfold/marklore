@@ -1156,8 +1156,8 @@ impl Shell {
     pub(super) fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.accepting_input() || self.has_pending_save_close() || ix >= self.tabs.len() { return; }
         if let Some(ed) = self.tabs[ix].editor().cloned() {
-            // A keyboard close can arrive while a property field still has focus.
-            ed.update(cx, |e, cx| e.commit_prop_edit(false, window, cx));
+            // A keyboard close can arrive while a field still has focus.
+            ed.update(cx, |e, cx| e.commit_before_leaving(window, cx));
             if ed.read(cx).has_changes() {
                 self.confirm(ix, AfterClose::Tab, window, cx);
             } else {
@@ -1257,7 +1257,7 @@ impl Shell {
             return;
         }
         if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_prop_edit(false, window, cx));
+            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
         }
         let _ = self.flush_session_for_close(cx);
         self.save_window_bounds(window);
@@ -1280,7 +1280,7 @@ impl Shell {
             return false;
         }
         if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_prop_edit(false, window, cx));
+            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
         }
         let failure = self.flush_session_for_close(cx);
         let dirty = self.tabs.iter().any(|t| t.has_changes(cx));

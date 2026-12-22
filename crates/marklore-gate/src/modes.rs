@@ -1083,6 +1083,7 @@ impl Editor {
         }
         let from = self.modes.mode;
         if from == want { return; }
+        self.leave_image_box(cx);
         self.locate = None;
         self.commit_source_composition_to_undo(cx);
         self.undo.close();

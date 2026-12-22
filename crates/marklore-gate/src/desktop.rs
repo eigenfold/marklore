@@ -2003,7 +2003,7 @@ impl crate::shell::Shell {
             return false;
         }
         if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_prop_edit(false, window, cx));
+            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
         }
         let _ = self.flush_session_for_close(cx);
         self.save_window_bounds(window);
@@ -2033,7 +2033,7 @@ impl crate::shell::Shell {
             return;
         }
         if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_prop_edit(false, window, cx));
+            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
         }
         let flush_err = if self.disk.session_on {
             self.flush_session_for_close(cx)
@@ -2094,7 +2094,7 @@ impl crate::shell::Shell {
         }
         let Some(paths) = portable::paths() else { return };
         if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_prop_edit(false, window, cx));
+            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
         }
         if let Err(error) = self.flush_session_for_restart(cx) {
             self.close_settings(window, cx);
@@ -2307,6 +2307,9 @@ impl crate::shell::Shell {
 
     /// Restarts on the version put in place, keeping dirty tabs as recovery drafts.
     pub(crate) fn restart_for_update(&mut self, cx: &mut gpui::Context<Self>) -> bool {
+        if let Some(editor) = self.editor() {
+            editor.update(cx, |e, cx| e.leave_image_box(cx));
+        }
         let save_busy = self.has_pending_save_close() || self.tree_ops_busy();
         let has_dirty = self.tabs.iter().any(|tab| tab.has_changes(cx));
         match decide_update_restart(

@@ -1643,7 +1643,7 @@ impl Shell {
                 continue;
             };
             if let Some(ed) = self.tabs[ix].editor().cloned() {
-                ed.update(cx, |e, cx| e.commit_prop_edit(false, window, cx));
+                ed.update(cx, |e, cx| e.commit_before_leaving(window, cx));
                 if ed.read(cx).has_changes() {
                     self.confirm(ix, AfterClose::Tab, window, cx);
                     return;
