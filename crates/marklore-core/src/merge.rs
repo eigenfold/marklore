@@ -741,6 +741,32 @@ fn checked_table_rewrite(source: &str, node: &Block, written: String, inserting_
         .then_some(written)
 }
 
+/// `node` with its lists as loose as they were in `origin`, `None` where they are already. An edit
+/// that takes a list's only blank line leaves the list tight, and the tight writing differs from
+/// the loose one at every item; written like this the two differ at the edit alone.
+pub(crate) fn spaced_as(origin: &[Block], node: &[Block]) -> Option<Vec<Block>> {
+    fn copy(origin: &[Block], node: &mut [Block]) -> bool {
+        let mut changed = false;
+        for pair in origin.iter().zip(node) {
+            changed |= match pair {
+                (Block::List { tight: was, items: old, .. }, Block::List { tight, items, .. }) => {
+                    let mut differs = *tight != *was;
+                    *tight = *was;
+                    for (old, item) in old.iter().zip(items) {
+                        differs |= copy(&old.blocks, &mut item.blocks);
+                    }
+                    differs
+                }
+                (Block::Quote(old), Block::Quote(children)) => copy(old, children),
+                _ => false,
+            };
+        }
+        changed
+    }
+    let mut spaced = node.to_vec();
+    copy(origin, &mut spaced).then_some(spaced)
+}
+
 /// The edited block's text: its own source with only the edit carried over
 /// when that reads back as the block, or the block written from the tree.
 /// Unsafe table rewrites keep the saved source for the insertion preflight.
@@ -766,6 +792,13 @@ fn merge_regular(source: &str, origin: &Block, node: &Block, inserting_table: bo
     if let (Block::Columns(orig), Block::Columns(now)) = (origin, node) {
         let written = crate::columns::merge_columns(source, orig, now);
         return checked_table_rewrite(source, node, written, inserting_table);
+    }
+    if let Some(spaced) = spaced_as(std::slice::from_ref(origin), std::slice::from_ref(node)) {
+        for merged in splices(source, &write_with(origin, false), &write_with(&spaced[0], false)) {
+            if reads_as(&merged, node) {
+                return Some(merged);
+            }
+        }
     }
     for plain in splices(source, &write_with(origin, false), &write_with(node, false)) {
         if reads_as(&plain, node) {

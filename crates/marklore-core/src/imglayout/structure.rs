@@ -977,7 +977,7 @@ mod tests {
             ("- ", "  ", &first[..], "\n- [ ] Next _b_\n", &[false][..]),
             ("> - ", ">   ", &quoted[..], "> - Next _b_\n", &[true, false][..]),
         ] {
-            for body in ["> Quote", "```rs\nlet x = 1;\n```", "## Sub", "- Sub", "- Sub _b_\n- Two"] {
+            for body in ["> Quote", "> Quote _b_", "```rs\nlet x = 1;\n```", "## Sub", "- Sub", "- Sub _b_\n- Two"] {
                 let body: String = body.lines().map(|line| format!("{indent}{line}\n")).collect();
                 for &blank in gaps {
                     let sep = if blank { format!("{}\n", indent.trim_end()) } else { String::new() };
