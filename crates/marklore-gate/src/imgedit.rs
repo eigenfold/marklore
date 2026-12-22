@@ -2449,19 +2449,18 @@ mod tests {
             let editor = crate::editor::state_tests::test_editor("refused.md".into(), src, cx);
             let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::List(0, 0)], cell: None };
             let at = ImagePlace { line, index: 0 };
-            let (rev, caret, anchor) = editor.update(cx, |ed, cx| {
+            let (rev, steps, caret, anchor) = editor.update(cx, |ed, cx| {
                 ed.set_mode(crate::modes::Mode::Edit, window, cx);
                 ed.select_image(at.clone(), cx);
-                (ed.doc_rev, ed.caret.clone(), ed.anchor.clone())
+                (ed.doc_rev, (ed.undo.past.len(), ed.undo.future.len()), ed.caret.clone(), ed.anchor.clone())
             });
             let click = image_bar_click(editor.clone(), at.clone(), rev, Editor::remove_image);
             click(&gpui::ClickEvent::default(), window, cx);
-            editor.update(cx, |ed, cx| {
+            editor.update(cx, |ed, _| {
                 assert_eq!((ed.file_text().as_str(), ed.doc_rev, ed.dirty), (src, rev, false));
+                assert_eq!((ed.undo.past.len(), ed.undo.future.len()), steps, "no undo step");
                 assert_eq!(ed.img_edit.selected, Some(at));
                 assert!(ed.caret == caret && ed.anchor == anchor, "the image stays selected");
-                ed.undo(&crate::editor::Undo, window, cx);
-                assert_eq!((ed.file_text().as_str(), ed.doc_rev), (src, rev), "there is nothing to undo");
             });
         });
     }
