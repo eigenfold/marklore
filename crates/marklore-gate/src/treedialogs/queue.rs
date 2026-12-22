@@ -633,7 +633,7 @@ impl AppliedOutcome {
     }
 }
 
-async fn finish_deferred_undo(
+pub(super) async fn finish_deferred_undo(
     this: &gpui::WeakEntity<Shell>,
     deferred: Option<DeferredUndo>,
     close_window: bool,
@@ -651,7 +651,8 @@ async fn finish_deferred_undo(
                 with_tree_queue(shell, |q| q.update_last_move_if_matching(move_id, kept));
             }
             if let Some(warning) = warning {
-                if let Some(toast) = shell.toast.as_mut().filter(|t| t.move_id == Some(move_id)) {
+                // Beside what the notice says: conflicts and failed files are told nowhere else.
+                if let Some(toast) = &mut shell.toast {
                     toast.message.push_str(t("；"));
                     toast.message.push_str(&warning);
                     cx.notify();

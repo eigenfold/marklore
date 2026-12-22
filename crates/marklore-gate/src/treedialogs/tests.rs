@@ -1251,8 +1251,19 @@ mod suite {
     #[cfg(feature = "shot")]
     #[test]
     fn a_move_is_undone_when_a_draft_being_typed_in_kept_its_old_link() {
+        undo_a_move_a_draft_did_not_follow(true);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_move_is_undone_when_a_draft_was_closed_while_it_ran() {
+        undo_a_move_a_draft_did_not_follow(false);
+    }
+
+    #[cfg(feature = "shot")]
+    fn undo_a_move_a_draft_did_not_follow(open: bool) {
         let _guard = tree_write_test_guard();
-        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-move-skip-{}", std::process::id()));
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-move-skip-{open}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let dest = dir.join("dest");
         std::fs::create_dir_all(&dest).unwrap();
@@ -1269,16 +1280,23 @@ mod suite {
         assert_eq!(outcome.draft_patches.len(), 1);
         // No open tab moves, and following a move would write the app's own session file.
         outcome.moves.clear();
+        let drafts = if open { drafts } else { Default::default() };
 
         let mut cx = gpui::TestAppContext::single();
         let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
         shell.update(&mut cx, |s, window, cx| {
-            let ed = reload_test_editor(other.clone(), draft, cx);
-            s.insert_tab(other, ed.clone(), false, cx);
-            ed.update(cx, |e, _| e.marked = Some(0..1));
+            let ed = open.then(|| {
+                let ed = reload_test_editor(other.clone(), draft, cx);
+                s.insert_tab(other, ed.clone(), false, cx);
+                ed.update(cx, |e, _| e.marked = Some(0..1));
+                ed
+            });
             let applied = s.apply_outcome_with_reloads(outcome, OutcomeReloads::new(), window, cx);
-            assert!(applied.recorded_move && applied.skipped_conflicts > 0);
-            assert_eq!(ed.read(cx).file_text(), draft);
+            assert!(applied.recorded_move);
+            assert_eq!(applied.skipped_conflicts > 0, open);
+            if let Some(ed) = ed {
+                assert_eq!(ed.read(cx).file_text(), draft);
+            }
             let batch = match applied.deferred_undo {
                 Some((undo, _, updates)) => {
                     let (kept, warning) = save_last_move(undo, updates, &backups, &last_move);
@@ -1294,6 +1312,80 @@ mod suite {
         }).unwrap();
         drop(cx);
         assert!(target.exists() && !dest.join("Target.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(windows, feature = "shot"))]
+    fn saved_ahead_record(file: &Path) -> treeops::UndoBatch {
+        let batch = treeops::UndoBatch {
+            kind: treeops::UndoKind::Rename { name: "a.md".into(), to: "b.md".into() },
+            moves: Vec::new(),
+            move_ids: Vec::new(),
+            writes: Vec::new(),
+            draft_undos: Vec::new(),
+            links: false,
+            anchors: Vec::new(),
+        };
+        batch.save(file).unwrap();
+        assert_eq!(treeops::UndoBatch::load(file).as_ref(), Some(&batch));
+        batch
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_undo_record_that_cannot_be_saved_is_dropped_and_told_beside_the_result() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-undo-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let last_move = dir.join("last-move");
+        let ahead = saved_ahead_record(&last_move);
+        // An unreadable marker prevents a save on every platform.
+        let mark = dir.join("last-move.stale");
+        std::fs::create_dir(&mark).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, window, cx| {
+            // The operation only skipped drafts: its notice has no undo, the earlier move stays.
+            let mut earlier = ahead.clone();
+            earlier.links = true;
+            let id = with_tree_queue(s, |q| q.record_move(earlier.clone()));
+            s.show_toast("kept your input", false, cx);
+            let (backups, last_move) = (dir.join("backups"), last_move.clone());
+            cx.spawn_in(window, async move |this, cx| {
+                finish_deferred_undo(&this, Some((Some(earlier), id, Vec::new())), false, backups, last_move, cx).await;
+            }).detach();
+        }).unwrap();
+        cx.run_until_parked();
+        std::fs::remove_dir(&mark).unwrap();
+        assert!(treeops::UndoBatch::load(&last_move).is_none(), "the record saved ahead is still usable");
+        shell.update(&mut cx, |s, _, _| {
+            let message = &s.toast.as_ref().unwrap().message;
+            assert!(message.starts_with("kept your input"), "{message}");
+            assert!(message.len() > "kept your input".len(), "the failed save is not told");
+            assert!(s.last_move.as_ref().unwrap().links, "the earlier move can still be undone");
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_record_saved_ahead_that_cannot_be_removed_is_never_loaded() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-undo-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let last_move = dir.join("last-move");
+        saved_ahead_record(&last_move);
+        // FILE_SHARE_READ: the record can be neither removed nor emptied.
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&last_move).unwrap();
+        let (kept, warning) = save_last_move(None, Vec::new(), &dir.join("backups"), &last_move);
+        drop(lock);
+        assert!(kept.is_none() && warning.is_none(), "{warning:?}");
+        assert!(last_move.exists() && treeops::UndoBatch::load(&last_move).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

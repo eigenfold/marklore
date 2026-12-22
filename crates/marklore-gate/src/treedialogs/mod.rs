@@ -2601,14 +2601,16 @@ impl Shell {
                     live_before_and_applied = Some((live_before, applied));
                 }
             }
-            if let Some((before, applied)) = &live_before_and_applied
-                && !applied.applied_edits.is_empty()
-            {
+            // A draft closed while the operation ran took nothing: there is nothing to undo in it.
+            let (live_before, applied) = live_before_and_applied.unwrap_or_else(|| {
+                let text = patch.base_text.clone();
+                (text.clone(), treeops::AppliedDraftPatch { text, applied_edits: Vec::new(), skipped_conflicts: 0 })
+            });
+            if !applied.applied_edits.is_empty() {
                 patched_count += 1;
-                patched_links += usize::from(patch.applied_links(before, applied));
+                patched_links += usize::from(patch.applied_links(&live_before, &applied));
             }
             if undo.is_some()
-                && let Some((live_before, applied)) = live_before_and_applied
                 && (applied.applied_edits.is_empty() || live_before != patch.base_text)
                 && updated_keys.insert(key)
             {
