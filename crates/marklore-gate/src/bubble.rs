@@ -1,7 +1,7 @@
 // Copyright (c) 2026 s1dashu (quiet-md, MIT License)
 // Floating toolbar, toggle button, separator, and deferred anchor wrapper
 // adapted from quiet-md/src/design/toolbar.rs, quiet-md/src/design/menu.rs,
-// and quiet-md/src/editor/overlays.rs.
+// and quiet-md/src/editor/overlays.rs. The anchor wrapper is in floating.rs.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of this software and associated documentation files (the "Software"), to deal

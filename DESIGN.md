@@ -100,7 +100,7 @@ All chrome reads from one Rust token module (`theme.rs`); raw hex literals outsi
 | Layer | Surfaces | Light Theme Depth | Dark Theme Depth | Z-Priority |
 | :--- | :--- | :--- | :--- | :--- |
 | `L0` Docked & Inline | Topbar, sidebars, active tab, inputs, secondary buttons | `1 px solid line`, `0` shadow | `1 px solid line`, `0` shadow | `0` |
-| `L1` Compact Floating | Selection bubble, find bar, link box, tooltips, toasts | `0` border, `0 4px 12px #00000014` | `1 px solid line`, `0` shadow | `1` (bubble/find), `2` (linkbox/tip), `20` (toast) |
+| `L1` Compact Floating | Selection bubble, find bar, link box, tooltips, toasts | `0` border, `0 4px 12px #00000014` | `1 px solid line`, `0` shadow | `1` (find, image bar), `2` (bubble, link box, tip), `20` (toast) |
 | `L2` Menus & Rich Cards | Context/export/breadcrumb/select menus, link picker, color picker, backlinks, link preview | `0` border, `0 8px 24px #0000001f` | `1 px solid line`, `0` shadow | `2` (menus), `3` (pickers/cards), `15` (modal select) |
 | `L3` Modals | Confirmation dialogs, tree dialogs, repair dialog, Settings | `scrim` + `0` border, `0 16px 40px #0000002e` | `scrim` + `1 px solid line`, `0` shadow | `10` |
 
