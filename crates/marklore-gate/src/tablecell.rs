@@ -164,7 +164,7 @@ impl Editor {
         let sorted_rows = self.sorted_rows(table);
         let sorted = sorted_rows.as_ref().map(|s| (s.column, s.direction));
         let sort_order = sorted_rows.map(|s| s.order.clone());
-        let paint_rev = self.doc_rev;
+        let paint_rev = self.doc_rev();
         let (editor, table) = (this.clone(), table.clone());
         let pop_cell = self.math_pop.as_ref().and_then(|pop| match &pop.target {
             crate::mathpop::PopTarget::Inline { path, .. } if path.block == table.block && path.steps == table.steps => {

@@ -830,7 +830,7 @@ impl Editor {
         }
         self.img_insert.picking = true;
         self.img_insert.refresh_busy();
-        let expected_rev = self.doc_rev;
+        let expected_rev = self.doc_rev();
         let expected_source = src_target.as_ref().map(|src| {
             let view = src.read(cx);
             (src.entity_id(), view.edit_revision(), view.buf.sel())
@@ -886,7 +886,7 @@ impl Editor {
                         let view = src.read(cx);
                         src.entity_id() == *id && view.edit_revision() == *rev && view.buf.sel() == *range
                     }
-                    (None, None) => e.editable && e.doc_rev == expected_rev && e.caret == expected_caret.0 && e.anchor == expected_caret.1,
+                    (None, None) => e.editable && e.doc_rev() == expected_rev && e.caret == expected_caret.0 && e.anchor == expected_caret.1,
                     _ => false,
                 };
                 if !same_target || e.file != note_path {

@@ -446,7 +446,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     let is_edit = (this_ed.modes.mode == crate::modes::Mode::Edit || this_ed.modes.banner_suppressed)
         && !this_ed.is_diff()
         && !is_generated;
-    let doc_rev = this_ed.doc_rev;
+    let doc_rev = this_ed.doc_rev();
     let cur_blocks = this_ed.doc.blocks.len();
     let cur_runs_sig = index_runs_sig(&this_ed.doc);
     let fold_rev = load::modes_fold_rev(this_ed);
@@ -689,7 +689,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
                     .await;
                 let _ = this.update(cx, |ed, cx| {
                     let cur_fold_rev = load::modes_fold_rev(ed);
-                    let cur_doc_rev = ed.doc_rev;
+                    let cur_doc_rev = ed.doc_rev();
                     let matches_req = ed.index_view.as_ref().is_some_and(|ix| {
                         let cur_folder = ix
                             .folder
@@ -2137,7 +2137,7 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
 
 pub(super) fn read_open_note_full(this_ed: &Editor, path: &Path, cx: &App) -> Option<(String, bool)> {
     if marklore_core::backlinks::same_path(path, &this_ed.file) {
-        return (!this_ed.is_diff()).then(|| (this_ed.note_text(), this_ed.dirty));
+        return (!this_ed.is_diff()).then(|| (this_ed.note_text(), this_ed.is_dirty()));
     }
     this_ed.on_read_open_note.as_ref().and_then(|cb| cb(path, cx))
 }

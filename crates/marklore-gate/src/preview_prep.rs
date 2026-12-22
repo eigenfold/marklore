@@ -41,7 +41,7 @@ impl LivePreviewDoc {
     pub(crate) fn of(ed: &Editor, need_source: bool) -> Self {
         // A tab in the background that was read again from disk has not drawn
         // since, and drawing is what brings its index up to date.
-        let footnotes = if ed.footnotes_rev == ed.doc_rev {
+        let footnotes = if ed.footnotes_rev == ed.doc_rev() {
             Arc::clone(&ed.footnotes)
         } else {
             Arc::new(FootnoteIndex::build(&ed.doc))
@@ -50,8 +50,8 @@ impl LivePreviewDoc {
             doc: ed.doc.clone(),
             places: ed.places.clone(),
             footnotes,
-            doc_rev: ed.doc_rev,
-            draft: ed.dirty,
+            doc_rev: ed.doc_rev(),
+            draft: ed.is_dirty(),
             same_scale: true,
             source: need_source.then(|| ed.doc.save()),
         }

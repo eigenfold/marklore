@@ -940,7 +940,7 @@ mod suite {
                 let ed = reload_test_editor(path.clone(), "- [Page](Page.md)\n", cx);
                 let tab = s.insert_tab(path, ed.clone(), false, cx);
                 ed.update(cx, |e, _| {
-                    let (doc_rev, text) = (e.doc_rev, e.note_text());
+                    let (doc_rev, text) = (e.doc_rev(), e.note_text());
                     let ix = e.index_view.as_mut().unwrap();
                     if undone {
                         ix.just_undid_rename = Some(crate::indexview::JustUndidIndexRename { doc_rev, text });

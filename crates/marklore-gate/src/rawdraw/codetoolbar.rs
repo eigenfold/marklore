@@ -1182,7 +1182,7 @@ impl RenderOnce for CodeCard {
                             crate::motion::fold_set_anchor(owner, block_ix);
                             crate::motion::fold_start(
                                 owner,
-                                e.doc_rev,
+                                e.doc_rev(),
                                 e.modes.mode as u8,
                                 crate::motion::FoldKey::Code(fold_path),
                                 target_expanded,

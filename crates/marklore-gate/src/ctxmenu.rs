@@ -1241,7 +1241,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !can_open_ctx_menu(self.modes.source_pending, self.painted_doc_rev, self.doc_rev) {
+        if self.preview_paint_is_stale() {
             self.commit_pending_source(cx);
             return;
         }
@@ -1383,7 +1383,7 @@ impl Editor {
     /// (`Shift+F10` / `Menu`), preserving the current selection and pre-selecting
     /// the first enabled entry for keyboard navigation.
     pub(crate) fn open_ctx_menu_at_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !can_open_ctx_menu(self.modes.source_pending, self.painted_doc_rev, self.doc_rev) {
+        if self.preview_paint_is_stale() {
             self.commit_pending_source(cx);
             return;
         }
@@ -2172,14 +2172,6 @@ impl Render for CtxMenuView {
     }
 }
 
-pub(crate) fn can_open_ctx_menu(
-    source_pending: bool,
-    painted_doc_rev: u64,
-    doc_rev: u64,
-) -> bool {
-    !crate::editor::is_preview_paint_stale(source_pending, painted_doc_rev, doc_rev)
-}
-
 #[cfg(feature = "shot")]
 fn fmt_bounds(b: Option<Bounds<Pixels>>) -> String {
     match b {
@@ -2551,10 +2543,10 @@ mod tests {
 
     #[test]
     fn stale_preview_paint_drops_context_menu_while_fresh_allows() {
-        assert!(!super::can_open_ctx_menu(true, 4, 4));
-        assert!(!super::can_open_ctx_menu(false, 3, 4));
-        assert!(!super::can_open_ctx_menu(false, u64::MAX, 4));
-        assert!(super::can_open_ctx_menu(false, 4, 4));
+        assert!(crate::editor::is_preview_paint_stale(true, 4, 4));
+        assert!(crate::editor::is_preview_paint_stale(false, 3, 4));
+        assert!(crate::editor::is_preview_paint_stale(false, u64::MAX, 4));
+        assert!(!crate::editor::is_preview_paint_stale(false, 4, 4));
     }
 
     #[test]
@@ -3007,14 +2999,14 @@ mod tests {
             let caret = e.caret.clone();
             let past = e.undo.past.len();
             let future = e.undo.future.len();
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
 
             e.paste_text_with_mode(marklore_core::table::NEW_TABLE, true, cx);
 
             assert!(e.img_insert.toast.is_some());
             assert_eq!(e.caret, caret);
             assert_eq!(e.doc.flat(&prose).unwrap().text, "afterX");
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.doc.save(), edited);
             assert_eq!(e.undo.past.len(), past);
             assert_eq!(e.undo.future.len(), future);
@@ -3077,14 +3069,14 @@ mod tests {
             let caret = e.caret.clone();
             let code = e.doc.code_at(&child(1)).unwrap().text;
             let past = e.undo.past.len();
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
 
             assert!(!e.run_table_action(TableAction::InsertTable, Some(TableSpot::After(child(0))), cx));
 
             assert_eq!(e.caret, caret);
             assert_eq!(e.doc.code_at(&child(1)).unwrap().text, code);
             assert_eq!(e.doc.save(), source);
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.undo.past.len(), past);
         }));
     }
@@ -3128,7 +3120,7 @@ mod tests {
         let (ed, vcx) = shot_editor(&mut cx, source);
         vcx.update(|_, cx| ed.update(cx, |e, cx| {
             e.caret = caret.clone();
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
             let past = e.undo.past.len();
             let future = e.undo.future.len();
 
@@ -3137,7 +3129,7 @@ mod tests {
             assert_eq!(e.doc.save(), source);
             assert_eq!(e.doc.blocks.len(), 1);
             assert_eq!(e.caret, caret);
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.undo.past.len(), past);
             assert_eq!(e.undo.future.len(), future);
         }));
@@ -3174,7 +3166,7 @@ mod tests {
         let (ed, vcx) = shot_editor(&mut cx, source);
         vcx.update(|_, cx| ed.update(cx, |e, cx| {
             e.caret = caret.clone();
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
             let past = e.undo.past.len();
             let future = e.undo.future.len();
 
@@ -3183,7 +3175,7 @@ mod tests {
             assert_eq!(e.doc.save(), source);
             assert_eq!(e.doc.blocks.len(), 1);
             assert_eq!(e.caret, caret);
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.undo.past.len(), past);
             assert_eq!(e.undo.future.len(), future);
         }));
@@ -3239,7 +3231,7 @@ mod tests {
             e.caret = caret.clone();
             let cell = e.doc.flat(&caret.path).unwrap();
             assert_eq!(cell.text, "&copy;AlphaBeta");
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
             let past = e.undo.past.len();
             let future = e.undo.future.len();
 
@@ -3249,7 +3241,7 @@ mod tests {
             assert_eq!(e.doc.blocks.len(), 1);
             assert_eq!(e.doc.flat(&caret.path), Some(cell));
             assert_eq!(e.caret, caret);
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.undo.past.len(), past);
             assert_eq!(e.undo.future.len(), future);
         }));
@@ -3346,7 +3338,7 @@ mod tests {
 
             e.caret = caret.clone();
             assert_eq!(e.doc.flat(&caret.path).unwrap().text, "Cell suffix");
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
             let past = e.undo.past.len();
             let future = e.undo.future.len();
             assert!(past > 0 && future > 0);
@@ -3358,7 +3350,7 @@ mod tests {
             assert_eq!(e.doc.flat(&TextPath::top(1)).unwrap().text, "Following prose.");
             assert_eq!(e.doc.save(), source);
             assert_eq!(e.caret, caret);
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.undo.past.len(), past);
             assert_eq!(e.undo.future.len(), future);
 
@@ -3387,7 +3379,7 @@ mod tests {
             assert_eq!(menu.table_spot, Some(crate::tablemenu::TableSpot::After(path.clone())));
             let past = e.undo.past.len();
             let future = e.undo.future.len();
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
             let shape = crate::editor::toolbar::markdown::TableShape { columns: 2, rows: 2, header: true, row_header: false };
 
             e.insert_table_from_ctx(Some(shape), w, cx);
@@ -3395,7 +3387,7 @@ mod tests {
             assert_eq!(e.doc.blocks.len(), 1);
             assert_eq!(e.doc.save(), source);
             assert_eq!(e.node_selected(), Some(&path));
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.undo.past.len(), past);
             assert_eq!(e.undo.future.len(), future);
         }));
@@ -3631,14 +3623,14 @@ mod tests {
         vcx.update(|_, cx| ed.update(cx, |e, cx| {
             e.caret = caret.clone();
             let past = e.undo.past.len();
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
             assert!(matches!(
                 e.preflight_table_paste("| New |\n| --- |", cx),
                 crate::tablemenu::TablePastePreflight::Prepared(_)
             ));
             assert_eq!(e.doc.save(), source);
             assert_eq!(e.caret, caret);
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.undo.past.len(), past);
         }));
 

@@ -1828,7 +1828,7 @@ pub(crate) fn finish_media_paint_frame_from(
 impl Editor {
     pub(crate) fn begin_media_paint_frame(&self, window: &Window, cx: &App) {
         let main_sig = screen_signature(
-            self.doc_rev,
+            self.doc_rev(),
             self.zoom_pct,
             self.list.logical_scroll_top(),
             self.list.laid_out_item_range(),

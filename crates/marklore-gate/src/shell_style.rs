@@ -235,7 +235,7 @@ pub(crate) mod layout {
     pub const DIALOG_W: f32 = 440.0;
     pub const SPLIT_DIVIDER_W: f32 = 5.0;
 
-    /// Backlink badge geometry (`backlinks.rs`, `editor.rs`, `DESIGN.md` §5 & §7).
+    /// Backlink badge geometry (`backlinks.rs`, `editor/render.rs`, `DESIGN.md` §5 & §7).
     /// When the editor's right margin holds `BACKLINK_BADGE_MARGIN_MIN` (8 px gap
     /// + badge + 12 px scrollbar lane), badges hang in the right margin outside
     /// the text column. Narrower viewports pre-reserve `BACKLINK_BADGE_SLOT_W` on

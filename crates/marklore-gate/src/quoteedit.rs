@@ -1173,7 +1173,7 @@ impl Editor {
     /// The code block whose painted padded body covers `pos` at the current
     /// document revision, if any (for context-menu hits outside the text).
     pub(crate) fn code_body_at(&self, pos: gpui::Point<Pixels>) -> Option<TextPath> {
-        if self.painted_doc_rev != self.doc_rev {
+        if self.painted_doc_rev != self.doc_rev() {
             return None;
         }
         self.drag_state()
@@ -1181,7 +1181,7 @@ impl Editor {
             .borrow()
             .iter()
             .find_map(|(path, &(rev, clip))| {
-                (rev == self.doc_rev
+                (rev == self.doc_rev()
                     && clip.bounds().contains(&pos)
                     && self.doc.is_code(path))
                 .then(|| path.clone())
@@ -1458,7 +1458,7 @@ impl Editor {
         // Once another cell has been entered, returning to the press selects
         // that cell as a rectangle, even if both moves precede the same draw.
         let mut crossed_cell = self.drag_state().before_draw.as_ref()
-            .is_some_and(|m| m.rev == self.doc_rev && m.crossed_cell);
+            .is_some_and(|m| m.rev == self.doc_rev() && m.crossed_cell);
         if !crossed_cell && self.cells.sel.is_none() && self.cells.press.is_some() {
             self.sync_cached_hit_positions();
             if let Some(p) = &self.cells.press
@@ -1469,12 +1469,12 @@ impl Editor {
         }
         let before_keys = self.drag_state_mut().before_draw.take().map(|m| m.before_keys)
             .unwrap_or_else(|| crate::editor::hitmap::before_frame_or_key(Self::flush_drag_move, window, cx));
-        self.drag_state_mut().before_draw = Some(DragMove { rev: self.doc_rev, pos, crossed_cell, before_keys });
+        self.drag_state_mut().before_draw = Some(DragMove { rev: self.doc_rev(), pos, crossed_cell, before_keys });
     }
 
     pub(crate) fn flush_drag_move(&mut self, cx: &mut Context<Self>) {
         if let Some(m) = self.drag_state_mut().before_draw.take()
-            && m.rev == self.doc_rev
+            && m.rev == self.doc_rev()
         {
             self.apply_pointer_drag_at(m.pos, m.crossed_cell, cx);
         }
@@ -1500,7 +1500,7 @@ impl Editor {
             self.note_drag_position(&MouseMoveEvent {
                 position: ev.position, pressed_button: Some(ev.button), modifiers: ev.modifiers,
             }, cx);
-            if pending.as_ref().is_none_or(|m| m.rev == self.doc_rev) {
+            if pending.as_ref().is_none_or(|m| m.rev == self.doc_rev()) {
                 self.apply_pointer_drag_at(ev.position, pending.is_some_and(|m| m.crossed_cell), cx);
             }
         }
@@ -1757,7 +1757,7 @@ impl Editor {
             .item_span(target.path.block)
             .map(|(y, h)| (f32::from(y), f32::from(h)))?;
         let target_y = f32::from(view.top() + self.block_jump_inset());
-        let painted_y = if self.painted_doc_rev == self.doc_rev {
+        let painted_y = if self.painted_doc_rev == self.doc_rev() {
             self.painted
                 .get(&target.path)
                 .map(|(b, _)| f32::from(b.origin.y))
@@ -2715,7 +2715,7 @@ impl Editor {
 
     pub(crate) fn begin_hit_frame(&mut self, list_w: f32) {
         let epoch = HitEpoch {
-            doc_rev: self.doc_rev,
+            doc_rev: self.doc_rev(),
             mode: self.modes.mode,
             fold_rev: self.modes.folds.rev(),
             zoom_pct: self.zoom_pct,
@@ -2947,7 +2947,7 @@ impl Editor {
             }
         }
         if after_paint {
-            self.painted_doc_rev = self.doc_rev;
+            self.painted_doc_rev = self.doc_rev();
         }
     }
 

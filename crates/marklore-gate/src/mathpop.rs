@@ -521,7 +521,7 @@ impl Editor {
         } else {
             if paint_changed {
                 self.bump_rev_follow_shadow();
-                self.undo.sync_block(&self.doc, block, self.doc_rev);
+                self.undo.sync_block(&self.doc, block, self.doc_rev());
             }
             self.remeasure_block_keeping_reading_line(block);
             self.active = None;
@@ -536,7 +536,8 @@ impl Editor {
         let first = self.undo.first_diff_live(&made.blocks, &self.doc).min(block);
         let new_len = made.blocks.len();
         self.modes.note_press_change(math_press_paths(first, old_len, new_len));
-        self.undo.apply_restore_live(&mut self.doc, made.blocks, self.doc_rev);
+        let rev = self.doc_rev();
+        self.undo.apply_restore_live(&mut self.doc, made.blocks, rev);
         self.caret = made.caret;
         self.anchor = made.anchor;
         self.active = None;

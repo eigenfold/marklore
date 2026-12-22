@@ -1346,7 +1346,7 @@ impl Editor {
     }
 
     pub(crate) fn finish_edited_doc(&mut self, lo: usize, old_hi: usize, new_hi: usize, cx: &mut Context<Self>) {
-        self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev);
+        self.undo.sync_span(&self.doc, lo, old_hi, new_hi, self.doc_rev());
         self.note_outline_touch(lo, old_hi, new_hi);
         self.sync_list_after_doc_edit(lo, old_hi, new_hi);
         self.settle();
@@ -2151,7 +2151,7 @@ impl Editor {
                 outline_anchors_mode.to_core(),
                 &std::collections::HashMap::new(),
             ));
-            self.swap_document(doc, synthetic);
+            self.swap_generated_index_document(doc, synthetic);
         }
     }
 
@@ -2463,11 +2463,11 @@ impl Editor {
             }
             s[..end].to_string()
         };
-        if self.modes.is_source() || self.modes.source_pending {
+        if self.modes.is_source() || self.modes.source_pending() {
             prefix_slice(&self.modes.source_text.borrow())
         } else if let Some(v) = &self.modes.verbatim {
             prefix_slice(v)
-        } else if !self.dirty && !self.saved_text().is_empty() {
+        } else if !self.is_dirty() && !self.saved_text().is_empty() {
             prefix_slice(self.saved_text())
         } else {
             self.doc.save_prefix(max_bytes)
@@ -2593,7 +2593,7 @@ impl Editor {
         let bounds_map = ix.row_bounds.borrow();
         if let Some(hit) = bounds_map
             .values()
-            .find(|b| b.doc_rev == self.doc_rev && b.bounds.contains(&pos))
+            .find(|b| b.doc_rev == self.doc_rev() && b.bounds.contains(&pos))
         {
             return line_byte_range(source_text, hit.line);
         }

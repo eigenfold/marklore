@@ -907,7 +907,7 @@ impl SpyHeadingCacheKey {
         Self {
             items_ptr: items.as_ptr() as usize,
             items_len: items.len(),
-            doc_rev: ed.doc_rev,
+            doc_rev: ed.doc_rev(),
             blocks_len: ed.doc.blocks.len(),
             first_sig: items.first().map(|it| (it.is_anchor, it.path.block)),
             last_sig: items.last().map(|it| (it.is_anchor, it.path.block)),

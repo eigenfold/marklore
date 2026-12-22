@@ -622,7 +622,7 @@ pub(super) fn start_index_new_entry(
         if this_ed
             .index_view
             .as_ref()
-            .is_some_and(|ix| ix.doc_rev != this_ed.doc_rev)
+            .is_some_and(|ix| ix.doc_rev != this_ed.doc_rev())
         {
             load::sync_index_view(this_ed, cx);
         }

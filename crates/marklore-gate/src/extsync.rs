@@ -364,13 +364,13 @@ pub(crate) fn is_sync_dirty(
 /// editors are preserved as conflicts instead of being wiped.
 pub(crate) fn editor_dirty_for_sync(e: &Editor, cx: &App) -> bool {
     is_sync_dirty(
-        e.dirty,
+        e.is_dirty(),
         e.marked.is_some(),
         e.prop_card.editing.is_some(),
         e.math_pop.is_some(),
         e.index_view.as_ref().is_some_and(|ix| ix.title_edit.is_some()),
         e.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some()),
-        e.modes.source_pending,
+        e.modes.source_pending(),
     ) || e.image_box_typed(cx)
 }
 

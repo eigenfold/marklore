@@ -920,7 +920,7 @@ pub(crate) fn dispatch_editor_pointer_move(
 
 impl Editor {
     pub(crate) fn needs_post_paint(&self, window: &Window) -> bool {
-        self.painted_doc_rev != self.doc_rev
+        self.painted_doc_rev != self.doc_rev()
             || (!self.bubble.is_shown() && self.bubble.focus.is_focused(window))
             || (!self.dragging && self.sel().is_some())
             || self.bubble.anchor.is_some()

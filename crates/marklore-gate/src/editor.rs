@@ -191,8 +191,8 @@ pub struct Editor {
     pub style: TextStyle,
     pub editable: bool,
     /// Unsaved edits. Written only here, through the save-baseline methods (`set_dirty`,
-    /// `refresh_dirty`, ...), as is `doc_rev`; `pub(crate)` for readers only (arch-check `foreign-write`).
-    pub(crate) dirty: bool,
+    /// `refresh_dirty`, ...), as is `doc_rev`.
+    dirty: bool,
     baseline: SaveBaseline,
     pub(crate) library_root: Option<PathBuf>,
     /// The top-level block holding a formula open for in-place editing (L6).
@@ -212,7 +212,7 @@ pub struct Editor {
     settings_path: PathBuf,
     pub zoom_pin: Option<Pixels>,
     zoom_pin_tries: u8,
-    pub(crate) doc_rev: u64,
+    doc_rev: u64,
     pub(crate) places_rev: u64,
     places_cache: crate::sections::PlacesCache,
     pub find: Option<crate::find::FindState>,
@@ -2082,6 +2082,7 @@ impl Editor {
     pub(crate) fn saved_text(&self) -> &String { self.baseline.text() }
     pub(crate) fn last_saved_id(&self) -> Option<&marklore_core::treeops::FileIdentity> { self.baseline.saved_id() }
     pub(crate) fn is_dirty(&self) -> bool { self.dirty }
+    pub(crate) fn doc_rev(&self) -> u64 { self.doc_rev }
     pub(crate) fn set_dirty(&mut self, dirty: bool) { self.dirty = dirty; }
     pub(crate) fn mark_dirty(&mut self) { self.dirty = true; }
     /// `dirty` from whether `live` (the note as it stands) differs from the baseline.
@@ -2109,7 +2110,7 @@ impl Editor {
     }
     /// Replaces the document and its baseline together (generated folder index title); file id kept.
     /// Only a generated folder index: in any other editor it would drop the draft, so it does nothing.
-    pub(crate) fn swap_document(&mut self, doc: Document, saved: String) {
+    pub(crate) fn swap_generated_index_document(&mut self, doc: Document, saved: String) {
         if !self.is_generated_index() { return; }
         self.doc = doc; self.baseline.rebase_keep_id(saved); self.bump_rev();
     }

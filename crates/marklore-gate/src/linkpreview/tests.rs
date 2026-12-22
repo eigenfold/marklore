@@ -716,7 +716,7 @@ mod suite {
             ed.update(cx, |ed, cx| {
                 ed.apply_document_text("a[^x]\n\n[^x]: note\n".into(), false, cx);
                 let live = super::super::LivePreviewDoc::of(ed, false);
-                assert_eq!((live.doc.blocks.len(), live.doc_rev), (2, ed.doc_rev));
+                assert_eq!((live.doc.blocks.len(), live.doc_rev), (2, ed.doc_rev()));
                 assert!(live.footnotes.is_def_block(1), "the definition of the new text is known");
             });
         });

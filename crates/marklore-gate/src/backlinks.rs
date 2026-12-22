@@ -1402,11 +1402,11 @@ impl Editor {
     /// need the disk go to the background executor (`backlinks_status.rs`).
     pub(crate) fn sync_backlinks_if_needed(&mut self, cx: &mut Context<Self>) {
         let lib_rev = self.library_index.as_ref().map(|l| l.read(cx).rev()).unwrap_or(0);
-        let doc_changed = self.backlinks.last_doc_rev != self.doc_rev;
+        let doc_changed = self.backlinks.last_doc_rev != self.doc_rev();
         let source = (self.file.clone(), self.library_index.as_ref().map(|l| l.entity_id()));
         let lib_changed = self.backlinks.last_index_rev != lib_rev || self.backlinks.last_source != source;
         if doc_changed {
-            self.backlinks.last_doc_rev = self.doc_rev;
+            self.backlinks.last_doc_rev = self.doc_rev();
             // Typing inside blocks: the note's links and anchors are looked at
             // again after a pause, not on every key (Electron refreshes only
             // when an edit changed an anchor or a link). Blocks added or
@@ -1518,7 +1518,7 @@ impl Editor {
     /// store's revision (every store change, scan batches included).
     fn link_check_stamp(&self, cx: &App) -> (u64, PathBuf, Option<(gpui::EntityId, u64)>) {
         let lib = self.library_index.as_ref().map(|l| (l.entity_id(), l.read(cx).store_rev()));
-        (self.doc_rev, self.file.clone(), lib)
+        (self.doc_rev(), self.file.clone(), lib)
     }
 
     /// The destinations marked broken, for text layout: the marks are keyed by the
@@ -1554,7 +1554,7 @@ impl Editor {
         let p = crate::theme::palette();
         let hits = self.backlinks.badge_hits.clone();
         let ed = this.clone();
-        let paint_rev = self.doc_rev;
+        let paint_rev = self.doc_rev();
         let badge_bounds = Rc::new(Cell::new(None));
         let bb = badge_bounds.clone();
 
@@ -2715,7 +2715,7 @@ impl Editor {
                         // rewritten on disk through the shell's queue, backed
                         // up, and remembered for 撤销上次改名/移动
                         // (note-repair.mjs `apply`).
-                        if self.dirty {
+                        if self.is_dirty() {
                             self.replace_whole_document_text(&rw.text, cx);
                             self.report_repair_feedback(message, cx);
                             return;

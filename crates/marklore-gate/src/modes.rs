@@ -170,7 +170,7 @@ pub struct ModeState {
     pub rich_blocked: bool,
     /// Which pane was interacted with last (`ActivePane::Preview` or `Source`).
     /// Written only here and through `set_last_pane`; read through `last_pane()`.
-    pub(crate) last_pane: crate::editsplit::ActivePane,
+    last_pane: crate::editsplit::ActivePane,
     /// The note's text when the editor would not write it back: it is
     /// saved as it is, never from the editor's tree.
     pub verbatim: Option<String>,
@@ -185,7 +185,7 @@ pub struct ModeState {
     pub(crate) banner_suppressed: bool,
     /// Source text the tree has not taken yet. Written only in this module
     /// (`mark_source_pending`, `source_synced`); read through `source_pending()`.
-    pub(crate) source_pending: bool,
+    source_pending: bool,
     /// When the split's pending Source edits began; `None` whenever nothing is pending.
     edits_pending_since: Option<std::time::Instant>,
     /// Sync cost and layout handoff; private, through `ModeState`/`Editor`
@@ -579,7 +579,7 @@ impl Editor {
                     src.update(cx, |s, _| s.cancel_pending_sync());
                 }
             }
-            self.modes.last_synced_doc_rev = self.doc_rev;
+            self.modes.last_synced_doc_rev = self.doc_rev();
         }
         self.modes.folds.changed();
     }
@@ -638,7 +638,7 @@ impl Editor {
     /// The Source text changed: dirty follows it, and the find bar its matches.
     fn source_text_followed(&mut self, cx: &mut Context<Self>) {
         let dirty = *self.modes.source_text.borrow() != *self.saved_text();
-        let dirty_changed = dirty != self.dirty;
+        let dirty_changed = dirty != self.is_dirty();
         if dirty_changed {
             self.set_dirty(dirty);
         }
@@ -712,7 +712,7 @@ impl Editor {
         self.modes.edits_pending_since = None;
         self.modes.sync_echo_guard.set(true);
         self.adopt_text(&text, cx);
-        self.modes.last_synced_doc_rev = self.doc_rev;
+        self.modes.last_synced_doc_rev = self.doc_rev();
         self.modes.sync_echo_guard.set(false);
         self.modes.source_link.record_sync_cost(t0.elapsed().as_secs_f32() * 1000.0);
     }
@@ -778,7 +778,7 @@ impl Editor {
         before_text: impl FnOnce() -> String,
     ) -> bool {
         let before_undo = !self.undo.past.is_empty();
-        let before_redo = self.undo.can_redo(self.doc_rev);
+        let before_redo = self.undo.can_redo(self.doc_rev());
         if !self.undo.join_source(kind, at, old_len, new_len, now) {
             let mut snap = self.snapshot();
             snap.blocks.clear();
@@ -787,7 +787,7 @@ impl Editor {
             self.undo.push(snap);
         }
         let after_undo = !self.undo.past.is_empty();
-        let after_redo = self.undo.can_redo(self.doc_rev);
+        let after_redo = self.undo.can_redo(self.doc_rev());
         before_undo != after_undo || before_redo != after_redo
     }
 
@@ -805,7 +805,7 @@ impl Editor {
         if self.is_generated_index() {
             return None;
         }
-        self.undo.redo_steps(self.doc_rev);
+        self.undo.redo_steps(self.doc_rev());
         loop {
             let s = if redo { self.undo.future.pop() } else { self.undo.past.pop() }?;
             let target = self.undo.snapshot_text(&s, &mut self.doc);
@@ -829,9 +829,9 @@ impl Editor {
             self.modes.sync_echo_guard.set(true);
             self.clear_image_on_history(cx);
             self.replace_whole_document_text_from_source(&target, cx);
-            self.modes.last_synced_doc_rev = self.doc_rev;
+            self.modes.last_synced_doc_rev = self.doc_rev();
             self.modes.sync_echo_guard.set(false);
-            self.undo.moved_to(self.doc_rev);
+            self.undo.moved_to(self.doc_rev());
             return Some((target, s.source_sel));
         }
     }
@@ -878,7 +878,7 @@ impl Editor {
             && self.editable
             && !self.modes.source_pending
             && !self.modes.sync_echo_guard.get()
-            && self.doc_rev != self.modes.last_synced_doc_rev
+            && self.doc_rev() != self.modes.last_synced_doc_rev
             && self.modes.source.is_some()
     }
 
@@ -892,7 +892,7 @@ impl Editor {
             return;
         };
         let text = self.doc.save();
-        self.modes.last_synced_doc_rev = self.doc_rev;
+        self.modes.last_synced_doc_rev = self.doc_rev();
         self.modes.last_pane = crate::editsplit::ActivePane::Preview;
         src.update(cx, |s, cx| s.apply_from_rich(&text, cx));
     }
@@ -926,7 +926,7 @@ impl Editor {
         self.modes.source_focus = focus_out;
         self.modes.source_list = list_out;
         self.modes.source_toolbar.set((0, false));
-        self.modes.last_synced_doc_rev = self.doc_rev;
+        self.modes.last_synced_doc_rev = self.doc_rev();
         view
     }
 
@@ -1009,7 +1009,7 @@ impl Editor {
     pub(crate) fn cached_source_map(&self) -> (Rc<String>, Rc<Vec<std::ops::Range<usize>>>) {
         let verbatim_len = self.modes.verbatim.as_ref().map(String::len);
         if let Some(hit) = self.modes.source_map.borrow().as_ref()
-            && hit.doc_rev == self.doc_rev
+            && hit.doc_rev == self.doc_rev()
             && verbatim_len.is_none_or(|len| hit.text_len == len)
         {
             return (hit.text.clone(), hit.ranges.clone());
@@ -1026,7 +1026,7 @@ impl Editor {
             (Rc::new(saved), Rc::new(r))
         };
         *self.modes.source_map.borrow_mut() = Some(SourceMapCache {
-            doc_rev: self.doc_rev,
+            doc_rev: self.doc_rev(),
             text_len: text.len(),
             text: text.clone(),
             ranges: ranges.clone(),
@@ -1109,7 +1109,7 @@ impl Editor {
             self.adopt_text(&text, cx);
             let to = resolve(want, self.modes.rich_ok);
             let top = if self.modes.source_entry.take().is_some_and(|entry| {
-                entry.doc_rev == self.doc_rev && entry.top.get().is_none_or(|top| top == source_top)
+                entry.doc_rev == self.doc_rev() && entry.top.get().is_none_or(|top| top == source_top)
             }) {
                 // The rich list retains its block and exact sub-block offset
                 // while Source is open, even if Source had to clamp at EOF.
@@ -1132,7 +1132,7 @@ impl Editor {
                 self.clear_fm_card_caret_for_edit();
             }
             if d.source_pane_shown {
-                self.modes.last_synced_doc_rev = self.doc_rev;
+                self.modes.last_synced_doc_rev = self.doc_rev();
                 self.modes.last_pane = if d.rich_active {
                     crate::editsplit::ActivePane::Preview
                 } else {
@@ -1174,7 +1174,7 @@ impl Editor {
                     if !pending_src {
                         if self.editable
                             && (self.modes.last_pane == crate::editsplit::ActivePane::Preview
-                                || self.doc_rev != self.modes.last_synced_doc_rev)
+                                || self.doc_rev() != self.modes.last_synced_doc_rev)
                         {
                             self.sync_rich_to_source(cx);
                         } else {
@@ -1183,7 +1183,7 @@ impl Editor {
                     }
                     self.modes.mode = Mode::Source;
                     self.editable = false;
-                    self.modes.source_entry = Some(SourceEntry { doc_rev: self.doc_rev, top: Cell::new(None) });
+                    self.modes.source_entry = Some(SourceEntry { doc_rev: self.doc_rev(), top: Cell::new(None) });
                     if let Some(src) = &self.modes.source {
                         let f = src.read(cx).focus.clone();
                         window.focus(&f, cx);
@@ -1194,7 +1194,7 @@ impl Editor {
                     let top = self.list.logical_scroll_top().item_ix;
                     let at = self.source_offset_for_block(top, text.len());
                     self.open_source(text, at, cx);
-                    self.modes.source_entry = Some(SourceEntry { doc_rev: self.doc_rev, top: Cell::new(None) });
+                    self.modes.source_entry = Some(SourceEntry { doc_rev: self.doc_rev(), top: Cell::new(None) });
                     if let Some(src) = &self.modes.source {
                         let f = src.read(cx).focus.clone();
                         window.focus(&f, cx);
@@ -1230,7 +1230,7 @@ impl Editor {
                     .modes
                     .return_pin
                     .take()
-                    .filter(|r| r.back_mode == to && r.doc_rev == self.doc_rev && self.reading_pin_holds(&r.shown))
+                    .filter(|r| r.back_mode == to && r.doc_rev == self.doc_rev() && self.reading_pin_holds(&r.shown))
                     .map(|r| r.back_pin);
                 if self.bubble.focus.is_focused(window) {
                     window.focus(&self.focus, cx);
@@ -1238,9 +1238,9 @@ impl Editor {
                 self.bubble.clear_shown();
                 if to == Mode::Read {
                     if self.is_split_shown() {
-                        let before_rev = self.doc_rev;
+                        let before_rev = self.doc_rev();
                         self.flush_source_before_save(cx);
-                        if self.doc_rev != before_rev {
+                        if self.doc_rev() != before_rev {
                             mode_pin = None;
                         }
                         self.modes.source = None;
@@ -1287,7 +1287,7 @@ impl Editor {
                         back_mode: from,
                         back_pin: fresh,
                         shown: pin.clone(),
-                        doc_rev: self.doc_rev,
+                        doc_rev: self.doc_rev(),
                     });
                     self.install_mode_reading_pin(pin, was_split != self.is_split_shown());
                 }
@@ -1299,7 +1299,7 @@ impl Editor {
     /// Source mode's frame: the source view (focus moved into it) and the
     /// toast, with the editor's keys for the mode and zoom.
     /// In Edit split preview mode (`!self.editable`), temporarily masks
-    /// `mode = Mode::Read` so `editor.rs` skips its developer status banner;
+    /// `mode = Mode::Read` so `editor/render.rs` skips its developer status banner;
     /// `render_editing_toolbar` restores `Mode::Edit` before `Editor::render` finishes.
     pub(crate) fn render_source(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.modes.mode == Mode::Edit && !self.editable && self.is_split_shown() {
@@ -1474,11 +1474,11 @@ impl Editor {
         if self.is_split_shown()
             && !self.modes.source_pending
             && !self.modes.sync_echo_guard.get()
-            && self.doc_rev != self.modes.last_synced_doc_rev
+            && self.doc_rev() != self.modes.last_synced_doc_rev
             && let Some(src) = self.modes.source.clone()
         {
             let text = self.modes.verbatim.clone().unwrap_or_else(|| self.doc.save());
-            self.modes.last_synced_doc_rev = self.doc_rev;
+            self.modes.last_synced_doc_rev = self.doc_rev();
             self.modes.last_pane = crate::editsplit::ActivePane::Preview;
             self.modes.sync_echo_guard.set(true);
             src.update(cx, |s, cx| s.apply_from_rich(&text, cx));
@@ -1490,7 +1490,7 @@ impl Editor {
         self.upstream = false;
         let hi = (block + 1).min(self.doc.blocks.len());
         let lo = block.min(hi.saturating_sub(1));
-        self.undo.sync_span(&self.doc, lo, hi, hi, self.doc_rev);
+        self.undo.sync_span(&self.doc, lo, hi, hi, self.doc_rev());
         self.note_outline_touch(lo, hi, hi);
         self.sync_list_after_doc_edit(lo, hi, hi);
         self.on_find_doc_edited(cx);
@@ -1560,7 +1560,7 @@ impl Editor {
         let hit_path = list_path.clone();
         let ed = this.clone();
         let click_path = list_path.clone();
-        let paint_rev = self.doc_rev;
+        let paint_rev = self.doc_rev();
         let interactive = self.can_toggle_task();
         let p = crate::theme::palette();
         let task_id: gpui::ElementId =
@@ -1926,7 +1926,7 @@ fn script_step(ed: Entity<Editor>, any: AnyWindowHandle, cmd: &str, arg: &str, c
                 e.modes.mode.name(),
                 e.modes.rich_ok,
                 e.editable,
-                e.dirty,
+                e.is_dirty(),
                 e.modes.verbatim.is_some(),
                 e.img_insert.toast.clone().unwrap_or_default()
             ))

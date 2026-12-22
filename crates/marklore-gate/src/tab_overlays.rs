@@ -355,7 +355,7 @@ impl Render for TabPreviewView {
                 if let Some(ed_ent) = tab.editor() {
                     let ed = ed_ent.read(cx);
                     doc_has_content(&ed.doc)
-                        .then(|| format!("tab-preview|{}|{}", shown_id.as_u64(), ed.doc_rev))
+                        .then(|| format!("tab-preview|{}|{}", shown_id.as_u64(), ed.doc_rev()))
                 } else if let Some(lazy) = self.lazy_doc.as_ref().filter(|d| d.tab_id == shown_id) {
                     doc_has_content(&lazy.doc)
                         .then(|| format!("tab-preview-lazy|{}|{}", shown_id.as_u64(), self.serial))

@@ -415,8 +415,8 @@ impl AiMarks {
     }
 
     fn positions<'a>(&'a mut self, id: EntityId, ed: &Editor) -> &'a mut Positions {
-        if self.positions.as_ref().is_none_or(|(old, rev, _)| *old != id || *rev != ed.doc_rev) {
-            self.positions = Some((id, ed.doc_rev, Positions::new(&ed.doc)));
+        if self.positions.as_ref().is_none_or(|(old, rev, _)| *old != id || *rev != ed.doc_rev()) {
+            self.positions = Some((id, ed.doc_rev(), Positions::new(&ed.doc)));
         }
         &mut self.positions.as_mut().unwrap().2
     }
@@ -496,7 +496,7 @@ impl Shell {
         let info = editor.as_ref().map(|editor| {
             let ed = editor.read(cx);
             let reviewing = self.ai_marks.proposals.read(cx).is_reviewing(editor.entity_id());
-            (editor.entity_id(), ed.doc_rev, ed.is_diff() || ed.modes.is_source() || reviewing)
+            (editor.entity_id(), ed.doc_rev(), ed.is_diff() || ed.modes.is_source() || reviewing)
         });
         let placed = info.map(|(id, rev, hidden)| (id, rev, self.ai_marks.generation, hidden));
         if placed != self.ai_marks.placed || file_changed {
@@ -607,7 +607,7 @@ impl Shell {
         let selection = target.selection.clone().and_then(|(rev, a, b)| {
             let editor = self.editor()?.clone();
             let ed = editor.read(cx);
-            if ed.doc_rev != rev {
+            if ed.doc_rev() != rev {
                 return None;
             }
             let p = self.ai_marks.positions(editor.entity_id(), ed);

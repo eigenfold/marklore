@@ -1181,7 +1181,7 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
                             });
                         if same_folder {
                             let now_text = e.note_text();
-                            let doc_rev = e.doc_rev;
+                            let doc_rev = e.doc_rev();
                             if let Some(ix) = &mut e.index_view {
                                 ix.just_undid_rename = None;
                                 ix.pending_rename = recorded_move.then_some(
@@ -2686,7 +2686,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 let is_active =
                                     shell.editor().is_some_and(|a| a.entity_id() == ed_id);
                                 ed.update(cx, |e, cx| {
-                                    let now_rev = e.doc_rev;
+                                    let now_rev = e.doc_rev();
                                     let now_text = e.note_text();
                                     if let Some(ix) = &mut e.index_view {
                                         ix.just_undid_rename =

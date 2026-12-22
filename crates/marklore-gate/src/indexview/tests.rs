@@ -2842,11 +2842,12 @@ mod suite {
                         _ => None,
                     }))
                     .expect("entry row");
+                let doc_rev = e.doc_rev();
                 let ix = e.index_view.as_mut().unwrap();
                 ix.focused_ix_id = Some(first_id);
                 ix.relocate = Some(RelocateMenu {
                     entry_line: 0,
-                    doc_rev: e.doc_rev,
+                    doc_rev,
                     orig_href: "missing.md".into(),
                     choices: (0..4)
                         .map(|i| RelocateChoice {

@@ -529,7 +529,7 @@ impl Shell {
                 let target_key = marklore_core::backlinks::path_key(path);
                 let tab = shell.tabs.iter().find(|t| t.editor().is_some() && marklore_core::backlinks::path_key(&t.path) == target_key)?;
                 let tab_ed = tab.editor()?.read(cx);
-                (!tab_ed.is_diff()).then(|| (tab_ed.doc.save(), tab_ed.dirty))
+                (!tab_ed.is_diff()).then(|| (tab_ed.doc.save(), tab_ed.is_dirty()))
             }));
             ed.set_note_peek(self.note_peek.clone());
             let weak_cache = weak.clone();
@@ -602,7 +602,7 @@ impl Shell {
             return None;
         }
         let prefix = tab_ed.excerpt_prefix(max_bytes);
-        Some((prefix, tab_ed.dirty))
+        Some((prefix, tab_ed.is_dirty()))
     }
 
     pub(crate) fn folder_cache_gen(&self, folder: &Path) -> Option<(u64, bool)> {

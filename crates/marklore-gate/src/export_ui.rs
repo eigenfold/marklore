@@ -985,7 +985,7 @@ mod tests {
             .update(&mut cx, |s, _, cx| {
                 let ed = s.editor().cloned().expect("active editor");
                 ed.update(cx, |e, _| {
-                    e.modes.source_pending = true;
+                    e.modes.mark_source_pending();
                     *e.modes.source_text.borrow_mut() = "## A\n\nPending source edit\n".to_string();
                     assert_eq!(e.doc.save(), "## A\n\nSaved body\n");
                     assert_eq!(e.file_text(), "## A\n\nPending source edit\n");

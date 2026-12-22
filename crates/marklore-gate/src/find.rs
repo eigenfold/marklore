@@ -1601,7 +1601,7 @@ impl Editor {
         if self.find.is_none() {
             let fi = self.find_input.clone();
             self.find = Some(FindState::new(
-                self.doc_rev,
+                self.doc_rev(),
                 self.doc.blocks.len(),
                 cx.weak_entity(),
                 &fi,
@@ -1648,7 +1648,7 @@ impl Editor {
         });
         let fi = self.find_input.clone();
         let mut state = FindState::new(
-            self.doc_rev,
+            self.doc_rev(),
             self.doc.blocks.len(),
             cx.weak_entity(),
             &fi,
@@ -1872,7 +1872,7 @@ impl Editor {
         let Some(mut state) = self.find.take() else { return };
         let (matches, capped) = search_blocks_with(
             &self.doc,
-            self.doc_rev,
+            self.doc_rev(),
             &mut state.index,
             vis_blocks.iter().copied(),
             &compiled,
@@ -2129,7 +2129,7 @@ impl Editor {
         let compiled = crate::find_replace::CompiledQuery::compile(&query, opts);
         let invalid_regex = compiled.is_invalid();
         let (matches, capped) =
-            search_document_with(&self.doc, self.doc_rev, &mut state.index, &compiled, MAX_MATCHES);
+            search_document_with(&self.doc, self.doc_rev(), &mut state.index, &compiled, MAX_MATCHES);
 
         let prev_pos = state.current.and_then(|i| state.matches.get(i)).map(|m| {
             (m.block, m.path().clone(), m.sort_offset())
@@ -2486,9 +2486,9 @@ impl Editor {
         ) {
             return;
         }
-        let mut index = FindIndex::new(self.doc_rev, self.doc.blocks.len());
+        let mut index = FindIndex::new(self.doc_rev(), self.doc.blocks.len());
         let (all_matches, _) =
-            search_document_with(&self.doc, self.doc_rev, &mut index, &compiled, usize::MAX);
+            search_document_with(&self.doc, self.doc_rev(), &mut index, &compiled, usize::MAX);
         let mut grouped: Vec<(TextPath, Vec<Range<usize>>)> = Vec::new();
         let mut pos_map: HashMap<TextPath, usize> = HashMap::new();
         for m in all_matches {
@@ -2683,7 +2683,7 @@ impl Editor {
         if self.find.is_none() {
             let fi = self.find_input.clone();
             self.find = Some(FindState::new(
-                self.doc_rev,
+                self.doc_rev(),
                 self.doc.blocks.len(),
                 cx.weak_entity(),
                 &fi,

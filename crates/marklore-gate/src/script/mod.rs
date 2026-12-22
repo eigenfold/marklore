@@ -709,7 +709,7 @@ pub fn run(root: WindowHandle<Shell>, steps: Vec<String>, cx: &mut App) {
                                         "scroll_top={}:{:.2} dirty={} mode={} editable={} ctx_open={ctx_open} ctx_sel={ctx_sel:?} ctx_bounds={ctx_bounds} ed_focus={} src_focus={src_focus} tasks=[{}]",
                                         top.item_ix,
                                         f32::from(top.offset_in_item),
-                                        ed.dirty,
+                                        ed.is_dirty(),
                                         ed.modes.mode.name(),
                                         ed.editable,
                                         ed.focus.is_focused(window),
@@ -1350,7 +1350,7 @@ fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -> Option
         "reload-file" => handle
             .update(cx, |ed, _window, cx| {
                 ed.reload_from_disk(cx);
-                format!("reloaded rev={}", ed.doc_rev)
+                format!("reloaded rev={}", ed.doc_rev())
             })
             .map_err(|e| e.to_string()),
         "start-open-keep" => handle

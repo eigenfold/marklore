@@ -13,8 +13,7 @@ disk:crates/marklore-gate/src/script/editing.rs 1
 disk:crates/marklore-gate/src/script/media.rs 3
 disk:crates/marklore-gate/src/session.rs 2
 disk:crates/marklore-gate/src/settings.rs 4
-foreign-write:crates/marklore-gate/src/toolbar_commands.rs 2
 impl-files:Editor 37
 impl-files:Shell 13
-pub-fields:Editor 90
+pub-fields:Editor 88
 pub-fields:Shell 46

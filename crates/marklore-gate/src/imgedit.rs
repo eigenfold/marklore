@@ -295,10 +295,10 @@ impl Editor {
         let mut hits_columns = std::mem::take(&mut *self.img_edit.hits.columns.borrow_mut());
         if self.image_editing() {
             let settings_rev = crate::settings::revision();
-            let same_epoch = self.img_edit.shown_doc_rev == self.doc_rev
+            let same_epoch = self.img_edit.shown_doc_rev == self.doc_rev()
                 && self.img_edit.shown_settings_rev == settings_rev;
             // An edit while the note changed (an undo, or another edit) may move or replace the image under a gesture.
-            if self.img_edit.shown_doc_rev != self.doc_rev {
+            if self.img_edit.shown_doc_rev != self.doc_rev() {
                 let mut cancelled = self.img_edit.drag.take().is_some();
                 cancelled |= self.img_edit.moving.take().is_some();
                 if let Some(drag) = self.img_edit.divider_drag.take() {
@@ -310,7 +310,7 @@ impl Editor {
                     self.set_img_drag_fast(false);
                 }
             }
-            self.img_edit.shown_doc_rev = self.doc_rev;
+            self.img_edit.shown_doc_rev = self.doc_rev();
             self.img_edit.shown_settings_rev = settings_rev;
 
             let prev_shown = if same_epoch {
@@ -855,7 +855,7 @@ impl Editor {
             return None;
         }
         if let Some(start) = self.divider_at(pos) {
-            self.img_edit.divider_drag = Some(DividerDrag { start, x: pos.x, doc_rev: self.doc_rev });
+            self.img_edit.divider_drag = Some(DividerDrag { start, x: pos.x, doc_rev: self.doc_rev() });
             self.set_img_drag_fast(true);
             cx.notify();
             return Some(self.focus.clone());
@@ -872,7 +872,7 @@ impl Editor {
                         dir: if k == 1 { 1.0 } else { -1.0 },
                         factor: if alone && centred { 2.0 } else { 1.0 },
                         share: None,
-                        doc_rev: self.doc_rev,
+                        doc_rev: self.doc_rev(),
                     });
                     self.set_img_drag_fast(true);
                     cx.notify();
@@ -888,7 +888,7 @@ impl Editor {
             }
             self.select_image(source.clone(), cx);
             if source.can_move() {
-                self.img_edit.moving = Some(MoveImage { source, start: pos, active: false, marker: None, doc_rev: self.doc_rev });
+                self.img_edit.moving = Some(MoveImage { source, start: pos, active: false, marker: None, doc_rev: self.doc_rev() });
                 self.set_img_drag_fast(true);
             }
             return Some(self.focus.clone());
@@ -915,9 +915,9 @@ impl Editor {
     }
 
     fn image_gesture_stale(&self) -> bool {
-        self.img_edit.moving.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev)
-            || self.img_edit.divider_drag.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev)
-            || self.img_edit.drag.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev)
+        self.img_edit.moving.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev())
+            || self.img_edit.divider_drag.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev())
+            || self.img_edit.drag.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev())
     }
 
     fn image_mouse_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
@@ -1289,7 +1289,7 @@ impl Editor {
             bar_slot: self.img_edit.bar_slot.clone(),
             box_inputs,
             focus_rev,
-            doc_rev: self.doc_rev,
+            doc_rev: self.doc_rev(),
             selected,
             drag_preview,
             active_divider,
@@ -2215,7 +2215,7 @@ mod tests {
                     dir: 1.0,
                     factor: 1.0,
                     share: Some(50.0),
-                    doc_rev: ed.doc_rev,
+                    doc_rev: ed.doc_rev(),
                 });
                 ed.undo(&crate::editor::Undo, window, cx);
                 assert!(ed.img_edit.drag.is_none());
@@ -2242,7 +2242,7 @@ mod tests {
                     start: point(px(10.0), px(10.0)),
                     active: true,
                     marker: None,
-                    doc_rev: ed.doc_rev,
+                    doc_rev: ed.doc_rev(),
                 });
                 ed.redo(&crate::editor::Redo, window, cx);
                 assert!(ed.img_edit.moving.is_none());
@@ -2267,7 +2267,7 @@ mod tests {
                     room: px(600.0),
                     shares: [30.0, 68.0],
                 };
-                ed.img_edit.divider_drag = Some(DividerDrag { start, x: px(0.0), doc_rev: ed.doc_rev });
+                ed.img_edit.divider_drag = Some(DividerDrag { start, x: px(0.0), doc_rev: ed.doc_rev() });
                 ed.img_edit.hits.preview.replace(Some((divider, [70.0, 28.0])));
                 ed.undo(&crate::editor::Undo, window, cx);
                 assert!(ed.img_edit.divider_drag.is_none());
@@ -2301,14 +2301,14 @@ mod tests {
                     dir: 1.0,
                     factor: 1.0,
                     share: Some(50.0),
-                    doc_rev: ed.doc_rev,
+                    doc_rev: ed.doc_rev(),
                 });
                 ed.img_edit.moving = Some(MoveImage {
                     source: first.clone(),
                     start: point(px(10.0), px(10.0)),
                     active: true,
                     marker: None,
-                    doc_rev: ed.doc_rev,
+                    doc_rev: ed.doc_rev(),
                 });
                 ed.bump_rev();
                 ed.snapshot_images();
@@ -2357,14 +2357,14 @@ mod tests {
                     dir: 1.0,
                     factor: 1.0,
                     share: None,
-                    doc_rev: ed.doc_rev,
+                    doc_rev: ed.doc_rev(),
                 });
                 ed.image_mouse_move(point(px(300.0), px(40.0)), cx);
                 assert_eq!(ed.img_edit.drag.as_ref().and_then(|d| d.share), Some(50.0));
 
-                let rev_before = ed.doc_rev;
+                let rev_before = ed.doc_rev();
                 assert!(ed.delete_selection_and_land(cx));
-                assert_ne!(ed.doc_rev, rev_before);
+                assert_ne!(ed.doc_rev(), rev_before);
                 let after_delete = ed.file_text();
                 assert!(after_delete.contains("![B](b.png)"));
                 assert!(!after_delete.contains("a.png"));
@@ -2390,7 +2390,7 @@ mod tests {
                     room: px(600.0),
                     shares: [32.0, 32.0],
                 };
-                ed.img_edit.divider_drag = Some(DividerDrag { start, x: px(0.0), doc_rev: ed.doc_rev });
+                ed.img_edit.divider_drag = Some(DividerDrag { start, x: px(0.0), doc_rev: ed.doc_rev() });
                 ed.image_mouse_move(point(px(60.0), px(40.0)), cx);
                 assert!(ed.img_edit.hits.preview.borrow().is_some());
 
@@ -2468,7 +2468,7 @@ mod tests {
                         start: point(left + px(50.0), top + px(40.0)),
                         active: true,
                         marker: None,
-                        doc_rev: ed.doc_rev,
+                        doc_rev: ed.doc_rev(),
                     });
                     assert!(would_move(ed));
 
@@ -2540,12 +2540,12 @@ mod tests {
             let (rev, steps, caret, anchor) = editor.update(cx, |ed, cx| {
                 ed.set_mode(crate::modes::Mode::Edit, window, cx);
                 ed.select_image(at.clone(), cx);
-                (ed.doc_rev, (ed.undo.past.len(), ed.undo.future.len()), ed.caret.clone(), ed.anchor.clone())
+                (ed.doc_rev(), (ed.undo.past.len(), ed.undo.future.len()), ed.caret.clone(), ed.anchor.clone())
             });
             let click = image_bar_click(editor.clone(), at.clone(), Editor::remove_image);
             click(&gpui::ClickEvent::default(), window, cx);
             editor.update(cx, |ed, _| {
-                assert_eq!((ed.file_text().as_str(), ed.doc_rev, ed.dirty), (src, rev, false));
+                assert_eq!((ed.file_text().as_str(), ed.doc_rev(), ed.is_dirty()), (src, rev, false));
                 assert_eq!((ed.undo.past.len(), ed.undo.future.len()), steps, "no undo step");
                 assert_eq!(ed.img_edit.selected, Some(at));
                 assert!(ed.caret == caret && ed.anchor == anchor, "the image stays selected");
@@ -2569,7 +2569,7 @@ mod tests {
                 let (rev, steps, caret, anchor) = editor.update(cx, |ed, cx| {
                     ed.set_mode(crate::modes::Mode::Edit, window, cx);
                     ed.select_image(at.clone(), cx);
-                    (ed.doc_rev, (ed.undo.past.len(), ed.undo.future.len()), ed.caret.clone(), ed.anchor.clone())
+                    (ed.doc_rev(), (ed.undo.past.len(), ed.undo.future.len()), ed.caret.clone(), ed.anchor.clone())
                 });
                 for op in [0, 1, 2] {
                     crate::editor_clipboard::write_test_clipboard_item(gpui::ClipboardItem::new_string("KEEP".into()));
@@ -2579,7 +2579,7 @@ mod tests {
                             1 => ed.delete_forward(cx),
                             _ => ed.cut(&crate::editor::Cut, window, cx),
                         }
-                        assert_eq!((ed.file_text().as_str(), ed.doc_rev, ed.dirty), (src, rev, false), "op={op}");
+                        assert_eq!((ed.file_text().as_str(), ed.doc_rev(), ed.is_dirty()), (src, rev, false), "op={op}");
                         assert_eq!((ed.undo.past.len(), ed.undo.future.len()), steps, "no undo step op={op}");
                         assert_eq!(ed.img_edit.selected, Some(at.clone()), "stays selected op={op}");
                         assert!(ed.img_insert.toast.take().is_some(), "says why op={op}");
@@ -2665,9 +2665,9 @@ mod tests {
             editor.update(cx, |ed, cx| {
                 ed.set_mode(crate::modes::Mode::Edit, window, cx);
                 ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
-                let rev = ed.doc_rev;
+                let rev = ed.doc_rev();
                 ed.on_image_box_blur(cx);
-                assert_eq!((ed.file_text().as_str(), ed.doc_rev), (src, rev), "nothing was changed");
+                assert_eq!((ed.file_text().as_str(), ed.doc_rev()), (src, rev), "nothing was changed");
                 type_alt(ed, "New", cx);
                 ed.on_image_box_blur(cx);
                 assert_eq!(ed.file_text(), src.replace("A&#10;B", "New"), "the title stays as written");
@@ -2741,9 +2741,9 @@ mod tests {
                 assert!(ed.open_math_inline(TextPath::top(1), 0, None, cx));
                 let input = ed.math_pop.as_ref().unwrap().input.clone();
                 input.update(cx, |input, _| input.buf.text = "y".into());
-                let rev = ed.doc_rev;
+                let rev = ed.doc_rev();
                 ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
-                assert_ne!(ed.doc_rev, rev, "the formula was written");
+                assert_ne!(ed.doc_rev(), rev, "the formula was written");
                 type_alt(ed, "Typed", cx);
                 ed.on_image_box_blur(cx);
                 assert_eq!(ed.file_text(), "![Typed](a.png)\n\n$y$\n");
@@ -2955,7 +2955,7 @@ mod tests {
                         assert_eq!(ed.file_text(), typed);
                         assert_eq!(ed.img_edit.selected.as_ref(), Some(&place));
                         assert_eq!(ed.img_edit.box_inputs.as_ref().unwrap().alt.read(cx).text, "B");
-                        assert!(ed.img_edit.moving.as_ref().is_none_or(|m| m.doc_rev == ed.doc_rev));
+                        assert!(ed.img_edit.moving.as_ref().is_none_or(|m| m.doc_rev == ed.doc_rev()));
 
                         type_alt(ed, "Next", cx);
                         ed.on_image_box_blur(cx);
