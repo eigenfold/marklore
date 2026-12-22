@@ -893,16 +893,6 @@ impl Shell {
         self.capture_session_inner(cx, MAX_SESSION_BYTES).0
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn capture_session_with_cap(
-        &self,
-        cx: &App,
-        max_bytes: usize,
-    ) -> (Option<Session>, HashSet<EntityId>) {
-        let (session, over_cap, _) = self.capture_session_inner(cx, max_bytes);
-        (session, over_cap)
-    }
-
     fn capture_session_inner(
         &self,
         cx: &App,

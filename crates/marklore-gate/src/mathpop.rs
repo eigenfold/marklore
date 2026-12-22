@@ -135,7 +135,6 @@ pub struct MathPop {
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) place: Rc<PopPlace>,
     pub(crate) view: Entity<MathPopView>,
-    pub font: Font,
     pub want_focus: bool,
     pub saw_focus: bool,
 }
@@ -334,7 +333,7 @@ impl Editor {
             window_anchor: window_anchor.clone(),
             bounds: bounds.clone(),
             place: place.clone(),
-            font: ui_font.clone(),
+            font: ui_font,
             display,
             fresh,
             can_upgrade,
@@ -364,7 +363,6 @@ impl Editor {
             bounds,
             view,
             place,
-            font: ui_font,
             want_focus: true,
             saw_focus: false,
         });
@@ -1641,13 +1639,11 @@ mod tests {
     fn math_input_ime_navigation_commits_and_escape_cancels() {
         let mut buf = Buffer::new("x+1".into());
         buf.move_to(3, false);
-        let mut marked: Option<Range<usize>> = None;
-        let mut compose: Option<(usize, String, (usize, usize))> = None;
 
         // Simulate composition of "nihao" at end of "x+1".
-        compose = Some((3, String::new(), (3, 3)));
+        let mut compose = Some((3, String::new(), (3, 3)));
         buf.replace_raw(3..3, "nihao");
-        marked = Some(3..8);
+        let mut marked = Some(3..8);
 
         assert!(TemplateInput::ime_sideways(&mut buf, &mut marked, &mut compose, false, false));
         assert_eq!(marked, None);

@@ -2214,7 +2214,7 @@ fn title_cell(
         .sum::<f32>()
         * ctx.nav_size;
     let min_box_w = tree.dock.shown
-        - tree.hierarchy.row_indent_px(ix, 0.0, css::STEP, None)
+        - tree.hierarchy.row_indent_px(ix, 0.0, css::STEP + css::GUIDE, None)
         - css::ROW_LEFT
         - css::ARROW_COL
         - css::ARROW_GAP

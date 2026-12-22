@@ -373,7 +373,6 @@ pub fn build_group_menu_entries(group: &TabGroup) -> Vec<TabMenuEntry> {
 }
 
 pub struct TabMenuState {
-    pub pos: Point<Pixels>,
     pub target: TabMenuTarget,
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub target_name: String,
@@ -1460,7 +1459,6 @@ impl Shell {
             cx,
         );
         let menu = TabMenuState {
-            pos,
             target,
             target_name,
             items,

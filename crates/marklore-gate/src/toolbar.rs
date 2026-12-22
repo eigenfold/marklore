@@ -20,7 +20,7 @@ use crate::ctxmenu::{ListEdge, ListStep, MenuRow, menu_panel, step_list_cursor};
 use crate::floating::{FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{
-    editing_toolbar as geom, elevation, layout, radius, space, typography, ui_font,
+    editing_toolbar as geom, elevation, radius, space, typography, ui_font,
 };
 use crate::tooltip::Tooltip;
 
@@ -1423,6 +1423,8 @@ pub(crate) fn try_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "shot")]
+    use crate::shell_style::layout;
 
     #[test]
     fn toolbar_indices_and_style_menu_step_wrap_cleanly() {

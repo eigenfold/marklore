@@ -156,7 +156,7 @@ All chrome reads from one Rust token module (`theme.rs`); raw hex literals outsi
 | Switch / Checkbox | `line` track / `paper` box (`1 px` `line`) | `muted` edge | — | `1 px` `accent` ring, `2 px` out | `0.45` opacity | `accent` fill, `paper` thumb / SVG `check` |
 | Tab | `tab-inactive`, `muted` | `tab-inactive-hover`, `ink` | Immediate `tab-active` | `2 px` `accent` line along the bottom, inside | — | `tab-active`, `1 px` `line`, `ink` `600` |
 
-- **One focus function**: every indicator comes from `shell_style::focus::ring(radius, kind)` (`Button`, `Input`, `Row`, `Line`), an absolute overlay that never moves layout; a ring outside a control is concentric with it (`radius + 2 px`). Elements whose focus GPUI tracks and that render without a window use `focus_visible` to turn their own `1 px` edge `accent`.
+- **One focus function**: every indicator comes from `shell_style::focus::ring(radius, kind)` (`Button`, `Row`, `Line`), an absolute overlay that never moves layout; a ring outside a control is concentric with it (`radius + 2 px`). Elements whose focus GPUI tracks and that render without a window use `focus_visible` to turn their own `1 px` edge `accent`.
 - **Keyboard only**: button, row and line indicators show only after keyboard input (`focus::visible`, CSS `:focus-visible`); a mouse click never draws them. A text input shows its `accent` border whenever it holds the caret.
 - **Large surfaces** (link preview card) show keyboard focus as the `2 px` line under their title bar, not a frame around the card.
 - **`border_2` is spelled only in `shell_style.rs`** (`focus::ring`, and `frame_2` for a picked swatch or a drop target); the design lint fails on any other use, except the dashed image drop zone.

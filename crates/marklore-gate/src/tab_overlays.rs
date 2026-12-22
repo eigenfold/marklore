@@ -505,7 +505,7 @@ impl Render for TabPreviewView {
             ) = match pdoc {
                 PreviewDoc::Loaded { ed, ed_weak } => (
                     &ed.doc,
-                    Arc::clone(&ed.footnotes),
+                    crate::linkpreview::footnotes_now(ed),
                     ed.list.logical_scroll_top().item_ix,
                     ed.style.clone(),
                     ed_weak,

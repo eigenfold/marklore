@@ -72,11 +72,7 @@ pub struct Shell {
     pub(crate) tree_dialog: Option<TreeDialog>,
     pub(crate) tree_dialog_focus: DialogFocus,
     pub(crate) tree_input: Entity<FindInput>,
-    pub(crate) tree_op_queue: std::collections::VecDeque<crate::treedialogs::TreeOpJob>,
-    pub(crate) tree_op_active: Option<gpui::Task<()>>,
-    pub(crate) active_save_close: bool,
-    pub(crate) last_move: Option<marklore_core::treeops::UndoBatch>,
-    pub(crate) last_move_id: u64,
+    pub(crate) tree_queue: crate::treedialogs::TreeWriteQueue,
     pub(crate) toast: Option<ShellToast>,
     pub(crate) toast_gen: u64,
     /// The folder watcher, conflicts with the disk and the session (`extsync.rs`, `session.rs`).
@@ -187,14 +183,9 @@ impl Shell {
             tree_dialog: None,
             tree_dialog_focus: DialogFocus::new(cx),
             tree_input,
-            tree_op_queue: std::collections::VecDeque::new(),
-            tree_op_active: None,
-            active_save_close: false,
-            last_move: marklore_core::treeops::UndoBatch::load_with_backups(
-                &crate::last_move_path(),
-                &crate::backups_dir(),
+            tree_queue: crate::treedialogs::TreeWriteQueue::new(
+                marklore_core::treeops::UndoBatch::load_with_backups(&crate::last_move_path(), &crate::backups_dir()),
             ),
-            last_move_id: 0,
             toast: None,
             toast_gen: 0,
             disk: Default::default(),
@@ -1015,8 +1006,7 @@ impl Shell {
     }
 
     pub(crate) fn has_pending_save_close(&self) -> bool {
-        self.active_save_close
-            || self.tree_op_queue.iter().any(crate::treedialogs::TreeOpJob::is_save_close)
+        self.tree_queue.is_save_close()
     }
 
     pub(crate) fn note_focus_handles(&self, cx: &App) -> Vec<FocusHandle> {

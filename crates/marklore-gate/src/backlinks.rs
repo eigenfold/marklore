@@ -23,7 +23,7 @@ use marklore_core::backlinks::{
     AnchorInfo, AnchorKind, BacklinkEntry, CandidateReason, LinkPickerNote, LinkStatus, MAX_BYTES,
     RepairAction, RepairOptions, SessionRenames, append_repair_candidates, block_anchor_ids,
     find_same_name_non_markdown, is_admitted_note_path, is_index_name, is_markdown_path,
-    is_within, link_picker_rel, note_stem, path_key, repair_apply_text, repair_create_note, repair_options, repair_options_with_renames,
+    is_within, link_picker_rel, note_stem, path_key, repair_apply_text, repair_create_note, repair_options,
     repair_options_with_renames_opts, scan_library_bfs_excluding, tidy_snippet,
 };
 use marklore_core::edit::{Flat, TextPath};
@@ -140,6 +140,7 @@ pub(crate) fn store_link_targets(store: &Store, from: &Path) -> Vec<LinkPickerNo
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn store_repair_options_with_renames(
     store: &Store,
     roots: &[PathBuf],
@@ -148,7 +149,7 @@ pub(crate) fn store_repair_options_with_renames(
     note: &Path,
     href: &str,
 ) -> Option<RepairOptions> {
-    repair_options_with_renames(
+    marklore_core::backlinks::repair_options_with_renames(
         store.notes.values().map(|n| Path::new(&n.path)),
         roots,
         excluded,
@@ -434,6 +435,7 @@ impl IndexCore {
         }
     }
 
+    #[cfg(test)]
     fn has_indexed_descendant(&self, dir: &Path) -> bool {
         let base = path_key(dir);
         let prefix = if base.ends_with('/') { base } else { format!("{base}/") };
@@ -899,10 +901,6 @@ impl LibraryIndex {
         }
     }
 
-    pub fn has_indexed_descendant(&self, dir: &Path) -> bool {
-        self.core.has_indexed_descendant(dir)
-    }
-
     pub fn on_entry_removed(&mut self, target: &Path, cx: &mut Context<Self>) {
         let removed = self.core.remove_subtree(target);
         if removed.is_empty() {
@@ -930,18 +928,6 @@ impl LibraryIndex {
 
     pub fn record_renames(&mut self, moves: &[(PathBuf, PathBuf)]) {
         self.renames.record(moves);
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn repair_options(&self, note: &Path, href: &str) -> Option<RepairOptions> {
-        store_repair_options_with_renames(
-            &store_read(&self.core.store),
-            &self.roots,
-            &self.excluded,
-            Some(&self.renames),
-            note,
-            href,
-        )
     }
 
     pub(crate) fn repair_options_for_dialog(

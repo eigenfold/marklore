@@ -55,7 +55,7 @@ use self::prep::{
     read_file_stamp, try_cached_disk_preview,
 };
 pub(crate) use self::list_peek::{ListPeek, list_peek_hover_blocked, resting_pointer, wait_to_peek};
-pub(crate) use self::prep::{LivePreviewDoc, PeekHitHighlight, preview_path_label};
+pub(crate) use self::prep::{LivePreviewDoc, PeekHitHighlight, footnotes_now, preview_path_label};
 #[cfg(feature = "shot")]
 pub(crate) use self::prep::PreviewTiming;
 #[allow(unused_imports)]

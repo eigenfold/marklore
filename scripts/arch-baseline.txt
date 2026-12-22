@@ -16,4 +16,4 @@ disk:crates/marklore-gate/src/settings.rs 4
 impl-files:Editor 37
 impl-files:Shell 13
 pub-fields:Editor 87
-pub-fields:Shell 46
+pub-fields:Shell 42

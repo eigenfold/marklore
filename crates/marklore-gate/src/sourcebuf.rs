@@ -135,11 +135,6 @@ impl Buffer {
         !self.undo.is_empty()
     }
 
-    #[cfg(test)]
-    pub fn can_redo(&self) -> bool {
-        !self.redo.is_empty()
-    }
-
     /// The place before `at`: a character back, `\r\n` as one.
     pub fn prev(&self, at: usize) -> usize {
         let at = clamp_char_boundary(&self.text, at);

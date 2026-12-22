@@ -123,7 +123,6 @@ async fn demand_pump(
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 struct SubmenuSnap {
-    selected: Option<usize>,
     open_sub: Option<usize>,
     sub_sel: Option<usize>,
     main_bounds: Option<Bounds<Pixels>>,
@@ -144,10 +143,9 @@ fn snapshot(root: WindowHandle<Shell>, any: AnyWindowHandle, cx: &mut App) -> Re
             let e = ed.read(cx);
             let m = e.ctx_menu.as_ref().ok_or_else(|| "ctx_menu closed".to_string())?;
             let v = m.view.read(cx);
-            let (selected, open_sub, sub_sel) = v.state();
+            let (_, open_sub, sub_sel) = v.state();
             let row_bounds = open_sub.and_then(|ix| v.row_bound(ix));
             Ok(SubmenuSnap {
-                selected,
                 open_sub,
                 sub_sel,
                 main_bounds: m.bounds.get(),

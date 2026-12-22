@@ -1253,7 +1253,7 @@ mod tests {
             let to = root.join("New").join("b.md");
             let ed = s.make_editor(from.clone(), "body".into(), Some(root.clone()), cx);
             s.insert_tab(from.clone(), ed.clone(), false, cx);
-            s.tree_op_queue.push_back(TreeOpJob::ImportAssets {
+            s.tree_queue.push_back(TreeOpJob::ImportAssets {
                 editor: ed.downgrade(),
                 note: from.clone(),
                 start: Box::new(|_, _, _| unreachable!("only its note is looked at")),
@@ -1270,7 +1270,7 @@ mod tests {
             ];
             s.on_disk_batch(crate::watch::Batch { renames, ..Default::default() }, window, cx);
             assert_eq!(ed.read(cx).file, to);
-            let Some(TreeOpJob::ImportAssets { note, .. }) = s.tree_op_queue.pop_front() else {
+            let Some(TreeOpJob::ImportAssets { note, .. }) = s.tree_queue.pop_front() else {
                 panic!("the insert still waits");
             };
             assert_eq!(image_job_target(&note, &ed.read(cx).file, true), ImageTarget::Note(to.clone()));

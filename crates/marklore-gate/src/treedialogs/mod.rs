@@ -32,10 +32,7 @@ use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, ROW_H, SEP_H, step_list_cu
 use crate::find::SearchEvent;
 use crate::shell::Shell;
 
-pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveReport, ShellApply, TreeOpJob, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, remap_queued_paths, sync_ai_moves};
-// Live once shell.rs moves its 5 queue fields into `TreeWriteQueue`.
-#[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use queue::TreeWriteQueue;
+pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveReport, ShellApply, TreeOpJob, TreeWriteQueue, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, remap_queued_paths, sync_ai_moves};
 
 pub(crate) fn should_stamp_save_as_target(target: &Path) -> bool {
     !crate::diffview::is_diff(target)
@@ -1148,7 +1145,7 @@ impl Shell {
             tree.selected_row = Some(target.path.clone());
         }
         let excluded = crate::settings::current().search_exclude;
-        let items = build_tree_menu_entries(&target, self.last_move.as_ref(), &excluded);
+        let items = build_tree_menu_entries(&target, self.tree_queue.last_move(), &excluded);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
@@ -1187,7 +1184,7 @@ impl Shell {
                     .await;
                 let _ = this.update(cx, |shell, cx| {
                     let excluded = crate::settings::current().search_exclude;
-                    let last_move = shell.last_move.as_ref();
+                    let last_move = shell.tree_queue.last_move();
                     let Some(menu) = &mut shell.tree_menu else {
                         return;
                     };
@@ -1614,15 +1611,15 @@ impl Shell {
     }
 
     pub(crate) fn tree_ops_busy(&self) -> bool {
-        self.tree_op_active.is_some() || !self.tree_op_queue.is_empty()
+        self.tree_queue.is_busy()
     }
 
     pub(crate) fn last_move_token(&self) -> Option<u64> {
-        self.last_move.is_some().then_some(self.last_move_id)
+        self.tree_queue.last_move_token()
     }
 
     pub(crate) fn set_save_close_active(&mut self, closing: bool) {
-        queue::with_tree_queue(self, |q| q.set_active_save_close(closing));
+        self.tree_queue.set_active_save_close(closing);
     }
 
     pub(crate) fn record_marklore_save(
@@ -1631,19 +1628,17 @@ impl Shell {
         saved_text: &str,
         id: Option<treeops::FileIdentity>,
     ) {
-        queue::with_tree_queue(self, |q| {
-            if let Some(batch) = q.last_move_mut()
-                && let Err(e) = batch.record_saved_draft_and_save(
-                    path,
-                    saved_text.as_bytes(),
-                    id,
-                    &crate::backups_dir(),
-                    &crate::last_move_path(),
-                )
-            {
-                crate::log(&format!("last move not updated: {e}"));
-            }
-        });
+        if let Some(batch) = self.tree_queue.last_move_mut()
+            && let Err(e) = batch.record_saved_draft_and_save(
+                path,
+                saved_text.as_bytes(),
+                id,
+                &crate::backups_dir(),
+                &crate::last_move_path(),
+            )
+        {
+            crate::log(&format!("last move not updated: {e}"));
+        }
     }
 
     pub(crate) fn enqueue_save_editor(
@@ -2715,9 +2710,10 @@ impl Shell {
         let recorded_move = undo.is_some() && !nothing_changed;
         let deferred_undo = undo.and_then(|undo| {
             if nothing_changed {
-                return Some(queue::with_tree_queue(self, |q| (q.last_move().cloned(), q.last_move_id(), Vec::new())));
+                let q = &self.tree_queue;
+                return Some((q.last_move().cloned(), q.last_move_id(), Vec::new()));
             }
-            let move_id = queue::with_tree_queue(self, |q| q.record_move(undo.clone()));
+            let move_id = self.tree_queue.record_move(undo.clone());
             (!pending_updates.is_empty()).then_some((Some(undo), move_id, pending_updates))
         });
         AppliedOutcome {

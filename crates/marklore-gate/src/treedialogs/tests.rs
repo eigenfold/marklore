@@ -1064,10 +1064,10 @@ mod suite {
             let ed = reload_test_editor(path.clone(), before, cx);
             s.insert_tab(path.clone(), ed.clone(), false, cx);
             apply_backlink_rewrite(s, ed.entity_id(), &path, batch.clone(), std::fs::read_to_string(&path).ok(), None, "success".into(), cx);
-            assert_eq!(with_tree_queue(s, |q| q.last_move().cloned()), Some(batch));
+            assert_eq!(s.tree_queue.last_move(), Some(&batch));
             let warning = t("链接已修复，但无法重新读取文件，编辑器未更新");
             let toast = s.toast.as_ref().unwrap();
-            assert_eq!(toast.move_id, Some(s.last_move_id));
+            assert_eq!(toast.move_id, Some(s.tree_queue.last_move_id()));
             assert_eq!(toast.message, warning);
             assert_eq!(ed.read(cx).status, warning);
             assert_eq!(ed.read(cx).file_text(), before);
@@ -1146,7 +1146,7 @@ mod suite {
         let mut cx = gpui::TestAppContext::single();
         let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
         shell.update(&mut cx, |s, window, cx| {
-            let previous = with_tree_queue(s, |q| q.record_move(moved.undo.unwrap()));
+            let previous = s.tree_queue.record_move(moved.undo.unwrap());
             let not_renamed = Shell::with_failed(tf!("未改名为“{to_display}”", to_display => "New"), &outcome.failed);
             for (affected_len, update_links) in [(plan.affected.len(), true), (1, false)] {
                 let _ = apply_rename_committed(s, &plan, outcome.clone(), OutcomeReloads::new(), None,
@@ -1214,7 +1214,7 @@ mod suite {
             let ed = reload_test_editor(other.clone(), draft, cx);
             s.insert_tab(other, ed.clone(), false, cx);
             ed.update(cx, |e, _| e.marked = Some(0..1));
-            let previous = with_tree_queue(s, |q| q.record_move(earlier.clone()));
+            let previous = s.tree_queue.record_move(earlier.clone());
             for kind in [
                 RenameSuccessKind::SavedHeading { editor_id: saved.entity_id() },
                 RenameSuccessKind::TreeOrIndex { affected_len: 1, update_links: true },
@@ -1232,7 +1232,7 @@ mod suite {
                 // Nothing changed: the move before it is still the one to undo.
                 assert!(s.toast.as_ref().unwrap().move_id.is_none());
                 assert_eq!(s.last_move_token(), Some(previous));
-                assert_eq!(s.last_move.as_ref(), Some(&earlier));
+                assert_eq!(s.tree_queue.last_move(), Some(&earlier));
                 let (undo, id, updates) = deferred.unwrap();
                 assert_eq!(id, previous);
                 let (kept, warning) = save_last_move(undo, updates, &backups, &last_move);
@@ -1303,7 +1303,7 @@ mod suite {
                     assert!(warning.is_none());
                     kept
                 }
-                None => s.last_move.clone(),
+                None => s.tree_queue.last_move().cloned(),
             };
             let mut batch = batch.unwrap();
             assert_eq!(treeops::UndoBatch::load(&last_move).as_ref(), Some(&batch));
@@ -1349,7 +1349,7 @@ mod suite {
             // The operation only skipped drafts: its notice has no undo, the earlier move stays.
             let mut earlier = ahead.clone();
             earlier.links = true;
-            let id = with_tree_queue(s, |q| q.record_move(earlier.clone()));
+            let id = s.tree_queue.record_move(earlier.clone());
             s.show_toast("kept your input", false, cx);
             let (backups, last_move) = (dir.join("backups"), last_move.clone());
             cx.spawn_in(window, async move |this, cx| {
@@ -1363,7 +1363,7 @@ mod suite {
             let message = &s.toast.as_ref().unwrap().message;
             assert!(message.starts_with("kept your input"), "{message}");
             assert!(message.len() > "kept your input".len(), "the failed save is not told");
-            assert!(s.last_move.as_ref().unwrap().links, "the earlier move can still be undone");
+            assert!(s.tree_queue.last_move().unwrap().links, "the earlier move can still be undone");
         }).unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1490,7 +1490,7 @@ mod suite {
                     tf!("已改名，{total} 篇笔记中的链接已更新", total => links)
                 };
                 assert_eq!(s.toast.as_ref().unwrap().message, Shell::with_conflicts(expected, usize::from(body != live_body)));
-                assert_eq!(s.toast.as_ref().unwrap().move_id, Some(s.last_move_id));
+                assert_eq!(s.toast.as_ref().unwrap().move_id, Some(s.tree_queue.last_move_id()));
             }).unwrap();
             drop(cx);
         }

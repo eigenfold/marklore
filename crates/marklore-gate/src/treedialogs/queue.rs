@@ -9,6 +9,8 @@ use crate::shell::Shell;
 
 use super::*;
 
+/// The window's tree writes: the one running, those waiting for their turn,
+/// and the last move that can be undone.
 pub(crate) struct TreeWriteQueue {
     queue: std::collections::VecDeque<TreeOpJob>,
     active: Option<gpui::Task<()>>,
@@ -18,8 +20,6 @@ pub(crate) struct TreeWriteQueue {
 }
 
 impl TreeWriteQueue {
-    // Live once shell.rs replaces its 5 queue fields with `tree_queue: TreeWriteQueue`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(last_move: Option<treeops::UndoBatch>) -> Self {
         Self {
             queue: std::collections::VecDeque::new(),
@@ -30,7 +30,6 @@ impl TreeWriteQueue {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_busy(&self) -> bool {
         self.active.is_some() || !self.queue.is_empty()
     }
@@ -39,7 +38,6 @@ impl TreeWriteQueue {
         self.active.is_some()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_save_close(&self) -> bool {
         self.active_save_close || self.queue.iter().any(TreeOpJob::is_save_close)
     }
@@ -48,7 +46,6 @@ impl TreeWriteQueue {
         self.active_save_close = closing;
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn last_move(&self) -> Option<&treeops::UndoBatch> {
         self.last_move.as_ref()
     }
@@ -142,12 +139,7 @@ impl TreeWriteQueue {
     pub(crate) fn unqueued_recovery_folders(&self, folders: Vec<PathBuf>) -> Vec<PathBuf> {
         TreeOpJob::collect_unqueued_recovery_folders(&self.queue, folders)
     }
-}
 
-/// Temporary adapter while `shell.rs` still holds the 5 raw queue fields
-/// (frozen for a parallel branch). Once `shell.rs` replaces them with
-/// `pub(crate) tree_queue: TreeWriteQueue`, this collapses to `&mut shell.tree_queue`.
-impl TreeWriteQueue {
     /// A confirmed move was applied: queued image inserts now copy for the
     /// note where it moved (their tab follows the same move), and queued
     /// index page writes find their paths where it left them.
@@ -183,7 +175,7 @@ pub(crate) fn remap_queued_paths(
     twins: &treeops::CaseTwins,
     cx: &mut Context<Shell>,
 ) {
-    with_tree_queue(shell, |q| q.remap_queued_paths(moves, twins));
+    shell.tree_queue.remap_queued_paths(moves, twins);
     for ed in shell.tabs.iter().filter_map(|t| t.editor()) {
         ed.update(cx, |ed, _| ed.remap_image_jobs(moves));
     }
@@ -261,23 +253,6 @@ impl MovedSince {
             Some(roots) => crate::aimarks::root_for_dest(roots, p),
         }
     }
-}
-
-pub(super) fn with_tree_queue<R>(shell: &mut Shell, f: impl FnOnce(&mut TreeWriteQueue) -> R) -> R {
-    let mut q = TreeWriteQueue {
-        queue: std::mem::take(&mut shell.tree_op_queue),
-        active: shell.tree_op_active.take(),
-        active_save_close: shell.active_save_close,
-        last_move: shell.last_move.take(),
-        last_move_id: shell.last_move_id,
-    };
-    let out = f(&mut q);
-    shell.tree_op_queue = q.queue;
-    shell.tree_op_active = q.active;
-    shell.active_save_close = q.active_save_close;
-    shell.last_move = q.last_move;
-    shell.last_move_id = q.last_move_id;
-    out
 }
 
 /// Whether a confirmed tree rewrite changed the file an open note saved
@@ -409,7 +384,7 @@ pub(super) fn apply_backlink_rewrite(
     message: String,
     cx: &mut Context<Shell>,
 ) {
-    with_tree_queue(shell, |q| q.record_move(batch));
+    shell.tree_queue.record_move(batch);
     let message = if disk_text.is_some() {
         message
     } else {
@@ -566,7 +541,7 @@ fn with_ai_err(mut msg: String, ai_err: Option<&str>) -> String {
 }
 
 fn show_batch_error(shell: &mut Shell, error: treeops::BatchError, cx: &mut Context<Shell>) {
-    let (message, can_undo) = with_tree_queue(shell, |q| q.apply_batch_error(error));
+    let (message, can_undo) = shell.tree_queue.apply_batch_error(error);
     shell.show_toast(message, can_undo, cx);
 }
 
@@ -648,7 +623,7 @@ pub(super) async fn finish_deferred_undo(
             .await;
         let _ = this.update_in(cx, |shell, window, cx| {
             if let Some(kept) = kept {
-                with_tree_queue(shell, |q| q.update_last_move_if_matching(move_id, kept));
+                shell.tree_queue.update_last_move_if_matching(move_id, kept);
             }
             if let Some(warning) = warning {
                 // Beside what the notice says: conflicts and failed files are told nowhere else.
@@ -996,14 +971,14 @@ impl TreeOpJob {
         folders: Vec<PathBuf>,
         cx: &mut Context<Shell>,
     ) {
-        let pending = with_tree_queue(this_shell, |q| q.unqueued_recovery_folders(folders));
+        let pending = this_shell.tree_queue.unqueued_recovery_folders(folders);
         if pending.is_empty() {
             return;
         }
         enqueue_tree_op_deferred(
             cx.entity().downgrade(),
             move |s| {
-                let pending = with_tree_queue(s, |q| q.unqueued_recovery_folders(pending));
+                let pending = s.tree_queue.unqueued_recovery_folders(pending);
                 (!pending.is_empty()).then_some(TreeOpJob::RecoverCaseTemps { folders: pending })
             },
             cx,
@@ -1114,7 +1089,7 @@ pub(super) fn read_conflict_disk_on_save_error(
 }
 
 fn set_active_task(shell: &mut Shell, task: gpui::Task<()>) {
-    with_tree_queue(shell, |q| q.set_active(task));
+    shell.tree_queue.set_active(task);
 }
 
 /// A sidebar create or trash that rewrote its folder's index on disk: notes
@@ -1126,7 +1101,7 @@ fn forget_rewritten_index(shell: &mut Shell, change: &treeops::ParentIndexChange
 }
 
 fn clear_active_task(shell: &mut Shell, clear_save_close: bool) {
-    with_tree_queue(shell, |q| q.clear_active(clear_save_close));
+    shell.tree_queue.clear_active(clear_save_close);
 }
 
 pub(super) fn enqueue_tree_op(this_shell: &mut Shell,
@@ -1134,7 +1109,7 @@ pub(super) fn enqueue_tree_op(this_shell: &mut Shell,
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) {
-    with_tree_queue(this_shell, |q| q.push_back(job));
+    this_shell.tree_queue.push_back(job);
     pump_tree_op_queue(this_shell, window, cx);
 }
 
@@ -1157,7 +1132,7 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
     let moved = !outcome.moves.is_empty();
     let applied = this_shell.apply_outcome_with_reloads(outcome, reloads, window, cx);
     let recorded_move = applied.recorded_move;
-    let move_id = with_tree_queue(this_shell, |q| q.last_move_id());
+    let move_id = this_shell.tree_queue.last_move_id();
     let (patched, conflicts) = (applied.patched_count, applied.skipped_conflicts);
     let recovery_msg = crate::indexview::format_case_recovery_toast(&plan.case_recovery);
 
@@ -1244,13 +1219,10 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
 }
 
 pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
-    let Some(job) = with_tree_queue(this_shell, |q| {
-        if q.is_active() {
-            None
-        } else {
-            q.pop_front()
-        }
-    }) else {
+    if this_shell.tree_queue.is_active() {
+        return;
+    }
+    let Some(job) = this_shell.tree_queue.pop_front() else {
         return;
     };
 
@@ -1304,9 +1276,9 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 return;
             };
             let (matching_undo, last_move_id_snap) =
-                with_tree_queue(this_shell, |q| q.matching_draft_undo(&path));
+                this_shell.tree_queue.matching_draft_undo(&path);
             let closing = after.is_closing();
-            with_tree_queue(this_shell, |q| q.set_active_save_close(closing));
+            this_shell.tree_queue.set_active_save_close(closing);
             let task = cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
@@ -1369,9 +1341,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             let draft_unchanged = cur_ix
                                 .is_none_or(|ix| shell.tabs[ix].editor().is_some_and(|e| e.read(cx).file_text() == text));
                             if let Some(updated_batch) = updated_undo {
-                                with_tree_queue(shell, |q| {
-                                    q.update_last_move_if_matching(last_move_id_snap, updated_batch)
-                                });
+                                shell.tree_queue.update_last_move_if_matching(last_move_id_snap, updated_batch);
                             }
                             let heading_change = rename_heading
                                 .then(|| treeops::saved_heading_change(&baseline, &text))
@@ -1384,16 +1354,14 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             if !matches!(after, SaveAfter::SaveAsClose(_))
                                 && let Some((heading, previous)) = heading_change
                             {
-                                with_tree_queue(shell, |q| {
-                                    q.push_front(TreeOpJob::SavedHeadingRename {
-                                        editor_id,
-                                        fallback_path: path,
-                                        expected_source_id: saved_id,
-                                        heading,
-                                        previous,
-                                        anchor,
-                                        after_close: defer_window_close.then_some(crate::shell::AfterClose::Window),
-                                    });
+                                shell.tree_queue.push_front(TreeOpJob::SavedHeadingRename {
+                                    editor_id,
+                                    fallback_path: path,
+                                    expected_source_id: saved_id,
+                                    heading,
+                                    previous,
+                                    anchor,
+                                    after_close: defer_window_close.then_some(crate::shell::AfterClose::Window),
                                 });
                             }
                             match after {
@@ -1461,8 +1429,8 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
         }
         TreeOpJob::SaveAsOther { editor_id, target, folder, root, text, overwrite_id, after } => {
             let (matching_undo, last_move_id_snap) =
-                with_tree_queue(this_shell, |q| q.matching_draft_undo(&target));
-            with_tree_queue(this_shell, |q| q.set_active_save_close(after.is_some()));
+                this_shell.tree_queue.matching_draft_undo(&target);
+            this_shell.tree_queue.set_active_save_close(after.is_some());
             let task = cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
@@ -1485,9 +1453,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     match res {
                         Ok((target, folder, root, text, wrote_disk, saved_id, updated_undo)) => {
                             if let Some(updated_batch) = updated_undo {
-                                with_tree_queue(shell, |q| {
-                                    q.update_last_move_if_matching(last_move_id_snap, updated_batch)
-                                });
+                                shell.tree_queue.update_last_move_if_matching(last_move_id_snap, updated_batch);
                             }
                             if let Some(cur_ix) = shell.index_of(editor_id) && let Some(ed) = shell.tabs[cur_ix].editor().cloned() {
                                 let old_path = shell.tabs[cur_ix].path.clone();
@@ -1732,7 +1698,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 return;
             };
             let roots = this_shell.roots();
-            with_tree_queue(this_shell, |q| q.set_active_save_close(after_close.is_some()));
+            this_shell.tree_queue.set_active_save_close(after_close.is_some());
             let editors = open_editor_paths(this_shell);
             let task = cx.spawn_in(window, async move |this, cx| {
                 let (backups_bg, lmp_bg) = (backups.clone(), last_move_path.clone());
@@ -2198,7 +2164,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             forget_rewritten_index(shell, &patch, cx);
                             // Before the queue moves on: nothing queued writes into a
                             // replacement at the trashed path.
-                            with_tree_queue(shell, |q| q.mark_trashed_in_queue(&target_path, &twins));
+                            shell.tree_queue.mark_trashed_in_queue(&target_path, &twins);
                             shell.recent_trashed(&target_path);
                             shell.close_trashed_tabs(&target_path, window, cx);
                             shell.refresh_ai_marks(window, cx);
@@ -2623,7 +2589,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     cx.notify();
                                 });
                             }
-                            with_tree_queue(shell, |q| q.record_move(batch));
+                            shell.tree_queue.record_move(batch);
                             shell.show_toast(message, true, cx);
                         }
                         Ok(BacklinkRepairOutcome::Unchanged) => {}
@@ -2644,7 +2610,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             set_active_task(this_shell, task);
         }
         TreeOpJob::UndoLastMove { move_id, index_origin } => {
-            let Some(mut batch) = with_tree_queue(this_shell, |q| q.take_last_move(move_id)) else {
+            let Some(mut batch) = this_shell.tree_queue.take_last_move(move_id) else {
                 this_shell.show_toast(t("这次操作已无法撤销"), false, cx);
                 pump_tree_op_queue(this_shell, window, cx);
                 return;
@@ -2676,7 +2642,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     clear_active_task(shell, false);
                     match res {
                         Ok((outcome, reloads, skipped, ai_err)) => {
-                            with_tree_queue(shell, |q| q.bump_move_id());
+                            shell.tree_queue.bump_move_id();
                             let applied =
                                 shell.apply_outcome_with_reloads(outcome, reloads, window, cx);
                             if let Some((ed_id, pending)) = index_origin
@@ -2715,7 +2681,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             shell.show_toast(with_ai_err(applied.report(msg), ai_err.as_deref()), false, cx);
                         }
                         Err((batch, e)) => {
-                            with_tree_queue(shell, |q| q.restore_last_move(batch));
+                            shell.tree_queue.restore_last_move(batch);
                             if let Some((ed_id, pending)) = index_origin
                                 && let Some(ed) =
                                     shell.tabs.iter().find(|t| t.editor_id() == Some(ed_id)).and_then(|t| t.editor())
@@ -2826,13 +2792,11 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         // Pumped below in this same update: the save reads
                         // the editor before anything else can change it, and
                         // reports its own result to the review decision.
-                        with_tree_queue(shell, |q| {
-                            q.push_front(TreeOpJob::SaveNote {
-                                editor_id,
-                                rename_heading: false,
-                                after: SaveAfter::None,
-                                report: Some(report),
-                            });
+                        shell.tree_queue.push_front(TreeOpJob::SaveNote {
+                            editor_id,
+                            rename_heading: false,
+                            after: SaveAfter::None,
+                            report: Some(report),
                         });
                     }
                     pump_tree_op_queue(shell, window, cx);

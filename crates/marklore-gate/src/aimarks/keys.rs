@@ -376,11 +376,6 @@ pub(crate) fn reconcile_focus<T: PartialEq + Clone>(
     }
 }
 
-pub(crate) fn step_index(len: usize, cur: usize, delta: isize, wrap: bool) -> usize {
-    let edge = if wrap { ListEdge::Wrap } else { ListEdge::Clamp };
-    step_list_cursor(Some(cur), ListStep::By(delta), len, |_| true, edge).unwrap_or(0)
-}
-
 pub(crate) fn panel_focus_order(
     has_running_run: bool,
     has_finished_run: bool,
@@ -591,19 +586,6 @@ mod tests {
         assert_eq!(step_wrap(&pair, None, true), Some(CardFocus::Close));
         assert_eq!(step_wrap(&pair, Some(&CardFocus::FollowUp), false), Some(CardFocus::Remove));
         assert_eq!(step_wrap(&pair, Some(&CardFocus::FollowUp), true), Some(CardFocus::Close));
-
-        // step_index: empty, single, wrap vs clamp at both ends.
-        assert_eq!(step_index(0, 0, 1, true), 0);
-        assert_eq!(step_index(0, 0, -1, false), 0);
-        assert_eq!(step_index(1, 0, 1, true), 0);
-        assert_eq!(step_index(1, 0, -1, true), 0);
-        assert_eq!(step_index(1, 0, 1, false), 0);
-        assert_eq!(step_index(1, 0, -1, false), 0);
-        assert_eq!(step_index(3, 0, -1, true), 2);
-        assert_eq!(step_index(3, 2, 1, true), 0);
-        assert_eq!(step_index(3, 0, -1, false), 0);
-        assert_eq!(step_index(3, 2, 1, false), 2);
-        assert_eq!(step_index(3, 2, -5, false), 0);
 
         // step_panel_marks: empty, single, absent/non-mark focus, RemoveMark sibling, edges, clamp.
         let no_marks: [String; 0] = [];
