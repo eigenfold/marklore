@@ -1095,16 +1095,9 @@ impl NotePeek {
                                         p.update_drag(ev.position, left_down, ev.modifiers.alt, window, cx);
                                     });
                                 } else if pk.read(cx).is_contents_active() {
-                                    pk.update(cx, |p, cx| p.on_contents_pointer_move(ev, cx));
-                                }
-                            });
-                            let wheel_pk = pk.downgrade();
-                            window.on_mouse_event(move |ev: &ScrollEvent, phase, _, cx| {
-                                if phase == gpui::DispatchPhase::Capture
-                                    && let Some(pk) = wheel_pk.upgrade()
-                                    && !pk.read(cx).contains_pointer(ev.position)
-                                {
-                                    pk.update(cx, |p, cx| p.close_contents(None, cx));
+                                    let ctrl = crate::keys::primary_or_ctrl(&ev.modifiers)
+                                        && super::list_peek::page_allows_peek(window, ev.position, cx);
+                                    pk.update(cx, |p, cx| p.on_contents_pointer_move(ev, ctrl, window, cx));
                                 }
                             });
                             let up_pk = pk.downgrade();

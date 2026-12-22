@@ -88,6 +88,7 @@ pub struct Shell {
     pub(crate) desktop: crate::desktop::DesktopState,
     fonts: crate::fonts::FontStore,
     note_peek: Entity<crate::linkpreview::NotePeek>,
+    overlay_docks: [crate::floating::BoundsCell; 2],
     pub(crate) split_drag: crate::editsplit::SplitDragState,
     window_resize: crate::winresize::WindowResizeState,
     file_drop_over: bool,
@@ -198,6 +199,7 @@ impl Shell {
             desktop: crate::desktop::DesktopState::new(crate::appshell::scripted()),
             fonts: crate::fonts::FontStore::default(),
             note_peek,
+            overlay_docks: Default::default(),
             split_drag: crate::editsplit::SplitDragState::new(cx),
             window_resize: crate::winresize::WindowResizeState::new(window.viewport_size()),
             file_drop_over: false,
@@ -2037,6 +2039,12 @@ impl Shell {
         crate::settings_ui::on_key_down(self, ev, window, cx);
     }
 
+    pub(crate) fn allows_page_peek(&self, pos: gpui::Point<gpui::Pixels>, cx: &App) -> bool {
+        !self.is_peek_blocked(cx)
+            && !self.is_over_sidebar_list(pos)
+            && !self.overlay_docks.iter().any(|cell| cell.get().is_some_and(|b| b.contains(&pos)))
+    }
+
     pub(crate) fn has_l3_modal(&self, cx: &gpui::App) -> bool {
         self.pending.is_some()
             || self.disk.quit_prompt.is_some()
@@ -2506,6 +2514,8 @@ impl Render for Shell {
         };
         let spacer_bg = if self.active.is_some() { p.reading_paper } else { chrome.paper };
         let place_dock = |right_side: bool, el: Option<AnyElement>| -> (Option<AnyElement>, Option<AnyElement>) {
+            let bounds = &self.overlay_docks[usize::from(right_side)];
+            bounds.set(None);
             let Some(el) = el else {
                 return (None, None);
             };
@@ -2524,6 +2534,7 @@ impl Render for Shell {
                         .when(right_side, |d| d.right_0())
                         .when(!right_side, |d| d.left_0())
                         .occlude()
+                        .child(crate::floating::record_bounds(bounds.clone(), None))
                 })
                 .when(slide.opacity < 1.0, |d| d.opacity(slide.opacity))
                 .child(crate::motion::SlideOffset::new(dx, el))
@@ -2838,6 +2849,7 @@ impl Render for Shell {
                         });
                     }
                 }))
+                .child(crate::linkpreview::contents_events(self.note_peek.downgrade()))
                 .child(strip_el).child(workspace)
         };
         if self.file_drop_over && (!cx.has_active_drag() || self.has_l3_modal(cx)) {

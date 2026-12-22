@@ -1445,11 +1445,9 @@ impl Editor {
             .collect();
         if prev_counts != next_counts {
             self.outline_dirty = true;
-            // The row waiting for its preview may be another entry now.
-            if let Some(open) = self.backlinks.card.as_mut() {
-                open.peek.stop_waiting();
-            }
         }
+        // An entry can change even when the badge counts stay the same.
+        self.stop_backlinks_wait();
         let close_card = self
             .backlinks
             .card
@@ -1771,6 +1769,10 @@ impl Editor {
                 ed.follow_backlink_entry(&ent, window, cx);
             });
         });
+        // An explicit preview can run inside this editor's update. Supply
+        // the live source for line and column lookup without reading it again.
+        let live_doc = marklore_core::backlinks::same_path(&entry.source, &self.file)
+            .then(|| Some(crate::linkpreview::LivePreviewDoc::of(self, true)));
         Some(PeekRequest {
             path: entry.source,
             library_root: self.library_root.clone(),
@@ -1786,7 +1788,7 @@ impl Editor {
             step,
             on_open: Some(on_open),
             above_modal: false,
-            live_doc: None,
+            live_doc,
         })
     }
 
@@ -1865,10 +1867,6 @@ impl Editor {
         cx.notify();
     }
 
-    fn is_backlinks_covered(&self) -> bool {
-        self.modal_dialog.is_some() || self.backlinks.repair_dialog.is_some() || self.ctx_menu.is_some()
-    }
-
     /// Follows the pointer over the backlinks card as the sidebar does over
     /// its rows: with Ctrl held, the entry it rests on opens in a preview.
     /// Whether `pos` is on the backlinks card or on the preview.
@@ -1900,13 +1898,19 @@ impl Editor {
         let Some(row) = open.peek.hover(row, ctrl, shown.as_ref()) else { return inside };
         let return_focus = open.focus.is_focused(window).then(|| open.focus.clone());
         let rested = row.clone();
-        let task = wait_to_peek(&pk, cx, move |ed: &mut Self, cx| {
-            let covered = ed.is_backlinks_covered();
+        let task = wait_to_peek(&pk, &row, window, cx, move |ed: &mut Self, pointer, cx| {
+            let covered = ed.blocks_hover_peek();
             let open = ed.backlinks.card.as_mut()?;
             if !open.peek.finish_wait(&rested) || covered {
                 return None;
             }
             let PeekSourceKind::BacklinkEntry { block_ix, entry_ix } = rested else { return None };
+            let pos = pointer?;
+            let on_entry = open.bounds.get().is_some_and(|b| b.contains(&pos))
+                && open.row_bounds.borrow().get(&entry_ix).is_some_and(|b| b.contains(&pos));
+            if !on_entry || ed.preview_contains(pos, cx) {
+                return None;
+            }
             ed.build_backlink_peek_request(block_ix, entry_ix, PeekTrigger::ListCtrlHover, return_focus, cx)
         });
         if let Some(open) = self.backlinks.card.as_mut() {
@@ -1927,7 +1931,7 @@ impl Editor {
             self.stop_backlinks_wait();
         } else if let Some(pos) = pointer
             && self.backlinks.card.is_some()
-            && !self.is_backlinks_covered()
+            && !self.blocks_hover_peek()
         {
             self.hover_backlink_row(pos, ctrl, false, window, cx);
         }
@@ -1947,7 +1951,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_backlinks_covered() || self.hover_backlink_row(pos, ctrl, pressed, window, cx) {
+        if self.blocks_hover_peek() || self.hover_backlink_row(pos, ctrl, pressed, window, cx) {
             return;
         }
         let explicit_peek = self.note_peek().is_some_and(|pk| {

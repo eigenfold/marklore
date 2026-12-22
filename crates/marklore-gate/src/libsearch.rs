@@ -1107,7 +1107,10 @@ impl Shell {
             s.selected = None;
             s.hierarchy.scroll_to_top();
         }
-        if !keep {
+        if keep {
+            // Even the same row number can now refer to a different note.
+            self.stop_sidebar_wait();
+        } else {
             // Also the card of a tree row: the results take the tree's place.
             self.dismiss_list_peek(cx);
         }
@@ -2898,6 +2901,27 @@ mod tests {
             assert_eq!(s.scroll_offset_y(), Some(0.0));
             assert!(rb[&12].bottom() > lb.bottom(), "last row starts off screen");
         });
+
+        // A background refresh preserves the query but replaces the note at row zero.
+        let first = vcx.update(|_, cx| shell.read(cx).search_row_bounds(1).unwrap().center());
+        vcx.simulate_mouse_move(first, None, gpui::Modifiers { control: true, ..Default::default() });
+        let refresh = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| shell.update(cx, |s, cx| {
+                let search = s.search.as_ref().unwrap();
+                let mut found = search.shown.as_ref().unwrap().found.clone();
+                found.results.swap(0, 1);
+                s.show_library_results(search.epoch, search.query.clone(), Some(found), None, Vec::new(), 0.0, true, cx);
+            }));
+        };
+        assert!(vcx.update(|_, cx| shell.read(cx).sidebar_waiting()));
+        refresh(vcx);
+        assert!(!vcx.update(|_, cx| shell.read(cx).sidebar_waiting()));
+        vcx.executor().advance_clock(crate::shell_style::motion::LINK_PREVIEW_CTRL * 2);
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_search_active()));
+        vcx.simulate_modifiers_change(gpui::Modifiers::default());
+        refresh(vcx);
+        vcx.run_until_parked();
 
         // 2. Keyboard stepping at both ends (Up in input no-op, Down enters 0, clamps at end, Home/End unhandled,
         //    Up from 0 returns focus to input) and off-screen reveal into view.

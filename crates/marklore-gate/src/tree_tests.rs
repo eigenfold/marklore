@@ -1343,6 +1343,17 @@ mod suite {
         vcx.run_until_parked();
         vcx.simulate_modifiers_change(Modifiers::default());
 
+        // The settings path cancels the wait immediately, before the next frame.
+        vcx.simulate_modifiers_change(ctrl);
+        assert!(waiting(vcx));
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.toggle_sidebar(w, cx)));
+        assert!(!waiting(vcx));
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert_eq!(shown(vcx), None);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.toggle_sidebar(w, cx)));
+        vcx.run_until_parked();
+        vcx.simulate_modifiers_change(Modifiers::default());
+
         // Held long enough: the card opens, and stays when Ctrl goes up.
         vcx.simulate_modifiers_change(ctrl);
         rest(vcx, motion::LINK_PREVIEW_CTRL);
@@ -1372,6 +1383,21 @@ mod suite {
         });
         vcx.run_until_parked();
         assert_eq!((waiting(vcx), shown(vcx)), (false, None));
+
+        // In a narrow window both docks cover the page, including the
+        // library header above the list. The gap between them stays live.
+        vcx.simulate_resize(size(px(640.0), px(700.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let s = shell.read(cx);
+            let list = s.sidebar_list_bounds().unwrap();
+            let header = point(list.center().x, list.top() - px(8.0));
+            assert!(!s.is_over_sidebar_list(header));
+            assert!(!s.allows_page_peek(header, cx));
+            assert!(!s.allows_page_peek(point(px(620.0), header.y), cx));
+            assert!(s.allows_page_peek(point(px(320.0), header.y), cx));
+        });
     }
 
     #[cfg(feature = "shot")]

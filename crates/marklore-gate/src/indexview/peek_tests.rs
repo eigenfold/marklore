@@ -125,6 +125,70 @@ mod suite {
         rest(vcx, grace * 2);
         assert_eq!(shown(vcx), None);
 
+        // An Edit click selects the row. Ctrl still works without a mouse move.
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let (b, on_b) = listed(vcx, "b.md");
+        vcx.simulate_mouse_move(on_b, None, Modifiers::default());
+        vcx.simulate_click(on_b, Modifiers::default());
+        vcx.simulate_modifiers_change(ctrl);
+        assert!(waiting(vcx));
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        assert_eq!(shown(vcx), Some(b));
+        vcx.simulate_mouse_move(beside, None, Modifiers::default());
+        rest(vcx, grace * 2);
+
+        // Right-click consumes the press before the row. The uncovered row
+        // above the menu cannot start a wait by motion or by Ctrl alone.
+        let (_, on_a) = listed(vcx, "a.md");
+        vcx.simulate_mouse_move(on_b, None, ctrl);
+        assert!(waiting(vcx));
+        vcx.simulate_mouse_down(on_b, MouseButton::Right, ctrl);
+        assert!(!waiting(vcx));
+        vcx.simulate_mouse_up(on_b, MouseButton::Right, ctrl);
+        assert!(vcx.update(|_, cx| ed.read(cx).ctx_menu.is_some()));
+        vcx.simulate_mouse_move(on_a, None, ctrl);
+        assert!(!waiting(vcx));
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_modifiers_change(ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert_eq!((waiting(vcx), shown(vcx)), (false, None));
+        vcx.simulate_mouse_move(beside, None, Modifiers::default());
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_ctx_menu(true, w, cx)));
+        vcx.run_until_parked();
+
+        // A menu opened elsewhere during the wait also blocks completion.
+        vcx.simulate_mouse_move(on_a, None, ctrl);
+        assert!(waiting(vcx));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.try_open_index_ctx_menu(on_b, w, cx);
+            assert!(e.ctx_menu.is_some());
+        }));
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert_eq!((waiting(vcx), shown(vcx)), (false, None));
+        vcx.simulate_mouse_move(beside, None, Modifiers::default());
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_ctx_menu(true, w, cx)));
+        vcx.run_until_parked();
+
+        // The editor consumes Ctrl+wheel for zoom before the row can see it.
+        vcx.simulate_mouse_move(on_a, None, ctrl);
+        assert!(waiting(vcx));
+        let settings = crate::settings::current();
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: on_a,
+            delta: gpui::ScrollDelta::Lines(point(0.0, 1.0)),
+            modifiers: ctrl,
+            touch_phase: gpui::TouchPhase::Moved,
+            source: Default::default(),
+        });
+        crate::settings::set(settings);
+        assert!(!waiting(vcx));
+        vcx.simulate_mouse_move(beside, None, Modifiers::default());
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert_eq!(shown(vcx), None);
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+
         // A note that is not listed; a press on its row closes the card.
         let unlisted = vcx.update(|_, cx| {
             ed.read(cx).index_view.as_ref().unwrap().shot_bounds.borrow().unlisted_rows["extra.md"].center()

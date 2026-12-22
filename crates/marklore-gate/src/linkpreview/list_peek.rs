@@ -62,21 +62,44 @@ impl ListPeek {
     }
 }
 
+/// Check the window before borrowing the card or editor. The shell reads both.
+pub(crate) fn page_allows_peek(window: &Window, pos: Point<Pixels>, cx: &App) -> bool {
+    window.root::<crate::shell::Shell>().flatten().is_none_or(|s| s.read(cx).allows_page_peek(pos, cx))
+}
+
+pub(super) fn after_rest<T: 'static>(
+    delay: Duration,
+    on_page: bool,
+    window: &Window,
+    cx: &Context<T>,
+    ready: impl FnOnce(WeakEntity<T>, Option<Point<Pixels>>, &Window, &mut App) + 'static,
+) -> Task<()> {
+    cx.spawn_in(window, async move |this, cx| {
+        cx.background_executor().timer(delay).await;
+        let _ = cx.update(|window, cx| {
+            let pointer = resting_pointer(window).filter(|&pos| !on_page || page_allows_peek(window, pos, cx));
+            ready(this, pointer, window, cx);
+        });
+    })
+}
+
 /// Opens the preview that `ready` asks for once the pointer has rested on a
 /// row: sooner when a list's card is open already. `None` when hovering opens
 /// no preview now (switched off, or the card is pinned).
 pub(crate) fn wait_to_peek<T: 'static>(
     peek: &Entity<NotePeek>,
+    row: &PeekSourceKind,
+    window: &Window,
     cx: &mut Context<T>,
-    ready: impl FnOnce(&mut T, &mut Context<T>) -> Option<PeekRequest> + 'static,
+    ready: impl FnOnce(&mut T, Option<Point<Pixels>>, &mut Context<T>) -> Option<PeekRequest> + 'static,
 ) -> Option<Task<()>> {
     let delay = peek.read(cx).list_peek_delay()?;
     peek.update(cx, |p, _| p.cancel_leave());
     let peek = peek.clone();
-    Some(cx.spawn(async move |this, cx| {
-        cx.background_executor().timer(delay).await;
+    let on_page = matches!(row, PeekSourceKind::BacklinkEntry { .. });
+    Some(after_rest(delay, on_page, window, cx, move |this, pointer, _, cx| {
         // The card reads the list's owner, so the request goes out after its update.
-        if let Some(req) = this.update(cx, ready).ok().flatten() {
+        if let Some(req) = this.update(cx, |owner, cx| ready(owner, pointer, cx)).ok().flatten() {
             peek.update(cx, |p, cx| p.request(req, cx));
         }
     }))
@@ -120,8 +143,7 @@ impl ContentsRow {
         let peek = self.peek.clone();
         el.capture_any_mouse_down(move |_, _, cx| {
             let _ = peek.update(cx, |p, cx| {
-                p.contents.hovered = None;
-                p.close_contents(None, cx);
+                p.dismiss_contents_on_press(cx);
             });
         })
         .child(record_bounds(self.bounds.clone(), None))
@@ -135,20 +157,21 @@ impl ContentsRow {
     /// The pointer came onto the row or left it.
     pub(crate) fn hovered(&self, on: bool, window: &Window, cx: &mut App) {
         let on = on && !window.last_input_was_touch();
-        let (ctrl, pointer) = (primary_or_ctrl(&window.modifiers()), window.mouse_position());
+        let pointer = window.mouse_position();
+        let ctrl = primary_or_ctrl(&window.modifiers()) && page_allows_peek(window, pointer, cx);
         let _ = self.peek.update(cx, |p, cx| {
             if on {
                 p.contents.hovered = Some(self.clone());
             } else {
                 p.contents.hovered.take_if(|row| row.source == self.source);
             }
-            p.follow_contents(ctrl, pointer, cx);
+            p.follow_contents(ctrl, pointer, window, cx);
         });
     }
 
-    fn request(self) -> Option<PeekRequest> {
+    fn request(self, pos: Point<Pixels>) -> Option<PeekRequest> {
         Some(PeekRequest {
-            placement: PeekPlacement::InlineRect(self.bounds.get()?),
+            placement: PeekPlacement::InlineRect(self.bounds.get().filter(|b| b.contains(&pos))?),
             path: self.path,
             library_root: self.library_root,
             location: PeekLocation::Top,
@@ -196,19 +219,24 @@ impl NotePeek {
 
     /// The pointer or Ctrl changed: waits for the row under the pointer, and
     /// closes the card soon when the pointer is on neither it nor its row.
-    pub(crate) fn follow_contents(&mut self, ctrl: bool, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+    pub(crate) fn follow_contents(&mut self, ctrl: bool, pointer: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        let ctrl = ctrl && !self.contains_pointer(pointer);
         let row = self.contents.hovered.clone();
         let open = self.source.as_ref().filter(|_| self.visible);
         let on_source = row.as_ref().is_some_and(|row| open == Some(&row.source));
         let due = self.contents.wait.hover(row.as_ref().map(|row| row.source.clone()), ctrl, open);
         if let (Some(source), Some(row)) = (due, row)
+            && row.bounds.get().is_some_and(|b| b.contains(&pointer))
             && let Some(delay) = self.list_peek_delay()
         {
-            let task = cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(delay).await;
+            let task = after_rest(delay, true, window, cx, move |this, pointer, _, cx| {
                 let _ = this.update(cx, |p, cx| {
                     if p.contents.wait.finish_wait(&row.source)
-                        && let Some(req) = row.request()
+                        && let Some(pos) = pointer
+                        && !p.contains_pointer(pos)
+                        && let Some(current) = p.contents.hovered.as_ref()
+                        && current.source == row.source && current.path == row.path
+                        && let Some(req) = current.clone().request(pos)
                     {
                         p.request(req, cx);
                     }
@@ -229,17 +257,25 @@ impl NotePeek {
 
     /// The pointer moved while the card of a contents row is open. The row
     /// may be gone, so its place says whether the pointer is still on it.
-    pub(super) fn on_contents_pointer_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+    pub(super) fn on_contents_pointer_move(&mut self, ev: &MouseMoveEvent, ctrl: bool, window: &Window, cx: &mut Context<Self>) {
         if ev.pressed_button.is_some() {
             return;
         }
         self.contents.hovered.take_if(|row| !row.bounds.get().is_some_and(|b| b.contains(&ev.position)));
-        self.follow_contents(primary_or_ctrl(&ev.modifiers), ev.position, cx);
+        self.follow_contents(ctrl, ev.position, window, cx);
     }
 
     /// Nothing opens for the row under the pointer until Ctrl goes down again.
     pub(crate) fn stop_contents_wait(&mut self) {
         self.contents.wait.stop_waiting();
+    }
+
+    // A press does not leave the row. GPUI sends no new hover until it changes.
+    fn dismiss_contents_on_press(&mut self, cx: &mut Context<Self>) {
+        self.stop_contents_wait();
+        if self.is_contents_active() {
+            self.dismiss(false, None, cx);
+        }
     }
 
     /// Ends the wait and closes the card of a contents row: of `list` only,
@@ -252,9 +288,7 @@ impl NotePeek {
         if self.contents.hovered.as_ref().is_some_and(|row| of_list(&row.source)) || list.is_none() {
             self.contents.wait.stop_waiting();
         }
-        if list.is_some() {
-            self.contents.hovered.take_if(|row| of_list(&row.source));
-        }
+        self.contents.hovered.take_if(|row| of_list(&row.source));
         if self.is_contents_active() && self.source.as_ref().is_some_and(of_list) {
             self.dismiss(false, None, cx);
         }
@@ -264,6 +298,32 @@ impl NotePeek {
     pub(crate) fn is_waiting_for_contents(&self) -> bool {
         self.contents.wait.is_waiting()
     }
+}
+
+/// Capture before the editor handles a context menu or consumes Ctrl+wheel.
+/// The card itself need not have been drawn yet.
+pub(crate) fn contents_events(weak: WeakEntity<NotePeek>) -> impl IntoElement {
+    gpui::canvas(|_, _, _| (), move |_, _, window, _| {
+        let press = weak.clone();
+        window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, cx| {
+            if phase == gpui::DispatchPhase::Capture
+                && let Some(pk) = press.upgrade()
+                && pk.read(cx).contents.wait.is_waiting()
+            {
+                pk.update(cx, |p, _| p.stop_contents_wait());
+            }
+        });
+        let wheel = weak.clone();
+        window.on_mouse_event(move |ev: &gpui::ScrollEvent, phase, _, cx| {
+            if phase == gpui::DispatchPhase::Capture
+                && let Some(pk) = wheel.upgrade()
+                && (pk.read(cx).contents.hovered.is_some() || pk.read(cx).is_contents_active())
+                && !pk.read(cx).contains_pointer(ev.position)
+            {
+                pk.update(cx, |p, cx| p.close_contents(None, cx));
+            }
+        });
+    }).absolute().inset_0()
 }
 
 /// Where the pointer rests, for a change of Ctrl without a move; `None` once
@@ -296,6 +356,26 @@ mod tests {
 
     fn row(row: usize) -> PeekSourceKind {
         PeekSourceKind::SearchResult { row }
+    }
+
+    #[test]
+    fn the_contents_row_must_still_contain_the_pointer_when_the_wait_ends() {
+        use gpui::{Bounds, point, px, size};
+
+        let row = ContentsRow {
+            peek: WeakEntity::new_invalid(),
+            source: PeekSourceKind::ContentsRow { list: EntityId::from(1u64), key: "a".into() },
+            path: "a.md".into(),
+            library_root: None,
+            bounds: BoundsCell::default(),
+        };
+        let first = Bounds::new(point(px(8.0), px(8.0)), size(px(80.0), px(24.0)));
+        let next = Bounds::new(point(px(8.0), px(48.0)), first.size);
+        row.bounds.set(Some(first));
+        let waiting = row.clone();
+        row.bounds.set(Some(next));
+        assert!(waiting.request(first.center()).is_none());
+        assert!(row.request(next.center()).is_some());
     }
 
     #[test]

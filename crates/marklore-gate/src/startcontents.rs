@@ -2301,6 +2301,28 @@ mod tests {
         rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
         assert_eq!(shown(vcx), None);
 
+        // A right press keeps the pointer on the row. The wheel cancels
+        // the next wait even though no card has been painted yet.
+        vcx.simulate_mouse_move(listed, None, Modifiers::default());
+        vcx.simulate_mouse_down(listed, gpui::MouseButton::Right, Modifiers::default());
+        vcx.simulate_mouse_up(listed, gpui::MouseButton::Right, Modifiers::default());
+        vcx.simulate_modifiers_change(ctrl);
+        let waiting = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_waiting_for_contents())
+        };
+        assert!(waiting(vcx));
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: listed,
+            delta: gpui::ScrollDelta::Lines(point(0.0, -1.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: Default::default(),
+        });
+        assert!(!waiting(vcx));
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert_eq!(shown(vcx), None);
+        vcx.simulate_mouse_move(point(px(3.0), px(990.0)), None, Modifiers::default());
+
         // A note takes the page's place: its card goes with it.
         vcx.simulate_mouse_move(listed, None, ctrl);
         rest(vcx, motion::LINK_PREVIEW_CTRL);
