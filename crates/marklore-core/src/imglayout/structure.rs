@@ -1086,20 +1086,26 @@ mod tests {
     #[test]
     fn one_image_of_a_row_in_a_list_or_quote_goes_alone_or_not_at_all() {
         let place = |step, index| ImagePlace { line: ImageLine { block: 0, steps: vec![step], cell: None }, index };
-        // Without A the first list equals the second, and would be saved without the link's address.
-        let src = "- keep\n\n  [r]: /url\n\n- ![A](a.png) ![B](b.png)\n\n# H\n\n- keep\n\n- ![B](b.png)\n\n[go][r]\n";
-        let doc = Document::open(src);
-        assert!(remove_image(&doc, place(Step::List(1, 0), 0), Document::open).is_none());
-        // The same, where the note opens again as it was: another definition of the link counts, or
-        // only the emphasis is spelled another way.
-        for (def, line) in [("[r]: /url\n\n", "\n  [r]: /backup\n"), ("", "")] {
+        // Without A the first list equals the second. One that holds a link's address, also one
+        // that another definition overrides, is still saved with its own text; one that only
+        // spells the emphasis another way would be saved with the other's.
+        for (def, line, goes) in [
+            ("", "\n  [r]: /url\n", true),
+            ("[r]: /url\n\n", "\n  [r]: /backup\n", true),
+            ("", "", false),
+        ] {
             let src = format!("{def}- keep _b_\n{line}\n- ![A](a.png) ![B](b.png)\n\n# H\n\n- keep *b*\n\n- ![B](b.png)\n\n[go][r]\n");
             for src in [src.replace('\n', "\r\n"), src] {
-                let doc = Document::open(&src);
+                let mut doc = Document::open(&src);
                 let block = doc.blocks.iter().position(|e| matches!(e.block, Block::List { .. })).unwrap();
                 let line = ImageLine { block, steps: vec![Step::List(1, 0)], cell: None };
                 assert!(document_line(&doc, &line).is_some(), "{src:?}");
-                assert!(remove_image(&doc, ImagePlace { line, index: 0 }, Document::open).is_none(), "{src:?}");
+                let removed = remove_image(&doc, ImagePlace { line, index: 0 }, Document::open);
+                assert_eq!(removed.is_some(), goes, "{src:?}");
+                if let Some(edit) = removed {
+                    edit.apply(&mut doc);
+                    assert_eq!(doc.save(), src.replacen("![A](a.png) ", "", 1));
+                }
             }
         }
         for (src, step, index, want) in [
