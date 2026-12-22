@@ -189,15 +189,94 @@ mod suite {
         assert_eq!(shown(vcx), None);
         vcx.update(|w, cx| w.draw(cx).clear(cx));
 
+        // A row reached by a drag that moves nothing: Ctrl works once the button is up.
+        let unlisted_at = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| {
+                ed.read(cx).index_view.as_ref().unwrap().shot_bounds.borrow().unlisted_rows["extra.md"].center()
+            })
+        };
+        let extra = Some("unlisted:extra.md".to_string());
+        let unlisted = unlisted_at(vcx);
+        vcx.simulate_mouse_move(on_a, None, Modifiers::default());
+        vcx.simulate_mouse_down(on_a, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(unlisted, MouseButton::Left, Modifiers::default());
+        assert!(vcx.update(|_, cx| ed.read(cx).is_moving_index_row()));
+        vcx.simulate_modifiers_change(ctrl);
+        assert!(!waiting(vcx));
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_mouse_up(unlisted, MouseButton::Left, Modifiers::default());
+        vcx.simulate_modifiers_change(ctrl);
+        assert!(waiting(vcx));
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        assert_eq!(shown(vcx), extra);
+        vcx.simulate_modifiers_change(Modifiers::default());
+
+        // The row goes while its card is open: a move over its old place closes the card.
+        let toggle_tray = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| ed.update(cx, actions::toggle_unlisted_tray));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+        };
+        toggle_tray(vcx);
+        vcx.simulate_mouse_move(unlisted + point(px(1.0), px(0.0)), None, Modifiers::default());
+        rest(vcx, grace * 2);
+        assert_eq!(shown(vcx), None);
+        vcx.simulate_mouse_move(beside, None, Modifiers::default());
+
+        // The row goes under the resting pointer: neither Ctrl nor a wait that
+        // had started opens a card at its old place.
+        for ctrl_first in [false, true] {
+            toggle_tray(vcx);
+            let unlisted = unlisted_at(vcx);
+            vcx.simulate_mouse_move(unlisted, None, if ctrl_first { ctrl } else { Modifiers::default() });
+            assert_eq!(waiting(vcx), ctrl_first);
+            toggle_tray(vcx);
+            vcx.simulate_modifiers_change(ctrl);
+            rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+            assert_eq!((waiting(vcx), shown(vcx)), (false, None));
+            vcx.simulate_modifiers_change(Modifiers::default());
+            vcx.simulate_mouse_move(beside, None, Modifiers::default());
+        }
+        toggle_tray(vcx);
+
+        // Source takes the place of the page and its rows.
+        let set_mode = |vcx: &mut VisualTestContext, mode| {
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+        };
+        let (a, on_a) = listed(vcx, "a.md");
+        vcx.simulate_mouse_move(on_a, None, Modifiers::default());
+        set_mode(vcx, crate::modes::Mode::Source);
+        vcx.simulate_modifiers_change(ctrl);
+        assert!(!waiting(vcx));
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert_eq!(shown(vcx), None);
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_mouse_move(beside, None, Modifiers::default());
+        set_mode(vcx, crate::modes::Mode::Edit);
+
         // A note that is not listed; a press on its row closes the card.
-        let unlisted = vcx.update(|_, cx| {
-            ed.read(cx).index_view.as_ref().unwrap().shot_bounds.borrow().unlisted_rows["extra.md"].center()
-        });
+        let unlisted = unlisted_at(vcx);
         vcx.simulate_mouse_move(unlisted, None, ctrl);
         rest(vcx, motion::LINK_PREVIEW_CTRL);
-        assert_eq!(shown(vcx), Some("unlisted:extra.md".to_string()));
+        assert_eq!(shown(vcx), extra);
         vcx.simulate_mouse_down(unlisted, MouseButton::Left, Modifiers::default());
         vcx.run_until_parked();
         assert_eq!((waiting(vcx), shown(vcx)), (false, None));
+        vcx.simulate_mouse_move(beside, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_up(beside, MouseButton::Left, Modifiers::default());
+
+        // The last tab closes with the card of one of its rows open.
+        vcx.simulate_mouse_move(on_a, None, ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        assert_eq!(shown(vcx), Some(a));
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.remove(0, w, cx)));
+        vcx.run_until_parked();
+        assert_eq!(shown(vcx), None);
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_modifiers_change(ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert_eq!(shown(vcx), None);
     }
 }

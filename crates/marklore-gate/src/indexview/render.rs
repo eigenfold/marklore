@@ -57,15 +57,13 @@ fn peek_row(this_ed: &Editor, this: &Entity<Editor>, key: &str, path: &Path, cx:
     (row, this_ed.prose_peek.is_contents_source(key))
 }
 
-/// The pointer came onto `row` or left it. While something is dragged no
-/// preview opens.
+/// The pointer came onto `row` or left it. A row met during a drag counts too:
+/// no hover follows when the button goes up, and until then the page allows no preview.
 fn hover_peek_row(this: &Entity<Editor>, row: &ContentsRow, on: bool, window: &Window, cx: &mut App) {
-    let free = on
-        && this.update(cx, |e, cx| {
-            e.watch_peek(cx);
-            !e.dragging && e.index_view.as_ref().is_some_and(|ix| ix.drag.is_none())
-        });
-    row.hovered(free, window, cx);
+    if on {
+        this.update(cx, |e, cx| e.watch_peek(cx));
+    }
+    row.hovered(on, window, cx);
 }
 
 pub(super) fn row_modality_flags(is_touch: bool, focused: bool, relocate_open: bool) -> (bool, bool) {

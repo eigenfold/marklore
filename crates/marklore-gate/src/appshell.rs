@@ -1623,6 +1623,8 @@ impl Shell {
         }
     }
 
+    /// Closes the previews of the tab that was active. `ix` is the tab now
+    /// active; there is none after the last one closed.
     pub(crate) fn on_tab_activated_for_peek(&self, ix: usize, cx: &mut Context<Self>) {
         let is_untitled = self.tabs.get(ix).is_some_and(|t| t.untitled);
         let new_focus = self
@@ -1635,7 +1637,7 @@ impl Shell {
             pk.close_contents(None, cx);
             if pk.is_pinned() {
                 pk.set_return_focus(new_focus);
-            } else if is_untitled || pk.is_prose_active() {
+            } else if is_untitled || pk.is_prose_active() || pk.is_backlink_active() {
                 pk.dismiss(false, None, cx);
             }
         });

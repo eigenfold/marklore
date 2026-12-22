@@ -4,16 +4,18 @@
 //! rules are here. The rows of the contents lists (index page, start page)
 //! report to the card themselves ([`ContentsRow`]).
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Div, Entity, EntityId, MouseMoveEvent, Pixels, Point, Stateful, Task, WeakEntity, Window,
+    App, Bounds, Context, Div, Entity, EntityId, HitboxBehavior, HitboxId, MouseMoveEvent, Pixels, Point, Stateful,
+    Task, WeakEntity, Window, canvas,
 };
 
 use super::{NotePeek, PeekLocation, PeekPlacement, PeekRequest, PeekSourceKind, PeekTrigger};
-use crate::floating::{BoundsCell, record_bounds};
 use crate::keys::primary_or_ctrl;
 use crate::settings::LinkPreviewMode;
 use crate::shell_style::motion;
@@ -113,7 +115,9 @@ pub(crate) struct ContentsRow {
     source: PeekSourceKind,
     path: PathBuf,
     library_root: Option<PathBuf>,
-    bounds: BoundsCell,
+    /// Where the row was last painted. A row that is no longer drawn keeps
+    /// its bounds here, but the window forgets its hitbox.
+    place: Rc<Cell<Option<(HitboxId, Bounds<Pixels>)>>>,
 }
 
 impl ContentsRow {
@@ -133,20 +137,28 @@ impl ContentsRow {
         // The row under the pointer keeps its cell when the list is drawn
         // again: a card that opens later finds where the row is now.
         let hovered = peek.read(cx).contents.hovered.as_ref();
-        let bounds = hovered.filter(|row| row.source == source).map(|row| row.bounds.clone()).unwrap_or_default();
-        Some(Self { peek: peek.downgrade(), source, path: path.to_path_buf(), library_root, bounds })
+        let place = hovered.filter(|row| row.source == source).map(|row| row.place.clone()).unwrap_or_default();
+        Some(Self { peek: peek.downgrade(), source, path: path.to_path_buf(), library_root, place })
     }
 
     /// Notes where the row is and closes its card at a press. `el` must be
     /// `relative`.
     pub(crate) fn track(&self, el: Stateful<Div>) -> Stateful<Div> {
         let peek = self.peek.clone();
+        let place = self.place.clone();
         el.capture_any_mouse_down(move |_, _, cx| {
             let _ = peek.update(cx, |p, cx| {
                 p.dismiss_contents_on_press(cx);
             });
         })
-        .child(record_bounds(self.bounds.clone(), None))
+        .child(
+            canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal).id,
+                move |bounds, hitbox, _, _| place.set(Some((hitbox, bounds))),
+            )
+            .absolute()
+            .inset_0(),
+        )
     }
 
     /// [`Self::track`] for a row that does nothing else on hover.
@@ -169,9 +181,19 @@ impl ContentsRow {
         });
     }
 
-    fn request(self, pos: Point<Pixels>) -> Option<PeekRequest> {
+    fn painted_at(&self, pos: Point<Pixels>) -> Option<(HitboxId, Bounds<Pixels>)> {
+        self.place.get().filter(|(_, bounds)| bounds.contains(&pos))
+    }
+
+    /// The bounds of the row while it is drawn under the pointer at `pos`.
+    fn bounds_under(&self, pos: Point<Pixels>, window: &Window) -> Option<Bounds<Pixels>> {
+        let (hitbox, bounds) = self.painted_at(pos)?;
+        hitbox.should_handle_scroll(window).then_some(bounds)
+    }
+
+    fn request(self, pos: Point<Pixels>, window: &Window) -> Option<PeekRequest> {
         Some(PeekRequest {
-            placement: PeekPlacement::InlineRect(self.bounds.get().filter(|b| b.contains(&pos))?),
+            placement: PeekPlacement::InlineRect(self.bounds_under(pos, window)?),
             path: self.path,
             library_root: self.library_root,
             location: PeekLocation::Top,
@@ -226,17 +248,17 @@ impl NotePeek {
         let on_source = row.as_ref().is_some_and(|row| open == Some(&row.source));
         let due = self.contents.wait.hover(row.as_ref().map(|row| row.source.clone()), ctrl, open);
         if let (Some(source), Some(row)) = (due, row)
-            && row.bounds.get().is_some_and(|b| b.contains(&pointer))
+            && row.bounds_under(pointer, window).is_some()
             && let Some(delay) = self.list_peek_delay()
         {
-            let task = after_rest(delay, true, window, cx, move |this, pointer, _, cx| {
+            let task = after_rest(delay, true, window, cx, move |this, pointer, window, cx| {
                 let _ = this.update(cx, |p, cx| {
                     if p.contents.wait.finish_wait(&row.source)
                         && let Some(pos) = pointer
                         && !p.contains_pointer(pos)
                         && let Some(current) = p.contents.hovered.as_ref()
                         && current.source == row.source && current.path == row.path
-                        && let Some(req) = current.clone().request(pos)
+                        && let Some(req) = current.clone().request(pos, window)
                     {
                         p.request(req, cx);
                     }
@@ -261,7 +283,7 @@ impl NotePeek {
         if ev.pressed_button.is_some() {
             return;
         }
-        self.contents.hovered.take_if(|row| !row.bounds.get().is_some_and(|b| b.contains(&ev.position)));
+        self.contents.hovered.take_if(|row| row.bounds_under(ev.position, window).is_none());
         self.follow_contents(ctrl, ev.position, window, cx);
     }
 
@@ -327,9 +349,10 @@ pub(crate) fn contents_events(weak: WeakEntity<NotePeek>) -> impl IntoElement {
 }
 
 /// Where the pointer rests, for a change of Ctrl without a move; `None` once
-/// it has left the window. The test window never counts as hovered.
+/// it has left the window, or while another window has the focus. The test
+/// window never counts as hovered.
 pub(crate) fn resting_pointer(window: &Window) -> Option<Point<Pixels>> {
-    (cfg!(test) || window.is_window_hovered()).then(|| window.mouse_position())
+    (cfg!(test) || (window.is_window_active() && window.is_window_hovered())).then(|| window.mouse_position())
 }
 
 /// Shared hover-guard policy for list-opened previews (backlinks, tree, search).
@@ -358,24 +381,25 @@ mod tests {
         PeekSourceKind::SearchResult { row }
     }
 
+    #[cfg(feature = "shot")]
     #[test]
-    fn the_contents_row_must_still_contain_the_pointer_when_the_wait_ends() {
-        use gpui::{Bounds, point, px, size};
+    fn a_contents_row_painted_elsewhere_is_no_longer_under_the_pointer() {
+        use gpui::{point, px, size};
 
         let row = ContentsRow {
             peek: WeakEntity::new_invalid(),
             source: PeekSourceKind::ContentsRow { list: EntityId::from(1u64), key: "a".into() },
             path: "a.md".into(),
             library_root: None,
-            bounds: BoundsCell::default(),
+            place: Rc::default(),
         };
         let first = Bounds::new(point(px(8.0), px(8.0)), size(px(80.0), px(24.0)));
         let next = Bounds::new(point(px(8.0), px(48.0)), first.size);
-        row.bounds.set(Some(first));
+        row.place.set(Some((HitboxId::placeholder(), first)));
         let waiting = row.clone();
-        row.bounds.set(Some(next));
-        assert!(waiting.request(first.center()).is_none());
-        assert!(row.request(next.center()).is_some());
+        row.place.set(Some((HitboxId::placeholder(), next)));
+        assert!(waiting.painted_at(first.center()).is_none());
+        assert!(waiting.painted_at(next.center()).is_some());
     }
 
     #[test]

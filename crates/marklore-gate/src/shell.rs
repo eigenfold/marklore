@@ -1216,6 +1216,7 @@ impl Shell {
         ) {
             self.activate(next_ix, window, cx);
         } else {
+            self.on_tab_activated_for_peek(ix, cx);
             self.follow_active_tree(cx);
             self.outline_view.update(cx, |ov, cx| {
                 ov.set_items(std::rc::Rc::new(Vec::new()), true, cx);
