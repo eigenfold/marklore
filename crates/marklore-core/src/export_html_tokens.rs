@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use super::tag_name_and_rest;
+
 #[derive(Clone, Copy)]
 pub(super) struct HtmlTag<'a> {
     pub(super) name: &'a str,
@@ -30,11 +32,13 @@ impl HtmlToken<'_> {
     }
 }
 
-/// A tag walk for HTML that has passed the document preflight.
+/// A walk over the tags of raw HTML.
 pub(super) struct HtmlTokens<'a> {
     src: &'a str,
     pos: usize,
     tag_ends: Option<HashMap<usize, usize>>,
+    whole_block: bool,
+    comment_close_missing: bool,
 }
 
 impl<'a> HtmlTokens<'a> {
@@ -43,12 +47,24 @@ impl<'a> HtmlTokens<'a> {
             src,
             pos: 0,
             tag_ends: None,
+            whole_block: false,
+            comment_close_missing: false,
         }
+    }
+
+    /// As the reader shows a raw block: a comment is one token without a tag,
+    /// and so is a `<script>` or `<style>` with its body. An unclosed `<!--` is text.
+    pub(super) fn whole_block(src: &'a str) -> Self {
+        Self { whole_block: true, ..Self::new(src) }
+    }
+
+    pub(super) fn collect(mut self) -> Vec<HtmlToken<'a>> {
+        std::iter::from_fn(|| self.next()).collect()
     }
 
     pub(super) fn can_join_next_block(&self) -> bool {
         // The fallback tag index also signals an overlapping malformed quote.
-        self.tag_ends.is_none()
+        self.tag_ends.is_none() && !self.comment_close_missing
     }
 
     pub(super) fn next(&mut self) -> Option<HtmlToken<'a>> {
@@ -56,6 +72,17 @@ impl<'a> HtmlTokens<'a> {
         while let Some(rel) = src[self.pos..].find('<') {
             let start = self.pos + rel;
             self.pos = start + 1;
+            if self.whole_block && src[start..].starts_with("<!--") {
+                if self.comment_close_missing {
+                    continue;
+                }
+                let Some(len) = src[start + 4..].find("-->") else {
+                    self.comment_close_missing = true;
+                    continue;
+                };
+                self.pos = start + 4 + len + 3;
+                return Some(HtmlToken { start, end: self.pos, tag: None });
+            }
             let after_lt = &src[self.pos..];
             let closing = after_lt.starts_with('/');
             let name = after_lt.strip_prefix('/').unwrap_or(after_lt);
@@ -71,6 +98,12 @@ impl<'a> HtmlTokens<'a> {
             let name = &name[..gt - start - 1 - usize::from(closing)];
             let name = name.split(|c: char| c.is_ascii_whitespace() || c == '/').next().unwrap_or("");
             let self_close = !closing && src[start..self.pos].ends_with("/>");
+            if self.whole_block && !closing && !self_close
+                && (name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style"))
+            {
+                self.pos = skip_raw_close(src.as_bytes(), self.pos, name.as_bytes());
+                return Some(HtmlToken { start, end: self.pos, tag: None });
+            }
             let tag = (!name.starts_with(['!', '?'])).then_some(HtmlTag { name, closing, self_close });
             return Some(HtmlToken { start, end: self.pos, tag });
         }
@@ -121,4 +154,226 @@ impl<'a> HtmlTokens<'a> {
         }
         None
     }
+}
+
+/// One token yielded by `scan_html_parts`: its byte span in the input and,
+/// when it is an HTML tag, `(closing, lowercase_tag_name, self_close)`.
+pub struct HtmlPart {
+    pub range: std::ops::Range<usize>,
+    pub tag: Option<(bool, String, bool)>,
+}
+
+fn find_tag_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        } else if b == b'<' {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn next_tag_end(s: &str, lt: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let next = *bytes.get(lt + 1)?;
+    if next == b'/' {
+        bytes
+            .get(lt + 2)
+            .is_some_and(u8::is_ascii_alphabetic)
+            .then(|| find_tag_end(s, lt + 2))
+            .flatten()
+    } else if next.is_ascii_alphabetic() || next == b'!' || next == b'?' {
+        find_tag_end(s, lt + 2)
+    } else {
+        None
+    }
+}
+
+fn has_tag_delim(b: u8) -> bool {
+    matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Whether `comment` opens a delimited `<script` tag before any delimited `</script`.
+fn script_comment_opens_before_close(comment: &[u8]) -> bool {
+    const TAG: &[u8] = b"script";
+    let mut i = 0;
+    while i + 1 + TAG.len() < comment.len() {
+        if comment[i] == b'<' {
+            if comment[i + 1] == b'/'
+                && i + 2 + TAG.len() < comment.len()
+                && comment[i + 2..i + 2 + TAG.len()].eq_ignore_ascii_case(TAG)
+                && has_tag_delim(comment[i + 2 + TAG.len()])
+            {
+                return false;
+            }
+            if comment[i + 1..i + 1 + TAG.len()].eq_ignore_ascii_case(TAG)
+                && has_tag_delim(comment[i + 1 + TAG.len()])
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// One past the matching `</tag …>` closing a raw-text element starting at
+/// `from`, or `bytes.len()` when unclosed (or for `<plaintext>`).
+fn skip_raw_close(bytes: &[u8], from: usize, tag: &[u8]) -> usize {
+    if tag == b"plaintext" {
+        return bytes.len();
+    }
+    let is_script = tag.eq_ignore_ascii_case(b"script");
+    let mut comment_close_missing = false;
+    let mut checked_comment_end = 0usize;
+    let mut i = from;
+    while i + 2 + tag.len() < bytes.len() {
+        if is_script
+            && !comment_close_missing
+            && i + 4 > checked_comment_end
+            && bytes[i..].starts_with(b"<!--")
+        {
+            match find_bytes(&bytes[i + 4..], b"-->") {
+                Some(rel) => {
+                    let end = i + 4 + rel;
+                    if script_comment_opens_before_close(&bytes[i + 4..end]) {
+                        i = end + 3;
+                        continue;
+                    }
+                    checked_comment_end = end;
+                }
+                None => comment_close_missing = true,
+            }
+        }
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + tag.len()].eq_ignore_ascii_case(tag)
+            && has_tag_delim(bytes[i + 2 + tag.len()])
+        {
+            return bytes[i + 2 + tag.len()..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map_or(bytes.len(), |off| i + 2 + tag.len() + off + 1);
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Walks `s` using the exporter's HTML tag boundaries, omitting HTML comments
+/// and the bodies of `raw_tags` (`<script>`, `<style>`, …). Offsets where
+/// `is_html` returns `false` stay text so tags inside formulas or code never
+/// open or close HTML elements.
+pub fn scan_html_parts(
+    s: &str,
+    raw_tags: &[&str],
+    is_html: impl Fn(usize) -> bool,
+) -> Vec<HtmlPart> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    let mut text_start = 0;
+    let mut comment_close_missing = false;
+    while pos < bytes.len() {
+        let Some(rel) = s[pos..].find('<') else {
+            break;
+        };
+        let lt = pos + rel;
+        if !is_html(lt) {
+            pos = lt + 1;
+            continue;
+        }
+        let rest = &s[lt..];
+        if rest.starts_with("<!--") {
+            if !comment_close_missing {
+                if let Some(e) = rest[4..].find("-->") {
+                    if text_start < lt {
+                        out.push(HtmlPart { range: text_start..lt, tag: None });
+                    }
+                    pos = lt + 4 + e + 3;
+                    text_start = pos;
+                    continue;
+                }
+                comment_close_missing = true;
+            }
+            pos = lt + 1;
+            continue;
+        }
+        let Some(end) = next_tag_end(s, lt) else {
+            pos = lt + 1;
+            continue;
+        };
+        if text_start < lt {
+            out.push(HtmlPart { range: text_start..lt, tag: None });
+        }
+        let slice = &s[lt..=end];
+        if let Some((closing, tag, _, self_close)) = tag_name_and_rest(slice.trim()) {
+            if !closing && !self_close && raw_tags.contains(&tag.as_str()) {
+                pos = skip_raw_close(bytes, end + 1, tag.as_bytes());
+                text_start = pos;
+                continue;
+            }
+            out.push(HtmlPart {
+                range: lt..end + 1,
+                tag: Some((closing, tag, self_close)),
+            });
+        } else {
+            out.push(HtmlPart { range: lt..end + 1, tag: None });
+        }
+        pos = end + 1;
+        text_start = pos;
+    }
+    if text_start < s.len() {
+        out.push(HtmlPart { range: text_start..s.len(), tag: None });
+    }
+    out
+}
+
+pub(crate) fn split_tags_and_text(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    let mut text_start = 0;
+    while pos < bytes.len() {
+        let Some(rel) = s[pos..].find('<') else {
+            break;
+        };
+        let lt = pos + rel;
+        let rest = &s[lt..];
+        let tag_end = if rest.starts_with("<!--") {
+            rest[4..].find("-->").map(|e| lt + 4 + e + 2)
+        } else {
+            next_tag_end(s, lt)
+        };
+        if let Some(end) = tag_end {
+            if text_start < lt {
+                out.push(&s[text_start..lt]);
+            }
+            out.push(&s[lt..=end]);
+            pos = end + 1;
+            text_start = pos;
+        } else {
+            pos = lt + 1;
+        }
+    }
+    if text_start < s.len() {
+        out.push(&s[text_start..]);
+    }
+    out
 }

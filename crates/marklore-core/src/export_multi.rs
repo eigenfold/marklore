@@ -2208,9 +2208,9 @@ mod tests {
     }
 
     #[test]
-    fn combined_export_prescans_headings_with_legacy_parser() {
+    fn combined_export_prescans_headings_around_math_that_crosses_html() {
         let root = std::env::temp_dir();
-        let md = "# First\n\nEquation: \\(a\n<div>\nb\\)\n# Second\n\n<!-- legacy -->\n";
+        let md = "# First\n\nEquation: \\(a\n<div>\nb\\)\n# Second\n\n<!-- note -->\n";
         let plan = plan_tab_group_export(vec![
             (Some(root.join("example.md")), "example".to_string(), md.to_string()),
         ]);
