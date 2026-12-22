@@ -875,7 +875,7 @@ fn read_meta_prefix(file: &mut File) -> io::Result<Vec<u8>> {
             break;
         }
         let before = buf.len();
-        file.by_ref().take(want as u64).read_to_end(&mut buf)?;
+        Read::by_ref(file).take(want as u64).read_to_end(&mut buf)?;
         if buf.len() - before < want || buf.len() >= max || !needs_more_for_heading(&buf) {
             break;
         }
