@@ -1613,6 +1613,9 @@ impl Editor {
         self.clear_index_focus();
         self.clear_pointer_competing_scroll();
         self.drag.gap_origin = None;
+        self.drag.last_pos = press_pos;
+        self.drag.follows_page = false;
+        self.drag.before_draw = None;
         self.dismiss_link_tooltip(true, cx);
         // The formula being edited: a single press leaves the popover as it is;
         // a double click cancels it so the formula is selected whole.
@@ -1758,7 +1761,9 @@ impl Editor {
         self.autoscroll = None;
         self.autoscroll_task = None;
         self.drag.last_pos = None;
+        self.drag.follows_page = false;
         self.drag.gap_origin = None;
+        self.drag.before_draw = None;
         self.drag.pending_drag_sample = None;
         if self.release_atom_press(window, cx) {
             return;
@@ -1804,33 +1809,24 @@ impl Editor {
 
     /// The pointer moved with a drag going on: past the top or bottom of the
     /// view, scroll that way (as a browser does) until it comes back.
-    pub(crate) fn drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+    pub(crate) fn drag_move(&mut self, ev: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
         if ev.pressed_button != Some(MouseButton::Left) {
             self.autoscroll = None;
             return;
         }
-        self.drag.last_pos = Some(ev.position);
-        if let Some(p) = self.pressed.as_mut()
-            && let Some(down) = p.press_pos
-        {
-            let dx = f32::from(ev.position.x - down.x).abs();
-            let dy = f32::from(ev.position.y - down.y).abs();
-            if dx > 4.0 || dy > 4.0 {
-                p.moved = true;
-            }
-        }
-        self.promote_pending_atom_drag(ev, cx);
+        self.note_drag_position(ev, cx);
         let view = self.effective_drag_viewport();
         let y = ev.position.y;
         if y >= view.top() && y < view.bottom() {
             self.autoscroll = None;
             self.drag.pending_drag_sample = None;
-            self.drag_pointer_in_viewport(ev, cx);
+            self.drag_pointer_in_viewport(ev.position, window, cx);
             return;
         }
         if !self.dragging {
             return;
         }
+        self.flush_drag_move(cx);
         self.autoscroll = Some(ev.position);
         if self.smooth_scroll.is_animating() {
             self.smooth_scroll.cancel();
@@ -1871,9 +1867,13 @@ impl Editor {
             self.smooth_scroll.cancel();
         }
         let before_top = self.list.logical_scroll_top();
+        // A note that fits has no end to be scrolled to (`None`).
+        let (_, content, shown) = self.list.estimated_scroll_metrics();
         let already_clamped = (up && before_top.item_ix == 0 && before_top.offset_in_item <= px(0.0))
-            || (!up && self.list.is_scrolled_to_end() == Some(true));
+            || (!up && (content <= shown || self.list.is_scrolled_to_end() == Some(true)));
         if already_clamped {
+            self.drag.pending_drag_sample = Some(pos);
+            cx.notify();
             self.autoscroll = None;
             self.autoscroll_task = None;
             return false;
@@ -1883,8 +1883,7 @@ impl Editor {
         let at_clamp = (up && after_top.item_ix == 0 && after_top.offset_in_item <= px(0.0))
             || (!up && (self.list.is_scrolled_to_end() == Some(true) || after_top.item_ix >= self.list.item_count()))
             || after_top == before_top;
-        let edge = if up { view.top() + px(2.0) } else { (view.bottom() - px(2.0)).max(view.top()) };
-        self.drag.pending_drag_sample = Some(gpui::point(pos.x, edge));
+        self.drag.pending_drag_sample = Some(pos);
         cx.notify();
         if at_clamp {
             self.autoscroll = None;
@@ -3974,6 +3973,7 @@ impl Editor {
         self.drag.pending_pin = None;
         if self.dragging {
             self.drag.pending_drag_sample = self.drag.last_pos;
+            self.drag.follows_page = true;
         }
         self.emit_event(EditorEvent::ManualScroll, cx);
     }
@@ -4526,7 +4526,7 @@ impl Render for Editor {
         let inset = px(self.toolbar_note_top(window).max(Self::breadcrumb_bar_height()));
         crate::smooth_scroll::set_first_item_inset(&self.list, &mut self.note_top_inset, inset);
         self.sync_cached_hit_positions();
-        self.begin_hit_frame();
+        self.begin_hit_frame(self.last_list_w);
         self.snapshot_bubble_anchor();
         // Recompute section places only when document content or zoom size changes.
         let font_px = f32::from(self.style.size);
@@ -4699,10 +4699,10 @@ impl Render for Editor {
                 e.focus_bubble(window, cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|e, ev: &gpui::MouseUpEvent, window, cx| {
-                if !e.handle_index_drag_up(ev.position, cx) { e.release(window, cx); }
+                if !e.handle_index_drag_up(ev.position, cx) { e.release_at(ev, window, cx); }
             }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|e, ev: &gpui::MouseUpEvent, window, cx| {
-                if !e.handle_index_drag_up(ev.position, cx) { e.release(window, cx); }
+                if !e.handle_index_drag_up(ev.position, cx) { e.release_at(ev, window, cx); }
             }))
             // A drag past the window's edge: the window holds the mouse, but
             // no element is under the pointer there, so this listens to every
@@ -5072,7 +5072,7 @@ impl Render for Editor {
                             ),
                     )
                     .children(self.render_find_bar(window, cx))
-                    .children(self.render_image_overlay(&this, cx))
+                    .children(self.render_image_overlay(&this))
                     .children(self.render_editing_toolbar(window, cx))
                     .when(!self.has_l3_modal(), |d| {
                         d.children(self.render_bubble(window, cx))
@@ -5237,6 +5237,7 @@ impl EntityInputHandler for Editor {
     }
 
     fn replace_text_in_range(&mut self, range_utf16: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_drag_move(cx);
         if self.editable && !(self.library_root.is_some() && !self.focus.is_focused(window)) {
             self.commit_pending_source(cx);
         }
@@ -5252,6 +5253,7 @@ impl EntityInputHandler for Editor {
         {
             return;
         }
+        self.stop_drag();
         // Typing `$` in Edit mode (when popover is enabled for inline formulas
         // and not escaped by `\`) opens the inline formula popover immediately.
         let cfg = crate::settings::current();
@@ -5304,6 +5306,7 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.flush_drag_move(cx);
         if self.editable && !(self.library_root.is_some() && !self.focus.is_focused(window)) {
             self.commit_pending_source(cx);
         }
@@ -5319,6 +5322,7 @@ impl EntityInputHandler for Editor {
         {
             return;
         }
+        self.stop_drag();
         let clean: String = text.chars().filter(|&c| !matches!(c, '\n' | '\r')).collect();
         if clean.is_empty() {
             if let Some(composition) = self.composition_before.take() {

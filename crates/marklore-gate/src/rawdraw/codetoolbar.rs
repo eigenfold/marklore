@@ -12,13 +12,11 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, CursorStyle, ElementId, Entity, FocusHandle, Focusable, Hsla,
+    AnyElement, App, Bounds, CursorStyle, ElementId, Entity, EntityId, FocusHandle, Focusable, Hsla,
     KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, RenderOnce, ScrollHandle, Size,
     Subscription, TextAlign, Window, actions, canvas, div, fill, linear_color_stop,
     linear_gradient, point, px, relative, size,
 };
-#[cfg(feature = "shot")]
-use gpui::EntityId;
 use marklore_core::codeblock::CodeBlock;
 use marklore_core::diffview::LineKind;
 use marklore_core::edit::{Flat, TextPath};
@@ -45,7 +43,7 @@ const MENU_MAX_HEIGHT: f32 = 240.0;
 const FIELD_WIDTH: f32 = 132.0;
 const FOLD_MAX_LINES: usize = 30;
 const FOLD_MAX_CHARS: usize = 4000;
-const FOLD_COLLAPSED_EM: f32 = 18.0;
+pub(crate) const FOLD_COLLAPSED_EM: f32 = 18.0;
 const FOLD_FADE_EM: f32 = 7.0;
 
 pub(crate) fn code_line_count(source: &str) -> usize {
@@ -59,6 +57,35 @@ pub(crate) fn code_line_count(source: &str) -> usize {
 pub(crate) fn code_fold_lines(source: &str) -> Option<usize> {
     let lines = code_line_count(source);
     (lines > FOLD_MAX_LINES || source.encode_utf16().count() > FOLD_MAX_CHARS).then_some(lines)
+}
+
+/// Drawn height cap for a code block at `path` when folded (or mid-fold).
+/// Returns `None` when the block is drawn at its full unfolded height.
+pub(crate) fn code_drawn_height_cap(
+    ed: &Editor,
+    ed_id: EntityId,
+    path: &TextPath,
+    source: &str,
+    font_px: f32,
+) -> Option<f32> {
+    if ed.editable {
+        return None;
+    }
+    let cb = marklore_core::codeblock::parse(source)?;
+    if display_lang_label(&cb.params).eq_ignore_ascii_case("mermaid") {
+        return None;
+    }
+    code_fold_lines(&cb.text)?;
+    let is_collapsed = !ed.is_code_open(path);
+    let m = toolbar_metrics(crate::settings::current().reading_style);
+    let chrome_h = m.min_h.max(m.btn_min_h + m.pad_t + m.pad_b) + 2.0;
+    let fold_key = crate::motion::FoldKey::Code(path.clone());
+    if let Some(frame) = crate::motion::fold_state(ed_id, &fold_key)
+        && frame.target_expanded != is_collapsed
+    {
+        return (!frame.need_measure || frame.target_expanded).then_some(frame.cur_h + chrome_h);
+    }
+    is_collapsed.then(|| font_px * 0.84 * FOLD_COLLAPSED_EM + chrome_h)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

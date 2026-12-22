@@ -10,12 +10,13 @@ use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, MouseDownEvent, Window, div, point, px};
+use gpui::{AnyElement, Bounds, Context, Entity, MouseDownEvent, Pixels, Point, Window, div, point, px};
 use marklore_core::edit::{Caret, Flat, TextPath};
 
 use crate::editor::Editor;
 use crate::highlight::{canonical_lang, spans};
-use crate::textblock::{CodeSpan, TextStyle};
+use crate::quoteedit::{CodeClip, PointerTarget};
+use crate::textblock::{BlockLayout, CodeSpan, TextStyle};
 
 const MAX_HIGHLIGHT_CHARS: usize = 100_000;
 const MAX_CACHE_ENTRIES: usize = 256;
@@ -201,6 +202,75 @@ impl Editor {
         let y = local.y.max(px(0.0)).min((bounds.size.height - px(1.0)).max(px(0.0)));
         let at = lay.index_for(point(local.x, y));
         self.click(Caret { path: path.clone(), at }, ev.modifiers.shift, ev.click_count, None, window, cx);
+    }
+
+    /// Where the code block at `path` was painted at this document revision.
+    /// Only code cards record a clip, so one of this revision is a code block's.
+    pub(crate) fn code_clip(&self, path: &TextPath) -> Option<CodeClip> {
+        let found = self.drag_state().code_clips.borrow().get(path).copied();
+        found.filter(|&(rev, _)| rev == self.doc_rev).map(|(_, clip)| clip)
+    }
+
+    /// The painted text blocks a pointer over, beside or between them may
+    /// resolve to, with the bounds they are measured by. Unlike `painted_for`,
+    /// an unwrapped code block stays in reach from beside its frame and from
+    /// its toolbar, as a wrapped one does; it is as wide as its frame, not as
+    /// its longest line. When `keep_folded_below` is set, a folded code block
+    /// stays in reach below its frame, clamped to the frame's bottom.
+    pub(crate) fn painted_beside(&self, pos: Point<Pixels>, keep_folded_below: bool) -> impl Iterator<Item = (&TextPath, Bounds<Pixels>, &BlockLayout)> {
+        let clips = self.drag_state().code_clips.borrow();
+        self.painted.iter().filter_map(move |(path, (text, lay))| {
+            let mut shown = *text;
+            match clips.get(path).filter(|(rev, _)| *rev == self.doc_rev).map(|&(_, clip)| clip) {
+                Some(CodeClip::Scroll(frame)) => {
+                    let folded = text.top() + lay.height > frame.bottom();
+                    if folded && pos.y >= frame.bottom() && (!keep_folded_below || frame.bottom() <= text.top()) {
+                        return None;
+                    }
+                    let h = if folded { (frame.bottom() - text.top()).max(px(0.0)) } else { lay.height };
+                    shown.origin.x = frame.left();
+                    shown.size = gpui::size(frame.size.width, h);
+                }
+                Some(CodeClip::Folded(frame)) => {
+                    if pos.y >= frame.bottom() && (!keep_folded_below || frame.bottom() <= text.top()) {
+                        return None;
+                    }
+                    shown.size.height = (frame.bottom() - text.top()).min(lay.height).max(px(0.0));
+                }
+                Some(CodeClip::Body(_)) | None => {}
+            }
+            (!self.table_hits.hides(path, pos)).then_some((path, shown, &**lay))
+        })
+    }
+
+    /// `target` with a place in a line of an unwrapped or folded code block
+    /// read inside its frame: from beside the frame it is where the line meets
+    /// that edge, and below a folded card it stays on the last visible line.
+    pub(crate) fn hit_in_code_frame(&self, target: Option<PointerTarget>, pos: Point<Pixels>) -> Option<PointerTarget> {
+        if let Some(PointerTarget::Text(caret, _)) = &target
+            && let Some(clip) = self.code_clip(&caret.path)
+            && let Some((text, lay)) = self.painted.get(&caret.path)
+        {
+            let bottom = text.top() + lay.height;
+            match clip {
+                CodeClip::Scroll(frame) if pos.y >= text.top() => {
+                    let folded = bottom > frame.bottom();
+                    if pos.y < bottom || folded {
+                        let x = pos.x.max(frame.left()).min(frame.right());
+                        let y = if folded { pos.y.min((frame.bottom() - px(1.0)).max(text.top())) } else { pos.y };
+                        let (at, upstream) = lay.hit_for(point(x, y) - text.origin);
+                        return Some(PointerTarget::Text(Caret { path: caret.path.clone(), at }, upstream));
+                    }
+                }
+                CodeClip::Folded(frame) if bottom > frame.bottom() && pos.y >= frame.bottom() => {
+                    let y = (frame.bottom() - px(1.0)).max(text.top());
+                    let (at, upstream) = lay.hit_for(point(pos.x, y) - text.origin);
+                    return Some(PointerTarget::Text(Caret { path: caret.path.clone(), at }, upstream));
+                }
+                _ => {}
+            }
+        }
+        target
     }
 
     /// Up or Down from the first or last line when a code block is involved.

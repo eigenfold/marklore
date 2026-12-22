@@ -1,7 +1,8 @@
 //! Editor link resolution, Ctrl+click opening, same-note heading scroll, and
 //! delayed hover tooltips matching the Marklore Electron editor.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
@@ -528,8 +529,8 @@ fn walk_anchor_exact(doc: &Document, anchor: &str) -> Option<(TextPath, String)>
 /// before they followed Electron's pattern from Rust's character classes
 /// ([`legacy_heading_slug`]). When the two compatibility forms name different
 /// headings in the same note, treat the anchor as ambiguous (`None`).
-fn older_heading_form(doc: &Document, anchor: &str) -> Option<(TextPath, String)> {
-    let raw = raw_line_heading(doc, anchor);
+fn older_heading_form(doc: &Document, raw: &RawHeadings, anchor: &str) -> Option<(TextPath, String)> {
+    let raw = raw_line_heading(doc, raw, anchor);
     let mut slugger = Slugger::default();
     let legacy = for_each_heading(doc, |path, _, content, _| {
         let text = heading_text(content);
@@ -544,25 +545,55 @@ fn older_heading_form(doc: &Document, anchor: &str) -> Option<(TextPath, String)
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread read a whole note's heading lines, and reparsed
+    /// one list for its headings (tests only).
+    pub(crate) static HEADING_READS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// What [`raw_line_heading`] needs from the whole note, whichever anchor it
+/// looks for: the note's text and the headings the link index reads in it.
+struct RawHeadings {
+    text: String,
+    /// Each top-level block's bytes in `text`.
+    ranges: Vec<Range<usize>>,
+    /// Line and slug of each heading the index reads.
+    heads: Vec<(u32, String)>,
+    /// Where each line starts in `text`; lines count from after a byte order mark.
+    starts: Vec<usize>,
+    /// Heading spans of the lists reparsed so far, by block.
+    reparsed: RefCell<HashMap<usize, Vec<Option<Range<usize>>>>>,
+}
+
+impl RawHeadings {
+    fn new(doc: &Document) -> Self {
+        #[cfg(test)]
+        HEADING_READS.with(|n| n.set((n.get().0 + 1, n.get().1)));
+        let (text, ranges) = doc.save_with_ranges();
+        let bom = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
+        let body = &text[bom..];
+        let heads = marklore_index::parse::parse_note(body, "")
+            .anchors
+            .into_iter()
+            .filter(|a| a.heading_kind)
+            .map(|a| (a.line, a.id))
+            .collect();
+        let starts =
+            std::iter::once(bom).chain(body.match_indices('\n').map(|(at, _)| bom + at + 1)).collect();
+        Self { text, ranges, heads, starts, reparsed: RefCell::default() }
+    }
+}
+
 /// The heading Electron's link picker would have named `anchor`. The picker
 /// takes its anchors from the link index, which slugs each heading's
 /// Markdown line (inline HTML tags left out) and numbers repeats over the
 /// lines it reads as headings: not those after `>` or a list marker. So `See
 /// [A](a.md)` gives `see-aamd` and `A**Σ**` gives `aσ` there.
-fn raw_line_heading(doc: &Document, anchor: &str) -> Option<(TextPath, String)> {
-    let (text, ranges) = doc.save_with_ranges();
-    let bom = if text.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
-    let body = &text[bom..];
-    let heads: Vec<(u32, String)> = marklore_index::parse::parse_note(body, "")
-        .anchors
-        .into_iter()
-        .filter(|a| a.heading_kind)
-        .map(|a| (a.line, a.id))
-        .collect();
+fn raw_line_heading(doc: &Document, raw: &RawHeadings, anchor: &str) -> Option<(TextPath, String)> {
+    let RawHeadings { text, ranges, heads, starts, reparsed } = raw;
     let hit = heads.iter().position(|(_, id)| id == anchor)?;
-    let starts: Vec<usize> =
-        std::iter::once(0).chain(body.match_indices('\n').map(|(at, _)| at + 1)).collect();
-    let line_start = |line: u32| Some(bom + *starts.get((line as usize).checked_sub(1)?)?);
+    let line_start = |line: u32| starts.get((line as usize).checked_sub(1)?).copied();
     let block_of = |line| {
         let at = line_start(line)?;
         ranges.iter().position(|r| r.start <= at && at < r.end)
@@ -578,17 +609,23 @@ fn raw_line_heading(doc: &Document, anchor: &str) -> Option<(TextPath, String)> 
     if paths.is_empty() {
         return None;
     }
+    let mut reparsed = reparsed.borrow_mut();
     let path = if matches!(doc.blocks[block].block, Block::Heading { .. }) {
         paths.into_iter().next()?
     } else {
         let block_range = &ranges[block];
         let block_text = &text[block_range.clone()];
         let spans = if let Some(cached) = doc.slot_heading_spans_matching(block, block_text) {
-            Some(std::borrow::Cow::Borrowed(cached))
+            Some(cached)
         } else if paths.len() > 1
             && paths.iter().any(|p| p.steps.iter().any(|s| matches!(s, Step::List(..))))
         {
-            Some(doc.block_heading_spans(block, block_text))
+            let spans = reparsed.entry(block).or_insert_with(|| {
+                #[cfg(test)]
+                HEADING_READS.with(|n| n.set((n.get().0, n.get().1 + 1)));
+                doc.block_heading_spans(block, block_text).into_owned()
+            });
+            Some(spans.as_slice())
         } else {
             None
         };
@@ -692,12 +729,45 @@ pub(crate) fn find_anchor_path_exact(doc: &Document, anchor: &str) -> Option<(Te
     None
 }
 
+/// Looks up any number of anchors in one document. The older heading forms
+/// need the whole note's text: it is written and read once, for the first
+/// anchor that has no exact match, and kept for the others. The document
+/// stays borrowed, so a lookup never outlives an edit.
+pub(crate) struct AnchorLookup<'a> {
+    doc: &'a Document,
+    raw: OnceCell<RawHeadings>,
+}
+
+impl<'a> AnchorLookup<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        Self { doc, raw: OnceCell::new() }
+    }
+
+    pub(crate) fn doc(&self) -> &'a Document {
+        self.doc
+    }
+
+    /// [`find_anchor_path`] in this document.
+    pub(crate) fn path(&self, anchor: &str) -> Option<(TextPath, String)> {
+        find_anchor_path_exact(self.doc, anchor).or_else(|| {
+            let raw = self.raw.get_or_init(|| RawHeadings::new(self.doc));
+            older_heading_form(self.doc, raw, anchor)
+        })
+    }
+
+    /// [`find_heading_block`] in this document.
+    pub(crate) fn block(&self, anchor: &str) -> Option<(usize, String)> {
+        self.path(anchor).map(|(p, label)| (p.block, label))
+    }
+}
+
 /// Finds the nested block path and display label matching `anchor`
 /// (heading slug with Electron's deduplication, explicit `<a id="...">`,
 /// or `^block-id` suffix across top-level blocks, lists, quotes, and details;
 /// failing those, a heading named in a form earlier versions wrote).
+/// For several anchors of one document, use one [`AnchorLookup`].
 pub fn find_anchor_path(doc: &Document, anchor: &str) -> Option<(TextPath, String)> {
-    find_anchor_path_exact(doc, anchor).or_else(|| older_heading_form(doc, anchor))
+    AnchorLookup::new(doc).path(anchor)
 }
 
 /// Returns the paths of all enclosing `<details>` blocks whose body contains `path`.
@@ -721,7 +791,7 @@ pub fn enclosing_details_paths(path: &TextPath) -> Vec<TextPath> {
 /// Finds the top-level block index and display label matching `anchor`
 /// (heading slug with Electron's deduplication, or an explicit `<a id="...">`).
 pub fn find_heading_block(doc: &Document, anchor: &str) -> Option<(usize, String)> {
-    find_anchor_path(doc, anchor).map(|(p, label)| (p.block, label))
+    AnchorLookup::new(doc).block(anchor)
 }
 
 fn read_note_title(path: &Path) -> Option<String> {
@@ -835,7 +905,7 @@ pub(crate) fn dispatch_editor_pointer_move(
     };
     if needs_update {
         ed.update(cx, |e, cx| {
-            e.drag_move(ev, cx);
+            e.drag_move(ev, window, cx);
             e.on_link_pointer_move(ev, over, cx);
             e.on_backlinks_pointer_move(
                 ev.position,
@@ -852,7 +922,7 @@ impl Editor {
     pub(crate) fn needs_post_paint(&self, window: &Window) -> bool {
         self.painted_doc_rev != self.doc_rev
             || (!self.bubble.is_shown() && self.bubble.focus.is_focused(window))
-            || self.sel().is_some()
+            || (!self.dragging && self.sel().is_some())
             || self.bubble.anchor.is_some()
             || self.bubble.is_shown()
             || self.has_pending_heading()
@@ -1763,7 +1833,7 @@ mod tests {
 
         // An empty indexed list heading must not snap to `First`.
         let empty = Document::open("- ## First\n\n  ##\n");
-        let got = raw_line_heading(&empty, "section");
+        let got = raw_line_heading(&empty, &RawHeadings::new(&empty), "section");
         assert_ne!(
             got.as_ref().map(|(p, _)| p),
             Some(&TextPath { block: 0, steps: vec![Step::List(0, 0)], cell: None }),
@@ -1776,7 +1846,46 @@ mod tests {
 
         // An unrendered heading inside raw HTML in a list must not snap to `First`.
         let ghost = Document::open("- ## First\n\n  <div>\n  ## Ghost\n  </div>\n");
-        assert_eq!(raw_line_heading(&ghost, "ghost"), None);
+        assert_eq!(raw_line_heading(&ghost, &RawHeadings::new(&ghost), "ghost"), None);
+    }
+
+    /// One lookup shared by many anchors answers as a lookup of its own for each,
+    /// and reads the note, and an edited list in it, once.
+    #[test]
+    fn a_shared_anchor_lookup_reads_the_note_once() {
+        let src = "\u{feff}# Note\n\n## See [Foo](bar.md)\n\nBody <a id=\"spot\"></a> ^mark\n\n\
+                   - item\n\n  ## [Target](x.md)\n\n  ## [Other](y.md)\n\n## A**Σ**\n";
+        let mut doc = Document::open(src);
+        let item = TextPath { block: 3, steps: vec![Step::List(0, 0)], cell: None };
+        let mut flat = doc.flat(&item).unwrap();
+        flat.insert(flat.text.len(), " edited");
+        doc.set_flat(&item, &flat);
+        let reads = |from: (usize, usize)| {
+            let now = HEADING_READS.get();
+            (now.0 - from.0, now.1 - from.1)
+        };
+
+        let shared = AnchorLookup::new(&doc);
+        let before = HEADING_READS.get();
+        for exact in ["note", "NOTE", "spot", "^mark"] {
+            assert!(shared.path(exact).is_some(), "{exact}");
+        }
+        assert_eq!(reads(before), (0, 0), "an exact match needs no whole-note read");
+        let list = |child| TextPath { block: 3, steps: vec![Step::List(0, child)], cell: None };
+        let older = [
+            ("see-foobarmd", Some(TextPath::top(1))),
+            ("targetxmd", Some(list(1))),
+            ("otherymd", Some(list(2))),
+            ("aσ", Some(TextPath::top(4))),
+            ("gone", None),
+            ("^gone", None),
+        ];
+        let got: Vec<_> = older.iter().map(|(anchor, _)| shared.path(anchor)).collect();
+        assert_eq!(reads(before), (1, 1));
+        for ((anchor, want), got) in older.iter().zip(got) {
+            assert_eq!(got, find_anchor_path(&doc, anchor), "{anchor}");
+            assert_eq!(got.map(|(path, _)| path), *want, "{anchor}");
+        }
     }
 
     #[test]

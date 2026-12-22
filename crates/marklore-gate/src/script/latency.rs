@@ -230,9 +230,153 @@ pub(super) async fn measure(
 
     let count: usize = arg.trim().parse().ok().filter(|&n| n > 0).unwrap_or(SAMPLES_PER_KIND);
     present_stats::set_live_tracking(true);
-    let result = measure_all(root, handle, any, count, cx).await;
+    let result = match arg.trim() {
+        "drag" => continuous_drag(handle, any, false, cx).await,
+        "drag-source" => continuous_drag(handle, any, true, cx).await,
+        _ => measure_all(root, handle, any, count, cx).await,
+    };
     present_stats::set_live_tracking(false);
     result
+}
+
+// Use visible, single-line plain paragraphs so interpolation stays over text
+// and does not exercise edge scrolling. Re-read after each previous release.
+#[cfg(all(windows, feature = "fast"))]
+fn drag_span(handle: ActiveWindow, source: bool, across: bool, cx: &App) -> Result<(Point<Pixels>, Point<Pixels>), String> {
+    let ed = handle.read(cx)?;
+    let mut spans = Vec::new();
+    if source {
+        let src = ed.modes.source.as_ref().ok_or("no Source view")?.read(cx);
+        let view = src.list.viewport_bounds();
+        let painted = src.painted.get(src.edit_revision()).ok_or("stale Source layout")?;
+        for &ix in painted.keys() {
+            let r = src.buf.line_range(ix);
+            if r.len() >= 16
+                && let (Some(a), Some(b)) = (src.point_for_offset(r.start), src.point_for_offset(r.end))
+                && a.y == b.y && view.contains(&a) && view.contains(&b)
+            {
+                spans.push((ix, a, b));
+            }
+        }
+    } else {
+        let view = ed.effective_drag_viewport();
+        for (path, (bounds, lay)) in &ed.painted {
+            if !path.steps.is_empty() || path.cell.is_some() || lay.flat.text.len() < 16 {
+                continue;
+            }
+            let at = |offset| {
+                let r = lay.caret_rect(offset, false);
+                bounds.origin + r.origin + point(px(1.0), r.size.height * 0.5)
+            };
+            let (a, b) = (at(0), at(lay.flat.text.len()));
+            if a.y == b.y && view.contains(&a) && view.contains(&b) {
+                spans.push((path.block, a, b));
+            }
+        }
+    }
+    spans.sort_by_key(|s| s.0);
+    if spans.len() < 3 {
+        return Err("need three visible single-line paragraphs of at least 16 bytes".into());
+    }
+    Ok((spans[0].1, spans[if across { spans.len() - 1 } else { 0 }].2))
+}
+
+#[cfg(all(windows, feature = "fast"))]
+async fn continuous_drag(handle: ActiveWindow, any: AnyWindowHandle, source: bool, cx: &mut AsyncApp) -> Result<String, String> {
+    use gpui_fast_windows::present_stats::{qpc_now, qpc_to_ms, take_timings};
+
+    fn distribution(name: &str, values: &mut [f64]) -> String {
+        values.sort_by(f64::total_cmp);
+        format!("{name}_ms_p50={:.4} {name}_ms_p95={:.4} {name}_ms_max={:.4}",
+            median(values), percentile(values, 0.95), values[values.len() - 1])
+    }
+
+    for hz in [125usize, 1000] {
+        for across in [false, true] {
+            sleep_ms(cx, SETTLE_MS).await;
+            let (a, b) = cx.update(|cx| drag_span(handle, source, across, cx))?;
+            let kind = if across { "blocks" } else { "paragraph" };
+            let label = format!("LATENCY drag {kind} source={source} hz={hz}");
+            cx.update(|cx| super::send(any, PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left, position: a, modifiers: Modifiers::default(),
+                click_count: 1, first_mouse: false,
+            }), cx))?;
+            sleep_ms(cx, DRAG_SETTLE_MS).await;
+            let mut sent = Vec::with_capacity(2 * hz);
+            let mut handlers = Vec::with_capacity(2 * hz);
+            let mut late = Vec::with_capacity(2 * hz);
+            let mut pos = a;
+            let mut selected = false;
+            let _ = take_timings();
+            let start = Instant::now();
+            // Absolute deadlines: a busy UI thread dispatches the overdue moves
+            // in order, without adding another timer interval after each one.
+            for i in 0..2 * hz {
+                let due = Duration::from_micros((i * 1_000_000 / hz) as u64);
+                if let Some(delay) = due.checked_sub(start.elapsed()) {
+                    cx.background_executor().timer(delay).await;
+                }
+                let t = 1.0 - ((i % hz) as f32 * 2.0 / hz as f32 - 1.0).abs();
+                pos = point(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+                late.push(start.elapsed().saturating_sub(due).as_secs_f64() * 1000.0);
+                let input = qpc_now();
+                cx.update(|cx| super::send(any, PlatformInput::MouseMove(MouseMoveEvent {
+                    position: pos, pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default(),
+                }), cx))?;
+                handlers.push(qpc_to_ms(qpc_now() - input));
+                sent.push(input);
+                if i % hz == hz / 2 {
+                    selected |= cx.update(|cx| handle.read(cx).is_ok_and(|ed| {
+                        if source {
+                            ed.modes.source.as_ref().is_some_and(|s| s.read(cx).buf.has_sel())
+                        } else {
+                            ed.sel().is_some()
+                        }
+                    }));
+                }
+            }
+            let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+            sleep_ms(cx, DRAG_SETTLE_MS).await;
+            let frames = take_timings();
+            cx.update(|cx| super::send(any, PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left, position: pos, modifiers: Modifiers::default(), click_count: 1,
+            }), cx))?;
+            // UI dispatch cannot interleave with drawing. Both synchronous and
+            // pre-draw selection use the last dispatch before frame begin.
+            // FrameTiming.input_qpc latches the *first* input, not the last.
+            let mut ages = Vec::new();
+            let mut scheduled = Vec::new();
+            let mut draws = Vec::new();
+            let mut shown = Vec::new();
+            for (ix, f) in frames.iter().enumerate() {
+                let n = sent.partition_point(|&q| q <= f.frame_begin_qpc);
+                if n == 0 { continue; }
+                let age = qpc_to_ms(f.present_end_qpc - sent[n - 1]);
+                ages.push(age);
+                scheduled.push(age + late[n - 1]);
+                draws.push(qpc_to_ms(f.present_end_qpc - f.frame_begin_qpc));
+                // Never attribute a later displayed frame's SyncQPCTime to a
+                // skipped one. Some drivers don't supply display statistics.
+                let display = frames[ix..].iter().find(|s| {
+                    s.stats_ok && s.shown_present_count == f.present_count && s.sync_qpc >= f.present_begin_qpc
+                }).map(|s| qpc_to_ms(s.sync_qpc - sent[n - 1]));
+                if let Some(ms) = display { shown.push(ms); }
+                log(&format!("{label} present={} move={n} age_ms={age:.4} shown_ms={display:?}", f.present_count));
+                if n == sent.len() { break; }
+            }
+            if ages.is_empty() || !selected {
+                return Err(format!("{label}: frames={} observed_selection={selected}", ages.len()));
+            }
+            let times = handlers.iter().map(|ms| format!("{ms:.4}")).collect::<Vec<_>>().join(",");
+            log(&format!("{label} handler_ms_by_move={times}"));
+            let display = if shown.is_empty() { String::new() } else { distribution("shown", &mut shown) };
+            log(&format!("{label} frames={} moves={} elapsed_ms={elapsed:.2} {} {} {} {} {} exact={} {display}",
+                ages.len(), sent.len(), distribution("age", &mut ages),
+                distribution("scheduled_age", &mut scheduled), distribution("handler", &mut handlers),
+                distribution("late", &mut late), distribution("draw", &mut draws), shown.len()));
+        }
+    }
+    Ok("continuous drag complete".into())
 }
 
 #[cfg(not(all(windows, feature = "fast")))]

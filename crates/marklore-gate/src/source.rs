@@ -502,19 +502,27 @@ pub struct SourceView {
     style: TextStyle,
     kinds: Vec<LineKind>,
     fence_after: Vec<FenceOpen>,
-    rev: u64,
+    pub(crate) rev: u64,
     shaped: RefCell<HashMap<usize, (u64, Rc<WrappedLine>)>>,
     /// Each line painted in the last frame (at `rev`): its text box and layout.
     pub(crate) painted: HitMap<HashMap<usize, (Bounds<Pixels>, Rc<WrappedLine>)>>,
     wrap_w: Rc<Cell<Pixels>>,
     dragging: bool,
+    /// The last move, applied before the next frame or key.
+    pending_drag: Option<(u64, Point<Pixels>, gpui::Subscription)>,
+    /// Where the pointer was last seen in this drag.
+    drag_pos: Point<Pixels>,
+    /// A wheel moves the page under a drag: `follow_scroll` runs each frame.
+    following_scroll: bool,
+    /// Counts presses: `follow_scroll` ends with the drag it was asked for in.
+    press_no: u64,
     reveal: bool,
     reveal_center: bool,
     reveal_tries: u8,
     sync: Option<Task<()>>,
     blur_sub: Option<gpui::Subscription>,
     scrollbar: Rc<crate::scrollbar::Scrollbar>,
-    smooth: Rc<crate::smooth_scroll::SmoothScroller>,
+    pub(crate) smooth: Rc<crate::smooth_scroll::SmoothScroller>,
     /// The find bar's matches and the current one, as the editor last had them.
     find_hits: Option<(Rc<Vec<Range<usize>>>, Option<usize>)>,
     find_seen: u64,
@@ -583,6 +591,10 @@ impl SourceView {
             painted: HitMap::default(),
             wrap_w: Rc::new(Cell::new(px(0.0))),
             dragging: false,
+            pending_drag: None,
+            drag_pos: Point::default(),
+            following_scroll: false,
+            press_no: 0,
             reveal: false,
             reveal_center: false,
             reveal_tries: 0,
@@ -1321,6 +1333,11 @@ impl SourceView {
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_drag = None;
+        self.dragging = false;
+        self.following_scroll = false;
+        self.press_no += 1;
+        self.drag_pos = ev.position;
         window.focus(&self.focus, cx);
         let _ = self.editor.update(cx, |e, cx| {
             e.close_ctx_menu(false, window, cx);
@@ -1382,12 +1399,93 @@ impl SourceView {
         self.moved(cx);
     }
 
-    fn mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn mouse_move(&mut self, ev: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
         if !self.dragging || ev.pressed_button != Some(MouseButton::Left) {
+            self.flush_drag(cx);
             self.dragging = false;
             return;
         }
-        let hit = self.index_at(ev.position);
+        if ev.position == self.drag_pos {
+            return;
+        }
+        self.drag_pos = ev.position;
+        let before_keys = self.pending_drag.take().map(|(_, _, keys)| keys)
+            .unwrap_or_else(|| crate::editor::hitmap::before_frame_or_key(Self::flush_drag, window, cx));
+        self.pending_drag = Some((self.rev, ev.position, before_keys));
+        if self.smooth.is_animating() && !self.following_scroll {
+            self.follow_scroll(None, window, cx);
+        }
+    }
+
+    fn flush_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some((rev, pos, _)) = self.pending_drag.take()
+            && self.dragging && rev == self.rev
+        {
+            self.drag_to(pos, cx);
+        }
+    }
+
+    fn mouse_up(&mut self, ev: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        // A press may scroll its line clear of the edge: the text under a
+        // pointer that did not move is then another line, which is not selected.
+        let queued = self.pending_drag.take();
+        let moved = queued.is_some() || ev.position != self.drag_pos || self.following_scroll;
+        if self.dragging && moved && queued.is_none_or(|(rev, ..)| rev == self.rev) {
+            self.drag_to(ev.position, cx);
+        }
+        self.dragging = false;
+    }
+
+    /// Keeps the selection's end at the pointer while the page glides under a
+    /// drag: runs after each step of the glide (deferred, so whichever was asked
+    /// for first), before that frame is drawn, and once more after the last one,
+    /// for lines drawn only then. The wheel says where the page is, so the
+    /// selection's end is not scrolled into view.
+    fn follow_scroll(&mut self, seen: Option<ListOffset>, window: &Window, cx: &mut Context<Self>) {
+        self.following_scroll = true;
+        let (view, press_no) = (cx.weak_entity(), self.press_no);
+        window.on_next_frame(move |window, cx| window.defer(cx, move |window, cx| {
+            let _ = view.update(cx, |v, cx| {
+                if v.press_no != press_no { return; }
+                let top = v.list.logical_scroll_top();
+                v.following_scroll = false;
+                if v.dragging {
+                    let reveal = v.reveal;
+                    v.sync_painted(window.scale_factor());
+                    v.drag_to(window.mouse_position(), cx);
+                    v.reveal = reveal;
+                    if seen != Some(top) || v.smooth.is_animating() {
+                        v.follow_scroll(Some(top), window, cx);
+                    }
+                }
+            });
+        }));
+    }
+
+    /// Moves the recorded lines to where the list has them now. A frame that
+    /// only scrolled paints just the lines that came into view (the others stay
+    /// on the list's layer), so what is recorded is kept from frame to frame.
+    /// Run after the paint too: lines the layout moved out of view (a narrower
+    /// window) are dropped before anything is looked up.
+    fn sync_painted(&self, dpr: f32) {
+        if self.painted.get(self.rev).is_none() {
+            self.painted.begin(self.rev);
+            return;
+        }
+        let kept = self.list.retained_item_range();
+        self.painted.record(self.rev, |lines| {
+            lines.retain(|&ix, (b, _)| {
+                let span = self.list.item_span_snapped_untracked(ix, dpr).filter(|_| kept.contains(&ix));
+                if let Some((y, _)) = span {
+                    b.origin.y = y + if ix == 0 { self.top_inset } else { px(0.0) };
+                }
+                span.is_some()
+            });
+        });
+    }
+
+    fn drag_to(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let hit = self.index_at(pos);
         self.commit_composition(cx);
         if let Some(at) = hit {
             if at != self.buf.head {
@@ -1612,6 +1710,7 @@ impl SourceView {
 
     /// After the frame: the caret brought into view (or centered after layout).
     fn after_paint(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+        self.sync_painted(window.scale_factor());
         if self.reveal {
             let at = self
                 .find_reveal
@@ -1840,7 +1939,7 @@ impl Render for SourceView {
         let _ = self.sync_toolbar_mirror(cx);
         self.ensure_kinds();
         self.pull_find(cx);
-        self.painted.begin(self.rev);
+        self.sync_painted(window.scale_factor());
         let look = look(&self.style);
         let gutter_w = self.gutter_width(&look, window);
         let (gutter, gutter_rule) = crate::theme::chrome_surface(
@@ -1983,9 +2082,9 @@ impl Render for SourceView {
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, w, cx| v.mouse_down(ev, w, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|v, ev: &MouseDownEvent, w, cx| v.right_mouse_down(ev, w, cx)))
-            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| v.mouse_move(ev, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
+            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, w, cx| v.mouse_move(ev, w, cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
             // The line numbers' column, down the whole view (`.cm-gutters`).
             .child(div().absolute().top_0().bottom_0().left_0().w(gutter_w).bg(gutter).border_r_1().border_color(gutter_rule))
             .child(
@@ -2001,7 +2100,13 @@ impl Render for SourceView {
                 self.smooth.clone(),
                 Some({
                     let ed = self.editor.clone();
-                    Rc::new(move |_, cx| {
+                    let view = cx.weak_entity();
+                    Rc::new(move |window, cx| {
+                        let _ = view.update(cx, |v, cx| {
+                            if v.dragging && !v.following_scroll {
+                                v.follow_scroll(None, window, cx);
+                            }
+                        });
                         let _ = ed.update(cx, |e, cx| {
                             if e.source_pane_used() {
                                 cx.notify();
@@ -2271,6 +2376,9 @@ impl EntityInputHandler for SourceView {
 
     fn replace_text_in_range(&mut self, r16: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         if self.read_only { return; }
+        // Later moves leave the new text (or its composition) alone.
+        self.flush_drag(cx);
+        self.dragging = false;
         let r = r16.map(|r| self.abs(&r)).or_else(|| self.marked.clone()).unwrap_or_else(|| self.buf.sel());
         let r = clamp_range(&self.buf.text, r);
         if self.compose.is_some() {
@@ -2291,6 +2399,9 @@ impl EntityInputHandler for SourceView {
 
     fn replace_and_mark_text_in_range(&mut self, r16: Option<Range<usize>>, text: &str, new_sel: Option<Range<usize>>, _: &mut Window, cx: &mut Context<Self>) {
         if self.read_only { return; }
+        // Later moves leave the new text (or its composition) alone.
+        self.flush_drag(cx);
+        self.dragging = false;
         let text = text.replace(['\r', '\n'], " ");
         if text.is_empty() {
             self.cancel_composition(cx);

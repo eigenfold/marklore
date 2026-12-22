@@ -7,7 +7,7 @@
 //!   `<p align="right"><img src="a.png" alt="A" width="40%"></p>`
 //! - neither: `![A](a.png)`
 //!
-//! A line of images is a top-level paragraph of images only, or an HTML
+//! A line of images is a paragraph of images only, or an HTML
 //! block of `<img>` tags (wrapped in `<p align>` or not). An edit writes the
 //! line again and reads it back as the block the note would read.
 
@@ -740,6 +740,19 @@ pub(crate) fn patch_line_image_source(
     if new_src.is_some_and(str::is_empty) {
         return None;
     }
+    let span = line_image_span(line_src, index)?;
+    let token = &line_src[span.clone()];
+    let patched = if token.starts_with('<') {
+        patch_img_tag_attrs(token, new_src, new_alt, new_title)?
+    } else {
+        patch_md_image_attrs(token, new_src, new_alt, new_title)?
+    };
+    let mut out = line_src.to_string();
+    out.replace_range(span, &patched);
+    Some(out)
+}
+
+fn line_image_span(line_src: &str, index: usize) -> Option<std::ops::Range<usize>> {
     let trimmed = line_src.trim_end();
     let lower = trimmed.to_ascii_lowercase();
     for tag in ["p", "div"] {
@@ -752,17 +765,10 @@ pub(crate) fn patch_line_image_source(
         let inner_start = head_end + 1;
         let inner_end = trimmed.len() - close.len();
         let rel = find_ith_img_tag(&line_src[inner_start..inner_end], index)?;
-        let span = inner_start + rel.start..inner_start + rel.end;
-        let patched_tok = patch_img_tag_attrs(&line_src[span.clone()], new_src, new_alt, new_title)?;
-        let mut out = line_src.to_string();
-        out.replace_range(span, &patched_tok);
-        return Some(out);
+        return Some(inner_start + rel.start..inner_start + rel.end);
     }
     if let Some(span) = find_ith_img_tag(trimmed, index) {
-        let patched_tok = patch_img_tag_attrs(&line_src[span.clone()], new_src, new_alt, new_title)?;
-        let mut out = line_src.to_string();
-        out.replace_range(span, &patched_tok);
-        return Some(out);
+        return Some(span);
     }
     // Paragraph of inline images (`![...](...)`, `![...][...]`, or inline `<img>`).
     let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
@@ -783,10 +789,7 @@ pub(crate) fn patch_line_image_source(
         match ev {
             pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { .. }) => {
                 if seen == index {
-                    let patched_tok = patch_md_image_attrs(&line_src[range.clone()], new_src, new_alt, new_title)?;
-                    let mut out = line_src.to_string();
-                    out.replace_range(range.clone(), &patched_tok);
-                    return Some(out);
+                    return Some(range.clone());
                 }
                 seen += 1;
                 let mut depth = 1usize;
@@ -803,10 +806,7 @@ pub(crate) fn patch_line_image_source(
             }
             pulldown_cmark::Event::InlineHtml(raw) if read_img_tag(raw).is_some() => {
                 if seen == index {
-                    let patched_tok = patch_img_tag_attrs(&line_src[range.clone()], new_src, new_alt, new_title)?;
-                    let mut out = line_src.to_string();
-                    out.replace_range(range.clone(), &patched_tok);
-                    return Some(out);
+                    return Some(range.clone());
                 }
                 seen += 1;
             }
@@ -817,12 +817,12 @@ pub(crate) fn patch_line_image_source(
     None
 }
 
-/// The line of images a top-level block is, if it is one (with un-normalized `src`).
+/// The line of images a block is, if it is one (with un-normalized `src`).
 pub fn raw_line_of(block: &Block) -> Option<Line> {
     line_of_inner(block, false)
 }
 
-/// The line of images a top-level block is, if it is one.
+/// The line of images a block is, if it is one.
 pub fn line_of(block: &Block) -> Option<Line> {
     line_of_inner(block, true)
 }
