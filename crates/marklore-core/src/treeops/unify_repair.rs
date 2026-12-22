@@ -252,7 +252,7 @@ pub fn plan_unify(
 }
 
 /// Applies `plan_unify` in one undoable batch (`desktop/files.mjs::unifyNames` + `note-moves.mjs`).
-/// Returns `(outcome, changed_notes_count)`.
+/// Returns the outcome and the number of notes in the plan, including failed writes.
 pub fn execute_unify_with_undo(
     root: &Path,
     folder: &Path,
@@ -262,7 +262,7 @@ pub fn execute_unify_with_undo(
     drafts: &HashMap<String, String>,
     backups: &Path,
     last_move_path: Option<&Path>,
-) -> Result<(OpOutcome, usize), String> {
+) -> Result<(OpOutcome, usize), BatchError> {
     execute_unify_with_undo_hook(
         root,
         folder,
@@ -288,13 +288,13 @@ pub(super) fn execute_unify_with_undo_hook(
     last_move_path: Option<&Path>,
     before_write: impl FnMut(usize, &Path),
     mut after_writes_hook: impl FnMut(),
-) -> Result<(OpOutcome, usize), String> {
+) -> Result<(OpOutcome, usize), BatchError> {
     let _lock = lock_tree_writes();
     let plan = plan_unify(root, folder, deep, only, drafts)?;
     if let Some(expected) = expect_key
         && unify_key(&plan.notes) != expected
     {
-        return Err(t("文件夹在检查后有变化，请重新统一名字").to_string());
+        return Err(t("文件夹在检查后有变化，请重新统一名字").into());
     }
     let changed_notes = plan.notes.len();
     if changed_notes == 0 {
@@ -410,7 +410,6 @@ pub(super) fn execute_unify_with_undo_hook(
     let mut draft_undos = build_draft_undos(&draft_patches, &planned_moves, backups)?;
     let (planned_backups, pre_writes) = prepare_backups_for_writes(&disk_writes, backups);
     let pre_move_ids: Vec<Option<FileIdentity>> = planned_moves.iter().map(|(s, _)| path_identity(s)).collect();
-    let prev_last_move = last_move_path.and_then(|p| fs::read(p).ok());
     let pre_undo = (!planned_moves.is_empty() || !pre_writes.is_empty() || !draft_undos.is_empty())
         .then(|| UndoBatch {
             kind: UndoKind::Unify { name: file_label(&plan.folder) },
@@ -421,10 +420,7 @@ pub(super) fn execute_unify_with_undo_hook(
             links: true,
             anchors: Vec::new(),
         });
-    if let (Some(lmp), Some(u)) = (last_move_path, &pre_undo) {
-        u.save_locked(lmp)
-            .map_err(|e| tf!("无法保存撤销记录，未改动任何文件：{e}", e => e))?;
-    }
+    let prev_last_move = UndoBatch::save_ahead(last_move_path, pre_undo.as_ref())?;
 
     relocate_batch_or_rollback(&planned_moves, &pre_move_ids, last_move_path, prev_last_move.clone())?;
     let moves = planned_moves;
@@ -462,9 +458,7 @@ pub(super) fn execute_unify_with_undo_hook(
             anchors: Vec::new(),
         }
     });
-    if let Some(lmp) = last_move_path {
-        keep_last_move(lmp, pre_undo.is_some(), undo.as_ref(), prev_last_move)?;
-    }
+    let notices = keep_last_move(last_move_path, pre_undo.is_some(), undo.as_ref(), prev_last_move);
 
     Ok((
         OpOutcome {
@@ -476,7 +470,7 @@ pub(super) fn execute_unify_with_undo_hook(
             draft_patches,
             disk_rewrites: applied.disk_rewrites,
             undo,
-            notices: Vec::new(),
+            notices,
             failed: applied.failed,
         },
         changed_notes,

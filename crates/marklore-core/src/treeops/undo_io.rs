@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::backlinks::same_path as same_path_ci;
 use crate::backups;
-use crate::i18n::tf;
+use crate::i18n::{t, tf};
 
 use super::{
     AnchorMove, AppliedDraftPatch, DraftPatch, DraftUndoRecord, FileIdentity, FileRewriteRecord,
@@ -581,12 +581,12 @@ impl UndoBatch {
         updates: &[(PathBuf, String, AppliedDraftPatch)],
         backups: &Path,
         last_move_path: &Path,
-    ) -> std::io::Result<()> {
+    ) -> Result<(), String> {
         let _lock = lock_tree_writes();
         for (path, live_before, applied) in updates {
             let _ = self.record_applied_draft_patch_locked(path, live_before, applied, backups);
         }
-        self.save_locked(last_move_path)
+        self.save_final_locked(last_move_path)
     }
 
     pub fn record_saved_draft_and_save(
@@ -603,6 +603,31 @@ impl UndoBatch {
         }
         self.save_locked(last_move_path)?;
         Ok(true)
+    }
+
+    /// Take the rollback snapshot before replacing the record, even if it is marked stale.
+    pub(super) fn save_ahead(file: Option<&Path>, batch: Option<&Self>) -> Result<Option<Vec<u8>>, String> {
+        let (Some(file), Some(batch)) = (file, batch) else { return Ok(None) };
+        let previous = match fs::read(file) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(tf!("无法读取之前的撤销记录，未改动任何文件：{e}", e => e)),
+        };
+        batch.save_locked(file)
+            .map_err(|e| tf!("无法保存撤销记录，未改动任何文件：{e}", e => e))?;
+        Ok(previous)
+    }
+
+    pub(super) fn save_final_locked(&self, file: &Path) -> Result<(), String> {
+        self.save_locked(file)
+            .map_err(|e| Self::invalidate_preflight(file, tf!("撤销记录未能保存：{e}", e => e)))
+    }
+
+    pub(super) fn invalidate_preflight(file: &Path, msg: String) -> String {
+        match Self::invalidate_locked(file) {
+            Ok(()) => msg,
+            Err(e) => msg + t("；") + &tf!("之前的撤销记录也未能作废（{e}），请勿用它撤销", e => e),
+        }
     }
 
     /// Kept at `file`, written whole beside it via an exclusive unique temp and renamed over it.
@@ -688,8 +713,7 @@ impl UndoBatch {
         (!is_marked_stale(file, &bytes)).then_some(bytes)
     }
 
-    /// Rename and unify can still pass raw snapshots to rollback. Also
-    /// check the mark the preflight save removed before restoring those.
+    /// Check the mark the preflight save removed before restoring a raw snapshot.
     pub(super) fn snapshot_was_stale(file: &Path, bytes: &[u8]) -> bool {
         is_marked_stale(file, bytes)
             || LAST_UNDO_SAVE.with_borrow(|last| {
@@ -700,10 +724,10 @@ impl UndoBatch {
             })
     }
 
-    /// Nothing left to undo: the kept batch removed.
+    /// Nothing left to undo: remove the record or invalidate it if locked.
     pub fn forget(file: &Path) -> std::io::Result<()> {
         let _lock = lock_tree_writes();
-        Self::forget_locked(file)
+        Self::invalidate_locked(file)
     }
 
     pub(crate) fn forget_locked(file: &Path) -> std::io::Result<()> {

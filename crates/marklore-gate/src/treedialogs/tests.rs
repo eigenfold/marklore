@@ -1067,7 +1067,7 @@ mod suite {
             assert_eq!(with_tree_queue(s, |q| q.last_move().cloned()), Some(batch));
             let warning = t("链接已修复，但无法重新读取文件，编辑器未更新");
             let toast = s.toast.as_ref().unwrap();
-            assert!(toast.can_undo);
+            assert_eq!(toast.move_id, Some(s.last_move_id));
             assert_eq!(toast.message, warning);
             assert_eq!(ed.read(cx).status, warning);
             assert_eq!(ed.read(cx).file_text(), before);
@@ -1155,7 +1155,7 @@ mod suite {
                 let toast = s.toast.as_ref().unwrap();
                 assert_eq!(toast.message, not_renamed);
                 assert!(toast.message.contains("New.md"));
-                assert!(!toast.can_undo);
+                assert!(toast.move_id.is_none());
                 assert_eq!(s.last_move_token(), Some(previous));
             }
 
@@ -1168,7 +1168,7 @@ mod suite {
             let toast = s.toast.as_ref().unwrap();
             assert_eq!(toast.message, expected);
             assert!(toast.message.contains("Other.md"));
-            assert!(!toast.can_undo);
+            assert!(toast.move_id.is_none());
             assert_eq!(s.last_move_token(), Some(previous));
         }).unwrap();
         drop(cx);
@@ -1230,12 +1230,14 @@ mod suite {
                 assert_eq!(s.toast.as_ref().unwrap().message, Shell::with_conflicts(zero, conflicts));
 
                 // Nothing changed: the move before it is still the one to undo.
-                assert!(!s.toast.as_ref().unwrap().can_undo);
+                assert!(s.toast.as_ref().unwrap().move_id.is_none());
                 assert_eq!(s.last_move_token(), Some(previous));
                 assert_eq!(s.last_move.as_ref(), Some(&earlier));
                 let (undo, id, updates) = deferred.unwrap();
                 assert_eq!(id, previous);
-                assert_eq!(save_last_move(undo, updates, &backups, &last_move).as_ref(), Some(&earlier));
+                let (kept, warning) = save_last_move(undo, updates, &backups, &last_move);
+                assert!(warning.is_none());
+                assert_eq!(kept.as_ref(), Some(&earlier));
                 assert_eq!(treeops::UndoBatch::load(&last_move).as_ref(), Some(&earlier));
             }
         }).unwrap();
@@ -1278,7 +1280,11 @@ mod suite {
             assert!(applied.recorded_move && applied.skipped_conflicts > 0);
             assert_eq!(ed.read(cx).file_text(), draft);
             let batch = match applied.deferred_undo {
-                Some((undo, _, updates)) => save_last_move(undo, updates, &backups, &last_move),
+                Some((undo, _, updates)) => {
+                    let (kept, warning) = save_last_move(undo, updates, &backups, &last_move);
+                    assert!(warning.is_none());
+                    kept
+                }
                 None => s.last_move.clone(),
             };
             let mut batch = batch.unwrap();
@@ -1288,6 +1294,72 @@ mod suite {
         }).unwrap();
         drop(cx);
         assert!(target.exists() && !dest.join("Target.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unify_reports_completed_files_when_some_or_all_writes_failed() {
+        let mut applied = AppliedOutcome {
+            patched_count: 0,
+            patched_links: 0,
+            skipped_conflicts: 0,
+            recorded_move: false,
+            deferred_undo: None,
+            failed: vec!["SUMMARY.md".into()],
+            notices: Vec::new(),
+        };
+        let failed = Shell::with_failed(t("未能统一名字").to_string(), &applied.failed);
+        assert_eq!(applied.unify_report(1, 0, 0), failed);
+        applied.recorded_move = true;
+        applied.patched_count = 1;
+        let partial = tf!("已重命名 {moved} 个文件，更新了 {total} 个文件的内容", moved => 1, total => 2);
+        let summary = Shell::with_failed(partial, &applied.failed);
+        assert_eq!(applied.unify_report(3, 1, 1), summary);
+        let warning = tf!("撤销记录未能保存：{e}", e => "busy");
+        applied.notices.push(warning.clone());
+        assert_eq!(applied.unify_report(3, 1, 1), summary + t("；") + &warning);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_written_heading_offers_undo_even_if_the_index_failed() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-heading-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let drafts = std::collections::HashMap::new();
+        for fail_index in [false, true] {
+            let root = dir.join(format!("kb-{fail_index}"));
+            std::fs::create_dir_all(&root).unwrap();
+            let backups = dir.join("backups");
+            let note = root.join("New.md");
+            std::fs::write(&note, "# Old\n").unwrap();
+            if fail_index {
+                let index = root.join("SUMMARY.md");
+                let text = b"- [Old](New.md)\n";
+                std::fs::write(&index, text).unwrap();
+                std::fs::create_dir_all(marklore_core::backups::backup_path(&backups, &index, text)).unwrap();
+            }
+            let scope = treeops::LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+            let plan = treeops::plan_library_rename(&root, &root, "New.md", "New", &drafts, scope).unwrap();
+            let treeops::CommitRenameOutcome::Committed(outcome) = treeops::execute_library_rename(
+                &root, scope, &plan, true, &drafts, &backups, None,
+            ).unwrap() else { panic!("unchanged plan") };
+            assert_eq!(std::fs::read_to_string(&note).unwrap(), "# New\n");
+            assert!(outcome.moves.is_empty() && outcome.rewritten_count == 0);
+            assert_eq!(outcome.failed.len(), usize::from(fail_index));
+            let expected = Shell::with_failed(tf!("已将标题改为“{to_display}”", to_display => "New"), &outcome.failed);
+            let mut cx = gpui::TestAppContext::single();
+            let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+            shell.update(&mut cx, |s, window, cx| {
+                let _ = apply_rename_committed(s, &plan, outcome, OutcomeReloads::new(), None,
+                    RenameSuccessKind::TreeOrIndex { affected_len: 0, update_links: true },
+                    None, None, window, cx);
+                let toast = s.toast.as_ref().unwrap();
+                assert_eq!(toast.message, expected);
+                assert_eq!(toast.message.contains("SUMMARY.md"), fail_index);
+                assert_eq!(toast.move_id, Some(s.last_move_token().unwrap()));
+            }).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1326,7 +1398,7 @@ mod suite {
                     tf!("已改名，{total} 篇笔记中的链接已更新", total => links)
                 };
                 assert_eq!(s.toast.as_ref().unwrap().message, Shell::with_conflicts(expected, usize::from(body != live_body)));
-                assert!(s.toast.as_ref().unwrap().can_undo);
+                assert_eq!(s.toast.as_ref().unwrap().move_id, Some(s.last_move_id));
             }).unwrap();
             drop(cx);
         }
@@ -2024,13 +2096,35 @@ mod suite {
         q.update_last_move_if_matching(id1, batch2);
         assert!(q.last_move().unwrap().links);
 
-        let taken = q.take_last_move().expect("take last move");
+        let taken = q.take_last_move(id1).expect("take last move");
         assert!(taken.links);
         assert_eq!(q.last_move_token(), None);
         q.restore_last_move(taken);
         assert_eq!(q.last_move_token(), Some(id1));
         q.bump_move_id();
         assert_eq!(q.last_move_token(), Some(id1.wrapping_add(1)));
+
+        // A toast's undo queued behind a second operation must leave that operation intact.
+        let toast_id = q.last_move_token().unwrap();
+        q.push_back(TreeOpJob::UndoLastMove { move_id: toast_id, index_origin: None });
+        let next = q.record_move(batch.clone());
+        let Some(TreeOpJob::UndoLastMove { move_id, .. }) = q.pop_front() else { panic!("missing undo") };
+        assert!(q.take_last_move(move_id).is_none());
+        assert_eq!(q.take_last_move(next), Some(batch.clone()));
+
+        let previous = q.record_move(batch.clone());
+        assert!(!q.apply_batch_error(treeops::BatchError::Failed("validation".into())).1);
+        assert_eq!(q.last_move_token(), Some(previous));
+        let mut remaining = batch;
+        remaining.links = true;
+        let incomplete = |undo| treeops::BatchError::Incomplete { message: "rollback".into(), undo };
+        assert!(q.apply_batch_error(incomplete(Some(Box::new(remaining.clone())))).1);
+        assert_eq!(q.last_move(), Some(&remaining));
+        assert_eq!(q.last_move_token(), Some(previous + 1));
+        assert!(q.take_last_move(previous).is_none());
+        assert!(!q.apply_batch_error(incomplete(None)).1);
+        assert_eq!(q.last_move_token(), None);
+        assert_eq!(q.last_move_id(), previous + 2);
     }
 
     #[test]

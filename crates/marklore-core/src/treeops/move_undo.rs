@@ -85,7 +85,7 @@ pub(super) fn relocate_batch_or_rollback(
                 let _ = relocate_path_checked(&t, &f, mid.as_ref());
             }
             if let Some(lmp) = last_move_path {
-                let _ = restore_previous_last_move(lmp, prev_last_move);
+                restore_previous_last_move(lmp, prev_last_move)?;
             }
             return Err(e);
         }
@@ -248,6 +248,33 @@ pub(super) fn roll_back_moves(
     (remaining_moves, remaining_ids)
 }
 
+/// Only an incomplete rollback supersedes the previous in-memory undo on error.
+#[derive(Debug)]
+pub enum BatchError {
+    Failed(String),
+    Incomplete { message: String, undo: Option<Box<UndoBatch>> },
+}
+
+impl From<String> for BatchError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for BatchError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.to_owned())
+    }
+}
+
+impl std::fmt::Display for BatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(message) | Self::Incomplete { message, .. } => f.write_str(message),
+        }
+    }
+}
+
 /// The error a batch ends with after `drift` and its rollback. All put back,
 /// the undo record from before the batch returns; else what stays applied is
 /// kept as the undo record (`partial_undo` gets the moves, their identities
@@ -258,28 +285,30 @@ pub(super) fn drift_error(
     last_move_path: Option<&Path>,
     prev_last_move: Option<Vec<u8>>,
     partial_undo: impl FnOnce(Vec<(PathBuf, PathBuf)>, Vec<Option<FileIdentity>>, Vec<FileRewriteRecord>) -> UndoBatch,
-) -> String {
+) -> BatchError {
     if drift.report.is_clean() {
-        if let Some(lmp) = last_move_path {
-            let _ = restore_previous_last_move(lmp, prev_last_move);
+        if let Some(lmp) = last_move_path
+            && let Err(msg) = restore_previous_last_move(lmp, prev_last_move)
+        {
+            return msg.into();
         }
-        return t("关联文件刚被修改，请重试").to_string();
+        return t("关联文件刚被修改，请重试").into();
     }
-    if let Some(lmp) = last_move_path {
-        let (moves, move_ids) = remaining;
-        if let Err(e) = partial_undo(moves, move_ids, drift.remaining_writes).save_locked(lmp) {
-            // The record saved before the batch lists writes never made and
-            // no identity for those made: it must never be undone.
-            let msg = drift.report.format_unsaved_error(&drift.file, t("文件在写入前变化"), &e.to_string());
-            if let Err(stale) = UndoBatch::invalidate_locked(lmp) {
-                return msg
-                    + t("；")
-                    + &tf!("之前的撤销记录也未能作废（{e}），请勿用它撤销", e => stale);
-            }
-            return msg;
-        }
+    let (moves, move_ids) = remaining;
+    let batch = partial_undo(moves, move_ids, drift.remaining_writes);
+    if let Some(lmp) = last_move_path
+        && let Err(e) = batch.save_locked(lmp)
+    {
+        let msg = drift.report.format_unsaved_error(&drift.file, t("文件在写入前变化"), &e.to_string());
+        return BatchError::Incomplete {
+            message: UndoBatch::invalidate_preflight(lmp, msg),
+            undo: None,
+        };
     }
-    drift.report.format_undo_error(&drift.file, t("文件在写入前变化"))
+    BatchError::Incomplete {
+        message: drift.report.format_undo_error(&drift.file, t("文件在写入前变化")),
+        undo: Some(Box::new(batch)),
+    }
 }
 
 /// Writes `disk_writes` in order. A file found changed by another program
@@ -366,31 +395,32 @@ pub(super) fn refresh_draft_undo_ids(draft_undos: &mut [DraftUndoRecord]) {
     }
 }
 
-pub(super) fn restore_previous_last_move(lmp: &Path, prev: Option<Vec<u8>>) -> std::io::Result<()> {
+pub(super) fn restore_previous_last_move(lmp: &Path, prev: Option<Vec<u8>>) -> Result<(), String> {
     match prev {
         Some(bytes) if !UndoBatch::snapshot_was_stale(lmp, &bytes) => {
             write_bytes_atomic(lmp, "rb", &bytes)
         }
         _ => UndoBatch::forget_locked(lmp),
     }
+    .map_err(|e| UndoBatch::invalidate_preflight(lmp, tf!("未改动任何文件，但之前的撤销记录无法恢复：{e}", e => e)))
 }
 
 /// Keeps the undo record a batch ends with. A batch that changed nothing has
 /// none: the record from before it takes the place of the one saved ahead
 /// (`saved_ahead`), which lists writes never made.
 pub(super) fn keep_last_move(
-    lmp: &Path,
+    file: Option<&Path>,
     saved_ahead: bool,
     undo: Option<&UndoBatch>,
     prev: Option<Vec<u8>>,
-) -> Result<(), String> {
-    if let Some(undo) = undo {
-        let _ = undo.save_locked(lmp);
-    } else if saved_ahead {
-        restore_previous_last_move(lmp, prev)
-            .map_err(|e| tf!("未改动任何文件，但之前的撤销记录无法恢复：{e}", e => e))?;
-    }
-    Ok(())
+) -> Vec<String> {
+    let Some(lmp) = file else { return Vec::new() };
+    let result = match undo {
+        Some(batch) => batch.save_final_locked(lmp),
+        None if saved_ahead => restore_previous_last_move(lmp, prev),
+        None => Ok(()),
+    };
+    result.err().into_iter().collect()
 }
 
 #[derive(Debug, Clone)]
@@ -459,7 +489,7 @@ pub fn execute_tree_move(
     drafts: &HashMap<String, String>,
     backups: &Path,
     last_move_path: Option<&Path>,
-) -> Result<OpOutcome, String> {
+) -> Result<OpOutcome, BatchError> {
     let _lock = lock_tree_writes();
     let latest = plan_tree_move(root, &plan.source, &plan.to_dir, drafts)?;
     if with_children && (latest.children != plan.children || latest.children_error.is_some()) {
@@ -601,7 +631,7 @@ pub fn execute_library_move_with_undo(
     drafts: &HashMap<String, String>,
     backups: &Path,
     last_move_path: Option<&Path>,
-) -> Result<OpOutcome, String> {
+) -> Result<OpOutcome, BatchError> {
     let _lock = lock_tree_writes();
     execute_library_move_inner(
         scope,
@@ -741,7 +771,7 @@ pub(super) fn execute_library_move_inner(
     backups: &Path,
     last_move_path: Option<&Path>,
     before_write: impl FnMut(usize, &Path),
-) -> Result<OpOutcome, String> {
+) -> Result<OpOutcome, BatchError> {
     let items = if with_children {
         plan.moving_with.as_ref().unwrap_or(&plan.moving_alone)
     } else {
@@ -850,7 +880,6 @@ pub(super) fn execute_library_move_inner(
     let mut draft_undos = build_draft_undos(&draft_patches, &moves, backups)?;
     let (planned_backups, pre_writes) = prepare_backups_for_writes(&disk_writes, backups);
     let pre_move_ids: Vec<Option<FileIdentity>> = moves.iter().map(|(s, _)| path_identity(s)).collect();
-    let prev_last_move = last_move_path.and_then(UndoBatch::read_unmarked_bytes);
     let pre_undo = UndoBatch {
         kind: UndoKind::Move { name: plan.name.clone(), to: to_label.clone() },
         moves: moves.clone(),
@@ -860,11 +889,7 @@ pub(super) fn execute_library_move_inner(
         links: update_links,
         anchors: Vec::new(),
     };
-    if let Some(lmp) = last_move_path {
-        pre_undo
-            .save_locked(lmp)
-            .map_err(|e| tf!("无法保存撤销记录，未改动任何文件：{e}", e => e))?;
-    }
+    let prev_last_move = UndoBatch::save_ahead(last_move_path, Some(&pre_undo))?;
 
     relocate_batch_or_rollback(&moves, &pre_move_ids, last_move_path, prev_last_move.clone())?;
 
@@ -898,9 +923,7 @@ pub(super) fn execute_library_move_inner(
         links: update_links,
         anchors: Vec::new(),
     });
-    if let (Some(lmp), Some(u)) = (last_move_path, &undo) {
-        let _ = u.save_locked(lmp);
-    }
+    let notices = keep_last_move(last_move_path, true, undo.as_ref(), prev_last_move);
 
     Ok(OpOutcome {
         target_path: plan.to_dir.join(&plan.name),
@@ -911,7 +934,7 @@ pub(super) fn execute_library_move_inner(
         draft_patches,
         disk_rewrites: applied.disk_rewrites,
         undo,
-        notices: Vec::new(),
+        notices,
         failed: applied.failed,
     })
 }

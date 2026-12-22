@@ -882,7 +882,7 @@ impl TreeDialog {
 
 pub struct ShellToast {
     pub message: String,
-    pub can_undo: bool,
+    pub move_id: Option<u64>,
     pub gen_id: u64,
 }
 
@@ -893,16 +893,14 @@ fn save_last_move(
     updates: Vec<PendingDraftUndoUpdate>,
     backups: &Path,
     file: &Path,
-) -> Option<UndoBatch> {
+) -> (Option<UndoBatch>, Option<String>) {
     let updates: Vec<_> = updates.into_iter().map(|u| (u.path, u.live_before, u.applied)).collect();
     let saved = match &mut undo {
         Some(undo) => undo.apply_draft_updates_and_save(&updates, backups, file),
-        None => UndoBatch::forget(file),
+        None => UndoBatch::forget(file)
+            .map_err(|e| tf!("之前的撤销记录也未能作废（{e}），请勿用它撤销", e => e)),
     };
-    if let Err(e) = saved {
-        crate::log(&format!("last move not kept: {e}"));
-    }
-    undo
+    (undo, saved.err())
 }
 
 pub(super) fn render_checkbox(
@@ -1011,7 +1009,7 @@ impl Shell {
         let gen_id = self.toast_gen;
         self.toast = Some(ShellToast {
             message: message.into(),
-            can_undo,
+            move_id: self.last_move_token().filter(|_| can_undo),
             gen_id,
         });
         cx.notify();
@@ -2720,7 +2718,11 @@ impl Shell {
             let move_id = queue::with_tree_queue(self, |q| q.record_move(undo.clone()));
             (!pending_updates.is_empty()).then_some((Some(undo), move_id, pending_updates))
         });
-        AppliedOutcome { patched_count, patched_links, skipped_conflicts, recorded_move, deferred_undo }
+        AppliedOutcome {
+            patched_count, patched_links, skipped_conflicts, recorded_move, deferred_undo,
+            failed: outcome.failed,
+            notices: outcome.notices,
+        }
     }
 
     pub(crate) fn with_conflicts(mut msg: String, skipped_conflicts: usize) -> String {
@@ -2891,11 +2893,11 @@ impl Shell {
     }
 
     pub(crate) fn perform_undo_move(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.last_move_token().is_none() {
+        let Some(move_id) = self.last_move_token() else {
             self.show_toast(t("没有可撤销的改名或移动"), false, cx);
             return false;
-        }
-        queue::enqueue_tree_op(self, TreeOpJob::UndoLastMove { index_origin: None }, window, cx);
+        };
+        self.enqueue_tree_op(TreeOpJob::UndoLastMove { move_id, index_origin: None }, window, cx);
         true
     }
 
@@ -2910,7 +2912,7 @@ impl Shell {
             return;
         }
         queue::enqueue_tree_op(self, 
-            TreeOpJob::UndoLastMove { index_origin: Some((ed_id, pending)) },
+            TreeOpJob::UndoLastMove { move_id: pending.move_id, index_origin: Some((ed_id, pending)) },
             window,
             cx,
         );

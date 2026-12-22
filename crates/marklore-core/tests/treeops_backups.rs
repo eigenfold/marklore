@@ -53,7 +53,8 @@ fn run_rename(
     let scope = treeops::LinkScope { roots: &roots, excluded: &[] };
     let plan = treeops::plan_library_rename(root, root, old_name, typed, drafts, scope)?;
     let treeops::CommitRenameOutcome::Committed(out) =
-        treeops::execute_library_rename(root, scope, &plan, update_links, drafts, backups, None)?
+        treeops::execute_library_rename(root, scope, &plan, update_links, drafts, backups, None)
+            .map_err(|e| e.to_string())?
     else {
         return Err("links changed".into());
     };
@@ -73,6 +74,7 @@ fn run_move(
     let scope = treeops::LinkScope { roots: &roots, excluded: &[] };
     let plan = treeops::plan_library_move(root, src, dest, drafts, scope)?;
     treeops::execute_library_move_with_undo(scope, &plan, with_children, update_links, drafts, backups, None)
+        .map_err(|e| e.to_string())
 }
 
 fn bak_count(dir: &Path) -> usize {
