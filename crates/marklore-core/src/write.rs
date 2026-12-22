@@ -884,6 +884,39 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_item_can_be_typed_in_and_emptied_beside_items_spelled_differently() {
+        let first = [Step::List(0, 0)];
+        let quoted = [Step::Quote(0), Step::List(0, 0)];
+        for (empty, typed, steps) in [
+            ("- \n- _b_\n", "- x\n- _b_\n", &first[..]),
+            ("1. \n2. _b_\n", "1. x\n2. _b_\n", &first[..]),
+            ("- [ ] \n- [x] _b_\n", "- [ ] x\n- [x] _b_\n", &first[..]),
+            ("> - \n> - _b_\n", "> - x\n> - _b_\n", &quoted[..]),
+        ] {
+            for (empty, typed) in [
+                (empty.to_string(), typed.to_string()),
+                (empty.replace('\n', "\r\n"), typed.replace('\n', "\r\n")),
+            ] {
+                let path = TextPath { block: 0, steps: steps.to_vec(), cell: None };
+                let mut doc = Document::open(&empty);
+                assert!(doc.text_paths().contains(&path), "no place for the caret in {empty:?}");
+                assert_eq!(doc.save(), empty);
+                doc.insert_text(&Caret { path: path.clone(), at: 0 }, "x");
+                assert_eq!(doc.save(), typed);
+                let mut doc = Document::open(&typed);
+                doc.delete_range(&path, 0, 1);
+                assert_eq!(doc.save(), empty);
+            }
+        }
+        // What stands beside the marker is the item's first block.
+        for src in ["- - a\n", "- > a\n"] {
+            let doc = Document::open(src);
+            let Block::List { items, .. } = &doc.blocks[0].block else { panic!("{src:?}") };
+            assert_eq!(items[0].blocks.len(), 1, "{src:?}");
+        }
+    }
+
+    #[test]
     fn an_emptied_sublist_item_leaves_the_text_above_it_text() {
         for (src, want) in [
             ("- a\n  - b\n", "- a\n\n  - \n"),
