@@ -1010,6 +1010,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 每次最多拖入 100 个文件	You can drop up to 100 files at a time
 每篇另起一页	Start each note on a new page
 每行一项“名称: 值”；{title} 为文件名，{date}、{time}、{datetime} 为当时的日期和时间。右键笔记“添加默认属性”也用它，已有的属性不变	One “name: value” per line; {title} is the file name, {date}, {time} and {datetime} the date and time then. “Add default properties” in a note's right-click menu uses it too, keeping the properties it has
+没有删除图片：删除会改动笔记的其他内容，可在源码模式中删除	The image was not removed: that would change other parts of the note. You can remove it in Source mode
 没有匹配的笔记	No matching notes
 没有匹配的笔记或文件夹	No matching notes or folders
 没有可导出的笔记	No note to export

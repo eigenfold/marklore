@@ -16,6 +16,5 @@ disk:crates/marklore-gate/src/settings.rs 4
 foreign-write:crates/marklore-gate/src/toolbar_commands.rs 2
 impl-files:Editor 37
 impl-files:Shell 13
-lines:crates/marklore-gate/src/editor.rs 5324
 pub-fields:Editor 90
 pub-fields:Shell 46

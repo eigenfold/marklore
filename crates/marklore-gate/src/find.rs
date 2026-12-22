@@ -47,6 +47,7 @@ pub use crate::find_replace::{FindMatch, HitSpan, MatchLocation, find_in_str};
 #[cfg(test)]
 pub(crate) use crate::find_replace::search_document;
 use crate::find_replace::{search_blocks_with, search_document_with};
+use crate::libsearch::hit_target;
 use crate::textblock::TextStyle;
 
 #[path = "input_drag.rs"]
@@ -2645,6 +2646,26 @@ impl Editor {
             f.reveal = Some((block, 0));
         }
         window.refresh();
+    }
+
+    /// app.js `openSearchResult`: the caret to the hit's line and the find
+    /// bar opened on its word, marking the occurrence found (`Enter` goes
+    /// on to the next).
+    pub(crate) fn reveal_search_hit(&mut self, line: u32, column: u32, term: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modes.is_source()
+            && self.jump_source_to_line_col(line as usize, column as usize, window, cx)
+        {
+            self.anchor = None;
+            self.reveal_find_match_at(term, None, window, cx);
+            return;
+        }
+        let source = self.doc.save();
+        let target = hit_target(&self.doc, &source, line as usize, column as usize, term);
+        if let Some((block, _)) = target {
+            self.put_caret_on_link(block, usize::MAX);
+        }
+        self.anchor = None;
+        self.reveal_find_match_at(term, target, window, cx);
     }
 
     pub(crate) fn reveal_find_match_at(

@@ -428,7 +428,7 @@ impl Editor {
     pub(crate) fn replace_doc(&mut self, doc: marklore_core::Document) -> marklore_core::Document {
         let old = std::mem::replace(&mut self.doc, doc);
         if let Some((_, source, _)) = &self.img_edit.selected_id
-            && [&old, &self.doc].iter().any(|d| d.save().matches(source.as_str()).count() != 1)
+            && [&old, &self.doc].iter().any(|d| d.save().matches(source.as_str()).take(2).count() != 1)
         {
             self.img_edit.selected = None;
             self.img_edit.selected_id = None;
@@ -442,6 +442,18 @@ impl Editor {
             && self.img_edit.box_inputs.as_ref().is_some_and(|bx| {
                 [&bx.src, &bx.alt, &bx.title].into_iter().zip(&bx.shown).any(|(input, shown)| input.read(cx).text != *shown)
             })
+    }
+
+    /// Writes what is typed in the image box into the note, for a save that comes before the
+    /// box loses the focus.
+    pub(crate) fn commit_image_box(&mut self, cx: &mut Context<Self>) {
+        if self.image_box_typed(cx) {
+            self.apply_image_box_inputs(cx);
+        }
+    }
+
+    fn tell_image_kept(&mut self, cx: &mut Context<Self>) {
+        self.show_toast(marklore_core::i18n::t("没有删除图片：删除会改动笔记的其他内容，可在源码模式中删除"), cx);
     }
 
     /// Undo or redo replaced the document: end any active image gesture and
@@ -522,6 +534,72 @@ impl Editor {
             }
         }
         dividers
+    }
+
+    /// The offset of image `at`'s inline atom inside its text block, when present.
+    fn image_atom_offset(&self, at: &ImagePlace) -> Option<usize> {
+        self.doc
+            .flat(&at.line)?
+            .objects()
+            .filter(|(_, a)| matches!(a, marklore_core::Inline::Raw { source }
+                if marklore_core::images::is_image_raw(source)
+                    || imglayout::read_img_tag(source).is_some()))
+            .nth(at.index)
+            .map(|(off, _)| off)
+    }
+
+    /// The selected image when the current text selection covers exactly that
+    /// image atom (no adjacent text, no task box, no block-edge flags).
+    fn selected_image_only(&self) -> Option<ImagePlace> {
+        if !self.image_editing() {
+            return None;
+        }
+        let at = self.current_image()?;
+        let range = self.selection_range()?;
+        if range.start_before
+            || range.end_after
+            || range.task != marklore_core::select::TaskSel::None
+            || range.end_task != marklore_core::select::TaskSel::None
+            || range.start.path != at.line
+            || range.end.path != at.line
+        {
+            return None;
+        }
+        let off = self.image_atom_offset(at)?;
+        let end = off + marklore_core::edit::ATOM.len_utf8();
+        (range.start.at == off && range.end.at == end).then(|| at.clone())
+    }
+
+    /// Deletes the active selection (copying it first when `copy` is true) with
+    /// one undo step. When the selection is exactly the selected image, uses
+    /// `imglayout::remove_image` so result, refusal, undo and clipboard match
+    /// the image bar's remove button. Returns `true` when a selection was
+    /// handled (including a refused image removal).
+    pub(crate) fn delete_selection_with_undo(
+        &mut self,
+        kind: crate::undo::Kind,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(at) = self.selected_image_only() {
+            let Some(edit) = imglayout::remove_image(&self.doc, at, |text| Self::open_doc_for_file(&self.file, text)) else {
+                self.tell_image_kept(cx);
+                return true;
+            };
+            if copy {
+                self.copy_with_html(cx);
+            }
+            self.apply_image_layout(Some(edit), cx);
+            return true;
+        }
+        if self.selection_range().is_none() && self.node_selection().is_none() {
+            return false;
+        }
+        self.checkpoint(kind);
+        if copy {
+            self.copy_with_html(cx);
+        }
+        self.delete_selection_and_land(cx)
     }
 
     /// The selection is the one an image click installed over that image's
@@ -716,6 +794,9 @@ impl Editor {
 
     fn remove_image(&mut self, at: ImagePlace, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let edit = imglayout::remove_image(&self.doc, at, |text| Self::open_doc_for_file(&self.file, text));
+        if edit.is_none() {
+            self.tell_image_kept(cx);
+        }
         let removed = self.apply_image_layout(edit, cx);
         if removed {
             window.focus(&self.focus, cx);
@@ -734,15 +815,9 @@ impl Editor {
         self.img_edit.selected_id = imglayout::image_identity(&self.doc, &at);
         self.img_edit.selected = Some(at.clone());
         self.sync_image_box_inputs(at.clone(), cx);
-        let path = at.line;
-        if let Some(flat) = self.doc.flat(&path) {
-            if let Some((off, _)) = flat
-                .objects()
-                .filter(|(_, a)| matches!(a, marklore_core::Inline::Raw { source }
-                    if marklore_core::images::is_image_raw(source)
-                        || imglayout::read_img_tag(source).is_some()))
-                .nth(at.index)
-            {
+        let path = at.line.clone();
+        if self.doc.flat(&path).is_some() {
+            if let Some(off) = self.image_atom_offset(&at) {
                 self.move_to(Caret { path: path.clone(), at: off }, false, cx);
                 self.move_to(Caret { path, at: off + marklore_core::edit::ATOM.len_utf8() }, true, cx);
                 return;
@@ -2458,7 +2533,7 @@ mod tests {
     fn a_refused_removal_leaves_the_note_the_selection_and_undo_alone() {
         let mut cx = gpui::TestAppContext::single();
         cx.add_empty_window().update(|window, cx| {
-            let src = "- [x] ![A](a.png)\n\n  > Quote\n";
+            let src = "- [x] ![A](a.png)\n- [ ] Next _b_\n";
             let editor = crate::editor::state_tests::test_editor("refused.md".into(), src, cx);
             let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::List(0, 0)], cell: None };
             let at = ImagePlace { line, index: 0 };
@@ -2474,6 +2549,86 @@ mod tests {
                 assert_eq!((ed.undo.past.len(), ed.undo.future.len()), steps, "no undo step");
                 assert_eq!(ed.img_edit.selected, Some(at));
                 assert!(ed.caret == caret && ed.anchor == anchor, "the image stays selected");
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn keyboard_delete_and_cut_match_the_image_remove_button() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            crate::editor_clipboard::enable_test_clipboard();
+            let first = [marklore_core::edit::Step::List(0, 0)];
+            for (block, src) in [
+                (0, "- [x] ![A](a.png)\n- [ ] Next _b_\n"),
+                (1, "Text\n- ![A](a.png)\n"),
+            ] {
+                let editor = crate::editor::state_tests::test_editor("kbd-refused.md".into(), src, cx);
+                let at = ImagePlace { line: TextPath { block, steps: first.to_vec(), cell: None }, index: 0 };
+                let (rev, steps, caret, anchor) = editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.select_image(at.clone(), cx);
+                    (ed.doc_rev, (ed.undo.past.len(), ed.undo.future.len()), ed.caret.clone(), ed.anchor.clone())
+                });
+                for op in [0, 1, 2] {
+                    crate::editor_clipboard::write_test_clipboard_item(gpui::ClipboardItem::new_string("KEEP".into()));
+                    editor.update(cx, |ed, cx| {
+                        match op {
+                            0 => ed.delete_back(cx),
+                            1 => ed.delete_forward(cx),
+                            _ => ed.cut(&crate::editor::Cut, window, cx),
+                        }
+                        assert_eq!((ed.file_text().as_str(), ed.doc_rev, ed.dirty), (src, rev, false), "op={op}");
+                        assert_eq!((ed.undo.past.len(), ed.undo.future.len()), steps, "no undo step op={op}");
+                        assert_eq!(ed.img_edit.selected, Some(at.clone()), "stays selected op={op}");
+                        assert!(ed.img_insert.toast.take().is_some(), "says why op={op}");
+                        assert!(ed.caret == caret && ed.anchor == anchor, "selection kept op={op}");
+                    });
+                    assert_eq!(
+                        crate::editor_clipboard::read_test_clipboard_text().as_deref(),
+                        Some("KEEP"),
+                        "clipboard untouched op={op}"
+                    );
+                }
+            }
+
+            let accepted = "- [x] ![A](a.png)\n\n  > Quote\n\n- [ ] Next _b_\n";
+            let want = "- [x] \n  > Quote\n\n- [ ] Next _b_\n";
+            let at = ImagePlace { line: TextPath { block: 0, steps: first.to_vec(), cell: None }, index: 0 };
+            for op in [0, 1, 2] {
+                crate::editor_clipboard::write_test_clipboard_item(gpui::ClipboardItem::new_string("KEEP".into()));
+                let editor = crate::editor::state_tests::test_editor("kbd-accepted.md".into(), accepted, cx);
+                editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.select_image(at.clone(), cx);
+                    match op {
+                        0 => ed.delete_back(cx),
+                        1 => ed.delete_forward(cx),
+                        _ => ed.cut(&crate::editor::Cut, window, cx),
+                    }
+                    assert_eq!(ed.file_text(), want, "op={op}");
+                    assert!(ed.img_edit.selected.is_none(), "selection cleared op={op}");
+                    ed.undo(&crate::editor::Undo, window, cx);
+                    assert_eq!(ed.file_text(), accepted, "undo restores op={op}");
+                });
+                let clip = crate::editor_clipboard::read_test_clipboard_text();
+                if op == 2 {
+                    assert!(clip.as_deref().is_some_and(|t| t.contains("a.png")), "cut copied image: {clip:?}");
+                } else {
+                    assert_eq!(clip.as_deref(), Some("KEEP"), "delete left clipboard alone op={op}");
+                }
+            }
+
+            // Expanded selection covering text after the image uses ordinary deletion.
+            let editor = crate::editor::state_tests::test_editor("kbd-expanded.md".into(), "![A](a.png) tail\n", cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                let len = ed.flat().text.len();
+                ed.caret.at = len;
+                ed.delete_back(cx);
+                assert_eq!(ed.file_text(), "\n");
             });
         });
     }
@@ -2703,6 +2858,33 @@ mod tests {
         let text = "![Atyped](a.png)\n\nText\n";
         assert_eq!(vcx.update(|_, cx| editor.read(cx).file_text()), text);
         assert_eq!(*saves.borrow(), [text]);
+    }
+
+    /// "Save my copy" in the bar about a changed file leaves the focus in the box.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_save_from_outside_the_image_box_writes_what_is_typed_there() {
+        let mut cx = gpui::TestAppContext::single();
+        let (editor, win) = drawn_editor("![A](a.png)\n\nText\n", &mut cx);
+        let mut vcx = gpui::VisualTestContext::from_window(win, &cx);
+        vcx.update(|_, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let alt = editor.read(cx).img_edit.box_inputs.as_ref().unwrap().alt.clone();
+            alt.update(cx, |input, cx| input.set_text("Typed", cx));
+            let saved = editor.update(cx, |ed, cx| {
+                assert!(ed.image_box_typed(cx));
+                ed.prepare_for_save(cx).expect("can be saved").3
+            });
+            assert_eq!(saved, "![Typed](a.png)\n\nText\n");
+        });
     }
 
     /// The first of two equal images is removed by another program, or in the Source pane.

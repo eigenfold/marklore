@@ -589,6 +589,7 @@ impl Editor {
             return;
         }
         if let Some(src) = self.toolbar_source() {
+            // Ctrl+S from the form (find.rs) saves after this: keep it queued before the save.
             cx.defer(move |cx| {
                 src.update(cx, |view, cx| {
                     view.markdown_key(

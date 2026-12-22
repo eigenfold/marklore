@@ -813,7 +813,15 @@ fn read_block_into(
             while j < next - 1 {
                 if matches!(events[j].0, Event::Start(Tag::Item)) {
                     let end = skip(events, j);
-                    let item_indent = list_item_indent(text, events[j].1.start);
+                    let task_start = match events.get(j + 1) {
+                        Some((Event::TaskListMarker(_), r)) => Some(r.start),
+                        Some((Event::Start(Tag::Paragraph), _)) => match events.get(j + 2) {
+                            Some((Event::TaskListMarker(_), r)) => Some(r.start),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let item_indent = list_item_indent(text, events[j].1.start, task_start);
                     let (item, loose) = read_item(
                         text,
                         &events[j + 1..end - 1],
@@ -1005,9 +1013,23 @@ fn html_block_source(text: &str, range: &Range<usize>, inner: &[(Event, Range<us
 }
 
 /// CommonMark §5.2 continuation column of the list item starting at `item_start`.
-fn list_item_indent(text: &str, item_start: usize) -> usize {
-    let pos = item_start.min(text.len());
+fn list_item_indent(text: &str, item_start: usize, task_start: Option<usize>) -> usize {
+    let mut pos = item_start.min(text.len());
     let line_start = text[..pos].rfind('\n').map_or(0, |k| k + 1);
+    if let Some(box_start) = task_start
+        && box_start >= line_start
+        && box_start < pos
+    {
+        let head = text[line_start..box_start].trim_end_matches([' ', '\t']);
+        let before = head.strip_suffix(['-', '*', '+']).or_else(|| {
+            let digits = head.strip_suffix(['.', ')'])?;
+            let trimmed = digits.trim_end_matches(|c: char| c.is_ascii_digit());
+            (trimmed.len() < digits.len()).then_some(trimmed)
+        });
+        if let Some(before) = before {
+            pos = line_start + before.len();
+        }
+    }
     let mut col = 0usize;
     for ch in text[line_start..pos].chars() {
         col += if ch == '\t' { 4 - (col % 4) } else { 1 };

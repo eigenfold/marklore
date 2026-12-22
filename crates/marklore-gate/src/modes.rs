@@ -747,6 +747,7 @@ impl Editor {
     }
 
     pub(crate) fn commit_edits_quiet(&mut self, cx: &mut Context<Self>) {
+        self.commit_image_box(cx);
         self.commit_prop_edit_quiet(cx);
         self.commit_index_title_edit_quiet(cx);
         self.flush_source_before_save(cx);
