@@ -32,10 +32,13 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, CursorStyle, Div, ElementId, FocusHandle, Hsla, KeyBinding,
-    MouseButton, SharedString, Stateful, Window, actions, deferred, div, px,
+    Bounds, GlobalElementId, InspectorElementId, LayoutId, MouseButton, Pixels, SharedString,
+    Stateful, Window, actions, deferred, div, px,
 };
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
+use crate::shell_style::space;
+use crate::smooth_scroll::{SmoothScroller, bring_into_view_shift, wheel_for_scroller};
 
 actions!(
     dialog,
@@ -427,7 +430,7 @@ impl DialogFocus {
 #[derive(IntoElement)]
 pub struct Dialog {
     base: Stateful<Div>,
-    title: Option<SharedString>,
+    title: Option<AnyElement>,
     description: Option<SharedString>,
     footer: Option<AnyElement>,
     children: Vec<AnyElement>,
@@ -451,9 +454,13 @@ impl InteractiveElement for Dialog {
 
 impl StatefulInteractiveElement for Dialog {}
 
+fn fixed_row(el: AnyElement) -> Div {
+    div().flex_none().flex().flex_col().child(el)
+}
+
 impl ParentElement for Dialog {
     fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
-        self.children.extend(elements);
+        self.children.extend(elements.into_iter().map(|el| fixed_row(el).into_any_element()));
     }
 }
 
@@ -480,8 +487,20 @@ impl Dialog {
         d
     }
 
-    pub fn title(mut self, s: impl Into<SharedString>) -> Self {
-        self.title = Some(s.into());
+    pub fn title(self, s: impl Into<SharedString>) -> Self {
+        let title: SharedString = s.into();
+        let lg = crate::shell_style::typography::CHROME_LG;
+        self.header(div().text_size(px(lg.size)).line_height(px(lg.line_height))
+            .font_weight(lg.weight_strong).child(title))
+    }
+
+    pub(crate) fn header(mut self, el: impl IntoElement) -> Self {
+        self.title = Some(el.into_any_element());
+        self
+    }
+
+    pub(crate) fn shrink_child(mut self, el: impl IntoElement) -> Self {
+        self.children.push(el.into_any_element());
         self
     }
 
@@ -541,6 +560,77 @@ impl Dialog {
     }
 }
 
+// Let flex size the controls first. The scrollbar and smooth wheel share one ListState
+// for the resulting column, including any overflow below the last flexible row.
+struct DialogBody {
+    children: Vec<AnyElement>,
+}
+
+impl Element for DialogBody {
+    type RequestLayoutState = LayoutId;
+    type PrepaintState = Option<AnyElement>;
+
+    fn id(&self) -> Option<ElementId> { None }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        window: &mut Window, cx: &mut App) -> (LayoutId, LayoutId) {
+        let ids: Vec<_> = self.children.iter_mut().map(|c| c.request_layout(window, cx)).collect();
+        let mut style = gpui::Style::default();
+        style.refine(&gpui::StyleRefinement::default().flex().flex_col().min_h_0()
+            .gap(px(space::S4)).mx(px(-space::S5)).px(px(space::S5)));
+        (window.request_layout(style, ids.iter().copied(), cx), *ids.last().unwrap())
+    }
+
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>, last: &mut LayoutId, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        let height = window.layout_bounds(*last).bottom() - bounds.top();
+        if height <= bounds.size.height {
+            for el in &mut self.children { el.prepaint(window, cx); }
+            window.take_autoscroll();
+            return None;
+        }
+        let state = window.use_state(cx, |w, _| {
+            let list = gpui::ListState::new(1, gpui::ListAlignment::Top, Pixels::ZERO);
+            let smooth = Rc::new(SmoothScroller::for_view(list.clone(), w.current_view()));
+            (list, smooth, Rc::new(crate::scrollbar::Scrollbar::default()))
+        });
+        let (list, smooth, bar) = state.read(cx).clone();
+        // The single row gives ListState the exact extent of the laid-out column.
+        // Register its wheel before the controls so a nested list gets the event first.
+        let mut viewport = div().w(bounds.size.width).h(bounds.size.height)
+            .child(gpui::list(list.clone(), move |_, _, _| div().h(height).into_any_element()).absolute().inset_0())
+            .child(wheel_for_scroller("dialog-wheel", list.clone(), smooth.clone(), None))
+            .child(bar.render(list.clone(), crate::theme::palette().ink, smooth.clone()))
+            .into_any_element();
+        viewport.prepaint_as_root(bounds.origin, bounds.size.into(), window, cx);
+        let (offset, _, _) = crate::scrollbar::estimated_metrics(&list);
+        window.with_content_mask(Some(gpui::ContentMask { bounds }), |w| {
+            w.with_element_offset(gpui::point(Pixels::ZERO, -offset), |w| {
+                for el in &mut self.children { el.prepaint(w, cx); }
+            });
+        });
+        if let Some(target) = window.take_autoscroll() {
+            let dy = bring_into_view_shift(target.top(), target.bottom(), bounds.top(), bounds.bottom(), px(space::S1));
+            let next = (offset + dy).clamp(Pixels::ZERO, height - bounds.size.height);
+            smooth.cancel();
+            if next != offset {
+                crate::scrollbar::scroll_to_estimated(&list, next);
+                window.request_animation_frame();
+            }
+        }
+        Some(viewport)
+    }
+
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>, _: &mut LayoutId, viewport: &mut Option<AnyElement>, window: &mut Window, cx: &mut App) {
+        if let Some(viewport) = viewport { viewport.paint(window, cx); }
+        window.with_content_mask(viewport.is_some().then_some(gpui::ContentMask { bounds }), |w| {
+            for el in &mut self.children { el.paint(w, cx); }
+        });
+    }
+}
+
 impl RenderOnce for Dialog {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let Dialog {
@@ -548,7 +638,7 @@ impl RenderOnce for Dialog {
             title,
             description,
             footer,
-            children,
+            mut children,
             close,
             escape,
             enter,
@@ -557,35 +647,15 @@ impl RenderOnce for Dialog {
         let close = close.filter(|_| !alert);
         let caller = std::mem::take(base.style());
         let p = crate::theme::palette();
-        let lg = crate::shell_style::typography::CHROME_LG;
         let md = crate::shell_style::typography::CHROME_MD;
-        let header = (title.is_some() || description.is_some()).then(|| {
-            let mut box_div = div().flex().flex_col().gap(px(crate::shell_style::space::S2));
-            if let Some(t) = title {
-                box_div = box_div.child(
-                    div()
-                        .text_size(px(lg.size))
-                        .line_height(px(lg.line_height))
-                        .font_weight(lg.weight_strong)
-                        .text_color(p.ink)
-                        .child(t),
-                );
+        let header = title.map(|el| fixed_row(el).when(description.is_some(), |d| d.mb(px(space::S2 - space::S4))));
+        if let Some(desc) = description {
+            let mut lines_div = div().flex().flex_col().gap(px(space::INSET_HAIR)).text_color(p.muted);
+            for line in wrap_long_message(desc.as_ref(), 48) {
+                lines_div = lines_div.child(div().child(line));
             }
-            if let Some(desc) = description {
-                let mut lines_div = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(crate::shell_style::space::INSET_HAIR))
-                    .text_size(px(md.size))
-                    .line_height(px(md.line_height))
-                    .text_color(p.muted);
-                for line in wrap_long_message(desc.as_ref(), 48) {
-                    lines_div = lines_div.child(div().child(line));
-                }
-                box_div = box_div.child(lines_div);
-            }
-            box_div
-        });
+            children.insert(0, lines_div.flex_none().into_any_element());
+        }
 
         let mut card = crate::shell_style::elevation::apply_depth(
             base.occlude()
@@ -609,8 +679,8 @@ impl RenderOnce for Dialog {
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .children(header)
-        .children(children)
-        .children(footer)
+        .when(!children.is_empty(), |d| d.child(DialogBody { children }))
+        .children(footer.map(fixed_row))
         .when(cfg!(feature = "shot"), |d| {
             #[cfg(feature = "shot")]
             {
@@ -1122,6 +1192,40 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
             div().relative().size_full().child(self.dialog.render(&self.focus))
         }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_short_alert_keeps_its_height_and_a_long_description_leaves_the_footer_in_view() {
+        struct Alert(usize);
+        impl gpui::Render for Alert {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let card = Dialog::alert("test-alert").title("Title")
+                    .description(vec!["Line"; self.0].join("\n"))
+                    .footer(div().debug_selector(|| "test-footer".into()).h(px(32.0)));
+                div().relative().size_full().child(ModalFrame::new("alert", ModalPlacement::Centered, card))
+            }
+        }
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (host, vcx) = cx.add_window_view(|_, _| Alert(1));
+        vcx.simulate_resize(gpui::size(px(800.0), px(400.0)));
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let edge = if crate::theme::current().is_dark() { 21.0 } else { 20.0 };
+        let short = vcx.debug_bounds("test-alert").unwrap();
+        assert_eq!(short.size.height, px(2.0 * edge + 24.0 + 8.0 + 20.0 + 16.0 + 32.0));
+        vcx.update(|_, cx| host.update(cx, |d, cx| {
+            d.0 = 40;
+            cx.notify();
+        }));
+        vcx.run_until_parked();
+        let card = vcx.debug_bounds("test-alert").unwrap();
+        let footer = vcx.debug_bounds("test-footer").unwrap();
+        assert_eq!(card.size.height, px(368.0));
+        assert_eq!(footer.size.height, px(32.0));
+        assert_eq!(footer.bottom(), card.bottom() - px(edge));
     }
 
     /// The opacities the alert frame applies from opening until it settles

@@ -1207,7 +1207,11 @@ fn read_item(
         }
     }
     flush(&mut inline_run, &mut blocks);
-    let blocks = crate::details::fold_blocks(blocks);
+    let mut blocks = crate::details::fold_blocks(blocks);
+    if blocks.is_empty() {
+        // As the editor leaves an item it emptied: a place to type in.
+        blocks.push(Block::empty_paragraph());
+    }
     (ListItem::new(task, blocks), loose)
 }
 

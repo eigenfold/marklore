@@ -15,6 +15,7 @@ shot @B/shots/repair-dark.png
 theme light
 repair-select 0
 repair-action relocate
+library-idle
 save @B/out/r1-relocate.md
 wait 400
 backlinks-state
