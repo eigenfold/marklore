@@ -5072,7 +5072,7 @@ impl Render for Editor {
                             ),
                     )
                     .children(self.render_find_bar(window, cx))
-                    .children(self.render_image_overlay(&this, cx))
+                    .children(self.render_image_overlay(&this))
                     .children(self.render_editing_toolbar(window, cx))
                     .when(!self.has_l3_modal(), |d| {
                         d.children(self.render_bubble(window, cx))

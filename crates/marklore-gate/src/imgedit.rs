@@ -207,8 +207,8 @@ pub(crate) struct ImageBoxInputs {
     src: Entity<FindInput>,
     alt: Entity<FindInput>,
     title: Entity<FindInput>,
-    /// The image the fields were loaded from, and the `doc_rev` they are good for.
-    loaded: Option<(ImagePlace, u64)>,
+    /// The image the fields were loaded from.
+    loaded: Option<ImagePlace>,
     /// The fields' texts as loaded: a field that still reads so was not changed.
     shown: [String; 3],
     focus_rev: u64,
@@ -220,9 +220,9 @@ pub struct ImgEdit {
     pub hits: ImageHits,
     /// The selected image: its block and place in the line.
     selected: Option<ImagePlace>,
-    /// The selected image's address, alt text and title when it was picked:
-    /// after a change its place may hold another image.
-    selected_id: Option<(String, String, Option<String>)>,
+    /// What told the selected image from others when it was picked: after a
+    /// change its place may hold another image (`current_image`).
+    selected_id: Option<imglayout::ImageIdentity>,
     /// The images of lines of images drawn in the last frame.
     shown: Vec<ShownImage>,
     columns: Vec<ShownColumns>,
@@ -405,12 +405,7 @@ impl Editor {
             self.img_edit.hits.preview.take();
             self.set_img_drag_fast(false);
         }
-        let keep = self.image_editing()
-            && self.img_edit.selected.as_ref().is_some_and(|at| {
-                let id = self.image_identity(at);
-                id.is_some() && id == self.img_edit.selected_id
-            });
-        if !keep {
+        if !self.image_editing() || self.current_image().is_none() {
             self.img_edit.selected = None;
             self.img_edit.selected_id = None;
             self.img_edit.drag = None;
@@ -419,15 +414,12 @@ impl Editor {
         }
     }
 
-    fn image_identity(&self, at: &ImagePlace) -> Option<(String, String, Option<String>)> {
-        let img = imglayout::document_line(&self.doc, &at.line)?.images.into_iter().nth(at.index)?;
-        Some((img.src, img.alt, img.title))
-    }
-
-    /// Whether `at`, taken at `doc_rev`, is still the selected image. After any change to the
-    /// note another image, even an identical one, may stand there.
-    fn image_target_current(&self, at: &ImagePlace, doc_rev: u64) -> bool {
-        self.doc_rev == doc_rev && self.img_edit.selected.as_ref() == Some(at)
+    /// The selected image, as long as the image picked still stands there. The box and the bar
+    /// ask this before they write; a change elsewhere in the note does not matter to them.
+    fn current_image(&self) -> Option<&ImagePlace> {
+        let at = self.img_edit.selected.as_ref()?;
+        let id = imglayout::image_identity(&self.doc, at)?;
+        (self.img_edit.selected_id.as_ref() == Some(&id)).then_some(at)
     }
 
     /// Undo or redo replaced the document: end any active image gesture and
@@ -588,7 +580,7 @@ impl Editor {
             .img_edit
             .box_inputs
             .as_ref()
-            .is_some_and(|bx| bx.loaded.as_ref().is_some_and(|(p, rev)| p == &at && *rev == self.doc_rev));
+            .is_some_and(|bx| bx.loaded.as_ref() == Some(&at));
         if already {
             return;
         }
@@ -598,7 +590,7 @@ impl Editor {
         title_ent.update(cx, |inp, cx| inp.set_text(&title, cx));
         let shown = [&src_ent, &alt_ent, &title_ent].map(|inp| inp.read(cx).text.clone());
         if let Some(bx) = &mut self.img_edit.box_inputs {
-            bx.loaded = Some((at, self.doc_rev));
+            bx.loaded = Some(at);
             bx.shown = shown;
         }
     }
@@ -678,17 +670,12 @@ impl Editor {
         }
     }
 
-    /// Writes the fields the user changed to the image they were loaded from; when the note
-    /// has changed since, what was typed is dropped.
+    /// Writes the fields the user changed to the image they were loaded from; when that image
+    /// no longer stands there, what was typed is dropped.
     fn apply_image_box_inputs(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(bx) = &self.img_edit.box_inputs else {
+        let (Some(bx), Some(at)) = (&self.img_edit.box_inputs, self.current_image()) else {
             return false;
         };
-        let Some((at, rev)) = &bx.loaded else { return false };
-        if !self.image_target_current(at, *rev) {
-            self.reload_image_box_inputs(cx);
-            return false;
-        }
         let (src, alt, title) = imglayout::document_image_raw_attrs(&self.doc, at).unwrap_or_default();
         let field = |input: &Entity<FindInput>, shown: &str, raw: String| {
             let text = input.read(cx).committed_text();
@@ -719,7 +706,10 @@ impl Editor {
     /// over that image's inline atom (or its node when HTML-only) so Backspace/Delete
     /// deletes the selected image rather than the block before it.
     fn select_image(&mut self, at: ImagePlace, cx: &mut Context<Self>) {
-        self.img_edit.selected_id = self.image_identity(&at);
+        if self.current_image() != Some(&at) && let Some(bx) = &mut self.img_edit.box_inputs {
+            bx.loaded = None;
+        }
+        self.img_edit.selected_id = imglayout::image_identity(&self.doc, &at);
         self.img_edit.selected = Some(at.clone());
         self.sync_image_box_inputs(at.clone(), cx);
         let path = at.line;
@@ -1043,9 +1033,6 @@ impl Editor {
         }
         self.push_undo(snap);
         self.edited_span(range.start, range.end, cx);
-        if let Some(at) = self.img_edit.selected.clone() {
-            self.sync_image_box_inputs(at, cx);
-        }
         true
     }
 
@@ -1063,18 +1050,9 @@ impl Editor {
 
     /// The frame, handles and bar of the selected image, and the pointer
     /// handling for them (none outside Edit).
-    pub(crate) fn render_image_overlay(&mut self, this: &gpui::Entity<Editor>, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_image_overlay(&self, this: &gpui::Entity<Editor>) -> Option<AnyElement> {
         if !self.image_editing() {
             return None;
-        }
-        if let Some(at) = self.img_edit.selected.clone() {
-            // `snapshot_images` has just found the same image there: a change elsewhere in the
-            // note (a reload from disk) keeps what is being typed in the box.
-            let loaded = self.img_edit.box_inputs.as_mut().and_then(|bx| bx.loaded.as_mut());
-            if let Some((_, rev)) = loaded.filter(|(place, _)| *place == at) {
-                *rev = self.doc_rev;
-            }
-            self.sync_image_box_inputs(at, cx);
         }
         let ed = this.clone();
         let origin = self.img_edit.origin.clone();
@@ -1482,7 +1460,6 @@ impl gpui::Render for ImageOverlayView {
                     ed,
                     doc,
                     &sel,
-                    p.doc_rev,
                     p.box_inputs.as_ref(),
                     p.bar_cell.clone(),
                     p.layout_bar_cell.clone(),
@@ -1511,17 +1488,16 @@ impl gpui::Render for ImageOverlayView {
     }
 }
 
-/// A click on a button of the image bar drawn for `at` at `doc_rev`: nothing once the note or
-/// the selection has changed.
+/// A click on a button of the image bar drawn for `at`: nothing once that image is no longer
+/// the selected one or no longer stands there.
 fn image_bar_click(
     ed: Entity<Editor>,
     at: ImagePlace,
-    doc_rev: u64,
     action: impl Fn(&mut Editor, ImagePlace, &mut Window, &mut Context<Editor>) -> bool + 'static,
 ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
     move |_, window, cx| {
         ed.update(cx, |e, cx| {
-            if e.image_target_current(&at, doc_rev) {
+            if e.current_image() == Some(&at) {
                 action(e, at.clone(), window, cx);
             }
         });
@@ -1533,7 +1509,6 @@ fn image_bar_element(
     ed: &Entity<Editor>,
     doc: &marklore_core::Document,
     sel: &ShownImage,
-    doc_rev: u64,
     box_inputs: Option<&(Entity<FindInput>, Entity<FindInput>, Entity<FindInput>)>,
     cell: Rc<Cell<Option<Bounds<Pixels>>>>,
     layout_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1631,7 +1606,7 @@ fn image_bar_element(
             .text_color(p.danger)
             .hover(move |s| s.bg(danger_soft))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(image_bar_click(ed.clone(), at.clone(), doc_rev, Editor::remove_image))
+            .on_click(image_bar_click(ed.clone(), at.clone(), Editor::remove_image))
             .child(marklore_core::i18n::t("移除图片"))
             .child(
                 canvas(
@@ -1669,7 +1644,7 @@ fn image_bar_element(
                         .hover(move |s| s.bg(bp.hover))
                         .tooltip(Tooltip::text(label))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(image_bar_click(ed.clone(), at.clone(), doc_rev, move |e, at, _, cx| {
+                        .on_click(image_bar_click(ed.clone(), at.clone(), move |e, at, _, cx| {
                             e.align_image(at, name, cx)
                         }))
                         .child(icons::icon(glyph, icons::STANDARD_GLYPH, color)),
@@ -1691,7 +1666,7 @@ fn image_bar_element(
                     .text_color(p.ink)
                     .hover(move |s| s.bg(bp.hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(image_bar_click(ed.clone(), at.clone(), doc_rev, |e, at, _, cx| {
+                    .on_click(image_bar_click(ed.clone(), at.clone(), |e, at, _, cx| {
                         e.resize_image(at, None, cx)
                     }))
                     .child(marklore_core::i18n::t("原始大小")),
@@ -1716,7 +1691,7 @@ fn image_bar_element(
                         .text_color(p.ink)
                         .hover(move |s| s.bg(bp.hover))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(image_bar_click(ed.clone(), at.clone(), doc_rev, move |e, at, _, cx| {
+                        .on_click(image_bar_click(ed.clone(), at.clone(), move |e, at, _, cx| {
                             let edit = make(&e.doc, at);
                             e.apply_image_layout(edit, cx)
                         }))
@@ -2409,31 +2384,29 @@ mod tests {
             for src in ["![A](a.png) ![B](b.png)\n", "![A](a.png) ![A](a.png)\n"] {
                 let editor = crate::editor::state_tests::test_editor("late.md".into(), src, cx);
                 let first = ImagePlace { line: TextPath::top(0), index: 0 };
-                let (rev, after_delete) = editor.update(cx, |ed, cx| {
+                let after_delete = editor.update(cx, |ed, cx| {
                     ed.set_mode(crate::modes::Mode::Edit, window, cx);
                     ed.select_image(first.clone(), cx);
-                    let rev = ed.doc_rev;
                     type_alt(ed, "Typed", cx);
                     assert!(ed.delete_selection_and_land(cx));
                     let after_delete = ed.file_text();
                     assert_eq!(after_delete.matches(".png").count(), 1);
                     ed.on_image_box_blur(cx);
                     assert_eq!(ed.file_text(), after_delete, "the box was A's");
-                    (rev, after_delete)
+                    after_delete
                 });
-                let click = image_bar_click(editor.clone(), first.clone(), rev, Editor::remove_image);
+                let click = image_bar_click(editor.clone(), first.clone(), Editor::remove_image);
                 click(&gpui::ClickEvent::default(), window, cx);
                 assert_eq!(editor.read(cx).file_text(), after_delete, "the button was A's");
 
                 // A box and a button made for the image that stands there now work.
-                let rev = editor.update(cx, |ed, cx| {
+                editor.update(cx, |ed, cx| {
                     ed.select_image(first.clone(), cx);
                     type_alt(ed, "Typed", cx);
                     ed.on_image_box_blur(cx);
                     assert!(ed.file_text().contains("![Typed]("));
-                    ed.doc_rev
                 });
-                let click = image_bar_click(editor.clone(), first, rev, Editor::remove_image);
+                let click = image_bar_click(editor.clone(), first, Editor::remove_image);
                 click(&gpui::ClickEvent::default(), window, cx);
                 assert!(!editor.read(cx).file_text().contains(".png"));
             }
@@ -2454,7 +2427,7 @@ mod tests {
                 ed.select_image(at.clone(), cx);
                 (ed.doc_rev, (ed.undo.past.len(), ed.undo.future.len()), ed.caret.clone(), ed.anchor.clone())
             });
-            let click = image_bar_click(editor.clone(), at.clone(), rev, Editor::remove_image);
+            let click = image_bar_click(editor.clone(), at.clone(), Editor::remove_image);
             click(&gpui::ClickEvent::default(), window, cx);
             editor.update(cx, |ed, _| {
                 assert_eq!((ed.file_text().as_str(), ed.doc_rev, ed.dirty), (src, rev, false));
@@ -2506,6 +2479,116 @@ mod tests {
             });
         })
         .unwrap();
+    }
+
+    /// Saving with "update the modified date" on rewrites the front matter and raises the
+    /// revision (`stamp_modified_before_save`); the box and the bar go on without a new frame.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_new_modified_date_leaves_the_image_box_and_bar_working() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let src = "---\nmodified: 1\n---\n\n![A](a.png)\n\nText\n";
+            let editor = crate::editor::state_tests::test_editor("stamp.md".into(), src, cx);
+            let at = ImagePlace { line: TextPath::top(1), index: 0 };
+            let stamp = |ed: &mut Editor, day: &str| {
+                let text = src.replace("modified: 1", &format!("modified: {day}"));
+                let end = marklore_core::properties::split_front(&text).unwrap().close_end;
+                assert!(ed.doc.set_frontmatter_source(&TextPath::top(0), text[..end].to_string()));
+                ed.bump_rev();
+            };
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                ed.select_image(at.clone(), cx);
+                type_alt(ed, "Typed", cx);
+                stamp(ed, "2");
+                ed.on_image_box_blur(cx);
+                assert_eq!(ed.file_text(), src.replace("modified: 1", "modified: 2").replace("![A]", "![Typed]"));
+            });
+            let click = image_bar_click(editor.clone(), at, Editor::remove_image);
+            editor.update(cx, |ed, _| stamp(ed, "3"));
+            click(&gpui::ClickEvent::default(), window, cx);
+            assert!(!editor.read(cx).file_text().contains(".png"));
+        });
+    }
+
+    /// Picking the image takes the formula box's text into the note after the fields are loaded.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn picking_an_image_with_a_formula_box_open_keeps_what_is_typed_next() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let editor = crate::editor::state_tests::test_editor("formula.md".into(), "![A](a.png)\n\n$x$\n", cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                assert!(ed.open_math_inline(TextPath::top(1), 0, None, cx));
+                let input = ed.math_pop.as_ref().unwrap().input.clone();
+                input.update(cx, |input, _| input.buf.text = "y".into());
+                let rev = ed.doc_rev;
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                assert_ne!(ed.doc_rev, rev, "the formula was written");
+                type_alt(ed, "Typed", cx);
+                ed.on_image_box_blur(cx);
+                assert_eq!(ed.file_text(), "![Typed](a.png)\n\n$y$\n");
+            });
+        });
+    }
+
+    /// The images of each pair differ in what the box does not show.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_reload_that_brings_a_similar_image_drops_what_was_typed() {
+        for (first, second) in [
+            ("<img src=\"a.png\" alt=\"A\" width=\"30%\">", "<img src=\"a.png\" alt=\"A\" width=\"80%\">"),
+            ("<p align=\"left\"><img src=\"a.png\" alt=\"A\"></p>", "<p align=\"right\"><img src=\"a.png\" alt=\"A\"></p>"),
+            ("![A](<a b.png>)", "![A](a%20b.png)"),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let (editor, win) = drawn_editor(&format!("{first}\n\n{second}\n"), &mut cx);
+            let reloaded = format!("{second}\n");
+            cx.update_window(win, |_, _, cx| {
+                editor.update(cx, |ed, cx| {
+                    ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                    type_alt(ed, "Typed", cx);
+                    ed.apply_document_text(reloaded.clone(), false, cx);
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(win, |_, _, cx| {
+                editor.update(cx, |ed, cx| {
+                    assert!(ed.img_edit.selected.is_none(), "{second} is another image");
+                    ed.on_image_box_blur(cx);
+                    assert_eq!(ed.file_text(), reloaded);
+                });
+            })
+            .unwrap();
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_image_stays_selected_through_its_own_resize_and_alignment() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let editor = crate::editor::state_tests::test_editor("own.md".into(), "![A](a.png)\n", cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let at = ImagePlace { line: TextPath::top(0), index: 0 };
+                ed.select_image(at.clone(), cx);
+                assert!(ed.resize_image(at.clone(), Some("50%".into()), cx));
+                ed.snapshot_images();
+                assert_eq!(ed.img_edit.selected.as_ref(), Some(&at));
+                assert!(ed.align_image(at.clone(), "right", cx));
+                ed.snapshot_images();
+                assert_eq!(ed.img_edit.selected.as_ref(), Some(&at));
+                type_alt(ed, "Typed", cx);
+                ed.on_image_box_blur(cx);
+                ed.snapshot_images();
+                assert_eq!(ed.img_edit.selected.as_ref(), Some(&at));
+                assert!(ed.file_text().contains("alt=\"Typed\" width=\"50%\""));
+            });
+        });
     }
 
     #[test]
