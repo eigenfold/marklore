@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use crate::columns::{self, Column};
 use crate::doc::{Document, Entry};
-use crate::edit::{Step, block_at_mut};
+use crate::edit::{Step, block_at, block_at_mut};
 pub use crate::edit::TextPath as ImageLine;
 use crate::model::{Block, RawKind};
 use crate::{read, write};
@@ -237,18 +237,14 @@ fn replace_body(column: &mut Column, index: usize, count: usize, text: &str) -> 
 }
 
 fn block_text(doc: &Document, index: usize) -> Option<String> {
-    Some(entry_text(doc, doc.blocks.get(index)?))
-}
-
-/// The text saving gives `e` in `doc`.
-fn entry_text(doc: &Document, e: &Entry) -> String {
-    match e.origin.and_then(|k| doc.slots().get(k)).and_then(|s| Some((s.text.as_deref()?, &s.node))) {
+    let e = doc.blocks.get(index)?;
+    Some(match e.origin.and_then(|k| doc.slots().get(k)).and_then(|s| Some((s.text.as_deref()?, &s.node))) {
         Some((source, origin)) if origin == &e.block => source.to_owned(),
         Some((source, origin)) => crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
             crate::merge::merge(source, origin, &e.block)
         }),
         None => write::write_block(&e.block),
-    }
+    })
 }
 
 fn beside_block(doc: &Document, top: usize, image: LineImage, right: bool) -> Option<(Vec<Entry>, ImagePlace)> {
@@ -327,23 +323,24 @@ fn holds_its_container(doc: &Document, path: &ImageLine) -> bool {
     }
 }
 
-/// `now`, the top-level block without the image line at `at`, if the note can hold it: saving
-/// must cut nothing but that line out of the block's text, and the rest must read back as `now`.
-/// `None` where Markdown has no such text (a quote beside a task's box is the task's text) or
-/// the block would be written anew. The blank line beside the image may be all that made its
-/// list loose, so a list that does not save loose is tried as a tight one.
-fn saved_without_line(doc: &Document, at: &ImageLine, mut now: Entry) -> Option<Entry> {
-    let before = block_text(doc, at.block)?;
-    let image_lines = write::write_block(doc.node(at)?).lines().count();
-    let saves = |now: &Entry| {
-        let after = entry_text(doc, now);
-        let back = read::with_ref_defs_arc(doc.ref_defs_arc(), || read::parse_blocks(&after));
-        let [back] = back.as_slice() else { return false };
-        cuts_lines(&before, &after, image_lines) && (now.block == *back || {
-            let mut read = now.block.clone();
-            drop_unwritten(&mut read);
-            read == *back
-        })
+/// `now`, the top-level block without the only image `at` of a list item or quote, if the note
+/// can hold it: the note is saved with it and opened again, and nothing but the image may be
+/// gone. `None` otherwise: beside a task's box a quote is the task's text, a lone `-` under text
+/// makes it a heading, and a block written anew respells its other items.
+/// The blank line beside the image may be all that made its list loose, so a list that does not
+/// save loose is tried as a tight one.
+fn saved_without_image(doc: &Document, at: &ImageLine, mut now: Entry) -> Option<Entry> {
+    let image = doc.node(at)?;
+    let image_text = write::write_block(image);
+    let is_index = doc.slots().iter().any(|s| matches!(s.node, Block::Raw { kind: RawKind::IndexRun, .. }));
+    let open = |text: &str| if is_index { Document::open_index(text) } else { Document::open(text) };
+    let before = doc.save();
+    let was = open(&before);
+    let mut edited = doc.clone();
+    let mut saves = |now: &Entry| {
+        edited.blocks[at.block] = now.clone();
+        let after = edited.save();
+        cuts_only(&before, &after, &image_text) && lacks_only(&was, &open(&after), at, image)
     };
     if saves(&now) {
         return Some(now);
@@ -356,33 +353,50 @@ fn saved_without_line(doc: &Document, at: &ImageLine, mut now: Entry) -> Option<
     saves(&now).then_some(now)
 }
 
-/// What a list holds without a mark in its text: an empty paragraph reads back as nothing, and
-/// a list without any paragraph as tight.
-fn drop_unwritten(block: &mut Block) {
-    match block {
-        Block::List { tight, items, .. } => {
-            for item in items.iter_mut() {
-                item.blocks.retain(|b| *b != Block::empty_paragraph());
-                item.blocks.iter_mut().for_each(drop_unwritten);
-            }
-            *tight |= !items.iter().flat_map(|item| &item.blocks).any(|b| matches!(b, Block::Paragraph(_)));
-        }
-        Block::Quote(children) | Block::Details { children, .. } => children.iter_mut().for_each(drop_unwritten),
-        _ => {}
-    }
-}
-
-/// Whether `after` is `before` with one piece cut out that holds at most `lines` lines of text,
-/// blank lines and quote marks aside.
-fn cuts_lines(before: &str, after: &str, lines: usize) -> bool {
+/// Whether `after` is `before` with one piece cut out: `image`, and beside it only indent, quote
+/// marks and line breaks.
+fn cuts_only(before: &str, after: &str, image: &str) -> bool {
     let (before, after) = (before.as_bytes(), after.as_bytes());
     let Some(cut) = before.len().checked_sub(after.len()) else { return false };
     let start = before.iter().zip(after).take_while(|(a, b)| a == b).count();
     let end = before.iter().rev().zip(after.iter().rev()).take_while(|(a, b)| a == b).count();
-    (after.len() - end..=start).any(|from| {
-        let text = |line: &&[u8]| line.iter().any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'>'));
-        before[from..from + cut].split(|b| *b == b'\n').filter(text).count() <= lines
-    })
+    let shown = |b: &&u8| !matches!(**b, b' ' | b'\t' | b'\r' | b'\n' | b'>');
+    // Where the text around the cut repeats, the same cut can be made at several places.
+    (after.len() - end..=start)
+        .any(|from| before[from..from + cut].iter().filter(shown).eq(image.as_bytes().iter().filter(shown)))
+}
+
+/// Whether the opened note `now` is `was` without `image`, the only one of the list item or
+/// quote at `at`: the same link definitions and blocks, but for how tight the list around the
+/// image is. An item left empty has no blocks, an empty quote an empty paragraph.
+/// `was` is the note as saved before, not the one being edited, whose other blocks need not read
+/// back as they are (a space typed at a line's end). A top-level block may stand at another
+/// index there.
+fn lacks_only(was: &Document, now: &Document, at: &ImageLine, image: &Block) -> bool {
+    if was.blocks.len() != now.blocks.len() || was.ref_defs() != now.ref_defs() {
+        return false;
+    }
+    let mut changed = (0..was.blocks.len()).filter(|&i| was.blocks[i].block != now.blocks[i].block);
+    let (Some(block), None) = (changed.next(), changed.next()) else { return false };
+    if was.node(&ImageLine { block, ..at.clone() }) != Some(image) {
+        return false;
+    }
+    let (mut want, now) = (was.blocks[block].block.clone(), &now.blocks[block].block);
+    let Some((&last, holder)) = at.steps.split_last() else { return false };
+    match (last, block_at_mut(&mut want, holder), block_at(now, holder)) {
+        (Step::List(item, child), Some(Block::List { items, tight, .. }), Some(Block::List { tight: tight_now, .. })) => {
+            items[item].blocks.remove(child);
+            *tight = *tight_now;
+        }
+        (Step::Quote(child), Some(Block::Quote(children)), _) => {
+            children.remove(child);
+            if children.is_empty() {
+                children.push(Block::empty_paragraph());
+            }
+        }
+        _ => return false,
+    }
+    want == *now
 }
 
 fn remove(doc: &Document, at: &ImagePlace, mut line: Line) -> Option<Vec<Entry>> {
@@ -398,17 +412,12 @@ fn remove(doc: &Document, at: &ImagePlace, mut line: Line) -> Option<Vec<Entry>>
         let mut subtree = Document::from_blocks(vec![root.block.clone()]);
         subtree.blocks[0].origin = root.origin;
         let path = ImageLine { block: 0, ..at.line.clone() };
-        if !line.images.is_empty() {
-            *subtree.node_mut(&path)? = patch_row(doc, &at.line, [(at.index, String::new())])?;
-            return Some(subtree.blocks);
-        }
-        if holds_its_container(&subtree, &path) {
+        if line.images.is_empty() && holds_its_container(&subtree, &path) {
             *subtree.node_mut(&path)? = Block::empty_paragraph();
-        } else {
+        } else if line.images.is_empty() {
             subtree.remove_text_block(&path);
-        }
-        if matches!(path.steps.last(), Some(Step::List(..) | Step::Quote(_))) {
-            return Some(vec![saved_without_line(doc, &at.line, subtree.blocks.pop()?)?]);
+        } else {
+            *subtree.node_mut(&path)? = patch_row(doc, &at.line, [(at.index, String::new())])?;
         }
         return Some(subtree.blocks);
     }
@@ -575,11 +584,16 @@ pub fn edit_image_attrs(doc: &Document, at: ImagePlace, src: &str, alt: &str, ti
 
 /// Removes image `at` from its line/block (collapsing columns or keeping an
 /// empty paragraph if it was the sole block of the document). `None` when the
-/// list or quote around it could not be saved without it (`saved_without_line`).
+/// note could not be saved without the only image of a list item or quote
+/// (`saved_without_image`).
 pub fn remove_image(doc: &Document, at: ImagePlace) -> Option<LayoutEdit> {
     let line = document_line(doc, &at.line)?;
     let top = at.line.block;
+    let only = line.images.len() == 1 && matches!(at.line.steps.last(), Some(Step::List(..) | Step::Quote(_)));
     let mut entries = remove(doc, &at, line)?;
+    if only {
+        entries = vec![saved_without_image(doc, &at.line, entries.pop()?)?];
+    }
     if entries.is_empty() && doc.blocks.len() == 1 {
         entries.push(entry(Block::empty_paragraph()));
     }
@@ -796,13 +810,16 @@ mod tests {
 
     #[test]
     fn an_only_image_stays_where_the_rest_could_not_be_saved() {
-        let refused = |src: &str, steps: &[Step]| {
-            let doc = Document::open(src);
-            let line = ImageLine { block: 0, steps: steps.to_vec(), cell: None };
-            assert!(document_line(&doc, &line).is_some(), "no image in {src:?}");
-            assert!(remove_image(&doc, ImagePlace { line, index: 0 }).is_none(), "removed from {src:?}");
-            assert_eq!(doc.save(), src);
+        let refused_in = |block: usize, src: &str, steps: &[Step]| {
+            for src in [src.to_owned(), src.replace('\n', "\r\n")] {
+                let doc = Document::open(&src);
+                let line = ImageLine { block, steps: steps.to_vec(), cell: None };
+                assert!(document_line(&doc, &line).is_some(), "no image in {src:?}");
+                assert!(remove_image(&doc, ImagePlace { line, index: 0 }).is_none(), "removed from {src:?}");
+                assert_eq!(doc.save(), src);
+            }
         };
+        let refused = |src: &str, steps: &[Step]| refused_in(0, src, steps);
         let first = [Step::List(0, 0)];
         let nested = [Step::List(0, 1), Step::List(0, 0)];
         let quoted = [Step::Quote(0), Step::List(0, 0)];
@@ -829,6 +846,12 @@ mod tests {
         refused("- [x] \n  ## H\n- ![A](a.png)\n- b\n\n- c\n", &[Step::List(1, 0)]);
         // `a` over a lone `-` is a heading.
         refused("- a\n  - ![A](a.png)\n", &nested);
+        refused_in(1, "Text\n- ![A](a.png)\n", &first);
+        // What is left is the block further down, and would be saved with that one's text:
+        // without the link's address, or with the other spelling.
+        let twin = "- keep\n\n  [r]: /url\n\n- b\n- c\n\n  ![A](a.png)\n\n# H\n\n- keep\n- b\n\n- c\n\n[go][r]\n";
+        refused(twin, &[Step::List(2, 1)]);
+        refused("> ![A](a.png)\n>\n> keep _b_\n\n> keep *b*\n", &[Step::Quote(0)]);
     }
 
     #[test]
@@ -845,22 +868,44 @@ mod tests {
             ("> ![A](a.png)\n", &[Step::Quote(0)][..], "> \n"),
             ("> ![A](a.png)\n>\n> Body\n", &[Step::Quote(0)][..], "> Body\n"),
             ("> - [x] ![A](a.png)\n> - Next _b_\n", &quoted[..], "> - [x] \n> - Next _b_\n"),
+            // The blank line beside the image goes with it.
+            ("- b\n- ![A](a.png)\n\n- b\n", &[Step::List(1, 0)][..], "- b\n- \n- b\n"),
         ] {
             let mut doc = Document::open(src);
             let line = ImageLine { block: 0, steps: steps.to_vec(), cell: None };
             remove_image(&doc, ImagePlace { line, index: 0 }).unwrap_or_else(|| panic!("refused in {src:?}")).apply(&mut doc);
             assert_eq!(doc.save(), saved);
-            let mut reopened = Document::open(saved);
+            // Opened again: the blocks there were, without the image.
+            let reopened = Document::open(saved);
+            assert_eq!(reopened.save(), saved, "a second save changes nothing");
             assert_eq!(reopened.blocks.len(), 1, "{saved:?}");
-            let live = doc.blocks[0].block.clone();
-            let mut read = live.clone();
-            drop_unwritten(&mut read);
-            let back = &reopened.blocks[0].block;
-            assert!(live == *back || read == *back, "{live:?} reads back from {saved:?} as {back:?}");
-            // Saving what was left again changes nothing.
-            reopened.blocks[0].block = live;
-            assert_eq!(reopened.save(), saved);
+            let mut want = Document::open(src).blocks.remove(0).block;
+            let (last, holder) = steps.split_last().unwrap();
+            match (last, block_at_mut(&mut want, holder), block_at(&reopened.blocks[0].block, holder)) {
+                (Step::List(item, child), Some(Block::List { items, tight, .. }), Some(Block::List { tight: now, .. })) => {
+                    items[*item].blocks.remove(*child);
+                    *tight = *now;
+                }
+                (Step::Quote(_), Some(Block::Quote(children)), _) if children.len() == 1 => {
+                    children[0] = Block::empty_paragraph();
+                }
+                (Step::Quote(child), Some(Block::Quote(children)), _) => drop(children.remove(*child)),
+                (_, _, back) => panic!("{saved:?} reads back as {back:?}"),
+            }
+            assert_eq!(reopened.blocks[0].block, want, "{saved:?}");
         }
+    }
+
+    #[test]
+    fn removing_an_only_image_does_not_depend_on_unsaved_spaces_elsewhere() {
+        // The space typed after `Text` is not read back, nor is the empty paragraph.
+        let mut doc = Document::open("Text\n\n- ![A](a.png)\n- b\n\nEnd\n");
+        doc.insert_text(&crate::edit::Caret { path: ImageLine::top(0), at: 4 }, " ");
+        doc.blocks.insert(1, entry(Block::empty_paragraph()));
+        let line = ImageLine { block: 2, steps: vec![Step::List(0, 0)], cell: None };
+        let before = doc.save();
+        remove_image(&doc, ImagePlace { line, index: 0 }).expect("removal").apply(&mut doc);
+        assert_eq!(doc.save(), before.replace("![A](a.png)", ""));
     }
 
     #[test]
