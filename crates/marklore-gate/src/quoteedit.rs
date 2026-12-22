@@ -1350,15 +1350,10 @@ impl Editor {
         let in_view = |b: &Bounds<Pixels>| -> bool {
             view.size.height <= px(0.0) || (b.bottom() > view.top() && b.top() < view.bottom())
         };
-        let text_items: Vec<_> = self
-            .painted_beside(pos)
-            .filter(|(p, b, _)| {
-                in_view(b)
-                    && !self.folded_away(p.block)
-                    && !self.doc.is_folded_away(p)
-                    && (!for_drag || self.may_select_to(p))
-            })
-            .collect();
+        let keep_text = |&(p, b, _): &(&TextPath, Bounds<Pixels>, &crate::textblock::BlockLayout)| {
+            in_view(&b) && !self.folded_away(p.block) && !self.doc.is_folded_away(p) && (!for_drag || self.may_select_to(p))
+        };
+        let mut text_items: Vec<_> = self.painted_beside(pos, false).filter(&keep_text).collect();
         let math_hits = self.math_edit.hits.borrow();
         let atom_hits = self.math_edit.atom_hits.borrow();
         let atom_items: Vec<_> = math_hits
@@ -1377,6 +1372,12 @@ impl Editor {
             })
             .map(|(p, b)| (p, *b))
             .collect();
+        if for_drag
+            && !text_items.iter().any(|(_, b, _)| b.bottom() > pos.y)
+            && !atom_items.iter().any(|(_, b)| b.bottom() > pos.y)
+        {
+            text_items = self.painted_beside(pos, true).filter(&keep_text).collect();
+        }
         self.hit_in_code_frame(resolve_target_from_items(&text_items, &atom_items, pos), pos)
     }
 

@@ -386,3 +386,173 @@ fn drags_beside_a_scrolled_code_block_stop_at_the_text_shown() {
     drag(vcx, from, point(frame.left() - px(8.0), first_y));
     assert_eq!(head(vcx).0, "let first = 1;".len());
 }
+
+/// An intro paragraph followed by a code block long enough to fold as the
+/// last block of the note.
+fn trailing_folded_note() -> String {
+    let code: String = (1..=40).map(|i| format!("let value_{i:02} = {i};\n")).collect();
+    format!("Intro words above the block.\n\n```text\n{code}```\n")
+}
+
+/// Dragging below a trailing folded code block keeps the selection's end on
+/// its last visible line, at the pointer's column, and never enters a hidden
+/// line. A plain click below the note still behaves as today.
+fn check_drag_below_trailing_folded(wrap: bool) {
+    let mut cx = gpui::TestAppContext::single();
+    let (ed, vcx) = open_text(&mut cx, Mode::Read, trailing_folded_note());
+    let code = TextPath::top(CODE);
+    let intro = TextPath::top(0);
+    let case = format!("trailing folded wrap={wrap}");
+    assert!(code_state(vcx, &ed).0, "{case}: a long block starts folded");
+    if !wrap {
+        assert!(!press_wrap(vcx, &ed, &code), "{case}: 换行 turns wrapping off");
+    }
+
+    let card_frame = frame(vcx, &ed, &code);
+    let clamp_y = (card_frame.bottom() - px(1.0)).max(
+        vcx.update(|_, cx| ed.read(cx).painted.get(&code).expect("the code is painted").0.top()),
+    );
+    let (last_vis_range, first_hidden_start, col_a, at_a, col_b, at_b) = vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let (text_bounds, lay) = e.painted.get(&code).expect("the code is painted");
+        let text = &e.doc.flat(&code).expect("a text block").text;
+        let last_vis = lay
+            .lines
+            .iter()
+            .rfind(|l| text_bounds.top() + l.top <= clamp_y)
+            .expect("at least one line is visible");
+        let first_hidden_start = lay
+            .lines
+            .iter()
+            .find(|l| text_bounds.top() + l.top >= card_frame.bottom())
+            .expect("at least one line is hidden")
+            .range
+            .start;
+        let vis_text = &text[last_vis.range.clone()];
+        let at_a = last_vis.range.start + vis_text.find("value").expect("value on last visible line");
+        let at_b = last_vis.range.start + vis_text.find('=').expect("'=' on last visible line");
+        let col_a = text_bounds.left() + lay.caret_rect(at_a, false).left() + px(1.0);
+        let col_b = text_bounds.left() + lay.caret_rect(at_b, false).left() + px(1.0);
+        (last_vis.range.clone(), first_hidden_start, col_a, at_a, col_b, at_b)
+    });
+
+    let below_y = card_frame.bottom() + px(40.0);
+    vcx.update(|_, cx| {
+        let vp = ed.read(cx).list.viewport_bounds();
+        assert!(vp.bottom() > below_y, "{case}: below_y {below_y:?} is inside viewport {vp:?}");
+    });
+
+    let (start_code, start_code_at) = spot(vcx, &ed, &code, "value_01", false);
+    let (start_intro, start_intro_at) = spot(vcx, &ed, &intro, "words", false);
+
+    drag(vcx, start_code_at, point(col_a, below_y));
+    let end_a = selection(vcx, &ed).0.expect("the drag selects").1;
+    assert_eq!(end_a, Caret { path: code.clone(), at: at_a }, "{case}: stays on last visible line at col_a");
+    assert!(last_vis_range.contains(&end_a.at) && end_a.at < first_hidden_start, "{case}: {end_a:?}");
+    deselect(vcx, &ed);
+
+    drag(vcx, start_code_at, point(col_b, below_y));
+    let end_b = selection(vcx, &ed).0.expect("the drag selects").1;
+    assert_eq!(end_b, Caret { path: code.clone(), at: at_b }, "{case}: tracks pointer column col_b");
+    assert!(end_a.at < end_b.at && end_b.at < first_hidden_start, "{case}: {end_a:?} vs {end_b:?}");
+    deselect(vcx, &ed);
+
+    drag(vcx, start_code_at, point(card_frame.right() + px(20.0), below_y));
+    let end_right = selection(vcx, &ed).0.expect("the drag selects").1;
+    assert_eq!(
+        end_right,
+        Caret { path: code.clone(), at: last_vis_range.end },
+        "{case}: past right edge stops at end of last visible line"
+    );
+    assert!(end_right.at < first_hidden_start, "{case}: never enters a hidden line: {end_right:?}");
+    deselect(vcx, &ed);
+
+    drag(vcx, start_intro_at, point(col_a, below_y));
+    assert_eq!(
+        selection(vcx, &ed).0,
+        Some((start_intro, Caret { path: code, at: at_a })),
+        "{case}: drag from above below trailing folded card ends on last visible line"
+    );
+    deselect(vcx, &ed);
+
+    // Plain click below the note keeps existing behavior (does not enter the
+    // trailing folded card via `keep_folded_below`).
+    let want_click = caret(vcx, &ed, 0, "block.", true);
+    let click_at = point(col_a, below_y);
+    vcx.simulate_mouse_move(click_at, None, Modifiers::default());
+    vcx.simulate_click(click_at, Modifiers::default());
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        assert_eq!((e.caret.clone(), e.sel()), (want_click, None), "{case}: plain click below note");
+    });
+}
+
+#[test]
+fn drags_below_a_trailing_folded_wrapped_code_block_stay_on_its_last_visible_line() {
+    check_drag_below_trailing_folded(true);
+}
+
+#[test]
+fn drags_below_a_trailing_folded_unwrapped_code_block_stay_on_its_last_visible_line() {
+    check_drag_below_trailing_folded(false);
+}
+
+/// When a paragraph follows a folded code block, that paragraph still wins
+/// both its own band and the gap between the card and the paragraph.
+#[test]
+fn drags_below_a_folded_code_block_followed_by_a_paragraph_keep_the_paragraph() {
+    for wrap in [true, false] {
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = open(&mut cx, Mode::Read);
+        let code = TextPath::top(CODE);
+        let after = TextPath::top(AFTER);
+        let intro = TextPath::top(0);
+        let case = format!("followed folded wrap={wrap}");
+        assert!(code_state(vcx, &ed).0, "{case}: a long block starts folded");
+        if !wrap {
+            assert!(!press_wrap(vcx, &ed, &code), "{case}: 换行 turns wrapping off");
+        }
+
+        let card_frame = frame(vcx, &ed, &code);
+        let after_bounds = vcx.update(|_, cx| {
+            ed.read(cx).painted.get(&after).expect("the following paragraph is painted").0
+        });
+        assert!(
+            after_bounds.top() > card_frame.bottom() + px(2.0),
+            "{case}: gap exists between {:?} and {:?}",
+            card_frame.bottom(),
+            after_bounds.top()
+        );
+
+        let gap_y = card_frame.bottom() + px(1.0);
+        let gap_pos = point(after_bounds.left() + px(40.0), gap_y);
+        let (start_code, start_code_at) = spot(vcx, &ed, &code, "value_01", false);
+        let (start_intro, start_intro_at) = spot(vcx, &ed, &intro, "words", false);
+        let (want_three, three_at) = spot(vcx, &ed, &after, "three", false);
+        let after_start = Caret { path: after, at: 0 };
+
+        drag(vcx, start_code_at, gap_pos);
+        assert_eq!(
+            selection(vcx, &ed).0,
+            Some((start_code.clone(), after_start.clone())),
+            "{case}: gap from code still resolves to following paragraph start"
+        );
+        deselect(vcx, &ed);
+
+        drag(vcx, start_intro_at, gap_pos);
+        assert_eq!(
+            selection(vcx, &ed).0,
+            Some((start_intro, after_start)),
+            "{case}: gap from intro still resolves to following paragraph start"
+        );
+        deselect(vcx, &ed);
+
+        drag(vcx, start_code_at, three_at);
+        assert_eq!(
+            selection(vcx, &ed).0,
+            Some((start_code, want_three)),
+            "{case}: following paragraph wins its own band"
+        );
+    }
+}
