@@ -399,6 +399,19 @@ pub(crate) enum IndexSlot {
     },
 }
 
+impl IndexSlot {
+    pub(crate) fn block_ix(&self) -> Option<usize> {
+        match self {
+            Self::Prose { block_ix, .. } => Some(*block_ix),
+            Self::RunHeader { block_ix, .. }
+            | Self::RunFooter { block_ix, .. }
+            | Self::NewPageRow { block_ix, .. } => *block_ix,
+            Self::Entry(r) => r.block_ix,
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct TitleEditState {
     pub(crate) ix_id: String,
     pub(crate) entry_index: usize,
@@ -1523,6 +1536,12 @@ impl Editor {
                 continue;
             };
             if b > head && b < end {
+                if matches!(slot, IndexSlot::Prose { .. })
+                    && ((self.modes.is_read() && self.footnotes.is_def_block(b))
+                        || self.places.get(b).is_some_and(|p| p.anchor))
+                {
+                    continue;
+                }
                 slots_out.push(slot.clone());
                 if let Some(bounds) = self.list.bounds_for_item(slot_ix) {
                     let pad = render::slot_bottom_pad(self.viewport_h, slot_ix, ix.slots.len());
