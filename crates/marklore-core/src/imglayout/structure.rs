@@ -478,15 +478,16 @@ fn patch_row(doc: &Document, path: &ImageLine, changes: impl IntoIterator<Item =
     patched_block(doc, source)
 }
 
-/// Updates `src` and/or `alt` of image `at`, changing only the modified attribute
-/// bytes in the note source. Returns `None` if nothing changed or `src` is empty.
+/// Updates `src`, `alt` and/or `title` of image `at`, changing only the modified attribute
+/// bytes in the note source. A value as `document_image_raw_attrs` gives it is unchanged, even
+/// one this would clean. Returns `None` if nothing changed or `src` is empty.
 pub fn edit_image_attrs(doc: &Document, at: ImagePlace, src: &str, alt: &str, title: &str) -> Option<LayoutEdit> {
     let (cur_src, cur_alt, cur_title) = document_image_raw_attrs(doc, &at)?;
     let trimmed_src = src.trim();
     let clean_title = super::single_line_title(title);
-    let src_change = (!trimmed_src.is_empty() && trimmed_src != cur_src).then_some(trimmed_src);
+    let src_change = (src != cur_src && !trimmed_src.is_empty() && trimmed_src != cur_src).then_some(trimmed_src);
     let alt_change = (alt != cur_alt).then_some(alt);
-    let title_change = (clean_title != cur_title).then_some(clean_title.as_str());
+    let title_change = (title != cur_title && clean_title != cur_title).then_some(clean_title.as_str());
     if src_change.is_none() && alt_change.is_none() && title_change.is_none() {
         return None;
     }
@@ -931,6 +932,15 @@ mod tests {
             html_src,
             "<img width=\"60%\" alt=\"Old\" src=\"a.png\"/>\n",
             |doc| edit_image_attrs(doc, place(0, None, 0), "a.png", "Old", ""),
+        );
+
+        // Values a rewrite would clean stay as written when they are given back unchanged.
+        let odd = "<img src=\" a.png\" alt=\"A&#10;B\" title=\"x&#10;y\">\n";
+        assert!(edit_image_attrs(&Document::open(odd), place(0, None, 0), " a.png", "A\nB", "x\ny").is_none());
+        check(
+            odd,
+            "<img src=\" a.png\" alt=\"New\" title=\"x&#10;y\">\n",
+            |doc| edit_image_attrs(doc, place(0, None, 0), " a.png", "New", "x\ny"),
         );
 
         // Missing alt / title on HTML <img> inserts cleanly.
