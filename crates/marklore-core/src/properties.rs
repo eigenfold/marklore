@@ -914,16 +914,19 @@ pub struct NoteFront<'a> {
     pub close_end: usize,
 }
 
-/// Splits a note's leading YAML front matter matching Electron `src/properties.js::splitFront`.
-pub fn split_front(text: &str) -> Option<NoteFront<'_>> {
+/// The end of a note's first line, its line ending included, when it opens front matter.
+fn front_open_end(text: &str) -> Option<usize> {
     if !text.starts_with("---") {
         return None;
     }
-    let nl = text.find('\n')?;
-    let open_end = nl + 1;
-    let open = &text[..open_end];
-    let open_line = crate::strip_eol(open);
-    if !open_line[3..].bytes().all(|b| b == b' ' || b == b'\t') {
+    let open = text.split_inclusive('\n').next()?;
+    crate::strip_eol(open)[3..].bytes().all(|b| b == b' ' || b == b'\t').then_some(open.len())
+}
+
+/// Splits a note's leading YAML front matter matching Electron `src/properties.js::splitFront`.
+pub fn split_front(text: &str) -> Option<NoteFront<'_>> {
+    let open_end = front_open_end(text)?;
+    if !text[..open_end].ends_with('\n') {
         return None;
     }
 
@@ -967,9 +970,7 @@ pub fn split_front(text: &str) -> Option<NoteFront<'_>> {
 
 /// Whether `text` opens front matter that it does not close.
 pub(crate) fn has_unclosed_front(text: &str) -> bool {
-    let first = crate::strip_eol(text.split_inclusive('\n').next().unwrap_or_default());
-    let opens = first.strip_prefix("---").is_some_and(|rest| rest.bytes().all(|b| b == b' ' || b == b'\t'));
-    opens && split_front(text).is_none()
+    front_open_end(text).is_some() && split_front(text).is_none()
 }
 
 /// Replaces the note's front-matter YAML, preserving the note's line endings
