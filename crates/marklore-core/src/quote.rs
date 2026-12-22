@@ -263,7 +263,7 @@ fn reads_as_quote(cand: &str, target_parsed: &[Block]) -> bool {
     let [Block::Quote(children)] = blocks.as_slice() else {
         return false;
     };
-    children == target_parsed
+    crate::write::same_blocks(target_parsed, children)
 }
 
 /// Electron's `written` for a blockquote: unescaped when that reads back

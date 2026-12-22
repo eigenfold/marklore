@@ -548,6 +548,287 @@ fn characterize_export_dropdown_and_info_tip_placement() {
 }
 
 #[cfg(feature = "shot")]
+mod short_window {
+    use super::{MultiExportFocus, MultiExportFormat, PathBuf};
+    use super::super::{MultiExportDialog, MultiExportSource, render};
+    use gpui::{Bounds, Entity, Pixels, ScrollDelta, ScrollEvent, VisualTestContext, point, px, size};
+    use std::{rc::Rc, sync::Arc};
+
+    fn open(cx: &mut gpui::TestAppContext, count: usize, picker: bool, advanced: bool)
+        -> (Entity<MultiExportDialog>, &mut VisualTestContext)
+    {
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::find::bind_keys(cx);
+            crate::export_ui::bind_keys(cx);
+        });
+        cx.add_window_view(move |w, cx| {
+            let tabs = (0..count).map(|i| {
+                (Some(PathBuf::from(format!("note-{i}.md"))), format!("Note {i}"), "# Text".into())
+            }).collect();
+            let source = if picker {
+                MultiExportSource::LibraryPicker {
+                    roots: vec![], open_tabs: tabs, open_live: vec![], initial_active: None,
+                }
+            } else {
+                MultiExportSource::TabGroup { group_name: "Notes".into(), tabs, live: vec![] }
+            };
+            let mut d = MultiExportDialog::new(
+                source, Default::default(), Default::default(), Default::default(), vec![], vec![],
+                Arc::new(marklore_core::images::ImageGrants::default()), crate::settings::Settings::default(),
+                PathBuf::from("test-export-height.cfg"), 1.0, Rc::new(|_, _, _| {}), None, cx,
+            );
+            d.set_format(MultiExportFormat::Html);
+            d.set_single_file(false);
+            d.set_advanced_open(advanced);
+            w.focus(&d.focus.handle, cx);
+            d
+        })
+    }
+
+    fn resize(vcx: &mut VisualTestContext, height: f32) {
+        vcx.simulate_resize(size(px(1000.0), px(height)));
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+    }
+
+    /// Draws the frames a control brought into view asks for: one at its new place, one for the
+    /// popup beside it. The test window runs no animation frames of its own.
+    fn settle(vcx: &mut VisualTestContext) {
+        for _ in 0..2 {
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+        }
+    }
+
+    fn wheel(vcx: &mut VisualTestContext, area: Bounds<Pixels>, dy: f32) {
+        vcx.simulate_mouse_move(area.center(), None, gpui::Modifiers::none());
+        vcx.simulate_event(ScrollEvent {
+            position: area.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(dy))),
+            ..Default::default()
+        });
+        vcx.run_until_parked();
+    }
+
+    #[test]
+    fn export_shrinks_the_well_before_scrolling_and_keeps_both_buttons() {
+        for count in [9, 200] {
+            for picker in [false, true] {
+                for advanced in [false, true] {
+                    let mut cx = gpui::TestAppContext::single();
+                    let (dlg, vcx) = open(&mut cx, count, picker, advanced);
+                    // Original HTML card: 40 padding, 24 title, 32 format, 152 options,
+                    // 28 advanced, 32 buttons and five 16 gaps. Preview adds summary,
+                    // its 8 gap and 160 well, or search + summary + gaps + 200 well.
+                    let border = if crate::theme::current().is_dark() { 2.0 } else { 0.0 };
+                    let natural: f32 = 388.0 + if picker { 268.0 } else { 184.0 }
+                        + if advanced { 84.0 } else { 0.0 } + border;
+                    let full: f32 = if picker { 200.0 } else { 160.0 };
+                    for height in [900.0, 560.0, 400.0, 900.0] {
+                        resize(vcx, height);
+                        let card = vcx.debug_bounds("multi-export-dialog").unwrap();
+                        let ok = vcx.debug_bounds("multi-export-ok").unwrap();
+                        let cancel = vcx.debug_bounds("multi-export-cancel").unwrap();
+                        assert_eq!(card.size.height, px(natural.min(height - 32.0)));
+                        assert!(card.top() >= px(16.0) && card.bottom() <= px(height - 16.0));
+                        assert!(card.left() >= px(16.0) && card.right() <= px(984.0));
+                        for button in [cancel, ok] {
+                            assert_eq!(button.size.height, px(32.0));
+                            assert_eq!(button.bottom(), card.bottom() - px(20.0 + border * 0.5));
+                            assert_eq!(card.intersect(&button), button);
+                        }
+                        let list = vcx.update(|_, cx| {
+                            assert_eq!(dlg.read(cx).hierarchy.len(), count);
+                            dlg.read(cx).list_bounds()
+                        });
+                        let well = (full - (natural - height + 32.0).max(0.0)).max(92.0);
+                        assert_eq!(list.size.height, px(well - 8.0));
+                        // A scrolled child's layout may extend past the clip. Check the
+                        // actual paint mask, then scroll to expose the whole well.
+                        vcx.update(|w, _| {
+                            let sf = w.scale_factor();
+                            let mut seen = false;
+                            for q in w.painted_quads() {
+                                if q.bounds.size.width.as_f32() / sf == list.size.width.as_f32() + 8.0
+                                    && q.bounds.size.height.as_f32() / sf == well
+                                {
+                                    seen = true;
+                                    let bottom = q.bounds.bottom().as_f32().min(q.content_mask.bounds.bottom().as_f32());
+                                    assert!(px(bottom / sf) <= ok.top() - px(16.0));
+                                }
+                            }
+                            if list.top() < ok.top() - px(16.0) { assert!(seen); }
+                        });
+                        if natural - full + well > height - 32.0 {
+                            wheel(vcx, card, -360.0);
+                        }
+                        let end = vcx.update(|_, cx| dlg.read(cx).list_bounds());
+                        assert_eq!(end.bottom() + px(4.0), ok.top() - px(16.0));
+                        assert!(end.top() >= card.top() + px(60.0));
+                        assert_eq!(vcx.debug_bounds("multi-export-ok").unwrap(), ok);
+                        assert_eq!(vcx.debug_bounds("multi-export-cancel").unwrap(), cancel);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unused_keys_leave_the_body_where_the_wheel_put_it() {
+        let mut cx = gpui::TestAppContext::single();
+        let (dlg, vcx) = open(&mut cx, 200, true, true);
+        resize(vcx, 400.0);
+        vcx.update(|_, cx| dlg.update(cx, |d, cx| {
+            d.pdf_available = false;
+            d.toggle_select_all_visible();
+            assert!(!d.can_export());
+            cx.notify();
+        }));
+        let card = vcx.debug_bounds("multi-export-dialog").unwrap();
+        for focus in [MultiExportFocus::Format, MultiExportFocus::Toc] {
+            vcx.simulate_keystrokes("tab");
+            settle(vcx);
+            assert_eq!(vcx.update(|_, cx| dlg.read(cx).kb_focus), Some(focus));
+            wheel(vcx, card, -720.0);
+            settle(vcx);
+            let bottom = vcx.update(|_, cx| dlg.read(cx).list_bounds());
+            assert!(bottom.bottom() < vcx.debug_bounds("multi-export-ok").unwrap().top());
+            let keys = if focus == MultiExportFocus::Format { "space" } else { "left right up down home end enter" };
+            for key in keys.split_whitespace() {
+                vcx.simulate_keystrokes(key);
+                settle(vcx);
+                assert_eq!(vcx.update(|_, cx| dlg.read(cx).list_bounds()), bottom, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn scrolling_a_clicked_menu_away_releases_the_arrow_and_escape_keys() {
+        let mut cx = gpui::TestAppContext::single();
+        let (dlg, vcx) = open(&mut cx, 200, true, true);
+        resize(vcx, 400.0);
+        let closed = Rc::new(std::cell::Cell::new(false));
+        vcx.update(|_, cx| dlg.update(cx, |d, cx| {
+            let closed = closed.clone();
+            d.on_close = Rc::new(move |_, _, _| closed.set(true));
+            d.kb_focus = Some(MultiExportFocus::Theme);
+            d.reveal_focus = true;
+            cx.notify();
+        }));
+        settle(vcx);
+        let anchor = vcx.update(|_, cx| dlg.read(cx).theme_select_bounds.get().unwrap());
+        vcx.simulate_click(anchor.center(), gpui::Modifiers::none());
+        settle(vcx);
+        assert!(vcx.debug_bounds("export-advanced-popup").is_some());
+        let highlight = vcx.update(|_, cx| dlg.read(cx).dropdown_highlight);
+        let card = vcx.debug_bounds("multi-export-dialog").unwrap();
+        let side = Bounds::new(card.origin, size(px(40.0), card.size.height));
+        wheel(vcx, side, 720.0);
+        settle(vcx);
+        assert!(vcx.update(|_, cx| dlg.read(cx).theme_select_bounds.get()).is_none());
+        assert!(vcx.debug_bounds("export-advanced-popup").is_none());
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| dlg.read(cx).dropdown_highlight), highlight);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(closed.get());
+    }
+
+    #[test]
+    fn nested_wheel_tab_and_arrows_reveal_controls_and_refresh_popup_anchors() {
+        let mut cx = gpui::TestAppContext::single();
+        let (dlg, vcx) = open(&mut cx, 200, true, true);
+        resize(vcx, 400.0);
+        let card = vcx.debug_bounds("multi-export-dialog").unwrap();
+        let footer = vcx.debug_bounds("multi-export-ok").unwrap();
+        let list = |v: &mut VisualTestContext| v.update(|_, cx| dlg.read(cx).list_bounds());
+        let inner = |v: &mut VisualTestContext| v.update(|_, cx| dlg.read(cx).scroll.0.borrow().base_handle.offset().y);
+        wheel(vcx, card, -360.0);
+        let bottom = list(vcx);
+        assert!(bottom.bottom() < footer.top());
+        assert_eq!(inner(vcx), px(0.0));
+        wheel(vcx, bottom, -28.0);
+        assert_eq!(inner(vcx), px(-28.0));
+        assert_eq!(list(vcx), bottom);
+        wheel(vcx, bottom, 28.0);
+        wheel(vcx, bottom, 28.0);
+        assert!(list(vcx).top() > bottom.top());
+
+        let order = vcx.update(|_, cx| dlg.read(cx).focus_order());
+        for stop in order {
+            vcx.simulate_keystrokes("tab");
+            vcx.run_until_parked();
+            settle(vcx);
+            assert_eq!(vcx.update(|_, cx| dlg.read(cx).kb_focus), Some(stop));
+            match stop {
+                MultiExportFocus::FoldsInfo => {
+                    let anchor = vcx.update(|_, cx| dlg.read(cx).folds_info_bounds.get().unwrap());
+                    assert!(anchor.top() >= card.top() + px(60.0));
+                    let tip = vcx.debug_bounds("export-info-tooltip").unwrap();
+                    assert_eq!(tip.origin, render::place_export_info_tip(anchor, size(px(1000.0), px(400.0))));
+                    let side = Bounds::new(card.origin, size(px(40.0), card.size.height));
+                    wheel(vcx, side, -720.0);
+                    settle(vcx);
+                    assert!(vcx.update(|_, cx| dlg.read(cx).folds_info_bounds.get()).is_none());
+                    assert!(vcx.debug_bounds("export-info-tooltip").is_none());
+                    vcx.simulate_keystrokes("enter");
+                    settle(vcx);
+                    assert!(vcx.debug_bounds("export-info-tooltip").is_some());
+                }
+                MultiExportFocus::Theme => {
+                    let anchor = vcx.update(|_, cx| dlg.read(cx).theme_select_bounds.get().unwrap());
+                    assert!(anchor.bottom() < footer.top());
+                    vcx.simulate_keystrokes("enter");
+                    vcx.run_until_parked();
+                    let popup = vcx.debug_bounds("export-advanced-popup").unwrap();
+                    let (origin, _) = render::place_advanced_dropdown(anchor, 3, size(px(1000.0), px(400.0)));
+                    assert_eq!(popup.origin, origin);
+                    vcx.simulate_keystrokes("escape");
+                    vcx.run_until_parked();
+
+                    // Wheeled out of the body, the open popup goes too, and Enter
+                    // brings the control back before it opens again.
+                    vcx.simulate_keystrokes("enter");
+                    vcx.run_until_parked();
+                    // Beside the popup, which keeps the wheel over it to itself.
+                    let side = Bounds::new(card.origin, size(px(40.0), card.size.height));
+                    let hidden = [720.0, -720.0].into_iter().any(|dy| {
+                        wheel(vcx, side, dy);
+                        settle(vcx);
+                        vcx.update(|_, cx| dlg.read(cx).theme_select_bounds.get()).is_none()
+                    });
+                    assert!(hidden);
+                    assert!(vcx.debug_bounds("export-advanced-popup").is_none());
+                    assert!(vcx.update(|_, cx| dlg.read(cx).open_dropdown).is_none());
+                    vcx.simulate_keystrokes("enter");
+                    vcx.run_until_parked();
+                    settle(vcx);
+                    let anchor = vcx.update(|_, cx| dlg.read(cx).theme_select_bounds.get().unwrap());
+                    let popup = vcx.debug_bounds("export-advanced-popup").unwrap();
+                    let (origin, _) = render::place_advanced_dropdown(anchor, 3, size(px(1000.0), px(400.0)));
+                    assert_eq!(popup.origin, origin);
+                    vcx.simulate_keystrokes("escape");
+                    vcx.run_until_parked();
+                }
+                MultiExportFocus::Checklist => break,
+                _ => {}
+            }
+        }
+        assert!(list(vcx).bottom() < footer.top());
+        wheel(vcx, card, 360.0);
+        assert!(list(vcx).top() > footer.top());
+        vcx.simulate_keystrokes("up");
+        vcx.run_until_parked();
+        settle(vcx);
+        assert_eq!(vcx.update(|_, cx| dlg.read(cx).list_cursor), Some(199));
+        assert_eq!(list(vcx).bottom(), bottom.bottom());
+        assert_eq!(inner(vcx) + px(200.0 * 28.0), bottom.size.height);
+    }
+}
+
+#[cfg(feature = "shot")]
 #[test]
 fn characterize_export_dialog_frame_scrim_popups_focus_and_keys() {
     use gpui::{Bounds, Modifiers, MouseButton, Pixels, point, px, size};

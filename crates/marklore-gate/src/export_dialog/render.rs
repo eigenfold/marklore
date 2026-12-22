@@ -53,7 +53,39 @@ pub(super) fn place_export_info_tip(anchor: Bounds<Pixels>, viewport: Size<Pixel
 }
 
 impl MultiExportDialog {
+    fn reveal(&self, focused: bool) -> Option<impl IntoElement + use<>> {
+        (focused && self.reveal_focus).then(|| {
+            canvas(|b, w, _| w.request_autoscroll(b), |_, _, _, _| {}).absolute().inset_0()
+        })
+    }
+
+    /// Close a popup when its control leaves the body. A control opened
+    /// off screen still needs a frame to scroll into view.
+    fn popup_anchor<F: FnOnce(&mut Self) + 'static>(
+        cell: Rc<Cell<Option<Bounds<Pixels>>>>, active: bool, cx: &Context<Self>, close: F,
+    ) -> impl IntoElement + use<F> {
+        let dialog = cx.weak_entity();
+        canvas(move |bounds, w, cx| {
+            let anchor = bounds.intersects(&w.content_mask().bounds).then_some(bounds);
+            if cell.replace(anchor) != anchor && active {
+                if anchor.is_none() {
+                    w.defer(cx, move |_, cx| {
+                        if cell.get().is_none() {
+                            let _ = dialog.update(cx, |this, cx| {
+                                close(this);
+                                cx.notify();
+                            });
+                        }
+                    });
+                } else {
+                    w.request_animation_frame();
+                }
+            }
+        }, |_, _, _, _| {}).absolute().inset_0()
+    }
+
     fn render_checkbox_row(
+        &self,
         id: &'static str,
         checked: bool,
         disabled: bool,
@@ -97,6 +129,7 @@ impl MultiExportDialog {
                         on_toggle(this, window, cx);
                     }))
             })
+            .relative().children(self.reveal(focused))
             .child(box_el)
             .child(
                 div()
@@ -124,6 +157,7 @@ impl MultiExportDialog {
         div()
             .id(id)
             .relative()
+            .children(self.reveal(focused))
             .flex_none()
             .size(px(icons::COMPACT_BOX))
             .rounded(px(radius::SM))
@@ -154,16 +188,11 @@ impl MultiExportDialog {
                 icons::STANDARD_GLYPH,
                 if active { p.ink } else { p.muted },
             ))
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        bounds_cell.set(Some(bounds));
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            )
+            .child(Self::popup_anchor(bounds_cell, self.active_info == Some(tip), cx, move |this| {
+                if this.active_info == Some(tip) {
+                    this.dismiss_info();
+                }
+            }))
             .into_any_element()
     }
 
@@ -180,13 +209,14 @@ impl MultiExportDialog {
     ) -> AnyElement {
         let p = crate::theme::palette();
         let md = typography::CHROME_MD;
-        let open = self.open_dropdown == Some(kind);
+        let active = self.open_dropdown == Some(kind);
         let focused = !busy && self.kb_focus == Some(focus_target);
-        let border = if open || focused { p.accent } else { p.line };
+        let border = if active || focused { p.accent } else { p.line };
 
         let select_box = div()
             .id(id)
             .relative()
+            .children(self.reveal(focused))
             .w(px(layout::SETTINGS_CONTROL_W))
             .h(px(layout::CONTROL_H))
             .px(px(space::S2))
@@ -217,16 +247,11 @@ impl MultiExportDialog {
             })
             .child(value_label)
             .child(icons::icon(Icon::ChevronDown, icons::COMPACT_GLYPH, p.muted))
-            .child(
-                canvas(
-                    move |bounds, _, _| {
-                        bounds_cell.set(Some(bounds));
-                    },
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .inset_0(),
-            );
+            .child(Self::popup_anchor(bounds_cell, active, cx, move |this| {
+                if this.open_dropdown == Some(kind) {
+                    this.open_dropdown = None;
+                }
+            }));
 
         let control: AnyElement = select_box.into_any_element();
 
@@ -396,6 +421,7 @@ impl MultiExportDialog {
         let mut group = div()
             .id("export-format-group")
             .relative()
+            .children(self.reveal(focused))
             .w(px(layout::SETTINGS_CONTROL_W))
             .h(px(layout::CONTROL_H))
             .p(px(space::INSET_HAIR))
@@ -477,6 +503,7 @@ impl MultiExportDialog {
         let header = div()
             .id("export-advanced-toggle")
             .relative()
+            .children(self.reveal(focused))
             .h(px(layout::ROW_H))
             .mx(px(-space::S2))
             .px(px(space::S2))
@@ -559,7 +586,7 @@ impl MultiExportDialog {
         section.into_any_element()
     }
 
-    fn render_multi_preview(&self, busy: bool, cx: &Context<Self>) -> AnyElement {
+    fn render_multi_preview(&self, card: Dialog, busy: bool, cx: &Context<Self>) -> Dialog {
         let p = crate::theme::palette();
         let sm = typography::CHROME_SM;
         let is_picker = self.is_picker();
@@ -577,6 +604,8 @@ impl MultiExportDialog {
                 .id("multi-export-list")
                 .w_full()
                 .h(px(inner_h + 2.0 * space::S1))
+                .min_h(px(inner_h.min(3.0 * layout::ROW_H) + 2.0 * space::S1))
+                .children(self.reveal(self.kb_focus == Some(MultiExportFocus::Checklist)))
                 .p(px(space::S1))
                 .rounded(px(radius::MD))
                 .bg(p.panel)
@@ -770,6 +799,7 @@ impl MultiExportDialog {
                 div()
                     .id("multi-export-select-all")
                     .relative()
+                    .children(self.reveal(sel_focused))
                     .px(px(space::S2))
                     .py(px(space::INSET_HAIR))
                     .rounded(px(radius::SM))
@@ -800,29 +830,18 @@ impl MultiExportDialog {
                 SearchField::new("multi-export-search-box", search_ent.clone(), search_focused)
                     .control_height()
                     .render(cx)
+                    .children(self.reveal(search_focused))
                     .w_full(),
             );
         }
-        preview_col = preview_col.child(summary_row).child(list);
-
-        if let Some(err) = self.limit_error() {
-            preview_col = preview_col.child(
-                div()
-                    .text_size(px(sm.size))
-                    .line_height(px(sm.line_height))
-                    .text_color(p.danger)
-                    .child(err),
-            );
-        } else if let Some(warn) = self.limit_warning() {
-            preview_col = preview_col.child(
-                div()
-                    .text_size(px(sm.size))
-                    .line_height(px(sm.line_height))
-                    .text_color(p.muted)
-                    .child(warn),
-            );
-        }
-        preview_col.into_any_element()
+        let gap = px(space::S2 - space::S4);
+        let card = card.child(preview_col.child(summary_row)).shrink_child(list.mt(gap));
+        let message = self.limit_error().map(|s| (s, p.danger))
+            .or_else(|| self.limit_warning().map(|s| (s, p.muted)));
+        card.when_some(message, |d, (text, color)| {
+            d.shrink_child(div().flex_none().mt(gap).text_size(px(sm.size))
+                .line_height(px(sm.line_height)).text_color(color).child(text))
+        })
     }
 
     fn dismiss_popups(&mut self, _: &gpui::MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -858,7 +877,7 @@ impl Render for MultiExportDialog {
 
         let mut options_col = div().flex().flex_col().gap(px(space::S3));
         if self.show_subfolders_toggle {
-            options_col = options_col.child(Self::render_checkbox_row(
+            options_col = options_col.child(self.render_checkbox_row(
                 "multi-export-subfolders",
                 self.include_subfolders,
                 busy,
@@ -872,7 +891,7 @@ impl Render for MultiExportDialog {
             ));
         }
         if matches!(self.source, MultiExportSource::Folder { .. }) && self.plan.has_index {
-            options_col = options_col.child(Self::render_checkbox_row(
+            options_col = options_col.child(self.render_checkbox_row(
                 "multi-export-unlisted",
                 self.include_unlisted,
                 busy || self.plan.unlisted_count == 0,
@@ -888,7 +907,7 @@ impl Render for MultiExportDialog {
 
         match self.format {
             MultiExportFormat::Html => {
-                options_col = options_col.child(Self::render_checkbox_row(
+                options_col = options_col.child(self.render_checkbox_row(
                     "multi-export-toc",
                     self.include_toc,
                     busy,
@@ -905,7 +924,7 @@ impl Render for MultiExportDialog {
                     .flex()
                     .items_center()
                     .gap(px(space::S1))
-                    .child(Self::render_checkbox_row(
+                    .child(self.render_checkbox_row(
                         "export-interactive-folds",
                         self.interactive_folds,
                         busy,
@@ -931,7 +950,7 @@ impl Render for MultiExportDialog {
                     .flex()
                     .items_center()
                     .gap(px(space::S1))
-                    .child(Self::render_checkbox_row(
+                    .child(self.render_checkbox_row(
                         "export-single-file",
                         self.single_file,
                         busy,
@@ -965,7 +984,7 @@ impl Render for MultiExportDialog {
                         .flex()
                         .items_center()
                         .gap(px(space::S1))
-                        .child(Self::render_checkbox_row(
+                        .child(self.render_checkbox_row(
                             "multi-export-paged",
                             self.paged_html,
                             paged_disabled,
@@ -993,7 +1012,7 @@ impl Render for MultiExportDialog {
                     .pl(px(space::S4))
                     .flex()
                     .items_center()
-                    .child(Self::render_checkbox_row(
+                    .child(self.render_checkbox_row(
                         "multi-export-zip",
                         self.as_zip,
                         zip_disabled,
@@ -1013,7 +1032,7 @@ impl Render for MultiExportDialog {
                     .flex()
                     .items_center()
                     .gap(px(space::S1))
-                    .child(Self::render_checkbox_row(
+                    .child(self.render_checkbox_row(
                         "export-pdf-expand-folds",
                         self.pdf_expand_folds,
                         busy,
@@ -1036,7 +1055,7 @@ impl Render for MultiExportDialog {
                 options_col = options_col.child(pdf_folds_row);
 
                 if !is_single {
-                    options_col = options_col.child(Self::render_checkbox_row(
+                    options_col = options_col.child(self.render_checkbox_row(
                         "multi-export-page-breaks",
                         self.page_breaks,
                         busy,
@@ -1121,7 +1140,7 @@ impl Render for MultiExportDialog {
                 false,
                 ok_cb.clone(),
             )
-            .relative();
+            .debug_selector(|| "multi-export-ok".into()).relative();
             if !enabled {
                 ok_btn = ok_btn.opacity(0.45).cursor(CursorStyle::Arrow);
             } else if export_focused {
@@ -1134,7 +1153,7 @@ impl Render for MultiExportDialog {
                 false,
                 cancel_cb.clone(),
             )
-            .relative();
+            .debug_selector(|| "multi-export-cancel".into()).relative();
             if self.prompting {
                 cancel_btn = cancel_btn.opacity(0.45).cursor(CursorStyle::Arrow);
             } else if cancel_focused {
@@ -1208,7 +1227,7 @@ impl Render for MultiExportDialog {
                         })
                         .child(t("选择多篇…")),
                 );
-            card = card.child(header_row);
+            card = card.header(header_row);
         } else {
             card = card.title(card_title);
         }
@@ -1219,8 +1238,9 @@ impl Render for MultiExportDialog {
             .child(advanced_section);
 
         if !is_single {
-            card = card.child(self.render_multi_preview(busy, cx));
+            card = self.render_multi_preview(card, busy, cx);
         }
+        self.reveal_focus = false;
 
         let card = card
             .footer(footer)
@@ -1247,38 +1267,14 @@ impl Render for MultiExportDialog {
                     cx.notify();
                 } else {
                     match this.kb_focus {
-                        Some(MultiExportFocus::Theme) if this.advanced_open => {
-                            this.open_advanced_dropdown(AdvancedDropdown::Theme);
-                            cx.notify();
-                        }
-                        Some(MultiExportFocus::PaperSize) if this.advanced_open => {
-                            this.open_advanced_dropdown(AdvancedDropdown::PaperSize);
-                            cx.notify();
-                        }
-                        Some(MultiExportFocus::AdvancedToggle) => {
-                            this.set_advanced_open(!this.advanced_open);
-                            cx.notify();
-                        }
-                        Some(MultiExportFocus::SwitchToMulti) if this.can_switch_to_multi() => {
-                            if let Some(cb) = this.on_switch_multi.clone() {
-                                cb(window, cx);
+                        Some(MultiExportFocus::Theme | MultiExportFocus::PaperSize
+                            | MultiExportFocus::AdvancedToggle | MultiExportFocus::SelectAll
+                            | MultiExportFocus::FoldsInfo | MultiExportFocus::SingleFileInfo
+                            | MultiExportFocus::PagedInfo | MultiExportFocus::SwitchToMulti) => {
+                            if this.toggle_focused_control(window, cx) {
+                                this.reveal_focus = true;
+                                cx.notify();
                             }
-                        }
-                        Some(MultiExportFocus::SelectAll) => {
-                            this.toggle_select_all_visible();
-                            cx.notify();
-                        }
-                        Some(MultiExportFocus::FoldsInfo) => {
-                            this.toggle_info_tip(ExportInfoTip::Folds);
-                            cx.notify();
-                        }
-                        Some(MultiExportFocus::SingleFileInfo) => {
-                            this.toggle_info_tip(ExportInfoTip::SingleFile);
-                            cx.notify();
-                        }
-                        Some(MultiExportFocus::PagedInfo) => {
-                            this.toggle_info_tip(ExportInfoTip::Paged);
-                            cx.notify();
                         }
                         Some(MultiExportFocus::Cancel) => {
                             this.cancel_or_close(window, cx);
@@ -1300,6 +1296,7 @@ impl Render for MultiExportDialog {
                         Some(MultiExportFocus::Export) => this.prompt_and_start(window, cx),
                         Some(_) => {
                             if this.toggle_focused_control(window, cx) {
+                                this.reveal_focus = true;
                                 cx.notify();
                             }
                         }
@@ -1309,25 +1306,29 @@ impl Render for MultiExportDialog {
             }))
             .on_action(cx.listener(|this, _: &MultiExportUp, _, cx| {
                 cx.stop_propagation();
-                if this.open_dropdown.is_none()
+                let moved = if this.open_dropdown.is_none()
                     && this.kb_focus == Some(MultiExportFocus::Checklist)
                 {
-                    this.step_list_cursor(-1);
+                    this.step_list_cursor(-1)
                 } else {
-                    this.step_choice_or_dropdown(-1);
+                    this.step_choice_or_dropdown(-1)
+                };
+                if moved {
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &MultiExportDown, _, cx| {
                 cx.stop_propagation();
-                if this.open_dropdown.is_none()
+                let moved = if this.open_dropdown.is_none()
                     && this.kb_focus == Some(MultiExportFocus::Checklist)
                 {
-                    this.step_list_cursor(1);
+                    this.step_list_cursor(1)
                 } else {
-                    this.step_choice_or_dropdown(1);
+                    this.step_choice_or_dropdown(1)
+                };
+                if moved {
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &MultiExportLeft, _, cx| {
                 cx.stop_propagation();
@@ -1343,25 +1344,29 @@ impl Render for MultiExportDialog {
             }))
             .on_action(cx.listener(|this, _: &MultiExportHome, _, cx| {
                 cx.stop_propagation();
-                if this.open_dropdown.is_none()
+                let moved = if this.open_dropdown.is_none()
                     && this.kb_focus == Some(MultiExportFocus::Checklist)
                 {
-                    this.set_list_edge(false);
+                    this.set_list_edge(false)
                 } else {
-                    this.set_choice_edge(false);
+                    this.set_choice_edge(false)
+                };
+                if moved {
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &MultiExportEnd, _, cx| {
                 cx.stop_propagation();
-                if this.open_dropdown.is_none()
+                let moved = if this.open_dropdown.is_none()
                     && this.kb_focus == Some(MultiExportFocus::Checklist)
                 {
-                    this.set_list_edge(true);
+                    this.set_list_edge(true)
                 } else {
-                    this.set_choice_edge(true);
+                    this.set_choice_edge(true)
+                };
+                if moved {
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .capture_key_down(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, cx.listener(Self::dismiss_popups));
