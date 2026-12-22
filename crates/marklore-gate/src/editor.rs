@@ -1974,7 +1974,7 @@ impl Editor {
         }
     }
 
-    fn delete_back(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn delete_back(&mut self, cx: &mut Context<Self>) {
         if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() || self.delete_selected_node(cx) || self.delete_cells(cx) || self.delete_from_gap(false, cx) {
             return;
         }
@@ -1988,10 +1988,8 @@ impl Editor {
                 return cx.notify();
             }
         }
+        if self.delete_selection_with_undo(Kind::Deleting, false, cx) { return; }
         self.checkpoint(Kind::Deleting);
-        if self.delete_selection_and_land(cx) {
-            return;
-        }
         let block = self.caret.path.block;
         if self.caret.at > 0 {
             let f = self.flat();
@@ -2101,7 +2099,7 @@ impl Editor {
         self.delete_forward(cx)
     }
 
-    fn delete_forward(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn delete_forward(&mut self, cx: &mut Context<Self>) {
         if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() || self.delete_selected_node(cx) || self.delete_cells(cx) || self.delete_from_gap(true, cx) {
             return;
         }
@@ -2112,10 +2110,8 @@ impl Editor {
             self.caret.at = next;
             return cx.notify();
         }
+        if self.delete_selection_with_undo(Kind::Deleting, false, cx) { return; }
         self.checkpoint(Kind::Deleting);
-        if self.delete_selection_and_land(cx) {
-            return;
-        }
         let block = self.caret.path.block;
         let f = self.flat();
         if self.caret.at < f.text.len() {
@@ -2218,16 +2214,12 @@ impl Editor {
             return if forward { self.delete_forward(cx) } else { self.delete_back(cx) };
         }
         self.stored_marks = None;
+        if self.delete_selection_with_undo(Kind::Other, false, cx) { return; }
+        let (text, at) = (self.flat().text, self.caret.at);
+        let to = if forward { crate::words::word_right(&text, at) } else { crate::words::word_left(&text, at) };
+        if to == at { return if forward { self.delete_forward(cx) } else { self.delete_back(cx) }; }
         self.checkpoint(Kind::Other);
-        if self.selection_range().is_none() {
-            let text = self.flat().text;
-            let at = self.caret.at;
-            let to = if forward { crate::words::word_right(&text, at) } else { crate::words::word_left(&text, at) };
-            if to == at {
-                return if forward { self.delete_forward(cx) } else { self.delete_back(cx) };
-            }
-            self.anchor = Some(Caret { path: self.caret.path.clone(), at: to });
-        }
+        self.anchor = Some(Caret { path: self.caret.path.clone(), at: to });
         self.delete_selection_and_land(cx);
     }
 
@@ -2405,7 +2397,7 @@ impl Editor {
         self.copy_with_html(cx);
     }
 
-    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_pending_source(cx);
         if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() || (self.selection_range().is_none() && self.cells.sel.is_none() && self.node_selection().is_none()) {
             return;
@@ -2421,9 +2413,7 @@ impl Editor {
             self.cut_cells(cx);
             return;
         }
-        self.checkpoint(Kind::Other);
-        self.copy(&Copy, window, cx);
-        self.delete_selection_and_land(cx);
+        self.delete_selection_with_undo(Kind::Other, true, cx);
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {

@@ -535,6 +535,15 @@ fn indent_rest(text: &str, indent: &str) -> String {
     out
 }
 
+/// Whether the item is a task whose first block starts on the line below its box: beside the
+/// box `> `, `## `, a fence, a sublist, a table, or an HTML block would read as the task's text.
+fn starts_below_box(item: &ListItem) -> bool {
+    item.task.is_some()
+        && item.blocks.first().is_some_and(|b| {
+            !matches!(b, Block::Paragraph(_) | Block::MathDisplay { .. })
+        })
+}
+
 fn write_item(item: &ListItem, marker: &str, tight: bool, escaping: bool) -> String {
     let mut body = String::new();
     if let Some(done) = item.task {
@@ -543,12 +552,16 @@ fn write_item(item: &ListItem, marker: &str, tight: bool, escaping: bool) -> Str
             body.push(' ');
         }
     }
+    let head = body.len();
     for (k, b) in item.blocks.iter().enumerate() {
         // Blocks of one item: a list right under the text in a tight list,
         // anything else after a blank line (a second paragraph on the next
         // line would read as the same paragraph), as the Electron editor.
-        if k > 0 {
-            body.push_str(if tight && matches!(b, Block::List { .. }) { "\n" } else { "\n\n" });
+        // An item with nothing on its first line ends at a blank line, so
+        // there the next block follows on the next line.
+        if k > 0 || starts_below_box(item) {
+            let close = body.len() == head || (tight && matches!(b, Block::List { .. }));
+            body.push_str(if close { "\n" } else { "\n\n" });
         }
         body.push_str(&write_with(b, escaping));
     }
@@ -803,6 +816,77 @@ mod tests {
             assert_eq!(toggled.save(), "1. item!\n\n   ```rust\n   let a = 1;\n   ```\n");
             assert!(toggled.toggle_structure(&p, &p, Structure::Bullet).is_some());
             assert_eq!(toggled.save(), "- item!\n\n  ```rust\n  let a = 1;\n  ```\n");
+        }
+    }
+
+    #[test]
+    fn emptying_list_item_text_keeps_following_quote_code_or_heading() {
+        use crate::edit::block_at;
+        use crate::model::RawKind;
+
+        let first = [Step::List(0, 0)];
+        let nested = [Step::List(0, 1), Step::List(0, 0)];
+        let quoted = [Step::Quote(0), Step::List(0, 0)];
+
+        for (prefix, indent, steps) in [
+            ("- [ ] ", "  ", &first[..]),
+            ("- ", "  ", &first[..]),
+            ("1. ", "   ", &first[..]),
+            ("- a\n  - [ ] ", "    ", &nested[..]),
+            ("- a\n  - ", "    ", &nested[..]),
+            ("> - [ ] ", ">   ", &quoted[..]),
+            ("> - ", ">   ", &quoted[..]),
+        ] {
+            let is_task = prefix.contains("[ ]");
+            let check_write_block = is_task && steps.len() == 1;
+            for (body, kind) in [
+                ("> Quote", "quote"),
+                ("```rs\nfn f() {\n    g();\n}\n```", "code"),
+                ("## Sub", "heading"),
+            ] {
+                let body_lines: String = body.lines().map(|line| format!("{indent}{line}\n")).collect();
+                for gap in [format!("{}\n", indent.trim_end()), String::new()] {
+                    let lf_src = format!("{prefix}text\n{gap}{body_lines}");
+                    let lf_want = format!("{prefix}\n{body_lines}");
+                    for (src, want) in [
+                        (lf_src.clone(), lf_want.clone()),
+                        (lf_src.replace('\n', "\r\n"), lf_want.replace('\n', "\r\n")),
+                    ] {
+                        let mut doc = Document::open(&src);
+                        let path = TextPath { block: 0, steps: steps.to_vec(), cell: None };
+                        doc.delete_range(&path, 0, 4);
+                        let saved = doc.save();
+                        assert_eq!(saved, want, "{kind} from {src:?}");
+                        let reopened = Document::open(&saved);
+                        assert_eq!(reopened.blocks.len(), 1, "{kind} in {saved:?}");
+                        let list_steps = &steps[..steps.len() - 1];
+                        let Some(Block::List { items, .. }) = block_at(&reopened.blocks[0].block, list_steps) else {
+                            panic!("expected list for {kind}: {:?}", reopened.blocks[0].block);
+                        };
+                        if is_task {
+                            assert_eq!(items[0].task, Some(false), "{kind} in {saved:?}");
+                        } else {
+                            assert_eq!(items[0].task, None, "{kind} in {saved:?}");
+                        }
+                        let [block] = items[0].blocks.as_slice() else {
+                            panic!("expected only the {kind} in {:?}", items[0].blocks);
+                        };
+                        let kept = match kind {
+                            "quote" => matches!(block, Block::Quote(_)),
+                            "code" => matches!(block, Block::Raw { kind: RawKind::Code, source } if source.contains("    g();")),
+                            "heading" => matches!(block, Block::Heading { level: 2, .. }),
+                            _ => unreachable!(),
+                        };
+                        assert!(kept, "missing/corrupted {kind} block in {block:?} from {saved:?}");
+                        assert_eq!(reopened.save(), saved, "second save changed {saved:?}");
+                        if check_write_block {
+                            let norm = saved.replace("\r\n", "\n");
+                            let expected_block = norm.strip_suffix('\n').unwrap_or(&norm);
+                            assert_eq!(write_block(&reopened.blocks[0].block), expected_block, "{kind} write_block");
+                        }
+                    }
+                }
+            }
         }
     }
 }

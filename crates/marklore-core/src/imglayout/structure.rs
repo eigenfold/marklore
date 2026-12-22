@@ -852,21 +852,18 @@ mod tests {
         let first = [Step::List(0, 0)];
         let nested = [Step::List(0, 1), Step::List(0, 0)];
         let quoted = [Step::Quote(0), Step::List(0, 0)];
-        for (marker, indent, steps, next) in [
-            ("- ", "  ", &first[..], ""),
-            ("* ", "  ", &first[..], ""),
-            ("1. ", "   ", &first[..], ""),
-            ("- a\n  - ", "    ", &nested[..], ""),
-            ("> - ", ">   ", &quoted[..], ""),
-            ("- ", "  ", &first[..], "- [ ] Next _b_\n"),
-            ("- ", "  ", &first[..], "\n- [ ] Next _b_\n"),
-            ("> - ", ">   ", &quoted[..], "> - Next _b_\n"),
+        for (marker, indent, steps, next, gaps) in [
+            ("- ", "  ", &first[..], "- [ ] Next _b_\n", &[true, false][..]),
+            ("- ", "  ", &first[..], "\n- [ ] Next _b_\n", &[false][..]),
+            ("> - ", ">   ", &quoted[..], "> - Next _b_\n", &[true, false][..]),
         ] {
-            // Beside the box each of these would be the task's text.
+            // Beside the box each of these would be the task's text, or the sibling would be rewritten.
             for body in ["> Quote", "```rs\nlet x = 1;\n```", "## Sub"] {
                 let body: String = body.lines().map(|line| format!("{indent}{line}\n")).collect();
-                refused(&format!("{marker}[x] ![A](a.png)\n{}\n{body}{next}", indent.trim_end()), steps);
-                refused(&format!("{marker}[x] ![A](a.png)\n{body}{next}"), steps);
+                for &blank in gaps {
+                    let sep = if blank { format!("{}\n", indent.trim_end()) } else { String::new() };
+                    refused(&format!("{marker}[x] ![A](a.png)\n{sep}{body}{next}"), steps);
+                }
             }
         }
         // The items around the image would be written anew.
@@ -922,6 +919,61 @@ mod tests {
                 (_, _, back) => panic!("{saved:?} reads back as {back:?}"),
             }
             assert_eq!(reopened.blocks[0].block, want, "{saved:?}");
+        }
+    }
+
+    #[test]
+    fn removing_the_only_image_of_a_task_keeps_a_following_quote_code_or_heading() {
+        let first = [Step::List(0, 0)];
+        let nested = [Step::List(0, 1), Step::List(0, 0)];
+        let quoted = [Step::Quote(0), Step::List(0, 0)];
+        for (marker, indent, steps, next, gaps) in [
+            ("- ", "  ", &first[..], "", &[true, false][..]),
+            ("* ", "  ", &first[..], "", &[true, false][..]),
+            ("1. ", "   ", &first[..], "", &[true, false][..]),
+            ("- a\n  - ", "    ", &nested[..], "", &[true, false][..]),
+            ("> - ", ">   ", &quoted[..], "", &[true, false][..]),
+            // Neighbouring items keep `_b_`, `_c_`, and mixed blank lines when separated by a blank line.
+            ("- ", "  ", &first[..], "\n- [ ] Next _b_\n", &[true][..]),
+            ("- ", "  ", &first[..], "\n- [ ] Next _b_\n- [ ] Third _c_\n", &[true][..]),
+            ("> - ", ">   ", &quoted[..], ">\n> - Next _b_\n", &[true][..]),
+        ] {
+            for body in ["> Quote", "```rs\nfn f() {\n    g();\n}\n```", "## Sub"] {
+                let body: String = body.lines().map(|line| format!("{indent}{line}\n")).collect();
+                for &blank in gaps {
+                    let sep = if blank { format!("{}\n", indent.trim_end()) } else { String::new() };
+                    let lf_src = format!("{marker}[x] ![A](a.png)\n{sep}{body}{next}");
+                    let lf_want = format!("{marker}[x] \n{body}{next}");
+                    for (src, want) in [
+                        (lf_src.clone(), lf_want.clone()),
+                        (lf_src.replace('\n', "\r\n"), lf_want.replace('\n', "\r\n")),
+                    ] {
+                        let mut doc = Document::open(&src);
+                        let before = doc.blocks.clone();
+                        let line = ImageLine { block: 0, steps: steps.to_vec(), cell: None };
+                        remove_image(&doc, ImagePlace { line, index: 0 })
+                            .unwrap_or_else(|| panic!("refused in {src:?}"))
+                            .apply(&mut doc);
+                        let saved = doc.save();
+                        assert_eq!(saved, want, "from {src:?}");
+                        let reopened = Document::open(&saved);
+                        assert_eq!(reopened.blocks.len(), 1, "{saved:?}");
+                        assert_eq!(reopened.save(), saved, "a second save changes nothing in {saved:?}");
+                        let mut expected = Document::open(&src).blocks.remove(0).block;
+                        let (last, holder) = steps.split_last().unwrap();
+                        match (last, block_at_mut(&mut expected, holder), block_at(&reopened.blocks[0].block, holder)) {
+                            (Step::List(item, child), Some(Block::List { items, tight, .. }), Some(Block::List { tight: now, .. })) => {
+                                items[*item].blocks.remove(*child);
+                                *tight = *now;
+                            }
+                            (_, _, back) => panic!("{saved:?} reads back as {back:?}"),
+                        }
+                        assert_eq!(reopened.blocks[0].block, expected, "{saved:?}");
+                        doc.blocks = before;
+                        assert_eq!(doc.save(), src, "undo restores {src:?}");
+                    }
+                }
+            }
         }
     }
 
