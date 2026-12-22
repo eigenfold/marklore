@@ -577,6 +577,25 @@ mod suite {
     }
 
     #[test]
+    fn a_column_container_closed_outside_its_list_item_keeps_the_fold_live() {
+        use marklore_core::Block;
+        use marklore_core::edit::{Step, TextPath};
+        let commented = "  <!--\n  </div>\n  <div class=\"column\">\n\n  <details>\n  <summary>Commented</summary>\n  </details>\n\n  -->\n\n";
+        for before in ["", commented] {
+            let page = |tag: &str| format!(
+                "- Item\n\n  <div class=\"columns\">\n  <div class=\"column\">\n\n{before}    {tag}\n    <summary>S</summary>\n\n    Body\n\n    </details>\n\n</div>\n</div>\n"
+            );
+            let src = page("<details>");
+            let mut doc = marklore_core::Document::open(&src);
+            let Block::List { items, .. } = &doc.blocks[0].block else { panic!("no list: {src}") };
+            let fold = items[0].blocks.iter().position(|b| matches!(b, Block::Details { .. })).expect("a fold in the item");
+            let path = TextPath { block: 0, steps: vec![Step::List(0, fold)], cell: None };
+            assert!(doc.set_folded(&path, false), "{src}");
+            assert_eq!(export_markdown_with_live_folds(&doc), page("<details open>"));
+        }
+    }
+
+    #[test]
     fn script_comment_with_nested_script_tags_does_not_count_inner_details() {
         let fixture = "<details open>\n<summary>Overview</summary>\n<script>/*<!--<script></script><details>-->*/</script>\n<p>Body</p>\n</details>\n\nAfter";
         let spans = markdown_html_spans(fixture);

@@ -799,16 +799,26 @@ fn push_html_spans(markdown: &str, at: std::ops::Range<usize>, depth: usize, sco
         )
     };
     let events: Vec<_> = Parser::new_ext(src, opts).into_offset_iter().collect();
-    // A container is read as columns only when a block ends where it does.
-    let block_end = |end: usize| src[..end].trim_end_matches(['\n', '\r']).len();
-    let block_ends: HashSet<usize> = events
-        .iter()
-        .filter(|(event, _)| matches!(event, Event::End(tag) if !is_inline_end(tag)))
-        .map(|(_, range)| block_end(range.end))
-        .collect();
+    // A container is read as columns only when a block beside its first one
+    // ends where it does: the end of another list item or quote is none.
+    let mut open = Vec::new();
+    let mut parents = Vec::with_capacity(events.len());
+    let mut ends = HashSet::new();
+    for (i, (event, range)) in events.iter().enumerate() {
+        if matches!(event, Event::End(_)) {
+            open.pop();
+        }
+        let parent = open.last().copied();
+        parents.push(parent);
+        if matches!(event, Event::Start(_)) {
+            open.push(i);
+        } else {
+            ends.insert((parent, src[..range.end].trim_end_matches(['\n', '\r']).len()));
+        }
+    }
     let containers = Containers::new(markdown);
     let mut read_to = 0;
-    for (event, range) in events {
+    for ((event, range), parent) in events.into_iter().zip(parents) {
         if range.start < read_to {
             continue;
         }
@@ -817,7 +827,7 @@ fn push_html_spans(markdown: &str, at: std::ops::Range<usize>, depth: usize, sco
             Event::Start(Tag::HtmlBlock) => {
                 flush(scopes, &mut cur_spans);
                 let columns = (depth < MAX_COL_DEPTH).then(|| containers.bodies_at(range.start - base)).flatten();
-                if let Some((bodies, end)) = columns.filter(|(_, end)| block_ends.contains(end)) {
+                if let Some((bodies, end)) = columns.filter(|(_, end)| ends.contains(&(parent, *end))) {
                     for body in bodies {
                         push_html_spans(markdown_all, base + body.start..base + body.end, depth + 1, scopes);
                     }
