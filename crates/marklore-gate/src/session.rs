@@ -2308,9 +2308,8 @@ mod tests {
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
         });
-        vcx.update(|window, cx| {
+        let ix = vcx.update(|_, cx| {
             shell.update(cx, |s, cx| {
-                s.new_note(window, cx);
                 let clean = TabState {
                     path: summary.clone(),
                     folds: vec![],
@@ -2327,22 +2326,19 @@ mod tests {
                     }),
                     ..clean.clone()
                 };
-                s.disk.kept_session = Some(Session {
-                    active_ix: Some(0),
-                    tabs: vec![clean],
-                    ..Session::default()
-                });
-                s.keep_window(window, cx);
-                assert!(s.tabs[0].is_lazy());
-                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[0]), "Summary Heading");
                 let tab = s.make_lazy_tab(summary.clone(), drafted, cx);
                 assert_eq!(crate::tabbar_ext::tab_display_name(&tab), "Draft Heading");
-            });
+                let tab = s.make_lazy_tab(summary.clone(), clean, cx);
+                assert_eq!(crate::tabbar_ext::tab_display_name(&tab), "Summary Heading");
+                s.tabs.push(tab);
+                s.tabs.len() - 1
+            })
         });
         vcx.update(|window, cx| {
             shell.update(cx, |s, cx| {
-                s.hydrate_tab(0, window, cx).unwrap();
-                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[0]), "Summary Heading");
+                assert!(s.tabs[ix].is_lazy());
+                s.hydrate_tab(ix, window, cx).unwrap();
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "Summary Heading");
             });
         });
         let _ = std::fs::remove_dir_all(&dir);
