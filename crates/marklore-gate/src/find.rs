@@ -567,12 +567,12 @@ impl FindInput {
     }
 
     pub fn set_text(&mut self, s: &str, cx: &mut Context<Self>) {
+        self.end_composition(cx);
         self.drag.stop();
         self.last_layout.borrow_mut().take();
         self.text = s.replace(['\r', '\n'], " ");
         self.sel = self.text.len()..self.text.len();
         self.reversed = false;
-        self.marked = None;
         self.scroll_x.set(px(0.0));
         cx.notify();
     }
@@ -895,6 +895,8 @@ impl FindInput {
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         self.drag.stop();
+        #[cfg(windows)]
+        { self.native_preedit = None; }
         let ev = ime_cancel(&mut self.text, &mut self.sel, &mut self.reversed, &mut self.marked);
         self.emit_editor(ev, window, cx);
         cx.notify();
@@ -975,9 +977,7 @@ impl FindInput {
             window.dispatch_action(Box::new(crate::editor::Save), cx);
             return;
         }
-        if ime_unmark(&mut self.marked) {
-            cx.notify();
-        }
+        self.end_composition(cx);
         if self.key_ctx == "PropInput" {
             if let Some(ed) = self.editor.clone() {
                 window.defer(cx, move |w, cx| {
@@ -1063,7 +1063,8 @@ impl FindInput {
     fn on_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.drag.stop();
         window.focus(&self.focus, cx);
-        if ime_unmark(&mut self.marked) {
+        if self.marked.is_some() {
+            self.end_composition(cx);
             self.emit_editor(FindInputEvent::Changed, window, cx);
         }
         let i = self.index_for(ev.position);
@@ -1154,6 +1155,8 @@ impl EntityInputHandler for FindInput {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        { self.native_preedit = None; }
         if ime_unmark(&mut self.marked) {
             self.emit_editor(FindInputEvent::Changed, window, cx);
         }
@@ -1171,6 +1174,8 @@ impl EntityInputHandler for FindInput {
             return;
         }
         self.drag.stop();
+        #[cfg(windows)]
+        { self.native_preedit = None; }
         if ime_replace_commit(
             &mut self.text,
             &mut self.sel,
@@ -1197,7 +1202,7 @@ impl EntityInputHandler for FindInput {
         }
         self.drag.stop();
         #[cfg(windows)]
-        { self.native_preedit = crate::win_ime::Composition::current(); }
+        { self.native_preedit = if s.is_empty() { None } else { crate::win_ime::Composition::current() }; }
         if ime_replace_and_mark(
             &mut self.text,
             &mut self.sel,

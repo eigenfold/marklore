@@ -251,6 +251,34 @@ mod suite {
         );
     }
 
+    #[cfg(all(windows, feature = "shot"))]
+    #[test]
+    fn moving_the_caret_or_finishing_text_releases_the_windows_preedit() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let field = cx.new(|cx| FindInput::new_inner("field".into(), "FindInput", "".into(), false, None, None, cx));
+            field.update(cx, |input, cx| {
+                // A headless window has no IME. The empty handle cannot match a live composition.
+                for action in ["click", "replace", "unmark", "result"] {
+                    input.set_text("ni", cx);
+                    input.marked = Some(0..2);
+                    input.native_preedit = Some(Default::default());
+                    match action {
+                        "click" => input.on_down(&MouseDownEvent { click_count: 1, ..Default::default() }, window, cx),
+                        "replace" => input.set_text("new", cx),
+                        "unmark" => input.unmark_text(window, cx),
+                        _ => input.replace_text_in_range(None, "你", window, cx),
+                    }
+                    assert!(input.marked.is_none() && input.native_preedit.is_none(), "{action}");
+                    if action == "click" {
+                        assert_eq!(input.committed_text(), "ni");
+                    }
+                }
+            });
+        });
+        cx.run_until_parked();
+    }
+
     #[test]
     fn find_input_ime_defers_changed_until_commit_clear_or_cancel() {
         let mut text = String::new();
