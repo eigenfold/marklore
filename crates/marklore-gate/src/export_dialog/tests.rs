@@ -592,6 +592,15 @@ mod short_window {
         vcx.run_until_parked();
     }
 
+    /// Draws the frames a control brought into view asks for: one at its new place, one for the
+    /// popup beside it. The test window runs no animation frames of its own.
+    fn settle(vcx: &mut VisualTestContext) {
+        for _ in 0..2 {
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+        }
+    }
+
     fn wheel(vcx: &mut VisualTestContext, area: Bounds<Pixels>, dy: f32) {
         vcx.simulate_mouse_move(area.center(), None, gpui::Modifiers::none());
         vcx.simulate_event(ScrollEvent {
@@ -689,6 +698,7 @@ mod short_window {
         for stop in order {
             vcx.simulate_keystrokes("tab");
             vcx.run_until_parked();
+            settle(vcx);
             assert_eq!(vcx.update(|_, cx| dlg.read(cx).kb_focus), Some(stop));
             match stop {
                 MultiExportFocus::FoldsInfo => {
@@ -717,6 +727,7 @@ mod short_window {
         assert!(list(vcx).top() > footer.top());
         vcx.simulate_keystrokes("up");
         vcx.run_until_parked();
+        settle(vcx);
         assert_eq!(vcx.update(|_, cx| dlg.read(cx).list_cursor), Some(199));
         assert_eq!(list(vcx).bottom(), bottom.bottom());
         assert_eq!(inner(vcx) + px(200.0 * 28.0), bottom.size.height);
