@@ -3,8 +3,9 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-/// Strips Windows canonical `\\?\` / `\\?\UNC\` prefixes so stored paths match
-/// Electron and compare identically with canonicalized paths.
+/// Strips Windows canonical `\\?\` / `\\?\UNC\` prefixes before a drive letter
+/// or `UNC\` share so stored paths match Electron and compare identically with
+/// canonicalized paths without corrupting volume/device paths.
 pub fn strip_verbatim_prefix(p: &str) -> String {
     let b = p.as_bytes();
     if b.len() >= 4
@@ -17,10 +18,19 @@ pub fn strip_verbatim_prefix(p: &str) -> String {
         let rb = rest.as_bytes();
         if rb.len() >= 4 && rb[..3].eq_ignore_ascii_case(b"UNC") && matches!(rb[3], b'\\' | b'/') {
             let tail = &rest[4..];
-            let prefix = if b[0] == b'/' && b[1] == b'/' { "//" } else { r"\\" };
-            return format!("{prefix}{tail}");
+            if !tail.is_empty() {
+                let prefix = if b[0] == b'/' && b[1] == b'/' { "//" } else { r"\\" };
+                return format!("{prefix}{tail}");
+            }
+            return p.to_string();
         }
-        return rest.to_string();
+        if rb.len() >= 3
+            && rb[0].is_ascii_alphabetic()
+            && rb[1] == b':'
+            && matches!(rb[2], b'\\' | b'/')
+        {
+            return rest.to_string();
+        }
     }
     p.to_string()
 }
@@ -39,6 +49,12 @@ pub fn strip_verbatim_path(path: &Path) -> Cow<'_, Path> {
         }
         None => Cow::Borrowed(path),
     }
+}
+
+/// Formats `path` for a user-visible message, stripping any Windows verbatim
+/// prefix before a drive letter or `UNC\`.
+pub fn display_path(path: &Path) -> String {
+    strip_verbatim_prefix(&path.to_string_lossy())
 }
 
 /// `path` as the file system spells it, without a verbatim prefix: its
@@ -105,6 +121,33 @@ mod tests {
         }
         let plain = Path::new(r"C:\Notes\a.md");
         assert!(matches!(strip_verbatim_path(plain), Cow::Borrowed(p) if p == plain));
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_preserves_volume_and_non_drive_paths() {
+        let volume_win = r"\\?\Volume{0a1b2c3d-0000-0000-0000-100000000000}\notes\a.md";
+        let volume_slash = "//?/Volume{0a1b2c3d-0000-0000-0000-100000000000}/notes/a.md";
+        let globalroot = r"\\?\GLOBALROOT\Device\HarddiskVolume1\a.md";
+        for raw in [volume_win, volume_slash, globalroot] {
+            assert_eq!(strip_verbatim_prefix(raw), raw, "for {raw}");
+            let p = Path::new(raw);
+            assert!(matches!(strip_verbatim_path(p), Cow::Borrowed(out) if out == p), "for {raw}");
+            assert!(crate::excluded::is_absolute_path(raw), "expected absolute path for {raw}");
+        }
+        for raw in [r"\\?\C:", r"\\?\UNC\"] {
+            assert_eq!(strip_verbatim_prefix(raw), raw, "for {raw}");
+            let p = Path::new(raw);
+            assert!(matches!(strip_verbatim_path(p), Cow::Borrowed(out) if out == p), "for {raw}");
+        }
+    }
+
+    #[test]
+    fn display_path_strips_verbatim_prefix_for_messages() {
+        assert_eq!(display_path(Path::new(r"\\?\D:\notes\a.md")), r"D:\notes\a.md");
+        assert_eq!(display_path(Path::new(r"\\?\UNC\srv\share\a.md")), r"\\srv\share\a.md");
+        let volume = r"\\?\Volume{0a1b2c3d-0000-0000-0000-100000000000}\a.md";
+        assert_eq!(display_path(Path::new(volume)), volume);
+        assert_eq!(display_path(Path::new("/tmp/a.md")), "/tmp/a.md");
     }
 
     #[test]

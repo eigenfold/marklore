@@ -1144,10 +1144,7 @@ fn main() {
         let visible_noactivate = false;
         let (window_bounds, display_id, w) = resolve_open_placement(explicit_size, scripted, &initial_settings, cx);
         let mut style = initial_text_style(&initial_settings, w);
-        let initial_name = cli_paths.first()
-            .filter(|f| !f.is_dir())
-            .and_then(|f| f.file_name())
-            .map(|n| n.to_string_lossy());
+        let initial_name = initial_window_name(&cli_paths);
         let title = winchrome::window_title(initial_name.as_deref(), false);
         let ed_settings = settings.clone();
         let (start_incoming, script_incoming) = if restore_at_start {
@@ -1479,11 +1476,7 @@ pub(crate) fn open_or_activate_shell_window(
     let recent = appshell::Recent::load(&appshell::recent_path());
     let (window_bounds, display_id, w) = resolve_open_placement(None, false, &cfg, cx);
     let mut style = initial_text_style(&cfg, w);
-    let initial_name = paths
-        .first()
-        .filter(|f| !f.is_dir())
-        .and_then(|f| f.file_name())
-        .map(|n| n.to_string_lossy());
+    let initial_name = initial_window_name(&paths);
     let title = winchrome::window_title(initial_name.as_deref(), false);
     let zoom_pct = cfg.zoom;
     let ed_settings = settings_path;
@@ -1558,13 +1551,22 @@ pub(crate) fn open_or_activate_shell_window(
     .detach();
 }
 
+fn initial_window_name(paths: &[PathBuf]) -> Option<String> {
+    let path = paths.first().filter(|f| !f.is_dir())?;
+    marklore_core::library::index_page_label(path).or_else(|| {
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Args, RestoredPlacement, has_startup_note, initial_window_bounds, load_settings,
-        parse_args, parse_zoom_setting, resolve_startup_style_width, resolve_window_size,
-        restore_window_bounds, save_settings, should_defer_startup_show, split_startup_paths,
-        window_min_size,
+        Args, RestoredPlacement, has_startup_note, initial_window_bounds, initial_window_name,
+        load_settings, parse_args, parse_zoom_setting, resolve_startup_style_width,
+        resolve_window_size, restore_window_bounds, save_settings, should_defer_startup_show,
+        split_startup_paths, window_min_size,
     };
     use crate::settings::SavedWindowBounds;
     use crate::theme::Theme;
@@ -1583,6 +1585,32 @@ mod tests {
         assert_eq!(window_min_size(), Some(size(px(480.0), px(360.0))));
         assert_eq!(resolve_startup_style_width(1920.0, 1360.0), 1920.0);
         assert_eq!(resolve_startup_style_width(0.0, 1360.0), 1360.0);
+    }
+
+    #[test]
+    fn initial_window_name_names_index_pages_by_heading_or_folder() {
+        let dir = std::env::temp_dir().join(format!("marklore-init-win-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let titled = dir.join("Titled");
+        let plain_dir = dir.join("Plain");
+        std::fs::create_dir_all(&titled).unwrap();
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        let titled_idx = titled.join("_目录.md");
+        let plain_idx = plain_dir.join("SUMMARY.md");
+        let note = dir.join("note.md");
+        std::fs::write(&titled_idx, "# Window Heading\n\n- [A](a.md)\n").unwrap();
+        std::fs::write(&plain_idx, "- [A](a.md)\n").unwrap();
+        std::fs::write(&note, "# Note\n").unwrap();
+
+        assert_eq!(initial_window_name(&[titled_idx]).as_deref(), Some("Window Heading"));
+        let plain_name = initial_window_name(&[plain_idx]);
+        assert_eq!(plain_name.as_deref(), Some("Plain"));
+        assert_eq!(crate::winchrome::window_title(plain_name.as_deref(), false), "Plain — Marklore");
+        assert_eq!(initial_window_name(&[note]).as_deref(), Some("note.md"));
+        assert_eq!(initial_window_name(&[dir.clone()]), None);
+        assert_eq!(initial_window_name(&[]), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

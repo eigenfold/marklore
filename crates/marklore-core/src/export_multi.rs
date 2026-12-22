@@ -122,6 +122,22 @@ pub(crate) fn read_text_with_draft(path: &Path, open_drafts: &HashMap<String, St
     read_text_capped(path).ok()
 }
 
+pub(crate) fn require_note_text_with_draft(
+    path: &Path,
+    open_drafts: &HashMap<String, String>,
+) -> Result<String, ExportError> {
+    read_text_with_draft(path, open_drafts)
+        .ok_or_else(|| ExportError::new(tf!("无法读取笔记：{}", crate::paths::display_path(path))))
+}
+
+fn note_fallback_name(path: &Path) -> Option<String> {
+    crate::library::index_page_name(path, None).or_else(|| {
+        path.file_name()
+            .map(|n| note_stem(&n.to_string_lossy()))
+            .filter(|s| !s.is_empty())
+    })
+}
+
 fn read_index_text_with_draft(path: &Path, open_drafts: &HashMap<String, String>) -> Option<String> {
     if let Some(draft) = draft_for_path(path, open_drafts) {
         return Some(draft.to_string());
@@ -293,11 +309,7 @@ fn preview_note_info(
     index_label: Option<&str>,
     open_drafts: &HashMap<String, String>,
 ) -> (String, u64) {
-    let fallback = path
-        .file_name()
-        .map(|n| note_stem(&n.to_string_lossy()))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Untitled".to_string());
+    let fallback = note_fallback_name(path).unwrap_or_else(|| "Untitled".to_string());
     if let Some(draft) = draft_for_path(path, open_drafts) {
         let title = preview_note_title(draft, index_label, &fallback)
             .text()
@@ -910,7 +922,7 @@ pub fn plan_library_picker_cancellable(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| root.display().to_string());
+                .unwrap_or_else(|| crate::paths::display_path(root));
             items.push(PlanItem::Folder(PlannedFolder {
                 path: root.clone(),
                 title,
@@ -1118,8 +1130,7 @@ pub(crate) fn prescan_note(
     let markdown = if let Some(ref inline) = note.inline_markdown {
         inline.clone()
     } else if let Some(ref path) = note.path {
-        read_text_with_draft(path, open_drafts)
-            .ok_or_else(|| ExportError::new(tf!("无法读取笔记：{}", path.display())))?
+        require_note_text_with_draft(path, open_drafts)?
     } else {
         String::new()
     };
@@ -1130,9 +1141,7 @@ pub(crate) fn prescan_note(
     let fallback_name = note
         .path
         .as_deref()
-        .and_then(|p| p.file_name())
-        .map(|n| note_stem(&n.to_string_lossy()))
-        .filter(|s| !s.is_empty())
+        .and_then(note_fallback_name)
         .unwrap_or_else(|| note.title.clone());
     let (title_source, heading_slugs, authored_ids, min_body_heading) = with_export_events(rest_src, |prep, events| {
         let title_source = resolve_note_title(
@@ -2687,5 +2696,60 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn index_page_without_heading_uses_folder_name_not_index_stem_and_strips_verbatim_errors() {
+        let dir = std::env::temp_dir().join(format!("marklore-export-multi-idx-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let guide = dir.join("Guide");
+        fs::create_dir_all(&guide).unwrap();
+        let idx = guide.join("_目录.md");
+        fs::write(&idx, "- [A](a.md)\n").unwrap();
+
+        let (plain_title, _) = preview_note_info(&idx, None, &HashMap::new());
+        assert_eq!(plain_title, "Guide");
+
+        let plan = plan_tab_group_export(vec![(
+            Some(idx.clone()),
+            "_目录".to_string(),
+            "- [A](a.md)\n".to_string(),
+        )]);
+        let res = export_multi_html_document_with_assets(
+            &plan,
+            &HashMap::new(),
+            &test_multi_opts("Book", &dir),
+            &mut PlainFormulaRenderer,
+            &NoopHighlighter,
+            &mut (),
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(res.html.contains(r#"<h1 id="n1:title" class="note-title">Guide</h1>"#), "{}", html_snippet_around(&res.html, "note-title"));
+        assert!(!res.html.contains(r#"<h1 id="n1:title" class="note-title">_目录</h1>"#));
+
+        fs::write(&idx, "# 自定义标题\n\n- [A](a.md)\n").unwrap();
+        let (heading_title, _) = preview_note_info(&idx, None, &HashMap::new());
+        assert_eq!(heading_title, "自定义标题");
+
+        let missing = PlannedNote {
+            path: Some(PathBuf::from(r"\\?\D:\missing\note.md")),
+            title: "note".to_string(),
+            index_label: None,
+            depth: 0,
+            listed: true,
+            inline_markdown: None,
+            folded_headings: Default::default(),
+            est_bytes: 0,
+        };
+        let err = match prescan_note(&missing, 1, &HashMap::new()) {
+            Ok(_) => panic!("expected read error for missing note"),
+            Err(e) => e.to_string(),
+        };
+        assert_eq!(err, r"无法读取笔记：D:\missing\note.md");
+        assert!(!err.contains(r"\\?\"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

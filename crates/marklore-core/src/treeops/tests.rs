@@ -5518,4 +5518,86 @@ mod suite {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn folder_named_with_md_extension_keeps_its_name_in_index_entries() {
+        assert_eq!(title_for("notes.md", true), "notes.md");
+        assert_eq!(title_for("notes.md", false), "notes");
+
+        let inserted_folder = insert_entry("# Index\n", "notes.md", true, None, None).unwrap();
+        assert!(inserted_folder.contains("- [notes.md](notes.md/)"), "{inserted_folder}");
+        let inserted_file = insert_entry("# Index\n", "notes.md", false, None, None).unwrap();
+        assert!(inserted_file.contains("- [notes](notes.md)"), "{inserted_file}");
+
+        let generated = new_index_text(
+            "Root",
+            &[
+                NewIndexChild {
+                    name: "notes.md".into(),
+                    folder: true,
+                    index: None,
+                    heading: None,
+                },
+                NewIndexChild {
+                    name: "page.md".into(),
+                    folder: false,
+                    index: None,
+                    heading: None,
+                },
+            ],
+        );
+        assert!(generated.contains("- [notes.md](notes.md/)"), "{generated}");
+        assert!(generated.contains("- [page](page.md)"), "{generated}");
+
+        assert_eq!(
+            rename_in_index("- [old](old/)\n", "old", "notes.md", None).as_deref(),
+            Some("- [notes.md](notes.md/)\n")
+        );
+        assert_eq!(
+            rename_in_index("- [notes.md](notes.md/)\n", "notes.md", "archive.md", None).as_deref(),
+            Some("- [archive.md](archive.md/)\n")
+        );
+        assert_eq!(
+            rename_in_index_for_kind("- [old](old)\n", "old", "notes.md", true, None).as_deref(),
+            Some("- [notes.md](notes.md)\n")
+        );
+    }
+
+    #[test]
+    fn treeops_error_messages_strip_verbatim_prefix() {
+        let report = RollbackReport {
+            kept_asides: vec![PathBuf::from(r"\\?\D:\lib\kept.md")],
+            ..Default::default()
+        };
+        let undo_err = report.format_undo_error("a.md", "locked");
+        assert!(undo_err.contains(r"D:\lib\kept.md"), "{undo_err}");
+        assert!(!undo_err.contains(r"\\?\"), "{undo_err}");
+
+        let stranded = format_stranded_case_temps(&[
+            (PathBuf::from(r"\\?\D:\lib\.marklore-case-1"), Some("Note.md".to_string())),
+            (PathBuf::from(r"\\?\D:\lib\.marklore-case-2"), None),
+        ]);
+        assert!(stranded.contains(r"D:\lib\.marklore-case-1 (原文件名：Note.md)"), "{stranded}");
+        assert!(stranded.contains(r"D:\lib\.marklore-case-2"), "{stranded}");
+        assert!(!stranded.contains(r"\\?\"), "{stranded}");
+
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-treeops-display-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("old.md");
+        let to = dir.join("OLD.md");
+        fs::write(&from, "# Old\n").unwrap();
+        let err = relocate_case_only_two_hop_with(
+            &from,
+            &to,
+            None,
+            |f, t, _| fs::rename(f, t),
+            |_, _| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")),
+        )
+        .unwrap_err();
+        assert!(err.contains("原文件已保留在临时路径："), "{err}");
+        assert!(err.contains(".marklore-case-"), "{err}");
+        assert!(!err.contains(r"\\?\"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

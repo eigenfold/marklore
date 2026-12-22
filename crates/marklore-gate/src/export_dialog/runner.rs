@@ -291,6 +291,7 @@ impl MultiExportDialog {
             MultiExportSource::SingleNote { note_path, title, .. } => note_path
                 .as_deref()
                 .filter(|p| !p.as_os_str().is_empty())
+                .filter(|p| marklore_core::library::index_page_name(p, None).is_none())
                 .and_then(Path::file_stem)
                 .map(|s| s.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())

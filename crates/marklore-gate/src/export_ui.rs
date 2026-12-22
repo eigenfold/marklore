@@ -226,11 +226,32 @@ fn suggested_export_target(note_path: Option<&Path>, action: ExportAction) -> (P
         .map(crate::appshell::plain_path)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let stem = non_empty
-        .and_then(|p| p.file_stem())
-        .map(|s| s.to_string_lossy().into_owned())
+        .and_then(|p| {
+            marklore_core::library::index_page_label(p)
+                .or_else(|| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Untitled".to_string());
     (dir, format!("{stem}.{}", action.extension()))
+}
+
+fn single_export_title(note_path: Option<&Path>, raw: &str) -> String {
+    let heading = marklore_core::treeops::leading_heading(raw)
+        .map(|h| marklore_core::treeops::plain_title(&h.raw))
+        .filter(|s| !s.is_empty());
+    if let Some(path) = note_path
+        && let Some(name) = marklore_core::library::index_page_name(path, heading.as_deref())
+    {
+        return name;
+    }
+    heading
+        .or_else(|| {
+            note_path
+                .and_then(Path::file_stem)
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "Untitled".to_string())
 }
 
 fn format_export_toast(action: ExportAction, res: &ExportResult) -> String {
@@ -541,16 +562,7 @@ impl Shell {
             let note_path = (!ed.file.as_os_str().is_empty()).then(|| ed.file.clone());
             let raw = ed.file_text();
             let live = LiveNote::of(&ed.doc, &ed.modes.folds.folded, raw.clone());
-            let fallback = note_path
-                .as_deref()
-                .and_then(Path::file_stem)
-                .map(|s| s.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Untitled".to_string());
-            let title = marklore_core::treeops::leading_heading(&raw)
-                .map(|h| marklore_core::treeops::plain_title(&h.raw))
-                .filter(|s| !s.is_empty())
-                .unwrap_or(fallback);
+            let title = single_export_title(note_path.as_deref(), &raw);
             (note_path, title, raw, live.markdown, live.folded_headings)
         };
         self.open_multi_export_dialog(
@@ -677,7 +689,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let fallback = marklore_core::backlinks::note_stem(&note_name);
+        let fallback = marklore_core::library::index_page_name(&note_path, None)
+            .unwrap_or_else(|| marklore_core::backlinks::note_stem(&note_name));
         let display_name = self
             .tabs
             .iter()
@@ -827,6 +840,42 @@ mod tests {
         assert_eq!(pdf_name, "a.b.pdf");
         let (_, empty_name) = suggested_export_target(None, ExportAction::Html);
         assert_eq!(empty_name, "Untitled.html");
+    }
+
+    #[test]
+    fn index_page_without_heading_export_title_and_target_use_folder_name() {
+        let dir = std::env::temp_dir().join(format!("marklore-export-ui-idx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let guide = dir.join("Guide");
+        let titled = dir.join("Titled");
+        std::fs::create_dir_all(&guide).unwrap();
+        std::fs::create_dir_all(&titled).unwrap();
+        let guide_idx = guide.join("_目录.md");
+        let titled_idx = titled.join("SUMMARY.md");
+        let note = dir.join("note.md");
+        std::fs::write(&guide_idx, "- [A](a.md)\n").unwrap();
+        std::fs::write(&titled_idx, "# Heading\n\n- [A](a.md)\n").unwrap();
+        std::fs::write(&note, "Body\n").unwrap();
+
+        assert_eq!(single_export_title(Some(&guide_idx), "- [A](a.md)\n"), "Guide");
+        assert_eq!(single_export_title(Some(&titled_idx), "# Heading\n\n- [A](a.md)\n"), "Heading");
+        assert_eq!(single_export_title(Some(&titled_idx), "- [A](a.md)\n"), "Titled");
+        assert_eq!(single_export_title(Some(&note), "Body\n"), "note");
+
+        let (g_dir, g_name) = suggested_export_target(Some(&guide_idx), ExportAction::Html);
+        assert_eq!(g_dir, crate::appshell::plain_path(&guide));
+        assert_eq!(g_name, "Guide.html");
+        let (_, t_name) = suggested_export_target(Some(&titled_idx), ExportAction::Pdf);
+        assert_eq!(t_name, "Heading.pdf");
+        let (_, n_name) = suggested_export_target(Some(&note), ExportAction::Html);
+        assert_eq!(n_name, "note.html");
+
+        let settings = crate::settings::Settings::default();
+        assert_eq!(export_options_for(Some(&guide_idx), &settings, 1.0).name, "Guide");
+        assert_eq!(export_options_for(Some(&titled_idx), &settings, 1.0).name, "Heading");
+        assert_eq!(export_options_for(Some(&note), &settings, 1.0).name, "note.md");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

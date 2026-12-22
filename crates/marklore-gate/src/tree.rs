@@ -970,7 +970,7 @@ impl Tree {
                             if let Some(p) = tree.keep_relisted_focus().or(selected) { tree.follow(&p); }
                         }
                     }
-                    Err(e) => shell.show_toast(format!("{}: {e}", path.display()), false, cx),
+                    Err(e) => shell.show_toast(format!("{}: {e}", marklore_core::paths::display_path(&path)), false, cx),
                 }
                 if !cache_updates.is_empty() {
                     shell.notify_index_views_tree_cache_updated(&cache_updates, cx);

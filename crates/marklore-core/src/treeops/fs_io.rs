@@ -1115,8 +1115,8 @@ pub(super) fn link_then_unlink_source(
             },
             tf!(
                 "已移到“{to}”，但原来的“{from}”未能删除：{e}",
-                to => to.display(),
-                from => from.display(),
+                to => crate::paths::display_path(to),
+                from => crate::paths::display_path(from),
                 e => e,
             ),
         )),

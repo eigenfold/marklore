@@ -80,7 +80,10 @@ use fs_io::{
 };
 #[cfg(windows)]
 use fs_io::{WinHandle, actual_entry_name_matches, move_handle_no_replace};
-use index_text::{edit_index_text, entry_of, find_index_for_rewrite, unescape_index_title};
+use index_text::{
+    edit_index_text, entry_of, find_index_for_rewrite, rename_in_index_for_kind,
+    unescape_index_title,
+};
 use link_rewrite::{dir_of, is_index_path, splice_onto_raw};
 use move_undo::{
     apply_prepared_disk_writes, build_draft_undos, drift_error,

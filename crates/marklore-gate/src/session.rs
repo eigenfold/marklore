@@ -1401,7 +1401,7 @@ impl Shell {
         let path = self.tabs[ix].path.clone();
         if st.generated {
             if !path.is_dir() {
-                return Err(tf!("{}: 文件夹不存在", path.display()));
+                return Err(tf!("{}: 文件夹不存在", marklore_core::paths::display_path(&path)));
             }
             let lib_root = self.tree_root_for(&path).map(Path::to_owned);
             let title = path
@@ -1495,7 +1495,7 @@ impl Shell {
             crate::diffview::read_library_file(&root, &path)?
         } else {
             marklore_core::library::read_text_capped(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?
+                .map_err(|e| format!("{}: {e}", marklore_core::paths::display_path(&path)))?
         };
         let ed = self.make_editor(path.clone(), text, lib_root, cx);
         self.install_hydrated_editor(ix, path, ed.clone(), false, cx);

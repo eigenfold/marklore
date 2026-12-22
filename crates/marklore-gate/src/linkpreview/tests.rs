@@ -2,7 +2,7 @@
 mod suite {
     use super::super::prep::{
         PeekHitHighlight, advance_past_anchor_only_path, find_inline_hit_ranges,
-        initial_target_offset, prepare_preview_payload, resolve_preview_location,
+        initial_target_offset, prepare_preview_payload, preview_name, resolve_preview_location,
         resolve_preview_target,
     };
     use super::super::{
@@ -995,6 +995,100 @@ mod suite {
         let tp5 = res5.prepared.target_path.expect("target path for #topic-1");
         assert_eq!(tp5.block, res5.prepared.bundle.doc.blocks.len() - 1);
         assert_eq!(res5.prepared.bundle.doc.flat(&tp5).unwrap().text, "Topic");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_name_and_prepared_header_use_heading_or_folder_for_index_pages() {
+        let dir = std::env::temp_dir().join(format!("marklore-preview-idx-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let guide = dir.join("Guide");
+        let titled = dir.join("Titled");
+        std::fs::create_dir_all(&guide).unwrap();
+        std::fs::create_dir_all(&titled).unwrap();
+        let guide_idx = guide.join("_目录.md");
+        let titled_idx = titled.join("SUMMARY.md");
+        let note = guide.join("note.md");
+        std::fs::write(&guide_idx, "- [A](a.md)\n").unwrap();
+        std::fs::write(&titled_idx, "# Heading\n\n- [A](a.md)\n").unwrap();
+        std::fs::write(&note, "# Note Title\n").unwrap();
+
+        assert_eq!(preview_name(&guide_idx), "Guide");
+        assert_eq!(preview_name(&titled_idx), "Titled");
+        assert_eq!(preview_name(&note), "note.md");
+
+        let prep_plain = prepare_preview_payload(
+            guide_idx.clone(),
+            Some(&dir),
+            "- [A](a.md)\n".to_string(),
+            false,
+            &PeekLocation::Top,
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            0.0,
+            true,
+            None,
+        );
+        assert_eq!(prep_plain.name, "Guide");
+
+        let prep_live_heading = prepare_preview_payload(
+            guide_idx,
+            Some(&dir),
+            "# Live Guide\n\n- [A](a.md)\n".to_string(),
+            true,
+            &PeekLocation::Top,
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            0.0,
+            true,
+            None,
+        );
+        assert_eq!(prep_live_heading.name, "Live Guide");
+
+        let prep_removed_heading = prepare_preview_payload(
+            titled_idx,
+            Some(&dir),
+            "- [A](a.md)\n".to_string(),
+            true,
+            &PeekLocation::Top,
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            0.0,
+            true,
+            None,
+        );
+        assert_eq!(prep_removed_heading.name, "Titled");
+
+        let prep_note = prepare_preview_payload(
+            note,
+            Some(&dir),
+            "# Note Title\n".to_string(),
+            false,
+            &PeekLocation::Top,
+            16.0,
+            1.6,
+            512.0,
+            false,
+            crate::settings::ReadingStyle::Standard,
+            None,
+            0.0,
+            true,
+            None,
+        );
+        assert_eq!(prep_note.name, "note.md");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

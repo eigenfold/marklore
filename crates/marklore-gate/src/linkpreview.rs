@@ -1400,9 +1400,8 @@ impl NotePeek {
                 self.loaded = None;
                 self.active_path = Some(path.clone());
                 self.path_label = if target_str.is_empty() { marklore_core::i18n::t("当前笔记").to_string() } else { target_str };
-                self.title = path
-                    .file_name()
-                    .map(|n| note_stem(&n.to_string_lossy()))
+                self.title = marklore_core::library::index_page_name(&path, None)
+                    .or_else(|| path.file_name().map(|n| note_stem(&n.to_string_lossy())))
                     .unwrap_or_else(|| marklore_core::i18n::t("链接预览").to_string());
                 self.status = marklore_core::i18n::t("无法预览：链接的笔记不存在").to_string();
                 self.sync_preview_images(cx);

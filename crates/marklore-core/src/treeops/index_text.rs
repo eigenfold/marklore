@@ -346,7 +346,10 @@ pub(super) fn unescape_index_title(text: &str) -> String {
     out
 }
 
-pub fn title_for(name: &str) -> &str {
+pub fn title_for(name: &str, folder: bool) -> &str {
+    if folder {
+        return name;
+    }
     for ext in [".md", ".markdown", ".txt"] {
         let end = name.len().saturating_sub(ext.len());
         if end > 0 && name.get(end..).is_some_and(|tail| tail.eq_ignore_ascii_case(ext)) {
@@ -371,7 +374,7 @@ pub(super) fn marker_beside(entry: &IndexEntry, step: usize) -> String {
 pub(super) fn new_index_entry_line(marker: &str, name: &str, folder: bool, title: Option<&str>) -> String {
     let label = match title {
         Some(t) => escape_index_title(t),
-        None => escape_index_title(title_for(name)),
+        None => escape_index_title(title_for(name, folder)),
     };
     format!("{marker} [{label}]({})", href_for(name, folder))
 }
@@ -683,6 +686,26 @@ pub(crate) fn splice_byte_edits(text: &str, edits: Vec<(usize, usize, String)>) 
 }
 
 pub fn rename_in_index(text: &str, from: &str, to: &str, title: Option<&str>) -> Option<String> {
+    rename_in_index_inner(text, from, to, None, title)
+}
+
+pub(super) fn rename_in_index_for_kind(
+    text: &str,
+    from: &str,
+    to: &str,
+    directory: bool,
+    title: Option<&str>,
+) -> Option<String> {
+    rename_in_index_inner(text, from, to, Some(directory), title)
+}
+
+fn rename_in_index_inner(
+    text: &str,
+    from: &str,
+    to: &str,
+    directory: Option<bool>,
+    title: Option<&str>,
+) -> Option<String> {
     let custom_title = title
         .filter(|s| !s.trim().is_empty())
         .map(|t| escape_index_title(t.split_whitespace().collect::<Vec<_>>().join(" ").trim()));
@@ -697,8 +720,6 @@ pub fn rename_in_index(text: &str, from: &str, to: &str, title: Option<&str>) ->
     };
 
     let lower_to = to.to_lowercase();
-    let old_title = escape_index_title(title_for(from));
-    let new_title = escape_index_title(title_for(to));
     let scan = crate::index_list::scan_index(&next);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     for entry in &scan.entries {
@@ -708,9 +729,13 @@ pub fn rename_in_index(text: &str, from: &str, to: &str, title: Option<&str>) ->
         let Some(line_start) = scan.lines.get(entry.line).map(|l| l.start) else {
             continue;
         };
+        let is_folder = directory
+            .unwrap_or_else(|| crate::index_list::folder_entry(&entry.href, |_| false));
+        let old_title = escape_index_title(title_for(from, is_folder));
+        let new_title = escape_index_title(title_for(to, is_folder));
         let replacement = match &custom_title {
             Some(wanted) if entry.label != *wanted => wanted.clone(),
-            None if entry.label == old_title && new_title != old_title => new_title.clone(),
+            None if entry.label == old_title && new_title != old_title => new_title,
             _ => continue,
         };
         edits.push((line_start + entry.label_from, line_start + entry.label_to, replacement));
@@ -849,7 +874,7 @@ pub fn new_index_text(title: &str, children: &[NewIndexChild]) -> String {
             href.push_str(&href_for(index, false));
         }
         let shown = child.heading.as_deref().filter(|h| child.folder && !h.trim().is_empty());
-        lines.push(format!("- [{}]({href})", escape_index_title(shown.unwrap_or_else(|| title_for(&child.name)))));
+        lines.push(format!("- [{}]({href})", escape_index_title(shown.unwrap_or_else(|| title_for(&child.name, child.folder)))));
     }
     lines.push(String::new());
     lines.join("\n")

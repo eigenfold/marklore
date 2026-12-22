@@ -306,7 +306,7 @@ impl Shell {
                     shell.activate(0, window, cx);
                 }
                 Err(msg) => {
-                    crate::log(&format!("open refused: {}: {msg}", display_path.display()));
+                    crate::log(&format!("open refused: {}: {msg}", marklore_core::paths::display_path(&display_path)));
                     shell.show_toast(msg, false, cx);
                     window.focus(&shell.focus, cx);
                 }
@@ -830,8 +830,7 @@ impl Shell {
             }
             return Ok(());
         }
-        let text = marklore_core::library::read_text_capped(&target)
-            .map_err(|e| format!("{}: {e}", target.display()))?;
+        let text = crate::diffview::read_standalone_file(&target)?;
         let editor = self.make_editor(target.clone(), text, None, cx);
         if let Some(a) = &anchor {
             editor.update(cx, |e, _| e.set_pending_heading(a.clone()));

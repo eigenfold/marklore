@@ -1855,7 +1855,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     .spawn(async move {
                         treeops::create_index(&root, &folder).and_then(|index_path| {
                             let text = marklore_core::library::read_text_capped(&index_path)
-                                .map_err(|e| format!("{}: {e}", index_path.display()))?;
+                                .map_err(|e| format!("{}: {e}", marklore_core::paths::display_path(&index_path)))?;
                             Ok((folder, index_path, text))
                         })
                     })
@@ -2912,7 +2912,7 @@ pub(crate) fn open_create_index_for_editor(
             Ok(text) => {
                 upgrade_generated_editor_tab(this_shell, editor_id, existing, text, window, cx);
             }
-            Err(e) => this_shell.show_toast(format!("{}: {e}", existing.display()), false, cx),
+            Err(e) => this_shell.show_toast(format!("{}: {e}", marklore_core::paths::display_path(&existing)), false, cx),
         }
         return;
     }

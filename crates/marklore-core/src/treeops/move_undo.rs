@@ -834,7 +834,7 @@ pub(super) fn execute_library_move_inner(
         let mut cur = t.to_string();
         for (idx, it) in items.iter().enumerate() {
             let is_folder = idx == 0 && plan.directory;
-            let custom_title = (!it.title.is_empty() && it.title != title_for(&it.name))
+            let custom_title = (!it.title.is_empty() && it.title != title_for(&it.name, is_folder))
                 .then_some(it.title.as_str());
             let under = it
                 .parent
@@ -1086,7 +1086,11 @@ impl RollbackReport {
             ));
         }
         if !self.kept_asides.is_empty() {
-            let paths: Vec<String> = self.kept_asides.iter().map(|p| p.display().to_string()).collect();
+            let paths: Vec<String> = self
+                .kept_asides
+                .iter()
+                .map(|p| crate::paths::display_path(p))
+                .collect();
             details.push(tf!(
                 "{} 个文件的内容另存在（{}）",
                 self.kept_asides.len(),
