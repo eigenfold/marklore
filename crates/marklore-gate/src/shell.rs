@@ -230,56 +230,7 @@ impl Shell {
             }
             shell.sync_library_services(cx);
         }
-        let Some(file) = file else {
-            window.focus(&shell.focus, cx);
-            shell.start_disk_watch(window, cx);
-            if !crate::appshell::scripted() {
-                shell.refresh_jump_list();
-            }
-            let weak = cx.weak_entity();
-            window.on_window_should_close(cx, move |window, cx| weak.update(cx, |shell, cx|
-                shell.request_window_close(window, cx)).unwrap_or(true));
-            return shell;
-        };
-        if file.is_dir() {
-            window.focus(&shell.focus, cx);
-            crate::trace::end(start, "library-shell", "first layout queued");
-        } else if crate::diffview::is_diff(&file) {
-            window.focus(&shell.focus, cx);
-            shell.open_paths(vec![file], window, cx);
-        } else {
-            let canon = file.canonicalize().unwrap_or_else(|_| file.clone());
-            let display_path = if shell.tree.is_some() { canon.clone() } else { file };
-            let lib_root = shell.library_root_for(&canon).map(Path::to_owned);
-            let open_text = match marklore_core::library::read_text_capped(&canon) {
-                Ok(text) => Ok(text),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-                Err(e) => Err(e.to_string()),
-            };
-            match open_text {
-                Ok(text) => {
-                    let editor = if lib_root.is_some() {
-                        shell.make_editor(canon.clone(), text, lib_root, cx)
-                    } else {
-                        let ed = cx.new(|cx| Editor::new(display_path.clone(), shell.style.clone(), backend, zoom, shell.settings.clone(), cx));
-                        shell.wire_editor(&ed, cx);
-                        ed
-                    };
-                    shell.insert_tab(display_path, editor, false, cx);
-                    shell.recent_add(&canon);
-                    shell.activate(0, window, cx);
-                }
-                Err(msg) => {
-                    crate::log(&format!("open refused: {}: {msg}", display_path.display()));
-                    shell.show_toast(msg, false, cx);
-                    window.focus(&shell.focus, cx);
-                }
-            }
-        }
-        shell.start_disk_watch(window, cx);
-        if !crate::appshell::scripted() {
-            shell.refresh_jump_list();
-        }
+        // Before the return for a start without a file: both belong to every window.
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| weak.update(cx, |shell, cx|
             shell.request_window_close(window, cx)).unwrap_or(true));
@@ -325,6 +276,53 @@ impl Shell {
             }
         })
         .detach();
+        let Some(file) = file else {
+            window.focus(&shell.focus, cx);
+            shell.start_disk_watch(window, cx);
+            if !crate::appshell::scripted() {
+                shell.refresh_jump_list();
+            }
+            return shell;
+        };
+        if file.is_dir() {
+            window.focus(&shell.focus, cx);
+            crate::trace::end(start, "library-shell", "first layout queued");
+        } else if crate::diffview::is_diff(&file) {
+            window.focus(&shell.focus, cx);
+            shell.open_paths(vec![file], window, cx);
+        } else {
+            let canon = file.canonicalize().unwrap_or_else(|_| file.clone());
+            let display_path = if shell.tree.is_some() { canon.clone() } else { file };
+            let lib_root = shell.library_root_for(&canon).map(Path::to_owned);
+            let open_text = match marklore_core::library::read_text_capped(&canon) {
+                Ok(text) => Ok(text),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+                Err(e) => Err(e.to_string()),
+            };
+            match open_text {
+                Ok(text) => {
+                    let editor = if lib_root.is_some() {
+                        shell.make_editor(canon.clone(), text, lib_root, cx)
+                    } else {
+                        let ed = cx.new(|cx| Editor::new(display_path.clone(), shell.style.clone(), backend, zoom, shell.settings.clone(), cx));
+                        shell.wire_editor(&ed, cx);
+                        ed
+                    };
+                    shell.insert_tab(display_path, editor, false, cx);
+                    shell.recent_add(&canon);
+                    shell.activate(0, window, cx);
+                }
+                Err(msg) => {
+                    crate::log(&format!("open refused: {}: {msg}", display_path.display()));
+                    shell.show_toast(msg, false, cx);
+                    window.focus(&shell.focus, cx);
+                }
+            }
+        }
+        shell.start_disk_watch(window, cx);
+        if !crate::appshell::scripted() {
+            shell.refresh_jump_list();
+        }
         shell
     }
 
