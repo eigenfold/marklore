@@ -22,6 +22,7 @@ use marklore_core::Document;
 use marklore_core::i18n::t;
 
 use crate::editor::Editor;
+use crate::editor::hitmap::PaintRev;
 use crate::sectionfold::{FoldState, Level};
 use crate::shell::Shell;
 use crate::source::SourceView;
@@ -340,12 +341,7 @@ impl ModeState {
         raw_count: usize,
         in_preview: bool,
     ) -> Option<u64> {
-        let rev = (!crate::editor::is_preview_paint_stale(
-            self.source_pending,
-            painted_doc_rev,
-            doc_rev,
-        ))
-        .then_some(painted_doc_rev);
+        let rev = (!PaintRev::at(painted_doc_rev).is_stale(self.source_pending, doc_rev)).then_some(painted_doc_rev);
         self.press_arrival_rev = rev;
         self.press_change = None;
         let (effective, next_dropped) =
@@ -2187,17 +2183,8 @@ mod tests {
         // Capture commits the display formula popover, advancing doc_rev to 6.
         let doc = Document::open("$$\nx^2+1\n$$\n\ntarget paragraph\n");
         let press_rev = modes.preview_press_rev(6);
-        assert!(!crate::editor::is_preview_paint_stale(
-            modes.source_pending,
-            5,
-            press_rev
-        ));
-        assert!(!crate::editor::is_preview_hit_stale(
-            modes.source_pending,
-            5,
-            press_rev,
-            5
-        ));
+        assert!(!PaintRev::at(5).is_stale(modes.source_pending, press_rev));
+        assert!(!PaintRev::at(5).hit_is_stale(modes.source_pending, press_rev, 5));
         let target = crate::editor::sanitize_caret(
             &doc,
             marklore_core::edit::Caret {
@@ -2210,24 +2197,14 @@ mod tests {
 
         // Once the press ends, paint rev 5 against doc_rev 6 is stale again.
         modes.end_preview_press();
-        assert!(crate::editor::is_preview_hit_stale(
-            modes.source_pending,
-            5,
-            modes.preview_press_rev(6),
-            5
-        ));
+        assert!(PaintRev::at(5).hit_is_stale(modes.source_pending, modes.preview_press_rev(6), 5));
 
         // A press arriving on already-stale paint stays dropped.
         assert_eq!(
             modes.begin_preview_press(4, 5, MouseButton::Left, 1, true),
             None
         );
-        assert!(crate::editor::is_preview_hit_stale(
-            modes.source_pending,
-            4,
-            modes.preview_press_rev(5),
-            4
-        ));
+        assert!(PaintRev::at(4).hit_is_stale(modes.source_pending, modes.preview_press_rev(5), 4));
         modes.source_pending = true;
         assert_eq!(
             modes.begin_preview_press(5, 5, MouseButton::Left, 1, true),
@@ -2291,7 +2268,7 @@ mod tests {
 
     #[test]
     fn own_commit_keeps_arrival_rev_for_caret_placement_only() {
-        use crate::editor::{caret_path_kept, is_preview_hit_stale};
+        use crate::editor::caret_path_kept;
         use marklore_core::edit::{Step, TextPath};
         let lists = "- [ ] first task\n\n1. [ ] second task\n";
         let edited = Document::open(&format!("$$\nx^2+1\n$$\n\n{lists}"));
@@ -2305,9 +2282,9 @@ mod tests {
         assert_eq!(modes.begin_preview_press(5, 5, MouseButton::Left, 1, true), Some(5));
         let arrival = modes.preview_press_rev(6);
         // Capture committed (doc_rev 6): controls that change the document check the live revision.
-        assert!(is_preview_hit_stale(false, 5, 6, 5));
+        assert!(PaintRev::at(5).hit_is_stale(false, 6, 5));
         // A caret hit may use the arrival revision only while the path holds the painted text.
-        assert!(!is_preview_hit_stale(false, 5, arrival, 5));
+        assert!(!PaintRev::at(5).hit_is_stale(false, arrival, 5));
         assert!(!caret_path_kept(&cleared, own_change(0..3).as_ref(), &item, "first task"));
         assert!(caret_path_kept(&edited, own_change(0..0).as_ref(), &item, "first task"));
         // No change recorded by the press: dropped.
@@ -2315,7 +2292,7 @@ mod tests {
         // A second click on the fresh paint toggles the task it shows.
         modes.end_preview_press();
         assert_eq!(modes.begin_preview_press(6, 6, MouseButton::Left, 1, true), Some(6));
-        assert!(!is_preview_hit_stale(false, 6, modes.preview_press_rev(6), 6));
+        assert!(!PaintRev::at(6).hit_is_stale(false, modes.preview_press_rev(6), 6));
         assert!(cleared.toggle_task(&TextPath::top(0), 0));
         assert_eq!(cleared.save(), "- [x] first task\n\n1. [ ] second task\n");
     }

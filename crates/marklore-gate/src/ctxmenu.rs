@@ -2543,10 +2543,11 @@ mod tests {
 
     #[test]
     fn stale_preview_paint_drops_context_menu_while_fresh_allows() {
-        assert!(crate::editor::is_preview_paint_stale(true, 4, 4));
-        assert!(crate::editor::is_preview_paint_stale(false, 3, 4));
-        assert!(crate::editor::is_preview_paint_stale(false, u64::MAX, 4));
-        assert!(!crate::editor::is_preview_paint_stale(false, 4, 4));
+        use crate::editor::hitmap::PaintRev;
+        assert!(PaintRev::at(4).is_stale(true, 4));
+        assert!(PaintRev::at(3).is_stale(false, 4));
+        assert!(PaintRev::at(u64::MAX).is_stale(false, 4));
+        assert!(!PaintRev::at(4).is_stale(false, 4));
     }
 
     #[test]

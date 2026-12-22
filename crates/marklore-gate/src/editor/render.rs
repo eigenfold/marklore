@@ -432,7 +432,7 @@ impl Editor {
     }
 
     fn needs_post_paint_core(&self, window: &Window) -> bool {
-        if self.painted_doc_rev != self.doc_rev
+        if !self.paint_shows_doc()
             || !self.drag.fresh_blocks.borrow().is_empty()
             || self.img_edit.hits.has_pending()
             || self.has_pending_pin()
@@ -1182,7 +1182,7 @@ impl Render for Editor {
                         }
                         if post.read(cx).needs_post_paint_core(window) {
                             post.update(cx, |e, ecx| {
-                                e.painted_doc_rev = e.doc_rev;
+                                e.finish_paint();
                                 let list_w = f32::from(e.list.viewport_bounds().size.width);
                                 let width_remeasured = !e.modes.window_live_resize.get()
                                     && list_w > 1.0

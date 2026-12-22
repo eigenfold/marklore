@@ -31,22 +31,17 @@ fn focus_ring(this_ed: &Editor, kind: focus::Kind) -> Option<gpui::Div> {
         .then(|| focus::ring(radius::SM, kind))
 }
 
-fn record_focused_row_bounds<E: ParentElement>(
-    el: E,
-    focused: bool,
-    ix_id: &str,
-    store: &Rc<RefCell<Option<(String, Bounds<Pixels>)>>>,
-) -> E {
+fn record_focused_row_bounds<E: ParentElement>(el: E, focused: bool, ix_id: &str, ix: &IndexViewState) -> E {
     if !focused {
         return el;
     }
-    let store = store.clone();
+    let (store, rev) = (ix.focused_row_bounds.clone(), ix.doc_rev);
     let id = ix_id.to_string();
     el.child(
         canvas(
             |_, _, _| (),
             move |bounds, _, _, _| {
-                *store.borrow_mut() = Some((id.clone(), bounds));
+                store.record(rev, |row| *row = Some((id.clone(), bounds)));
             },
         )
         .absolute()
@@ -523,7 +518,7 @@ pub(super) fn render_run_header(
                 wrap,
                 btn_focused,
                 &header_id,
-                &ix.focused_row_bounds,
+                ix,
             ));
         }
     }
@@ -1471,16 +1466,10 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, _, _| {
-                        bounds_map.borrow_mut().insert(
-                            key.clone(),
-                            PaintedRowBound {
-                                entry_index: ei,
-                                line: ln,
-                                href: bound_href.clone(),
-                                doc_rev: bound_rev,
-                                bounds,
-                            },
-                        );
+                        let href = bound_href.clone();
+                        bounds_map.record(bound_rev, |rows| {
+                            rows.insert(key.clone(), PaintedRowBound { entry_index: ei, line: ln, href, bounds });
+                        });
                     },
                 )
                 .absolute()
@@ -1488,7 +1477,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             );
         }
     }
-    row_div = render::record_focused_row_bounds(row_div, focused, &row.ix_id, &ix.focused_row_bounds);
+    row_div = render::record_focused_row_bounds(row_div, focused, &row.ix_id, ix);
 
     #[cfg(feature = "shot")]
     {
@@ -1732,7 +1721,7 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
         )
         .child(div().flex_1().h(px(ix_css::GUIDE_W)).bg(p.line));
 
-    btn = render::record_focused_row_bounds(btn, focused, "unlisted:header", &ix.focused_row_bounds);
+    btn = render::record_focused_row_bounds(btn, focused, "unlisted:header", ix);
 
     #[cfg(feature = "shot")]
     {
@@ -1957,7 +1946,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
         .child(title_el)
         .children(edit_actions);
 
-    row = render::record_focused_row_bounds(row, row_focused, &uid, &ix.focused_row_bounds);
+    row = render::record_focused_row_bounds(row, row_focused, &uid, ix);
 
     #[cfg(feature = "shot")]
     {

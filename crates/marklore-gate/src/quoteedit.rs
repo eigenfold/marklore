@@ -1173,7 +1173,7 @@ impl Editor {
     /// The code block whose painted padded body covers `pos` at the current
     /// document revision, if any (for context-menu hits outside the text).
     pub(crate) fn code_body_at(&self, pos: gpui::Point<Pixels>) -> Option<TextPath> {
-        if self.painted_doc_rev != self.doc_rev() {
+        if !self.paint_shows_doc() {
             return None;
         }
         self.drag_state()
@@ -1757,7 +1757,7 @@ impl Editor {
             .item_span(target.path.block)
             .map(|(y, h)| (f32::from(y), f32::from(h)))?;
         let target_y = f32::from(view.top() + self.block_jump_inset());
-        let painted_y = if self.painted_doc_rev == self.doc_rev() {
+        let painted_y = if self.paint_shows_doc() {
             self.painted
                 .get(&target.path)
                 .map(|(b, _)| f32::from(b.origin.y))
@@ -2736,7 +2736,7 @@ impl Editor {
             }
             d.hit_epoch = Some(epoch);
             self.clear_all_hit_geometry();
-            self.painted_doc_rev = u64::MAX;
+            self.forget_paint();
         }
     }
 
@@ -2947,7 +2947,7 @@ impl Editor {
             }
         }
         if after_paint {
-            self.painted_doc_rev = self.doc_rev();
+            self.finish_paint();
         }
     }
 
@@ -2973,7 +2973,7 @@ impl Editor {
     pub(crate) fn reset_pointer_and_hit_state(&mut self) {
         self.stop_drag();
         *self.sel_edge_mut() = SelEdge::default();
-        self.painted_doc_rev = u64::MAX;
+        self.forget_paint();
         let d = self.drag_state_mut();
         d.pending_pin = None;
         d.hit_epoch = None;
