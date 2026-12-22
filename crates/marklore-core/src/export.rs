@@ -1228,7 +1228,7 @@ impl Drop for CjkMapGuard {
     }
 }
 
-pub(crate) fn with_prepared_cjk<R>(cjk_map: Vec<(char, char)>, f: impl FnOnce() -> R) -> R {
+fn with_prepared_cjk<R>(cjk_map: Vec<(char, char)>, f: impl FnOnce() -> R) -> R {
     let prev = EXPORT_CJK_MAP.with(|c| c.replace(cjk_map));
     let _guard = CjkMapGuard(prev);
     f()
@@ -1471,7 +1471,7 @@ fn validate_inline_markdown(src: &str, markdown_label: bool, ref_defs: &crate::r
         && is_summary_label(&wrapped, &events[1..events.len() - 1], markdown_label)
 }
 
-pub(super) fn render_inline_markdown(
+fn render_inline_markdown(
     src: &str,
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
@@ -1572,7 +1572,7 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
     let mut top_out = String::new();
     let mut stack: Vec<SectionFrame> = Vec::new();
     let mut pending_anchors: Vec<String> = Vec::new();
-    let mut html_state = html_block_state(&buf, &events, true);
+    let mut html_state = html_block_state(&buf, &events, true, &ctx.footnotes.ref_defs);
     // Section folds are named by position among the editor's section headings.
     let section_spans = std::mem::take(&mut ctx.section_spans);
 
@@ -1764,6 +1764,7 @@ fn html_block_state(
     buf: &ParseBuf<'_>,
     events: &[(Event<'_>, std::ops::Range<usize>)],
     split_columns: bool,
+    ref_defs: &crate::refdefs::RefDefs,
 ) -> HtmlBlockState {
     let opens_fold = |html: &str| html.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"<details"));
     if !events.iter().any(|(event, _)| matches!(event, Event::Html(html) if opens_fold(html))) {
@@ -1782,7 +1783,7 @@ fn html_block_state(
             let (raw, end) = joined_html_block(events, i, buf.marker);
             if crate::columns::parse(raw.trim()).is_none() {
                 let block = events[i].1.start;
-                state.track(&raw, block, buf.markdown_labels.contains(&block));
+                state.track(&raw, block, buf.markdown_labels.contains(&block), ref_defs);
             }
             i = end;
         }
@@ -1796,7 +1797,7 @@ fn render_block_sequence(
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
     let mut out = String::new();
-    let mut html_state = html_block_state(buf, events, true);
+    let mut html_state = html_block_state(buf, events, true, &ctx.footnotes.ref_defs);
     let mut i = 0;
     while i < events.len() {
         if let Some((cols_html, next_i)) = try_columns_block(buf, events, i, ctx)? {
@@ -2180,7 +2181,7 @@ fn render_list(
                 render_split_inlines(buf, &inner[k..], false, ctx)?
             } else {
                 let mut item_buf = String::new();
-                let mut html_state = html_block_state(buf, &inner[k..], false);
+                let mut html_state = html_block_state(buf, &inner[k..], false, &ctx.footnotes.ref_defs);
                 let mut m = k;
                 let mut loose_run = Vec::new();
                 while m < inner.len() {
@@ -3709,16 +3710,32 @@ mod tests {
             "<details>\n<summary>Label</summary>\n\nAfter",
             "- <details>\n  <summary>Label</summary>\n\n  After\n",
             "Before <details><summary>Label</summary>After",
+            // An image's alternative text is not written, so this closes nothing.
+            "Before <details><summary>Label</summary>Body ![</details>](https://example.com/a.png)\n\nAfter",
+            "> <details>\n> <summary>Label</summary>\n>\n> Body\n\nAfter",
+            "| A | B |\n|---|---|\n| <details><summary>Label</summary>Body | After |\n",
         ] {
             let art = assert_folds(md, (0, 1), &["<details open=\"\">", "Label", "After"]);
             assert!(!art.contains("<!--") && !art.contains("&lt;!--"), "{art}");
         }
+        let note = "Note[^1].\n\n[^1]:\n    <details>\n    <summary>Label</summary>\n\n    Body\n";
+        assert_folds(note, (0, 1), &["<details open=\"\">", "Label", "<p>Body"]);
         // A fold that is closed keeps its own state, also next to such a fold.
         assert_folds(
             "<details>\n<summary>One</summary>\n<p>Body</p>\n</details>\n\n<details>\n<summary>Two</summary>\n\nAfter",
             (1, 1),
             &["<details data-export-fold=\"\">", "One", "</details>", "<details open=\"\">", "Two", "<p>After</p>"],
         );
+    }
+
+    #[test]
+    fn a_wrapper_closed_inside_a_plain_label_closes_its_folds() {
+        // The second label holds a lone backtick, so it is written as HTML and
+        // its `</div>` ends both folds and the element around them.
+        let md = "<div>\n\n<details>\n<summary>One</summary>\n\nBody\n\n<details>\n<summary>Two `</div>` `</summary>\n\nMore\n\n</details>\n\nAfter\n";
+        let art = article_of(md);
+        assert!(!art.contains("open=\"\""), "{art}");
+        assert!(art.contains("</details></details></div>") && art.contains("<p>After</p>"), "{art}");
     }
 
     #[test]
@@ -4097,21 +4114,22 @@ mod tests {
     fn plain_and_custom_folds_follow_the_pdf_fold_option() {
         let md = concat!(
             "<details>\n<summary>Run `cargo test`</summary>\n<p>Body</p>\n</details>\n\n",
-            "<details>\n<summary>Show a `</summary>\n<p>Body</p>\n</details>\n",
+            "<details>\n<summary>Show a `</summary>\n<p>Body</p>\n</details>\n\n",
+            "Before <details><summary>Label</summary>Body</details> After\n",
         );
         let render = |o: &ExportOptions| {
             export_html_document(md, o, &mut PlainFormulaRenderer, &NoopHighlighter).unwrap().html
         };
         let article = |h: &str| h[h.find("<article>").unwrap()..h.find("</article>").unwrap()].to_string();
         let html = render(&test_opts());
-        assert_eq!(folds_of(&article(&html)), (1, 1));
+        assert_eq!(folds_of(&article(&html)), (1, 2));
         let expanded = render(&ExportOptions { pdf: true, ..test_opts() });
         let kept = render(&ExportOptions { pdf: true, pdf_expand_folds: false, ..test_opts() });
         assert!(expanded.contains("export-folds-expanded\">"), "{expanded}");
         assert!(!kept.contains("export-folds-expanded\"") && !html.contains("export-folds-expanded\""));
         assert_eq!(article(&kept), article(&html));
         assert_eq!(article(&html).matches(" open=\"\"").count(), 0);
-        assert_eq!(article(&expanded).matches(" open=\"\"").count(), 2);
+        assert_eq!(article(&expanded).matches(" open=\"\"").count(), 3);
     }
 
     #[test]

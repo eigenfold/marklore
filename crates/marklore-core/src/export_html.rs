@@ -25,7 +25,7 @@ pub(crate) use html_tokens::split_tags_and_text;
 #[cfg(test)]
 pub(super) use html_tokens::take_comment_bytes;
 
-pub(super) const ALLOWED_HTML_TAGS: &[&str] = &[
+const ALLOWED_HTML_TAGS: &[&str] = &[
     "span", "mark", "u", "ins", "sub", "sup", "small", "kbd", "b", "i", "strong", "em", "s",
     "del", "font", "code", "br", "wbr", "a", "details", "summary", "div", "p", "table", "thead",
     "tbody", "tfoot", "tr", "th", "td", "caption", "colgroup", "col", "ul", "ol", "li", "dl",
@@ -35,7 +35,7 @@ pub(super) const ALLOWED_HTML_TAGS: &[&str] = &[
     "rt", "rp", "rb", "rtc", "big", "tt", "strike", "label",
 ];
 
-pub(super) const FORBIDDEN_TAGS: &[&str] = &[
+const FORBIDDEN_TAGS: &[&str] = &[
     "script", "style", "iframe", "form", "button", "textarea", "select", "video", "audio",
     "object", "embed", "noscript", "head", "meta", "link", "base", "title",
 ];
@@ -59,7 +59,7 @@ pub(super) fn tag_name_and_rest(trimmed: &str) -> Option<(bool, String, &str, bo
     Some((closing, tag, rest, self_close))
 }
 
-pub(super) fn sanitize_checkbox_input(rest: &str) -> Option<String> {
+fn sanitize_checkbox_input(rest: &str) -> Option<String> {
     let mut is_checkbox = false;
     let mut is_checked = false;
     let bytes = rest.as_bytes();
@@ -528,7 +528,7 @@ pub(crate) fn strip_pdf_local_links(html: &str) -> String {
     out
 }
 
-pub(super) fn decorate_inline_style(tag: &str, style: &str) -> String {
+fn decorate_inline_style(tag: &str, style: &str) -> String {
     let mut parts_out = Vec::new();
     let mut mark_matched = false;
     for part in style.split(';') {
@@ -579,7 +579,7 @@ pub(super) fn decorate_inline_style(tag: &str, style: &str) -> String {
     parts_out.join("; ")
 }
 
-pub(super) fn has_attr_ci(attrs: &str, target: &str) -> bool {
+fn has_attr_ci(attrs: &str, target: &str) -> bool {
     let bytes = attrs.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1194,10 +1194,16 @@ pub(super) fn markdown_summary_folds(
 }
 
 /// Inline `<details>` tags, by event index, that a later tag among `events`
-/// closes. Any other one stays open, as it could hide the text after it.
+/// closes. Any other one stays open, as it could hide the text after it. Tags
+/// in an image's alternative text are not written, so they close nothing.
 pub(super) fn closed_inline_folds(events: &[(Event<'_>, Range<usize>)]) -> Vec<usize> {
     let (mut open, mut closed) = (Vec::new(), Vec::new());
-    for (i, (event, _)) in events.iter().enumerate() {
+    let mut i = 0;
+    while let Some((event, _)) = events.get(i) {
+        if matches!(event, Event::Start(Tag::Image { .. })) {
+            i = super::skip_event(events, i);
+            continue;
+        }
         if let Event::InlineHtml(html) = event
             && let Some((closing, tag, _, self_close)) = tag_name_and_rest(html.trim())
             && tag == "details"
@@ -1208,6 +1214,7 @@ pub(super) fn closed_inline_folds(events: &[(Event<'_>, Range<usize>)]) -> Vec<u
                 open.push(i);
             }
         }
+        i += 1;
     }
     closed.sort_unstable();
     closed
@@ -1401,9 +1408,14 @@ impl HtmlBlockState {
     }
 
     /// Follows the tags of a block as `render_html_block` does.
-    pub(super) fn track(&mut self, raw: &str, block: usize, markdown_label: bool) {
+    pub(super) fn track(
+        &mut self, raw: &str, block: usize, markdown_label: bool, ref_defs: &crate::refdefs::RefDefs,
+    ) {
+        let raw = raw.trim();
+        let markdown_label = markdown_label
+            && custom_summary(raw, &HtmlTokens::new(raw).collect(), 0, true, ref_defs).is_some();
         let mut closed = String::new();
-        for token in HtmlTokens::whole_block(raw.trim()).collect() {
+        for token in HtmlTokens::whole_block(raw).collect() {
             let Some(tag) = token.tag else { continue };
             let name = tag.name.to_ascii_lowercase();
             if tag.self_close || !is_fold_or_wrapper(&name) {
@@ -1504,7 +1516,7 @@ pub(crate) fn parse_aligned_img_block(s: &str) -> Option<(&'static str, &str)> {
     Some((align, inner))
 }
 
-pub(super) fn parse_img_list(s: &str) -> Vec<(ImageSpec, Option<String>)> {
+fn parse_img_list(s: &str) -> Vec<(ImageSpec, Option<String>)> {
     let mut out = Vec::new();
     let mut rest = s.trim();
     while !rest.is_empty() {
