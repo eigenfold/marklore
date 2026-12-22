@@ -37,20 +37,17 @@ use export_images::{collect_image_alt, render_image_group_html, try_render_image
 mod export_table;
 use export_table::table_head_rules;
 pub(crate) use export_table::table_first_column_is_row_header;
-#[path = "export_html_legacy.rs"]
-mod export_html_legacy;
 use export_html::{
-    ColumnEvents, HtmlBlockState, accepts_html_block, append_fold_css,
-    ends_with_joinable_details_opener, has_legacy_html_prefix, is_pdf_kept_href,
+    ColumnEvents, HtmlBlockState, append_fold_css, closed_inline_folds, container_folds,
+    ends_with_joinable_details_opener, has_fold_or_raw_text_html, is_pdf_kept_href,
     is_raw_anchor_open_or_close, is_safe_href, is_summary_label, linkify_bare_urls,
-    markdown_label_at, markdown_summary_folds, parse_export_img_tag, render_html_block,
-    restore_raw_html_math, sanitize_inline_html_ctx, starts_with_summary_opener,
+    markdown_summary_folds, parse_export_img_tag, render_html_block, restore_raw_html_math,
+    sanitize_html_tag, starts_with_summary_opener,
 };
-pub use export_html_legacy::{HtmlPart, scan_html_parts};
-pub(crate) use export_html_legacy::split_tags_and_text;
+pub use export_html::{HtmlPart, scan_html_parts};
 pub(crate) use export_html::{
     FmTitleMode, is_anchor_only_inline, render_properties_card,
-    render_properties_card_with_title_mode, strip_pdf_local_links,
+    render_properties_card_with_title_mode, split_tags_and_text, strip_pdf_local_links,
 };
 #[cfg(test)]
 use export_html::parse_aligned_img_block;
@@ -681,6 +678,7 @@ pub(crate) struct FootnoteDef {
     marker: Option<char>,
     math_tokens: Arc<HashMap<usize, crate::mathdelim::MathToken>>,
     cjk_map: Vec<(char, char)>,
+    markdown_labels: Arc<HashSet<usize>>,
 }
 
 pub(crate) struct ExportFootnote {
@@ -696,6 +694,7 @@ pub(crate) struct FootnoteState {
     pub(crate) by_label: HashMap<String, usize>,
     pub(crate) ref_defs: Arc<crate::refdefs::RefDefs>,
     inline_depth: usize,
+    column_depth: usize,
 }
 
 impl FootnoteState {
@@ -755,6 +754,9 @@ pub(crate) struct ExportContext<'a> {
     pub(crate) continue_on_image_error: bool,
     pub(crate) note_label: Option<String>,
     pub(crate) raw_link_kept: Vec<bool>,
+    /// Closing tags left out of the inline text being rendered, as nothing in
+    /// it opened them (`HtmlBlockState::keeps_inline`).
+    pub(crate) left_out_closers: Vec<String>,
     /// Byte spans, in the body as `render_markdown_body` reads it (CRLF as
     /// LF), of the note's section headings when some are folded
     /// (`body_section_spans`).
@@ -1229,7 +1231,7 @@ impl Drop for CjkMapGuard {
     }
 }
 
-pub(crate) fn with_prepared_cjk<R>(cjk_map: Vec<(char, char)>, f: impl FnOnce() -> R) -> R {
+fn with_prepared_cjk<R>(cjk_map: Vec<(char, char)>, f: impl FnOnce() -> R) -> R {
     let prev = EXPORT_CJK_MAP.with(|c| c.replace(cjk_map));
     let _guard = CjkMapGuard(prev);
     f()
@@ -1253,7 +1255,10 @@ fn render_columns(
         } else {
             out.push_str("<div class=\"column\">\n");
         }
-        out.push_str(&render_nested_markdown(&col.body, ctx)?);
+        ctx.footnotes.column_depth += 1;
+        let body = render_nested_markdown(&col.body, ctx);
+        ctx.footnotes.column_depth -= 1;
+        out.push_str(&body?);
         out.push_str("</div>\n");
     }
     out.push_str("</div>\n");
@@ -1261,13 +1266,14 @@ fn render_columns(
 }
 
 struct ParseBuf<'a> {
-    legacy_html: bool,
     in_table_cell: bool,
     parse_src: &'a str,
     orig_src: &'a str,
     marker: Option<char>,
     math_tokens: Option<&'a HashMap<usize, crate::mathdelim::MathToken>>,
     columns: &'a ColumnEvents<'a>,
+    /// `markdown_labels` of the source.
+    markdown_labels: &'a HashSet<usize>,
 }
 
 pub(crate) struct PreparedExport {
@@ -1276,7 +1282,6 @@ pub(crate) struct PreparedExport {
     pub(crate) marker: Option<char>,
     pub(crate) cjk_map: Vec<(char, char)>,
     pub(crate) math_tokens: Arc<HashMap<usize, crate::mathdelim::MathToken>>,
-    crosses_raw_html_boundary: bool,
 }
 
 impl PreparedExport {
@@ -1298,9 +1303,9 @@ fn prepare_export_source(src: &str) -> PreparedExport {
     let cjk_masked = crate::read::mask_cjk_non_electron_punct(base_src);
     let orig = cjk_masked.as_ref().map_or(base_src, |(m, _)| m.as_str());
     let math_masked = crate::mathdelim::mask_for_export(orig);
-    let (parse_s, tokens, crosses_raw_html_boundary) = match math_masked {
+    let (parse_s, tokens) = match math_masked {
         Some(m) => restore_raw_html_math(orig, m),
-        None => (orig.to_string(), HashMap::new(), false),
+        None => (orig.to_string(), HashMap::new()),
     };
     PreparedExport {
         orig_src: Arc::new(orig.to_string()),
@@ -1308,7 +1313,6 @@ fn prepare_export_source(src: &str) -> PreparedExport {
         marker: masked.as_ref().map(|(_, c)| *c),
         cjk_map: cjk_masked.map(|(_, m)| m).unwrap_or_default(),
         math_tokens: Arc::new(tokens),
-        crosses_raw_html_boundary,
     }
 }
 
@@ -1348,10 +1352,29 @@ fn try_columns_block(
     Ok(Some((render_columns(&cols, ctx)?, next_i)))
 }
 
+/// The source offsets of the HTML blocks that open a fold whose summary the
+/// reader reads as Markdown. The CJK map of `prep` must be in place.
+fn markdown_labels(
+    prep: &PreparedExport,
+    events: &[(Event<'_>, std::ops::Range<usize>)],
+    columns: &ColumnEvents<'_>,
+    footnotes: &FootnoteState,
+) -> Arc<HashSet<usize>> {
+    let folds = match footnotes.column_depth {
+        _ if footnotes.inline_depth != 0 => Vec::new(),
+        0 => markdown_summary_folds(&prep.orig_src, events, prep.marker, &columns.containers),
+        // The reader stops building columns at columns::MAX_COL_DEPTH.
+        1..=16 => container_folds(&prep.orig_src, events, prep.marker, false).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    Arc::new(folds.into_iter().map(|i| events[i].1.start).collect())
+}
+
 fn collect_footnote_defs(
     prep: &PreparedExport,
     events: &[(Event<'_>, std::ops::Range<usize>)],
     columns: &ColumnEvents<'_>,
+    labels: &Arc<HashSet<usize>>,
     ctx: &mut ExportContext<'_>,
 ) {
     let mut i = 0;
@@ -1374,6 +1397,7 @@ fn collect_footnote_defs(
                             marker: prep.marker,
                             math_tokens: Arc::clone(&prep.math_tokens),
                             cjk_map: prep.cjk_map.clone(),
+                            markdown_labels: Arc::clone(labels),
                         },
                     );
                 }
@@ -1392,7 +1416,14 @@ fn collect_footnote_defs(
                                 .into_offset_iter()
                                 .collect();
                         let ccolumns = ColumnEvents::new(&cprep.parse_src);
-                        collect_footnote_defs(&cprep, &cevents, &ccolumns, ctx);
+                        ctx.footnotes.column_depth += 1;
+                        let clabels = if cevents.iter().any(|(e, _)| matches!(e, Event::Start(Tag::FootnoteDefinition(_)))) {
+                            markdown_labels(&cprep, &cevents, &ccolumns, &ctx.footnotes)
+                        } else {
+                            Arc::default()
+                        };
+                        collect_footnote_defs(&cprep, &cevents, &ccolumns, &clabels, ctx);
+                        ctx.footnotes.column_depth -= 1;
                     }
                     i = next_i;
                 } else {
@@ -1422,12 +1453,13 @@ fn parse_nested_events<'a>(
     }
 }
 
-fn validate_inline_markdown(src: &str, markdown_label: bool, ref_defs: &crate::refdefs::RefDefs, inline_depth: usize) -> bool {
+/// Whether a summary label can be rendered as Markdown (`is_summary_label`).
+fn validate_inline_markdown(src: &str, markdown_label: bool, ref_defs: &crate::refdefs::RefDefs) -> bool {
     let src = src.trim();
     if src.is_empty() {
         return true;
     }
-    if !src.contains('`') && has_legacy_html_prefix(src) {
+    if !src.contains('`') && has_fold_or_raw_text_html(src) {
         return false;
     }
     if src.contains("^[") && !src.contains(']') {
@@ -1440,15 +1472,9 @@ fn validate_inline_markdown(src: &str, markdown_label: bool, ref_defs: &crate::r
         && events.len() >= 2
         && skip_event(&events, 0) == events.len()
         && is_summary_label(&wrapped, &events[1..events.len() - 1], markdown_label)
-        && with_prepared_cjk(prep.cjk_map.clone(), || {
-            events.iter().all(|(event, range)| {
-                !matches!(event, Event::DisplayMath(_))
-                    || supports_inline_footnote(&prep, range.start, ref_defs, inline_depth)
-            })
-        })
 }
 
-pub(super) fn render_inline_markdown(
+fn render_inline_markdown(
     src: &str,
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
@@ -1463,13 +1489,13 @@ pub(super) fn render_inline_markdown(
     let events = parse_nested_events(&prep.parse_src, &ctx.footnotes.ref_defs);
     let columns = ColumnEvents::new(&prep.parse_src);
     let buf = ParseBuf {
-        legacy_html: false,
         in_table_cell: false,
         parse_src: &prep.parse_src,
         orig_src: &prep.orig_src,
         marker: prep.marker,
         math_tokens: Some(&prep.math_tokens),
         columns: &columns,
+        markdown_labels: &HashSet::new(),
     };
     let rendered = render_inlines(&buf, &events[1..events.len() - 1], ctx)?;
     Ok(rendered.strip_prefix("x ").unwrap_or(&rendered).to_string())
@@ -1484,172 +1510,48 @@ fn render_nested_markdown(src: &str, ctx: &mut ExportContext<'_>) -> Result<Stri
     let _cjk_guard = CjkMapGuard(prev_cjk);
     let events = parse_nested_events(&prep.parse_src, &ctx.footnotes.ref_defs);
     let columns = ColumnEvents::new(&prep.parse_src);
+    let labels = markdown_labels(&prep, &events, &columns, &ctx.footnotes);
     let buf = ParseBuf {
-        legacy_html: false,
         in_table_cell: false,
         parse_src: &prep.parse_src,
         orig_src: &prep.orig_src,
         marker: prep.marker,
         math_tokens: Some(&prep.math_tokens),
         columns: &columns,
+        markdown_labels: &labels,
     };
     render_block_sequence(&buf, &events, ctx)
 }
 
 const MAX_INLINE_FOOTNOTE_DEPTH: usize = 16;
 
-fn supports_nested_custom_folds(src: &str, ref_defs: &crate::refdefs::RefDefs, inline_depth: usize) -> bool {
-    if !src.contains('<') {
-        return true;
-    }
-    let prep = prepare_export_source(src);
-    let events = parse_nested_events(&prep.parse_src, ref_defs);
-    let columns = ColumnEvents::new(&prep.parse_src);
-    supports_custom_folds(&prep, &events, ref_defs, inline_depth, &[], &columns)
-}
-
-fn supports_inline_footnote(
-    prep: &PreparedExport,
-    start: usize,
-    ref_defs: &crate::refdefs::RefDefs,
-    inline_depth: usize,
-) -> bool {
-    if inline_depth < MAX_INLINE_FOOTNOTE_DEPTH
-        && let Some(token) = prep.math_tokens.get(&start)
-        && token.kind == crate::mathdelim::MathTokenKind::InlineFootnote
-    {
-        let body = unmask(&prep.orig_src[start + 2..token.end - 1], prep.marker);
-        supports_nested_custom_folds(&body, ref_defs, inline_depth + 1)
-    } else {
-        true
-    }
-}
-
-fn supports_custom_folds(
-    prep: &PreparedExport,
-    events: &[(Event<'_>, std::ops::Range<usize>)],
-    ref_defs: &crate::refdefs::RefDefs,
-    inline_depth: usize,
-    markdown_folds: &[(usize, std::ops::Range<usize>)], // Document-level folds only: nested bodies pass none.
-    columns: &ColumnEvents<'_>,
-) -> bool {
-    if prep.crosses_raw_html_boundary {
-        return false;
-    }
-    let prev_cjk = EXPORT_CJK_MAP.with(|map| map.replace(prep.cjk_map.clone()));
-    let _cjk_guard = CjkMapGuard(prev_cjk);
-    let supports_columns = |cols: &[crate::columns::Column]| {
-        cols.iter().all(|col| supports_nested_custom_folds(&col.body, ref_defs, inline_depth))
-    };
-
-    // Details may cross adjacent blocks inside a Markdown container.
-    // List items render their own HTML blocks, without the split columns rule.
-    let mut scopes = vec![(0, true, None)];
-    let mut i = 0;
-    while i < events.len() {
-        match &events[i].0 {
-            Event::Start(Tag::Item) => scopes.push((0, false, Some(i))),
-            Event::Start(Tag::BlockQuote(_) | Tag::FootnoteDefinition(_)) => scopes.push((0, true, Some(i))),
-            Event::End(TagEnd::BlockQuote(_) | TagEnd::Item | TagEnd::FootnoteDefinition) => {
-                if !matches!(scopes.pop(), Some((0, _, _))) {
-                    return false;
-                }
-            }
-            Event::Start(Tag::HtmlBlock) => {
-                let (details_depth, split_columns, scope_start) = scopes.last_mut().unwrap();
-                if *split_columns
-                    && prep.parse_src[events[i].1.start..].trim_start().starts_with("<div class=\"columns\">")
-                {
-                    let scope_end = scope_start.map_or(events.len(), |start| skip_event(events, start) - 1);
-                    if let Some((cols, next)) =
-                        try_columns_parse(&prep.parse_src, events, scope_end, i, prep.marker, columns)
-                    {
-                        if !supports_columns(&cols) {
-                            return false;
-                        }
-                        i = next;
-                        continue;
-                    }
-                }
-                let (raw, end) = joined_html_block(events, i, prep.marker);
-                if let Some(cols) = crate::columns::parse(raw.trim()) {
-                    if !supports_columns(&cols) {
-                        return false;
-                    }
-                } else if !accepts_html_block(&raw, details_depth, markdown_label_at(&markdown_folds, i), |label, markdown| {
-                    validate_inline_markdown(label, markdown, ref_defs, inline_depth)
-                }) {
-                    return false;
-                }
-                i = end;
-                continue;
-            }
-            Event::Html(raw) | Event::InlineHtml(raw) => {
-                if has_legacy_html_prefix(raw) {
-                    return false;
-                }
-            }
-            Event::DisplayMath(_) if !supports_inline_footnote(prep, events[i].1.start, ref_defs, inline_depth) => {
-                return false;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    scopes == [(0, true, None)]
-}
-
-fn custom_fold_events<'a>(
-    prep: &'a PreparedExport,
-    ref_defs: &crate::refdefs::RefDefs,
-    columns: &ColumnEvents<'_>,
-) -> Option<Vec<(Event<'a>, std::ops::Range<usize>)>> {
-    if prep.crosses_raw_html_boundary {
-        return None; // Legacy, as supports_custom_folds decides first; skip the fold scan.
-    }
-    let events = prep.events();
-    let markdown_folds = markdown_summary_folds(&events, prep.marker, &columns.containers);
-    supports_custom_folds(prep, &events, ref_defs, 0, &markdown_folds, columns).then_some(events)
-}
-
 pub(crate) fn with_export_events<R>(
     src: &str,
     f: impl FnOnce(&PreparedExport, &[(Event<'_>, std::ops::Range<usize>)]) -> R,
 ) -> R {
-    let custom = prepare_export_source(src);
-    let custom_columns = ColumnEvents::new(&custom.parse_src);
-    let legacy;
-    let (prep, events) = match custom_fold_events(&custom, &crate::refdefs::extract(src), &custom_columns) {
-        Some(events) => (&custom, events),
-        None => {
-            legacy = export_html_legacy::prepare_export_source(src);
-            (&legacy, legacy.events())
-        }
-    };
-    with_prepared_cjk(prep.cjk_map.clone(), || f(prep, &events))
+    let prep = prepare_export_source(src);
+    with_prepared_cjk(prep.cjk_map.clone(), || f(&prep, &prep.events()))
 }
 
 pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Result<String, ExportError> {
     let ref_defs = crate::refdefs::extract(src);
     let prep = prepare_export_source(src);
     let columns = ColumnEvents::new(&prep.parse_src);
-    // Legacy governs folds and raw HTML. Image captions, widths, and front-matter presentation apply to every document.
-    let Some(events) = custom_fold_events(&prep, &ref_defs, &columns) else {
-        return export_html_legacy::render_markdown_body(src, ctx);
-    };
+    let events = prep.events();
 
     ctx.footnotes.ref_defs = Arc::new(ref_defs);
     let prev_cjk = EXPORT_CJK_MAP.with(|c| c.replace(prep.cjk_map.clone()));
     let _cjk_guard = CjkMapGuard(prev_cjk);
-    collect_footnote_defs(&prep, &events, &columns, ctx);
+    let labels = markdown_labels(&prep, &events, &columns, &ctx.footnotes);
+    collect_footnote_defs(&prep, &events, &columns, &labels, ctx);
     let buf = ParseBuf {
-        legacy_html: false,
         in_table_cell: false,
         parse_src: &prep.parse_src,
         orig_src: &prep.orig_src,
         marker: prep.marker,
         math_tokens: Some(&prep.math_tokens),
         columns: &columns,
+        markdown_labels: &labels,
     };
 
     // Count top-level H1s for Electron's markTitle rule.
@@ -1673,7 +1575,7 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
     let mut top_out = String::new();
     let mut stack: Vec<SectionFrame> = Vec::new();
     let mut pending_anchors: Vec<String> = Vec::new();
-    let mut html_state = HtmlBlockState::default();
+    let mut html_state = html_block_state(&buf, &events, true, &ctx.footnotes.ref_defs);
     // Section folds are named by position among the editor's section headings.
     let section_spans = std::mem::take(&mut ctx.section_spans);
 
@@ -1683,8 +1585,10 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
             Event::Start(Tag::Heading { level, .. }) => {
                 let end = skip_event(&events, i);
                 let lvl = *level as u8;
-                let (inner_html, plain_text, toc_label) =
-                    render_inlines_for_heading(&buf, &events[i + 1..end - 1], ctx)?;
+                let outer = std::mem::take(&mut ctx.left_out_closers);
+                let rendered = render_inlines_for_heading(&buf, &events[i + 1..end - 1], ctx);
+                let closers = std::mem::replace(&mut ctx.left_out_closers, outer);
+                let (inner_html, plain_text, toc_label) = rendered?;
                 let slug = ctx.slugger.next(&plain_text);
                 let id = ctx.prefix_id(&slug);
                 let at = events[i].1.start;
@@ -1723,11 +1627,9 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                     for a in pending_anchors.drain(..) {
                         emit_block_html(&mut stack, &mut top_out, &a);
                     }
-                    emit_block_html(
-                        &mut stack,
-                        &mut top_out,
-                        &format!("<h{out_lvl} id=\"{}\">{inner_html}</h{out_lvl}>\n", escape_html(&id)),
-                    );
+                    let mut html = format!("<h{out_lvl} id=\"{}\">{inner_html}</h{out_lvl}>\n", escape_html(&id));
+                    close_after_text(closers, &mut html_state, &mut html);
+                    emit_block_html(&mut stack, &mut top_out, &html);
                 } else {
                     let interactive = ctx.interactive_folds();
                     // Nest sections by their Markdown level, not the clamped HTML tag level,
@@ -1796,18 +1698,19 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                 let orig = Arc::clone(&def.orig_src);
                 let parse = Arc::clone(&def.parse_src);
                 let tokens = Arc::clone(&def.math_tokens);
+                let labels = Arc::clone(&def.markdown_labels);
                 let def_cjk = def.cjk_map.clone();
                 let prev_def_cjk = EXPORT_CJK_MAP.with(|c| c.replace(def_cjk));
                 let _def_cjk_guard = CjkMapGuard(prev_def_cjk);
                 let def_columns = ColumnEvents::new(&parse);
                 let def_buf = ParseBuf {
-                    legacy_html: false,
                     in_table_cell: false,
                     parse_src: &parse,
                     orig_src: &orig,
                     marker: def.marker,
                     math_tokens: Some(&tokens),
                     columns: &def_columns,
+                    markdown_labels: &labels,
                 };
                 render_block_sequence(&def_buf, &def_events, ctx)?
             } else {
@@ -1857,13 +1760,51 @@ fn is_anchor_only_html(html: &str) -> bool {
     t.starts_with("<p class=\"anchor-only\">") && t.ends_with("</p>")
 }
 
+/// The state to render the HTML blocks of a sequence with, which knows the
+/// folds no `</details>` closes. List items render their own HTML blocks,
+/// without the split columns rule (`split_columns`).
+fn html_block_state(
+    buf: &ParseBuf<'_>,
+    events: &[(Event<'_>, std::ops::Range<usize>)],
+    split_columns: bool,
+    ref_defs: &crate::refdefs::RefDefs,
+) -> HtmlBlockState {
+    let opens_fold = |html: &str| html.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"<details"));
+    if !events.iter().any(|(event, _)| matches!(event, Event::Html(html) if opens_fold(html))) {
+        return HtmlBlockState::default();
+    }
+    let mut state = HtmlBlockState::default();
+    let mut i = 0;
+    while i < events.len() {
+        if !matches!(events[i].0, Event::Start(Tag::HtmlBlock)) {
+            let end = skip_event(events, i);
+            if matches!(events[i].0, Event::Start(Tag::Paragraph | Tag::Heading { .. })) {
+                state.track_text(&events[i + 1..end - 1], buf.marker);
+            }
+            i = end;
+        } else if split_columns
+            && let Some((_, next)) = try_columns_parse(buf.parse_src, events, events.len(), i, buf.marker, buf.columns)
+        {
+            i = next;
+        } else {
+            let (raw, end) = joined_html_block(events, i, buf.marker);
+            if crate::columns::parse(raw.trim()).is_none() {
+                let block = events[i].1.start;
+                state.track(&raw, block, buf.markdown_labels.contains(&block), ref_defs);
+            }
+            i = end;
+        }
+    }
+    state.into_start()
+}
+
 fn render_block_sequence(
     buf: &ParseBuf<'_>,
     events: &[(Event<'_>, std::ops::Range<usize>)],
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
     let mut out = String::new();
-    let mut html_state = HtmlBlockState::default();
+    let mut html_state = html_block_state(buf, events, true, &ctx.footnotes.ref_defs);
     let mut i = 0;
     while i < events.len() {
         if let Some((cols_html, next_i)) = try_columns_block(buf, events, i, ctx)? {
@@ -2021,10 +1962,27 @@ fn render_next_block(
 ) -> Result<(String, usize), ExportError> {
     if matches!(events[start].0, Event::Start(Tag::HtmlBlock)) {
         let (raw, end) = joined_html_block(events, start, buf.marker);
-        return Ok((render_html_block(&raw, html_state, ctx)?, end));
+        let block = events[start].1.start;
+        return Ok((render_html_block(&raw, block, buf.markdown_labels.contains(&block), html_state, ctx)?, end));
     }
     let end = skip_event(events, start);
-    Ok((render_single_block(buf, &events[start..end], html_state, ctx)?, end))
+    let outer = std::mem::take(&mut ctx.left_out_closers);
+    let html = render_single_block(buf, &events[start..end], html_state, ctx);
+    let closers = std::mem::replace(&mut ctx.left_out_closers, outer);
+    let mut html = html?;
+    if matches!(events[start].0, Event::Start(Tag::Paragraph | Tag::Heading { .. })) {
+        close_after_text(closers, html_state, &mut html);
+    }
+    Ok((html, end))
+}
+
+/// Closes what the text of a paragraph or heading ended of the blocks before it.
+fn close_after_text(closers: Vec<String>, html_state: &mut HtmlBlockState, html: &mut String) {
+    for name in closers {
+        if html_state.close(&name, html) {
+            html.push_str(&format!("</{name}>\n"));
+        }
+    }
 }
 
 fn render_single_block(
@@ -2138,7 +2096,7 @@ fn render_single_block(
         Event::Rule => Ok("<hr>\n".to_string()),
         Event::Html(h) => {
             let raw = unmask(h, marker);
-            render_html_block(&raw, html_state, ctx)
+            render_html_block(&raw, events[0].1.start, false, html_state, ctx)
         }
         Event::DisplayMath(tex) => {
             let raw_tex = unmask(tex, marker);
@@ -2246,7 +2204,7 @@ fn render_list(
                 render_split_inlines(buf, &inner[k..], false, ctx)?
             } else {
                 let mut item_buf = String::new();
-                let mut html_state = HtmlBlockState::default();
+                let mut html_state = html_block_state(buf, &inner[k..], false, &ctx.footnotes.ref_defs);
                 let mut m = k;
                 let mut loose_run = Vec::new();
                 while m < inner.len() {
@@ -2537,15 +2495,14 @@ fn render_inlines(
     events: &[(Event<'_>, std::ops::Range<usize>)],
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
-    if buf.legacy_html {
-        return export_html_legacy::render_inlines(buf, events, ctx);
-    }
+    let closed_folds = closed_inline_folds(events);
     let marker = buf.marker;
     let mut out = String::new();
     let mut i = 0;
     let mut link_emitted: Vec<bool> = Vec::new();
     let mut link_depth = 0usize;
     let mut raw_a_depth = 0usize;
+    let mut html_state = HtmlBlockState::default();
 
     while i < events.len() {
         match &events[i].0 {
@@ -2692,14 +2649,14 @@ fn render_inlines(
                     out.push_str(&escape_html(&raw));
                 } else if let Some((spec, height)) = parse_export_img_tag(&raw) {
                     out.push_str(&ctx.resolve_and_render_img_with_height(&spec, height.as_deref())?);
-                } else {
+                } else if html_state.keeps_inline(&raw, (0, i), &mut out, &mut ctx.left_out_closers) {
                     let (opens, closes) = is_raw_anchor_open_or_close(&raw);
                     if opens {
                         raw_a_depth += 1;
                     } else if closes {
                         raw_a_depth = raw_a_depth.saturating_sub(1);
                     }
-                    out.push_str(&sanitize_inline_html_ctx(&raw, ctx));
+                    out.push_str(&sanitize_html_tag(&raw, ctx, closed_folds.binary_search(&i).is_err()));
                 }
             }
             Event::FootnoteReference(label) => {
@@ -2723,6 +2680,7 @@ fn render_inlines(
         }
         i += 1;
     }
+    html_state.close_all(&mut out);
     Ok(out)
 }
 
@@ -2896,17 +2854,6 @@ pub fn export_html_document_with_assets(
     highlighter: &dyn CodeHighlighter,
     assets: &mut dyn ExportAssets,
 ) -> Result<ExportResult, ExportError> {
-    export_html_document_using(markdown, opts, formulas, highlighter, assets, render_markdown_body)
-}
-
-fn export_html_document_using(
-    markdown: &str,
-    opts: &ExportOptions,
-    formulas: &mut dyn FormulaRenderer,
-    highlighter: &dyn CodeHighlighter,
-    assets: &mut dyn ExportAssets,
-    render_body: impl FnOnce(&str, &mut ExportContext<'_>) -> Result<String, ExportError>,
-) -> Result<ExportResult, ExportError> {
     let source = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
     let fm_len = front_matter_length(source);
     let (fm_block, rest_src) = if fm_len > 0 {
@@ -2944,10 +2891,11 @@ fn export_html_document_using(
         continue_on_image_error: false,
         note_label: None,
         raw_link_kept: Vec::new(),
+        left_out_closers: Vec::new(),
         section_spans: body_section_spans(opts, source, rest_src),
     };
 
-    let body_html = render_body(rest_src, &mut ctx)?;
+    let body_html = render_markdown_body(rest_src, &mut ctx)?;
     let fm_html = if fm_len > 0 {
         let parts = split_frontmatter_block(fm_block.trim_end_matches(['\r', '\n']));
         let mode = if ctx.starts_with_h1 { FmTitleMode::KeepAsRow } else { FmTitleMode::ShowAsTitle };
@@ -2976,7 +2924,6 @@ fn export_html_document_using(
         ctx.assets,
     )?;
 
-    let _ = HashSet::<()>::new();
     Ok(ExportResult {
         html,
         warnings: ctx.warnings,
@@ -3654,34 +3601,38 @@ mod tests {
         html[html.find("<article>").unwrap()..html.find("</article>").unwrap()].to_string()
     }
 
-    fn assert_legacy_article(md: &str) {
-        let html = export_html_document_using(
-            md, &test_opts(), &mut PlainFormulaRenderer, &NoopHighlighter, &mut (),
-            export_html_legacy::render_markdown_body,
-        ).unwrap().html;
-        let expected = &html[html.find("<article>").unwrap()..html.find("</article>").unwrap()];
-        let actual = article_of(md);
-        assert_eq!(actual, expected);
-        assert!(!actual.contains("data-export-fold"));
+    /// How many folds of `article` are custom ones, and how many are plain HTML.
+    fn folds_of(article: &str) -> (usize, usize) {
+        let custom = article.matches("<details data-export-fold=\"\"").count();
+        (custom, article.matches("<details").count() - custom)
+    }
+
+    /// Exports `md` and checks how many folds are custom and plain, and that
+    /// `kept` appears in this order.
+    fn assert_folds(md: &str, folds: (usize, usize), kept: &[&str]) -> String {
+        let art = article_of(md);
+        assert_eq!(folds_of(&art), folds, "{md}\n{art}");
+        let mut at = 0;
+        for text in kept {
+            let found = art[at..].find(text);
+            at += found.unwrap_or_else(|| panic!("{text:?} missing or out of order\n{md}\n{art}")) + text.len();
+        }
+        art
     }
 
     #[test]
-    fn unsupported_details_in_summary_footnote_use_legacy() {
+    fn details_in_a_summary_footnote_stay_plain() {
         let md = "<details open>\n<summary>`<span title='` ^[<details>Nested] '>Label</summary>\n<p>Outer body</p>\n</details>\n";
-        let art = article_of(md);
-        let (_, fold) = art.split_once("<details open=\"\">").unwrap();
-        let (body, _) = fold.split_once("</details>").unwrap();
-        assert!(body.contains("<p>Outer body</p>"), "{art}");
+        assert_folds(md, (0, 1), &["<details open=\"\">", "<p>Outer body</p>", "</details>"]);
     }
 
     #[test]
-    fn math_crossing_raw_html_boundary_uses_legacy() {
+    fn math_crossing_a_raw_html_boundary_stays_math() {
         let md = "<div>\n<details open>\n<summary>Fold</summary>\n\nEquation: \\(a\n</div>\nb\\)\n\nAfter math.\n\n</details>\n";
-        let art = article_of(md);
-        let (_, fold) = art.split_once("<details open=\"\">").unwrap();
-        let (body, _) = fold.split_once("</details>").unwrap();
-        assert!(body.contains("class=\"formula\"") && body.contains("&lt;/div&gt;"), "{art}");
-        assert!(body.contains("<p>After math.</p>"), "{art}");
+        assert_folds(md, (1, 0), &[
+            "<details data-export-fold=\"\" open=\"\">", "class=\"formula\"", "&lt;/div&gt;",
+            "<p>After math.</p>", "</details>",
+        ]);
     }
 
     #[test]
@@ -3712,46 +3663,158 @@ mod tests {
     }
 
     #[test]
-    fn raw_html_review_cases_match_d585178() {
-        for md in [
-            // Reviews d and e.
-            "<details>\n<summary>\n\n<h2>Overview</h2>\n</summary>\n<p>Body</p>\n</details>",
-            "<details>\n<summary>Use `example\n</details>` here</summary>\n<p>Body</p>\n</details>",
-            "<details>\n<summary>Backtick `</summary><p>Write `code`.</p>\n</details>",
-            "<details>\n<summary>[Guide](</details>)</summary>\n<p>Body</p>\n</details>",
-            "<details>\n<summary>When \\(a<p>b\\)</summary>\n<p>Body</p>\n</details>",
-            "<details>\n<summary>Example</summary>\n<style>p::before { content: \"<!--\"; }</style>\n<!-- End style -->\n<p>Keep me</p>\n</details>",
-            "> <details>\n> <summary>\\(x\n> + y\\)</summary>\n> </details>",
-            "<details open data-标题=\"plan\">\n<summary>Plan</summary>\n<p>Body</p>\n</details>",
-            "<details open>\n<summary>Overview\n</details>\n<p>After</p>\n</summary>",
-            "<details open>\n<summary>Overview</summary>\n<script>/*<!--<script></script><details>-->*/</script>\n<p>Body</p>\n</details>\n\nAfter",
-            // Reviews f and g.
-            "<details open>\n<summary>Example</summary>\n<textarea><script><!--<script></script></textarea>\n<p>Keep me</p>\n</details>\n\nAfter",
-            "<details open>\n<summary>Example</summary>\n<title><script><!--<script></script></title>\n<p>Keep me</p>\n</details>\n\nAfter",
-            "<details open>\n<summary>Run `\n</details>\n<p>Outside `</p>\n</summary>",
-            "<p>Before</p>\n<!--\n<p>Keep me</p>\n<details>\n\n<summary>Label</summary>\n<p>Body</p>\n</details>\n<!-- End -->",
-            "<details>\n<summary>Example</summary>\n<textarea>Notes\n</details>\n\nAfter",
-            "<details>\n<summary>Example</summary>\n<title>Notes\n</details>\n\nAfter",
-            // Reviews h and i.
-            "<details open>\n<summary>Demo</summary>\n<script>const template = \"<!--<script>\";</script>\n<p>Keep me</p>\n</details>\n\nAfter",
-            "<details open>\n<summary>Example</summary>\n<textarea>Notes\n</details>\n<p title=\"Literal </textarea>\">After</p>",
-            "<details>\n<summary>[Guide](<team notes.md>)</summary>\n</details>",
-            "<details>\n\n<summary>Overview</summary>\n\n<!-- internal -->\n<p>Body</p>\n</details>",
-            "<details open>\n<summary>Overview</summary>\n<script>\n</script \">\n<p>Keep me</p>\n</details>\n\nAfter",
-            "<details open>\n<summary>Overview</summary>\n\n<!-- before --> </details> <!-- after -->\n\nBody\n\n</details>",
-            "<details open>\n<summary>Example</summary>\n<textarea>\\(</details>\\)</textarea>\n<p>Body</p>\n</details>",
-            // Earlier raw-text and comment regressions.
-            "<details>\n<summary>**Outer**</summary>\n<details>\n\n<summary>**Inner**</summary>\n<!-- hidden -->\n<ScRiPt>hidden</sCrIpT>\n<p>Keep me</p>\n</details>\n</details>\n\nAfter",
-            "<!-- First --> <details><summary>**Label**</summary><!-- Last -->\n\nAfter",
-        ] {
-            assert_legacy_article(md);
+    fn a_fold_whose_label_is_not_whole_stays_plain() {
+        let cases: &[(&str, &[&str])] = &[
+            ("<details>\n<summary>\n\n<h2>Overview</h2>\n</summary>\n<p>Body</p>\n</details>",
+                &["<h2>Overview</h2>", "<p>Body</p>", "</details>"]),
+            ("<details>\n<summary>Use `example\n</details>` here</summary>\n<p>Body</p>\n</details>",
+                &["</details>", "<p>Body</p>"]),
+            ("<details>\n<summary>Backtick `</summary><p>Write `code`.</p>\n</details>",
+                &["Backtick `</summary>", "<p>Write `code`.</p>", "</details>"]),
+            ("<details>\n<summary>[Guide](</details>)</summary>\n<p>Body</p>\n</details>", &["<p>Body</p>"]),
+            ("<details>\n<summary>When \\(a<p>b\\)</summary>\n<p>Body</p>\n</details>", &["<p>Body</p>", "</details>"]),
+            ("> <details>\n> <summary>\\(x\n> + y\\)</summary>\n> </details>", &["</summary>", "</details>"]),
+            ("<details open data-标题=\"plan\">\n<summary>Plan</summary>\n<p>Body</p>\n</details>", // i18n-ignore: test data
+                &["<details open=\"\">", "Plan", "<p>Body</p>", "</details>"]),
+            ("<details open>\n<summary>Overview\n</details>\n<p>After</p>\n</summary>",
+                &["<details open=\"\">", "</details>", "<p>After</p>"]),
+            ("<details open>\n<summary>Run `\n</details>\n<p>Outside `</p>\n</summary>",
+                &["<details open=\"\">", "</details>", "<p>Outside `</p>"]),
+            ("<details>\n<summary>[Guide](<team notes.md>)</summary>\n</details>", &["<summary>[Guide](", "</details>"]),
+        ];
+        for (md, kept) in cases {
+            assert_folds(md, (0, 1), kept);
         }
         let unmatched = "^[x ".repeat(2_000);
-        assert_legacy_article(&format!("<div>\n```\n<details>\n<summary>{unmatched}X</summary>\n</details>\n</div>"));
+        assert_folds(&format!("<div>\n```\n<details>\n<summary>{unmatched}X</summary>\n</details>\n</div>"), (0, 1), &["X</summary>"]);
     }
 
     #[test]
-    fn everyday_review_folds_also_use_legacy_when_the_document_requires_it() {
+    fn comments_and_raw_text_next_to_a_fold_leave_it_custom() {
+        let cases: &[(&str, &[&str])] = &[
+            ("<details>\n<summary>Example</summary>\n<style>p::before { content: \"<!--\"; }</style>\n<!-- End style -->\n<p>Keep me</p>\n</details>",
+                &["<summary>Example</summary>", "<p>Keep me</p>", "</details>"]),
+            ("<details open>\n<summary>Overview</summary>\n<script>/*<!--<script></script><details>-->*/</script>\n<p>Body</p>\n</details>\n\nAfter",
+                &["<p>Body</p>", "</details>", "<p>After</p>"]),
+            ("<details open>\n<summary>Example</summary>\n<textarea><script><!--<script></script></textarea>\n<p>Keep me</p>\n</details>\n\nAfter",
+                &["<p>Keep me</p>", "</details>", "<p>After</p>"]),
+            ("<details open>\n<summary>Example</summary>\n<title><script><!--<script></script></title>\n<p>Keep me</p>\n</details>\n\nAfter",
+                &["<p>Keep me</p>", "</details>", "<p>After</p>"]),
+            ("<details>\n<summary>Example</summary>\n<textarea>Notes\n</details>\n\nAfter", &["Notes", "</details>", "<p>After</p>"]),
+            ("<details>\n<summary>Example</summary>\n<title>Notes\n</details>\n\nAfter", &["Notes", "</details>", "<p>After</p>"]),
+            ("<details open>\n<summary>Demo</summary>\n<script>const template = \"<!--<script>\";</script>\n<p>Keep me</p>\n</details>\n\nAfter",
+                &["<p>Keep me</p>", "</details>", "<p>After</p>"]),
+            ("<details open>\n<summary>Example</summary>\n<textarea>Notes\n</details>\n<p title=\"Literal </textarea>\">After</p>",
+                &["Notes", "</details>", ">After</p>"]),
+            ("<details>\n\n<summary>Overview</summary>\n\n<!-- internal -->\n<p>Body</p>\n</details>",
+                &["<summary>Overview</summary>", "<p>Body</p>", "</details>"]),
+            ("<details open>\n<summary>Overview</summary>\n<script>\n</script \">\n<p>Keep me</p>\n</details>\n\nAfter",
+                &["<p>Keep me</p>", "</details>", "<p>After</p>"]),
+            ("<details open>\n<summary>Overview</summary>\n\n<!-- before --> </details> <!-- after -->\n\nBody\n\n</details>",
+                &["<summary>Overview</summary>", "</details>", "<p>Body</p>"]),
+            ("<details open>\n<summary>Example</summary>\n<textarea>\\(</details>\\)</textarea>\n<p>Body</p>\n</details>",
+                &["</details>", "<p>Body</p>"]),
+        ];
+        for (md, kept) in cases {
+            let art = assert_folds(md, (1, 0), kept);
+            for hidden in ["<!--", "&lt;!--", "End style", "internal", "content:", "template"] {
+                assert!(!art.contains(hidden), "{hidden:?} shown\n{md}\n{art}");
+            }
+        }
+        let art = assert_folds(
+            "<details>\n<summary>**Outer**</summary>\n<details>\n\n<summary>**Inner**</summary>\n<!-- hidden -->\n<ScRiPt>hidden</sCrIpT>\n<p>Keep me</p>\n</details>\n</details>\n\nAfter",
+            (2, 0),
+            &["<strong>Outer</strong>", "<strong>Inner</strong>", "<p>Keep me</p>", "</details>", "</details>", "<p>After</p>"],
+        );
+        assert!(!art.contains("hidden"), "{art}");
+    }
+
+    #[test]
+    fn a_fold_nothing_closes_stays_open() {
+        for md in [
+            "<!-- First --> <details><summary>**Label**</summary><!-- Last -->\n\nAfter",
+            "<details>\n<summary>Label</summary>\n\nAfter",
+            "- <details>\n  <summary>Label</summary>\n\n  After\n",
+            "Before <details><summary>Label</summary>After",
+            // An image's alternative text is not written, so this closes nothing.
+            "Before <details><summary>Label</summary>Body ![</details>](https://example.com/a.png)\n\nAfter",
+            "> <details>\n> <summary>Label</summary>\n>\n> Body\n\nAfter",
+            "| A | B |\n|---|---|\n| <details><summary>Label</summary>Body | After |\n",
+        ] {
+            let art = assert_folds(md, (0, 1), &["<details open=\"\">", "Label", "After"]);
+            assert!(!art.contains("<!--") && !art.contains("&lt;!--"), "{art}");
+        }
+        let note = "Note[^1].\n\n[^1]:\n    <details>\n    <summary>Label</summary>\n\n    Body\n";
+        assert_folds(note, (0, 1), &["<details open=\"\">", "Label", "<p>Body"]);
+        // A fold that is closed keeps its own state, also next to such a fold.
+        assert_folds(
+            "<details>\n<summary>One</summary>\n<p>Body</p>\n</details>\n\n<details>\n<summary>Two</summary>\n\nAfter",
+            (1, 1),
+            &["<details data-export-fold=\"\">", "One", "</details>", "<details open=\"\">", "Two", "<p>After</p>"],
+        );
+    }
+
+    #[test]
+    fn a_tag_in_a_paragraph_ends_no_container_of_the_page() {
+        for (md, kept) in [
+            // Nothing opened these: the section goes on around the next block.
+            ("## Part\n\nOne </div> two </details> three\n\nNext\n", "<p>One  two  three</p>\n<p>Next</p>\n</div></details>"),
+            ("> One </blockquote> two\n\nNext\n", "<blockquote>\n<p>One  two</p>\n</blockquote>\n<p>Next</p>"),
+            ("- One </li></ul> two\n- Next\n", "<li>One  two</li>\n<li>Next</li>\n</ul>"),
+            // An element of the paragraph's own ends with it at the latest.
+            ("One <div>two</div> three\n\nNext\n", "<p>One <div>two</div> three</p>\n<p>Next</p>"),
+            ("One <div>two\n\nNext\n", "<p>One <div>two</div>\n</p>\n<p>Next</p>"),
+            // One a block before it opened ends after it, whatever stands between.
+            ("<div align=\"center\">\n\nOne </div>\n\n## Next\n", "<div align=\"center\">\n<p>One </p>\n</div>\n<details class=\"note-section\""),
+            ("<div>\n\nOne </div> ^[Two </div> three]\n\nNext\n", "</p>\n</div>\n<p>Next</p>"),
+            ("<div align=\"center\">\n\n## Part</div>\n\nNext\n", "Part</h2>\n</div>\n<p>Next</p>"),
+            ("> <div>\n>\n> ## Part</div>\n>\n> Next\n", "Part</h2>\n</div>\n<p>Next</p>\n</blockquote>"),
+            // A list item of the text's own needs a list of its own.
+            ("- One <div>two<li>three\n- Next\n", "<li>One <div>twothree</div>\n</li>\n<li>Next</li>\n</ul>"),
+            ("One <ul><li>two</li></ul>\n\nNext\n", "<p>One <ul><li>two</li></ul></p>\n<p>Next</p>"),
+        ] {
+            let art = article_of(md);
+            assert!(art.contains(kept), "{md}\n{art}");
+            for name in ["div", "details", "blockquote", "ul", "li"] {
+                let opened = art.matches(&format!("<{name}>")).count() + art.matches(&format!("<{name} ")).count();
+                assert_eq!(opened, art.matches(&format!("</{name}>")).count(), "{name}\n{md}\n{art}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_after_the_end_of_a_fold_in_the_same_block_is_never_hidden() {
+        let fold = "<details>\n<summary>One</summary>\n\n";
+        for (rest, open) in [
+            ("Body</details> after\n", true),
+            ("Body</details> ![](https://example.com/a.png)\n", true),
+            ("Body</details> `after`\n", true),
+            ("## Body</details> after\n", true),
+            ("Body</div> after\n\n</details>\n", true),
+            ("Body</details>\n", false),
+            ("Body **more</details>**  \n\nAfter\n", false),
+            // The text's own fold ends there, not the one around it.
+            ("<b>Two</b> <details><summary>Three</summary>Four</details> after\n\n</details>\n", false),
+        ] {
+            let art = article_of(&format!("<div>\n{fold}{rest}\n</div>\n\nLast\n"));
+            let outer = &art[art.find("<details").unwrap()..art.find("One").unwrap()];
+            assert_eq!(outer.contains("open=\"\""), open, "{rest}\n{art}");
+            assert_eq!(art.matches("<details").count(), art.matches("</details>").count(), "{rest}\n{art}");
+        }
+    }
+
+    #[test]
+    fn a_wrapper_closed_inside_a_plain_label_closes_its_folds() {
+        // The second label holds a lone backtick, so it is written as HTML and
+        // its `</div>` ends both folds and the element around them.
+        let md = "<div>\n\n<details>\n<summary>One</summary>\n\nBody\n\n<details>\n<summary>Two `</div>` `</summary>\n\nMore\n\n</details>\n\nAfter\n";
+        let art = article_of(md);
+        assert!(!art.contains("open=\"\""), "{art}");
+        assert!(art.contains("</details></details></div>") && art.contains("<p>After</p>"), "{art}");
+    }
+
+    #[test]
+    fn a_comment_outside_a_fold_changes_nothing() {
         let nested_footnotes = format!("Label {}x{}", "^[x ".repeat(20_000), "]".repeat(20_000));
         let urls = vec!["https://e.test"; 10_000].join(" ");
         for md in [
@@ -3766,12 +3829,14 @@ mod tests {
             "<details>\n<summary>Run `sort <input.txt`</summary>\n</details>".into(),
             "<details>\n<summary>Run `sh <script.sh`</summary>\n</details>".into(),
         ] {
-            assert_legacy_article(&format!("{md}\n\n<!-- outside the fold -->\n"));
+            let art = article_of(&md);
+            assert!(folds_of(&art).0 > 0 && folds_of(&art).1 == 0, "{art}");
+            assert!(article_of(&format!("{md}\n\n<!-- outside the fold -->\n")) == art, "{md}");
         }
     }
 
     #[test]
-    fn raw_html_markers_switch_the_entire_document_to_legacy() {
+    fn raw_html_markers_elsewhere_leave_folds_custom() {
         for marker in [
             "<!-- hidden -->", "<ScRiPt>", "<StYlE>", "<TeXtArEa>", "<TiTlE>", "<XmP>", "<PlAiNtExT>",
             "<NoScRiPt>", "<iFrAmE>", "<NoEmBeD>", "<NoFrAmEs>", "<DeTaIlSbroken", "<SuMmArYbroken",
@@ -3781,21 +3846,21 @@ mod tests {
                 "<div title='{marker}'>Raw HTML</div>\n\n",
                 "<details>\n<summary>**After**</summary>\n</details>\n"
             ), marker = marker);
-            assert_legacy_article(&md);
+            // The plain one is the heading's own section.
+            assert_folds(&md, (2, 1), &["<strong>Before</strong>", "Raw HTML</div>", "<strong>After</strong>"]);
         }
-        assert_legacy_article(concat!(
-            "<details>\n<summary>**Before**</summary>\n</details>\n\n",
-            "Some prose <span title='<iFrAmE>'>with inline HTML</span>.\n",
-        ));
-        assert_legacy_article(concat!(
-            "<details>\n<summary>**Before**</summary>\n</details>\n\n",
-            "A reference[^note].\n\n[^note]:\n    <!-- hidden -->\n",
-        ));
-        assert_legacy_article(concat!(
-            "<details>\n<summary>**Before**</summary>\n</details>\n\n",
-            "<div class=\"columns\">\n<div class=\"column\">\n\n<!-- hidden -->\n\n",
-            "</div>\n<div class=\"column\">\n\nText\n\n</div>\n</div>\n",
-        ));
+        let fold = "<details>\n<summary>**Before**</summary>\n</details>\n\n";
+        for (rest, kept) in [
+            ("Some prose <span title='<iFrAmE>'>with inline HTML</span>.\n", "with inline HTML</span>."),
+            ("A reference[^note].\n\n[^note]:\n    <!-- hidden -->\n", "A reference"),
+            (concat!(
+                "<div class=\"columns\">\n<div class=\"column\">\n\n<!-- hidden -->\n\n",
+                "</div>\n<div class=\"column\">\n\nText\n\n</div>\n</div>\n",
+            ), "<p>Text</p>"),
+        ] {
+            let art = assert_folds(&format!("{fold}{rest}"), (1, 0), &["<strong>Before</strong>", kept]);
+            assert!(!art.contains("hidden --"), "{art}");
+        }
     }
 
     #[test]
@@ -3875,7 +3940,7 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_summary_labels_match_d585178() {
+    fn an_ambiguous_label_keeps_only_its_own_fold_plain() {
         for label in [
             "<h2>\nUse `<widget>`\n</h2>",
             "Show `` and `</details>`",
@@ -3885,59 +3950,72 @@ mod tests {
             "<h2>Label</h2> after",
             r"Show \</details> here",
             "Use `this\nthen </summary>` now",
-            "[Guide](</summary>)",
             "[Guide](<span>)",
             "<https://example.test>",
             "Example <STYLE>p { color: red }</style>",
         ] {
-            assert_legacy_article(&format!("<details>\n<summary>{label}</summary>\n<p>Use `code`</p>\n</details>"));
+            let md = format!("<details>\n<summary>{label}</summary>\n<p>Use `code`</p>\n</details>");
+            let art = assert_folds(&md, (0, 1), &["<details>\n<summary>", "<p>Use `code`</p>"]);
+            assert!(!art.contains("color: red"), "{art}");
         }
+        // The label ends at the first `</summary>`; the rest is text of the body.
+        assert_folds("<details>\n<summary>[Guide](</summary>)</summary>\n<p>Body</p>\n</details>", (1, 0),
+            &["<summary>[Guide](</summary>)", "<p>Body</p>", "</details>"]);
 
-        assert_legacy_article(concat!(
+        let art = assert_folds(concat!(
             "<details data-from=\"editor\" onclick=\"run()\">\n",
             "<summary>Use a ` and **bold**</summary>\n",
             "<p><a href=\"javascript:run()\" onmouseover=\"run()\">Body</a></p>\n</details>",
-        ));
-        assert_legacy_article(concat!(
+        ), (0, 1), &["<summary>Use a ` and **bold**</summary>", "Body</a></p>", "</details>"]);
+        assert!(!art.contains("run()") && !art.contains("data-from"), "{art}");
+        assert_folds(concat!(
             "<details open>\n<summary>Outer</summary>\n<details open>\n",
             "<summary>Use `</details>` here</summary>\n<p>Inner body</p>\n</details>\n",
             "<p>Outer body</p>\n</details>",
-        ));
-        assert_legacy_article(concat!(
+        ), (1, 1), &["<summary>Outer</summary>", "<p>Inner body</p>", "</details>", "<p>Outer body</p>"]);
+        assert_folds(concat!(
             "<details open>\n<summary>\n<h2 title=\"</h2>\">",
             "See <span title='</h2></summary></details>'>here</span><!-- </details></h2> -->",
             "</h2></summary>\n<p>Body</p>\n</details>",
-        ));
-        assert_legacy_article(concat!(
+        ), (0, 1), &["here</span></h2></summary>", "<p>Body</p>", "</details>"]);
+        assert_folds(concat!(
             "<details>\n<summary>`native</summary>\n\n",
             "<details>\n<summary>**Nested**</summary>\n<p>Inside</p>\n</details>\n\n",
             "> <details>\n> <summary>**Quoted**</summary>\n> </details>\n\n",
             "</details>\n\n<details>\n<summary>**Sibling**</summary>\n</details>",
-        ));
+        ), (3, 1), &[
+            "<details>\n<summary>`native</summary>", "<strong>Nested</strong>", "<p>Inside</p>", "</details>",
+            "<strong>Quoted</strong>", "</details>", "</details>", "<strong>Sibling</strong>", "</details>",
+        ]);
     }
 
     #[test]
-    fn split_and_unclosed_summaries_match_d585178() {
+    fn a_label_split_by_a_blank_line_or_never_closed_stays_plain() {
         for (label, body) in [
             ("More", "Body\n\n"),
             ("", "Body\n\n"),
             ("Show a `", "Use `code` here\n\n"),
             ("", "<h2>Overview</h2>\n</summary>\n<p>Body</p>\n"),
         ] {
-            assert_legacy_article(&format!("<details>\n<summary>{label}\n\n{body}</details>\n\nAfter"));
+            assert_folds(&format!("<details>\n<summary>{label}\n\n{body}</details>\n\nAfter"), (0, 1),
+                &["<details>\n<summary>", label, "</details>", "<p>After</p>"]);
         }
-        assert_legacy_article("<details>\n<summary>More\n<p>Body</p>\n</details>\n\nAfter\n");
+        assert_folds("<details>\n<summary>More\n<p>Body</p>\n</details>\n\nAfter\n", (0, 1),
+            &["<summary>More", "<p>Body</p>", "</details>", "<p>After</p>"]);
     }
 
     #[test]
-    fn repeated_ambiguous_tags_match_d585178() {
+    fn many_ambiguous_tags_are_read_once() {
         let md = format!("<details>\n{}</details>\n", "<summary>\n<h2>X</h2>\n".repeat(300));
-        assert_legacy_article(&md);
+        assert_folds(&md, (0, 1), &[]);
         let md = format!("<details>\n<summary>Fold</summary>\n{}{}{}", "<details>\n".repeat(2_000),
             "</div>\n".repeat(2_000), "</details>\n".repeat(2_001));
-        assert_legacy_article(&md);
+        let art = assert_folds(&md, (1, 2_000), &[]);
+        assert_eq!(art.matches("</details>").count(), 2_001);
+        assert!(!art.contains("</div>"));
         let md = format!("<details>\n<summary>{}</summary>\n</details>", "<!--".repeat(10_000));
-        assert_legacy_article(&md);
+        let art = assert_folds(&md, (0, 1), &[]);
+        assert_eq!(art.matches("&lt;!--").count(), 10_000);
     }
 
     #[test]
@@ -4108,20 +4186,25 @@ mod tests {
     }
 
     #[test]
-    fn legacy_renderer_follows_the_pdf_fold_option_on_the_body_only() {
-        let md = "<details>\n<summary>Run `cargo test`</summary>\n<p>Body</p>\n</details>\n\n<!-- legacy -->\n";
+    fn plain_and_custom_folds_follow_the_pdf_fold_option() {
+        let md = concat!(
+            "<details>\n<summary>Run `cargo test`</summary>\n<p>Body</p>\n</details>\n\n",
+            "<details>\n<summary>Show a `</summary>\n<p>Body</p>\n</details>\n\n",
+            "Before <details><summary>Label</summary>Body</details> After\n",
+        );
         let render = |o: &ExportOptions| {
             export_html_document(md, o, &mut PlainFormulaRenderer, &NoopHighlighter).unwrap().html
         };
         let article = |h: &str| h[h.find("<article>").unwrap()..h.find("</article>").unwrap()].to_string();
-        assert_legacy_article(md);
         let html = render(&test_opts());
+        assert_eq!(folds_of(&article(&html)), (1, 2));
         let expanded = render(&ExportOptions { pdf: true, ..test_opts() });
         let kept = render(&ExportOptions { pdf: true, pdf_expand_folds: false, ..test_opts() });
         assert!(expanded.contains("export-folds-expanded\">"), "{expanded}");
         assert!(!kept.contains("export-folds-expanded\"") && !html.contains("export-folds-expanded\""));
         assert_eq!(article(&kept), article(&html));
-        assert_eq!(article(&expanded), article(&html));
+        assert_eq!(article(&html).matches(" open=\"\"").count(), 0);
+        assert_eq!(article(&expanded).matches(" open=\"\"").count(), 3);
     }
 
     #[test]
@@ -4358,7 +4441,7 @@ mod tests {
             .html;
         assert!(para_html.contains("alt=\"Diagram\""), "{para_html}");
 
-        for extra in ["", "\n<!-- legacy -->\n"] {
+        for extra in ["", "\n<!-- note -->\n"] {
             let md = format!(
                 "| A | B |\n| --- | --- |\n| ![Diagram</td>]({img}) | x</td>y </th> |\n| ![Cap</th>]({img} \"Cap\") | plain |\n{extra}"
             );
@@ -4407,7 +4490,7 @@ mod tests {
         assert!(art.contains("<p>Before</p>"), "{art}");
         assert!(art.contains("&lt;!--"), "{art}");
         assert!(art.contains("<p>Keep me</p>"), "{art}");
-        assert!(art.contains("<details open=\"\">"), "{art}");
+        assert!(art.contains("<details>\n"), "{art}");
         assert!(art.contains("<summary>Label</summary>"), "{art}");
         assert!(art.contains("<p>Body</p>"), "{art}");
         assert!(art.contains("</details>"), "{art}");
@@ -4431,11 +4514,11 @@ mod tests {
             "<script>{}-->\n</script>\n\nAfter\n",
             "<!-- ".repeat(20_000)
         );
-        let t0 = std::time::Instant::now();
+        export_html::take_comment_bytes();
         let art = article_of(&md);
-        let elapsed = t0.elapsed();
+        let searched = export_html::take_comment_bytes();
         assert!(art.contains("<p>After</p>"), "{art}");
         assert!(!art.contains("<script"), "{art}");
-        assert!(elapsed < std::time::Duration::from_secs(1), "quadratic rescan in skip_raw_close: {elapsed:?}");
+        assert!(searched > 0 && searched <= 64 * md.len(), "{searched} bytes searched for comment ends in {} bytes", md.len());
     }
 }

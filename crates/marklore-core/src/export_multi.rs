@@ -1551,6 +1551,7 @@ pub fn export_multi_html_document_with_assets(
                     continue_on_image_error: true,
                     note_label: Some(n.title.clone()),
                     raw_link_kept: Vec::new(),
+                    left_out_closers: Vec::new(),
                     section_spans: crate::export::body_section_spans(&note_opts, source, rest_src),
                 };
 
@@ -2217,9 +2218,9 @@ mod tests {
     }
 
     #[test]
-    fn combined_export_prescans_headings_with_legacy_parser() {
+    fn combined_export_prescans_headings_around_math_that_crosses_html() {
         let root = std::env::temp_dir();
-        let md = "# First\n\nEquation: \\(a\n<div>\nb\\)\n# Second\n\n<!-- legacy -->\n";
+        let md = "# First\n\nEquation: \\(a\n<div>\nb\\)\n# Second\n\n<!-- note -->\n";
         let plan = plan_tab_group_export(vec![
             (Some(root.join("example.md")), "example".to_string(), md.to_string()),
         ]);

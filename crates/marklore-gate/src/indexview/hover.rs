@@ -317,6 +317,7 @@ impl IndexHoverState {
 struct OverlayProps {
     hover: Rc<RefCell<IndexHoverState>>,
     list: ListState,
+    list_gen: u64,
     theme: crate::theme::Theme,
     fold_moving: bool,
 }
@@ -324,6 +325,7 @@ struct OverlayProps {
 impl PartialEq for OverlayProps {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.hover, &other.hover)
+            && self.list_gen == other.list_gen
             && self.theme == other.theme
             && self.fold_moving == other.fold_moving
     }
@@ -488,6 +490,7 @@ impl Render for IndexHoverOverlayView {
             );
             clip = clip.child(
                 div()
+                    .debug_selector(|| "ix-hover-excerpt".into())
                     .absolute()
                     .left(slot.bounds.origin.x - vp.origin.x)
                     .top(slot.bounds.origin.y - vp.origin.y)
@@ -524,12 +527,14 @@ impl RenderOnce for HoverOverlayElement {
 pub(crate) fn render_hover_overlay(
     hover: Rc<RefCell<IndexHoverState>>,
     list: ListState,
+    list_gen: u64,
     fold_moving: bool,
 ) -> AnyElement {
     HoverOverlayElement {
         props: OverlayProps {
             hover,
             list,
+            list_gen,
             theme: crate::theme::current(),
             fold_moving,
         },

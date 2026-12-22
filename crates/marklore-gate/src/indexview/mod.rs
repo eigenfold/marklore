@@ -557,6 +557,7 @@ pub(crate) struct IndexViewState {
     pub(crate) slots_rev: u64,
     pub(crate) outline_slots_rev: u64,
     pub(crate) list_rev: u64,
+    pub(crate) list_gen: u64,
     pub(crate) list_initialized: bool,
     pub(crate) last_list_layout_sig: (u8, u32, u32),
     pub(crate) last_fold_rev: (u64, bool),
@@ -643,6 +644,7 @@ impl IndexViewState {
             slots_rev: 0,
             outline_slots_rev: u64::MAX,
             list_rev: u64::MAX,
+            list_gen: 0,
             list_initialized: false,
             last_list_layout_sig: (u8::MAX, 0, 0),
             last_fold_rev: (u64::MAX, false),
@@ -1851,17 +1853,17 @@ impl Editor {
         if !self.is_index_view() {
             return None;
         }
-        let (hover, fold_moving) = {
+        let (hover, list_gen, fold_moving) = {
             let ix = self.index_view.as_ref()?;
             let moving = !ix.fold_clips.is_empty() || crate::motion::fold_has_active(cx.entity_id());
-            (ix.hover.clone(), moving)
+            (ix.hover.clone(), ix.list_gen, moving)
         };
         let popover = render::render_relocate_popover(self, this, cx);
         Some(
             div()
                 .absolute()
                 .inset_0()
-                .child(hover::render_hover_overlay(hover, self.list.clone(), fold_moving))
+                .child(hover::render_hover_overlay(hover, self.list.clone(), list_gen, fold_moving))
                 .children(popover)
                 .into_any_element(),
         )

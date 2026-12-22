@@ -3329,4 +3329,115 @@ mod suite {
             (true, None)
         );
     }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn hover_excerpt_appears_on_cold_opened_index_without_clicking() {
+        use gpui::prelude::*;
+        use gpui::size;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct RestoreExcerpt(IndexExcerptMode);
+        impl Drop for RestoreExcerpt {
+            fn drop(&mut self) {
+                let mut s = crate::settings::current();
+                s.index_excerpt = self.0;
+                crate::settings::set(s);
+            }
+        }
+        struct Host(Entity<Editor>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui::div().size_full().child(self.0.clone())
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "marklore-ix-hover-cold-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let folder = dir.0.join("LibraryRoot");
+        std::fs::create_dir_all(&folder).unwrap();
+        let text = "# LibraryRoot\n\n- [Alpha](Alpha.md)\n- [Beta](Beta.md)\n";
+        std::fs::write(folder.join("Alpha.md"), "# Alpha\n\nAlpha note excerpt text.\n").unwrap();
+        std::fs::write(folder.join("Beta.md"), "# Beta\n\nBeta note excerpt text.\n").unwrap();
+        let index_path = folder.join("_目录.md");
+        std::fs::write(&index_path, text).unwrap();
+
+        let prev_mode = crate::settings::current().index_excerpt;
+        let _restore = RestoreExcerpt(prev_mode);
+        let mut cfg = crate::settings::current();
+        cfg.index_excerpt = IndexExcerptMode::Hover;
+        crate::settings::set(cfg);
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            super::super::bind_keys(cx);
+        });
+        let (host, vcx) = cx.add_window_view(move |_, cx| {
+            let ed = crate::editor::state_tests::test_editor(index_path, text, cx);
+            ed.update(cx, |e, cx| {
+                e.index_view = Some(IndexViewState::new());
+                sync_index_view(e, cx);
+            });
+            cx.observe(&ed, |_, _, cx| cx.notify()).detach();
+            Host(ed)
+        });
+        vcx.simulate_resize(size(px(900.0), px(400.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| host.read(cx).0.clone());
+
+        let (alpha_id, alpha_center) = vcx.update(|_, cx| {
+            let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert!(ix.list_gen >= 2, "cold load rebuilt list");
+            let id = ix
+                .slots
+                .iter()
+                .find_map(|s| match s {
+                    IndexSlot::Entry(r) if r.title == "Alpha" => Some(r.ix_id.clone()),
+                    _ => None,
+                })
+                .expect("Alpha row");
+            let bounds = ix
+                .shot_bounds
+                .borrow()
+                .rows
+                .get(&id)
+                .copied()
+                .expect("Alpha row painted");
+            (id, bounds.center())
+        });
+
+        assert!(
+            vcx.debug_bounds("ix-hover-excerpt").is_none(),
+            "no hover excerpt before moving pointer"
+        );
+        vcx.simulate_mouse_move(alpha_center, None, gpui::Modifiers::default());
+        vcx.executor().advance_clock(
+            crate::shell_style::motion::INDEX_EXCERPT_HOVER
+                + crate::shell_style::motion::FAST,
+        );
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert_eq!(
+                ix.hover.borrow().hover_excerpt_ix_id.as_deref(),
+                Some(alpha_id.as_str()),
+                "hover timer armed excerpt for Alpha"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("ix-hover-excerpt").is_some(),
+            "hover excerpt overlay must paint on first hover without clicking"
+        );
+    }
 }

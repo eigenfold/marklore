@@ -1,26 +1,31 @@
 //! HTML block and inline tag sanitization for standalone export (`export.rs`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use pulldown_cmark::{Event, LinkType, Parser, Tag};
+use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 
 use super::{
     ExportContext, ExportError, ExportReadingStyle, LinkAction, escape_html, read_options,
-    render_columns, render_inline_markdown, split_tags_and_text,
+    render_columns, render_inline_markdown, validate_inline_markdown,
 };
 use crate::export_css::EXPORT_CSS;
 use crate::htmlmark::{HIGHLIGHT_COLORS, TEXT_COLORS, parse_css_color};
 use crate::i18n::{t, t_plural, tf};
 use crate::images::{ImageSpec, parse_img_tag, parse_width};
+use crate::model::{Block, Inline, RawKind};
 use crate::properties::{PropIcon, PropKind, format_date, is_technical, kind_icon, known_property, read_properties};
 use crate::rawview::decode_entities;
 
 #[path = "export_html_tokens.rs"]
 mod html_tokens;
 use html_tokens::{HtmlToken, HtmlTokens};
+pub use html_tokens::{HtmlPart, scan_html_parts};
+pub(crate) use html_tokens::split_tags_and_text;
+#[cfg(test)]
+pub(super) use html_tokens::take_comment_bytes;
 
-pub(super) const ALLOWED_HTML_TAGS: &[&str] = &[
+const ALLOWED_HTML_TAGS: &[&str] = &[
     "span", "mark", "u", "ins", "sub", "sup", "small", "kbd", "b", "i", "strong", "em", "s",
     "del", "font", "code", "br", "wbr", "a", "details", "summary", "div", "p", "table", "thead",
     "tbody", "tfoot", "tr", "th", "td", "caption", "colgroup", "col", "ul", "ol", "li", "dl",
@@ -30,7 +35,7 @@ pub(super) const ALLOWED_HTML_TAGS: &[&str] = &[
     "rt", "rp", "rb", "rtc", "big", "tt", "strike", "label",
 ];
 
-pub(super) const FORBIDDEN_TAGS: &[&str] = &[
+const FORBIDDEN_TAGS: &[&str] = &[
     "script", "style", "iframe", "form", "button", "textarea", "select", "video", "audio",
     "object", "embed", "noscript", "head", "meta", "link", "base", "title",
 ];
@@ -54,7 +59,7 @@ pub(super) fn tag_name_and_rest(trimmed: &str) -> Option<(bool, String, &str, bo
     Some((closing, tag, rest, self_close))
 }
 
-pub(super) fn sanitize_checkbox_input(rest: &str) -> Option<String> {
+fn sanitize_checkbox_input(rest: &str) -> Option<String> {
     let mut is_checkbox = false;
     let mut is_checked = false;
     let bytes = rest.as_bytes();
@@ -112,11 +117,9 @@ pub(super) fn sanitize_checkbox_input(rest: &str) -> Option<String> {
     Some(format!(r#"<input type="checkbox" disabled=""{chk}>"#))
 }
 
-pub(super) fn sanitize_inline_html_ctx(raw: &str, ctx: &mut ExportContext<'_>) -> String {
-    sanitize_html_tag(raw, ctx, true)
-}
-
-fn sanitize_html_tag(raw: &str, ctx: &mut ExportContext<'_>, force_open: bool) -> String {
+/// The allowed form of one HTML tag. `force_open` opens a `<details>` that the
+/// export option would leave closed.
+pub(super) fn sanitize_html_tag(raw: &str, ctx: &mut ExportContext<'_>, force_open: bool) -> String {
     let trimmed = raw.trim();
     if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
         return String::new();
@@ -525,7 +528,7 @@ pub(crate) fn strip_pdf_local_links(html: &str) -> String {
     out
 }
 
-pub(super) fn decorate_inline_style(tag: &str, style: &str) -> String {
+fn decorate_inline_style(tag: &str, style: &str) -> String {
     let mut parts_out = Vec::new();
     let mut mark_matched = false;
     for part in style.split(';') {
@@ -576,7 +579,7 @@ pub(super) fn decorate_inline_style(tag: &str, style: &str) -> String {
     parts_out.join("; ")
 }
 
-pub(super) fn has_attr_ci(attrs: &str, target: &str) -> bool {
+fn has_attr_ci(attrs: &str, target: &str) -> bool {
     let bytes = attrs.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -655,7 +658,7 @@ pub(crate) fn is_anchor_only_inline(html: &str) -> bool {
 
 pub(super) fn ends_with_joinable_details_opener(raw: &str) -> bool {
     let raw = raw.trim_end();
-    let mut tokens = HtmlTokens::new(raw);
+    let mut tokens = HtmlTokens::whole_block(raw);
     let last = std::iter::from_fn(|| tokens.next()).last();
     // A closer from the next block could swallow otherwise visible content.
     tokens.can_join_next_block()
@@ -668,8 +671,9 @@ pub(super) fn starts_with_summary_opener(raw: &str) -> bool {
         .is_some_and(|token| token.start == 0 && token.is_opener("summary"))
 }
 
-/// Prefixes that the custom fold parser does not interpret.
-pub(super) fn has_legacy_html_prefix(raw: &str) -> bool {
+/// Whether `raw` holds a comment, a fold tag or a raw-text element, which end
+/// a summary label or change what the HTML after them means.
+pub(super) fn has_fold_or_raw_text_html(raw: &str) -> bool {
     const PREFIXES: &[&[u8]] = &[
         b"<script", b"<style", b"<textarea", b"<title", b"<xmp", b"<plaintext",
         b"<noscript", b"<iframe", b"<noembed", b"<noframes", b"<!--",
@@ -683,22 +687,18 @@ pub(super) fn has_legacy_html_prefix(raw: &str) -> bool {
     })
 }
 
-pub(super) fn accepts_html_block(
-    raw: &str,
-    details_depth: &mut usize,
-    markdown_label: Option<Range<usize>>,
-    validate_summary: impl Fn(&str, bool) -> bool,
-) -> bool {
-    if !has_legacy_html_prefix(raw) {
+/// Whether export finds in `raw` just complete folds and other plain HTML.
+/// `label` is the summary label the reader reads as Markdown.
+fn holds_whole_folds(raw: &str, details_depth: &mut usize, label: Option<Range<usize>>) -> bool {
+    if !has_fold_or_raw_text_html(raw) {
         return true;
     }
 
-    let mut scanner = HtmlTokens::new(raw);
-    let tokens: Vec<_> = std::iter::from_fn(|| scanner.next()).collect();
+    let tokens = HtmlTokens::new(raw).collect();
     let mut i = 0;
     let mut text_start = 0;
     while let Some(token) = tokens.get(i) {
-        if has_legacy_html_prefix(&raw[text_start..token.start]) {
+        if has_fold_or_raw_text_html(&raw[text_start..token.start]) {
             return false;
         }
         let part = &raw[token.start..token.end];
@@ -706,12 +706,8 @@ pub(super) fn accepts_html_block(
             let Some(summary) = first_child_summary(raw, &tokens, i) else {
                 return false;
             };
-            // Only the summary the reader reads as Markdown, whole, gets the Markdown test.
-            let markdown = markdown_label.as_ref() == Some(&(tokens[i + 1].end..tokens[summary.close].start));
-            if !is_unambiguous_tag(part)
-                || !is_unambiguous_tag(&raw[tokens[i + 1].start..tokens[i + 1].end])
-                || !is_unambiguous_tag(&raw[tokens[summary.close].start..tokens[summary.close].end])
-                || !validate_summary(&raw[summary.label], markdown)
+            if !summary.has_unambiguous_tags(raw, &tokens, i)
+                || label.as_ref().is_some_and(|label| *label != (tokens[i + 1].end..tokens[summary.close].start))
             {
                 return false;
             }
@@ -725,17 +721,23 @@ pub(super) fn accepts_html_block(
                 return false;
             }
             *details_depth -= 1;
-        } else if has_legacy_html_prefix(part) {
+        } else if has_fold_or_raw_text_html(part) {
             return false;
         }
         text_start = token.end;
         i += 1;
     }
-    !has_legacy_html_prefix(&raw[text_start..])
+    !has_fold_or_raw_text_html(&raw[text_start..])
 }
 
+/// `block` is the source offset of the HTML block. A `<details>` becomes a
+/// custom fold when its summary renders as Markdown without changing its
+/// meaning; `markdown_label` is the label the reader reads as Markdown. Any
+/// other fold stays plain HTML, and the folds next to it are not affected.
 pub(super) fn render_html_block(
     raw: &str,
+    block: usize,
+    markdown_label: bool,
     state: &mut HtmlBlockState,
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
@@ -761,8 +763,18 @@ pub(super) fn render_html_block(
         return render_columns(&cols, ctx);
     }
 
-    let mut scanner = HtmlTokens::new(trimmed);
-    let tokens: Vec<_> = std::iter::from_fn(|| scanner.next()).collect();
+    let ref_defs = std::sync::Arc::clone(&ctx.footnotes.ref_defs);
+    // Markdown code in a label may show `<script>`, so such a block is first
+    // read without skipping raw text.
+    let mut tokens = Vec::new();
+    let mut markdown_summary = None;
+    if markdown_label {
+        tokens = HtmlTokens::new(trimmed).collect();
+        markdown_summary = custom_summary(trimmed, &tokens, 0, true, &ref_defs);
+    }
+    if markdown_summary.is_none() {
+        tokens = HtmlTokens::whole_block(trimmed).collect();
+    }
     let mut out = String::new();
     let mut text_start = 0;
     let mut i = 0;
@@ -783,17 +795,23 @@ pub(super) fn render_html_block(
             continue;
         }
 
-        if token.is_opener("details")
-            && let Some(summary) = first_child_summary(trimmed, &tokens, i)
+        let at = (block, token.start);
+        let never_closed = state.never_closed.contains(&at);
+        if token.is_opener("details") && !never_closed
+            && let Some(summary) = if markdown_label {
+                markdown_summary.take()
+            } else {
+                custom_summary(trimmed, &tokens, i, false, &ref_defs)
+            }
         {
             let opener = tokens[i + 1];
             let details = sanitize_html_tag(part, ctx, false);
             out.push_str("<details data-export-fold=\"\"");
             out.push_str(&details["<details".len()..]);
             out.push_str(&trimmed[token.end..opener.start]);
-            out.push_str(&sanitize_inline_html_ctx(&trimmed[opener.start..opener.end], ctx));
+            out.push_str(&sanitize_html_tag(&trimmed[opener.start..opener.end], ctx, false));
             if let Some(heading) = summary.heading {
-                out.push_str(&sanitize_inline_html_ctx(&trimmed[heading.start..heading.end], ctx));
+                out.push_str(&sanitize_html_tag(&trimmed[heading.start..heading.end], ctx, false));
             }
             out.push_str(&render_inline_markdown(&trimmed[summary.label], ctx)?);
             if let Some(heading) = summary.heading {
@@ -802,20 +820,20 @@ pub(super) fn render_html_block(
             out.push_str("</summary>");
             text_start = tokens[summary.close].end;
             i = summary.close + 1;
-            state.open(name);
+            state.open(name, at);
             continue;
         }
         i += 1;
-        if !tag.self_close && (name == "details" || crate::rawview::is_html_wrapper_container(&name)) {
+        if !tag.self_close && is_fold_or_wrapper(&name) {
             if tag.closing {
                 if !state.close(&name, &mut out) {
                     continue;
                 }
             } else {
-                state.open(name);
+                state.open(name, at);
             }
         }
-        out.push_str(&sanitize_inline_html_ctx(part, ctx));
+        out.push_str(&sanitize_html_tag(part, ctx, never_closed));
     }
     out.push_str(&escape_html(&decode_entities(&trimmed[text_start..])));
     if out.trim().is_empty() {
@@ -826,10 +844,32 @@ pub(super) fn render_html_block(
     Ok(out)
 }
 
+fn is_fold_or_wrapper(name: &str) -> bool {
+    name == "details" || crate::rawview::is_html_wrapper_container(name)
+}
+
 struct Summary<'a> {
     close: usize,
     label: Range<usize>,
     heading: Option<HtmlToken<'a>>,
+}
+
+impl Summary<'_> {
+    /// Whether Markdown sees the fold's own three tags as the HTML walk does.
+    fn has_unambiguous_tags(&self, src: &str, tokens: &[HtmlToken<'_>], details: usize) -> bool {
+        [details, details + 1, self.close].into_iter()
+            .all(|k| is_unambiguous_tag(&src[tokens[k].start..tokens[k].end]))
+    }
+}
+
+/// The summary of the `<details>` token `details`, when its fold can be a custom one.
+fn custom_summary<'a>(
+    src: &'a str, tokens: &[HtmlToken<'a>], details: usize, markdown_label: bool, ref_defs: &crate::refdefs::RefDefs,
+) -> Option<Summary<'a>> {
+    first_child_summary(src, tokens, details).filter(|summary| {
+        summary.has_unambiguous_tags(src, tokens, details)
+            && validate_inline_markdown(&src[summary.label.clone()], markdown_label, ref_defs)
+    })
 }
 
 /// A complete first-child summary, with an optional whole-label heading.
@@ -879,6 +919,8 @@ fn is_unambiguous_tag(raw: &str) -> bool {
 thread_local! {
     /// Event visits during `try_columns_parse` boundary resolution, for linear-time tests.
     static COL_EVENT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FOLD_EVENT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FOLD_READER_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -987,22 +1029,134 @@ impl<'a> ColumnEvents<'a> {
     }
 }
 
-/// Folds whose summary the note reader reads as Markdown, as far as export
-/// can tell without the reader's own grouping, so document-level folds only
-/// (none in a list, quote, footnote or column container): an HtmlBlock event
-/// holding a `<details>`/`<summary>…</summary>` block of its own, paired with
-/// a `</details>` block among the document's blocks (`details::group_spans`),
-/// and the summary label's range in that block. Ending in `</summary>`, such
-/// a block is never joined with the next one.
+/// A raw block must balance its own tags. A reader opener must open just
+/// that fold, or export could consume a different closing block.
+fn agrees_with_reader(text: &str, label: Option<Range<usize>>) -> bool {
+    let mut depth = 0;
+    let opener = label.is_some();
+    holds_whole_folds(text, &mut depth, label) && depth == usize::from(opener)
+}
+
+enum Part<'a> {
+    Item, Quote, End,
+    Open(&'a crate::details::Fold, &'a [Inline]),
+    Close(&'a str),
+    Raw(&'a str),
+}
+
+fn reader_parts<'a>(blocks: &'a [Block], out: &mut Vec<Part<'a>>) {
+    for block in blocks {
+        match block {
+            Block::Details { fold, children } => {
+                let (label, body) = crate::details::parts(children);
+                out.push(Part::Open(fold, label));
+                reader_parts(body, out);
+                out.push(Part::Close(&fold.close));
+            }
+            Block::Raw { source, kind: RawKind::Html } => out.push(Part::Raw(source)),
+            Block::Quote(children) => {
+                out.push(Part::Quote);
+                reader_parts(children, out);
+                out.push(Part::End);
+            }
+            Block::List { items, .. } => {
+                for item in items {
+                    out.push(Part::Item);
+                    reader_parts(&item.blocks, out);
+                    out.push(Part::End);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Quote prefixes and footnote indentation are reparsed by the reader.
+/// Match all HTML blocks in order, including both ends and raw siblings.
+/// Returns the event indexes of the blocks that open a fold.
+pub(super) fn container_folds(
+    src: &str,
+    events: &[(Event<'_>, Range<usize>)],
+    marker: Option<char>,
+    footnote: bool,
+) -> Option<Vec<usize>> {
+    // Bound recursive folds, list prefixes (also after a footnote header),
+    // inline nesting and display ranges scanned per paragraph by read::split.
+    let folds = src.as_bytes().windows(8).filter(|w| w.eq_ignore_ascii_case(b"<details")).count();
+    let prefix = |c: char| c.is_ascii_digit() || " \t>-*+.)".contains(c);
+    if !(1..=32).contains(&folds)
+        || src.split(['\r', '\n', ':']).any(|s| s.len() - s.trim_start_matches(prefix).len() > 64)
+        || src.matches(['$', '\\', '<', '[']).count() > 256 || src.contains("<div class=\"columns\">")
+    {
+        return None;
+    }
+    let src = super::unmask(src, marker);
+    #[cfg(test)]
+    FOLD_READER_BYTES.set(FOLD_READER_BYTES.get() + src.len());
+    let blocks = if footnote { crate::footnotes::parse_footnote_def(&src)?.1 } else { crate::read::parse_blocks(&src) };
+    let mut parts = Vec::new();
+    reader_parts(&blocks, &mut parts);
+    let mut parts = parts.into_iter();
+    let mut paired = Vec::new();
+    for (i, (event, _)) in events.iter().enumerate() {
+        let matched = match event {
+            Event::Start(Tag::Item) => matches!(parts.next()?, Part::Item),
+            Event::Start(Tag::BlockQuote(_)) => matches!(parts.next()?, Part::Quote),
+            Event::End(TagEnd::Item | TagEnd::BlockQuote(_)) => matches!(parts.next()?, Part::End),
+            Event::Start(Tag::HtmlBlock) => {
+                let end = super::skip_event(events, i);
+                let raw = super::unmask(&super::raw_html_block(&events[i + 1..end - 1]), marker);
+                let text = raw.trim_end_matches('\n');
+                match parts.next()? {
+                    Part::Open(fold, label) => {
+                        let (head, summary, tail) = crate::details::match_open(text)?;
+                        let range = head.len()..head.len() + summary.len();
+                        paired.push(i);
+                        head == fold.head && tail == fold.tail
+                            && crate::rawview::parse_cell_inlines(&summary).as_slice() == label
+                            && agrees_with_reader(text, Some(range))
+                    }
+                    Part::Close(close) => text == close && crate::details::is_close(text),
+                    Part::Raw(source) => text == source && agrees_with_reader(text, None),
+                    _ => false,
+                }
+            }
+            _ => continue,
+        };
+        if !matched {
+            return None;
+        }
+    }
+    parts.next().is_none().then_some(paired)
+}
+
+/// Pair top-level HTML blocks iteratively. A nested container contributes
+/// labels only when the reader and export agree on the entire sequence.
+/// Returns the event indexes of the blocks that open a fold whose label the
+/// reader reads as Markdown.
 pub(super) fn markdown_summary_folds(
+    src: &str,
     events: &[(Event<'_>, Range<usize>)],
     marker: Option<char>,
     containers: &crate::columns::Containers<'_>,
-) -> Vec<(usize, Range<usize>)> {
+) -> Vec<usize> {
     let (mut depth, mut open, mut paired) = (0usize, Vec::new(), Vec::new());
     let mut i = 0;
     while let Some((event, range)) = events.get(i) {
+        #[cfg(test)]
+        FOLD_EVENT_VISITS.set(FOLD_EVENT_VISITS.get() + 1);
         match event {
+            Event::Start(tag) if (depth == 0 && matches!(tag, Tag::BlockQuote(_) | Tag::FootnoteDefinition(_)))
+                || (depth == 1 && matches!(tag, Tag::Item)) =>
+            {
+                let end = super::skip_event(events, i);
+                let footnote = matches!(tag, Tag::FootnoteDefinition(_));
+                let folds = src.get(range.clone())
+                    .and_then(|text| container_folds(text, &events[i..end], marker, footnote));
+                paired.extend(folds.into_iter().flatten().map(|k| i + k));
+                i = end;
+                continue;
+            }
             Event::Start(Tag::HtmlBlock) if depth == 0 => {
                 let mut end = super::skip_event(events, i);
                 if let Some(len) = containers.len_at(range.start) {
@@ -1014,10 +1168,16 @@ pub(super) fn markdown_summary_folds(
                     }
                 } else {
                     let text = super::unmask(&super::raw_html_block(&events[i + 1..end - 1]), marker);
-                    if let Some(label) = reader_summary_label(&text) {
-                        open.push((i, label));
-                    } else if crate::details::is_close(&text) {
+                    let label = reader_summary_label(&text);
+                    if crate::details::is_close(&text) {
                         paired.extend(open.pop());
+                    } else {
+                        let opens = label.is_some();
+                        if (opens || !open.is_empty()) && !agrees_with_reader(&text, label) {
+                            open.clear();
+                        } else if opens {
+                            open.push(i);
+                        }
                     }
                 }
                 i = end;
@@ -1029,25 +1189,41 @@ pub(super) fn markdown_summary_folds(
         }
         i += 1;
     }
-    paired.sort_unstable_by_key(|fold: &(usize, Range<usize>)| fold.0);
+    paired.sort_unstable();
     paired
 }
 
-/// The summary label range of the fold that HtmlBlock event `block` opens, if the reader reads it as Markdown.
-pub(super) fn markdown_label_at(folds: &[(usize, Range<usize>)], block: usize) -> Option<Range<usize>> {
-    folds.binary_search_by_key(&block, |fold| fold.0).ok().map(|k| folds[k].1.clone())
+/// Inline `<details>` tags, by event index, that a later tag among `events`
+/// closes. Any other one stays open, as it could hide the text after it. Tags
+/// in an image's alternative text are not written, so they close nothing.
+pub(super) fn closed_inline_folds(events: &[(Event<'_>, Range<usize>)]) -> Vec<usize> {
+    let (mut open, mut closed) = (Vec::new(), Vec::new());
+    let mut i = 0;
+    while let Some((event, _)) = events.get(i) {
+        if matches!(event, Event::Start(Tag::Image { .. })) {
+            i = super::skip_event(events, i);
+            continue;
+        }
+        if let Event::InlineHtml(html) = event
+            && let Some((closing, tag, _, self_close)) = tag_name_and_rest(html.trim())
+            && tag == "details"
+        {
+            if closing {
+                closed.extend(open.pop());
+            } else if !self_close {
+                open.push(i);
+            }
+        }
+        i += 1;
+    }
+    closed.sort_unstable();
+    closed
 }
 
-/// The label range `details::match_open` finds, in linear time: the label
-/// runs from the head to the `</summary>` that only line-end spaces follow,
-/// which can only be the last one.
+/// Byte range of the reader's whole Markdown label in an HTML block.
 fn reader_summary_label(text: &str) -> Option<Range<usize>> {
-    const CLOSE: &[u8] = b"</summary>";
-    let text = text.strip_suffix('\n').unwrap_or(text);
-    let start = crate::details::summary_head_len(text)?;
-    let line = text.trim_end_matches([' ', '\t', '\r']);
-    let end = line.len().checked_sub(CLOSE.len()).filter(|&end| end >= start)?;
-    (line.as_bytes()[end..].eq_ignore_ascii_case(CLOSE) && !text[start..].contains('\n')).then_some(start..end)
+    let (head, label, _) = crate::details::match_open(text)?;
+    Some(head.len()..head.len() + label.len())
 }
 
 /// Whether a summary label exports natively. A label the note reader shows
@@ -1094,10 +1270,11 @@ fn is_raw_html_summary_label(src: &str, events: &[(Event<'_>, Range<usize>)]) ->
 fn is_markdown_summary_label(src: &str, events: &[(Event<'_>, Range<usize>)]) -> bool {
     // Every tag the HTML walk sees must be allowed inline HTML, or literal text
     // wholly inside a complete code span or an inline link's destination and
-    // title. Elsewhere `<` may only start no tag, and backticks belong to code.
+    // title. Elsewhere `<` may only start no tag, and backticks must be escaped.
     let mut tags = Vec::new();
     let mut code = Vec::new();
     let mut dests = Vec::new();
+    let mut text = Vec::new();
     for (i, (event, range)) in events.iter().enumerate() {
         match event {
             Event::InlineMath(_) | Event::DisplayMath(_)
@@ -1108,6 +1285,7 @@ fn is_markdown_summary_label(src: &str, events: &[(Event<'_>, Range<usize>)]) ->
             Event::InlineHtml(_) if !is_allowed_label_html(src, range) => return false,
             Event::InlineHtml(_) => tags.push(range.clone()),
             Event::Code(_) => code.push(range.clone()),
+            Event::Text(_) => text.push(range.clone()),
             Event::Start(Tag::Link { link_type: LinkType::Inline, .. }) => {
                 let dest = link_destination(events, i);
                 if src.get(dest.clone()).is_none_or(|s| s.contains('`')) {
@@ -1128,7 +1306,8 @@ fn is_markdown_summary_label(src: &str, events: &[(Event<'_>, Range<usize>)]) ->
     }) && src.match_indices(['<', '`']).all(|(at, mark)| {
         let at = at..at + 1;
         if mark == "`" {
-            return covers(&code, &at);
+            return covers(&code, &at)
+                || (covers(&text, &at) && crate::backlinks::is_escaped(src.as_bytes(), at.start));
         }
         let opens_tag = src[at.end..].starts_with(|c: char| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'));
         !opens_tag || literal_lt(at)
@@ -1158,34 +1337,41 @@ fn covers(ranges: &[Range<usize>], inner: &Range<usize>) -> bool {
     k > 0 && inner.end <= ranges[k - 1].end
 }
 
+/// Gives raw HTML blocks their source back, line breaks and quote or list
+/// markers included; only a recognized label is parsed as math there. The
+/// blocks are those of the masked text: math that reaches across raw HTML
+/// stays math, as in the reader.
 pub(super) fn restore_raw_html_math(
     src: &str,
     masked: crate::mathdelim::MaskedMath,
-) -> (String, HashMap<usize, crate::mathdelim::MathToken>, bool) {
-    let crate::mathdelim::MaskedMath { src: parse_src, mut tokens, .. } = masked;
+) -> (String, HashMap<usize, crate::mathdelim::MathToken>) {
+    let crate::mathdelim::MaskedMath { src: mut parse_src, mut tokens, .. } = masked;
     if !src.contains('<') {
-        return (parse_src, tokens, false);
+        return (parse_src, tokens);
     }
-    // Keep raw HTML verbatim in the block parser, including line breaks
-    // and quote/list markers. Only the recognized label is parsed as math.
-    let raw_html_blocks: Vec<_> = Parser::new_ext(src, read_options())
-        .into_offset_iter()
-        .filter_map(|(event, range)| matches!(event, Event::Start(Tag::HtmlBlock)).then_some(range))
-        .collect();
-    let mut crosses_raw_html_boundary = false;
-    let mut bytes = parse_src.into_bytes();
-    tokens.retain(|&start, tok| {
-        let block_ix = raw_html_blocks.partition_point(|block| block.end <= start);
-        if let Some(block) = raw_html_blocks.get(block_ix).filter(|block| block.start < tok.end) {
-            crosses_raw_html_boundary |= start < block.start || tok.end > block.end;
+    // Source put back may end its block sooner and let another start after it.
+    for _ in 0..8 {
+        let blocks: Vec<_> = Parser::new_ext(&parse_src, read_options())
+            .into_offset_iter()
+            .filter_map(|(event, range)| matches!(event, Event::Start(Tag::HtmlBlock)).then_some(range))
+            .collect();
+        let masked = tokens.len();
+        let mut bytes = parse_src.into_bytes();
+        tokens.retain(|&start, tok| {
+            let block = blocks.partition_point(|block| block.end <= start);
+            if blocks.get(block).is_none_or(|block| start < block.start) {
+                return true;
+            }
             let range = start..tok.end;
             bytes[range.clone()].copy_from_slice(&src.as_bytes()[range]);
             false
-        } else {
-            true
+        });
+        parse_src = String::from_utf8(bytes).expect("complete source spans are UTF-8");
+        if tokens.len() == masked {
+            break;
         }
-    });
-    (String::from_utf8(bytes).expect("complete source spans are UTF-8"), tokens, crosses_raw_html_boundary)
+    }
+    (parse_src, tokens)
 }
 
 pub(super) fn append_fold_css(css: &mut String, reading_style: ExportReadingStyle) {
@@ -1201,27 +1387,137 @@ pub(super) fn append_fold_css(css: &mut String, reading_style: ExportReadingStyl
     ));
 }
 
+/// A tag in a raw HTML block: the block's source offset, and the tag's in the trimmed block.
+type TagAt = (usize, usize);
+
+/// The folds and wrapper elements open between the blocks of one sequence.
 #[derive(Default)]
 pub(super) struct HtmlBlockState {
-    open: Vec<String>,
+    open: Vec<(String, TagAt)>,
     counts: HashMap<String, usize>,
+    never_closed: HashSet<TagAt>,
 }
 
 impl HtmlBlockState {
+    /// The state to render a sequence with, once `track` has seen its blocks.
+    /// A `<details>` still open then would hide the rest of the sequence when
+    /// closed, so it renders open.
+    pub(super) fn into_start(self) -> Self {
+        let mut never_closed = self.never_closed;
+        never_closed.extend(self.open.into_iter().filter(|(name, _)| name == "details").map(|(_, at)| at));
+        Self { never_closed, ..Self::default() }
+    }
+
+    /// Follows the tags of a block as `render_html_block` does.
+    pub(super) fn track(
+        &mut self, raw: &str, block: usize, markdown_label: bool, ref_defs: &crate::refdefs::RefDefs,
+    ) {
+        let raw = raw.trim();
+        let markdown_label = markdown_label
+            && custom_summary(raw, &HtmlTokens::new(raw).collect(), 0, true, ref_defs).is_some();
+        let mut closed = String::new();
+        for token in HtmlTokens::whole_block(raw).collect() {
+            let Some(tag) = token.tag else { continue };
+            let name = tag.name.to_ascii_lowercase();
+            if tag.self_close || !is_fold_or_wrapper(&name) {
+                continue;
+            }
+            if tag.closing {
+                self.close(&name, &mut closed);
+            } else {
+                self.open(name, (block, token.start));
+            }
+            if markdown_label {
+                break; // The rest of the block is its label.
+            }
+        }
+    }
+
+    /// Follows the tags in the text of a paragraph or heading. What the text
+    /// ends of the blocks before it is closed after the whole text, so a fold
+    /// ended before more of the text would hide that when closed: it renders open.
+    pub(super) fn track_text(&mut self, events: &[(Event<'_>, Range<usize>)], marker: Option<char>) {
+        let mut text = Self::default();
+        let (mut out, mut left_out, mut ended) = (String::new(), Vec::new(), Vec::new());
+        let mut i = 0;
+        while let Some((event, _)) = events.get(i) {
+            let shown = match event {
+                Event::InlineHtml(html) => {
+                    let raw = super::unmask(html, marker);
+                    let image = parse_export_img_tag(&raw).is_some();
+                    if !image {
+                        text.keeps_inline(&raw, (0, i), &mut out, &mut left_out);
+                    }
+                    image
+                }
+                Event::Text(t) => !t.trim().is_empty(),
+                Event::Start(Tag::Image { .. }) => true,
+                Event::Start(_) | Event::End(_) | Event::SoftBreak | Event::HardBreak => false,
+                _ => true,
+            };
+            if shown {
+                self.never_closed.extend(ended.drain(..));
+            }
+            for name in left_out.drain(..) {
+                if self.counts.get(&name).copied().unwrap_or_default() > 0
+                    && let Some(from) = self.open.iter().rposition(|(open, _)| *open == name)
+                {
+                    ended.extend(self.open[from..].iter().filter(|(name, _)| name == "details").map(|(_, at)| *at));
+                    self.close(&name, &mut out);
+                }
+            }
+            // The alternative text of an image is not written.
+            i = if matches!(event, Event::Start(Tag::Image { .. })) { super::skip_event(events, i) } else { i + 1 };
+        }
+    }
+
     pub(super) fn has_open_wrappers(&self) -> bool {
         !self.open.is_empty()
     }
 
-    fn open(&mut self, name: String) {
-        *self.counts.entry(name.clone()).or_default() += 1;
-        self.open.push(name);
+    /// Follows a tag in inline text, which has a state of its own: whether it
+    /// is written. A closing tag that nothing in the text opened would end a
+    /// container of the page around it, so it is left out and noted in
+    /// `left_out`. So would an `<li>` outside a list of the text's own.
+    pub(super) fn keeps_inline(
+        &mut self, raw: &str, at: TagAt, out: &mut String, left_out: &mut Vec<String>,
+    ) -> bool {
+        let Some((closing, name, _, self_close)) = tag_name_and_rest(raw.trim()) else {
+            return true;
+        };
+        let page_uses = matches!(
+            name.as_str(),
+            "summary" | "blockquote" | "ul" | "ol" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        );
+        if !page_uses && !is_fold_or_wrapper(&name) {
+            return true;
+        }
+        if closing {
+            let kept = self.close(&name, out);
+            if !kept {
+                left_out.push(name);
+            }
+            return kept;
+        }
+        if name == "li" && ["ul", "ol"].iter().all(|list| self.counts.get(*list).copied().unwrap_or_default() == 0) {
+            return false;
+        }
+        if !self_close {
+            self.open(name, at);
+        }
+        true
     }
 
-    fn close(&mut self, name: &str, out: &mut String) -> bool {
+    fn open(&mut self, name: String, at: TagAt) {
+        *self.counts.entry(name.clone()).or_default() += 1;
+        self.open.push((name, at));
+    }
+
+    pub(super) fn close(&mut self, name: &str, out: &mut String) -> bool {
         if self.counts.get(name).copied().unwrap_or_default() == 0 {
             return false;
         }
-        while let Some(inner) = self.open.pop() {
+        while let Some((inner, _)) = self.open.pop() {
             *self.counts.get_mut(&inner).unwrap() -= 1;
             if inner == name {
                 break;
@@ -1232,7 +1528,7 @@ impl HtmlBlockState {
     }
 
     pub(super) fn close_all(self, out: &mut String) {
-        for name in self.open.into_iter().rev() {
+        for (name, _) in self.open.into_iter().rev() {
             out.push_str(&format!("</{name}>\n"));
         }
     }
@@ -1292,7 +1588,7 @@ pub(crate) fn parse_aligned_img_block(s: &str) -> Option<(&'static str, &str)> {
     Some((align, inner))
 }
 
-pub(super) fn parse_img_list(s: &str) -> Vec<(ImageSpec, Option<String>)> {
+fn parse_img_list(s: &str) -> Vec<(ImageSpec, Option<String>)> {
     let mut out = Vec::new();
     let mut rest = s.trim();
     while !rest.is_empty() {
@@ -1481,19 +1777,11 @@ pub(crate) fn render_properties_card_with_title_mode(yaml: &str, mode: FmTitleMo
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        ExportOptions, NoopHighlighter, PlainFormulaRenderer, export_html_document_using, export_html_legacy,
-        render_markdown_body,
-    };
+    use super::super::{ExportOptions, NoopHighlighter, PlainFormulaRenderer, export_html_document};
 
-    fn article_using(
-        md: &str,
-        render: fn(&str, &mut super::ExportContext<'_>) -> Result<String, super::ExportError>,
-    ) -> String {
+    fn article_of(md: &str) -> String {
         let opts = ExportOptions { name: "sample.md".to_string(), ..Default::default() };
-        let html = export_html_document_using(md, &opts, &mut PlainFormulaRenderer, &NoopHighlighter, &mut (), render)
-            .unwrap()
-            .html;
+        let html = export_html_document(md, &opts, &mut PlainFormulaRenderer, &NoopHighlighter).unwrap().html;
         html[html.find("<article>").unwrap()..html.find("</article>").unwrap()].to_string()
     }
 
@@ -1509,18 +1797,23 @@ mod tests {
     }
 
     fn summary_of(label: &str) -> String {
-        let art = article_using(&markdown_fold(label), render_markdown_body);
+        let art = article_of(&markdown_fold(label));
         let summary = art
             .strip_prefix("<article><details data-export-fold=\"\">\n<summary>")
             .and_then(|rest| rest.strip_suffix("</summary>\n<p>Body</p>\n</details>\n"));
         summary.unwrap_or_else(|| panic!("not a custom fold: {art}")).to_string()
     }
 
-    fn assert_legacy(md: &str) {
-        let legacy = article_using(md, export_html_legacy::render_markdown_body);
-        let actual = article_using(md, render_markdown_body);
-        assert_eq!(actual, legacy);
-        assert!(!actual.contains("data-export-fold"), "{actual}");
+    /// Checks how many folds are custom ones and how many stay plain HTML.
+    fn assert_folds(md: &str, custom: usize, plain: usize) -> String {
+        let article = article_of(md);
+        let found = article.matches("<details data-export-fold=\"\"").count();
+        assert_eq!((found, article.matches("<details").count() - found), (custom, plain), "{md}\n{article}");
+        article
+    }
+
+    fn assert_plain(md: &str) {
+        assert_folds(md, 0, 1);
     }
 
     #[test]
@@ -1539,7 +1832,7 @@ mod tests {
     #[test]
     fn angle_link_destination_in_markdown_summary_keeps_custom_fold() {
         let inline = |md: &str| {
-            let body = article_using(md, render_markdown_body);
+            let body = article_of(md);
             body.strip_prefix("<article><p>").and_then(|rest| rest.strip_suffix("</p>\n")).unwrap().to_string()
         };
         let link = inline("[Guide](<team notes.md>)");
@@ -1553,17 +1846,17 @@ mod tests {
     fn raw_html_summary_keeps_the_strict_test() {
         // The reader shows these labels as HTML: backticks stay literal and tags apply.
         for label in ["Type `<b>this</b>`", "x < y", "Use `<b>` for bold", "[Guide](<team notes.md>)"] {
-            assert_legacy(&format!("<details open>\n<summary>{label}</summary>\n<p>Body</p>\n</details>"));
-            assert_legacy(&raw_html_fold(label));
+            assert_plain(&format!("<details open>\n<summary>{label}</summary>\n<p>Body</p>\n</details>"));
+            assert_plain(&raw_html_fold(label));
         }
         // A blank line between `<details>` and `<summary>` also leaves the summary HTML.
-        assert_legacy("<details>\n\n<summary>Type `<b>this</b>`</summary>\n\nBody\n\n</details>\n");
+        assert_plain("<details>\n\n<summary>Type `<b>this</b>`</summary>\n\nBody\n\n</details>\n");
         // Without a `</details>` block of its own, the reader does not pair the fold.
-        assert_legacy("<details>\n<summary>Type `<b>this</b>`</summary>\n\nBody\n\n<p>End</p>\n</details>\n");
+        assert_plain("<details>\n<summary>Type `<b>this</b>`</summary>\n\nBody\n\n<p>End</p>\n</details>\n");
     }
 
     #[test]
-    fn ambiguous_markdown_summary_still_uses_legacy() {
+    fn ambiguous_markdown_summary_stays_plain() {
         for label in [
             // A tag that starts inside a code span and ends after it.
             "`<span title='` here '>x",
@@ -1572,38 +1865,270 @@ mod tests {
             // A code span holding the closer of the label's heading wrapper.
             "<h2>Show `</h2>`</h2>",
         ] {
-            assert_legacy(&markdown_fold(label));
+            assert_plain(&markdown_fold(label));
         }
-        // Raw HTML the custom fold parser does not interpret.
-        assert_legacy(&format!("{}\n<!-- note -->\n", markdown_fold("x < y")));
+        // A comment next to the fold does not matter.
+        let md = markdown_fold("x < y");
+        assert_eq!(article_of(&format!("{md}\n<!-- note -->\n")), article_of(&md));
     }
 
     #[test]
     fn only_the_summary_the_reader_reads_whole_gets_the_markdown_test() {
         // The reader reads one fold whose label runs to the last `</summary>`;
         // export sees two folds, so neither summary is the reader's label.
-        assert_legacy("<details>\n<summary>Outer</summary><details><summary>Use `<b>`</summary>\n\nBody\n\n</details>\n\n</details>\n");
+        let article = assert_folds("<details>\n<summary>Outer</summary><details><summary>Use `<b>`</summary>\n\nBody\n\n</details>\n\n</details>\n", 1, 1);
+        assert!(article.contains("<details data-export-fold=\"\">\n<summary>Outer</summary>"), "{article}");
     }
 
     #[test]
-    fn only_document_level_folds_get_the_markdown_test() {
+    fn escaped_backtick_in_markdown_summary_keeps_custom_fold() {
+        assert_eq!(summary_of(r"a \` b"), "a ` b");
+        assert_eq!(summary_of(r"Use \`foo\` here"), "Use `foo` here");
+        assert_eq!(summary_of(r"a \` b < c"), "a ` b &lt; c");
+        // An escaped backslash before a lone backtick is still an unescaped backtick.
+        assert_plain(&markdown_fold(r"a \\` b"));
+        assert_plain(&markdown_fold(r"a \` <script>"));
+        assert_plain(&raw_html_fold(r"a \` b"));
+    }
+
+    #[test]
+    fn only_matching_container_folds_get_the_markdown_test() {
         let label = "[Guide](<team notes.md>)";
         // The reader reads the column container as one block, so the inner
         // close does not end the outer fold and its opener stays raw HTML.
-        assert_legacy(&format!("<details open>\n<summary>{label}</summary>\n\n<div class=\"columns\">\n<div class=\"column\">\n\n<details><summary>Inner</summary>\n<p>Body</p>\n\n</details>\n\n</div>\n</div>\n\n</details>\n<p>After</p>\n"));
+        let article = assert_folds(&format!("<details open>\n<summary>{label}</summary>\n\n<div class=\"columns\">\n<div class=\"column\">\n\n<details><summary>Inner</summary>\n<p>Body</p>\n\n</details>\n\n</div>\n</div>\n\n</details>\n<p>After</p>\n"), 1, 1);
+        assert!(article.contains("<details data-export-fold=\"\"><summary>Inner</summary>"), "{article}");
         // The reader's quote reparse keeps the tab before `>`, so it does not see the opener.
-        assert_legacy(&format!("-   > <details open>\n\t> <summary>{label}</summary>\n    >\n    > Body\n    >\n    > </details>\n"));
-        assert_legacy(&format!("> <details>\n> <summary>{label}</summary>\n>\n> Body\n>\n> </details>\n"));
-        assert_legacy(&format!("- item\n\n  {}", markdown_fold(label).replace('\n', "\n  ")));
+        assert_plain(&format!("-   > <details open>\n\t> <summary>{label}</summary>\n    >\n    > Body\n    >\n    > </details>\n"));
+        // Quote, list and column folds that the reader parses as Block::Details now keep custom folds.
+        let expected_link = "<details data-export-fold=\"\">\n<summary><a href=\"team notes.md\" rel=\"noreferrer\">Guide</a></summary>\n<p>Body</p>\n</details>\n";
+        assert_eq!(
+            article_of(&format!("> <details>\n> <summary>{label}</summary>\n>\n> Body\n>\n> </details>\n")),
+            format!("<article><blockquote>\n{expected_link}</blockquote>\n"),
+        );
+        assert_eq!(
+            article_of(&format!("- item\n\n  {}", markdown_fold(label).replace('\n', "\n  "))),
+            format!("<article><ul>\n<li><p>item</p>\n{expected_link}</li>\n</ul>\n"),
+        );
         let columns = "<div class=\"columns\">\n<div class=\"column\">\n\n";
-        assert_legacy(&format!("{columns}{}\n</div>\n</div>\n", markdown_fold(label)));
+        assert_eq!(
+            article_of(&format!("{columns}{}\n</div>\n</div>\n", markdown_fold(label))),
+            format!("<article><div class=\"columns\">\n<div class=\"column\">\n{expected_link}</div>\n</div>\n"),
+        );
         // A fold after a column container is still read whole.
-        let after = article_using(&format!("{columns}Left\n\n</div>\n</div>\n\n{}", markdown_fold(label)), render_markdown_body);
+        let after = article_of(&format!("{columns}Left\n\n</div>\n</div>\n\n{}", markdown_fold(label)));
         assert!(after.contains("<summary><a href=\"team notes.md\""), "{after}");
     }
 
     #[test]
+    fn container_markdown_folds_keep_custom_fold() {
+        let cases = [
+            ("x < y", "x &lt; y"),
+            ("Use `<b>`", "Use <code>&lt;b&gt;</code>"),
+            ("[Guide](<team notes.md>)", "<a href=\"team notes.md\" rel=\"noreferrer\">Guide</a>"),
+            (r"a \` b", "a ` b"),
+        ];
+        for (label, expected_label) in cases {
+            let fold_html = format!("<details data-export-fold=\"\">\n<summary>{expected_label}</summary>\n<p>Body</p>\n</details>\n");
+            let list_md = format!("- <details>\n  <summary>{label}</summary>\n\n  Body\n\n  </details>\n");
+            assert_eq!(
+                article_of(&list_md),
+                format!("<article><ul>\n<li>{fold_html}</li>\n</ul>\n"),
+                "list: {label}",
+            );
+            let quote_md = format!("> <details>\n> <summary>{label}</summary>\n>\n> Body\n>\n> </details>\n");
+            assert_eq!(
+                article_of(&quote_md),
+                format!("<article><blockquote>\n{fold_html}</blockquote>\n"),
+                "quote: {label}",
+            );
+            let col_md = format!("<div class=\"columns\">\n<div class=\"column\">\n\n<details>\n<summary>{label}</summary>\n\nBody\n\n</details>\n\n</div>\n</div>\n");
+            assert_eq!(
+                article_of(&col_md),
+                format!("<article><div class=\"columns\">\n<div class=\"column\">\n{fold_html}</div>\n</div>\n"),
+                "column: {label}",
+            );
+            let fn_md = format!("Note[^1].\n\n[^1]:\n    <details>\n    <summary>{label}</summary>\n\n    Body\n\n    </details>\n");
+            assert_eq!(
+                article_of(&fn_md),
+                format!(
+                    "<article><p>Note<sup class=\"footnote-ref\"><a href=\"#fn1\" id=\"fnref1\">[1]</a></sup>.</p>\n\
+                     <hr class=\"footnotes-sep\">\n<section class=\"footnotes\">\n<ol class=\"footnotes-list\">\n\
+                     <li id=\"fn1\" class=\"footnote-item\">{fold_html}<a href=\"#fnref1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></li>\n\
+                     </ol>\n</section>\n",
+                ),
+                "footnote: {label}",
+            );
+        }
+    }
+
+    #[test]
+    fn container_fold_edge_cases_match_reader() {
+        // Same-line footnote def opener and multiline display math before a quoted fold.
+        let same_line_fn = "Note[^1].\n\n[^1]: <details>\n    <summary>x < y</summary>\n\n    Body\n\n    </details>\n";
+        let fn_art = article_of(same_line_fn);
+        assert!(fn_art.contains("<details data-export-fold=\"\">\n<summary>x &lt; y</summary>\n<p>Body</p>\n</details>\n"), "{fn_art}");
+
+        let math_before_quote = "\\[\na + b\n\\]\n\n> <details>\n> <summary>Use `<b>`</summary>\n>\n> Body\n>\n> </details>\n";
+        let mq_art = article_of(math_before_quote);
+        assert!(mq_art.contains("<blockquote>\n<details data-export-fold=\"\">\n<summary>Use <code>&lt;b&gt;</code></summary>\n<p>Body</p>\n</details>\n</blockquote>\n"), "{mq_art}");
+
+        // Nested folds inside a quote both keep custom folds.
+        let nested_quote = "> <details>\n> <summary>x < y</summary>\n>\n> <details>\n> <summary>`<b>`</summary>\n>\n> Body\n>\n> </details>\n>\n> </details>\n";
+        let nq_art = article_of(nested_quote);
+        assert!(nq_art.contains("<details data-export-fold=\"\">\n<summary>x &lt; y</summary>\n<details data-export-fold=\"\">\n<summary><code>&lt;b&gt;</code></summary>\n<p>Body</p>\n</details>\n</details>\n"), "{nq_art}");
+
+        // Unpaired outer opener followed by an identical paired inner fold: both keep the strict test.
+        assert_folds("> <details>\n> <summary>x < y</summary>\n>\n> Body 1\n>\n> <details>\n> <summary>x < y</summary>\n>\n> Body 2\n>\n> </details>\n>\n> <p>End</p>\n> </details>\n", 0, 2);
+        // Raw HTML folds inside containers keep the strict test.
+        assert_plain("- <details>\n  <summary>x < y</summary>\n  <p>Body</p>\n  </details>\n");
+        assert_plain("> <details>\n> <summary>Use `<b>`</summary>\n> <p>Body</p>\n> </details>\n");
+        assert_plain("Note[^1].\n\n[^1]:\n    <details>\n    <summary>[Guide](<team notes.md>)</summary>\n    <p>Body</p>\n    </details>\n");
+        // Quotes past MAX_QUOTE_DEPTH stay RawKind::Quote in the reader, so their folds keep the strict test.
+        let deep = "> ".repeat(9);
+        assert_plain(&format!("{deep}<details>\n{deep}<summary>x < y</summary>\n{deep}\n{deep}Body\n{deep}\n{deep}</details>\n"));
+    }
+
+    #[test]
+    fn container_labels_still_escape_code_and_strip_unsafe_links_and_attributes() {
+        let md = concat!(
+            "> <details onclick=\"bad()\">\n",
+            "> <summary onmouseover=\"bad()\">`<img>` [Guide](<javascript:bad>)</summary>\n",
+            ">\n> Body\n>\n> </details>\n",
+        );
+        assert_eq!(article_of(md), concat!(
+            "<article><blockquote>\n<details data-export-fold=\"\">\n",
+            "<summary><code>&lt;img&gt;</code> <a>Guide</a></summary>\n",
+            "<p>Body</p>\n</details>\n</blockquote>\n",
+        ));
+    }
+
+    #[test]
+    fn raw_inner_opener_cannot_move_the_outer_close_past_after() {
+        let md = concat!(
+            "> <details>\n> <summary>x < y</summary>\n>\n",
+            "> <details>\n> <summary>Inner</summary>\n> <p>Body</p>\n>\n",
+            "> </details>\n>\n> After\n>\n> <p>End</p>\n> </details>\n",
+        );
+        let article = assert_folds(md, 1, 1);
+        assert!(article.contains("<p>Body</p>\n</details>\n<p>After</p>\n<p>End</p>\n</details>"), "{article}");
+
+        // Net depth alone cannot detect a raw close followed by a replacement opener.
+        assert_folds(concat!(
+            "> <details>\n> <summary>x < y</summary>\n>\n",
+            "> <p>Body</p>\n> </details>\n> <details>\n> <summary>Inner</summary>\n>\n",
+            "> After\n>\n> </details>\n",
+        ), 1, 1);
+
+        // A self-contained raw fold doesn't shift either boundary.
+        let balanced = md.replace("Body</p>\n>\n", "Body</p>\n").replace("> <p>End</p>\n", "");
+        let article = article_of(&balanced);
+        assert!(article.contains("<summary>x &lt; y</summary>"), "{article}");
+        assert_eq!(article.matches("data-export-fold").count(), 2, "{article}");
+    }
+
+    #[test]
+    fn mixed_fold_in_a_document_or_column_keeps_the_strict_test() {
+        // The raw inner opener takes the close that the reader gives to the outer fold.
+        let mixed = concat!(
+            "<details>\n<summary>x < y</summary>\n\n<details>\n<summary>Inner</summary>\n<p>Body</p>\n\n",
+            "</details>\n\nAfter\n\n<p>End</p>\n</details>\n",
+        );
+        let column = |body: &str| format!("<div class=\"columns\">\n<div class=\"column\">\n\n{body}\n</div>\n</div>\n");
+        assert_folds(mixed, 1, 1);
+        assert_folds(&column(mixed), 1, 1);
+        // A raw fold closed in its own block moves neither end.
+        let whole = mixed.replace("Body</p>\n\n", "Body</p>\n").replace("<p>End</p>\n", "");
+        for md in [whole.clone(), column(&whole)] {
+            let article = article_of(&md);
+            assert_eq!(article.matches("data-export-fold").count(), 2, "{article}");
+            assert!(article.contains("</details>\n<p>After</p>\n</details>"), "{article}");
+        }
+    }
+
+    #[test]
+    fn long_and_nested_columns_keep_custom_folds() {
+        let column = |body: &str| format!("<div class=\"columns\">\n<div class=\"column\">\n\n{body}\n</div>\n</div>\n");
+        let body = format!("{}\n{}", "- item\n".repeat(400), markdown_fold("x < y"));
+        for md in [column(&body), column(&column(&markdown_fold("x < y")))] {
+            let article = article_of(&md);
+            assert!(article.contains("<details data-export-fold=\"\">\n<summary>x &lt; y</summary>\n<p>Body</p>\n</details>\n"), "{article}");
+        }
+        let limit = (0..16).fold(markdown_fold("x < y"), |body, _| column(&body));
+        assert_folds(&limit, 1, 0);
+        assert!(!article_of(&column(&limit)).contains("data-export-fold"));
+    }
+
+    #[test]
+    fn identical_labels_do_not_share_a_pair_across_items() {
+        let paired = "- <details>\n  <summary>x < y</summary>\n\n  Body\n\n  </details>\n";
+        let raw = "- <details>\n  <summary>x < y</summary>\n\n  Body\n\n  <p>End</p>\n  </details>\n";
+        for (md, start) in [(format!("{paired}\n{raw}"), 0), (format!("{raw}\n{paired}"), raw.len() + 1)] {
+            let events: Vec<_> = super::Parser::new_ext(&md, super::read_options()).into_offset_iter().collect();
+            let columns = crate::columns::Containers::new(&md);
+            let folds = super::markdown_summary_folds(&md, &events, None, &columns);
+            assert_eq!(folds.len(), 1);
+            assert_eq!(events[folds[0]].1.start, start + 2);
+            assert_folds(&md, 1, 1);
+        }
+    }
+
+    #[test]
+    fn footnote_body_start_is_the_readers_even_after_a_nonbreaking_space() {
+        let md = "Note[^1].\n\n[^1]:\u{a0}\n\n    <details>\n    <summary>x < y</summary>\n\n    Body\n\n    </details>\n";
+        let article = article_of(md);
+        assert!(article.contains("<details data-export-fold=\"\">\n<summary>x &lt; y</summary>\n<p>Body</p>\n</details>\n"), "{article}");
+    }
+
+    /// How many labels the reader reads as Markdown, the events the search
+    /// visits, and the bytes it parses again.
+    fn label_search(md: &str) -> (usize, usize, usize) {
+        use super::super::{ColumnEvents, FootnoteState, markdown_labels, prepare_export_source};
+        let prep = prepare_export_source(md);
+        let columns = ColumnEvents::new(&prep.parse_src);
+        super::FOLD_EVENT_VISITS.set(0);
+        super::FOLD_READER_BYTES.set(0);
+        let labels = markdown_labels(&prep, &prep.events(), &columns, &FootnoteState::default());
+        (labels.len(), super::FOLD_EVENT_VISITS.get(), super::FOLD_READER_BYTES.get())
+    }
+
+    #[test]
+    fn deeply_paired_folds_do_not_build_a_recursive_tree() {
+        let md = format!("{}Body\n\n{}", "<details>\n<summary>Label</summary>\n\n".repeat(2048), "</details>\n\n".repeat(2048));
+        let (labels, visits, bytes) = label_search(&md);
+        assert_eq!((labels, bytes), (2048, 0));
+        assert!(visits >= 4096);
+        let quoted = format!("> {}", md.replace('\n', "\n> "));
+        let (labels, _, bytes) = label_search(&quoted);
+        assert_eq!((labels, bytes), (0, 0));
+        // The fold limit must hold independently of the display/inline budget.
+        let quoted = format!("> {}> Body\n>\n{}", "> <details>\n> <summary>Label</summary>\n>\n".repeat(33),
+            "> </details>\n>\n".repeat(33));
+        assert_eq!(label_search(&quoted).2, 0);
+        let footnote = format!("Note[^1]\n\n[^1]: {}body\n\n    <details>\n    <summary>x < y</summary>\n\n    </details>\n", "- ".repeat(40));
+        assert_eq!(label_search(&footnote).2, 0);
+    }
+
+    #[test]
+    fn display_math_before_a_fold_is_never_split_by_the_reader() {
+        let fold = "> <details>\n> <summary>x < y</summary>\n>\n> Body\n>\n> </details>\n";
+        let measure = |n| {
+            let (labels, visits, bytes) = label_search(&format!("{}{fold}", "$$x$$\n\n".repeat(n)));
+            assert!(labels == 1 && visits >= n);
+            assert!(bytes > 0 && bytes <= fold.len());
+            visits
+        };
+        let small = measure(1024);
+        assert!(measure(4096) <= 4 * small);
+        // Even inside one quote, never pass an unbounded display table to split.
+        let (labels, _, bytes) = label_search(&format!("{}{fold}", "> $$x$$\n>\n".repeat(1024)));
+        assert_eq!((labels, bytes), (0, 0));
+    }
+
+    #[test]
     fn reader_summary_label_matches_the_reader_in_linear_time() {
+        let text = "<details>\n<summary>a</summary> b </Summary>\n";
+        assert_eq!(super::reader_summary_label(text).map(|r| &text[r]), Some("a</summary> b "));
         for text in [
             "<details>\n<summary>Plan</summary>\n",
             "<details open>\r\n<summary class=\"x\">Plan</SUMMARY> \t\r\n",
@@ -1625,15 +2150,11 @@ mod tests {
     }
 
     #[test]
-    fn fold_preflight_is_linear_in_document_size() {
-        use super::super::{ColumnEvents, custom_fold_events, prepare_export_source, read_options};
-        // Math that crosses raw HTML is legacy before any fold scan.
+    fn label_search_is_linear_in_document_size() {
+        use super::super::read_options;
+        // Math over raw HTML stays math, and holds no label.
         let md = format!("\\[\n{}\\]\n", "<!-- x -->\n".repeat(100_000));
-        let prep = prepare_export_source(&md);
-        let columns = ColumnEvents::new(&prep.parse_src);
-        let t0 = std::time::Instant::now();
-        assert!(custom_fold_events(&prep, &crate::refdefs::RefDefs::default(), &columns).is_none());
-        assert!(t0.elapsed().as_millis() < 250, "{:?}", t0.elapsed());
+        assert_eq!(label_search(&md).0, 0);
         // The fold scan itself, over as many top-level HTML blocks, and over
         // as many column containers.
         let column = "<div class=\"columns\">\n<div class=\"column\">\n\nLeft\n\n</div>\n</div>\n\n";
@@ -1641,7 +2162,7 @@ mod tests {
             let events: Vec<_> = pulldown_cmark::Parser::new_ext(&src, read_options()).into_offset_iter().collect();
             let containers = crate::columns::Containers::new(&src);
             let t0 = std::time::Instant::now();
-            assert!(super::markdown_summary_folds(&events, None, &containers).is_empty());
+            assert!(super::markdown_summary_folds(&src, &events, None, &containers).is_empty());
             assert!(t0.elapsed().as_millis() < 500, "{:?}", t0.elapsed());
         }
     }

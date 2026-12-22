@@ -12,7 +12,7 @@ use crate::merge::merge;
 use crate::model::{Block, RawKind};
 use crate::read::{Span, parse_blocks, parse_blocks_with_heading_spans, split, split_index, with_ref_defs_arc};
 use crate::refdefs::RefDefs;
-use crate::write::write_block;
+use crate::write::{joins_text_above, write_block};
 
 fn is_index_run(block: &Block) -> bool {
     matches!(block, Block::Raw { kind: RawKind::IndexRun, .. })
@@ -33,6 +33,10 @@ pub struct Slot {
     /// headings inside reparsed containers such as quotes or columns).
     pub(crate) heading_spans: Vec<Option<Range<usize>>>,
 }
+
+/// A block as it will be written: its text, the slot it came from, whether it is still that
+/// slot's kind of block, and whether the text is the slot's own.
+type Resolved<'a> = (Cow<'a, str>, Option<usize>, bool, bool);
 
 /// A block of the document now, and the slot it came from (kept through
 /// edits of that block; `None` for a new block).
@@ -460,6 +464,12 @@ impl Document {
             k < self.slots.len() && self.slots[k].text.is_some() && self.slots[k].node == e.block
         });
         let hit = own.or_else(|| {
+            // A list can hold link definitions no block shows: one that now equals
+            // another still has to be written from its own text.
+            let source = e.origin.and_then(|k| self.slots.get(k)?.text.as_deref());
+            if source.is_some_and(|text| text.contains("]:")) {
+                return None;
+            }
             (*next..self.slots.len())
                 .find(|&k| self.slots[k].text.is_some() && self.slots[k].node == e.block)
         })?;
@@ -474,19 +484,52 @@ impl Document {
         self.slots.get(hit)
     }
 
-    fn resolve_block(&self, e: &Entry, next: &mut usize) -> (Cow<'_, str>, Option<usize>, bool, bool) {
+    fn resolve_block(&self, e: &Entry, next: &mut usize) -> Resolved<'_> {
         if let Some(k) = self.match_slot(e, next) {
             return (Cow::Borrowed(self.slots[k].text.as_deref().unwrap()), Some(k), true, true);
         }
         let origin = e.origin.filter(|&k| self.slots[k].text.is_some());
         let text = match origin {
             Some(k) => with_ref_defs_arc(&self.ref_defs, || {
-                merge(self.slots[k].text.as_deref().unwrap(), &self.slots[k].node, &e.block)
+                let slot = &self.slots[k];
+                let source = slot.text.as_deref().unwrap();
+                let merged = merge(source, &slot.node, &e.block);
+                // A one-line slot has no line ending of its own for a recovered definition.
+                if !source.contains('\n') && source.contains("]:") && merged.contains('\n') {
+                    let gap = if slot.gap.is_empty() { self.default_blank_gap() } else { &slot.gap };
+                    crate::match_crlf(gap, &merged)
+                } else {
+                    merged
+                }
             }),
             None => write_block(&e.block),
         };
         let same = origin.is_some_and(|k| discriminant(&self.slots[k].node) == discriminant(&e.block));
         (Cow::Owned(text), origin, same, false)
+    }
+
+    /// What follows block `i`, written as `cur`, when the block after it is written as `next`.
+    fn gap_after(
+        &self, i: usize, cur: &Resolved<'_>, next: Option<&Resolved<'_>>, default_gap: &'static str,
+    ) -> &str {
+        let Some((_, next_slot, next_same, next_kept)) = next else {
+            return self.slots.last().map_or("\n", |s| s.gap.as_str());
+        };
+        let (text, Some(k), same, kept) = cur else { return default_gap };
+        let gap = self.slots[*k].gap.as_str();
+        if k + 1 == self.slots.len() || gap.is_empty() {
+            return default_gap;
+        }
+        if has_blank_line(gap) {
+            return gap;
+        }
+        let (block, after) = (&self.blocks[i].block, &self.blocks[i + 1].block);
+        let tight = *next_slot == Some(k + 1)
+            && ((*same && *next_same && (*kept || !text.starts_with('<')))
+                || is_index_run(block)
+                || is_index_run(after))
+            && ((*kept && *next_kept) || !matches!(block, Block::Paragraph(_)) || !joins_text_above(after, false));
+        if tight { gap } else { default_gap }
     }
 
     /// Whether `self.save() == expected`, checked in a single pass without
@@ -495,44 +538,18 @@ impl Document {
         let Some(mut rest) = expected.strip_prefix(&self.lead) else {
             return false;
         };
-        let end_gap = self.slots.last().map(|s| s.gap.as_str()).unwrap_or("\n");
         let n = self.blocks.len();
         let mut next = 0usize;
         let default_gap = self.default_blank_gap();
         let mut cur = (0..n).next().map(|_| self.resolve_block(&self.blocks[0], &mut next));
         for i in 0..n {
-            let (text, slot, same, kept) = cur.take().unwrap();
-            let Some(after_text) = rest.strip_prefix(text.as_ref()) else {
+            let written = cur.take().unwrap();
+            let text: &str = &written.0;
+            let Some(after_text) = rest.strip_prefix(text) else {
                 return false;
             };
-            let last = i + 1 == n;
-            let next_res = (!last).then(|| self.resolve_block(&self.blocks[i + 1], &mut next));
-            let gap = match slot {
-                Some(k) => {
-                    let b = &self.slots[k];
-                    let tight = (same
-                        && next_res
-                            .as_ref()
-                            .is_some_and(|(_, nslot, nsame, _)| *nsame && *nslot == Some(k + 1))
-                        && (kept || !text.starts_with('<')))
-                        || (next_res
-                            .as_ref()
-                            .is_some_and(|(_, nslot, _, _)| *nslot == Some(k + 1))
-                            && (is_index_run(&self.blocks[i].block)
-                                || self.blocks.get(i + 1).is_some_and(|nx| is_index_run(&nx.block))));
-                    if last {
-                        end_gap
-                    } else if k + 1 == self.slots.len() || b.gap.is_empty() {
-                        default_gap
-                    } else if has_blank_line(&b.gap) || tight {
-                        b.gap.as_str()
-                    } else {
-                        default_gap
-                    }
-                }
-                None if last => end_gap,
-                None => default_gap,
-            };
+            let next_res = (i + 1 < n).then(|| self.resolve_block(&self.blocks[i + 1], &mut next));
+            let gap = self.gap_after(i, &written, next_res.as_ref(), default_gap);
             let Some(after_gap) = after_text.strip_prefix(gap) else {
                 return false;
             };
@@ -554,52 +571,22 @@ impl Document {
         if out.len() >= max_bytes {
             return truncate_utf8_prefix(out, max_bytes);
         }
-        let end_gap = self
-            .slots
-            .last()
-            .map(|s| s.gap.as_str())
-            .unwrap_or("\n");
         let n = self.blocks.len();
         let mut next = 0usize;
         let default_gap = self.default_blank_gap();
         let mut cur = (0..n).next().map(|_| self.resolve_block(&self.blocks[0], &mut next));
         for i in 0..n {
-            let (text, slot, same, kept) = cur.take().unwrap();
+            let written = cur.take().unwrap();
+            let text: &str = &written.0;
             // Only the part of the block that fits, and the next block only once it is needed.
             let room = max_bytes - out.len();
             if text.len() >= room {
                 out.push_str(&text[..text.floor_char_boundary(room)]);
                 return out;
             }
-            out.push_str(&text);
-            let last = i + 1 == n;
-            let next_res = (!last).then(|| self.resolve_block(&self.blocks[i + 1], &mut next));
-            let gap = match slot {
-                Some(k) => {
-                    let b = &self.slots[k];
-                    let tight = (same
-                        && next_res
-                            .as_ref()
-                            .is_some_and(|(_, nslot, nsame, _)| *nsame && *nslot == Some(k + 1))
-                        && (kept || !text.starts_with('<')))
-                        || (next_res
-                            .as_ref()
-                            .is_some_and(|(_, nslot, _, _)| *nslot == Some(k + 1))
-                            && (is_index_run(&self.blocks[i].block)
-                                || self.blocks.get(i + 1).is_some_and(|nx| is_index_run(&nx.block))));
-                    if last {
-                        end_gap
-                    } else if k + 1 == self.slots.len() || b.gap.is_empty() {
-                        default_gap
-                    } else if has_blank_line(&b.gap) || tight {
-                        &b.gap
-                    } else {
-                        default_gap
-                    }
-                }
-                None if last => end_gap,
-                None => default_gap,
-            };
+            out.push_str(text);
+            let next_res = (i + 1 < n).then(|| self.resolve_block(&self.blocks[i + 1], &mut next));
+            let gap = self.gap_after(i, &written, next_res.as_ref(), default_gap);
             out.push_str(gap);
             if out.len() >= max_bytes {
                 return truncate_utf8_prefix(out, max_bytes);
@@ -618,44 +605,19 @@ impl Document {
     }
 
     fn write_into(&self, mut ranges: Option<&mut Vec<Range<usize>>>) -> String {
-        let end_gap = self.slots.last().map(|s| s.gap.as_str()).unwrap_or("\n");
         let mut next = 0;
         let written: Vec<_> = self.blocks.iter().map(|e| self.resolve_block(e, &mut next)).collect();
         let default_gap = self.default_blank_gap();
         let mut out = self.lead.clone();
         let n = written.len();
         for i in 0..n {
-            let (text, slot, same, kept) = &written[i];
-            let last = i + 1 == n;
             let start = out.len();
-            out.push_str(text);
+            out.push_str(&written[i].0);
             let end = out.len();
             if let Some(r) = ranges.as_deref_mut() {
                 r.push(start..end);
             }
-            let gap = match *slot {
-                Some(k) => {
-                    let b = &self.slots[k];
-                    let tight = (*same
-                        && written.get(i + 1).is_some_and(|(_, nslot, nsame, _)| *nsame && *nslot == Some(k + 1))
-                        && (*kept || !text.starts_with('<')))
-                        || (written.get(i + 1).is_some_and(|(_, nslot, _, _)| *nslot == Some(k + 1))
-                            && (is_index_run(&self.blocks[i].block)
-                                || self.blocks.get(i + 1).is_some_and(|nx| is_index_run(&nx.block))));
-                    if last {
-                        end_gap
-                    } else if k + 1 == self.slots.len() || b.gap.is_empty() {
-                        default_gap
-                    } else if has_blank_line(&b.gap) || tight {
-                        b.gap.as_str()
-                    } else {
-                        default_gap
-                    }
-                }
-                None if last => end_gap,
-                None => default_gap,
-            };
-            out.push_str(gap);
+            out.push_str(self.gap_after(i, &written[i], written.get(i + 1), default_gap));
         }
         out
     }
