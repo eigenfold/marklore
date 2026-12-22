@@ -106,8 +106,8 @@ pub(crate) fn keep_missing(source: &str, origin: &Block, written: &mut String) {
         None
     });
     missing.sort_by_key(|(_, def)| def.span.start);
-    let gap = if source.contains("\r\n") { "\r\n\r\n" } else { "\n\n" };
-    let end = written.len();
+    let gap = if source.contains("\r\n") || written.contains("\r\n") { "\r\n\r\n" } else { "\n\n" };
+    let mut defs = String::new();
     for (label, def) in missing {
         let key = normalize_label(label);
         if editable.contains(&key) {
@@ -136,17 +136,57 @@ pub(crate) fn keep_missing(source: &str, origin: &Block, written: &mut String) {
                 continue;
             }
         }
-        written.push_str(gap);
-        written.push_str(&text);
-    }
-    // An unclosed fence, for example, would swallow the appended definitions.
-    if written.len() > end {
-        let added = extract(&written[end..]);
-        let saved = extract(written);
-        if added.map.iter().any(|(k, v)| saved.map.get(k) != Some(v)) {
-            written.truncate(end);
+        if !defs.is_empty() {
+            defs.push_str(gap);
         }
+        defs.push_str(&text);
     }
+    if defs.is_empty() {
+        return;
+    }
+    let added = extract(&defs);
+    let defs_preserved = |text: &str| {
+        let saved = extract(text);
+        added.map.iter().all(|(k, v)| saved.map.get(k) == Some(v))
+            && present.map.iter().all(|(k, v)| saved.map.get(k) == Some(v))
+            && saved.map.len() == present.map.len() + added.map.len()
+    };
+    let end = written.len();
+    written.push_str(gap);
+    written.push_str(&defs);
+    if defs_preserved(written) {
+        return;
+    }
+    // An unclosed fence or HTML block swallows appended definitions; try prepending
+    // if that leaves every block of the written text unchanged.
+    written.truncate(end);
+    let candidate = format!("{defs}{gap}{written}");
+    let offset = defs.len() + gap.len();
+    if defs_preserved(&candidate) && keeps_tail_blocks(written, &candidate, offset) {
+        *written = candidate;
+    }
+}
+
+/// Whether prepending definitions before `base` leaves every block of `base`
+/// with the same relative span and raw kind.
+fn keeps_tail_blocks(base: &str, candidate: &str, offset: usize) -> bool {
+    let base_spans = crate::read::split(base);
+    let cand_spans = crate::read::split(candidate);
+    let tail_start = cand_spans.partition_point(|s| s.from < offset);
+    if !cand_spans[..tail_start].iter().all(|s| {
+        s.to <= offset
+            && s.raw == Some(RawKind::Other)
+            && is_link_ref_def_source(&candidate[s.from..s.to])
+    }) {
+        return false;
+    }
+    let tail = &cand_spans[tail_start..];
+    tail.len() == base_spans.len()
+        && tail.iter().zip(&base_spans).all(|(c, b)| {
+            c.from.checked_sub(offset) == Some(b.from)
+                && c.to.checked_sub(offset) == Some(b.to)
+                && c.raw == b.raw
+        })
 }
 
 /// Returns `true` when a raw block `source` consists solely of one or more

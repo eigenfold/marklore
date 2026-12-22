@@ -1405,7 +1405,9 @@ type TagAt = (usize, usize);
 /// The folds and wrapper elements open between the blocks of one sequence.
 #[derive(Default)]
 pub(super) struct HtmlBlockState {
-    open: Vec<(String, TagAt)>,
+    /// `(tag_name, tag_at, live)`, where `live` is false once an earlier
+    /// segment boundary already emitted the closing tag.
+    open: Vec<(String, TagAt, bool)>,
     counts: HashMap<String, usize>,
     never_closed: HashSet<TagAt>,
 }
@@ -1416,7 +1418,7 @@ impl HtmlBlockState {
     /// closed, so it renders open.
     pub(super) fn into_start(self) -> Self {
         let mut never_closed = self.never_closed;
-        never_closed.extend(self.open.into_iter().filter(|(name, _)| name == "details").map(|(_, at)| at));
+        never_closed.extend(self.open.into_iter().filter(|(name, _, _)| name == "details").map(|(_, at, _)| at));
         Self { never_closed, ..Self::default() }
     }
 
@@ -1456,11 +1458,12 @@ impl HtmlBlockState {
             let shown = match event {
                 Event::InlineHtml(html) => {
                     let raw = super::unmask(html, marker);
-                    let image = parse_export_img_tag(&raw).is_some();
-                    if !image {
+                    if parse_export_img_tag(&raw).is_some() {
+                        true
+                    } else {
                         text.keeps_inline(&raw, (0, i), &mut out, &mut left_out);
+                        is_visible_void_html(&raw)
                     }
-                    image
                 }
                 Event::Text(t) => !t.trim().is_empty(),
                 Event::Start(Tag::Image { .. }) => true,
@@ -1472,9 +1475,9 @@ impl HtmlBlockState {
             }
             for name in left_out.drain(..) {
                 if self.counts.get(&name).copied().unwrap_or_default() > 0
-                    && let Some(from) = self.open.iter().rposition(|(open, _)| *open == name)
+                    && let Some(from) = self.open.iter().rposition(|(open, _, _)| *open == name)
                 {
-                    ended.extend(self.open[from..].iter().filter(|(name, _)| name == "details").map(|(_, at)| *at));
+                    ended.extend(self.open[from..].iter().filter(|(name, _, _)| name == "details").map(|(_, at, _)| *at));
                     self.close(&name, &mut out);
                 }
             }
@@ -1491,6 +1494,10 @@ impl HtmlBlockState {
         ["ul", "ol"].iter().any(|list| self.counts.get(*list).copied().unwrap_or_default() > 0)
     }
 
+    fn has_live_list(&self) -> bool {
+        self.open.iter().any(|(name, _, live)| *live && matches!(name.as_str(), "ul" | "ol"))
+    }
+
     /// Follows a tag in inline text, which has a state of its own: whether it
     /// is written. A closing tag that nothing in the text opened would end a
     /// container of the page around it, so it is left out and noted in
@@ -1505,14 +1512,23 @@ impl HtmlBlockState {
             return true;
         }
         if closing {
-            let kept = self.close(&name, out);
-            if !kept {
-                left_out.push(name);
-            }
-            return kept;
+            return match self.close_tracked(&name, out) {
+                Some(live) => live,
+                None => {
+                    left_out.push(name);
+                    false
+                }
+            };
         }
-        if name == "li" && !self.has_open_list() {
-            return false;
+        if name == "li" {
+            if !self.has_open_list() {
+                return false;
+            }
+            let live = self.has_live_list();
+            if !self_close {
+                self.open_with(name, at, live);
+            }
+            return live;
         }
         if !self_close {
             self.open(name, at);
@@ -1521,29 +1537,59 @@ impl HtmlBlockState {
     }
 
     fn open(&mut self, name: String, at: TagAt) {
+        self.open_with(name, at, true);
+    }
+
+    fn open_with(&mut self, name: String, at: TagAt, live: bool) {
         *self.counts.entry(name.clone()).or_default() += 1;
-        self.open.push((name, at));
+        self.open.push((name, at, live));
+    }
+
+    fn close_tracked(&mut self, name: &str, out: &mut String) -> Option<bool> {
+        if self.counts.get(name).copied().unwrap_or_default() == 0 {
+            return None;
+        }
+        while let Some((inner, _, live)) = self.open.pop() {
+            *self.counts.get_mut(&inner).unwrap() -= 1;
+            if inner == name {
+                return Some(live);
+            }
+            if live {
+                out.push_str(&format!("</{inner}>"));
+            }
+        }
+        None
     }
 
     pub(super) fn close(&mut self, name: &str, out: &mut String) -> bool {
-        if self.counts.get(name).copied().unwrap_or_default() == 0 {
-            return false;
-        }
-        while let Some((inner, _)) = self.open.pop() {
-            *self.counts.get_mut(&inner).unwrap() -= 1;
-            if inner == name {
-                break;
+        self.close_tracked(name, out).is_some()
+    }
+
+    /// Closes elements still open in the emitted HTML at the end of a segment
+    /// while keeping them on the logical stack so later segments pair with them.
+    pub(super) fn close_segment(&mut self, out: &mut String) {
+        for (name, _, live) in self.open.iter_mut().rev() {
+            if *live {
+                out.push_str(&format!("</{name}>\n"));
+                *live = false;
             }
-            out.push_str(&format!("</{inner}>"));
         }
-        true
     }
 
     pub(super) fn close_all(self, out: &mut String) {
-        for (name, _) in self.open.into_iter().rev() {
-            out.push_str(&format!("</{name}>\n"));
+        for (name, _, live) in self.open.into_iter().rev() {
+            if live {
+                out.push_str(&format!("</{name}>\n"));
+            }
         }
     }
+}
+
+fn is_visible_void_html(raw: &str) -> bool {
+    let Some((closing, tag, rest, _)) = tag_name_and_rest(raw.trim()) else {
+        return false;
+    };
+    !closing && (tag == "hr" || (tag == "input" && sanitize_checkbox_input(rest).is_some()))
 }
 
 pub(crate) fn parse_aligned_img_block(s: &str) -> Option<(&'static str, &str)> {

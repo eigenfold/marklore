@@ -1886,9 +1886,11 @@ fn render_split_inlines(
 
     let mut out = String::new();
     let mut seg_start = 0usize;
+    let mut html_state = HtmlBlockState::default();
     let flush_seg = |slice: &[(Event<'_>, std::ops::Range<usize>)],
                      out: &mut String,
-                     ctx: &mut ExportContext<'_>|
+                     ctx: &mut ExportContext<'_>,
+                     html_state: &mut HtmlBlockState|
      -> Result<(), ExportError> {
         let mut a = 0usize;
         let mut b = slice.len();
@@ -1905,14 +1907,14 @@ fn render_split_inlines(
                 return Ok(());
             }
             if wrap_p {
-                let html = render_inlines(buf, sub, ctx)?;
+                let html = render_inlines_with(buf, sub, ctx, html_state)?;
                 if is_anchor_only_inline(&html) {
                     out.push_str(&format!("<p class=\"anchor-only\">{html}</p>\n"));
                 } else {
                     out.push_str(&format!("<p>{html}</p>\n"));
                 }
             } else {
-                out.push_str(&render_inlines(buf, sub, ctx)?);
+                out.push_str(&render_inlines_with(buf, sub, ctx, html_state)?);
                 out.push('\n');
             }
         }
@@ -1920,7 +1922,7 @@ fn render_split_inlines(
     };
 
     for (k, tex) in splits {
-        flush_seg(&inner_ev[seg_start..k], &mut out, ctx)?;
+        flush_seg(&inner_ev[seg_start..k], &mut out, ctx, &mut html_state)?;
         let f = ctx.formulas.render(tex.trim(), true);
         if let Some(w) = f.warning {
             ctx.push_warning(w);
@@ -1928,7 +1930,7 @@ fn render_split_inlines(
         out.push_str(&format!("<div class=\"math-block\">{}</div>\n", f.html));
         seg_start = k + 1;
     }
-    flush_seg(&inner_ev[seg_start..], &mut out, ctx)?;
+    flush_seg(&inner_ev[seg_start..], &mut out, ctx, &mut html_state)?;
     Ok(out)
 }
 
@@ -2518,6 +2520,16 @@ fn render_inlines(
     events: &[(Event<'_>, std::ops::Range<usize>)],
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
+    let mut html_state = HtmlBlockState::default();
+    render_inlines_with(buf, events, ctx, &mut html_state)
+}
+
+fn render_inlines_with(
+    buf: &ParseBuf<'_>,
+    events: &[(Event<'_>, std::ops::Range<usize>)],
+    ctx: &mut ExportContext<'_>,
+    html_state: &mut HtmlBlockState,
+) -> Result<String, ExportError> {
     let closed_folds = closed_inline_folds(events);
     let marker = buf.marker;
     let mut out = String::new();
@@ -2525,7 +2537,6 @@ fn render_inlines(
     let mut link_emitted: Vec<bool> = Vec::new();
     let mut link_depth = 0usize;
     let mut raw_a_depth = 0usize;
-    let mut html_state = HtmlBlockState::default();
 
     while i < events.len() {
         match &events[i].0 {
@@ -2703,7 +2714,7 @@ fn render_inlines(
         }
         i += 1;
     }
-    html_state.close_all(&mut out);
+    html_state.close_segment(&mut out);
     Ok(out)
 }
 
@@ -3859,6 +3870,9 @@ mod tests {
         for (rest, open) in [
             ("Body</details> after\n", true),
             ("Body</details> ![](https://example.com/a.png)\n", true),
+            ("Body</details> <input type=\"checkbox\">\n", true),
+            ("Body</details> <hr>\n", true),
+            ("Body</details> <input type=\"text\">\n", false),
             ("Body</details> `after`\n", true),
             ("## Body</details> after\n", true),
             ("Body</div> after\n\n</details>\n", true),
@@ -3872,6 +3886,67 @@ mod tests {
             assert_eq!(outer.contains("open=\"\""), open, "{rest}\n{art}");
             assert_eq!(art.matches("<details").count(), art.matches("</details>").count(), "{rest}\n{art}");
         }
+    }
+
+    #[test]
+    fn display_math_inside_inline_fold_or_wrapper_keeps_outer_container() {
+        let assert_balanced = |md: &str, art: &str| {
+            for name in ["div", "details", "ul", "li"] {
+                let opened = art.matches(&format!("<{name}>")).count() + art.matches(&format!("<{name} ")).count();
+                assert_eq!(opened, art.matches(&format!("</{name}>")).count(), "{name}\n{md}\n{art}");
+            }
+        };
+
+        // Inner `<details>` across `$$` leaves outer `<details>` closed around following blocks.
+        let md = "<details>\n<summary>One</summary>\n\nBefore <details><summary>Inner</summary>\n$$\nx\n$$\nx </details> after\n\nStill inside\n\n</details>\n\nAfter\n";
+        let art = article_of(md);
+        let outer = &art[art.find("<details").unwrap()..art.find("One").unwrap()];
+        assert!(!outer.contains("open=\"\""), "{art}");
+        let math_at = art.find("class=\"math-block\"").unwrap();
+        let after_at = art.find(" after</p>").unwrap();
+        let inside_at = art.find("<p>Still inside</p>").unwrap();
+        let outside_at = art.find("<p>After</p>").unwrap();
+        assert!(math_at < after_at && after_at < inside_at && inside_at < outside_at, "{art}");
+        assert!(art[inside_at..outside_at].contains("</details>"), "{art}");
+        assert_balanced(md, &art);
+
+        // Inner `<div>` across `$$` leaves outer `<div align="center">` around following blocks.
+        let md = "<div align=\"center\">\n\nBefore <div>\n$$\nx\n$$\nx </div> after\n\nStill centered\n\n</div>\n";
+        let art = article_of(md);
+        let inside_at = art.find("<p>Still centered</p>").unwrap();
+        let outer_close = art.rfind("</div>").unwrap();
+        let math_at = art.find("class=\"math-block\"").unwrap();
+        let after_at = art.find(" after</p>").unwrap();
+        assert!(math_at < after_at && after_at < inside_at && inside_at < outer_close, "{art}");
+        assert!(!art[after_at..inside_at].contains("</div>"), "{art}");
+        assert!(art[inside_at..].contains("</div>"), "{art}");
+        assert_balanced(md, &art);
+
+        // Outer `<details>` closed after `$$` opens so trailing text stays visible.
+        let md = "<details>\n<summary>One</summary>\n\nBefore\n$$\nx\n$$\nx </details> after\n\nNext\n";
+        let art = article_of(md);
+        let outer = &art[art.find("<details").unwrap()..art.find("One").unwrap()];
+        assert!(outer.contains("open=\"\""), "{art}");
+        let after_at = art.find(" after</p>").unwrap();
+        let next_at = art.find("<p>Next</p>").unwrap();
+        assert!(art[after_at..next_at].contains("</details>"), "{art}");
+        assert_balanced(md, &art);
+
+        // Outer `<details>` closed before `$$` opens so the formula stays visible.
+        let md = "<details>\n<summary>One</summary>\n\nBefore </details>\n$$\nx\n$$\n\nNext\n";
+        let art = article_of(md);
+        let outer = &art[art.find("<details").unwrap()..art.find("One").unwrap()];
+        assert!(outer.contains("open=\"\""), "{art}");
+        let math_at = art.find("class=\"math-block\"").unwrap();
+        let next_at = art.find("<p>Next</p>").unwrap();
+        assert!(art[math_at..next_at].contains("</details>"), "{art}");
+        assert_balanced(md, &art);
+
+        // Inline `<ul>` across `$$` inside a Markdown list keeps outer list balanced.
+        let md = "- Before <ul>\n$$\nx\n$$\nx <li>after</li></ul>\n- Next\n";
+        let art = article_of(md);
+        assert!(art.contains("after") && art.contains("<li>Next</li>"), "{art}");
+        assert_balanced(md, &art);
     }
 
     #[test]
