@@ -278,6 +278,19 @@ impl Editor {
         col.into_any_element()
     }
 
+    /// Whether top-level block `ix` is a footnote definition hidden from its
+    /// inline position in Read mode.
+    fn is_read_footnote_def(&self, ix: usize) -> bool {
+        self.modes.is_read() && self.footnotes.is_def_block(ix)
+    }
+
+    /// Whether top-level block `ix` takes no height of its own in the list
+    /// (a footnote definition hidden in Read mode, or an anchor-only block
+    /// drawn at height 0 by `render_block`).
+    pub(crate) fn block_has_no_row_height(&self, ix: usize) -> bool {
+        self.is_read_footnote_def(ix) || self.places.get(ix).is_some_and(|p| p.anchor)
+    }
+
     pub(crate) fn render_block(&self, this: &Entity<Editor>, ix: usize, window: &mut Window, cx: &App) -> AnyElement {
         #[cfg(feature = "shot")]
         crate::diagram_view::begin_row_render(this.entity_id(), self.doc_rev, ix);
@@ -285,7 +298,7 @@ impl Editor {
         if self.folded_away(ix) {
             return div().into_any_element();
         }
-        let is_read_fn_def = self.modes.is_read() && self.footnotes.is_def_block(ix);
+        let is_read_fn_def = self.is_read_footnote_def(ix);
         let last_visible = (0..self.doc.blocks.len())
             .rev()
             .find(|&j| !self.folded_away(j) && !self.places.get(j).is_some_and(|p| p.anchor));
