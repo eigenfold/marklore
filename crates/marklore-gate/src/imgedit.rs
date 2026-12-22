@@ -2599,7 +2599,7 @@ mod tests {
     fn a_refused_removal_leaves_the_note_the_selection_and_undo_alone() {
         let mut cx = gpui::TestAppContext::single();
         cx.add_empty_window().update(|window, cx| {
-            let src = "- [x] ![A](a.png)\n- [ ] Next _b_\n";
+            let src = "- [x] ![A](a.png)\n\n  - Sub\n- Next _b_\n";
             let editor = crate::editor::state_tests::test_editor("refused.md".into(), src, cx);
             let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::List(0, 0)], cell: None };
             let at = ImagePlace { line, index: 0 };
@@ -2627,7 +2627,7 @@ mod tests {
             crate::editor::enable_test_clipboard();
             let first = [marklore_core::edit::Step::List(0, 0)];
             for (block, src) in [
-                (0, "- [x] ![A](a.png)\n- [ ] Next _b_\n"),
+                (0, "- [x] ![A](a.png)\n\n  - Sub\n- Next _b_\n"),
                 (1, "Text\n- ![A](a.png)\n"),
             ] {
                 let editor = crate::editor::state_tests::test_editor("kbd-refused.md".into(), src, cx);
@@ -2659,10 +2659,12 @@ mod tests {
                 }
             }
 
-            let accepted = "- [x] ![A](a.png)\n\n  > Quote\n\n- [ ] Next _b_\n";
-            let want = "- [x] \n  > Quote\n\n- [ ] Next _b_\n";
             let at = ImagePlace { line: TextPath { block: 0, steps: first.to_vec(), cell: None }, index: 0 };
-            for op in [0, 1, 2] {
+            let accepted_cases = [
+                ("- [x] ![A](a.png)\n- [ ] Next _b_\n", "- [x] \n- [ ] Next _b_\n"),
+                ("- [x] ![A](a.png)\n\n  > Quote\n\n- [ ] Next _b_\n", "- [x] \n  > Quote\n\n- [ ] Next _b_\n"),
+            ];
+            for ((accepted, want), op) in accepted_cases.into_iter().flat_map(|case| [0, 1, 2].map(|op| (case, op))) {
                 crate::editor::write_test_clipboard_item(gpui::ClipboardItem::new_string("KEEP".into()));
                 let editor = crate::editor::state_tests::test_editor("kbd-accepted.md".into(), accepted, cx);
                 editor.update(cx, |ed, cx| {
