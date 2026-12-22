@@ -544,6 +544,18 @@ fn starts_below_box(item: &ListItem) -> bool {
         })
 }
 
+/// Whether the list's first line is a bare marker. Right under text that is no list: `-` makes
+/// the text a heading, and any other marker joins it.
+fn starts_bare(list: &Block, escaping: bool) -> bool {
+    let Block::List { items, .. } = list else { return false };
+    items.first().is_some_and(|item| {
+        item.task.is_none()
+            && item.blocks.first().is_none_or(|b| {
+                matches!(b, Block::Paragraph(text) if write_paragraph_inlines(text, escaping).is_empty())
+            })
+    })
+}
+
 fn write_item(item: &ListItem, marker: &str, tight: bool, escaping: bool) -> String {
     let mut body = String::new();
     if let Some(done) = item.task {
@@ -560,7 +572,9 @@ fn write_item(item: &ListItem, marker: &str, tight: bool, escaping: bool) -> Str
         // An item with nothing on its first line ends at a blank line, so
         // there the next block follows on the next line.
         if k > 0 || starts_below_box(item) {
-            let close = body.len() == head || (tight && matches!(b, Block::List { .. }));
+            let under_text = k > 0 && matches!(item.blocks[k - 1], Block::Paragraph(_));
+            let close = body.len() == head
+                || (tight && matches!(b, Block::List { .. }) && !(under_text && starts_bare(b, escaping)));
             body.push_str(if close { "\n" } else { "\n\n" });
         }
         body.push_str(&write_with(b, escaping));
@@ -820,6 +834,24 @@ mod tests {
     }
 
     #[test]
+    fn an_emptied_sublist_item_leaves_the_text_above_it_text() {
+        for (src, want) in [
+            ("- a\n  - b\n", "- a\n\n  - \n"),
+            ("- a\n  1. b\n", "- a\n\n  1. \n"),
+            ("- a\n  - b\n  - c\n", "- a\n\n  - \n  - c\n"),
+        ] {
+            let mut doc = Document::open(src);
+            let path = TextPath { block: 0, steps: vec![Step::List(0, 1), Step::List(0, 0)], cell: None };
+            doc.delete_range(&path, 0, 1);
+            let saved = doc.save();
+            assert_eq!(saved, want, "from {src:?}");
+            let back = Document::open(&saved);
+            let Block::List { items, .. } = &back.blocks[0].block else { panic!("{saved:?}") };
+            assert!(matches!(items[0].blocks.as_slice(), [Block::Paragraph(_), Block::List { .. }]), "{saved:?}");
+        }
+    }
+
+    #[test]
     fn emptying_list_item_text_keeps_following_quote_code_or_heading() {
         use crate::edit::block_at;
         use crate::model::RawKind;
@@ -838,6 +870,8 @@ mod tests {
             ("> - ", ">   ", &quoted[..]),
         ] {
             let is_task = prefix.contains("[ ]");
+            // A bare `-` right under the text would make it a heading.
+            let emptied = if prefix == "- a\n  - " { "- a\n\n  - " } else { prefix };
             let check_write_block = is_task && steps.len() == 1;
             for (body, kind) in [
                 ("> Quote", "quote"),
@@ -847,7 +881,7 @@ mod tests {
                 let body_lines: String = body.lines().map(|line| format!("{indent}{line}\n")).collect();
                 for gap in [format!("{}\n", indent.trim_end()), String::new()] {
                     let lf_src = format!("{prefix}text\n{gap}{body_lines}");
-                    let lf_want = format!("{prefix}\n{body_lines}");
+                    let lf_want = format!("{emptied}\n{body_lines}");
                     for (src, want) in [
                         (lf_src.clone(), lf_want.clone()),
                         (lf_src.replace('\n', "\r\n"), lf_want.replace('\n', "\r\n")),

@@ -1151,16 +1151,18 @@ impl Editor {
     /// Takes image `at` out as one undo step. In a list or quote the caret stays where the image
     /// was: in what is left of its line, else in the text next to it.
     fn apply_image_removal(&mut self, edit: LayoutEdit, at: &ImagePlace, cx: &mut Context<Self>) -> bool {
-        let off = self.image_atom_offset(at).unwrap_or(0);
-        self.apply_image_layout_landing(Some(edit), Some((&at.line, off)), cx)
+        self.apply_image_layout_landing(Some(edit), Some(at), cx)
     }
 
-    /// The caret for a line of images in a list or quote that lost the one at `off`.
-    fn landing_after_image(&self, line: &TextPath, off: usize) -> Option<Caret> {
+    /// The caret for a line of images in a container that lost image `at`: before the image now in
+    /// its place, else at the line's end. A column's line is written anew, so offsets from before
+    /// the removal say nothing.
+    fn landing_after_image(&self, at: &ImagePlace) -> Option<Caret> {
+        let line = &at.line;
         let (_, holder) = line.steps.split_last()?;
         let len = |path: &TextPath| self.doc.flat(path).map(|flat| flat.text.len());
         if let Some(len) = len(line) {
-            return Some(Caret { path: line.clone(), at: off.min(len) });
+            return Some(Caret { path: line.clone(), at: self.image_atom_offset(at).unwrap_or(len) });
         }
         let texts = self.doc.text_paths_in(line.block);
         let next = texts.iter().find(|path| *path > line);
@@ -1179,7 +1181,7 @@ impl Editor {
     fn apply_image_layout_landing(
         &mut self,
         edit: Option<LayoutEdit>,
-        removed: Option<(&TextPath, usize)>,
+        removed: Option<&ImagePlace>,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.image_editing() {
@@ -1199,7 +1201,7 @@ impl Editor {
             self.active = None;
             let block = range.start.min(self.doc.blocks.len().saturating_sub(1));
             self.caret = removed
-                .and_then(|(line, off)| self.landing_after_image(line, off))
+                .and_then(|at| self.landing_after_image(at))
                 .or_else(|| {
                     let leaves = self.doc.leaf_paths();
                     let path = leaves.iter().find(|p| p.block >= block).or(leaves.first())?.clone();
@@ -2722,6 +2724,36 @@ mod tests {
                     assert_eq!((ed.caret.path.steps.as_slice(), ed.caret.at), ([want.0].as_slice(), want.1), "{src:?} {index}");
                 });
             }
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_caret_after_an_image_leaves_a_column_is_at_the_next_one() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            // Two spaces after A: the column's line is written again with one.
+            let src = "<div class=\"columns\">\n<div class=\"column\" data-width=\"50%\">\n\n![A](a.png)  ![B](b.png) ![C](c.png)\n\n</div>\n<div class=\"column\" data-width=\"50%\">\n\nText\n\n</div>\n</div>\n";
+            let editor = crate::editor::state_tests::test_editor("col.md".into(), src, cx);
+            let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::Column(0, 0)], cell: None };
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                ed.select_image(ImagePlace { line: line.clone(), index: 1 }, cx);
+                ed.delete_forward(cx);
+                let removed = ed.file_text();
+                assert!(!removed.contains("b.png") && removed.contains("a.png") && removed.contains("c.png"), "{removed:?}");
+                let next = ed.image_atom_offset(&ImagePlace { line: line.clone(), index: 1 });
+                assert_eq!((&ed.caret.path, Some(ed.caret.at)), (&line, next), "before C");
+                assert!(ed.doc.flat(&line).unwrap().text.is_char_boundary(ed.caret.at));
+                ed.delete_back(cx);
+                assert!(ed.file_text().contains("a.png") && ed.file_text().contains("c.png"), "only the gap goes");
+                for _ in 0..2 {
+                    ed.undo(&crate::editor::Undo, window, cx);
+                }
+                assert_eq!(ed.file_text(), src);
+                ed.redo(&crate::editor::Redo, window, cx);
+                assert_eq!(ed.file_text(), removed);
+            });
         });
     }
 
