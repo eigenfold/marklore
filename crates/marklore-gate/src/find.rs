@@ -963,8 +963,9 @@ impl FindInput {
                         });
                     }
                 });
-            } else if let Some(cb) = self.on_event.clone() {
-                cb(FindInputEvent::Submit, window, cx);
+            } else if self.on_event.is_some() {
+                // The host reads this field: it takes the text once this update is over, then the save runs.
+                self.emit_editor(FindInputEvent::Submit, window, cx);
                 window.defer(cx, |w, cx| {
                     w.dispatch_action(Box::new(crate::editor::Save), cx);
                 });
