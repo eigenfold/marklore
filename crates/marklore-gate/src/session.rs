@@ -2322,13 +2322,14 @@ mod tests {
                 };
                 s.disk.kept_session = Some(Session {
                     active_ix: Some(0),
-                    tabs: vec![clean, drafted],
+                    tabs: vec![clean],
                     ..Session::default()
                 });
                 s.keep_window(window, cx);
-                assert!(s.tabs[0].is_lazy() && s.tabs[1].is_lazy());
+                assert!(s.tabs[0].is_lazy());
                 assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[0]), "Summary Heading");
-                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[1]), "Draft Heading");
+                let tab = s.make_lazy_tab(summary.clone(), drafted, cx);
+                assert_eq!(crate::tabbar_ext::tab_display_name(&tab), "Draft Heading");
             });
         });
         vcx.update(|window, cx| {

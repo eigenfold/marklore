@@ -1383,15 +1383,12 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
             }
         })
         .on_click(move |ev: &ClickEvent, window, cx| {
+            // A moved row let go over its old place: the page ends the move.
+            if ed_row_click.read(cx).is_moving_index_row() {
+                return;
+            }
             cx.stop_propagation();
             ed_row_click.update(cx, |e, cx| {
-                let suppressed = e
-                    .index_view
-                    .as_mut()
-                    .is_some_and(|ix| std::mem::take(&mut ix.suppress_next_click));
-                if suppressed {
-                    return;
-                }
                 window.focus(&e.focus, cx);
                 if let Some(ix) = &mut e.index_view {
                     ix.focused_ix_id = Some(row_ix_id.clone());
@@ -1946,15 +1943,11 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
             }
         })
         .on_click(move |_, window, cx| {
+            if ed_o.read(cx).is_moving_index_row() {
+                return;
+            }
             cx.stop_propagation();
             ed_o.update(cx, |e, cx| {
-                let suppressed = e
-                    .index_view
-                    .as_mut()
-                    .is_some_and(|ix| std::mem::take(&mut ix.suppress_next_click));
-                if suppressed {
-                    return;
-                }
                 actions::open_index_target(e, 
                     Some(cp.clone()),
                     cp.parent().map(Path::to_path_buf),

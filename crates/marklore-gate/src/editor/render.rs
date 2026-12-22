@@ -754,6 +754,10 @@ impl Render for Editor {
             .on_action(cx.listener(|e, _: &crate::bubble::FocusBubble, window, cx| {
                 e.focus_bubble(window, cx);
             }))
+            // Before the click of a listed row, which keeps the event from the page.
+            .capture_any_mouse_up(cx.listener(|e, ev: &gpui::MouseUpEvent, _, _| {
+                if ev.button == MouseButton::Left { e.end_index_press(); }
+            }))
             .on_mouse_up(MouseButton::Left, cx.listener(|e, ev: &gpui::MouseUpEvent, window, cx| {
                 if !e.handle_index_drag_up(ev.position, cx) { e.release_at(ev, window, cx); }
             }))
