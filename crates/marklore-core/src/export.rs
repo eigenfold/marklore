@@ -1498,14 +1498,16 @@ fn render_nested_markdown(src: &str, ctx: &mut ExportContext<'_>) -> Result<Stri
 
 const MAX_INLINE_FOOTNOTE_DEPTH: usize = 16;
 
-fn supports_nested_custom_folds(src: &str, ref_defs: &crate::refdefs::RefDefs, inline_depth: usize) -> bool {
+fn supports_nested_custom_folds(
+    src: &str, ref_defs: &crate::refdefs::RefDefs, inline_depth: usize, column_depth: usize,
+) -> bool {
     if !src.contains('<') {
         return true;
     }
     let prep = prepare_export_source(src);
     let events = parse_nested_events(&prep.parse_src, ref_defs);
     let columns = ColumnEvents::new(&prep.parse_src);
-    supports_custom_folds(&prep, &events, ref_defs, inline_depth, &[], &columns)
+    supports_custom_folds(&prep, &events, ref_defs, inline_depth, column_depth, &columns)
 }
 
 fn supports_inline_footnote(
@@ -1519,7 +1521,7 @@ fn supports_inline_footnote(
         && token.kind == crate::mathdelim::MathTokenKind::InlineFootnote
     {
         let body = unmask(&prep.orig_src[start + 2..token.end - 1], prep.marker);
-        supports_nested_custom_folds(&body, ref_defs, inline_depth + 1)
+        supports_nested_custom_folds(&body, ref_defs, inline_depth + 1, 0)
     } else {
         true
     }
@@ -1530,7 +1532,7 @@ fn supports_custom_folds(
     events: &[(Event<'_>, std::ops::Range<usize>)],
     ref_defs: &crate::refdefs::RefDefs,
     inline_depth: usize,
-    markdown_folds: &[(usize, std::ops::Range<usize>)], // Document-level folds only: nested bodies pass none.
+    column_depth: usize,
     columns: &ColumnEvents<'_>,
 ) -> bool {
     if prep.crosses_raw_html_boundary {
@@ -1538,8 +1540,15 @@ fn supports_custom_folds(
     }
     let prev_cjk = EXPORT_CJK_MAP.with(|map| map.replace(prep.cjk_map.clone()));
     let _cjk_guard = CjkMapGuard(prev_cjk);
+    let markdown_folds = match column_depth {
+        _ if inline_depth != 0 => Vec::new(),
+        0 => markdown_summary_folds(&prep.orig_src, events, prep.marker, &columns.containers),
+        // The reader stops building columns at columns::MAX_COL_DEPTH.
+        1..=16 => export_html::container_folds(&prep.orig_src, events, prep.marker, false).unwrap_or_default(),
+        _ => Vec::new(),
+    };
     let supports_columns = |cols: &[crate::columns::Column]| {
-        cols.iter().all(|col| supports_nested_custom_folds(&col.body, ref_defs, inline_depth))
+        cols.iter().all(|col| supports_nested_custom_folds(&col.body, ref_defs, inline_depth, column_depth + 1))
     };
 
     // Details may cross adjacent blocks inside a Markdown container.
@@ -1608,8 +1617,7 @@ fn custom_fold_events<'a>(
         return None; // Legacy, as supports_custom_folds decides first; skip the fold scan.
     }
     let events = prep.events();
-    let markdown_folds = markdown_summary_folds(&events, prep.marker, &columns.containers);
-    supports_custom_folds(prep, &events, ref_defs, 0, &markdown_folds, columns).then_some(events)
+    supports_custom_folds(prep, &events, ref_defs, 0, 0, columns).then_some(events)
 }
 
 pub(crate) fn with_export_events<R>(
