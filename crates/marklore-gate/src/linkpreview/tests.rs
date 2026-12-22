@@ -708,6 +708,59 @@ mod suite {
         assert!(!row_lit(false, None, PeekListRow::Search(3)));
     }
 
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_note_not_drawn_since_its_reload_is_previewed_with_its_new_definitions() {
+        gpui::TestAppContext::single().update(|cx| {
+            let ed = crate::editor::state_tests::test_editor("Note.md".into(), "a\n", cx);
+            ed.update(cx, |ed, cx| {
+                ed.apply_document_text("a[^x]\n\n[^x]: note\n".into(), false, cx);
+                let live = super::super::LivePreviewDoc::of(ed, false);
+                assert_eq!((live.doc.blocks.len(), live.doc_rev), (2, ed.doc_rev));
+                assert!(live.footnotes.is_def_block(1), "the definition of the new text is known");
+            });
+        });
+    }
+
+    #[test]
+    fn a_piece_of_a_long_note_joins_no_break_to_an_inner_section() {
+        use super::super::prep::prepare_disk_preview_fast;
+
+        let dir = std::env::temp_dir().join(format!("marklore-partial-break-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let filler = "Paragraph filler line to push the note well past 32 KiB for partial scanning.\n\n".repeat(520);
+        let path = dir.join("long.md");
+        std::fs::write(&path, format!("## Top\n\n{filler}### Sub\n\nq\n\n---\n\n## Next\n\n{filler}")).unwrap();
+        let joined = |allow_partial: bool| {
+            let res = prepare_disk_preview_fast(
+                path.clone(),
+                None,
+                &PeekLocation::Anchor("sub".into()),
+                16.0,
+                1.6,
+                512.0,
+                false,
+                crate::settings::ReadingStyle::Standard,
+                None,
+                true,
+                allow_partial,
+            )
+            .unwrap();
+            assert_eq!(res.pending_upgrade.is_some(), allow_partial);
+            let bundle = &res.prepared.bundle;
+            let rule = bundle
+                .doc
+                .blocks
+                .iter()
+                .position(|e| matches!(e.block, Block::Raw { kind: marklore_core::RawKind::Rule, .. }))
+                .expect("the break is in the piece");
+            bundle.sections.joined_at(rule).map(str::to_string)
+        };
+        assert_eq!(joined(true), None, "the piece lacks Top, which ends there too");
+        assert_eq!(joined(false).as_deref(), Some("top"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn partial_preview_preserves_scanner_target_over_compatibility_alias() {
         use super::super::prep::prepare_disk_preview_fast;

@@ -565,6 +565,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 已接受 {accepted} 处，写入草稿，按 Ctrl+S 保存	Accepted {accepted} into the draft; press Ctrl+S to save
 已撤销上次改名/移动	Last rename or move undone
 已撤销上次改名/移动；{} 个文件之后又有修改，未还原：{}	Last rename or move undone; {} file(s) changed since were left as they are: {}
+已将标题改为“{to_display}”	Title changed to “{to_display}”
+已更新目录条目	Index entry updated
 已改名为“{to_display}”	Renamed to “{to_display}”
 已改名，{total} 篇笔记中的链接已更新	Renamed. Links updated in {total} note(s)
 已断开 {}	{} disconnected
@@ -584,6 +586,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 已移到“{to}”，但原来的“{from}”未能删除：{e}	Moved to “{to}”, but the original “{from}” could not be deleted: {e}
 已移除指向“{target_name}”的链接	Removed the links to “{target_name}”
 已移除指向“{}”的链接	Removed the links to “{}”
+未能统一名字	Could not unify names
+已重命名 {moved} 个文件，更新了 {total} 个文件的内容	Renamed {moved} file(s) and updated the contents of {total} file(s)
 已统一 {changed} 篇笔记的名字，更新了 {total} 个文件	Names of {changed} notes unified; {total} files updated
 已被系统禁用，可在启动管理中启用	Disabled by Windows; enable it in Startup apps
 已被系统禁用，请在启动管理中启用	Disabled by Windows; enable in Startup apps
@@ -796,6 +800,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 无效程序路径	Invalid program path
 无效路径	Invalid path
 无效链接	Invalid link
+无法读取之前的撤销记录，未改动任何文件：{e}	Could not read the previous undo record. No files were changed. {e}
+撤销记录未能保存：{e}	Could not save the undo record. {e}
 无法保存撤销记录，未改动任何文件：{e}	Could not save undo record; no files were changed: {e}
 无法关闭 PDF 排版进程	Cannot close PDF layout process
 无法写入图片：{e}	Could not write image: {e}
@@ -1004,6 +1010,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 每次最多拖入 100 个文件	You can drop up to 100 files at a time
 每篇另起一页	Start each note on a new page
 每行一项“名称: 值”；{title} 为文件名，{date}、{time}、{datetime} 为当时的日期和时间。右键笔记“添加默认属性”也用它，已有的属性不变	One “name: value” per line; {title} is the file name, {date}, {time} and {datetime} the date and time then. “Add default properties” in a note's right-click menu uses it too, keeping the properties it has
+没有删除图片：删除会改动笔记的其他内容，可在源码模式中删除	The image was not removed: that would change other parts of the note. You can remove it in Source mode
 没有匹配的笔记	No matching notes
 没有匹配的笔记或文件夹	No matching notes or folders
 没有可导出的笔记	No note to export
@@ -1249,7 +1256,9 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 返回上一篇预览 (Alt+←)	Previous preview (Alt+←)
 返回全部文件夹 (Esc / Alt+←)	Back to all folders (Esc / Alt+←)
 还原	Restore
-还原“{failed_name}”失败（{err}）；回滚未完成（{details}），撤销记录未能保存（{save_err}），这次操作无法撤销	Failed to restore “{failed_name}” ({err}); rollback incomplete ({details}), and the undo record could not be saved ({save_err}), so this operation cannot be undone
+这次操作已无法撤销	This operation can no longer be undone
+操作在“{failed_name}”处失败（{err}）；回滚未完成（{details}），已保留撤销记录	The operation failed at “{failed_name}” ({err}); rollback incomplete ({details}), undo record kept
+操作在“{failed_name}”处失败（{err}）；回滚未完成（{details}），撤销记录未能保存（{save_err}），这次操作无法撤销	The operation failed at “{failed_name}” ({err}); rollback incomplete ({details}), and the undo record could not be saved ({save_err}), so this operation cannot be undone
 之前的撤销记录也未能作废（{e}），请勿用它撤销	the previous undo record could not be invalidated either ({e}); do not use it to undo
 这一列右对齐	Align column right
 这一列居中	Center column
@@ -1295,6 +1304,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 链接	Link
 链接到本笔记（{}）	Linking to this note ({})
 链接地址	Link address
+链接已修复，但无法重新读取文件，编辑器未更新	The link was repaired, but the editor wasn't updated because the file couldn't be read back
 链接已改为指向“{name}”	The link now points to “{name}”
 链接已改为指向“{to_name}”	The link now points to “{to_name}”
 链接或文件路径	Link or file path

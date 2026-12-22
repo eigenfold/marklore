@@ -1502,15 +1502,7 @@ impl Shell {
             .iter()
             .find(|t| t.editor().is_some() && marklore_core::backlinks::path_key(&t.path) == target_key)?;
         let tab_ed = tab.editor()?.read(cx);
-        (!tab_ed.is_diff()).then(|| crate::linkpreview::LivePreviewDoc {
-            doc: tab_ed.doc.clone(),
-            places: tab_ed.places.clone(),
-            footnotes: std::sync::Arc::clone(&tab_ed.footnotes),
-            doc_rev: tab_ed.doc_rev,
-            draft: tab_ed.dirty,
-            same_scale: true,
-            source: need_source.then(|| tab_ed.doc.save()),
-        })
+        (!tab_ed.is_diff()).then(|| crate::linkpreview::LivePreviewDoc::of(tab_ed, need_source))
     }
 
     pub(super) fn build_note_peek(style: TextStyle, cx: &mut Context<Self>) -> Entity<crate::linkpreview::NotePeek> {

@@ -974,4 +974,53 @@ mod suite {
             assert_eq!(f32::from(q.origin.x - bar.origin.x), 9.0);
         });
     }
+
+    /// Every field that hands its text to a host (image box, insert form, code language): the host
+    /// reads the field, which must not happen while the field handles the key.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn ctrl_s_in_a_hosted_field_hands_over_the_text_and_then_saves() {
+        use gpui::prelude::*;
+        use gpui::{Context, Entity, Window, div};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        type Steps = Rc<RefCell<Vec<String>>>;
+        struct Host(Entity<FindInput>, Steps);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let steps = self.1.clone();
+                div()
+                    .size_full()
+                    .on_action(move |_: &crate::editor::Save, _, _| steps.borrow_mut().push("save".into()))
+                    .child(self.0.clone())
+            }
+        }
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(crate::find::bind_keys);
+        let steps = Steps::default();
+        let (host, vcx) = cx.add_window_view(|_, cx| {
+            let handed = steps.clone();
+            let input = cx.new(|cx| {
+                let field: gpui::WeakEntity<FindInput> = cx.weak_entity();
+                let on_event = move |ev: FindInputEvent, _: &mut Window, cx: &mut gpui::App| {
+                    if ev == FindInputEvent::Submit {
+                        handed.borrow_mut().push(field.upgrade().unwrap().read(cx).text.clone());
+                    }
+                };
+                FindInput::new_inner("hosted".into(), "LinkInput", "".into(), false, None, Some(Rc::new(on_event)), cx)
+            });
+            Host(input, steps.clone())
+        });
+        vcx.update(|window, cx| {
+            let input = host.read(cx).0.clone();
+            input.update(cx, |f, cx| f.set_text("typed", cx));
+            window.focus(&input.read(cx).focus_handle(cx), cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("ctrl-s");
+        vcx.run_until_parked();
+        assert_eq!(*steps.borrow(), ["typed", "save"]);
+    }
 }

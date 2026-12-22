@@ -32,7 +32,7 @@ use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, ROW_H, SEP_H, step_list_cu
 use crate::find::SearchEvent;
 use crate::shell::Shell;
 
-pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveReport, ShellApply, TreeOpJob, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, sync_ai_moves};
+pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveReport, ShellApply, TreeOpJob, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, remap_queued_paths, sync_ai_moves};
 // Live once shell.rs moves its 5 queue fields into `TreeWriteQueue`.
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use queue::TreeWriteQueue;
@@ -882,8 +882,25 @@ impl TreeDialog {
 
 pub struct ShellToast {
     pub message: String,
-    pub can_undo: bool,
+    pub move_id: Option<u64>,
     pub gen_id: u64,
+}
+
+/// Saves the undo record that stays after a rename or move, with what its drafts took (`updates`).
+/// None when there is none to keep: the one saved ahead is removed.
+fn save_last_move(
+    mut undo: Option<UndoBatch>,
+    updates: Vec<PendingDraftUndoUpdate>,
+    backups: &Path,
+    file: &Path,
+) -> (Option<UndoBatch>, Option<String>) {
+    let updates: Vec<_> = updates.into_iter().map(|u| (u.path, u.live_before, u.applied)).collect();
+    let saved = match &mut undo {
+        Some(undo) => undo.apply_draft_updates_and_save(&updates, backups, file),
+        None => UndoBatch::forget(file)
+            .map_err(|e| tf!("之前的撤销记录也未能作废（{e}），请勿用它撤销", e => e)),
+    };
+    (undo, saved.err())
 }
 
 pub(super) fn render_checkbox(
@@ -992,7 +1009,7 @@ impl Shell {
         let gen_id = self.toast_gen;
         self.toast = Some(ShellToast {
             message: message.into(),
-            can_undo,
+            move_id: self.last_move_token().filter(|_| can_undo),
             gen_id,
         });
         cx.notify();
@@ -2523,6 +2540,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AppliedOutcome {
         let mut patched_count = 0usize;
+        let mut patched_links = 0usize;
         let mut skipped_conflicts = 0usize;
         self.recent_moved(&outcome.moves);
         let moves_str = queue::outcome_move_paths(&outcome);
@@ -2544,13 +2562,7 @@ impl Shell {
             }
         }
         if !moves_str.is_empty() {
-            // Image inserts and index page writes waiting for their turn follow the same moves.
-            queue::remap_queued_paths(self, &moves_str, &outcome.case_twins);
-            for tab in &self.tabs {
-                if let Some(ed) = tab.editor() {
-                    ed.update(cx, |ed, _| ed.remap_image_jobs(&moves_str));
-                }
-            }
+            queue::remap_queued_paths(self, &moves_str, &outcome.case_twins, cx);
         }
         if !outcome.moves.is_empty() {
             let moves_for_peek = outcome.moves.clone();
@@ -2578,21 +2590,28 @@ impl Shell {
         let mut updated_keys = std::collections::HashSet::new();
         let mut patched_keys = std::collections::HashSet::with_capacity(outcome.draft_patches.len());
         for patch in &outcome.draft_patches {
-            patched_count += 1;
             let key = treeops::path_key(&patch.path.to_string_lossy());
             patched_keys.insert(key.clone());
-            let mut live_before_and_applied = None;
+            let mut live_before_and_applied: Option<(String, treeops::AppliedDraftPatch)> = None;
             for ed in self.tabs.iter().filter_map(|t| (treeops::path_key(&t.path.to_string_lossy()) == key).then(|| t.editor()).flatten()) {
                 let live_before = ed.read(cx).file_text();
                 let applied = ed.update(cx, |ed, cx| ed.apply_draft_patch(patch, cx));
                 skipped_conflicts += applied.skipped_conflicts;
-                if live_before_and_applied.is_none() {
+                if live_before_and_applied.as_ref().is_none_or(|(_, kept)| kept.applied_edits.is_empty()) {
                     live_before_and_applied = Some((live_before, applied));
                 }
             }
+            // A draft closed while the operation ran took nothing: there is nothing to undo in it.
+            let (live_before, applied) = live_before_and_applied.unwrap_or_else(|| {
+                let text = patch.base_text.clone();
+                (text.clone(), treeops::AppliedDraftPatch { text, applied_edits: Vec::new(), skipped_conflicts: 0 })
+            });
+            if !applied.applied_edits.is_empty() {
+                patched_count += 1;
+                patched_links += usize::from(patch.applied_links(&live_before, &applied));
+            }
             if undo.is_some()
-                && let Some((live_before, applied)) = live_before_and_applied
-                && live_before != patch.base_text
+                && (applied.applied_edits.is_empty() || live_before != patch.base_text)
                 && updated_keys.insert(key)
             {
                 pending_updates.push(PendingDraftUndoUpdate {
@@ -2615,7 +2634,7 @@ impl Shell {
         for (tab, ed_ent, ed_id) in self.tabs.iter().filter_map(|t| t.editor().map(|e| (t, e, e.entity_id()))) {
             let key = treeops::path_key(&tab.path.to_string_lossy());
             let reload = reloads.get(&ed_id).filter(|(path, _)| path == &tab.path);
-            if rewritten_keys.contains(&key) {
+            if rewritten_keys.contains(&key) && !ed_ent.read(cx).has_active_input(cx) {
                 let rewrite = disk_rewrite_map.get(&key).copied();
                 let (has_changes, saved_matches) = {
                     let ed = ed_ent.read(cx);
@@ -2626,6 +2645,8 @@ impl Shell {
                         if let Some((path, before, text)) = rewrite.filter(|(path, _, _)| *path == &tab.path) {
                             if ed_ent.update(cx, |ed, cx| queue::reload_clean_editor(ed, path, Some(before), text, cx)) {
                                 self.disk.conflicts.remove(&ed_id);
+                            } else if ed_ent.read(cx).saved_text() != text {
+                                skipped_conflicts += 1;
                             }
                         } else {
                             queue::reread_rewritten_editor(ed_id, tab.path.clone(), ed_ent.read(cx).file_text(), cx);
@@ -2657,8 +2678,15 @@ impl Shell {
                             }
                         }
                     }
-                    queue::RewrittenOpenNoteAction::Skip => {}
+                    queue::RewrittenOpenNoteAction::Skip => {
+                        let after = rewrite.map(|(_, _, after)| after);
+                        skipped_conflicts += queue::rewrite_left_out(patched_keys.contains(&key), ed_ent.read(cx).saved_text(), after);
+                    }
                 }
+            } else if rewritten_keys.contains(&key) {
+                // Something is being typed: the note keeps its text and the reader is told.
+                let after = disk_rewrite_map.get(&key).map(|(_, _, after)| *after);
+                skipped_conflicts += queue::rewrite_left_out(patched_keys.contains(&key), ed_ent.read(cx).saved_text(), after);
             } else if let Some((path, text)) = reload
                 && ed_ent.update(cx, |ed, cx| queue::reload_clean_editor(ed, path, None, text, cx))
             {
@@ -2680,13 +2708,23 @@ impl Shell {
         if !outcome.moves.is_empty() && let Err(e) = self.save_session_now(cx) {
             crate::log(&format!("session not written: {e}"));
         }
-        let deferred_undo = if let Some(undo) = undo {
+        // Only drafts were to change and none did: the record from before stays, and goes back to
+        // disk over the one this operation saved.
+        let nothing_changed = patched_count == 0
+            && undo.as_ref().is_some_and(|u| !u.draft_undos.is_empty() && u.moves.is_empty() && u.writes.is_empty());
+        let recorded_move = undo.is_some() && !nothing_changed;
+        let deferred_undo = undo.and_then(|undo| {
+            if nothing_changed {
+                return Some(queue::with_tree_queue(self, |q| (q.last_move().cloned(), q.last_move_id(), Vec::new())));
+            }
             let move_id = queue::with_tree_queue(self, |q| q.record_move(undo.clone()));
-            (!pending_updates.is_empty()).then_some((undo, move_id, pending_updates))
-        } else {
-            None
-        };
-        AppliedOutcome { patched_count, skipped_conflicts, deferred_undo }
+            (!pending_updates.is_empty()).then_some((Some(undo), move_id, pending_updates))
+        });
+        AppliedOutcome {
+            patched_count, patched_links, skipped_conflicts, recorded_move, deferred_undo,
+            failed: outcome.failed,
+            notices: outcome.notices,
+        }
     }
 
     pub(crate) fn with_conflicts(mut msg: String, skipped_conflicts: usize) -> String {
@@ -2857,11 +2895,11 @@ impl Shell {
     }
 
     pub(crate) fn perform_undo_move(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.last_move_token().is_none() {
+        let Some(move_id) = self.last_move_token() else {
             self.show_toast(t("没有可撤销的改名或移动"), false, cx);
             return false;
-        }
-        queue::enqueue_tree_op(self, TreeOpJob::UndoLastMove { index_origin: None }, window, cx);
+        };
+        self.enqueue_tree_op(TreeOpJob::UndoLastMove { move_id, index_origin: None }, window, cx);
         true
     }
 
@@ -2876,7 +2914,7 @@ impl Shell {
             return;
         }
         queue::enqueue_tree_op(self, 
-            TreeOpJob::UndoLastMove { index_origin: Some((ed_id, pending)) },
+            TreeOpJob::UndoLastMove { move_id: pending.move_id, index_origin: Some((ed_id, pending)) },
             window,
             cx,
         );

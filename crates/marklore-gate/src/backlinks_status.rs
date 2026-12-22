@@ -23,7 +23,7 @@ use marklore_core::backlinks::{parse_line_col_anchor, resolve_note_link};
 use marklore_index::store::Store;
 
 use super::{LinkStatus, store_read};
-use crate::links::find_heading_block;
+use crate::links::AnchorLookup;
 
 /// Every link destination in `doc`, each once, in document order.
 pub(super) fn collect_note_hrefs(doc: &Document) -> Vec<String> {
@@ -42,8 +42,8 @@ pub(super) fn collect_note_hrefs(doc: &Document) -> Vec<String> {
 }
 
 /// Status of a link to an anchor in the note itself (`#...`, or `<#...>` as
-/// the link editor writes it), from `doc` alone; `None` for a link that leaves the note.
-pub(super) fn anchor_status(doc: &Document, href: &str) -> Option<LinkStatus> {
+/// the link editor writes it), from its document alone; `None` for a link that leaves the note.
+pub(super) fn anchor_status(anchors: &AnchorLookup, href: &str) -> Option<LinkStatus> {
     let trimmed = href.trim();
     let dest = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(trimmed);
     let anchor = dest.strip_prefix('#')?;
@@ -51,7 +51,7 @@ pub(super) fn anchor_status(doc: &Document, href: &str) -> Option<LinkStatus> {
     if dec.is_empty() || dec.starts_with("fn") || parse_line_col_anchor(&dec).is_some() {
         return Some(LinkStatus::Ok);
     }
-    Some(if find_heading_block(doc, &dec).is_some() { LinkStatus::Ok } else { LinkStatus::MissingAnchor })
+    Some(if anchors.path(&dec).is_some() { LinkStatus::Ok } else { LinkStatus::MissingAnchor })
 }
 
 /// One link that leaves the note: the file it points to, the anchor it needs
@@ -350,10 +350,10 @@ mod tests {
         let (before, after) = (linked("# Note\n\nd\n"), linked("# Note\n\nd\n\n## Draft\n"));
         assert_eq!(collect_note_hrefs(&before), vec!["<#draft>".to_string()]);
         for href in ["<#draft>", " <#draft> ", "#draft"] {
-            assert_eq!(anchor_status(&before, href), Some(LinkStatus::MissingAnchor), "{href}");
-            assert_eq!(anchor_status(&after, href), Some(LinkStatus::Ok), "{href}");
+            assert_eq!(anchor_status(&AnchorLookup::new(&before), href), Some(LinkStatus::MissingAnchor), "{href}");
+            assert_eq!(anchor_status(&AnchorLookup::new(&after), href), Some(LinkStatus::Ok), "{href}");
         }
-        assert_eq!(anchor_status(&after, "<draft.md#draft>"), None);
+        assert_eq!(anchor_status(&AnchorLookup::new(&after), "<draft.md#draft>"), None);
     }
 
     /// Dropping a real handle while a probe runs stops the worker before the next link.

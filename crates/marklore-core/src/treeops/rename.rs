@@ -959,7 +959,7 @@ pub fn execute_library_rename(
     drafts: &HashMap<String, String>,
     backups: &Path,
     last_move_path: Option<&Path>,
-) -> Result<CommitRenameOutcome, String> {
+) -> Result<CommitRenameOutcome, BatchError> {
     let _lock = lock_tree_writes();
     execute_library_rename_locked(
         Some(root),
@@ -984,7 +984,7 @@ pub fn execute_saved_heading_rename(
     drafts: &HashMap<String, String>,
     backups: &Path,
     last_move_path: Option<&Path>,
-) -> Result<Option<(RenamePlan, OpOutcome)>, String> {
+) -> Result<Option<(RenamePlan, OpOutcome)>, BatchError> {
     let _lock = lock_tree_writes();
     let Some(plan) = plan_saved_rename_inner(root, note, heading, previous, expected_source_id)?
     else {
@@ -1001,7 +1001,7 @@ pub fn execute_saved_heading_rename(
         last_move_path,
     )? {
         CommitRenameOutcome::Committed(outcome) => Ok(Some((plan, outcome))),
-        CommitRenameOutcome::LinksChanged(_) => Err(t("引用链接刚被修改，请重试").to_string()),
+        CommitRenameOutcome::LinksChanged(_) => Err(t("引用链接刚被修改，请重试").into()),
     }
 }
 
@@ -1014,7 +1014,7 @@ pub(super) fn execute_library_rename_locked(
     check_plan_links: bool,
     backups: &Path,
     last_move_path: Option<&Path>,
-) -> Result<CommitRenameOutcome, String> {
+) -> Result<CommitRenameOutcome, BatchError> {
     execute_library_rename_with_hooks(
         root,
         scope,
@@ -1068,7 +1068,7 @@ pub(super) fn execute_library_rename_with_hooks(
         impl FnMut(),
         impl FnMut(usize, &Path),
     >,
-) -> Result<CommitRenameOutcome, String> {
+) -> Result<CommitRenameOutcome, BatchError> {
     let RenameHooks {
         after_validate: mut after_validate_hook,
         index_found: mut index_found_hook,
@@ -1081,7 +1081,7 @@ pub(super) fn execute_library_rename_with_hooks(
     } else if let Some(expected_id) = &plan.source_id
         && path_identity(&plan.source).as_ref() != Some(expected_id)
     {
-        return Err(t("源文件已被修改或替换，请重试").to_string());
+        return Err(t("源文件已被修改或替换，请重试").into());
     }
     after_validate_hook();
 
@@ -1103,7 +1103,7 @@ pub(super) fn execute_library_rename_with_hooks(
     let mut disk_writes: Vec<PreparedDiskWrite> = Vec::new();
     let mut draft_map: HashMap<String, (PathBuf, String, String)> = HashMap::new();
 
-    let transform_own_index = |idx_str: &str, t: &str| -> Option<String> {
+    let transform_own_index = |idx_str: &str, t: &str| -> Option<(String, bool)> {
         let step1 = rename_in_index(t, &plan.old_name, &plan.new_name, plan.entry_title.as_deref());
         let base = step1.as_deref().unwrap_or(t);
         let final_s = if update_links {
@@ -1118,15 +1118,19 @@ pub(super) fn execute_library_rename_with_hooks(
         } else {
             base.to_string()
         };
-        (final_s != t).then_some(final_s)
+        // The entry's own destination changed in step1, before reference rewriting.
+        let rewritten = final_s != base;
+        (final_s != t).then_some((final_s, rewritten))
     };
 
+    let mut index_draft_links = false;
     if let Some(index) = own_index.filter(|_| !is_own_index) {
         let idx_path = index.path.clone();
         let idx_str = idx_path.to_string_lossy().into_owned();
         let idx_key = path_key(&idx_str);
         if let Some(dtext) = drafts.get(&idx_key) {
-            if let Some(next) = transform_own_index(&idx_str, dtext) {
+            if let Some((next, rewritten)) = transform_own_index(&idx_str, dtext) {
+                index_draft_links = rewritten;
                 draft_map.insert(idx_key, (idx_path.clone(), dtext.clone(), next));
             }
         } else {
@@ -1136,11 +1140,11 @@ pub(super) fn execute_library_rename_with_hooks(
             let read = match index.read_at(&idx_path) {
                 Ok(read) => Some(read),
                 Err(_) if fs::symlink_metadata(&idx_path).is_err() => None,
-                Err(_) => return Err(t("关联文件刚被修改，请重试").to_string()),
+                Err(_) => return Err(t("关联文件刚被修改，请重试").into()),
             };
             if let Some((before_bytes, read_id, held)) = read
                 && let Ok((raw_text, bom)) = decode_tree_text(&before_bytes)
-                && let Some(final_text) = transform_own_index(&idx_str, &raw_text)
+                && let Some((final_text, rewritten)) = transform_own_index(&idx_str, &raw_text)
             {
                 after_read_hook(&idx_path);
                 let after_bytes = encode_tree_text(bom, &final_text);
@@ -1153,7 +1157,7 @@ pub(super) fn execute_library_rename_with_hooks(
                         held,
                         before_bytes,
                         after_bytes,
-                        counts_as_link_rewrite: false,
+                        counts_as_link_rewrite: rewritten,
                     });
                 }
             }
@@ -1184,7 +1188,6 @@ pub(super) fn execute_library_rename_with_hooks(
 
     let mut current_affected = Vec::new();
     let mut current_checks = Vec::new();
-    let mut draft_rewritten_count = 0usize;
 
     if update_links && (!moves_str.is_empty() || !plan.anchors.is_empty()) {
         for note in scope.notes() {
@@ -1240,7 +1243,6 @@ pub(super) fn execute_library_rename_with_hooks(
                     } else {
                         draft_map.insert(now_key, (now_path, before_text, after_text));
                     }
-                    draft_rewritten_count += 1;
                 }
                 PreparedNoteLink::Disk {
                     orig_path,
@@ -1266,7 +1268,7 @@ pub(super) fn execute_library_rename_with_hooks(
                             && let Some(src_id) = &plan.source_id
                             && existing.expected_id.as_ref() != Some(src_id)
                         {
-                            return Err(t("源文件已被修改或替换，请重试").to_string());
+                            return Err(t("源文件已被修改或替换，请重试").into());
                         }
                         if let Ok((raw_text, bom)) = decode_tree_text(&existing.after_bytes) {
                             let orig_str = orig_path.to_string_lossy();
@@ -1294,13 +1296,13 @@ pub(super) fn execute_library_rename_with_hooks(
                         // Carry the identity and, for the first chunk, keep
                         // the read's handle open until the write.
                         let Some((read_id, held)) = read else {
-                            return Err(t("关联文件刚被修改，请重试").to_string());
+                            return Err(t("关联文件刚被修改，请重试").into());
                         };
                         let expected_id = if same_path_ci(&orig_path, &plan.source)
                             && plan.source_id.is_some()
                         {
                             if Some(&read_id) != plan.source_id.as_ref() {
-                                return Err(t("源文件已被修改或替换，请重试").to_string());
+                                return Err(t("源文件已被修改或替换，请重试").into());
                             }
                             plan.source_id.clone()
                         } else {
@@ -1334,7 +1336,14 @@ pub(super) fn execute_library_rename_with_hooks(
         return Ok(CommitRenameOutcome::LinksChanged(fresh));
     }
 
-    let draft_patches = finalize_draft_patches(draft_map);
+    let mut draft_patches = finalize_draft_patches(draft_map);
+    if !is_own_index && let Some(key) = &own_index_key {
+        for patch in &mut draft_patches {
+            if path_key(&patch.path.to_string_lossy()) == *key {
+                patch.counts_as_link_rewrite &= index_draft_links;
+            }
+        }
+    }
 
     if !moved
         && plan.entry_title.is_none()
@@ -1366,7 +1375,6 @@ pub(super) fn execute_library_rename_with_hooks(
     let mut draft_undos = build_draft_undos(&draft_patches, &moves, backups)?;
     let (planned_backups, pre_writes) = prepare_backups_for_writes(&disk_writes, backups);
 
-    let prev_last_move = last_move_path.and_then(|p| fs::read(p).ok());
     let pre_undo = (!moves.is_empty() || !pre_writes.is_empty() || !draft_undos.is_empty())
         .then(|| UndoBatch {
             kind: UndoKind::Rename {
@@ -1380,10 +1388,7 @@ pub(super) fn execute_library_rename_with_hooks(
             links: update_links,
             anchors: plan.anchors.clone(),
         });
-    if let (Some(lmp), Some(u)) = (last_move_path, &pre_undo) {
-        u.save_locked(lmp)
-            .map_err(|e| tf!("无法保存撤销记录，未改动任何文件：{e}", e => e))?;
-    }
+    let prev_last_move = UndoBatch::save_ahead(last_move_path, pre_undo.as_ref())?;
 
     after_backups_hook();
     let source_drifted = !moved
@@ -1424,26 +1429,25 @@ pub(super) fn execute_library_rename_with_hooks(
         || own_index_drifted()
         || links_drifted()
     {
-        if let Some(lmp) = last_move_path {
-            restore_previous_last_move(lmp, prev_last_move)
-                .map_err(|e| tf!("未改动任何文件，但之前的撤销记录无法恢复：{e}", e => e))?;
+        if let Some(lmp) = last_move_path.filter(|_| pre_undo.is_some()) {
+            restore_previous_last_move(lmp, prev_last_move)?;
         }
-        return Err(t("关联文件刚被修改，请重试").to_string());
+        return Err(t("关联文件刚被修改，请重试").into());
     }
 
     if moved {
         if let Err(e) = relocate_path_checked(&plan.source, &plan.target, plan.source_id.as_ref()) {
             if let Some(lmp) = last_move_path {
-                let _ = restore_previous_last_move(lmp, prev_last_move);
+                restore_previous_last_move(lmp, prev_last_move)?;
             }
-            return Err(e);
+            return Err(e.into());
         }
     }
 
     let mut writes: Vec<FileRewriteRecord> = Vec::new();
     let mut written_entries: Vec<(&PreparedDiskWrite, FileRewriteRecord)> = Vec::new();
     let mut rewritten_paths = Vec::new();
-    let mut rewritten_count = draft_rewritten_count;
+    let mut rewritten_count = 0usize;
     let mut disk_rewrites: Vec<(PathBuf, String, String)> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
 
@@ -1504,9 +1508,7 @@ pub(super) fn execute_library_rename_with_hooks(
             anchors: plan.anchors.clone(),
         }
     });
-    if let (Some(lmp), Some(u)) = (last_move_path, &undo) {
-        let _ = u.save_locked(lmp);
-    }
+    let notices = keep_last_move(last_move_path, pre_undo.is_some(), undo.as_ref(), prev_last_move);
 
     Ok(CommitRenameOutcome::Committed(OpOutcome {
         target_path: plan.target.clone(),
@@ -1517,7 +1519,7 @@ pub(super) fn execute_library_rename_with_hooks(
         draft_patches,
         disk_rewrites,
         undo,
-        notices: Vec::new(),
+        notices,
         failed,
     }))
 }

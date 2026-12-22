@@ -612,11 +612,11 @@ impl Editor {
         patch: &marklore_core::treeops::DraftPatch,
         cx: &mut Context<Self>,
     ) -> marklore_core::treeops::AppliedDraftPatch {
-        if self.is_diff() {
+        if self.is_diff() || self.has_active_input(cx) {
             return marklore_core::treeops::AppliedDraftPatch {
-                text: self.saved_text().clone(),
+                text: if self.is_diff() { self.saved_text().clone() } else { self.file_text() },
                 applied_edits: Vec::new(),
-                skipped_conflicts: 0,
+                skipped_conflicts: if self.is_diff() { 0 } else { patch.edits.len() },
             };
         }
         if !self.modes.is_source() && !self.modes.sync_echo_guard.get() {
@@ -631,7 +631,7 @@ impl Editor {
             && let Some(src) = self.modes.source.clone()
         {
             src.update(cx, |s, cx| s.apply_text_edits(&applied.applied_edits, cx));
-            let mut old_doc = std::mem::replace(&mut self.doc, Self::open_doc_for_file(&self.file, &applied.text));
+            let mut old_doc = self.replace_doc(Self::open_doc_for_file(&self.file, &applied.text));
             self.undo.materialize_raw_text(&mut old_doc);
             self.caret = sanitize_caret(&self.doc, self.caret.clone());
             self.anchor = None;
@@ -681,7 +681,7 @@ impl Editor {
         }
         let (new_doc, next_diff) = self.open_reader_doc(text);
         self.diff_offsets = next_diff;
-        let mut old = std::mem::replace(&mut self.doc, new_doc);
+        let mut old = self.replace_doc(new_doc);
         let new = &self.doc.blocks;
         let lo = old
             .blocks
@@ -728,6 +728,7 @@ impl Editor {
     pub(crate) fn set_note_peek(&mut self, peek: Entity<crate::linkpreview::NotePeek>) { self.note_peek = Some(peek); }
     pub(crate) fn note_peek(&self) -> Option<&Entity<crate::linkpreview::NotePeek>> { self.note_peek.as_ref() }
     pub(crate) fn leave_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_source_composition(cx);
         self.close_editing_tools(window, cx);
         self.close_ctx_menu(false, window, cx);
         self.close_breadcrumb_menu(cx);
@@ -1973,7 +1974,7 @@ impl Editor {
         }
     }
 
-    fn delete_back(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn delete_back(&mut self, cx: &mut Context<Self>) {
         if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() || self.delete_selected_node(cx) || self.delete_cells(cx) || self.delete_from_gap(false, cx) {
             return;
         }
@@ -1987,10 +1988,8 @@ impl Editor {
                 return cx.notify();
             }
         }
+        if self.delete_selection_with_undo(Kind::Deleting, false, cx) { return; }
         self.checkpoint(Kind::Deleting);
-        if self.delete_selection_and_land(cx) {
-            return;
-        }
         let block = self.caret.path.block;
         if self.caret.at > 0 {
             let f = self.flat();
@@ -2100,7 +2099,7 @@ impl Editor {
         self.delete_forward(cx)
     }
 
-    fn delete_forward(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn delete_forward(&mut self, cx: &mut Context<Self>) {
         if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() || self.delete_selected_node(cx) || self.delete_cells(cx) || self.delete_from_gap(true, cx) {
             return;
         }
@@ -2111,10 +2110,8 @@ impl Editor {
             self.caret.at = next;
             return cx.notify();
         }
+        if self.delete_selection_with_undo(Kind::Deleting, false, cx) { return; }
         self.checkpoint(Kind::Deleting);
-        if self.delete_selection_and_land(cx) {
-            return;
-        }
         let block = self.caret.path.block;
         let f = self.flat();
         if self.caret.at < f.text.len() {
@@ -2217,16 +2214,12 @@ impl Editor {
             return if forward { self.delete_forward(cx) } else { self.delete_back(cx) };
         }
         self.stored_marks = None;
+        if self.delete_selection_with_undo(Kind::Other, false, cx) { return; }
+        let (text, at) = (self.flat().text, self.caret.at);
+        let to = if forward { crate::words::word_right(&text, at) } else { crate::words::word_left(&text, at) };
+        if to == at { return if forward { self.delete_forward(cx) } else { self.delete_back(cx) }; }
         self.checkpoint(Kind::Other);
-        if self.selection_range().is_none() {
-            let text = self.flat().text;
-            let at = self.caret.at;
-            let to = if forward { crate::words::word_right(&text, at) } else { crate::words::word_left(&text, at) };
-            if to == at {
-                return if forward { self.delete_forward(cx) } else { self.delete_back(cx) };
-            }
-            self.anchor = Some(Caret { path: self.caret.path.clone(), at: to });
-        }
+        self.anchor = Some(Caret { path: self.caret.path.clone(), at: to });
         self.delete_selection_and_land(cx);
     }
 
@@ -2404,7 +2397,7 @@ impl Editor {
         self.copy_with_html(cx);
     }
 
-    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_pending_source(cx);
         if !self.editable || self.marked.is_some() || self.touches_raw_html_slot() || (self.selection_range().is_none() && self.cells.sel.is_none() && self.node_selection().is_none()) {
             return;
@@ -2420,9 +2413,7 @@ impl Editor {
             self.cut_cells(cx);
             return;
         }
-        self.checkpoint(Kind::Other);
-        self.copy(&Copy, window, cx);
-        self.delete_selection_and_land(cx);
+        self.delete_selection_with_undo(Kind::Other, true, cx);
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -3072,10 +3063,14 @@ impl Editor {
     /// the file this note saved against: forget its identity so a later save never compares against a stale one.
     pub(crate) fn forget_saved_identity(&mut self) { self.baseline.forget_saved_id(); }
     /// Backlink repair rewrote a file with no unsaved edits: take its text whole, then clear the file id.
-    pub(crate) fn reload_external_text(&mut self, text: &str, cx: &mut Context<Self>) {
+    pub(crate) fn reload_external_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if crate::extsync::editor_dirty_for_sync(self, cx) || self.has_changes() {
+            return false;
+        }
         self.baseline.rebase_keep_id(text.to_string());
         self.replace_whole_document_text(text, cx);
         self.forget_saved_identity();
+        true
     }
     /// Replaces the document and its baseline together (generated folder index title); file id kept.
     /// Only a generated folder index: in any other editor it would drop the draft, so it does nothing.
@@ -3124,16 +3119,16 @@ impl Editor {
         library_root: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        let now_diff = crate::diffview::is_diff(&path);
+        let switching = self.is_diff() != now_diff;
+        if switching {
+            self.commit_edits_quiet(cx);
+        }
         let old_file = std::mem::replace(&mut self.file, path);
         self.library_root = library_root;
         let inv = [old_file, self.file.clone()];
         crate::breadcrumb::invalidate_breadcrumb_cache(Some(&inv));
-        if self.is_diff() != crate::diffview::is_diff(&self.file) {
-            let text = self.note_text();
-            let dirty = self.dirty;
-            self.reconcile_diff_for_path(&text, dirty, cx);
-        }
-        let want = !self.is_diff() && crate::indexview::is_index_file(&self.file);
+        let want = !now_diff && crate::indexview::is_index_file(&self.file);
         if want && self.index_view.is_none() {
             self.index_view = Some(crate::indexview::IndexViewState::new());
         } else if !want {
@@ -3145,6 +3140,10 @@ impl Editor {
         } else if let Some(ix) = &mut self.index_view {
             ix.invalidate_folder();
         }
+        if switching {
+            if now_diff { (self.library_index, self._lib_sub) = (None, None); }
+            self.reconcile_diff_for_path(&self.note_text(), self.dirty, cx);
+        }
         self.refresh_breadcrumb(cx);
         cx.notify();
     }
@@ -3153,7 +3152,7 @@ impl Editor {
         self.drop_overlays_on_doc_replace(cx);
         self.drop_prop_edit();
         let (next_doc, next_diff) = self.open_reader_doc(&text);
-        let mut old_doc = std::mem::replace(&mut self.doc, next_doc);
+        let mut old_doc = self.replace_doc(next_doc);
         self.diff_offsets = next_diff;
         self.undo.materialize_raw_text(&mut old_doc);
         self.editable = self.doc.editable();
@@ -3426,6 +3425,7 @@ impl Editor {
     }
 
     pub(crate) fn commit_pending_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_image_box(cx);
         self.commit_prop_edit(false, window, cx);
         self.flush_source_before_save(cx);
     }
@@ -3437,11 +3437,7 @@ impl Editor {
         if !self.can_save() {
             return None;
         }
-        self.commit_prop_edit_quiet(cx);
-        self.commit_index_title_edit_quiet(cx);
-        self.flush_source_before_save(cx);
-        self.finish_composition(cx);
-        self.finish_math_pop(true, cx);
+        self.commit_edits_quiet(cx);
         self.stamp_modified_before_save(cx);
         Some((
             self.library_root.clone(),
@@ -3474,11 +3470,7 @@ impl Editor {
     }
 
     pub(crate) fn save_file(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
-        self.commit_prop_edit_quiet(cx);
-        self.commit_index_title_edit_quiet(cx);
-        self.flush_source_before_save(cx);
-        self.finish_composition(cx);
-        self.finish_math_pop(true, cx);
+        self.commit_edits_quiet(cx);
         self.stamp_modified_before_save(cx);
         let result = self.write_file();
         if result.is_ok() {
@@ -5071,7 +5063,7 @@ impl Render for Editor {
                             ),
                     )
                     .children(self.render_find_bar(window, cx))
-                    .children(self.render_image_overlay(&this, cx))
+                    .children(self.render_image_overlay(&this))
                     .children(self.render_editing_toolbar(window, cx))
                     .when(!self.has_l3_modal(), |d| {
                         d.children(self.render_bubble(window, cx))

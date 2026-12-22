@@ -64,6 +64,8 @@ enum Raw {
     // The system lost changes (Windows only).
     #[cfg_attr(not(windows), allow(dead_code))]
     Rescan,
+    // A folder was armed too late to have seen them all; what the others saw still holds.
+    Recheck,
 }
 
 /// Pairs `RenamedFrom`/`RenamedTo` records within a single watcher stream so
@@ -92,6 +94,8 @@ pub fn pair_watcher_renames(
 /// after the first one.
 pub struct Coalescer {
     batch: Batch,
+    /// Changes were lost, so the ones gathered tell only part of the story.
+    lost: bool,
     first: Option<Instant>,
     last: Option<Instant>,
     quiet: Duration,
@@ -100,7 +104,7 @@ pub struct Coalescer {
 
 impl Coalescer {
     pub fn new(quiet: Duration, max: Duration) -> Self {
-        Coalescer { batch: Batch::default(), first: None, last: None, quiet, max }
+        Coalescer { batch: Batch::default(), lost: false, first: None, last: None, quiet, max }
     }
 
     fn touch(&mut self, now: Instant) {
@@ -110,7 +114,7 @@ impl Coalescer {
 
     pub fn push_change(&mut self, c: Change, now: Instant) {
         self.touch(now);
-        if self.batch.rescan {
+        if self.lost {
             return;
         }
         // A save reports the same file several times (size, time, data).
@@ -131,7 +135,7 @@ impl Coalescer {
         for c in changes {
             self.push_change(c, now);
         }
-        if self.batch.rescan {
+        if self.lost {
             return;
         }
         for pair in renames {
@@ -142,10 +146,17 @@ impl Coalescer {
     }
 
     pub fn push_rescan(&mut self, now: Instant) {
-        self.touch(now);
-        self.batch.rescan = true;
+        self.push_recheck(now);
+        self.lost = true;
         self.batch.changes.clear();
         self.batch.renames.clear();
+    }
+
+    /// Looks at everything again without dropping the changes seen, so that open notes still
+    /// follow a rename reported by another folder in the same batch.
+    fn push_recheck(&mut self, now: Instant) {
+        self.touch(now);
+        self.batch.rescan = true;
     }
 
     /// When the gathered batch is due, if anything was gathered.
@@ -156,6 +167,7 @@ impl Coalescer {
     pub fn take(&mut self) -> Option<Batch> {
         self.first.take()?;
         self.last = None;
+        self.lost = false;
         Some(std::mem::take(&mut self.batch))
     }
 }
@@ -298,11 +310,45 @@ impl Drop for TargetPoll {
 struct DirWatch {
     key: (PathBuf, bool),
     stop: Arc<Stop>,
+    start: Arc<WatchStart>,
+}
+
+/// A thread existing does not mean that it has armed its first read.
+/// Bound the overlap with target polling even on a hung network share.
+pub(crate) struct WatchStart {
+    ready: Mutex<bool>,
+    changed: std::sync::Condvar,
+    deadline: Instant,
+}
+
+impl WatchStart {
+    fn new() -> Self {
+        Self {
+            ready: Mutex::new(false),
+            changed: std::sync::Condvar::new(),
+            deadline: Instant::now() + POLL * 2,
+        }
+    }
+
+    /// True the first time when it comes after the deadline: target polling has stopped by then, so
+    /// a change made since went unseen and the caller asks for a rescan.
+    fn signal(&self) -> bool {
+        let first = !std::mem::replace(&mut *self.ready.lock().unwrap(), true);
+        self.changed.notify_all();
+        first && Instant::now() >= self.deadline
+    }
+
+    pub(crate) fn wait(&self) {
+        let ready = self.ready.lock().unwrap();
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        drop(self.changed.wait_timeout_while(ready, remaining, |done| !*done).unwrap());
+    }
 }
 
 impl Drop for DirWatch {
     fn drop(&mut self) {
         self.stop.signal();
+        self.start.signal();
     }
 }
 
@@ -389,13 +435,28 @@ impl Watcher {
             let stop = Stop::new();
             let (dir, recursive) = key.clone();
             let (tx, thread_stop) = (tx.clone(), stop.clone());
+            let start = Arc::new(WatchStart::new());
+            let thread_start = start.clone();
             let spawned = std::thread::Builder::new()
                 .name("marklore-watch-dir".into())
-                .spawn(move || watch_dir(dir, recursive, tx, thread_stop));
+                .spawn(move || watch_dir(dir, recursive, tx, thread_stop, &thread_start));
             if spawned.is_ok() {
-                self.dirs.push(DirWatch { key: key.clone(), stop });
+                self.dirs.push(DirWatch { key: key.clone(), stop, start });
             }
         }
+    }
+
+    pub(crate) fn poll_coverage(&self) -> (BTreeSet<(PathBuf, bool)>, Vec<Arc<WatchStart>>) {
+        let mut covered = BTreeSet::new();
+        let mut pending = Vec::new();
+        for dir in &self.dirs {
+            if *dir.start.ready.lock().unwrap() || Instant::now() >= dir.start.deadline {
+                covered.insert(dir.key.clone());
+            } else {
+                pending.push(dir.start.clone());
+            }
+        }
+        (covered, pending)
     }
 
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
@@ -496,6 +557,7 @@ fn collect(rx: mpsc::Receiver<Raw>, inbox: Inbox) {
             Some(Raw::Change(c)) => co.push_change(c, Instant::now()),
             Some(Raw::Events(cs, rs)) => co.push_events(cs, rs, Instant::now()),
             Some(Raw::Rescan) => co.push_rescan(Instant::now()),
+            Some(Raw::Recheck) => co.push_recheck(Instant::now()),
             None => {
                 if let Some(b) = co.take() {
                     inbox.push(b);
@@ -509,19 +571,22 @@ fn collect(rx: mpsc::Receiver<Raw>, inbox: Inbox) {
     inbox.close();
 }
 
-fn watch_dir(dir: PathBuf, recursive: bool, tx: mpsc::Sender<Raw>, stop: Arc<Stop>) {
+fn watch_dir(dir: PathBuf, recursive: bool, tx: mpsc::Sender<Raw>, stop: Arc<Stop>, start: &WatchStart) {
     #[cfg(windows)]
-    if win::watch(&dir, recursive, &tx, &stop) {
+    if win::watch(&dir, recursive, &tx, &stop, start) {
         return;
     }
     #[cfg(windows)]
     crate::log(&format!("watch: {} is polled every {} ms", dir.display(), POLL.as_millis()));
-    poll_dir(&dir, recursive, &tx, &stop);
+    poll_dir(&dir, recursive, &tx, &stop, start);
 }
 
 /// Every `POLL`, the folder's entries compared with the last look.
-fn poll_dir(dir: &Path, recursive: bool, tx: &mpsc::Sender<Raw>, stop: &Stop) {
+fn poll_dir(dir: &Path, recursive: bool, tx: &mpsc::Sender<Raw>, stop: &Stop, start: &WatchStart) {
     let mut before = snapshot(dir, recursive);
+    if start.signal() {
+        let _ = tx.send(Raw::Recheck);
+    }
     while !stop.wait(POLL) {
         let now = snapshot(dir, recursive);
         for c in diff(&before, &now) {
@@ -687,7 +752,7 @@ mod win {
 
     /// Watches until stopped (`true`), or `false` when the folder cannot be
     /// watched this way (the caller then polls it).
-    pub fn watch(dir: &Path, recursive: bool, tx: &mpsc::Sender<Raw>, stop: &Stop) -> bool {
+    pub fn watch(dir: &Path, recursive: bool, tx: &mpsc::Sender<Raw>, stop: &Stop, start: &super::WatchStart) -> bool {
         if stop.event == 0 {
             return false;
         }
@@ -708,6 +773,7 @@ mod win {
         let mut buf = vec![0u32; BUFFER / 4];
         let mut stopped = false;
         let mut pending_from = None;
+        let mut first = true;
         loop {
             let mut ov = Overlapped { internal: 0, internal_high: 0, offset: 0, offset_high: 0, event: ev };
             let ok = unsafe {
@@ -716,6 +782,12 @@ mod win {
             };
             if ok == 0 {
                 break;
+            }
+            if first {
+                if start.signal() {
+                    let _ = tx.send(Raw::Recheck);
+                }
+                first = false;
             }
             let handles = [ev, stop.event];
             let r = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
@@ -819,6 +891,27 @@ mod tests {
     }
 
     #[test]
+    fn a_late_folder_keeps_the_renames_of_the_others() {
+        let t0 = Instant::now();
+        let mut co = Coalescer::new(QUIET, MAX_WAIT);
+        let pair = |n: &str| (PathBuf::from(format!("{n}.md")), PathBuf::from(format!("{n}2.md")));
+        co.push_events(vec![ch("a.md", Action::RenamedFrom)], vec![pair("a")], t0);
+        co.push_recheck(t0);
+        co.push_events(vec![ch("b.md", Action::RenamedFrom)], vec![pair("b")], t0);
+        let b = co.take().unwrap();
+        assert!(b.rescan);
+        assert_eq!(b.renames, [pair("a"), pair("b")]);
+        assert_eq!(b.changes.len(), 2);
+        // Lost changes still drop the partial story.
+        co.push_events(vec![ch("a.md", Action::RenamedFrom)], vec![pair("a")], t0);
+        co.push_recheck(t0);
+        co.push_rescan(t0);
+        co.push_events(vec![ch("b.md", Action::RenamedFrom)], vec![pair("b")], t0);
+        let b = co.take().unwrap();
+        assert!(b.rescan && b.renames.is_empty() && b.changes.is_empty());
+    }
+
+    #[test]
     fn coalescer_drops_repeats_and_overflows_to_a_rescan() {
         let t0 = Instant::now();
         let mut co = Coalescer::new(QUIET, MAX_WAIT);
@@ -877,6 +970,50 @@ mod tests {
         let flat = snapshot(&dir, false);
         assert_eq!(flat.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn target_polling_overlaps_watch_start_until_ready_or_timeout() {
+        let key = (PathBuf::from("outside"), false);
+        let target = key.0.join("note.md");
+        let start = Arc::new(WatchStart::new());
+        let (mut watcher, _inbox) = Watcher::new();
+        let update = |w: &mut Watcher| {
+            let (covered, _) = w.poll_coverage();
+            w.poll_targets(crate::extsync::uncovered_targets(
+                &covered, std::iter::once((target.as_path(), TargetRule::Badge, false, 1, false)),
+            ))
+        };
+        assert!(update(&mut watcher).is_empty());
+        watcher.dirs.push(DirWatch { key, stop: Stop::new(), start: start.clone() });
+        assert!(update(&mut watcher).is_empty());
+        assert_eq!(watcher.polled_targets(), vec![target.clone()]);
+        let wanted = watcher.targets.as_ref().unwrap().wanted.lock().unwrap().clone();
+        let changes = target_changes(&mut HashMap::new(), &wanted, |_, _| (true, false));
+        assert_eq!(changes, vec![Change { path: target.clone(), action: Action::Added }]);
+        start.signal();
+        assert_eq!(update(&mut watcher), vec![target.clone()]);
+        assert!(watcher.polled_targets().is_empty());
+        watcher.dirs[0].start = Arc::new(WatchStart { deadline: Instant::now(), ..WatchStart::new() });
+        assert!(watcher.poll_coverage().1.is_empty());
+        assert!(update(&mut watcher).is_empty());
+        assert!(watcher.polled_targets().is_empty());
+    }
+
+    #[test]
+    fn a_folder_armed_after_the_deadline_asks_for_a_rescan_once() {
+        let on_time = WatchStart::new();
+        assert!(!on_time.signal());
+        let late = WatchStart { deadline: Instant::now(), ..WatchStart::new() };
+        assert!(late.signal());
+        assert!(!late.signal());
+
+        let (tx, rx) = mpsc::channel();
+        let stop = Stop::new();
+        stop.signal();
+        let late = WatchStart { deadline: Instant::now(), ..WatchStart::new() };
+        poll_dir(Path::new("no-such-folder"), false, &tx, &stop, &late);
+        assert!(matches!(rx.try_recv(), Ok(Raw::Recheck)));
     }
 
     #[test]

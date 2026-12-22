@@ -2665,7 +2665,7 @@ pub fn layout_image_row(
     let cw = f32::from(col_width).max(40.0);
     let stacked = cw <= ROW_STACK_MAX_W;
     let gap_x = if stacked { 0.0 } else { cw * ROW_GAP_X_RATIO };
-    let preview = ctx.and_then(|(ctx, _)| ctx.hits.as_ref()?.row_preview(ctx.layout?.line));
+    let preview = ctx.and_then(|(ctx, _)| ctx.hits.as_ref()?.row_preview(&ctx.layout.as_ref()?.line));
     let mut built: Vec<InlineImageLayout> = specs
         .into_iter()
         .enumerate()

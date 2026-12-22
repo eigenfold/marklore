@@ -83,6 +83,18 @@ fn map_offset(runs: &[(usize, usize, usize)], i: usize, start: bool) -> Option<u
     None
 }
 
+/// The end `to` of a change of `a[from..i]`, when the kept text after it starts with text `b`
+/// lacks (a blank line the writer adds). The same text may stand once more right before that
+/// gap: it is kept rather than replaced, so a line break stays one.
+fn before_gap<T: PartialEq>(runs: &[(usize, usize, usize)], a: &[T], from: usize, i: usize, to: usize) -> usize {
+    let Some(gap) = runs.windows(2).find(|w| w[0].1 == i && w[1].0 > i && w[1].2 == w[0].2 + i - w[0].0) else {
+        return to;
+    };
+    let (start, next) = (gap[0].0.max(from), gap[1].0);
+    let len = next - i;
+    if i - start >= len && a[i - len..i] == a[i..next] { to - len } else { to }
+}
+
 /// The source with the change from `before` to `after` carried over where
 /// they line up: the ways it can be done (none where they do not).
 pub fn splices(source: &str, before: &str, after: &str) -> Vec<String> {
@@ -118,6 +130,13 @@ pub fn splices(source: &str, before: &str, after: &str) -> Vec<String> {
     let (Some(mut from), Some(mut to)) = (map_offset(&runs, p, true), map_offset(&runs, bef.len() - s, false)) else {
         return edge;
     };
+    if bef.len() - s > p {
+        to = before_gap(&runs, &bef, p, bef.len() - s, to);
+        if from <= to && to > 0 && src[to - 1] == '\r' && src.get(to) == Some(&'\n') {
+            to -= 1;
+            from = from.min(to);
+        }
+    }
     // Never split an existing `\r\n` pair when aligning LF writings onto CRLF source.
     if from < to {
         if from > 0 && src[from - 1] == '\r' && src[from] == '\n' {
@@ -722,6 +741,42 @@ fn checked_table_rewrite(source: &str, node: &Block, written: String, inserting_
         .then_some(written)
 }
 
+/// `node` with the lists loose again that are tight now and were loose in `origin`, `None` when
+/// there are none. An edit that takes a list's only blank line leaves the list tight, and the tight
+/// writing differs from the loose one at every item; written like this the two differ at the edit
+/// alone. Blocks and items are paired by place, so not where their number changed.
+pub(crate) fn spaced_as(origin: &[Block], node: &[Block]) -> Option<Vec<Block>> {
+    fn copy(origin: &[Block], node: &mut [Block]) -> bool {
+        if origin.len() != node.len() {
+            return false;
+        }
+        let mut changed = false;
+        for pair in origin.iter().zip(node) {
+            changed |= match pair {
+                (
+                    Block::List { start: s0, marker: m0, tight: was, items: old },
+                    Block::List { start: s1, marker: m1, tight, items },
+                ) if s0.is_some() == s1.is_some() && *m0 == *m1 => {
+                    let mut differs = *tight && !*was;
+                    *tight &= *was;
+                    if old.len() == items.len() {
+                        for (old, item) in old.iter().zip(items) {
+                            differs |= copy(&old.blocks, &mut item.blocks);
+                        }
+                    }
+                    differs
+                }
+                (Block::Quote(old), Block::Quote(children))
+                | (Block::Details { children: old, .. }, Block::Details { children, .. }) => copy(old, children),
+                _ => false,
+            };
+        }
+        changed
+    }
+    let mut spaced = node.to_vec();
+    copy(origin, &mut spaced).then_some(spaced)
+}
+
 /// The edited block's text: its own source with only the edit carried over
 /// when that reads back as the block, or the block written from the tree.
 /// Unsafe table rewrites keep the saved source for the insertion preflight.
@@ -747,6 +802,13 @@ fn merge_regular(source: &str, origin: &Block, node: &Block, inserting_table: bo
     if let (Block::Columns(orig), Block::Columns(now)) = (origin, node) {
         let written = crate::columns::merge_columns(source, orig, now);
         return checked_table_rewrite(source, node, written, inserting_table);
+    }
+    if let Some(spaced) = spaced_as(std::slice::from_ref(origin), std::slice::from_ref(node)) {
+        for merged in splices(source, &write_with(origin, false), &write_with(&spaced[0], false)) {
+            if reads_as(&merged, node) {
+                return Some(merged);
+            }
+        }
     }
     for plain in splices(source, &write_with(origin, false), &write_with(node, false)) {
         if reads_as(&plain, node) {
@@ -777,6 +839,41 @@ mod tests {
     fn text_added_at_a_crlf_line_end_stays_on_its_line() {
         let out = splices("- one\r\n- two", "- one\n- two", "- one!\n- two");
         assert_eq!(out, vec!["- one!\r\n- two".to_string()]);
+    }
+
+    #[test]
+    fn text_removed_above_a_blank_line_the_source_lacks_keeps_its_line_break() {
+        let (before, after) = ("> - text\n>\n>   > Quote", "> - \n>   > Quote");
+        assert_eq!(splices("> - text\n>   > Quote", before, after), vec![after.to_string()]);
+        let crlf = splices("> - text\r\n>   > Quote", before, after);
+        assert_eq!(crlf, vec!["> - \r\n>   > Quote".to_string()]);
+        // Text added there stays on its line.
+        let added = splices("> - text\r\n>   > Quote", before, "> - textfoo\n>   > Quote");
+        assert_eq!(added, vec!["> - textfoo\r\n>   > Quote".to_string()]);
+        // Only the text of the gap is kept, not what repeats before it.
+        assert_eq!(splices("x1\n\ny", "x1\n\n\ny", "x2\ny"), vec!["x2\ny".to_string()]);
+    }
+
+    /// The list under or after what is deleted is loose, the one that stood in its place tight, or
+    /// the other way round.
+    #[test]
+    fn a_deletion_leaves_the_spacing_and_spelling_of_the_lists_after_it() {
+        let loose = "- loose 1 _a_\n\n- loose 2 _b_\n\n  para 2 _c_\n";
+        let tight = "- tight 1 _x_\n- tight 2\n";
+        let under = |prefix: &str, text: &str| -> String {
+            text.lines().map(|l| if l.is_empty() { format!("{}\n", prefix.trim_end()) } else { format!("{prefix}{l}\n") }).collect()
+        };
+        for (first, second) in [(tight, loose), (loose, tight), ("- sub\n", loose)] {
+            let kept = format!("- second\n{}", under("  ", second));
+            let list = (format!("- first\n{}{kept}", under("  ", first)), kept);
+            let kept = under("> ", &second.replace("- ", "* "));
+            let quote = (format!("{}>\n{kept}", under("> ", first)), kept);
+            for (src, want) in [list, quote] {
+                let block = |text: &str| crate::read::parse_blocks(text).remove(0);
+                let src = src.trim_end();
+                assert_eq!(merge(src, &block(src), &block(&want)), want.trim_end(), "from {src:?}");
+            }
+        }
     }
 
     #[test]

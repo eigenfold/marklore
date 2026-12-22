@@ -502,9 +502,12 @@ impl Editor {
         if now_diff == self.is_diff() {
             return false;
         }
-        self.drop_math_pop();
         self.ctx_menu = None;
-        self.undo.clear();
+        // Only the reader changes. apply_document_text materializes block
+        // snapshots against the old document before discarding it.
+        self.undo.close();
+        self.undo.forget_index_effects();
+        let rev = self.doc_rev;
         self.diff_offsets = now_diff.then(|| Offsets(Vec::new()));
         // The 源码 view is rebuilt for the new kind; if it held focus, hand
         // focus back to the editor so keys keep going to this tab.
@@ -524,15 +527,9 @@ impl Editor {
         }
         let (_, _, ok) = Self::open_checked_doc(&self.file, text);
         self.modes = opening_checked(ok, text, now_diff);
-        if now_diff {
-            self.index_view = None;
-            self.library_index = None;
-        } else if crate::indexview::is_index_file(&self.file) && self.index_view.is_none() {
-            self.index_view = Some(crate::indexview::IndexViewState::new());
-        }
         self.apply_document_text(text.to_string(), dirty, cx);
+        self.undo.follow_rev(rev, self.doc_rev);
         self.modes_opened(cx);
-        self.refresh_breadcrumb(cx);
         true
     }
 }
@@ -541,6 +538,67 @@ impl Editor {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn changing_file_kind_commits_property_input_and_keeps_undo() {
+        gpui::TestAppContext::single().update(|cx| {
+            let before = "Body\n";
+            let ed = crate::editor::state_tests::test_editor("a.md".into(), before, cx);
+            ed.update(cx, |ed, cx| {
+                ed.prop_card.editing = Some(crate::propcard::PropEdit::First);
+                ed.prop_key_input.update(cx, |v, cx| v.set_text("tags", cx));
+                ed.prop_value_input.update(cx, |v, cx| v.set_text("alpha", cx));
+                ed.set_file_path("a.diff".into(), cx);
+                assert!(ed.is_dirty());
+                assert!(ed.file_text().contains("tags: alpha"));
+                ed.set_file_path("b.md".into(), cx);
+                let text = ed.file_text();
+                assert!(text.contains("tags: alpha"));
+                let (restored, _) = ed.travel_from_source(false, &text, (0, 0), cx).unwrap();
+                assert_eq!(restored, before);
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_index_page_saved_as_a_diff_cannot_undo_the_page_it_created() {
+        gpui::TestAppContext::single().update(|cx| {
+            let ed = crate::editor::state_tests::test_editor("SUMMARY.md".into(), "- [A](a.md)\n", cx);
+            ed.update(cx, |ed, cx| {
+                let op = crate::indexview::CreatedPageEffect {
+                    folder: std::path::PathBuf::new(),
+                    path: "a.md".into(),
+                    title: "A".into(),
+                    initial_text: String::new(),
+                    file_id: None,
+                    add_on_restore: false,
+                    is_folder: false,
+                    starter_index_name: None,
+                    created: None,
+                    recycled: None,
+                };
+                for text in ["", "- [B](b.md)\n"] {
+                    let mut snap = ed.snapshot();
+                    snap.raw_text = Some(text.into());
+                    snap.index_line = Some(0);
+                    snap.index_page_op = Some(op.clone());
+                    ed.push_undo(snap);
+                }
+                let redo = ed.undo.past.pop().unwrap();
+                ed.undo.future.push(redo);
+                ed.set_file_path("a.diff".into(), cx);
+                assert_eq!((ed.undo.past.len(), ed.undo.future.len()), (1, 1));
+                for snap in ed.undo.past.iter().chain(&ed.undo.future) {
+                    assert!(snap.index_line.is_none() && snap.index_page_op.is_none());
+                }
+                let text = ed.file_text();
+                let (restored, _) = ed.travel_from_source(false, &text, (0, 0), cx).unwrap();
+                assert_eq!(restored, "");
+            });
+        });
+    }
 
     #[test]
     fn read_library_file_opens_non_md_notes_and_keeps_other_extensions_rejected() {

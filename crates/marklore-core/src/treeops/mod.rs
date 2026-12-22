@@ -43,7 +43,7 @@ pub(crate) use link_rewrite::{
     DestKind, DestMatch, InlineSpan, find_destinations, parse_destination, rewrite_destination,
 };
 pub use move_undo::{
-    MovePlan, RecycleCheckedError, copy_note_link, execute_library_move_with_undo,
+    BatchError, MovePlan, RecycleCheckedError, copy_note_link, execute_library_move_with_undo,
     execute_tree_move, plan_library_move, plan_tree_move, recycle_file_matching_identity,
     recycle_folder_with_index_matching_identity, reveal_in_explorer, trash_entry,
     undo_last_move_recoverable,
@@ -84,7 +84,7 @@ use index_text::{edit_index_text, entry_of, find_index_for_rewrite, unescape_ind
 use link_rewrite::{dir_of, is_index_path, splice_onto_raw};
 use move_undo::{
     apply_prepared_disk_writes, build_draft_undos, drift_error,
-    finalize_draft_patches, roll_back_moves, roll_back_writes,
+    finalize_draft_patches, keep_last_move, roll_back_moves, roll_back_writes,
     prepare_backups_for_writes, prepare_move_link_rewrites, refresh_draft_undo_ids,
     relocate_batch_or_rollback, restore_previous_last_move, upsert_prepared_disk_write,
     write_prepared_disk_chunks,

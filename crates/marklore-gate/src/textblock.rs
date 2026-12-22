@@ -26,6 +26,7 @@ use marklore_math::Formula;
 use crate::backlinks::BrokenMarks;
 use crate::editor::Editor;
 use crate::formula::paint_formula;
+mod highlights;
 pub(crate) mod linkhover;
 
 pub(crate) fn ai_mark_ink() -> Hsla {
@@ -157,6 +158,7 @@ struct Piece {
 pub struct Line {
     pub range: Range<usize>,
     pieces: Vec<Piece>,
+    highlights: Vec<(Bounds<Pixels>, Hsla)>,
     pub top: Pixels,
     pub baseline: Pixels,
     pub bottom: Pixels,
@@ -308,7 +310,7 @@ fn atom_draw(
                             Draw::Formula {
                                 formula: f,
                                 color: hs.color,
-                                bg: hs.bg,
+                                bg: hs.bg.filter(|_| highlights::mark(html_marks).is_none()),
                                 underline: hs.underline == Some(true),
                                 strike: hs.strike == Some(true),
                             },
@@ -1008,6 +1010,7 @@ fn layout_full(
                 lines.push(Line {
                     range: pieces.first().map(|p| p.range.start).unwrap_or(row_end_byte)..row_end_byte,
                     pieces,
+                    highlights: Vec::new(),
                     top: row_y,
                     baseline: row_y + row_h,
                     bottom: row_y + row_h,
@@ -1200,10 +1203,11 @@ fn layout_full(
                 let link_meta = (!m.src).then(|| flat.link_at_byte(a)).flatten();
                 let in_link = link_meta.is_some();
                 let is_broken = link_meta.is_some_and(|lm| broken_links.is_some_and(|set| set.contains(&lm.dest)));
+                let html = flat.html_marks_at_byte(a);
                 let hs = if m.src {
                     crate::htmlstyle::ResolvedHtmlStyle::default()
                 } else {
-                    crate::htmlstyle::resolve_html_marks(flat.html_marks_at_byte(a), style, dark)
+                    crate::htmlstyle::resolve_html_marks(html, style, dark)
                 };
                 let eff_marks = Marks {
                     strong: hs.bold.unwrap_or(m.strong),
@@ -1230,7 +1234,7 @@ fn layout_full(
                 };
                 let base_color = hs.color.unwrap_or(if in_link { link_col } else { style.color });
                 let mut r = run(style, b - a, font.clone(), base_color);
-                r.background_color = if m.code { None } else { hs.bg };
+                r.background_color = if m.code || (!hs.kbd && highlights::mark(html).is_some()) { None } else { hs.bg };
                 if (in_link && !is_broken) || hs.underline == Some(true) {
                     let u_color = hs.color.unwrap_or(if in_link { link_col } else { base_color });
                     r.underline = Some(UnderlineStyle {
@@ -1407,7 +1411,7 @@ fn layout_full(
                     top,
                     baseline,
                     bottom,
-                    x0: px(0.0),
+                    x0: px(0.0), highlights: Vec::new(),
                 });
                 prev_was_block_img = true;
             }
@@ -1497,7 +1501,7 @@ fn layout_full(
                 let baseline = top + asc;
                 let bottom = baseline + desc;
                 y = bottom;
-                lines.push(Line { range: lr, pieces, top, baseline, bottom, x0: px(0.0) });
+                lines.push(Line { range: lr, pieces, highlights: Vec::new(), top, baseline, bottom, x0: px(0.0) });
             }
         }
     }
@@ -1518,7 +1522,7 @@ fn layout_full(
             .collect(),
         _ => Vec::new(),
     };
-    let out = BlockLayout {
+    let mut out = BlockLayout {
         lines,
         width,
         height: y,
@@ -1532,6 +1536,9 @@ fn layout_full(
         footnote_offsets,
         flat: Flat::default(),
     };
+    if !is_code {
+        out.layout_highlights(flat, style, dark, base_a, base_d);
+    }
     crate::trace::end(t_lay, "text_layout", "");
     out
 }
@@ -1687,6 +1694,7 @@ impl BlockLayout {
         Self {
             lines: vec![Line {
                 range: 0..len,
+                highlights: Vec::new(),
                 pieces: Vec::new(),
                 top: px(0.0),
                 baseline: px(16.0),
@@ -1983,6 +1991,10 @@ impl BlockLayout {
     ) {
         for (line_ix, l) in self.lines.iter().enumerate() {
             let dx = self.line_align_dx(line_ix, width, align);
+            for &(band, color) in &l.highlights {
+                let offset = point(dx + l.x0, px(0.0));
+                window.paint_quad(fill(Bounds::new(origin + offset + band.origin, band.size), color));
+            }
             for p in &l.pieces {
                 let x = origin.x + dx + p.x;
                 match &p.draw {
@@ -2206,7 +2218,7 @@ fn block_layout_bytes(lay: &BlockLayout) -> usize {
         + lay.broken_ranges.len() * 16
         + lay.footnote_offsets.len() * 16;
     for line in &lay.lines {
-        bytes += std::mem::size_of::<Line>();
+        bytes += std::mem::size_of::<Line>() + std::mem::size_of_val(line.highlights.as_slice());
         for piece in &line.pieces {
             bytes += std::mem::size_of::<Piece>();
             if let Draw::Text(shaped) = &piece.draw {
@@ -2438,17 +2450,7 @@ fn build(
         let (img_ctx, img_rev, vh_px) = if has_img {
             let mut ctx = ed.image_context(path.block);
             if ctx.hits.is_some() && path.cell.is_none() {
-                let inside = match path.steps.as_slice() {
-                    [] => Some(None),
-                    [marklore_core::edit::Step::Column(col, b)] => Some(Some((*col, *b))),
-                    _ => None,
-                };
-                if let Some(inside) = inside {
-                    ctx.layout = Some(marklore_core::imglayout::ImagePlace {
-                        line: marklore_core::imglayout::ImageLine { block: path.block, inside },
-                        index: 0,
-                    });
-                }
+                ctx.layout = Some(marklore_core::imglayout::ImagePlace { line: path.clone(), index: 0 });
             }
             let rev = ctx.store.read(cx).rev();
             let vh = ctx.viewport_h.round().max(0.0) as u32;
@@ -2502,7 +2504,7 @@ fn build(
         note: ctx.note_path.clone(),
         library: ctx.library_root.clone(),
         row: ctx.block_ix,
-        preview: ctx.hits.as_ref().and_then(|hits| hits.row_preview(ctx.layout?.line))
+        preview: ctx.hits.as_ref().and_then(|hits| hits.row_preview(&ctx.layout.as_ref()?.line))
             .map(|(left, pair)| (left, pair.map(f32::to_bits))),
     });
     // Bold runs take their weight from the settings (`font_for`), not `style`.
@@ -3052,6 +3054,7 @@ mod tests {
             let layout = BlockLayout {
                 lines: vec![Line {
                     range: range.clone(),
+                    highlights: Vec::new(),
                     pieces: vec![Piece {
                         range,
                         x: gpui::Pixels::MAX / 2.0,

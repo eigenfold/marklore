@@ -897,6 +897,75 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn save_as_resolves_breadcrumb_with_the_destination_root() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-save-as-root-{}", std::process::id()));
+        let lib = dir.join("library");
+        std::fs::create_dir_all(&lib).unwrap();
+        let root = lib.canonicalize().unwrap();
+        let target = root.join("saved.md");
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![root.clone()]), false);
+        let ed = shell.update(&mut cx, |s, window, cx| {
+            let path = dir.join("outside.diff");
+            let ed = reload_test_editor(path.clone(), "body\n", cx);
+            let ix = s.insert_tab(path, ed.clone(), false, cx);
+            s.enqueue_save_as_to(ix, &target, None, None, window, cx);
+            ed
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.file, target);
+            assert_eq!(e.library_root.as_ref(), Some(&root));
+            assert!(e.breadcrumb.active_roots().contains(&root));
+        });
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn save_as_another_index_forgets_the_original_rename_and_redo_guard() {
+        let _guard = tree_write_test_guard();
+        for undone in [false, true] {
+            let dir = std::env::temp_dir().join(format!("marklore-index-copy-{}-{undone}", std::process::id()));
+            std::fs::create_dir_all(dir.join("copy")).unwrap();
+            let root = dir.canonicalize().unwrap();
+            let target = root.join("copy").join("SUMMARY.md");
+            let mut cx = gpui::TestAppContext::single();
+            let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![root.clone()]), false);
+            let ed = shell.update(&mut cx, |s, window, cx| {
+                let path = root.join("SUMMARY.md");
+                let ed = reload_test_editor(path.clone(), "- [Page](Page.md)\n", cx);
+                let tab = s.insert_tab(path, ed.clone(), false, cx);
+                ed.update(cx, |e, _| {
+                    let (doc_rev, text) = (e.doc_rev, e.note_text());
+                    let ix = e.index_view.as_mut().unwrap();
+                    if undone {
+                        ix.just_undid_rename = Some(crate::indexview::JustUndidIndexRename { doc_rev, text });
+                    } else {
+                        ix.pending_rename = Some(crate::indexview::PendingIndexRename {
+                            move_id: 1, doc_rev, text, line: 0,
+                        });
+                    }
+                });
+                s.enqueue_save_as_to(tab, &target, None, None, window, cx);
+                ed
+            }).unwrap();
+            cx.run_until_parked();
+            cx.update(|cx| ed.update(cx, |e, cx| {
+                assert_eq!(e.file, target);
+                assert!(e.index_view.as_ref().unwrap().pending_rename.is_none());
+                assert!(!e.try_redo_index_rename_guard(cx));
+            }));
+            drop(cx);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn index_edit_completion_keeps_a_newer_clean_reload() {
         gpui::TestAppContext::single().update(|cx| {
             let path = PathBuf::from("SUMMARY.md");
@@ -910,6 +979,537 @@ mod suite {
                 assert!(!reload_clean_editor(ed, &path, Some(before), written, cx));
                 assert_eq!(ed.file_text(), newer);
                 assert_eq!(ed.saved_text().as_str(), newer);
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn backlink_repair_does_not_replace_an_active_composition() {
+        gpui::TestAppContext::single().update(|cx| {
+            let before = "a [T](old.md)\n";
+            let ed = reload_test_editor("Note.md".into(), before, cx);
+            ed.update(cx, |ed, cx| {
+                ed.marked = Some(0..1);
+                assert!(!ed.has_changes());
+                ed.reload_external_text("a [T](new.md)\n", cx);
+                assert_eq!(ed.marked, Some(0..1));
+                assert_eq!(ed.saved_text().as_str(), before);
+                assert_eq!(ed.file_text(), before);
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_repair_is_undoable_only_over_the_text_the_note_was_read_from() {
+        gpui::TestAppContext::single().update(|cx| {
+            let path = PathBuf::from("Note.md");
+            let (before, repaired) = ("a [T](old.md)\n", "a [T](new.md)\n");
+            let ed = reload_test_editor(path.clone(), before, cx);
+            ed.update(cx, |ed, cx| {
+                assert_eq!(take_repaired_text(ed, &path, Some(before.into()), repaired, cx), (true, 0));
+                assert_eq!((ed.saved_text().as_str(), ed.file_text().as_str()), (repaired, repaired));
+                assert_eq!(ed.undo.past.len(), 1);
+            });
+
+            // Another program had added a line that this note never read.
+            let (other, repaired) = ("a [T](old.md)\nadded\n", "a [T](new.md)\nadded\n");
+            let ed = reload_test_editor(path.clone(), before, cx);
+            ed.update(cx, |ed, cx| {
+                assert_eq!(take_repaired_text(ed, &path, Some(other.into()), repaired, cx), (true, 0));
+                assert_eq!((ed.saved_text().as_str(), ed.file_text().as_str()), (repaired, repaired));
+                assert!(ed.undo.past.is_empty(), "undo must not bring back text without the added line");
+                assert!(!ed.has_changes());
+            });
+        });
+    }
+
+    #[test]
+    fn a_write_right_after_a_repair_makes_it_no_undo_step() {
+        let after = marklore_core::backups::sha256_hex(b"new\n");
+        let base = |disk| repair_base(Some("old\n".into()), &after, disk);
+        assert_eq!(base(Some("new\n")).as_deref(), Some("old\n"));
+        assert_eq!(base(Some("\u{feff}new\r\n")), None);
+        assert_eq!(base(Some("new\nadded\n")), None);
+        assert_eq!(base(None), None);
+    }
+
+    #[test]
+    fn repair_undo_distinguishes_original_formatting_from_a_later_change() {
+        let plain = marklore_core::backups::sha256_hex(b"new\n");
+        for disk in ["new\r\n", "\u{feff}new\n", "\u{feff}new\r\n"] {
+            let original = marklore_core::backups::sha256_hex(disk.as_bytes());
+            let before = Some(disk.replace("new", "old"));
+            assert_eq!(repair_base(Some("old\n".into()), &plain, Some(disk)), None);
+            assert_eq!(repair_base(before.clone(), &original, Some(disk)), before);
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn failed_repair_readback_keeps_disk_undo_and_warns_the_editor() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-repair-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Note.md");
+        let before = "[T](old.md)\n";
+        std::fs::write(&path, before).unwrap();
+        let write = treeops::rewrite_note(&path, &dir.join(".backups"), |_| Some("[T](new.md)\n".into())).unwrap().unwrap();
+        let batch = treeops::UndoBatch::repair(&path, &dir.join("new.md"), write);
+        std::fs::remove_file(&path).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, _, cx| {
+            let ed = reload_test_editor(path.clone(), before, cx);
+            s.insert_tab(path.clone(), ed.clone(), false, cx);
+            apply_backlink_rewrite(s, ed.entity_id(), &path, batch.clone(), std::fs::read_to_string(&path).ok(), None, "success".into(), cx);
+            assert_eq!(with_tree_queue(s, |q| q.last_move().cloned()), Some(batch));
+            let warning = t("链接已修复，但无法重新读取文件，编辑器未更新");
+            let toast = s.toast.as_ref().unwrap();
+            assert_eq!(toast.move_id, Some(s.last_move_id));
+            assert_eq!(toast.message, warning);
+            assert_eq!(ed.read(cx).status, warning);
+            assert_eq!(ed.read(cx).file_text(), before);
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rewrite_an_open_note_did_not_take_is_told_once() {
+        assert_eq!(rewrite_left_out(false, "old", Some("new")), 1);
+        assert_eq!(rewrite_left_out(false, "old", None), 1);
+        assert_eq!(rewrite_left_out(false, "new", Some("new")), 0, "the watcher had loaded it");
+        assert_eq!(rewrite_left_out(true, "old", Some("new")), 0, "the draft patch counted itself");
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_repair_left_out_while_typing_is_counted() {
+        gpui::TestAppContext::single().update(|cx| {
+            let path = PathBuf::from("Note.md");
+            let (before, repaired) = ("a [T](old.md)\n", "a [T](new.md)\n");
+            for read_from in [before, "another text\n"] {
+                let ed = reload_test_editor(path.clone(), before, cx);
+                ed.update(cx, |ed, cx| {
+                    ed.marked = Some(0..1);
+                    assert_eq!(take_repaired_text(ed, &path, Some(read_from.into()), repaired, cx), (false, 1));
+                    assert_eq!(ed.marked, Some(0..1));
+                    assert_eq!((ed.saved_text().as_str(), ed.file_text().as_str()), (before, before));
+                });
+            }
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn failed_rename_and_saved_heading_report_files_without_offering_undo_of_an_earlier_move() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-rename-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let backups = dir.join(".backups");
+        let drafts = std::collections::HashMap::new();
+        let scope = treeops::LinkScope { roots: std::slice::from_ref(&dir), excluded: &[] };
+        let earlier = dir.join("Earlier.md");
+        std::fs::write(&earlier, "# Earlier\n").unwrap();
+        let plan = treeops::plan_library_move(&dir, &earlier, &dest, &drafts, scope).unwrap();
+        let moved = treeops::execute_library_move_with_undo(scope, &plan, false, true, &drafts, &backups, None).unwrap();
+
+        // A directory at the backup file path makes just this write fail on every platform.
+        let note = dir.join("New.md");
+        let old = b"# Old\n";
+        std::fs::write(&note, old).unwrap();
+        std::fs::create_dir_all(marklore_core::backups::backup_path(&backups, &note, old)).unwrap();
+        let plan = treeops::plan_library_rename(&dir, &dir, "New.md", "New", &drafts, scope).unwrap();
+        let treeops::CommitRenameOutcome::Committed(outcome) = treeops::execute_library_rename(
+            &dir, scope, &plan, true, &drafts, &backups, None,
+        ).unwrap() else { panic!("unchanged plan") };
+        assert_eq!(outcome.failed, ["New.md"]);
+        assert!(outcome.undo.is_none());
+
+        // Saving the heading succeeds, but its only backlink is on disk and cannot be updated.
+        let other = dir.join("Other.md");
+        let link = b"See [page](New.md#old)\n";
+        std::fs::write(&note, "# New\n").unwrap();
+        std::fs::write(&other, link).unwrap();
+        std::fs::create_dir_all(marklore_core::backups::backup_path(&backups, &other, link)).unwrap();
+        let (saved_plan, saved) = treeops::execute_saved_heading_rename(
+            &dir, &note, "New", "Old", treeops::path_identity(&note).as_ref(),
+            scope, true, &drafts, &backups, None,
+        ).unwrap().unwrap();
+        assert_eq!(saved.failed, ["Other.md"]);
+        assert!(saved.undo.is_none() && saved.draft_patches.is_empty());
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, window, cx| {
+            let previous = with_tree_queue(s, |q| q.record_move(moved.undo.unwrap()));
+            let not_renamed = Shell::with_failed(tf!("未改名为“{to_display}”", to_display => "New"), &outcome.failed);
+            for (affected_len, update_links) in [(plan.affected.len(), true), (1, false)] {
+                let _ = apply_rename_committed(s, &plan, outcome.clone(), OutcomeReloads::new(), None,
+                    RenameSuccessKind::TreeOrIndex { affected_len, update_links },
+                    None, None, window, cx);
+                let toast = s.toast.as_ref().unwrap();
+                assert_eq!(toast.message, not_renamed);
+                assert!(toast.message.contains("New.md"));
+                assert!(toast.move_id.is_none());
+                assert_eq!(s.last_move_token(), Some(previous));
+            }
+
+            let ed = reload_test_editor(note.clone(), "# New\n", cx);
+            s.insert_tab(note, ed.clone(), false, cx);
+            let zero = t_plural(0, "已更新 {n} 篇笔记", "{n} note updated", "{n} notes updated");
+            let expected = Shell::with_failed(zero, &saved.failed);
+            let _ = apply_rename_committed(s, &saved_plan, saved, OutcomeReloads::new(), None,
+                RenameSuccessKind::SavedHeading { editor_id: ed.entity_id() }, None, None, window, cx);
+            let toast = s.toast.as_ref().unwrap();
+            assert_eq!(toast.message, expected);
+            assert!(toast.message.contains("Other.md"));
+            assert!(toast.move_id.is_none());
+            assert_eq!(s.last_move_token(), Some(previous));
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn skipped_anchor_patch_alone_still_reports_the_conflict() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-anchor-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let (backups, last_move) = (dir.join(".backups"), dir.join("last-move"));
+        let scope = treeops::LinkScope { roots: std::slice::from_ref(&dir), excluded: &[] };
+        let moved = dir.join("Earlier.md");
+        std::fs::write(&moved, "# Earlier\n").unwrap();
+        let none = std::collections::HashMap::new();
+        let plan = treeops::plan_library_move(&dir, &moved, &dest, &none, scope).unwrap();
+        treeops::execute_library_move_with_undo(scope, &plan, false, true, &none, &backups, Some(&last_move)).unwrap();
+        let earlier = treeops::UndoBatch::load(&last_move).unwrap();
+        let note = dir.join("New.md");
+        let other = dir.join("Other.md");
+        let draft = "See [page](New.md#old)\n";
+        std::fs::write(&note, "# New\n").unwrap();
+        std::fs::write(&other, "See\n").unwrap();
+        let drafts = std::collections::HashMap::from([(treeops::path_key(&other.to_string_lossy()), draft.to_owned())]);
+        let (plan, outcome) = treeops::execute_saved_heading_rename(
+            &dir, &note, "New", "Old", treeops::path_identity(&note).as_ref(),
+            scope, true, &drafts, &backups, Some(&last_move),
+        ).unwrap().unwrap();
+        assert!(outcome.moves.is_empty() && outcome.disk_rewrites.is_empty());
+        assert_eq!(outcome.draft_patches.len(), 1);
+        let conflicts = outcome.draft_patches[0].edits.len();
+        assert!(conflicts > 0);
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, window, cx| {
+            let saved = reload_test_editor(note.clone(), "# New\n", cx);
+            s.insert_tab(note, saved.clone(), false, cx);
+            let ed = reload_test_editor(other.clone(), draft, cx);
+            s.insert_tab(other, ed.clone(), false, cx);
+            ed.update(cx, |e, _| e.marked = Some(0..1));
+            let previous = with_tree_queue(s, |q| q.record_move(earlier.clone()));
+            for kind in [
+                RenameSuccessKind::SavedHeading { editor_id: saved.entity_id() },
+                RenameSuccessKind::TreeOrIndex { affected_len: 1, update_links: true },
+            ] {
+                let generation = s.toast_gen;
+                outcome.undo.as_ref().unwrap().save(&last_move).unwrap();
+                assert_ne!(treeops::UndoBatch::load(&last_move).as_ref(), Some(&earlier));
+                let deferred = apply_rename_committed(s, &plan, outcome.clone(), OutcomeReloads::new(),
+                    None, kind, None, None, window, cx);
+                assert_eq!(ed.read(cx).file_text(), draft);
+                assert!(s.toast_gen > generation);
+                let zero = t_plural(0, "已更新 {n} 篇笔记", "{n} note updated", "{n} notes updated");
+                assert_eq!(s.toast.as_ref().unwrap().message, Shell::with_conflicts(zero, conflicts));
+
+                // Nothing changed: the move before it is still the one to undo.
+                assert!(s.toast.as_ref().unwrap().move_id.is_none());
+                assert_eq!(s.last_move_token(), Some(previous));
+                assert_eq!(s.last_move.as_ref(), Some(&earlier));
+                let (undo, id, updates) = deferred.unwrap();
+                assert_eq!(id, previous);
+                let (kept, warning) = save_last_move(undo, updates, &backups, &last_move);
+                assert!(warning.is_none());
+                assert_eq!(kept.as_ref(), Some(&earlier));
+                assert_eq!(treeops::UndoBatch::load(&last_move).as_ref(), Some(&earlier));
+            }
+        }).unwrap();
+        drop(cx);
+        let mut kept = treeops::UndoBatch::load(&last_move).unwrap();
+        treeops::undo_last_move_recoverable(&mut kept, &drafts, &backups).unwrap();
+        assert!(moved.exists() && !dest.join("Earlier.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_move_is_undone_when_a_draft_being_typed_in_kept_its_old_link() {
+        undo_a_move_a_draft_did_not_follow(true);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_move_is_undone_when_a_draft_was_closed_while_it_ran() {
+        undo_a_move_a_draft_did_not_follow(false);
+    }
+
+    #[cfg(feature = "shot")]
+    fn undo_a_move_a_draft_did_not_follow(open: bool) {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-move-skip-{open}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let (backups, last_move) = (dir.join(".backups"), dir.join("last-move"));
+        let (target, other) = (dir.join("Target.md"), dir.join("Other.md"));
+        let draft = "See [T](Target.md)\n";
+        std::fs::write(&target, "# Target\n").unwrap();
+        std::fs::write(&other, "See\n").unwrap();
+        let drafts = std::collections::HashMap::from([(treeops::path_key(&other.to_string_lossy()), draft.to_owned())]);
+        let scope = treeops::LinkScope { roots: std::slice::from_ref(&dir), excluded: &[] };
+        let plan = treeops::plan_library_move(&dir, &target, &dest, &drafts, scope).unwrap();
+        let mut outcome =
+            treeops::execute_library_move_with_undo(scope, &plan, false, true, &drafts, &backups, Some(&last_move)).unwrap();
+        assert_eq!(outcome.draft_patches.len(), 1);
+        // No open tab moves, and following a move would write the app's own session file.
+        outcome.moves.clear();
+        let drafts = if open { drafts } else { Default::default() };
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, window, cx| {
+            let ed = open.then(|| {
+                let ed = reload_test_editor(other.clone(), draft, cx);
+                s.insert_tab(other, ed.clone(), false, cx);
+                ed.update(cx, |e, _| e.marked = Some(0..1));
+                ed
+            });
+            let applied = s.apply_outcome_with_reloads(outcome, OutcomeReloads::new(), window, cx);
+            assert!(applied.recorded_move);
+            assert_eq!(applied.skipped_conflicts > 0, open);
+            if let Some(ed) = ed {
+                assert_eq!(ed.read(cx).file_text(), draft);
+            }
+            let batch = match applied.deferred_undo {
+                Some((undo, _, updates)) => {
+                    let (kept, warning) = save_last_move(undo, updates, &backups, &last_move);
+                    assert!(warning.is_none());
+                    kept
+                }
+                None => s.last_move.clone(),
+            };
+            let mut batch = batch.unwrap();
+            assert_eq!(treeops::UndoBatch::load(&last_move).as_ref(), Some(&batch));
+            let (undone, skipped) = treeops::undo_last_move_recoverable(&mut batch, &drafts, &backups).unwrap();
+            assert!(undone.draft_patches.is_empty() && skipped.is_empty());
+        }).unwrap();
+        drop(cx);
+        assert!(target.exists() && !dest.join("Target.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(windows, feature = "shot"))]
+    fn saved_ahead_record(file: &Path) -> treeops::UndoBatch {
+        let batch = treeops::UndoBatch {
+            kind: treeops::UndoKind::Rename { name: "a.md".into(), to: "b.md".into() },
+            moves: Vec::new(),
+            move_ids: Vec::new(),
+            writes: Vec::new(),
+            draft_undos: Vec::new(),
+            links: false,
+            anchors: Vec::new(),
+        };
+        batch.save(file).unwrap();
+        assert_eq!(treeops::UndoBatch::load(file).as_ref(), Some(&batch));
+        batch
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_undo_record_that_cannot_be_saved_is_dropped_and_told_beside_the_result() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-undo-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let last_move = dir.join("last-move");
+        let ahead = saved_ahead_record(&last_move);
+        // An unreadable marker prevents a save on every platform.
+        let mark = dir.join("last-move.stale");
+        std::fs::create_dir(&mark).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, window, cx| {
+            // The operation only skipped drafts: its notice has no undo, the earlier move stays.
+            let mut earlier = ahead.clone();
+            earlier.links = true;
+            let id = with_tree_queue(s, |q| q.record_move(earlier.clone()));
+            s.show_toast("kept your input", false, cx);
+            let (backups, last_move) = (dir.join("backups"), last_move.clone());
+            cx.spawn_in(window, async move |this, cx| {
+                finish_deferred_undo(&this, Some((Some(earlier), id, Vec::new())), false, backups, last_move, cx).await;
+            }).detach();
+        }).unwrap();
+        cx.run_until_parked();
+        std::fs::remove_dir(&mark).unwrap();
+        assert!(treeops::UndoBatch::load(&last_move).is_none(), "the record saved ahead is still usable");
+        shell.update(&mut cx, |s, _, _| {
+            let message = &s.toast.as_ref().unwrap().message;
+            assert!(message.starts_with("kept your input"), "{message}");
+            assert!(message.len() > "kept your input".len(), "the failed save is not told");
+            assert!(s.last_move.as_ref().unwrap().links, "the earlier move can still be undone");
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_record_saved_ahead_that_cannot_be_removed_is_never_loaded() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-undo-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let last_move = dir.join("last-move");
+        saved_ahead_record(&last_move);
+        // FILE_SHARE_READ: the record can be neither removed nor emptied.
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&last_move).unwrap();
+        let (kept, warning) = save_last_move(None, Vec::new(), &dir.join("backups"), &last_move);
+        drop(lock);
+        assert!(kept.is_none() && warning.is_none(), "{warning:?}");
+        assert!(last_move.exists() && treeops::UndoBatch::load(&last_move).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unify_reports_completed_files_when_some_or_all_writes_failed() {
+        let mut applied = AppliedOutcome {
+            patched_count: 0,
+            patched_links: 0,
+            skipped_conflicts: 0,
+            recorded_move: false,
+            deferred_undo: None,
+            failed: vec!["SUMMARY.md".into()],
+            notices: Vec::new(),
+        };
+        let failed = Shell::with_failed(t("未能统一名字").to_string(), &applied.failed);
+        assert_eq!(applied.unify_report(1, 0, 0), failed);
+        applied.recorded_move = true;
+        applied.patched_count = 1;
+        let partial = tf!("已重命名 {moved} 个文件，更新了 {total} 个文件的内容", moved => 1, total => 2);
+        let summary = Shell::with_failed(partial, &applied.failed);
+        assert_eq!(applied.unify_report(3, 1, 1), summary);
+        let warning = tf!("撤销记录未能保存：{e}", e => "busy");
+        applied.notices.push(warning.clone());
+        assert_eq!(applied.unify_report(3, 1, 1), summary + t("；") + &warning);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_written_heading_offers_undo_even_if_the_index_failed() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-heading-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let drafts = std::collections::HashMap::new();
+        for fail_index in [false, true] {
+            let root = dir.join(format!("kb-{fail_index}"));
+            std::fs::create_dir_all(&root).unwrap();
+            let backups = dir.join("backups");
+            let note = root.join("New.md");
+            std::fs::write(&note, "# Old\n").unwrap();
+            if fail_index {
+                let index = root.join("SUMMARY.md");
+                let text = b"- [Old](New.md)\n";
+                std::fs::write(&index, text).unwrap();
+                std::fs::create_dir_all(marklore_core::backups::backup_path(&backups, &index, text)).unwrap();
+            }
+            let scope = treeops::LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+            let plan = treeops::plan_library_rename(&root, &root, "New.md", "New", &drafts, scope).unwrap();
+            let treeops::CommitRenameOutcome::Committed(outcome) = treeops::execute_library_rename(
+                &root, scope, &plan, true, &drafts, &backups, None,
+            ).unwrap() else { panic!("unchanged plan") };
+            assert_eq!(std::fs::read_to_string(&note).unwrap(), "# New\n");
+            assert!(outcome.moves.is_empty() && outcome.rewritten_count == 0);
+            assert_eq!(outcome.failed.len(), usize::from(fail_index));
+            let expected = Shell::with_failed(tf!("已将标题改为“{to_display}”", to_display => "New"), &outcome.failed);
+            let mut cx = gpui::TestAppContext::single();
+            let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+            shell.update(&mut cx, |s, window, cx| {
+                let _ = apply_rename_committed(s, &plan, outcome, OutcomeReloads::new(), None,
+                    RenameSuccessKind::TreeOrIndex { affected_len: 0, update_links: true },
+                    None, None, window, cx);
+                let toast = s.toast.as_ref().unwrap();
+                assert_eq!(toast.message, expected);
+                assert_eq!(toast.message.contains("SUMMARY.md"), fail_index);
+                assert_eq!(toast.move_id, Some(s.last_move_token().unwrap()));
+            }).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn renaming_a_draft_heading_counts_only_links_that_were_applied() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-heading-count-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("New.md");
+        std::fs::write(&path, "# Old\n").unwrap();
+        let scope = treeops::LinkScope { roots: std::slice::from_ref(&dir), excluded: &[] };
+        for (body, live_body, expected_body, links) in [
+            ("draft", "draft", "draft", 0),
+            ("[here](#old)", "[here](#old)", "[here](#new)", 1),
+            ("[here](#old)", "[here](#other)", "[here](#other)", 0),
+        ] {
+            let draft = format!("# Old\n\n{body}\n");
+            let drafts = std::collections::HashMap::from([(treeops::path_key(&path.to_string_lossy()), draft)]);
+            let plan = treeops::plan_library_rename(&dir, &dir, "New.md", "New", &drafts, scope).unwrap();
+            let treeops::CommitRenameOutcome::Committed(outcome) = treeops::execute_library_rename(
+                &dir, scope, &plan, true, &drafts, &dir.join(".backups"), None,
+            ).unwrap() else { panic!("unchanged plan") };
+            let mut cx = gpui::TestAppContext::single();
+            let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+            shell.update(&mut cx, |s, window, cx| {
+                let ed = reload_test_editor(path.clone(), &format!("# Old\n\n{live_body}\n"), cx);
+                s.insert_tab(path.clone(), ed.clone(), false, cx);
+                let _ = apply_rename_committed(s, &plan, outcome, OutcomeReloads::new(), None,
+                    RenameSuccessKind::TreeOrIndex { affected_len: plan.affected.len(), update_links: true },
+                    None, None, window, cx);
+                assert_eq!(ed.read(cx).file_text(), format!("# New\n\n{expected_body}\n"));
+                let expected = if links == 0 {
+                    tf!("已改名为“{to_display}”", to_display => "New")
+                } else {
+                    tf!("已改名，{total} 篇笔记中的链接已更新", total => links)
+                };
+                assert_eq!(s.toast.as_ref().unwrap().message, Shell::with_conflicts(expected, usize::from(body != live_body)));
+                assert_eq!(s.toast.as_ref().unwrap().move_id, Some(s.last_move_id));
+            }).unwrap();
+            drop(cx);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn draft_link_patch_cannot_drop_an_active_composition() {
+        gpui::TestAppContext::single().update(|cx| {
+            let before = "a [T](old.md)\n";
+            let patch = treeops::DraftPatch::from_texts("Note.md".into(), before.into(), "a [T](new.md)\n".into());
+            let ed = reload_test_editor(patch.path.clone(), before, cx);
+            ed.update(cx, |ed, cx| {
+                ed.marked = Some(0..1);
+                let applied = ed.apply_draft_patch(&patch, cx);
+                assert!(applied.skipped_conflicts > 0);
+                assert_eq!(ed.marked, Some(0..1));
+                assert_eq!(ed.file_text(), before);
             });
         });
     }
@@ -931,6 +1531,23 @@ mod suite {
                 assert!(!reload_clean_editor(ed, &path, Some(before), written, cx));
                 assert_eq!(ed.saved_text().as_str(), before);
                 assert_eq!(ed.file_text(), before);
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn unchanged_move_reread_keeps_saved_history() {
+        gpui::TestAppContext::single().update(|cx| {
+            let path = PathBuf::from("a.diff");
+            let ed = reload_test_editor("a.md".into(), "before\n", cx);
+            ed.update(cx, |ed, cx| {
+                ed.replace_whole_document_text("after\n", cx);
+                ed.apply_save_result("after\n", None, cx);
+                ed.set_file_path(path.clone(), cx);
+                assert!(reload_clean_editor(ed, &path, None, "after\n", cx));
+                let (text, _) = ed.travel_from_source(false, "after\n", (0, 0), cx).unwrap();
+                assert_eq!(text, "before\n");
             });
         });
     }
@@ -1571,13 +2188,35 @@ mod suite {
         q.update_last_move_if_matching(id1, batch2);
         assert!(q.last_move().unwrap().links);
 
-        let taken = q.take_last_move().expect("take last move");
+        let taken = q.take_last_move(id1).expect("take last move");
         assert!(taken.links);
         assert_eq!(q.last_move_token(), None);
         q.restore_last_move(taken);
         assert_eq!(q.last_move_token(), Some(id1));
         q.bump_move_id();
         assert_eq!(q.last_move_token(), Some(id1.wrapping_add(1)));
+
+        // A toast's undo queued behind a second operation must leave that operation intact.
+        let toast_id = q.last_move_token().unwrap();
+        q.push_back(TreeOpJob::UndoLastMove { move_id: toast_id, index_origin: None });
+        let next = q.record_move(batch.clone());
+        let Some(TreeOpJob::UndoLastMove { move_id, .. }) = q.pop_front() else { panic!("missing undo") };
+        assert!(q.take_last_move(move_id).is_none());
+        assert_eq!(q.take_last_move(next), Some(batch.clone()));
+
+        let previous = q.record_move(batch.clone());
+        assert!(!q.apply_batch_error(treeops::BatchError::Failed("validation".into())).1);
+        assert_eq!(q.last_move_token(), Some(previous));
+        let mut remaining = batch;
+        remaining.links = true;
+        let incomplete = |undo| treeops::BatchError::Incomplete { message: "rollback".into(), undo };
+        assert!(q.apply_batch_error(incomplete(Some(Box::new(remaining.clone())))).1);
+        assert_eq!(q.last_move(), Some(&remaining));
+        assert_eq!(q.last_move_token(), Some(previous + 1));
+        assert!(q.take_last_move(previous).is_none());
+        assert!(!q.apply_batch_error(incomplete(None)).1);
+        assert_eq!(q.last_move_token(), None);
+        assert_eq!(q.last_move_id(), previous + 2);
     }
 
     #[test]

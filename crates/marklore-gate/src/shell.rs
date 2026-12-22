@@ -389,6 +389,14 @@ impl Shell {
         }
     }
 
+    pub(crate) fn attach_missing_library_index(&self, ed: &Entity<Editor>, cx: &mut Context<Self>) {
+        if let Some(index) = &self.library_index
+            && ed.read(cx).library_index.is_none() && !ed.read(cx).is_diff()
+        {
+            ed.update(cx, |e, cx| e.attach_library_index(index.clone(), cx));
+        }
+    }
+
     pub(crate) fn sync_library_services(&mut self, cx: &mut Context<Self>) {
         let roots = self.roots();
         if let Some(index) = &self.library_index {
@@ -407,16 +415,12 @@ impl Shell {
             } else {
                 self.init_library_search(roots, Some(&index), self.style.clone(), cx);
             }
-            self.library_index = Some(index.clone());
-            for tab in &self.tabs {
-                if let Some(ed) = tab.editor() {
-                    ed.update(cx, |ed, cx| {
-                        if !ed.is_diff() { ed.attach_library_index(index.clone(), cx); }
-                    });
-                }
-            }
+            self.library_index = Some(index);
         } else if self.tree.is_some() && self.search.is_none() {
             self.init_library_search(roots, None, self.style.clone(), cx);
+        }
+        for ed in self.tabs.iter().filter_map(|tab| tab.editor()) {
+            self.attach_missing_library_index(ed, cx);
         }
         self.sync_open_tab_roots(cx);
         self.follow_disk(cx);
@@ -1256,7 +1260,11 @@ impl Shell {
     }
 
     pub(crate) fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.desktop.status.portable_busy || !self.accepting_input() {
+        if self.desktop.status.portable_busy {
+            self.show_toast(t("正在迁移数据，完成后重启 Marklore"), false, cx);
+            return false;
+        }
+        if !self.accepting_input() {
             return false;
         }
         if self.disk.closing {

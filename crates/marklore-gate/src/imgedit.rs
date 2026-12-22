@@ -35,7 +35,7 @@ pub(crate) fn ensure_keys_bound(cx: &mut App) {
         KeyBinding::new("shift-tab", ImageBoxShiftTab, ctx),
     ]);
 }
-use marklore_core::edit::{Caret, TextPath};
+use marklore_core::edit::{Caret, Step, TextPath};
 use marklore_core::imglayout::{self, ImageLine, ImagePlace, LayoutEdit, SideTarget};
 use marklore_core::Block;
 
@@ -45,6 +45,17 @@ use crate::floating::{AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side};
 use crate::icons::{self, Icon};
 use crate::shell_style::{layout, radius, space, typography, ui_font};
 use crate::tooltip::Tooltip;
+
+/// An image about to be taken out, for the caret after it.
+struct RemovedImage<'a> {
+    at: &'a ImagePlace,
+    /// Whether its line keeps other images.
+    row_stays: bool,
+    /// The images before it, in a column those of the columns before it too.
+    before: usize,
+    /// The top-level blocks written for the one it was in.
+    blocks: usize,
+}
 
 /// `.rich-image-handle`: 8 × 36 px (at most 70% of the image's height),
 /// standing 6 px out from the image's side.
@@ -57,13 +68,13 @@ const DIVIDER_LINE: f32 = 2.0;
 const DIVIDER_TOP_TOLERANCE: f32 = 1.0;
 const DROP_LINE: f32 = 3.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum DropTarget {
     Side(SideTarget, bool),
     Gap(usize),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct DropMarker {
     target: DropTarget,
     line: Bounds<Pixels>,
@@ -74,6 +85,7 @@ struct MoveImage {
     start: Point<Pixels>,
     active: bool,
     marker: Option<DropMarker>,
+    doc_rev: u64,
 }
 
 /// HTML images drawn in the last frame: their block, where, and the width
@@ -82,7 +94,7 @@ struct MoveImage {
 pub struct ImageHits {
     images: Rc<RefCell<Vec<ShownImage>>>,
     columns: Rc<RefCell<Vec<ShownColumns>>>,
-    preview: Rc<Cell<Option<(Divider, [f32; 2])>>>,
+    preview: Rc<RefCell<Option<(Divider, [f32; 2])>>>,
 }
 
 impl ImageHits {
@@ -96,7 +108,7 @@ impl ImageHits {
     ) {
         self.images.borrow_mut().push(ShownImage {
             block: place.line.block,
-            inside: place.line.inside,
+            steps: place.line.steps,
             index: place.index,
             bounds,
             caption_bounds,
@@ -111,14 +123,16 @@ impl ImageHits {
         self.columns.borrow_mut().push(ShownColumns { block, boxes, rel_ys: Vec::new(), side_by_side });
     }
 
-    pub fn row_preview(&self, line: ImageLine) -> Option<(usize, [f32; 2])> {
-        let (divider, shares) = self.preview.get()?;
-        (divider.layout == DividerLayout::Row(line)).then_some((divider.left, shares))
+    pub fn row_preview(&self, line: &ImageLine) -> Option<(usize, [f32; 2])> {
+        let preview = self.preview.borrow();
+        let (divider, shares) = preview.as_ref()?;
+        matches!(&divider.layout, DividerLayout::Row(row) if row == line).then_some((divider.left, *shares))
     }
 
     pub fn column_preview(&self, block: usize) -> Option<(usize, [f32; 2])> {
-        let (divider, shares) = self.preview.get()?;
-        (divider.layout == DividerLayout::Columns(block)).then_some((divider.left, shares))
+        let preview = self.preview.borrow();
+        let (divider, shares) = preview.as_ref()?;
+        (divider.layout == DividerLayout::Columns(block)).then_some((divider.left, *shares))
     }
 
     pub(crate) fn has_pending(&self) -> bool {
@@ -133,28 +147,28 @@ struct ShownColumns {
     side_by_side: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum DividerLayout {
     Row(ImageLine),
     Columns(usize),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Divider {
     layout: DividerLayout,
     left: usize,
 }
 
 impl Divider {
-    fn block(self) -> usize {
-        match self.layout {
+    fn block(&self) -> usize {
+        match &self.layout {
             DividerLayout::Row(line) => line.block,
-            DividerLayout::Columns(block) => block,
+            DividerLayout::Columns(block) => *block,
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ShownDivider {
     divider: Divider,
     bounds: Bounds<Pixels>,
@@ -166,14 +180,15 @@ struct ShownDivider {
 struct DividerDrag {
     start: ShownDivider,
     x: Pixels,
+    doc_rev: u64,
 }
 
 /// An image of a line of images as drawn: image `index` of top-level block
 /// `block`, and the width of the text column.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ShownImage {
     pub block: usize,
-    pub inside: Option<(usize, usize)>,
+    pub steps: Vec<marklore_core::edit::Step>,
     pub index: usize,
     pub bounds: Bounds<Pixels>,
     pub caption_bounds: Option<Bounds<Pixels>>,
@@ -184,8 +199,8 @@ pub struct ShownImage {
 }
 
 impl ShownImage {
-    pub fn place(self) -> ImagePlace {
-        ImagePlace { line: ImageLine { block: self.block, inside: self.inside }, index: self.index }
+    pub fn place(&self) -> ImagePlace {
+        ImagePlace { line: ImageLine { block: self.block, steps: self.steps.clone(), cell: None }, index: self.index }
     }
 }
 
@@ -196,13 +211,19 @@ struct Drag {
     /// A centred image alone grows on both sides at once.
     factor: f32,
     share: Option<f32>,
+    doc_rev: u64,
 }
 
 pub(crate) struct ImageBoxInputs {
     src: Entity<FindInput>,
     alt: Entity<FindInput>,
     title: Entity<FindInput>,
-    loaded: Option<(ImagePlace, u64)>,
+    /// The image the fields were loaded from.
+    loaded: Option<ImagePlace>,
+    /// The fields' texts as loaded: a field that still reads so was not changed.
+    shown: [String; 3],
+    /// The fields hold what the note is being given: do not load them again.
+    keep_typed: bool,
     focus_rev: u64,
     suppress_blur_apply: bool,
 }
@@ -212,6 +233,9 @@ pub struct ImgEdit {
     pub hits: ImageHits,
     /// The selected image: its block and place in the line.
     selected: Option<ImagePlace>,
+    /// What told the selected image from others when it was picked: after a
+    /// change its place may hold another image (`current_image`).
+    selected_id: Option<imglayout::ImageIdentity>,
     /// The images of lines of images drawn in the last frame.
     shown: Vec<ShownImage>,
     columns: Vec<ShownColumns>,
@@ -286,6 +310,19 @@ impl Editor {
             let settings_rev = crate::settings::revision();
             let same_epoch = self.img_edit.shown_doc_rev == self.doc_rev
                 && self.img_edit.shown_settings_rev == settings_rev;
+            // An edit while the note changed (an undo, or another edit) may move or replace the image under a gesture.
+            if self.img_edit.shown_doc_rev != self.doc_rev {
+                let mut cancelled = self.img_edit.drag.take().is_some();
+                cancelled |= self.img_edit.moving.take().is_some();
+                if let Some(drag) = self.img_edit.divider_drag.take() {
+                    self.img_edit.hits.preview.take();
+                    self.remeasure_doc_block(drag.start.divider.block());
+                    cancelled = true;
+                }
+                if cancelled {
+                    self.set_img_drag_fast(false);
+                }
+            }
             self.img_edit.shown_doc_rev = self.doc_rev;
             self.img_edit.shown_settings_rev = settings_rev;
 
@@ -323,11 +360,6 @@ impl Editor {
                 if path.cell.is_some() {
                     continue;
                 }
-                let inside = match path.steps.as_slice() {
-                    [] => None,
-                    [marklore_core::edit::Step::Column(col, b)] => Some((*col, *b)),
-                    _ => continue,
-                };
                 if !matches!(self.doc.node(path), Some(Block::Paragraph(_))) && !self.doc.is_html_image_line(path) {
                     continue;
                 }
@@ -335,10 +367,9 @@ impl Editor {
                 if figures.is_empty() {
                     continue;
                 }
-                let line = ImageLine { block: path.block, inside };
-                let Some(layout) = imglayout::document_line(&self.doc, line) else { continue };
+                let Some(layout) = imglayout::document_line(&self.doc, path) else { continue };
                 let matches_prev = same_epoch && {
-                    let mut prev_iter = prev_shown.iter().filter(|p| p.place().line == line);
+                    let mut prev_iter = prev_shown.iter().filter(|p| p.block == path.block && p.steps == path.steps);
                     let mut count = 0usize;
                     let ok = figures.iter().all(|(r, c)| {
                         count += 1;
@@ -351,16 +382,16 @@ impl Editor {
                 if matches_prev {
                     continue;
                 }
-                replaced_lines.insert(line);
+                replaced_lines.insert(path.clone());
                 let row = layout.images.len() > 1 && layout.images.iter().all(|i| i.width.is_some());
                 for (index, (bounds, caption_bounds)) in figures.into_iter().enumerate() {
                     let rel_y = rel_y_for(path.block, bounds);
                     let caption_rel_y = caption_bounds.map_or(px(0.0), |cb| rel_y_for(path.block, cb));
-                    fresh.push(ShownImage { block: path.block, inside, index, bounds, caption_bounds, rel_y, caption_rel_y, room: lay.width, row });
+                    fresh.push(ShownImage { block: path.block, steps: path.steps.clone(), index, bounds, caption_bounds, rel_y, caption_rel_y, room: lay.width, row });
                 }
             }
             let mut shown = merge_preserved_shown(prev_shown, fresh, &replaced_lines, &self.doc);
-            shown.sort_unstable_by_key(|s| (s.block, s.inside, s.index));
+            shown.sort_unstable_by(|a, b| (a.block, &a.steps, a.index).cmp(&(b.block, &b.steps, b.index)));
 
             let mut col_blocks = HashSet::new();
             for c in &mut hits_columns {
@@ -384,18 +415,78 @@ impl Editor {
             self.img_edit.dividers.clear();
             self.img_edit.hovered_divider = None;
             self.img_edit.divider_drag = None;
-            self.img_edit.hits.preview.set(None);
+            self.img_edit.hits.preview.take();
             self.set_img_drag_fast(false);
         }
-        let keep = self.image_editing()
-            && self.img_edit.selected.is_some_and(|at| {
-                imglayout::document_line(&self.doc, at.line).is_some_and(|l| at.index < l.images.len())
-            });
-        if !keep {
+        if !self.image_editing() || self.current_image().is_none() {
             self.img_edit.selected = None;
+            self.img_edit.selected_id = None;
             self.img_edit.drag = None;
             self.img_edit.moving = None;
             self.set_img_drag_fast(false);
+        }
+    }
+
+    /// The selected image, as long as the image picked still stands there. The box and the bar
+    /// ask this before they write; a change elsewhere in the note does not matter to them.
+    fn current_image(&self) -> Option<&ImagePlace> {
+        let at = self.img_edit.selected.as_ref()?;
+        let id = imglayout::image_identity(&self.doc, at)?;
+        (self.img_edit.selected_id.as_ref() == Some(&id)).then_some(at)
+    }
+
+    /// Puts `doc` in place of the whole note and gives the old one back. Which image is which is
+    /// known only from their source then, so the picked one stays picked only when nothing else
+    /// in either text reads like it: a twin may have come to its place.
+    pub(crate) fn replace_doc(&mut self, doc: marklore_core::Document) -> marklore_core::Document {
+        let old = std::mem::replace(&mut self.doc, doc);
+        if let Some((_, source, _)) = &self.img_edit.selected_id
+            && [&old, &self.doc].iter().any(|d| d.save().matches(source.as_str()).take(2).count() != 1)
+        {
+            self.img_edit.selected = None;
+            self.img_edit.selected_id = None;
+        }
+        old
+    }
+
+    /// Whether the box of the picked image holds text that is not in the note yet.
+    pub(crate) fn image_box_typed(&self, cx: &App) -> bool {
+        self.current_image().is_some()
+            && self.img_edit.box_inputs.as_ref().is_some_and(|bx| {
+                [&bx.src, &bx.alt, &bx.title].into_iter().zip(&bx.shown).any(|(input, shown)| input.read(cx).text != *shown)
+            })
+    }
+
+    /// Writes what is typed in the image box into the note, for a save that comes before the
+    /// box loses the focus. The fields may still be typed in, so they are left as they are.
+    pub(crate) fn commit_image_box(&mut self, cx: &mut Context<Self>) {
+        if self.image_box_typed(cx) {
+            self.write_image_box(true, cx);
+        }
+    }
+
+    fn tell_image_kept(&mut self, cx: &mut Context<Self>) {
+        self.show_toast(marklore_core::i18n::t("没有删除图片：删除会改动笔记的其他内容，可在源码模式中删除"), cx);
+    }
+
+    /// Undo or redo replaced the document: end any active image gesture and
+    /// drop the old image selection so a release or later action cannot hit
+    /// another image that now stands at the same place.
+    pub(crate) fn clear_image_on_history(&mut self, cx: &mut Context<Self>) {
+        self.cancel_image_gesture(cx);
+        self.img_edit.hovered_divider = None;
+        let had_sel = self.img_edit.selected.take().is_some();
+        self.img_edit.selected_id = None;
+        if had_sel {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_folded_image(&mut self, cx: &mut Context<Self>) {
+        if self.img_edit.selected.as_ref().is_some_and(|at| self.doc.is_folded_away(&at.line)) {
+            self.cancel_image_gesture(cx);
+            self.img_edit.selected = None;
+            self.img_edit.selected_id = None;
         }
     }
 
@@ -403,8 +494,8 @@ impl Editor {
         let mut dividers = Vec::new();
         for pair in shown.windows(2) {
             let [a, b] = [
-                live_shown_untracked(pair[0], &self.list, self.style.dpr),
-                live_shown_untracked(pair[1], &self.list, self.style.dpr),
+                live_shown_untracked(pair[0].clone(), &self.list, self.style.dpr),
+                live_shown_untracked(pair[1].clone(), &self.list, self.style.dpr),
             ];
             let line = a.place().line;
             if !a.row || !b.row || line != b.place().line || a.index + 1 != b.index {
@@ -458,6 +549,72 @@ impl Editor {
         dividers
     }
 
+    /// The offset of image `at`'s inline atom inside its text block, when present.
+    fn image_atom_offset(&self, at: &ImagePlace) -> Option<usize> {
+        self.doc
+            .flat(&at.line)?
+            .objects()
+            .filter(|(_, a)| matches!(a, marklore_core::Inline::Raw { source }
+                if marklore_core::images::is_image_raw(source)
+                    || imglayout::read_img_tag(source).is_some()))
+            .nth(at.index)
+            .map(|(off, _)| off)
+    }
+
+    /// The selected image when the current text selection covers exactly that
+    /// image atom (no adjacent text, no task box, no block-edge flags).
+    fn selected_image_only(&self) -> Option<ImagePlace> {
+        if !self.image_editing() {
+            return None;
+        }
+        let at = self.current_image()?;
+        let range = self.selection_range()?;
+        if range.start_before
+            || range.end_after
+            || range.task != marklore_core::select::TaskSel::None
+            || range.end_task != marklore_core::select::TaskSel::None
+            || range.start.path != at.line
+            || range.end.path != at.line
+        {
+            return None;
+        }
+        let off = self.image_atom_offset(at)?;
+        let end = off + marklore_core::edit::ATOM.len_utf8();
+        (range.start.at == off && range.end.at == end).then(|| at.clone())
+    }
+
+    /// Deletes the active selection (copying it first when `copy` is true) with
+    /// one undo step. When the selection is exactly the selected image, uses
+    /// `imglayout::remove_image` so result, refusal, undo and clipboard match
+    /// the image bar's remove button. Returns `true` when a selection was
+    /// handled (including a refused image removal).
+    pub(crate) fn delete_selection_with_undo(
+        &mut self,
+        kind: crate::undo::Kind,
+        copy: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(at) = self.selected_image_only() {
+            let Some(edit) = imglayout::remove_image(&self.doc, at.clone(), |text| Self::open_doc_for_file(&self.file, text)) else {
+                self.tell_image_kept(cx);
+                return true;
+            };
+            if copy {
+                self.copy_with_html(cx);
+            }
+            self.apply_image_removal(edit, &at, cx);
+            return true;
+        }
+        if self.selection_range().is_none() && self.node_selection().is_none() {
+            return false;
+        }
+        self.checkpoint(kind);
+        if copy {
+            self.copy_with_html(cx);
+        }
+        self.delete_selection_and_land(cx)
+    }
+
     /// The selection is the one an image click installed over that image's
     /// atom: the image popover owns it, so the selection toolbar stays away.
     /// A selection that merely includes an image is an ordinary text selection.
@@ -471,12 +628,12 @@ impl Editor {
 
     /// The selected image resolved to current scroll position.
     pub(crate) fn selected_image(&self) -> Option<ShownImage> {
-        let at = self.img_edit.selected?;
+        let at = self.img_edit.selected.as_ref()?;
         self.img_edit
             .shown
             .iter()
-            .copied()
-            .find(|s| s.place() == at)
+            .find(|s| &s.place() == at)
+            .cloned()
             .map(|s| live_shown(s, &self.list, self.style.dpr))
     }
 
@@ -485,7 +642,7 @@ impl Editor {
         self.img_edit
             .shown
             .iter()
-            .copied()
+            .cloned()
             .map(|s| live_shown(s, &self.list, self.style.dpr))
             .collect()
     }
@@ -523,6 +680,8 @@ impl Editor {
             alt: alt.clone(),
             title: title.clone(),
             loaded: None,
+            shown: Default::default(),
+            keep_typed: false,
             focus_rev: 0,
             suppress_blur_apply: false,
         });
@@ -535,16 +694,22 @@ impl Editor {
             .img_edit
             .box_inputs
             .as_ref()
-            .is_some_and(|bx| bx.loaded == Some((at, self.doc_rev)));
+            .is_some_and(|bx| bx.loaded.as_ref() == Some(&at));
         if already {
             return;
         }
-        let (src, alt, title) = imglayout::document_image_raw_attrs(&self.doc, at).unwrap_or_default();
+        if let Some(bx) = self.img_edit.box_inputs.as_mut().filter(|bx| bx.keep_typed) {
+            bx.loaded = Some(at);
+            return;
+        }
+        let (src, alt, title) = imglayout::document_image_raw_attrs(&self.doc, &at).unwrap_or_default();
         src_ent.update(cx, |inp, cx| inp.set_text(&src, cx));
         alt_ent.update(cx, |inp, cx| inp.set_text(&alt, cx));
         title_ent.update(cx, |inp, cx| inp.set_text(&title, cx));
+        let shown = [&src_ent, &alt_ent, &title_ent].map(|inp| inp.read(cx).text.clone());
         if let Some(bx) = &mut self.img_edit.box_inputs {
-            bx.loaded = Some((at, self.doc_rev));
+            bx.loaded = Some(at);
+            bx.shown = shown;
         }
     }
 
@@ -570,7 +735,7 @@ impl Editor {
     }
 
     fn reload_image_box_inputs(&mut self, cx: &mut Context<Self>) {
-        if let Some(at) = self.img_edit.selected {
+        if let Some(at) = self.img_edit.selected.clone() {
             if let Some(bx) = &mut self.img_edit.box_inputs {
                 bx.loaded = None;
             }
@@ -623,33 +788,56 @@ impl Editor {
         }
     }
 
+    /// Writes the fields the user changed to the image they were loaded from; when that image
+    /// no longer stands there, what was typed is dropped.
     fn apply_image_box_inputs(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(at) = self.img_edit.selected else {
+        self.write_image_box(false, cx)
+    }
+
+    /// `saving`: the box stays as it is, with its cursor and selection, and a field in the middle
+    /// of a composition is written by a later save or when the box is left.
+    fn write_image_box(&mut self, saving: bool, cx: &mut Context<Self>) -> bool {
+        let (Some(bx), Some(at)) = (&self.img_edit.box_inputs, self.current_image()) else {
             return false;
         };
-        let Some(bx) = &self.img_edit.box_inputs else {
-            return false;
+        let (src, alt, title) = imglayout::document_image_raw_attrs(&self.doc, at).unwrap_or_default();
+        let field = |input: &Entity<FindInput>, shown: &str, raw: String| {
+            let input = input.read(cx);
+            let text = input.committed_text();
+            if text == shown || saving && input.marked.is_some() { raw } else { text.into_owned() }
         };
-        let src = bx.src.read(cx).committed_text().into_owned();
-        let alt = bx.alt.read(cx).committed_text().into_owned();
-        let title = bx.title.read(cx).committed_text().into_owned();
-        let edit = imglayout::edit_image_attrs(&self.doc, at, &src, &alt, &title);
+        let src = field(&bx.src, &bx.shown[0], src);
+        let alt = field(&bx.alt, &bx.shown[1], alt);
+        let title = field(&bx.title, &bx.shown[2], title);
+        let edit = imglayout::edit_image_attrs(&self.doc, at.clone(), &src, &alt, &title);
+        if let Some(bx) = &mut self.img_edit.box_inputs {
+            bx.keep_typed = saving;
+        }
         let applied = self.apply_image_layout(edit, cx);
-        if !applied {
+        if let Some(bx) = &mut self.img_edit.box_inputs {
+            bx.keep_typed = false;
+            if applied && saving {
+                for (input, shown) in [&bx.src, &bx.alt, &bx.title].into_iter().zip(&mut bx.shown) {
+                    let input = input.read(cx);
+                    // A field in the middle of a composition was not written.
+                    if input.marked.is_none() {
+                        shown.clone_from(&input.text);
+                    }
+                }
+            }
+        }
+        if !applied && !saving {
             self.reload_image_box_inputs(cx);
         }
         applied
     }
 
-    pub(crate) fn remove_selected_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(at) = self.img_edit.selected else {
-            return false;
-        };
-        if let Some(bx) = &mut self.img_edit.box_inputs {
-            bx.suppress_blur_apply = true;
+    fn remove_image(&mut self, at: ImagePlace, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let edit = imglayout::remove_image(&self.doc, at.clone(), |text| Self::open_doc_for_file(&self.file, text));
+        if edit.is_none() {
+            self.tell_image_kept(cx);
         }
-        let edit = imglayout::remove_image(&self.doc, at);
-        let removed = self.apply_image_layout(edit, cx);
+        let removed = edit.is_some_and(|edit| self.apply_image_removal(edit, &at, cx));
         if removed {
             window.focus(&self.focus, cx);
             cx.notify();
@@ -661,24 +849,15 @@ impl Editor {
     /// over that image's inline atom (or its node when HTML-only) so Backspace/Delete
     /// deletes the selected image rather than the block before it.
     fn select_image(&mut self, at: ImagePlace, cx: &mut Context<Self>) {
-        self.img_edit.selected = Some(at);
-        self.sync_image_box_inputs(at, cx);
-        let path = match at.line.inside {
-            Some((col, item)) => TextPath {
-                block: at.line.block,
-                steps: vec![marklore_core::edit::Step::Column(col, item)],
-                cell: None,
-            },
-            None => TextPath::top(at.line.block),
-        };
-        if let Some(flat) = self.doc.flat(&path) {
-            if let Some((off, _)) = flat
-                .objects()
-                .filter(|(_, a)| matches!(a, marklore_core::Inline::Raw { source }
-                    if marklore_core::images::parse_inline_image(source).is_some()
-                        || imglayout::read_img_tag(source).is_some()))
-                .nth(at.index)
-            {
+        if self.current_image() != Some(&at) && let Some(bx) = &mut self.img_edit.box_inputs {
+            bx.loaded = None;
+        }
+        self.img_edit.selected_id = imglayout::image_identity(&self.doc, &at);
+        self.img_edit.selected = Some(at.clone());
+        self.sync_image_box_inputs(at.clone(), cx);
+        let path = at.line.clone();
+        if self.doc.flat(&path).is_some() {
+            if let Some(off) = self.image_atom_offset(&at) {
                 self.move_to(Caret { path: path.clone(), at: off }, false, cx);
                 self.move_to(Caret { path, at: off + marklore_core::edit::ATOM.len_utf8() }, true, cx);
                 return;
@@ -687,6 +866,18 @@ impl Editor {
             return;
         }
         self.apply_node_landing(path, cx);
+    }
+
+    /// Writes what was typed for the picked image before a press picks image `at` and the box
+    /// loads that one. This rewrites the picked image alone, so `at` still stands at its place;
+    /// `false` if it does not after all.
+    fn commit_box_before_picking(&mut self, at: &ImagePlace, cx: &mut Context<Self>) -> bool {
+        if self.img_edit.selected.as_ref().is_none_or(|picked| picked == at) {
+            return true;
+        }
+        let id = imglayout::image_identity(&self.doc, at);
+        self.apply_image_box_inputs(cx);
+        imglayout::image_identity(&self.doc, at) == id
     }
 
     /// A press in the editor: on a handle of the selected image it starts a
@@ -704,7 +895,7 @@ impl Editor {
             return None;
         }
         if let Some(start) = self.divider_at(pos) {
-            self.img_edit.divider_drag = Some(DividerDrag { start, x: pos.x });
+            self.img_edit.divider_drag = Some(DividerDrag { start, x: pos.x, doc_rev: self.doc_rev });
             self.set_img_drag_fast(true);
             cx.notify();
             return Some(self.focus.clone());
@@ -712,7 +903,7 @@ impl Editor {
         if let Some(sel) = self.selected_image() {
             for (k, h) in handles(sel.bounds).into_iter().enumerate() {
                 if grab(h).contains(&pos) {
-                    let line = imglayout::document_line(&self.doc, sel.place().line);
+                    let line = imglayout::document_line(&self.doc, &sel.place().line);
                     let alone = line.as_ref().is_some_and(|l| l.images.len() == 1);
                     let centred = line.is_some_and(|l| l.images.get(sel.index).is_some_and(|i| i.align.is_none()));
                     self.img_edit.drag = Some(Drag {
@@ -721,6 +912,7 @@ impl Editor {
                         dir: if k == 1 { 1.0 } else { -1.0 },
                         factor: if alone && centred { 2.0 } else { 1.0 },
                         share: None,
+                        doc_rev: self.doc_rev,
                     });
                     self.set_img_drag_fast(true);
                     cx.notify();
@@ -728,26 +920,26 @@ impl Editor {
                 }
             }
         }
-        let shown: Vec<ShownImage> = self
-            .img_edit
-            .shown
-            .iter()
-            .copied()
-            .map(|s| live_shown(s, &self.list, self.style.dpr))
-            .collect();
-        if let Some(hit) = shown.iter().copied().find(|s| s.bounds.contains(&pos)) {
-            self.select_image(hit.place(), cx);
-            self.img_edit.moving = Some(MoveImage {
-                source: hit.place(), start: pos, active: false, marker: None,
-            });
-            self.set_img_drag_fast(true);
+        let shown = self.shown_images();
+        if let Some(hit) = shown.iter().find(|s| s.bounds.contains(&pos)) {
+            let source = hit.place();
+            if !self.commit_box_before_picking(&source, cx) {
+                return None;
+            }
+            self.select_image(source.clone(), cx);
+            if source.can_move() {
+                self.img_edit.moving = Some(MoveImage { source, start: pos, active: false, marker: None, doc_rev: self.doc_rev });
+                self.set_img_drag_fast(true);
+            }
             return Some(self.focus.clone());
         }
         if let Some(hit) = shown
             .iter()
-            .copied()
             .find(|s| s.caption_bounds.is_some_and(|cb| cb.contains(&pos)))
         {
+            if !self.commit_box_before_picking(&hit.place(), cx) {
+                return None;
+            }
             self.select_image(hit.place(), cx);
             let (_, _, title_ent) = self.ensure_image_box_inputs(cx);
             self.sync_image_box_inputs(hit.place(), cx);
@@ -756,17 +948,29 @@ impl Editor {
         if self.img_edit.selected.is_some() {
             self.apply_image_box_inputs(cx);
             self.img_edit.selected = None;
+            self.img_edit.selected_id = None;
             cx.notify();
         }
         None
     }
 
+    fn image_gesture_stale(&self) -> bool {
+        self.img_edit.moving.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev)
+            || self.img_edit.divider_drag.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev)
+            || self.img_edit.drag.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev)
+    }
+
     fn image_mouse_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.image_gesture_stale() {
+            self.cancel_image_gesture(cx);
+            return;
+        }
         if let Some(d) = self.img_edit.divider_drag.as_ref() {
-            let divider = d.start.divider;
+            let divider = &d.start.divider;
             let delta = f32::from(pos.x - d.x) / f32::from(d.start.room) * 100.0;
-            let preview = imglayout::divider_shares(d.start.shares, delta).map(|shares| (divider, shares));
-            if self.img_edit.hits.preview.replace(preview) != preview {
+            let preview = imglayout::divider_shares(d.start.shares, delta).map(|shares| (divider.clone(), shares));
+            if *self.img_edit.hits.preview.borrow() != preview {
+                self.img_edit.hits.preview.replace(preview);
                 let block = divider.block();
                 self.remeasure_doc_block(block);
                 cx.notify();
@@ -781,7 +985,7 @@ impl Editor {
         } else if let Some(drag) = self.img_edit.moving.as_ref() {
             let delta = pos - drag.start;
             if drag.active || delta.x.abs().max(delta.y.abs()) >= px(space::S1) {
-                let marker = self.image_drop_marker(drag.source, pos);
+                let marker = self.image_drop_marker(&drag.source, pos);
                 if let Some(drag) = self.img_edit.moving.as_mut() {
                     drag.active = true;
                     drag.marker = marker;
@@ -798,10 +1002,14 @@ impl Editor {
     }
 
     fn image_mouse_up(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.image_gesture_stale() {
+            self.cancel_image_gesture(cx);
+            return;
+        }
         self.set_img_drag_fast(false);
         if let Some(drag) = self.img_edit.moving.take() {
             if drag.active {
-                let edit = self.image_drop_marker(drag.source, pos)
+                let edit = self.image_drop_marker(&drag.source, pos)
                     .and_then(|marker| self.image_drop_edit(drag.source, marker.target));
                 self.apply_image_layout(edit, cx);
                 cx.notify();
@@ -834,12 +1042,13 @@ impl Editor {
         let move_cancelled = self.img_edit.moving.take().is_some();
         let resize_cancelled = self.img_edit.drag.take().is_some();
         let divider = self.img_edit.divider_drag.take();
+        let preview_cancelled = self.img_edit.hits.preview.take().is_some();
         if let Some(drag) = &divider {
-            self.img_edit.hits.preview.set(None);
+            self.img_edit.hovered_divider = None;
             let block = drag.start.divider.block();
             self.remeasure_doc_block(block);
         }
-        let cancelled = move_cancelled || resize_cancelled || divider.is_some();
+        let cancelled = move_cancelled || resize_cancelled || divider.is_some() || preview_cancelled;
         if cancelled {
             cx.notify();
         }
@@ -853,7 +1062,7 @@ impl Editor {
         }
     }
 
-    fn image_drop_marker(&self, source: ImagePlace, pos: Point<Pixels>) -> Option<DropMarker> {
+    fn image_drop_marker(&self, source: &ImagePlace, pos: Point<Pixels>) -> Option<DropMarker> {
         let view = self.list.viewport_bounds();
         if !view.contains(&pos) {
             return None;
@@ -861,7 +1070,7 @@ impl Editor {
         let side = |target, bounds: Bounds<Pixels>| {
             let right = near_image_side(pos, bounds)?;
             let target = DropTarget::Side(target, right);
-            self.image_drop_edit(source, target)?;
+            self.image_drop_edit(source.clone(), target.clone())?;
             let x = if right { bounds.right() } else { bounds.left() };
             Some(DropMarker {
                 target,
@@ -872,11 +1081,11 @@ impl Editor {
             .img_edit
             .shown
             .iter()
-            .copied()
+            .cloned()
             .map(|s| live_shown(s, &self.list, self.style.dpr))
             .find(|s| s.bounds.contains(&pos));
         if let Some(image) = image {
-            if image.place() == source {
+            if &image.place() == source {
                 return None;
             }
             if let Some(marker) = side(SideTarget::Image(image.place()), image.bounds) {
@@ -919,7 +1128,7 @@ impl Editor {
         let (block, bounds) = nearest?;
         let after = pos.y > bounds.center().y;
         let target = DropTarget::Gap(block + usize::from(after));
-        self.image_drop_edit(source, target)?;
+        self.image_drop_edit(source.clone(), target.clone())?;
         let y = if after { bounds.bottom() } else { bounds.top() };
         Some(DropMarker {
             target,
@@ -929,7 +1138,7 @@ impl Editor {
 
     /// Image `index` of block `block` given `width` (`None`: its own size).
     fn resize_image(&mut self, at: ImagePlace, width: Option<String>, cx: &mut Context<Self>) -> bool {
-        let edit = imglayout::document_line(&self.doc, at.line).and_then(|mut line| {
+        let edit = imglayout::document_line(&self.doc, &at.line).and_then(|mut line| {
             let image = line.images.get_mut(at.index)?;
             if image.width == width { return None; }
             image.width = width;
@@ -940,7 +1149,7 @@ impl Editor {
 
     /// The image alone on block `block`'s line aligned (`None`: centred).
     fn align_image(&mut self, at: ImagePlace, align: &str, cx: &mut Context<Self>) -> bool {
-        let edit = imglayout::document_line(&self.doc, at.line).and_then(|mut line| {
+        let edit = imglayout::document_line(&self.doc, &at.line).and_then(|mut line| {
             let [image] = line.images.as_mut_slice() else { return None };
             let align = (align != "center").then(|| align.to_owned());
             if image.align == align { return None; }
@@ -950,37 +1159,94 @@ impl Editor {
         self.apply_image_layout(edit, cx)
     }
 
+    /// Takes image `at` out as one undo step. The caret stays where the image was: in what is left
+    /// of its line, else in the text next to it.
+    fn apply_image_removal(&mut self, edit: LayoutEdit, at: &ImagePlace, cx: &mut Context<Self>) -> bool {
+        let images = |line: &TextPath| imglayout::document_line(&self.doc, line).map_or(0, |line| line.images.len());
+        let mut before = at.index;
+        if matches!(at.line.steps.first(), Some(Step::Column(..))) {
+            let leaves = self.doc.leaf_paths();
+            before += leaves.iter().filter(|p| p.block == at.line.block && **p < at.line).map(images).sum::<usize>();
+        }
+        let removed = RemovedImage { at, row_stays: images(&at.line) > 1, before, blocks: edit.entries.len() };
+        self.apply_image_layout_landing(Some(edit), Some(removed), cx)
+    }
+
+    /// The caret for a line of images that lost one. If the line stays, before the image now in its
+    /// place, else at the line's end: a column's line is written anew, so offsets from before the
+    /// removal say nothing. If it went, before the block that stands there now, else in the text
+    /// next to it. `None`: at the start of the block the image was in.
+    fn landing_after_image(&self, removed: RemovedImage) -> Option<Caret> {
+        let RemovedImage { at, row_stays, before, blocks } = removed;
+        let line = &at.line;
+        let len = |path: &TextPath| self.doc.flat(path).map(|flat| flat.text.len());
+        if let Some(&Step::Column(col, _)) = line.steps.first()
+            && !matches!(self.doc.blocks.get(line.block).map(|e| &e.block), Some(Block::Columns(_)))
+        {
+            // No columns any more: one line of their images, or what the only one left held.
+            let row = TextPath::top(line.block);
+            if blocks == 1 && imglayout::document_line(&self.doc, &row).is_some() {
+                let next = self.image_atom_offset(&ImagePlace { line: row.clone(), index: before });
+                return Some(Caret { at: next.or_else(|| len(&row))?, path: row });
+            }
+            if col == 0 {
+                return None;
+            }
+            let path = (line.block..line.block + blocks).rev().find_map(|block| self.doc.text_paths_in(block).pop())?;
+            return Some(Caret { at: len(&path)?, path });
+        }
+        if let Some(len) = len(line) {
+            let at = if row_stays { self.image_atom_offset(at).unwrap_or(len) } else { 0 };
+            return Some(Caret { path: line.clone(), at });
+        }
+        let (_, holder) = line.steps.split_last()?;
+        let texts = self.doc.text_paths_in(line.block);
+        let next = texts.iter().find(|path| *path > line);
+        let prev = texts.iter().rev().find(|path| *path < line);
+        if let Some(path) = next.filter(|path| prev.is_none() || path.steps.starts_with(holder)) {
+            return Some(Caret { path: path.clone(), at: 0 });
+        }
+        prev.map(|path| Caret { path: path.clone(), at: len(path).unwrap_or(0) })
+    }
+
     /// One undo step: the block written again as `make` gives it.
     fn apply_image_layout(&mut self, edit: Option<LayoutEdit>, cx: &mut Context<Self>) -> bool {
+        self.apply_image_layout_landing(edit, None, cx)
+    }
+
+    fn apply_image_layout_landing(
+        &mut self,
+        edit: Option<LayoutEdit>,
+        removed: Option<RemovedImage>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.image_editing() {
             return false;
         }
         let Some(edit) = edit else { return false };
         let range = edit.range.clone();
-        let selected = edit.selected;
+        let selected = edit.selected.clone();
         let snap = self.snapshot();
         edit.apply(&mut self.doc);
         if let Some(at) = selected {
             self.select_image(at, cx);
         } else {
             self.img_edit.selected = None;
+            self.img_edit.selected_id = None;
             self.anchor = None;
             self.active = None;
             let block = range.start.min(self.doc.blocks.len().saturating_sub(1));
-            self.caret = self
-                .doc
-                .leaf_paths()
-                .into_iter()
-                .find(|p| p.block >= block)
-                .or_else(|| self.doc.leaf_paths().into_iter().next())
-                .map(|path| Caret { path, at: 0 })
+            self.caret = removed
+                .and_then(|removed| self.landing_after_image(removed))
+                .or_else(|| {
+                    let leaves = self.doc.leaf_paths();
+                    let path = leaves.iter().find(|p| p.block >= block).or(leaves.first())?.clone();
+                    Some(Caret { path, at: 0 })
+                })
                 .unwrap_or_else(|| Caret { path: TextPath::top(0), at: 0 });
         }
         self.push_undo(snap);
         self.edited_span(range.start, range.end, cx);
-        if let Some(at) = self.img_edit.selected {
-            self.sync_image_box_inputs(at, cx);
-        }
         true
     }
 
@@ -991,19 +1257,16 @@ impl Editor {
         self.img_edit
             .dividers
             .iter()
-            .copied()
+            .cloned()
             .map(|d| live_divider(d, &self.list, self.style.dpr))
             .find(|d| d.bounds.contains(&pos))
     }
 
     /// The frame, handles and bar of the selected image, and the pointer
     /// handling for them (none outside Edit).
-    pub(crate) fn render_image_overlay(&mut self, this: &gpui::Entity<Editor>, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(crate) fn render_image_overlay(&self, this: &gpui::Entity<Editor>) -> Option<AnyElement> {
         if !self.image_editing() {
             return None;
-        }
-        if let Some(at) = self.img_edit.selected {
-            self.sync_image_box_inputs(at, cx);
         }
         let ed = this.clone();
         let origin = self.img_edit.origin.clone();
@@ -1087,20 +1350,21 @@ impl Editor {
         .size_full();
 
         let moving = self.img_edit.moving.as_ref().filter(|drag| drag.active);
-        let moving_marker = moving.and_then(|drag| drag.marker).map(|m| m.line);
+        let moving_marker = moving.and_then(|drag| drag.marker.as_ref()).map(|m| m.line);
         let div_drag = self.img_edit.divider_drag.as_ref();
-        let divider_key = div_drag.map(|d| d.start.divider).or(self.img_edit.hovered_divider);
+        let divider_key = div_drag.map(|d| &d.start.divider).or(self.img_edit.hovered_divider.as_ref());
         let active_divider = self
             .img_edit
             .dividers
             .iter()
-            .copied()
-            .find(|d| Some(d.divider) == divider_key)
+            .find(|d| Some(&d.divider) == divider_key)
+            .cloned()
             .map(|d| (d, div_drag.is_some()));
         let selected = self
             .img_edit
             .selected
-            .and_then(|at| self.img_edit.shown.iter().copied().find(|s| s.place() == at));
+            .as_ref()
+            .and_then(|at| self.img_edit.shown.iter().find(|s| &s.place() == at).cloned());
         let box_inputs = self
             .img_edit
             .box_inputs
@@ -1409,7 +1673,7 @@ impl gpui::Render for ImageOverlayView {
                 image_bar_element(
                     ed,
                     doc,
-                    sel,
+                    &sel,
                     p.box_inputs.as_ref(),
                     p.bar_cell.clone(),
                     p.layout_bar_cell.clone(),
@@ -1419,8 +1683,8 @@ impl gpui::Render for ImageOverlayView {
                 )
             };
             if let Some((bar, row_count)) = bar {
-                if self.bar_for != Some(raw_sel.place()) {
-                    self.bar_for = Some(raw_sel.place());
+                if self.bar_for != Some(sel.place()) {
+                    self.bar_for = Some(sel.place());
                     p.bar_slot.reset();
                 }
                 let rows_h = layout::ROW_H * (row_count as f32) + space::S1 * (row_count.saturating_sub(1) as f32) + 2.0 * space::S2;
@@ -1438,11 +1702,27 @@ impl gpui::Render for ImageOverlayView {
     }
 }
 
+/// A click on a button of the image bar drawn for `at`: nothing once that image is no longer
+/// the selected one or no longer stands there.
+fn image_bar_click(
+    ed: Entity<Editor>,
+    at: ImagePlace,
+    action: impl Fn(&mut Editor, ImagePlace, &mut Window, &mut Context<Editor>) -> bool + 'static,
+) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+    move |_, window, cx| {
+        ed.update(cx, |e, cx| {
+            if e.current_image() == Some(&at) {
+                action(e, at.clone(), window, cx);
+            }
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn image_bar_element(
     ed: &Entity<Editor>,
     doc: &marklore_core::Document,
-    sel: ShownImage,
+    sel: &ShownImage,
     box_inputs: Option<&(Entity<FindInput>, Entity<FindInput>, Entity<FindInput>)>,
     cell: Rc<Cell<Option<Bounds<Pixels>>>>,
     layout_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1451,12 +1731,12 @@ fn image_bar_element(
     cx: &App,
 ) -> Option<(Stateful<Div>, usize)> {
     let at = sel.place();
-    let line = imglayout::document_line(doc, at.line)?;
+    let line = imglayout::document_line(doc, &at.line)?;
     let image = line.images.get(sel.index)?;
     let alone = line.images.len() == 1;
     let reset = alone && image.width.is_some();
-    let beside = alone && imglayout::beside_before(doc, at).is_some();
-    let take_out = !alone || at.line.inside.is_some();
+    let beside = alone && imglayout::beside_before(doc, at.clone()).is_some();
+    let take_out = at.can_move() && (!alone || !at.line.steps.is_empty());
     let has_layout_row = alone || reset || beside || take_out;
     let p = crate::theme::palette();
     let bp = crate::theme::bubble_palette();
@@ -1523,7 +1803,6 @@ fn image_bar_element(
             ));
     }
     let remove_btn = box_inputs.is_some().then(|| {
-        let ed_rm = ed.clone();
         let danger_soft = p.danger_soft;
         div()
             .id("image-box-remove")
@@ -1541,11 +1820,7 @@ fn image_bar_element(
             .text_color(p.danger)
             .hover(move |s| s.bg(danger_soft))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, window, cx| {
-                ed_rm.update(cx, |e, cx| {
-                    e.remove_selected_image(window, cx);
-                });
-            })
+            .on_click(image_bar_click(ed.clone(), at.clone(), Editor::remove_image))
             .child(marklore_core::i18n::t("移除图片"))
             .child(
                 canvas(
@@ -1569,7 +1844,6 @@ fn image_bar_element(
             ] {
                 let on = current == name;
                 let color = if on { p.accent } else { p.muted };
-                let ed_cb = ed.clone();
                 row = row.child(
                     div()
                         .id(name)
@@ -1584,17 +1858,14 @@ fn image_bar_element(
                         .hover(move |s| s.bg(bp.hover))
                         .tooltip(Tooltip::text(label))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, _, cx| {
-                            ed_cb.update(cx, |e, cx| {
-                                e.align_image(at, name, cx);
-                            });
-                        })
+                        .on_click(image_bar_click(ed.clone(), at.clone(), move |e, at, _, cx| {
+                            e.align_image(at, name, cx)
+                        }))
                         .child(icons::icon(glyph, icons::STANDARD_GLYPH, color)),
                 );
             }
         }
         if reset {
-            let ed_cb = ed.clone();
             row = row.child(
                 div()
                     .id("image-own-size")
@@ -1609,11 +1880,9 @@ fn image_bar_element(
                     .text_color(p.ink)
                     .hover(move |s| s.bg(bp.hover))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        ed_cb.update(cx, |e, cx| {
-                            e.resize_image(at, None, cx);
-                        });
-                    })
+                    .on_click(image_bar_click(ed.clone(), at.clone(), |e, at, _, cx| {
+                        e.resize_image(at, None, cx)
+                    }))
                     .child(marklore_core::i18n::t("原始大小")),
             );
         }
@@ -1622,7 +1891,6 @@ fn image_bar_element(
             (take_out, "image-out", marklore_core::i18n::t("移出并排"), imglayout::take_out),
         ] {
             if show {
-                let ed_cb = ed.clone();
                 row = row.child(
                     div()
                         .id(id)
@@ -1637,12 +1905,10 @@ fn image_bar_element(
                         .text_color(p.ink)
                         .hover(move |s| s.bg(bp.hover))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, _, cx| {
-                            ed_cb.update(cx, |e, cx| {
-                                let edit = make(&e.doc, at);
-                                e.apply_image_layout(edit, cx);
-                            });
-                        })
+                        .on_click(image_bar_click(ed.clone(), at.clone(), move |e, at, _, cx| {
+                            let edit = make(&e.doc, at);
+                            e.apply_image_layout(edit, cx)
+                        }))
                         .child(label),
                 );
             }
@@ -1700,7 +1966,7 @@ fn image_bar_element(
 impl Editor {
     /// The open image bar, as last drawn (other popups keep clear of it).
     pub(crate) fn image_bar_bounds(&self) -> Option<Bounds<Pixels>> {
-        self.img_edit.selected.and(self.img_edit.bar.get())
+        self.img_edit.selected.as_ref().and(self.img_edit.bar.get())
     }
 
     /// For the step runner: the image layout state.
@@ -1708,13 +1974,7 @@ impl Editor {
     pub(crate) fn image_layout_state(&self) -> String {
         let sel = self.selected_image();
         let bar = self.img_edit.bar.get();
-        let shown: Vec<ShownImage> = self
-            .img_edit
-            .shown
-            .iter()
-            .copied()
-            .map(|s| live_shown(s, &self.list, self.style.dpr))
-            .collect();
+        let shown = self.shown_images();
         format!(
             "selected={:?} frame={} bar={} drag={} images=[{}]",
             self.img_edit.selected,
@@ -1809,7 +2069,7 @@ impl Editor {
     #[cfg(feature = "shot")]
     pub(crate) fn image_layout_geometry(&self) -> String {
         let dividers = self.img_edit.dividers.iter().map(|d| {
-            let ld = live_divider(*d, &self.list, self.style.dpr);
+            let ld = live_divider(d.clone(), &self.list, self.style.dpr);
             format!("{:?}.{}@{}", ld.divider.layout, ld.divider.left, fmt_bounds(ld.bounds))
         }).collect::<Vec<_>>().join(" ");
         let columns = self.img_edit.columns.iter().flat_map(|c| {
@@ -1819,7 +2079,7 @@ impl Editor {
                 format!("{}.{}@{}", c.block, i, fmt_bounds(bounds))
             })
         }).collect::<Vec<_>>().join(" ");
-        let marker = self.img_edit.moving.as_ref().and_then(|d| d.marker)
+        let marker = self.img_edit.moving.as_ref().and_then(|d| d.marker.as_ref())
             .map_or_else(|| "none".into(), |m| fmt_bounds(m.line));
         format!("dividers=[{dividers}] columns=[{columns}] marker={marker}")
     }
@@ -1893,16 +2153,8 @@ fn merge_preserved_shown(
     doc: &marklore_core::Document,
 ) -> Vec<ShownImage> {
     let mut out = fresh;
-    for s in prev {
-        let line = s.place().line;
-        if replaced_lines.contains(&line) {
-            continue;
-        }
-        if imglayout::document_line(doc, line).is_some_and(|l| s.index < l.images.len()) {
-            out.push(s);
-        }
-    }
-    out.retain(|s| imglayout::document_line(doc, s.place().line).is_some_and(|l| s.index < l.images.len()));
+    out.extend(prev.into_iter().filter(|s| !replaced_lines.contains(&s.place().line)));
+    out.retain(|s| imglayout::document_line(doc, &s.place().line).is_some_and(|l| s.index < l.images.len()));
     out
 }
 
@@ -1960,13 +2212,1042 @@ pub(crate) fn paint_image_selection(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_painted_fold_image_is_selectable_until_its_fold_closes() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let src = "<details open>\n<summary>S</summary>\n\n![A](a.png)\n\n</details>\n";
+            let editor = crate::editor::state_tests::test_editor("fold.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let path = TextPath { block: 0, steps: vec![marklore_core::edit::Step::Details(1)], cell: None };
+                let flat = ed.doc.flat(&path).unwrap();
+                let lay = crate::textblock::layout(&flat, &ed.style, px(600.0), &ed.formulas, None, None, None, window);
+                let bounds = Bounds::new(point(px(0.0), px(0.0)), size(lay.width, lay.height));
+                ed.painted.insert(path.clone(), (bounds, Rc::new(lay)));
+                ed.snapshot_images();
+                let image = ed.shown_images().first().expect("fold image").place();
+                assert_eq!(image.line, path);
+                ed.select_image(image, cx);
+                assert_eq!(ed.caret.path, path);
+                assert!(ed.image_owns_selection());
+                assert!(ed.img_edit.box_inputs.is_some());
+                ed.toggle_fold(&TextPath::top(0), cx);
+                assert!(ed.img_edit.selected.is_none());
+                ed.snapshot_images();
+                assert!(ed.shown_images().is_empty());
+                crate::motion::fold_finish_all(cx.entity_id(), false);
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_undo_that_puts_another_image_at_the_place_drops_the_selection() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let src = "- ![A](a.png) ![B](b.png)\n";
+            let editor = crate::editor::state_tests::test_editor("undo.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::List(0, 0)], cell: None };
+                let first = ImagePlace { line, index: 0 };
+                let edit = imglayout::remove_image(&ed.doc, first.clone(), marklore_core::Document::open);
+                assert!(ed.apply_image_layout(edit, cx));
+                ed.select_image(first.clone(), cx);
+                ed.snapshot_images();
+                assert_eq!(ed.img_edit.selected, Some(first), "B is still where it was picked");
+                ed.undo(&crate::editor::Undo, window, cx);
+                ed.snapshot_images();
+                assert_eq!(ed.file_text(), src);
+                assert!(ed.img_edit.selected.is_none(), "A stands there now");
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn picking_a_reference_image_selects_that_image() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let src = "> ![A][r] ![B](b.png)\n\n[r]: a.png\n";
+            let editor = crate::editor::state_tests::test_editor("ref.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::Quote(0)], cell: None };
+                ed.select_image(ImagePlace { line, index: 0 }, cx);
+                assert_eq!(ed.anchor.as_ref().map(|a| a.at), Some(0));
+                assert_eq!(ed.caret.at, marklore_core::edit::ATOM.len_utf8());
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn undo_and_redo_cancel_image_gestures_and_drop_selection_before_next_frame() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            // Resize drag + undo with same src and different alt text.
+            let src = "- ![A](same.png) ![B](same.png)\n";
+            let editor = crate::editor::state_tests::test_editor("resize-undo.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::List(0, 0)], cell: None };
+                let first = ImagePlace { line: line.clone(), index: 0 };
+                let edit = imglayout::remove_image(&ed.doc, first.clone(), marklore_core::Document::open);
+                assert!(ed.apply_image_layout(edit, cx));
+                ed.select_image(first, cx);
+                ed.img_edit.drag = Some(Drag {
+                    image: ShownImage {
+                        block: 0,
+                        steps: line.steps.clone(),
+                        index: 0,
+                        bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(100.0), px(80.0))),
+                        caption_bounds: None,
+                        rel_y: px(0.0),
+                        caption_rel_y: px(0.0),
+                        room: px(600.0),
+                        row: false,
+                    },
+                    x0: px(100.0),
+                    dir: 1.0,
+                    factor: 1.0,
+                    share: Some(50.0),
+                    doc_rev: ed.doc_rev,
+                });
+                ed.undo(&crate::editor::Undo, window, cx);
+                assert!(ed.img_edit.drag.is_none());
+                assert!(ed.img_edit.selected.is_none());
+                assert!(ed.img_edit.selected_id.is_none());
+                ed.image_mouse_up(point(px(100.0), px(0.0)), cx);
+                assert_eq!(ed.file_text(), src);
+                ed.snapshot_images();
+                assert!(ed.img_edit.selected.is_none());
+            });
+
+            // Move drag + redo without waiting for snapshot_images.
+            let src = "![A](same.png)\n\n![B](same.png)\n";
+            let editor = crate::editor::state_tests::test_editor("move-redo.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let first = ImagePlace { line: TextPath::top(0), index: 0 };
+                let edit = imglayout::remove_image(&ed.doc, first.clone(), marklore_core::Document::open);
+                assert!(ed.apply_image_layout(edit, cx));
+                ed.undo(&crate::editor::Undo, window, cx);
+                ed.select_image(first.clone(), cx);
+                ed.img_edit.moving = Some(MoveImage {
+                    source: first,
+                    start: point(px(10.0), px(10.0)),
+                    active: true,
+                    marker: None,
+                    doc_rev: ed.doc_rev,
+                });
+                ed.redo(&crate::editor::Redo, window, cx);
+                assert!(ed.img_edit.moving.is_none());
+                assert!(ed.img_edit.selected.is_none());
+                ed.image_mouse_up(point(px(10.0), px(10.0)), cx);
+                assert_eq!(ed.file_text(), "![B](same.png)\n");
+            });
+
+            // Divider drag + undo without waiting for snapshot_images.
+            let src = "<img src=\"a.png\" alt=\"A\" width=\"49%\"> <img src=\"b.png\" alt=\"B\" width=\"49%\">\n";
+            let editor = crate::editor::state_tests::test_editor("divider-undo.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let line = ImageLine::top(0);
+                let edit = imglayout::set_row_shares(&ed.doc, line.clone(), 0, [30.0, 68.0]);
+                assert!(ed.apply_image_layout(edit, cx));
+                let divider = Divider { layout: DividerLayout::Row(line), left: 0 };
+                let start = ShownDivider {
+                    divider: divider.clone(),
+                    bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(8.0), px(80.0))),
+                    rel_y: px(0.0),
+                    room: px(600.0),
+                    shares: [30.0, 68.0],
+                };
+                ed.img_edit.divider_drag = Some(DividerDrag { start, x: px(0.0), doc_rev: ed.doc_rev });
+                ed.img_edit.hits.preview.replace(Some((divider, [70.0, 28.0])));
+                ed.undo(&crate::editor::Undo, window, cx);
+                assert!(ed.img_edit.divider_drag.is_none());
+                assert!(ed.img_edit.hits.preview.borrow().is_none());
+                ed.image_mouse_up(point(px(0.0), px(0.0)), cx);
+                assert_eq!(ed.file_text(), src);
+            });
+
+            // Non-undo document revision change cancels drag and moving in snapshot_images,
+            // and identity check drops same-src image with different alt text.
+            let src = "- ![A](same.png) ![B](same.png)\n";
+            let editor = crate::editor::state_tests::test_editor("rev-and-id.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                ed.snapshot_images();
+                let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::List(0, 0)], cell: None };
+                let first = ImagePlace { line: line.clone(), index: 0 };
+                ed.img_edit.drag = Some(Drag {
+                    image: ShownImage {
+                        block: 0,
+                        steps: line.steps.clone(),
+                        index: 0,
+                        bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(100.0), px(80.0))),
+                        caption_bounds: None,
+                        rel_y: px(0.0),
+                        caption_rel_y: px(0.0),
+                        room: px(600.0),
+                        row: false,
+                    },
+                    x0: px(100.0),
+                    dir: 1.0,
+                    factor: 1.0,
+                    share: Some(50.0),
+                    doc_rev: ed.doc_rev,
+                });
+                ed.img_edit.moving = Some(MoveImage {
+                    source: first.clone(),
+                    start: point(px(10.0), px(10.0)),
+                    active: true,
+                    marker: None,
+                    doc_rev: ed.doc_rev,
+                });
+                ed.bump_rev();
+                ed.snapshot_images();
+                assert!(ed.img_edit.drag.is_none());
+                assert!(ed.img_edit.moving.is_none());
+
+                let edit = imglayout::remove_image(&ed.doc, first.clone(), marklore_core::Document::open);
+                assert!(ed.apply_image_layout(edit, cx));
+                ed.select_image(first, cx);
+                ed.doc = marklore_core::Document::open(src);
+                ed.snapshot_images();
+                assert!(ed.img_edit.selected.is_none(), "same src with different alt must drop selection");
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn ordinary_edit_cancels_image_gestures_and_preview_on_release_before_next_frame() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            // Select A, start a resize, delete A by an ordinary edit, release without a frame:
+            // B shifts to index 0 and its source must remain unchanged.
+            let src = "![A](a.png) ![B](b.png)\n";
+            let editor = crate::editor::state_tests::test_editor("edit-resize.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let first = ImagePlace { line: TextPath::top(0), index: 0 };
+                ed.select_image(first.clone(), cx);
+                assert_eq!(ed.img_edit.selected, Some(first));
+                assert!(ed.img_edit.selected_id.is_some());
+                assert!(ed.selection_range().is_some());
+                ed.img_edit.drag = Some(Drag {
+                    image: ShownImage {
+                        block: 0,
+                        steps: Vec::new(),
+                        index: 0,
+                        bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(100.0), px(80.0))),
+                        caption_bounds: None,
+                        rel_y: px(0.0),
+                        caption_rel_y: px(0.0),
+                        room: px(600.0),
+                        row: false,
+                    },
+                    x0: px(100.0),
+                    dir: 1.0,
+                    factor: 1.0,
+                    share: None,
+                    doc_rev: ed.doc_rev,
+                });
+                ed.image_mouse_move(point(px(300.0), px(40.0)), cx);
+                assert_eq!(ed.img_edit.drag.as_ref().and_then(|d| d.share), Some(50.0));
+
+                let rev_before = ed.doc_rev;
+                assert!(ed.delete_selection_and_land(cx));
+                assert_ne!(ed.doc_rev, rev_before);
+                let after_delete = ed.file_text();
+                assert!(after_delete.contains("![B](b.png)"));
+                assert!(!after_delete.contains("a.png"));
+
+                ed.image_mouse_up(point(px(300.0), px(40.0)), cx);
+                assert!(ed.img_edit.drag.is_none());
+                assert_eq!(ed.file_text(), after_delete);
+            });
+
+            // Divider drag + preview + ordinary edit, then release without a frame:
+            // cancels the divider drag and preview so B and C keep their widths.
+            let src = "<img src=\"a.png\" alt=\"A\" width=\"32%\"> <img src=\"b.png\" alt=\"B\" width=\"32%\"> <img src=\"c.png\" alt=\"C\" width=\"32%\">\n";
+            let editor = crate::editor::state_tests::test_editor("edit-divider.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let line = ImageLine::top(0);
+                ed.select_image(ImagePlace { line: line.clone(), index: 0 }, cx);
+                let divider = Divider { layout: DividerLayout::Row(line), left: 0 };
+                let start = ShownDivider {
+                    divider,
+                    bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(8.0), px(80.0))),
+                    rel_y: px(0.0),
+                    room: px(600.0),
+                    shares: [32.0, 32.0],
+                };
+                ed.img_edit.divider_drag = Some(DividerDrag { start, x: px(0.0), doc_rev: ed.doc_rev });
+                ed.image_mouse_move(point(px(60.0), px(40.0)), cx);
+                assert!(ed.img_edit.hits.preview.borrow().is_some());
+
+                assert!(ed.delete_selection_and_land(cx));
+                let after_delete = ed.file_text();
+                assert!(after_delete.contains("alt=\"B\" width=\"32%\""));
+                assert!(after_delete.contains("alt=\"C\" width=\"32%\""));
+                assert!(!after_delete.contains("a.png"));
+
+                ed.image_mouse_up(point(px(60.0), px(40.0)), cx);
+                assert!(ed.img_edit.divider_drag.is_none());
+                assert!(ed.img_edit.hits.preview.borrow().is_none());
+                assert_eq!(ed.file_text(), after_delete);
+            });
+        });
+    }
+
+    /// A note in its own window, laid out in Edit.
+    #[cfg(feature = "shot")]
+    fn drawn_editor(src: &str, cx: &mut gpui::TestAppContext) -> (Entity<Editor>, gpui::AnyWindowHandle) {
+        let editor = crate::editor::state_tests::test_editor_in_window("image.md".into(), src, cx, |_, _| {});
+        let win = cx.windows()[0];
+        cx.update_window(win, |_, window, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                cx.notify();
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        (editor, win)
+    }
+
+    #[cfg(feature = "shot")]
+    fn type_alt(ed: &Editor, text: &str, cx: &mut Context<Editor>) {
+        let alt = ed.img_edit.box_inputs.as_ref().unwrap().alt.clone();
+        alt.update(cx, |input, cx| input.set_text(text, cx));
+    }
+
+    /// A is dragged to the right of B; an edit deletes A before the next frame. The same drop
+    /// would now move B behind C, whether the pointer moves again before the release or not.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_move_started_before_an_edit_moves_no_other_image() {
+        for pointer_moves in [false, true] {
+            let mut cx = gpui::TestAppContext::single();
+            let (editor, win) = drawn_editor("![A](a.png) ![B](b.png) ![C](c.png)\n", &mut cx);
+            cx.update_window(win, |_, _, cx| {
+                editor.update(cx, |ed, cx| {
+                    let first = ImagePlace { line: TextPath::top(0), index: 0 };
+                    let top = ed.list.item_span_snapped(0, ed.style.dpr).expect("the row is laid out").0;
+                    let left = ed.list.viewport_bounds().left();
+                    ed.img_edit.shown = (0..3)
+                        .map(|index| ShownImage {
+                            block: 0,
+                            steps: Vec::new(),
+                            index,
+                            bounds: Bounds::new(point(left + px(100.0 * index as f32), top), size(px(100.0), px(80.0))),
+                            caption_bounds: None,
+                            rel_y: px(0.0),
+                            caption_rel_y: px(0.0),
+                            room: px(600.0),
+                            row: false,
+                        })
+                        .collect();
+                    let drop = point(left + px(190.0), top + px(40.0));
+                    let would_move = |ed: &Editor| {
+                        ed.image_drop_marker(&first, drop)
+                            .and_then(|marker| ed.image_drop_edit(first.clone(), marker.target))
+                            .is_some()
+                    };
+                    ed.select_image(first.clone(), cx);
+                    ed.img_edit.moving = Some(MoveImage {
+                        source: first.clone(),
+                        start: point(left + px(50.0), top + px(40.0)),
+                        active: true,
+                        marker: None,
+                        doc_rev: ed.doc_rev,
+                    });
+                    assert!(would_move(ed));
+
+                    assert!(ed.delete_selection_and_land(cx));
+                    let after_delete = ed.file_text();
+                    assert!(!after_delete.contains("a.png"));
+                    assert!(would_move(ed), "the old place and drop still make a move, of B");
+
+                    if pointer_moves {
+                        ed.image_mouse_move(drop, cx);
+                        assert!(ed.img_edit.moving.is_none(), "the pointer's move ends the stale gesture");
+                    }
+                    ed.image_mouse_up(drop, cx);
+                    assert!(ed.img_edit.moving.is_none());
+                    assert_eq!(ed.file_text(), after_delete);
+                });
+            })
+            .unwrap();
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_late_box_commit_or_bar_click_leaves_the_image_that_moved_up_alone() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            // The second pair is identical but for its place.
+            for src in ["![A](a.png) ![B](b.png)\n", "![A](a.png) ![A](a.png)\n"] {
+                let editor = crate::editor::state_tests::test_editor("late.md".into(), src, cx);
+                let first = ImagePlace { line: TextPath::top(0), index: 0 };
+                let after_delete = editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.select_image(first.clone(), cx);
+                    type_alt(ed, "Typed", cx);
+                    assert!(ed.delete_selection_and_land(cx));
+                    let after_delete = ed.file_text();
+                    assert_eq!(after_delete.matches(".png").count(), 1);
+                    ed.on_image_box_blur(cx);
+                    assert_eq!(ed.file_text(), after_delete, "the box was A's");
+                    after_delete
+                });
+                let click = image_bar_click(editor.clone(), first.clone(), Editor::remove_image);
+                click(&gpui::ClickEvent::default(), window, cx);
+                assert_eq!(editor.read(cx).file_text(), after_delete, "the button was A's");
+
+                // A box and a button made for the image that stands there now work.
+                editor.update(cx, |ed, cx| {
+                    ed.select_image(first.clone(), cx);
+                    type_alt(ed, "Typed", cx);
+                    ed.on_image_box_blur(cx);
+                    assert!(ed.file_text().contains("![Typed]("));
+                });
+                let click = image_bar_click(editor.clone(), first, Editor::remove_image);
+                click(&gpui::ClickEvent::default(), window, cx);
+                assert!(!editor.read(cx).file_text().contains(".png"));
+            }
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_refused_removal_leaves_the_note_the_selection_and_undo_alone() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let src = "- [x] ![A](a.png)\n- [ ] Next _b_\n";
+            let editor = crate::editor::state_tests::test_editor("refused.md".into(), src, cx);
+            let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::List(0, 0)], cell: None };
+            let at = ImagePlace { line, index: 0 };
+            let (rev, steps, caret, anchor) = editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                ed.select_image(at.clone(), cx);
+                (ed.doc_rev, (ed.undo.past.len(), ed.undo.future.len()), ed.caret.clone(), ed.anchor.clone())
+            });
+            let click = image_bar_click(editor.clone(), at.clone(), Editor::remove_image);
+            click(&gpui::ClickEvent::default(), window, cx);
+            editor.update(cx, |ed, _| {
+                assert_eq!((ed.file_text().as_str(), ed.doc_rev, ed.dirty), (src, rev, false));
+                assert_eq!((ed.undo.past.len(), ed.undo.future.len()), steps, "no undo step");
+                assert_eq!(ed.img_edit.selected, Some(at));
+                assert!(ed.caret == caret && ed.anchor == anchor, "the image stays selected");
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn keyboard_delete_and_cut_match_the_image_remove_button() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            crate::editor::enable_test_clipboard();
+            let first = [marklore_core::edit::Step::List(0, 0)];
+            for (block, src) in [
+                (0, "- [x] ![A](a.png)\n- [ ] Next _b_\n"),
+                (1, "Text\n- ![A](a.png)\n"),
+            ] {
+                let editor = crate::editor::state_tests::test_editor("kbd-refused.md".into(), src, cx);
+                let at = ImagePlace { line: TextPath { block, steps: first.to_vec(), cell: None }, index: 0 };
+                let (rev, steps, caret, anchor) = editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.select_image(at.clone(), cx);
+                    (ed.doc_rev, (ed.undo.past.len(), ed.undo.future.len()), ed.caret.clone(), ed.anchor.clone())
+                });
+                for op in [0, 1, 2] {
+                    crate::editor::write_test_clipboard_item(gpui::ClipboardItem::new_string("KEEP".into()));
+                    editor.update(cx, |ed, cx| {
+                        match op {
+                            0 => ed.delete_back(cx),
+                            1 => ed.delete_forward(cx),
+                            _ => ed.cut(&crate::editor::Cut, window, cx),
+                        }
+                        assert_eq!((ed.file_text().as_str(), ed.doc_rev, ed.dirty), (src, rev, false), "op={op}");
+                        assert_eq!((ed.undo.past.len(), ed.undo.future.len()), steps, "no undo step op={op}");
+                        assert_eq!(ed.img_edit.selected, Some(at.clone()), "stays selected op={op}");
+                        assert!(ed.img_insert.toast.take().is_some(), "says why op={op}");
+                        assert!(ed.caret == caret && ed.anchor == anchor, "selection kept op={op}");
+                    });
+                    assert_eq!(
+                        crate::editor::read_test_clipboard_text().as_deref(),
+                        Some("KEEP"),
+                        "clipboard untouched op={op}"
+                    );
+                }
+            }
+
+            let accepted = "- [x] ![A](a.png)\n\n  > Quote\n\n- [ ] Next _b_\n";
+            let want = "- [x] \n  > Quote\n\n- [ ] Next _b_\n";
+            let at = ImagePlace { line: TextPath { block: 0, steps: first.to_vec(), cell: None }, index: 0 };
+            for op in [0, 1, 2] {
+                crate::editor::write_test_clipboard_item(gpui::ClipboardItem::new_string("KEEP".into()));
+                let editor = crate::editor::state_tests::test_editor("kbd-accepted.md".into(), accepted, cx);
+                editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.select_image(at.clone(), cx);
+                    match op {
+                        0 => ed.delete_back(cx),
+                        1 => ed.delete_forward(cx),
+                        _ => ed.cut(&crate::editor::Cut, window, cx),
+                    }
+                    assert_eq!(ed.file_text(), want, "op={op}");
+                    assert!(ed.img_edit.selected.is_none(), "selection cleared op={op}");
+                    ed.undo(&crate::editor::Undo, window, cx);
+                    assert_eq!(ed.file_text(), accepted, "undo restores op={op}");
+                });
+                let clip = crate::editor::read_test_clipboard_text();
+                if op == 2 {
+                    assert!(clip.as_deref().is_some_and(|t| t.contains("a.png")), "cut copied image: {clip:?}");
+                } else {
+                    assert_eq!(clip.as_deref(), Some("KEEP"), "delete left clipboard alone op={op}");
+                }
+            }
+
+            // A selection drawn out over the next image uses ordinary deletion.
+            let row = "![A](a.png) ![B](b.png)\n";
+            let editor = crate::editor::state_tests::test_editor("kbd-expanded.md".into(), row, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let at = ImagePlace { line: TextPath::top(0), index: 0 };
+                ed.select_image(at.clone(), cx);
+                assert_eq!(ed.selected_image_only(), Some(at));
+                ed.caret.at = ed.doc.flat(&ed.caret.path).unwrap().text.len();
+                assert!(ed.current_image().is_some());
+                ed.delete_back(cx);
+                assert!(!ed.file_text().contains(".png"));
+                ed.undo(&crate::editor::Undo, window, cx);
+                assert_eq!(ed.file_text(), row);
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_caret_stays_where_a_deleted_image_was() {
+        use marklore_core::edit::Step;
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let gap = marklore_core::edit::ATOM.len_utf8();
+            for (src, step, index, want) in [
+                ("- First\n- ![A](a.png)\n- Last\n", Step::List(1, 0), 0, (Step::List(1, 0), 0)),
+                ("- First\n- ![A](a.png) ![B](b.png)\n- Last\n", Step::List(1, 0), 0, (Step::List(1, 0), 0)),
+                ("- First\n- ![A](a.png) ![B](b.png)\n- Last\n", Step::List(1, 0), 1, (Step::List(1, 0), gap)),
+                ("> First\n>\n> ![A](a.png)\n", Step::Quote(1), 0, (Step::Quote(0), 5)),
+                ("> ![A](a.png)\n>\n> Next one\n", Step::Quote(0), 0, (Step::Quote(0), 0)),
+                ("> ![A](a.png)\n>\n> Next ![B](b.png) one\n", Step::Quote(0), 0, (Step::Quote(0), 0)),
+            ] {
+                let editor = crate::editor::state_tests::test_editor("land.md".into(), src, cx);
+                let at = ImagePlace { line: TextPath { block: 0, steps: vec![step], cell: None }, index };
+                editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.select_image(at, cx);
+                    ed.delete_forward(cx);
+                    assert_ne!(ed.file_text(), src);
+                    assert_eq!((ed.caret.path.steps.as_slice(), ed.caret.at), ([want.0].as_slice(), want.1), "{src:?} {index}");
+                });
+            }
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_caret_after_an_image_leaves_a_column_is_at_the_next_one() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            // Two spaces after A: the column's line is written again with one.
+            let src = "<div class=\"columns\">\n<div class=\"column\" data-width=\"50%\">\n\n![A](a.png)  ![B](b.png) ![C](c.png)\n\n</div>\n<div class=\"column\" data-width=\"50%\">\n\nText\n\n</div>\n</div>\n";
+            let editor = crate::editor::state_tests::test_editor("col.md".into(), src, cx);
+            let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::Column(0, 0)], cell: None };
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                ed.select_image(ImagePlace { line: line.clone(), index: 1 }, cx);
+                ed.delete_forward(cx);
+                let removed = ed.file_text();
+                assert!(!removed.contains("b.png") && removed.contains("a.png") && removed.contains("c.png"), "{removed:?}");
+                let next = ed.image_atom_offset(&ImagePlace { line: line.clone(), index: 1 });
+                assert_eq!((&ed.caret.path, Some(ed.caret.at)), (&line, next), "before C");
+                assert!(ed.doc.flat(&line).unwrap().text.is_char_boundary(ed.caret.at));
+                ed.delete_back(cx);
+                assert!(ed.file_text().contains("a.png") && ed.file_text().contains("c.png"), "only the gap goes");
+                for _ in 0..2 {
+                    ed.undo(&crate::editor::Undo, window, cx);
+                }
+                assert_eq!(ed.file_text(), src);
+                ed.redo(&crate::editor::Redo, window, cx);
+                assert_eq!(ed.file_text(), removed);
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_caret_stays_where_the_image_was_when_its_columns_collapse() {
+        use marklore_core::edit::Step;
+        let (a, b, c) = ("![A](a.png)", "![B](b.png)", "![C](c.png)");
+        let (ab, bc) = (format!("{a} {b}"), format!("{b} {c}"));
+        let list = "- a\n- b";
+        let first: &[Step] = &[];
+        // `Ok`: an offset in the text; `Err`: before that image of the line, or at its end.
+        let cases: [(&[&str], usize, usize, &[Step], Result<usize, usize>); 10] = [
+            (&[a, "**Text**"], 0, 0, first, Ok(0)),
+            (&["**Text**", a], 1, 0, first, Ok(4)),
+            (&[a, list], 0, 0, &[Step::List(0, 0)], Ok(0)),
+            (&[list, a], 1, 0, &[Step::List(1, 0)], Ok(1)),
+            (&["Text\n\n---", a], 1, 0, first, Ok(4)),
+            (&[&ab, c], 0, 0, first, Err(0)),
+            (&[&ab, c], 0, 1, first, Err(1)),
+            (&[&bc, a], 1, 0, first, Err(2)),
+            (&[a, b, c], 1, 0, first, Err(1)),
+            (&[&format!("{ab} {c}")], 0, 1, first, Err(1)),
+        ];
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            for (bodies, col, index, steps, want) in cases {
+                let (src, line) = if let [row] = bodies {
+                    (format!("{row}\n"), TextPath::top(0))
+                } else {
+                    let columns: String = bodies.iter()
+                        .map(|body| format!("<div class=\"column\">\n\n{body}\n\n</div>\n"))
+                        .collect();
+                    let line = TextPath { block: 0, steps: vec![Step::Column(col, 0)], cell: None };
+                    (format!("<div class=\"columns\">\n{columns}</div>\n\nAfter\n"), line)
+                };
+                let editor = crate::editor::state_tests::test_editor("collapse.md".into(), &src, cx);
+                editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.select_image(ImagePlace { line, index }, cx);
+                    ed.delete_forward(cx);
+                    let removed = ed.file_text();
+                    assert!(!removed.contains("class=\"columns\"") && removed != src, "{removed:?}");
+                    let path = TextPath { block: 0, steps: steps.to_vec(), cell: None };
+                    let at = want.unwrap_or_else(|index| {
+                        let end = ed.doc.flat(&path).unwrap().text.len();
+                        ed.image_atom_offset(&ImagePlace { line: path.clone(), index }).unwrap_or(end)
+                    });
+                    assert_eq!(ed.caret, Caret { path, at }, "{src:?} {index}");
+                    ed.undo(&crate::editor::Undo, window, cx);
+                    assert_eq!(ed.file_text(), src);
+                    ed.redo(&crate::editor::Redo, window, cx);
+                    assert_eq!(ed.file_text(), removed);
+                });
+            }
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_folder_index_refuses_a_removal_that_would_make_an_entry_of_the_text() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let src = "- ![A](a.png)\n\n  [Text](page.md)\n";
+            for (file, saved) in [("SUMMARY.md", src), ("note.md", "- [Text](page.md)\n")] {
+                let editor = crate::editor::state_tests::test_editor(file.into(), src, cx);
+                let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::List(0, 0)], cell: None };
+                let at = ImagePlace { line, index: 0 };
+                editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.select_image(at.clone(), cx);
+                    assert_eq!(ed.current_image(), Some(&at));
+                });
+                let click = image_bar_click(editor.clone(), at, Editor::remove_image);
+                click(&gpui::ClickEvent::default(), window, cx);
+                assert_eq!(editor.read(cx).file_text(), saved, "{file}");
+            }
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn leaving_the_image_box_writes_only_the_fields_that_changed() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let src = "<img src=\"a.png\" alt=\"A&#10;B\" title=\"x&#10;y\">\n";
+            let editor = crate::editor::state_tests::test_editor("box.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                let rev = ed.doc_rev;
+                ed.on_image_box_blur(cx);
+                assert_eq!((ed.file_text().as_str(), ed.doc_rev), (src, rev), "nothing was changed");
+                type_alt(ed, "New", cx);
+                ed.on_image_box_blur(cx);
+                assert_eq!(ed.file_text(), src.replace("A&#10;B", "New"), "the title stays as written");
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_reload_that_keeps_the_image_keeps_what_is_typed_in_its_box() {
+        let mut cx = gpui::TestAppContext::single();
+        let (editor, win) = drawn_editor("![A](a.png)\n", &mut cx);
+        cx.update_window(win, |_, _, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                type_alt(ed, "Typed", cx);
+                ed.apply_document_text("![A](a.png)\n\nFrom disk.\n".into(), false, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(win, |_, _, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.on_image_box_blur(cx);
+                assert_eq!(ed.file_text(), "![Typed](a.png)\n\nFrom disk.\n");
+            });
+        })
+        .unwrap();
+    }
+
+    /// Saving with "update the modified date" on rewrites the front matter and raises the
+    /// revision (`stamp_modified_before_save`); the box and the bar go on without a new frame.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_new_modified_date_leaves_the_image_box_and_bar_working() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let src = "---\nmodified: 1\n---\n\n![A](a.png)\n\nText\n";
+            let editor = crate::editor::state_tests::test_editor("stamp.md".into(), src, cx);
+            let at = ImagePlace { line: TextPath::top(1), index: 0 };
+            let stamp = |ed: &mut Editor, day: &str| {
+                let text = src.replace("modified: 1", &format!("modified: {day}"));
+                let end = marklore_core::properties::split_front(&text).unwrap().close_end;
+                assert!(ed.doc.set_frontmatter_source(&TextPath::top(0), text[..end].to_string()));
+                ed.bump_rev();
+            };
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                ed.select_image(at.clone(), cx);
+                type_alt(ed, "Typed", cx);
+                stamp(ed, "2");
+                ed.on_image_box_blur(cx);
+                assert_eq!(ed.file_text(), src.replace("modified: 1", "modified: 2").replace("![A]", "![Typed]"));
+            });
+            let click = image_bar_click(editor.clone(), at, Editor::remove_image);
+            editor.update(cx, |ed, _| stamp(ed, "3"));
+            click(&gpui::ClickEvent::default(), window, cx);
+            assert!(!editor.read(cx).file_text().contains(".png"));
+        });
+    }
+
+    /// Picking the image takes the formula box's text into the note after the fields are loaded.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn picking_an_image_with_a_formula_box_open_keeps_what_is_typed_next() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let editor = crate::editor::state_tests::test_editor("formula.md".into(), "![A](a.png)\n\n$x$\n", cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                assert!(ed.open_math_inline(TextPath::top(1), 0, None, cx));
+                let input = ed.math_pop.as_ref().unwrap().input.clone();
+                input.update(cx, |input, _| input.buf.text = "y".into());
+                let rev = ed.doc_rev;
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                assert_ne!(ed.doc_rev, rev, "the formula was written");
+                type_alt(ed, "Typed", cx);
+                ed.on_image_box_blur(cx);
+                assert_eq!(ed.file_text(), "![Typed](a.png)\n\n$y$\n");
+            });
+        });
+    }
+
+    /// The images of each pair differ in what the box does not show.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_reload_that_brings_a_similar_image_drops_what_was_typed() {
+        for (first, second) in [
+            ("<img src=\"a.png\" alt=\"A\" width=\"30%\">", "<img src=\"a.png\" alt=\"A\" width=\"80%\">"),
+            ("<p align=\"left\"><img src=\"a.png\" alt=\"A\"></p>", "<p align=\"right\"><img src=\"a.png\" alt=\"A\"></p>"),
+            ("![A](<a b.png>)", "![A](a%20b.png)"),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let (editor, win) = drawn_editor(&format!("{first}\n\n{second}\n"), &mut cx);
+            let reloaded = format!("{second}\n");
+            cx.update_window(win, |_, _, cx| {
+                editor.update(cx, |ed, cx| {
+                    ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                    type_alt(ed, "Typed", cx);
+                    ed.apply_document_text(reloaded.clone(), false, cx);
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.update_window(win, |_, _, cx| {
+                editor.update(cx, |ed, cx| {
+                    assert!(ed.img_edit.selected.is_none(), "{second} is another image");
+                    ed.on_image_box_blur(cx);
+                    assert_eq!(ed.file_text(), reloaded);
+                });
+            })
+            .unwrap();
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_image_stays_selected_through_its_own_resize_and_alignment() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let editor = crate::editor::state_tests::test_editor("own.md".into(), "![A](a.png)\n", cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let at = ImagePlace { line: TextPath::top(0), index: 0 };
+                ed.select_image(at.clone(), cx);
+                assert!(ed.resize_image(at.clone(), Some("50%".into()), cx));
+                ed.snapshot_images();
+                assert_eq!(ed.img_edit.selected.as_ref(), Some(&at));
+                assert!(ed.align_image(at.clone(), "right", cx));
+                ed.snapshot_images();
+                assert_eq!(ed.img_edit.selected.as_ref(), Some(&at));
+                type_alt(ed, "Typed", cx);
+                ed.on_image_box_blur(cx);
+                ed.snapshot_images();
+                assert_eq!(ed.img_edit.selected.as_ref(), Some(&at));
+                assert!(ed.file_text().contains("alt=\"Typed\" width=\"50%\""));
+            });
+        });
+    }
+
+    /// The box is on screen and has the focus, and the keys are the real ones.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn saving_from_the_image_box_writes_what_is_typed_first() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::find::bind_keys(cx);
+        });
+        let (editor, win) = drawn_editor("![A](a.png)\n\nText\n", &mut cx);
+        let mut vcx = gpui::VisualTestContext::from_window(win, &cx);
+        let saves = Rc::new(RefCell::new(Vec::new()));
+        vcx.update(|_, cx| {
+            let saves = saves.clone();
+            cx.subscribe(&editor, move |ed: Entity<Editor>, ev: &crate::editor::EditorEvent, cx| {
+                if matches!(ev, crate::editor::EditorEvent::SaveRequest) {
+                    saves.borrow_mut().push(ed.read(cx).file_text());
+                }
+            })
+            .detach();
+            editor.update(cx, |ed, cx| {
+                // The shell saves on the request; without one the editor writes the file itself.
+                ed.mark_shell_wired();
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                cx.notify();
+            });
+        });
+        for _ in 0..2 {
+            vcx.run_until_parked();
+            vcx.update(|window, _| window.refresh());
+        }
+        vcx.run_until_parked();
+        let alt = vcx.update(|window, cx| {
+            let alt = editor.read(cx).img_edit.box_inputs.as_ref().unwrap().alt.clone();
+            assert!(alt.read(cx).bounds_for_script().is_some(), "the box is drawn");
+            window.focus(&alt.read(cx).focus_handle(cx), cx);
+            alt
+        });
+        vcx.run_until_parked();
+        vcx.simulate_input("typed");
+        vcx.update(|window, cx| {
+            assert!(alt.read(cx).is_focused(window));
+            assert_eq!(alt.read(cx).text, "Atyped");
+        });
+        vcx.simulate_keystrokes("ctrl-s");
+        vcx.run_until_parked();
+        let text = "![Atyped](a.png)\n\nText\n";
+        assert_eq!(vcx.update(|_, cx| editor.read(cx).file_text()), text);
+        assert_eq!(*saves.borrow(), [text]);
+    }
+
+    /// "Save my copy" in the bar about a changed file leaves the focus in the box.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_save_from_outside_the_image_box_writes_what_is_typed_there() {
+        let mut cx = gpui::TestAppContext::single();
+        let (editor, win) = drawn_editor("![A](a.png)\n\nText\n", &mut cx);
+        let mut vcx = gpui::VisualTestContext::from_window(win, &cx);
+        vcx.update(|_, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let alt = editor.read(cx).img_edit.box_inputs.as_ref().unwrap().alt.clone();
+            alt.update(cx, |input, cx| input.set_text("Typed", cx));
+            let saved = editor.update(cx, |ed, cx| {
+                assert!(ed.image_box_typed(cx));
+                ed.prepare_for_save(cx).expect("can be saved").3
+            });
+            assert_eq!(saved, "![Typed](a.png)\n\nText\n");
+
+            // The save leaves the field as it is typed in, and a composition is not cut off.
+            let save = |cx: &mut App| editor.update(cx, |ed, cx| ed.prepare_for_save(cx).expect("can be saved").3);
+            alt.update(cx, |input, cx| {
+                input.set_text("Type more", cx);
+                input.select_range(2..4, cx);
+            });
+            assert_eq!(save(cx), "![Type more](a.png)\n\nText\n");
+            assert_eq!(alt.read(cx).selected_text(), "pe");
+            alt.update(cx, |input, _| {
+                input.text = "Type ni".into();
+                input.marked = Some(5..7);
+            });
+            assert_eq!(save(cx), "![Type more](a.png)\n\nText\n");
+            assert_eq!((alt.read(cx).text.as_str(), alt.read(cx).marked.clone()), ("Type ni", Some(5..7)));
+            alt.update(cx, |input, _| input.marked = None);
+            assert_eq!(save(cx), "![Type ni](a.png)\n\nText\n");
+        });
+    }
+
+    /// The first of two equal images is removed by another program, or in the Source pane.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_twin_that_takes_a_removed_images_place_is_left_alone() {
+        let after = "![A](a.png)\n\nText\n";
+        for (from_source, drawn) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut cx = gpui::TestAppContext::single();
+            let (editor, win) = drawn_editor(&format!("![A](a.png)\n\n{after}"), &mut cx);
+            let first = ImagePlace { line: TextPath::top(0), index: 0 };
+            cx.update_window(win, |_, _, cx| {
+                editor.update(cx, |ed, cx| {
+                    ed.select_image(first.clone(), cx);
+                    type_alt(ed, "Typed", cx);
+                    if from_source {
+                        ed.replace_whole_document_text_from_source(after, cx);
+                    } else {
+                        ed.apply_document_text(after.into(), false, cx);
+                    }
+                });
+            })
+            .unwrap();
+            if drawn {
+                cx.run_until_parked();
+            }
+            cx.update_window(win, |_, window, cx| {
+                editor.update(cx, |ed, cx| ed.on_image_box_blur(cx));
+                assert_eq!(editor.read(cx).file_text(), after, "the box was the removed image's");
+                let click = image_bar_click(editor.clone(), first.clone(), Editor::remove_image);
+                click(&gpui::ClickEvent::default(), window, cx);
+                assert_eq!(editor.read(cx).file_text(), after, "the button was the removed image's");
+            })
+            .unwrap();
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn picking_another_image_first_writes_what_was_typed_for_the_last_one() {
+        for (src, block, index) in [("![A](a.png) ![B](b.png)\n", 0, 1), ("![A](a.png)\n\n![B](b.png)\n", 1, 0)] {
+            for on_caption in [false, true] {
+                let mut cx = gpui::TestAppContext::single();
+                let (editor, win) = drawn_editor(src, &mut cx);
+                cx.update_window(win, |_, _, cx| {
+                    editor.update(cx, |ed, cx| {
+                        let top = ed.list.item_span_snapped(block, ed.style.dpr).expect("the image is laid out").0;
+                        let left = ed.list.viewport_bounds().left();
+                        let second = ShownImage {
+                            block,
+                            steps: Vec::new(),
+                            index,
+                            bounds: Bounds::new(point(left, top), size(px(100.0), px(80.0))),
+                            caption_bounds: Some(Bounds::new(point(left, top + px(80.0)), size(px(100.0), px(20.0)))),
+                            rel_y: px(0.0),
+                            caption_rel_y: px(80.0),
+                            room: px(600.0),
+                            row: false,
+                        };
+                        let place = second.place();
+                        ed.img_edit.shown = vec![second];
+                        ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                        type_alt(ed, "Typed", cx);
+
+                        let y = top + px(if on_caption { 90.0 } else { 40.0 });
+                        assert!(ed.image_mouse_down(point(left + px(50.0), y), cx).is_some());
+                        let typed = src.replace("![A]", "![Typed]");
+                        assert_eq!(ed.file_text(), typed);
+                        assert_eq!(ed.img_edit.selected.as_ref(), Some(&place));
+                        assert_eq!(ed.img_edit.box_inputs.as_ref().unwrap().alt.read(cx).text, "B");
+                        assert!(ed.img_edit.moving.as_ref().is_none_or(|m| m.doc_rev == ed.doc_rev));
+
+                        type_alt(ed, "Next", cx);
+                        ed.on_image_box_blur(cx);
+                        assert_eq!(ed.file_text(), typed.replace("![B]", "![Next]"));
+                    });
+                })
+                .unwrap();
+            }
+        }
+    }
+
+    /// Another program adds a picture to the row while its first image's box is typed in.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_reload_waits_for_what_is_typed_in_the_image_box() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let src = "![A](a.png)\n";
+            let disk = "![A](a.png) ![B](b.png)\n";
+            let editor = crate::editor::state_tests::test_editor("held.md".into(), src, cx);
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                assert!(!crate::extsync::editor_dirty_for_sync(ed, cx), "a picked image alone holds nothing up");
+                type_alt(ed, "Typed", cx);
+                assert!(crate::extsync::editor_dirty_for_sync(ed, cx) && ed.has_active_input(cx));
+                assert!(!ed.reload_external_text(disk, cx));
+                assert_eq!(ed.file_text(), src);
+                assert_eq!(ed.img_edit.box_inputs.as_ref().unwrap().alt.read(cx).text, "Typed");
+
+                // Escape gives the box its old text back.
+                ed.reload_image_box_inputs(cx);
+                assert!(ed.reload_external_text(disk, cx));
+                assert_eq!(ed.file_text(), disk);
+            });
+        });
+    }
+
+    #[test]
+    fn folding_discards_a_cached_image_hit_even_without_a_document_edit() {
+        let mut doc = marklore_core::Document::open("<details open>\n<summary>S</summary>\n\n![A](a.png)\n\n</details>\n");
+        let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::Details(1)], cell: None };
+        let hits = ImageHits::default();
+        let bounds = Bounds::new(point(px(5.0), px(20.0)), size(px(100.0), px(80.0)));
+        hits.record(ImagePlace { line: line.clone(), index: 0 }, bounds, None, px(600.0), false);
+        let shown = merge_preserved_shown(Vec::new(), hits.images.take(), &HashSet::new(), &doc);
+        assert_eq!(shown[0].place().line, line);
+        assert!(doc.set_folded(&TextPath::top(0), true));
+        assert!(merge_preserved_shown(shown, Vec::new(), &HashSet::new(), &doc).is_empty());
+    }
+
     #[test]
     fn merge_preserved_shown_keeps_unpainted_blocks_and_replaces_painted_lines() {
         let doc = marklore_core::Document::open("![a](a.png)\n\n![b](b.png)\n");
         let prev = vec![
             ShownImage {
                 block: 0,
-                inside: None,
+                steps: Vec::new(),
                 index: 0,
                 bounds: Bounds::new(point(px(10.0), px(20.0)), size(px(100.0), px(80.0))),
                 caption_bounds: None,
@@ -1977,7 +3258,7 @@ mod tests {
             },
             ShownImage {
                 block: 1,
-                inside: None,
+                steps: Vec::new(),
                 index: 0,
                 bounds: Bounds::new(point(px(10.0), px(120.0)), size(px(100.0), px(80.0))),
                 caption_bounds: None,
@@ -1988,10 +3269,10 @@ mod tests {
             },
         ];
         let mut replaced = HashSet::new();
-        replaced.insert(ImageLine { block: 0, inside: None });
+        replaced.insert(ImageLine::top(0));
         let fresh = vec![ShownImage {
             block: 0,
-            inside: None,
+            steps: Vec::new(),
             index: 0,
             bounds: Bounds::new(point(px(10.0), px(30.0)), size(px(100.0), px(80.0))),
             caption_bounds: None,
