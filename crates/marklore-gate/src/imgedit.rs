@@ -41,7 +41,7 @@ use marklore_core::Block;
 
 use crate::editor::Editor;
 use crate::find::{FindInput, FindInputEvent};
-use crate::floating::{AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side};
+use crate::floating::{AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{layout, radius, space, typography, ui_font};
 use crate::tooltip::Tooltip;
@@ -1789,14 +1789,7 @@ fn image_bar_element(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(image_bar_click(ed.clone(), at.clone(), Editor::remove_image))
             .child(marklore_core::i18n::t("移除图片"))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, _, _| remove_cell.set(Some(bounds)),
-                )
-                .absolute()
-                .inset_0(),
-            )
+            .child(record_bounds(remove_cell, None))
     });
 
     if has_layout_row || remove_btn.is_some() {
@@ -1883,11 +1876,7 @@ fn image_bar_element(
         if let Some(btn) = remove_btn {
             row = row.child(btn);
         }
-        row = row.child(
-            canvas(|_, _, _| (), move |bounds, _, _, _| layout_cell.set(Some(bounds)))
-                .absolute()
-                .inset_0(),
-        );
+        row = row.child(record_bounds(layout_cell, None));
         box_col = box_col.child(row);
     }
 
@@ -1909,23 +1898,7 @@ fn image_bar_element(
         .text_color(p.ink)
         .font(ui_font(cx))
         .child(box_col)
-        .child(
-            canvas(|_, _, _| (), move |bounds, _, window, _| {
-                cell.set(Some(bounds));
-                #[cfg(feature = "shot")]
-                crate::chromefont::record(
-                    "image-bar",
-                    window.text_style().font_family.as_ref(),
-                    false,
-                );
-                #[cfg(not(feature = "shot"))]
-                let _ = window;
-            })
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        );
+        .child(record_bounds(cell, Some("image-bar")));
     let row_count = usize::from(box_inputs.is_some()) * 3 + usize::from(has_layout_row || box_inputs.is_some());
     Some((bar, row_count))
 }

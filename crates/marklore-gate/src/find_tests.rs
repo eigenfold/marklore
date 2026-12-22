@@ -905,13 +905,13 @@ mod suite {
                 e.find_input.read(cx).bounds_for_script().expect("find input painted"),
             )
         });
-        assert_eq!(f32::from(bar_closed.origin.y), 12.0);
-        assert_eq!(1000.0 - f32::from(bar_closed.origin.x + bar_closed.size.width), 8.0);
+        assert_eq!(f32::from(bar_closed.origin.y), 8.0);
+        assert_eq!(1000.0 - f32::from(bar_closed.origin.x + bar_closed.size.width), 12.0);
         assert_eq!(f32::from(bar_closed.size.height), 36.0);
         assert_eq!(f32::from(q_closed.size.width), 182.0);
         assert_eq!(f32::from(q_closed.size.height), 20.0);
-        assert_eq!(f32::from(q_closed.origin.x - bar_closed.origin.x), 37.0);
-        assert_eq!(f32::from(q_closed.origin.y - bar_closed.origin.y), 4.0);
+        assert_eq!(f32::from(q_closed.origin.x - bar_closed.origin.x), 41.0);
+        assert_eq!(f32::from(q_closed.origin.y - bar_closed.origin.y), 8.0);
 
         // 2. Edit mode, replace open: query stays put; replace field aligns at same x, +32 px y.
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_find_replace(w, cx)));
@@ -955,7 +955,7 @@ mod suite {
             assert_eq!(r.size, q.size);
         });
 
-        // 4. Read mode omits the 24 px expand toggle (+4 px gap), placing query inner at +9 px from bar canvas origin.
+        // 4. Read mode omits the 24 px expand toggle (+4 px gap), placing query inner at +13 px from the bar's left edge.
         vcx.update(|w, cx| {
             ed.update(cx, |e, cx| {
                 e.chrome_insets.set(ChromeInsets::default());
@@ -971,7 +971,7 @@ mod suite {
             assert_eq!(f32::from(bar.size.height), 36.0);
             assert_eq!(f32::from(q.size.width), 182.0);
             assert_eq!(f32::from(q.size.height), 20.0);
-            assert_eq!(f32::from(q.origin.x - bar.origin.x), 9.0);
+            assert_eq!(f32::from(q.origin.x - bar.origin.x), 13.0);
         });
     }
 

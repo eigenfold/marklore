@@ -2494,7 +2494,7 @@ mod suite {
             let m = s.tree_menu.as_ref().expect("tree menu open");
             let (_, sz) = tree_menu_size(&m.items);
             let b = m.bounds.get().expect("tree menu painted");
-            assert_eq!(b.origin, point(px(120.0), px(140.0 + crate::ctxmenu::PAD)));
+            assert_eq!(b.origin, point(px(120.0), px(140.0)));
             assert_eq!(b.size.width, px(TREE_MENU_W));
             let en: Vec<usize> = m
                 .items

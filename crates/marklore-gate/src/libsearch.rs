@@ -1952,16 +1952,7 @@ fn results(shell: &Shell, s: &LibrarySearch, shown: &Shown, focus: SearchFocus, 
         .flex()
         .flex_col()
         .child(list)
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, _, _| {
-                    list_bounds.set(Some(bounds));
-                },
-            )
-            .absolute()
-            .inset_0(),
-        )
+        .child(crate::floating::record_bounds(list_bounds, None))
         .into_any_element()
 }
 

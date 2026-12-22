@@ -12,7 +12,7 @@ use marklore_core::index_list::{self, Place as IndexPlace};
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
 use crate::editor::Editor;
 use crate::find::{HitSpan, current_match_bg, match_bg};
-use crate::floating::{FloatSpec, Side, place_floating};
+use crate::floating::{FloatSpec, Side, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::indexrow;
 use crate::motion;
@@ -1109,16 +1109,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 #[cfg(feature = "shot")]
                 Some((ix.shot_bounds.clone(), format!("relocate:{}", row.ix_id))),
             );
-            rel_btn = rel_btn.child(
-                canvas(
-                    |_, _, _| (),
-                    move |b, _, _, _| {
-                        btn_bounds.set(Some(b));
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            );
+            rel_btn = rel_btn.child(record_bounds(btn_bounds, None));
             repair = repair.child(rel_btn);
 
             let ed_rem = this.clone();

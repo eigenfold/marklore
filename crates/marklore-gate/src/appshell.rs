@@ -1293,14 +1293,7 @@ pub(crate) fn new_note_button(shell: WeakEntity<Shell>, bounds_slot: Rc<Cell<Opt
         .on_click(move |_, window, cx| {
             let _ = shell.update(cx, |s, cx| s.open_start_tab(window, cx));
         })
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |b, _, _, _| bounds_slot.set(Some(b)),
-            )
-            .absolute()
-            .inset_0(),
-        );
+        .child(crate::floating::record_bounds(bounds_slot, None));
     crate::motion::button_tint(button, "new-note", p.hover, p.pressed).into_any_element()
 }
 

@@ -1,13 +1,10 @@
 //! Keyboard focus order, stepping, and DESIGN.md focus rings for AI marks
 //! panel, non-input mark card, proposals menu, reject menu, and review bar.
 
-use std::cell::Cell;
-use std::rc::Rc;
-
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClickEvent, Context, CursorStyle, Div, Hsla, KeyDownEvent, MouseButton, Pixels,
-    Stateful, WeakEntity, Window, canvas, div, px,
+    App, ClickEvent, Context, CursorStyle, Div, Hsla, KeyDownEvent, MouseButton, Stateful,
+    WeakEntity, Window, div, px,
 };
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
@@ -221,12 +218,6 @@ pub(crate) fn action_shell<A>(
     move |_, window, cx| {
         let _ = shell.update(cx, |s, cx| f(s, window, cx));
     }
-}
-
-pub(crate) fn measure(cell: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
-    canvas(|_, _, _| (), move |bounds, _, _, _| cell.set(Some(bounds)))
-        .absolute()
-        .inset_0()
 }
 
 pub(crate) fn bar_btn_styled(

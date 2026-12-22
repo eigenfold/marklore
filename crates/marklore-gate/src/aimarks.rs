@@ -32,7 +32,7 @@ use marklore_core::edit::{Caret, TextPath};
 use marklore_core::i18n::{t, t_plural, tf};
 
 use crate::editor::Editor;
-use crate::floating::{Align, FloatSpec, Side, place_floating};
+use crate::floating::{Align, FloatSpec, Side, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::settings_ui::TemplateInput;
 use crate::shell::Shell;
@@ -40,7 +40,7 @@ use crate::shell_style::{elevation, layout, radius, space, typography, ui_font};
 use crate::tooltip::Tooltip;
 use crate::watch::Watcher;
 
-use keys::{CardFocus, PanelFocus, ReviewScrollDir, measure};
+use keys::{CardFocus, PanelFocus, ReviewScrollDir};
 use positions::Positions;
 
 actions!(
@@ -1064,7 +1064,7 @@ impl Shell {
                     s.open_ai_marks_panel(window, cx);
                 }
             }))
-            .child(measure(self.ai_marks.button_bounds.clone()))
+            .child(record_bounds(self.ai_marks.button_bounds.clone(), None))
             .when(count > 0 || answered || working, |d| {
                 let size = if count > 0 { BADGE_SIZE } else { space::S2 };
                 d.child(div().absolute().right_0().top_0()
@@ -1126,7 +1126,7 @@ impl Shell {
                     s.close_ai_marks(false, window, cx);
                 }
             }))
-            .child(measure(self.ai_marks.bounds.clone()));
+            .child(record_bounds(self.ai_marks.bounds.clone(), None));
         let overlay = if panel {
             popup
                 .child(crate::smooth_scroll::wheel_for_handle(

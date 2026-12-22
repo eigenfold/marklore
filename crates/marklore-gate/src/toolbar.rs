@@ -5,9 +5,9 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    Anchor, AnchoredPositionMode, AnyElement, Bounds, Context, CursorStyle, Div, Entity,
-    FocusHandle, Hsla, KeyBinding, MouseButton, Pixels, Point, Size, Stateful, StyleRefinement,
-    Subscription, WeakEntity, Window, anchored, deferred, div, point, px, size,
+    AnyElement, Bounds, Context, CursorStyle, Div, Entity, FocusHandle, Hsla, KeyBinding,
+    MouseButton, Pixels, Point, Size, Stateful, StyleRefinement, Subscription, WeakEntity, Window,
+    div, point, px, size,
 };
 use marklore_core::Block;
 use marklore_core::block_edit::Structure;
@@ -17,7 +17,7 @@ use marklore_core::i18n::t;
 use super::Editor;
 use crate::bubble::BubbleAction;
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
-use crate::floating::{FloatSpec, Side, mount_in_window, place_floating};
+use crate::floating::{FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{
     editing_toolbar as geom, elevation, layout, radius, space, typography, ui_font,
@@ -804,18 +804,8 @@ impl Editor {
                 cx.notify();
             }
         });
-        Some(
-            deferred(
-                anchored()
-                    .position_mode(AnchoredPositionMode::Window)
-                    .position(origin)
-                    .anchor(Anchor::TopLeft)
-                    .snap_to_window_with_margin(px(layout::POPUP_CLAMP_MARGIN))
-                    .child(div().child(view.clone()).on_mouse_down_out(close)),
-            )
-            .with_priority(elevation::z::FLOAT_MENU)
-            .into_any_element(),
-        )
+        let picker = div().child(view.clone()).on_mouse_down_out(close);
+        Some(mount_in_window(origin, elevation::z::FLOAT_MENU, picker))
     }
 
     pub(crate) fn focus_toolbar_button(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1232,16 +1222,7 @@ impl ToolbarBar {
             }
         };
         if let Some(bounds) = track_bounds {
-            button = button.child(
-                gpui::canvas(
-                    |_, _, _| {},
-                    move |rect, _, _, _| {
-                        bounds.set(Some(rect));
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            );
+            button = button.child(record_bounds(bounds, None));
         }
         if let Some(kind) = paint {
             let color = match kind {

@@ -8,9 +8,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    Anchor, AnchoredPositionMode, Bounds, Context, Entity, FocusHandle, MouseButton, Pixels, Point,
-    SharedString, Size, Task, WeakEntity, Window, anchored, canvas, deferred, div,
-    linear_color_stop, linear_gradient, px, size,
+    Bounds, Context, Entity, FocusHandle, MouseButton, Pixels, Point, SharedString, Size, Task,
+    WeakEntity, Window, canvas, div, linear_color_stop, linear_gradient, px, size,
 };
 #[cfg(test)]
 use gpui::point;
@@ -22,8 +21,10 @@ use super::{
     TabMenuLeft, TabMenuRight, TabMenuState, TabMenuUp, step_color_index, tab_display_name,
     tab_menu_size,
 };
-use crate::ctxmenu::{EDGE, MenuLead, MenuRow, PAD, ROW_H, menu_separator, place_menu};
-use crate::floating::{FloatSpec, Side, mount_fading_in_window, place_floating};
+use crate::ctxmenu::{EDGE, MenuRow, PAD, ROW_H, menu_panel, menu_separator, place_menu};
+use crate::floating::{
+    FloatSpec, Side, mount_fading_in_window, mount_in_window, place_floating, record_bounds,
+};
 use crate::linkpreview::{
     PreviewRenderCtx, preview_path_label, render_preview_block_with,
     render_preview_footnotes_section,
@@ -764,84 +765,67 @@ impl TabMenuView {
 impl Render for TabMenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::theme::palette();
-        let theme = crate::theme::current();
         let menu_size = tab_menu_size(&self.items);
         let pos = place_menu(self.pos, menu_size, window.viewport_size());
-        let bounds_cell = self.bounds.clone();
         let sh_confirm = self.shell.clone();
         let sh_close = self.shell.clone();
 
-        let mut panel = elevation::apply_depth(
-            div()
-                .id("tab-ctx-menu")
-                .occlude()
-                .track_focus(&self.focus)
-                .key_context("TabContextMenu")
-                .on_action(cx.listener(|v, _: &TabMenuUp, _, cx| {
-                    v.move_sel(-1);
-                    cx.notify();
-                }))
-                .on_action(cx.listener(|v, _: &TabMenuDown, _, cx| {
-                    v.move_sel(1);
-                    cx.notify();
-                }))
-                .on_action(cx.listener(|v, _: &TabMenuLeft, _, cx| {
-                    v.step_color(-1);
-                    cx.notify();
-                }))
-                .on_action(cx.listener(|v, _: &TabMenuRight, _, cx| {
-                    v.step_color(1);
-                    cx.notify();
-                }))
-                .on_action(cx.listener(|v, _: &TabMenuHome, _, cx| {
-                    v.select_edge(false);
-                    cx.notify();
-                }))
-                .on_action(cx.listener(|v, _: &TabMenuEnd, _, cx| {
-                    v.select_edge(true);
-                    cx.notify();
-                }))
-                .on_action(cx.listener(move |v, _: &TabMenuConfirm, w, cx| {
-                    let Some(sel) = v.selected else {
-                        return;
-                    };
-                    let color_pick = match v.items.get(sel) {
-                        Some(TabMenuEntry::ColorRow { group_id, .. }) => Some((
-                            group_id.clone(),
-                            GroupColor::ALL[v.color_index.min(GroupColor::ALL.len() - 1)],
-                        )),
-                        _ => None,
-                    };
-                    if let Some(shell) = sh_confirm.upgrade() {
-                        shell.update(cx, |s, cx| {
-                            if let Some((group_id, color)) = color_pick {
-                                s.set_group_color(&group_id, color, w, cx);
-                                s.close_tab_menu(true, w, cx);
-                            } else {
-                                s.activate_tab_menu_entry(sel, w, cx);
-                            }
-                        });
-                    }
-                }))
-                .on_action(move |_: &TabMenuClose, w, cx| {
-                    if let Some(shell) = sh_close.upgrade() {
-                        shell.update(cx, |s, cx| s.close_tab_menu(true, w, cx));
-                    }
-                })
-                .on_key_down(|_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .min_w(menu_size.width)
-                .py(px(PAD))
-                .rounded(px(radius::MD))
-                .bg(p.paper)
-                .font(ui_font(cx))
-                .text_color(p.ink)
-                .flex()
-                .flex_col(),
-            elevation::Elevation::L2,
-            theme,
-        );
+        let mut panel = menu_panel("tab-ctx-menu", cx)
+            .min_w(menu_size.width)
+            .track_focus(&self.focus)
+            .key_context("TabContextMenu")
+            .on_action(cx.listener(|v, _: &TabMenuUp, _, cx| {
+                v.move_sel(-1);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|v, _: &TabMenuDown, _, cx| {
+                v.move_sel(1);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|v, _: &TabMenuLeft, _, cx| {
+                v.step_color(-1);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|v, _: &TabMenuRight, _, cx| {
+                v.step_color(1);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|v, _: &TabMenuHome, _, cx| {
+                v.select_edge(false);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|v, _: &TabMenuEnd, _, cx| {
+                v.select_edge(true);
+                cx.notify();
+            }))
+            .on_action(cx.listener(move |v, _: &TabMenuConfirm, w, cx| {
+                let Some(sel) = v.selected else {
+                    return;
+                };
+                let color_pick = match v.items.get(sel) {
+                    Some(TabMenuEntry::ColorRow { group_id, .. }) => Some((
+                        group_id.clone(),
+                        GroupColor::ALL[v.color_index.min(GroupColor::ALL.len() - 1)],
+                    )),
+                    _ => None,
+                };
+                if let Some(shell) = sh_confirm.upgrade() {
+                    shell.update(cx, |s, cx| {
+                        if let Some((group_id, color)) = color_pick {
+                            s.set_group_color(&group_id, color, w, cx);
+                            s.close_tab_menu(true, w, cx);
+                        } else {
+                            s.activate_tab_menu_entry(sel, w, cx);
+                        }
+                    });
+                }
+            }))
+            .on_action(move |_: &TabMenuClose, w, cx| {
+                if let Some(shell) = sh_close.upgrade() {
+                    shell.update(cx, |s, cx| s.close_tab_menu(true, w, cx));
+                }
+            })
+            .on_key_down(|_, _, cx| cx.stop_propagation());
 
         for (ix, entry) in self.items.iter().enumerate() {
             match entry {
@@ -925,7 +909,7 @@ impl Render for TabMenuView {
                             });
                         });
                     if let Some(c) = dot_color {
-                        row = row.leading(MenuLead::Swatch(p.group(*c).line));
+                        row = row.swatch(p.group(*c).line);
                     }
                     panel = panel.child(
                         row.render()
@@ -942,35 +926,8 @@ impl Render for TabMenuView {
             }
         }
 
-        panel = panel.child(
-            canvas(
-                |_, _, _| (),
-                move |b, _, window, _| {
-                    bounds_cell.set(Some(b));
-                    #[cfg(feature = "shot")]
-                    crate::chromefont::record(
-                        "tab-menu",
-                        window.text_style().font_family.as_ref(),
-                        false,
-                    );
-                    #[cfg(not(feature = "shot"))]
-                    let _ = window;
-                },
-            )
-            .absolute()
-            .inset_0(),
-        );
-
-        deferred(
-            anchored()
-                .position_mode(AnchoredPositionMode::Window)
-                .position(pos)
-                .anchor(Anchor::TopLeft)
-                .snap_to_window_with_margin(px(EDGE))
-                .child(panel),
-        )
-        .with_priority(elevation::z::FLOAT_MENU)
-        .into_any_element()
+        panel = panel.child(record_bounds(self.bounds.clone(), Some("tab-menu")));
+        mount_in_window(pos, elevation::z::FLOAT_MENU, panel)
     }
 }
 

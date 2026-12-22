@@ -5,12 +5,13 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    Anchor, AnchoredPositionMode, AnyElement, App, Bounds, Context, CursorStyle, Entity, ListState,
-    MouseButton, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, WeakEntity, Window,
-    anchored, canvas, deferred, div, linear_color_stop, linear_gradient, list, point, px, size,
+    AnyElement, App, Bounds, Context, CursorStyle, Entity, ListState, MouseButton, MouseMoveEvent,
+    Pixels, Point, ScrollDelta, ScrollEvent, WeakEntity, Window, canvas, div, linear_color_stop,
+    linear_gradient, list, point, px, size,
 };
 use marklore_core::edit::TextPath;
 
+use crate::floating::{mount_fading_in_window, mount_in_window, mount_with_margin, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{
     elevation, layout, motion, radius, space, tabular_nums, typography, ui_font,
@@ -1201,31 +1202,13 @@ impl NotePeek {
                         .right_0()
                         .size(px(corner)),
                 )
-                .child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, _, _| {
-                            outer_bounds_cell.set(Some(bounds));
-                        },
-                    )
-                    .absolute()
-                    .size_full(),
-                );
-            deferred(
-                anchored()
-                    .position_mode(AnchoredPositionMode::Window)
-                    .position(point(px(left - pad), px(top - pad)))
-                    .anchor(Anchor::TopLeft)
-                    .snap_to_window_with_margin(px(layout::PEEK_WIN_DOCK_GAP))
-                    .child(wrapper),
-            )
-            .with_priority(priority)
-            .into_any_element()
+                .child(record_bounds(outer_bounds_cell, None));
+            mount_with_margin(point(px(left - pad), px(top - pad)), layout::PEEK_WIN_DOCK_GAP, priority, wrapper)
         } else {
             outer_bounds_cell.set(None);
             // Every preview card (body link, tree, backlinks, search) fades in.
             let (origin, fade_id) = (point(px(left), px(top)), ("peek-card-in", self.shown_seq as usize));
-            crate::floating::mount_fading_in_window(origin, layout::PEEK_WIN_MARGIN, priority, fade_id, motion::LINK_PREVIEW_CARD_IN, panel, cx)
+            mount_fading_in_window(origin, layout::PEEK_WIN_MARGIN, priority, fade_id, motion::LINK_PREVIEW_CARD_IN, panel, cx)
         };
 
         if let Some(menu) = &self.ctx_menu {
@@ -1243,9 +1226,6 @@ impl NotePeek {
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        let theme = crate::theme::current();
-        let p = crate::theme::palette_for(theme);
-        let md = typography::CHROME_MD;
         let peek_weak = peek.downgrade();
         let has_sel = self.has_non_empty_selection();
         let can_insert = self.can_insert_link_now(cx);
@@ -1268,27 +1248,7 @@ impl NotePeek {
             size(px(menu_w), px(menu_h)),
             window.viewport_size(),
         );
-        let bounds_cell = menu.bounds.clone();
-
-        let mut panel = elevation::apply_depth(
-            div()
-                .id("preview-ctx-menu")
-                .occlude()
-                .w(px(menu_w))
-                .py(px(crate::ctxmenu::PAD))
-                .bg(p.paper)
-                .rounded(px(radius::MD))
-                .font(ui_font(cx))
-                .text_size(px(md.size))
-                .line_height(px(md.line_height))
-                .text_color(p.ink),
-            elevation::Elevation::L2,
-            theme,
-        )
-        .flex()
-        .flex_col()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+        let mut panel = crate::ctxmenu::menu_panel("preview-ctx-menu", cx).w(px(menu_w));
 
         for (ix, (id, label, shortcut, disabled)) in items.into_iter().enumerate() {
             let is_sel = !disabled && menu.selected == Some(ix);
@@ -1329,27 +1289,8 @@ impl NotePeek {
             panel = panel.child(row.render());
         }
 
-        panel = panel.child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, _, _| {
-                    bounds_cell.set(Some(bounds));
-                },
-            )
-            .absolute()
-            .size_full(),
-        );
-
-        deferred(
-            anchored()
-                .position_mode(AnchoredPositionMode::Window)
-                .position(origin)
-                .anchor(Anchor::TopLeft)
-                .snap_to_window_with_margin(px(layout::POPUP_CLAMP_MARGIN))
-                .child(panel),
-        )
-        .with_priority(priority)
-        .into_any_element()
+        panel = panel.child(record_bounds(menu.bounds.clone(), None));
+        mount_in_window(origin, priority, panel)
     }
 }
 
@@ -1450,10 +1391,7 @@ mod tests {
         let painted = vcx
             .update(|_, cx| peek.read(cx).ctx_menu_bounds())
             .expect("peek context menu painted");
-        assert_eq!(
-            painted.origin,
-            point(px(140.0), px(160.0 + crate::ctxmenu::PAD))
-        );
+        assert_eq!(painted.origin, point(px(140.0), px(160.0)));
         assert_eq!(
             painted.size,
             size(
@@ -1465,7 +1403,7 @@ mod tests {
         // With no selection in peek body, rows 0 and 1 are disabled and row 2 is enabled.
         let row0 = point(
             painted.center().x,
-            painted.top() + px(crate::ctxmenu::ROW_H * 0.5),
+            painted.top() + px(crate::ctxmenu::PAD + crate::ctxmenu::ROW_H * 0.5),
         );
         vcx.simulate_mouse_move(row0, None, gpui::Modifiers::default());
         assert_eq!(
@@ -1475,7 +1413,7 @@ mod tests {
 
         let row2 = point(
             painted.center().x,
-            painted.top() + px(crate::ctxmenu::ROW_H * 2.5),
+            painted.top() + px(crate::ctxmenu::PAD + crate::ctxmenu::ROW_H * 2.5),
         );
         vcx.simulate_mouse_move(row2, None, gpui::Modifiers::default());
         assert_eq!(

@@ -43,7 +43,7 @@ pub(crate) use status::BrokenMarks;
 pub(crate) use status::store_link_status;
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
 use crate::editor::Editor;
-use crate::floating::{Align, FloatSpec, Side, mount_in_window, place_floating};
+use crate::floating::{Align, FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::linkpreview::{
     PeekLocation, PeekPlacement, PeekRequest, PeekSourceKind, PeekStepControl, PeekTrigger,
@@ -2440,7 +2440,6 @@ impl Editor {
         ));
 
         let card_focus = open.focus.clone();
-        let bounds_cell = open.bounds.clone();
         let panel = crate::shell_style::elevation::apply_depth(
             div()
                 .id("backlinks-card")
@@ -2509,24 +2508,7 @@ impl Editor {
                     ),
             )
             .child(list)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        bounds_cell.set(Some(bounds));
-                        #[cfg(feature = "shot")]
-                        crate::chromefont::record(
-                            "backlinks-card",
-                            window.text_style().font_family.as_ref(),
-                            false,
-                        );
-                        #[cfg(not(feature = "shot"))]
-                        let _ = window;
-                    },
-                )
-                .absolute()
-                .size_full(),
-            );
+            .child(record_bounds(open.bounds.clone(), Some("backlinks-card")));
 
         Some(mount_in_window(origin, elevation::z::FLOAT_CARD, panel))
     }
