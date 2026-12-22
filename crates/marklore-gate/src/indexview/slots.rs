@@ -1204,6 +1204,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
     if let Some(ix) = &mut this_ed.index_view {
         ix.hierarchy = hierarchy;
         if rebuilt {
+            ix.list_gen = ix.list_gen.wrapping_add(1);
             ix.list_initialized = true;
             ix.last_list_layout_sig = layout_sig;
         }
