@@ -298,6 +298,14 @@ pub fn merge_quote(origin_source: &str, origin_children: &[Block], node_children
         _ => node_children,
     };
 
+    if let Some(spaced) = crate::merge::spaced_as(origin_children, node_children) {
+        let (before, after) = (serialize_quote(origin_children, false), serialize_quote(&spaced, false));
+        for cand in splices(origin_source, &before, &after) {
+            if reads_as_quote(&cand, target_parsed) {
+                return cand;
+            }
+        }
+    }
     for cand in splices(
         origin_source,
         &serialize_quote(origin_children, false),
