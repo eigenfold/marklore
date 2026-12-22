@@ -41,18 +41,28 @@
   ${EndIf}
 !macroend
 
+!macro markloreProbeLocked FILE
+  StrCpy $R0 "0"
+  ${If} ${FileExists} "${FILE}"
+    System::Call 'kernel32::CreateFileW(w "${FILE}", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p .r0 ?e'
+    Pop $1
+    ${If} $0 != -1
+      ${If} $0 != 0
+        System::Call 'kernel32::CloseHandle(p r0)'
+      ${EndIf}
+    ${ElseIf} $1 == 32
+      StrCpy $R0 "1"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 !macro markloreEnsureNotRunning TAG
   probe_${TAG}:
-  IfFileExists "$INSTDIR\Marklore.exe" 0 done_${TAG}
-  System::Call 'kernel32::CreateFileW(w "$INSTDIR\Marklore.exe", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p .r0 ?e'
-  Pop $1
-  ${If} $0 != -1
-    ${If} $0 != 0
-      System::Call 'kernel32::CloseHandle(p r0)'
-    ${EndIf}
-    Goto done_${TAG}
+  !insertmacro markloreProbeLocked "$INSTDIR\Marklore.exe"
+  ${If} $R0 != "1"
+    !insertmacro markloreProbeLocked "$INSTDIR\marklore-mcp.exe"
   ${EndIf}
-  ${If} $1 != 32
+  ${If} $R0 != "1"
     Goto done_${TAG}
   ${EndIf}
 
@@ -63,20 +73,18 @@
 
   try_close_${TAG}:
   System::Call 'kernel32::SetEnvironmentVariableW(w "MARKLORE_INSTALL_EXE", w "$INSTDIR\Marklore.exe")'
-  nsExec::ExecToStack "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command $\"$$t=$$env:MARKLORE_INSTALL_EXE; $$m='(^|\s)\x22?--mcp\x22?(\s|$$)'; $$f='Name='+[char]39+'Marklore.exe'+[char]39; $$q={Get-CimInstance Win32_Process -Filter $$f|Where-Object{$$_.ExecutablePath -and $$_.ExecutablePath.Equals($$t,[StringComparison]::OrdinalIgnoreCase)}}; if(&$$q|Where-Object{$$_.CommandLine -notmatch $$m}){try{Start-Process $$t '--quit' -WindowStyle Hidden -Wait}catch{}; for($$i=0;$$i -lt 6;$$i++){if(-not(&$$q|Where-Object{$$_.CommandLine -notmatch $$m})){break}; Start-Sleep -Milliseconds 250}}; foreach($$p in &$$q){$$a=@('/PID',$$p.ProcessId,'/T'); if($$p.CommandLine -match $$m){$$a+='/F'}; Start-Process taskkill.exe -ArgumentList $$a -WindowStyle Hidden -Wait}; for($$i=0;$$i -lt 10;$$i++){if(-not(&$$q)){break}; Start-Sleep -Milliseconds 500}$\""
+  System::Call 'kernel32::SetEnvironmentVariableW(w "MARKLORE_INSTALL_MCP_EXE", w "$INSTDIR\marklore-mcp.exe")'
+  nsExec::ExecToStack "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command $\"$$t=$$env:MARKLORE_INSTALL_EXE;$$u=$$env:MARKLORE_INSTALL_MCP_EXE;$$m='(^|\s)\x22?--mcp\x22?(\s|$$)';$$q={Get-CimInstance Win32_Process -Filter 'Name=''Marklore.exe'' OR Name=''marklore-mcp.exe'''|?{$$_.ExecutablePath -in $$t,$$u}};$$s={param($$p)$$p.ExecutablePath -eq $$u -or $$p.CommandLine -match $$m};if(&$$q|?{!(&$$s $$_)}){try{Start-Process $$t '--quit' -WindowStyle Hidden -Wait}catch{};for($$i=0;$$i -lt 6 -and (&$$q|?{!(&$$s $$_)});$$i++){Start-Sleep -m 250}};foreach($$p in &$$q){$$a=@('/PID',$$p.ProcessId,'/T');if(&$$s $$p){$$a+='/F'};Start-Process taskkill.exe $$a -WindowStyle Hidden -Wait};for($$i=0;$$i -lt 10 -and (&$$q);$$i++){Start-Sleep -m 500}$\""
   Pop $2
   Pop $3
   System::Call 'kernel32::SetEnvironmentVariableW(w "MARKLORE_INSTALL_EXE", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "MARKLORE_INSTALL_MCP_EXE", p 0)'
 
-  System::Call 'kernel32::CreateFileW(w "$INSTDIR\Marklore.exe", i 0x40000000, i 0, p 0, i 3, i 0, p 0) p .r0 ?e'
-  Pop $1
-  ${If} $0 != -1
-    ${If} $0 != 0
-      System::Call 'kernel32::CloseHandle(p r0)'
-    ${EndIf}
-    Goto done_${TAG}
+  !insertmacro markloreProbeLocked "$INSTDIR\Marklore.exe"
+  ${If} $R0 != "1"
+    !insertmacro markloreProbeLocked "$INSTDIR\marklore-mcp.exe"
   ${EndIf}
-  ${If} $1 != 32
+  ${If} $R0 != "1"
     Goto done_${TAG}
   ${EndIf}
 

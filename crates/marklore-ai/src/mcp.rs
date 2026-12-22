@@ -268,6 +268,16 @@ pub fn run_stdio(session_path: &Path, version: &str) {
     }
 }
 
+pub fn run_headless(version: &str) {
+    if let Err(block) = marklore_core::data_dir::init_headless() {
+        #[cfg(not(test))]
+        marklore_core::i18n::set_lang(marklore_core::i18n::resolve_startup_lang("auto"));
+        eprintln!("{}", block.dialog_text().0);
+        std::process::exit(1);
+    }
+    run_stdio(&marklore_core::data_dir::session_path(), version);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

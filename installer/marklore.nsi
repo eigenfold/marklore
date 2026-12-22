@@ -9,6 +9,9 @@
 !ifndef APP_EXE
   !error "APP_EXE must be defined"
 !endif
+!ifndef APP_MCP_EXE
+  !error "APP_MCP_EXE must be defined"
+!endif
 !ifndef APP_LICENSE
   !error "APP_LICENSE must be defined"
 !endif
@@ -29,7 +32,7 @@ SetCompressor /SOLID lzma
 !define APP_NAME "Marklore Preview"
 !define APP_PUBLISHER "eigenfold"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\MarklorePreview"
-; Must match UNINSTALLER in crates/marklore-gate/src/desktop_portable.rs.
+; Must match UNINSTALLER in crates/marklore-core/src/data_dir.rs.
 !define UNINST_EXE "Uninstall Marklore.exe"
 
 Name "${APP_NAME} ${APP_VERSION}"
@@ -103,6 +106,7 @@ Section "$(SEC_MAIN_NAME)" SecMain
 
   SetOutPath "$INSTDIR"
   File "/oname=Marklore.exe" "${APP_EXE}"
+  File "/oname=marklore-mcp.exe" "${APP_MCP_EXE}"
   File "/oname=LICENSE" "${APP_LICENSE}"
   File "/oname=THIRD-PARTY-NOTICES.txt" "${APP_NOTICES}"
   WriteUninstaller "$INSTDIR\${UNINST_EXE}"
@@ -129,6 +133,7 @@ Section "Uninstall"
 
   Delete "$SMPROGRAMS\Marklore Preview.lnk"
   Delete "$INSTDIR\Marklore.exe"
+  Delete "$INSTDIR\marklore-mcp.exe"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
   Delete "$INSTDIR\${UNINST_EXE}"

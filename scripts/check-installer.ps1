@@ -52,7 +52,7 @@ if ($hasLog) {
     }
     Check "Uninstaller deletes own Uninstall key" ($logText -match [regex]::Escape("DeleteRegKey: $uninstKey"))
 
-    foreach ($installedFile in @('Marklore.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt')) {
+    foreach ($installedFile in @('Marklore.exe', 'marklore-mcp.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.txt')) {
         Check "Installer packs $installedFile" ($logText -match ('->"' + [regex]::Escape($installedFile) + '"'))
         Check "Uninstaller deletes $installedFile" ($logText -match [regex]::Escape("Delete: `"`$INSTDIR\$installedFile`""))
     }
@@ -74,6 +74,8 @@ $hasQuitPipe = ($assocText -match '!macro\s+markloreEnsureNotRunning[\s\S]*?--qu
 Check "markloreEnsureNotRunning requests --quit for GUI instances" $hasQuitPipe
 $hasMcpForceKill = ($assocText -match '!macro\s+markloreEnsureNotRunning[\s\S]*?--mcp[\s\S]*?/F')
 Check "markloreEnsureNotRunning force-closes --mcp processes" $hasMcpForceKill
+$hasMcpExeForceKill = ($assocText -match '!macro\s+markloreEnsureNotRunning[\s\S]*?marklore-mcp\.exe[\s\S]*?/F')
+Check "markloreEnsureNotRunning probes and force-closes marklore-mcp.exe processes" $hasMcpExeForceKill
 $hasOtherCapDelete = ($assocText -match 'Marklore\.Other\\shell\\open\\command[\s\S]*?DeleteRegValue\s+HKCU\s+"Software\\Marklore\\Capabilities\\FileAssociations"\s+"\.diff"[\s\S]*?DeleteRegValue\s+HKCU\s+"Software\\Marklore\\Capabilities\\FileAssociations"\s+"\.patch"')
 Check "Marklore.Other uninstall deletes .diff/.patch Capabilities values" $hasOtherCapDelete
 
@@ -158,14 +160,36 @@ $zipPath = Join-Path $OutDir $zipName
 if (Test-Path -LiteralPath $zipPath) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+    $tempDir = Join-Path ([IO.Path]::GetTempPath()) ("marklore-check-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force $tempDir | Out-Null
     try {
         $entryNames = @($zip.Entries | Select-Object -ExpandProperty FullName | Sort-Object)
-        $expectedEntries = @('LICENSE', 'Marklore.exe', 'README.txt', 'THIRD-PARTY-NOTICES.txt')
+        $expectedEntries = @('LICENSE', 'Marklore.exe', 'marklore-mcp.exe', 'README.txt', 'THIRD-PARTY-NOTICES.txt') | Sort-Object
         $allNonEmpty = @($zip.Entries | Where-Object { $_.Length -le 0 }).Count -eq 0
-        Check "Portable zip contains exact 4 non-empty files" (($entryNames -join '|') -eq ($expectedEntries -join '|') -and $allNonEmpty) ($entryNames -join ', ')
+        Check "Portable zip contains exact 5 non-empty files" (($entryNames -join '|') -eq ($expectedEntries -join '|') -and $allNonEmpty) ($entryNames -join ', ')
+        $appEntry = $zip.GetEntry('Marklore.exe')
+        $mcpEntry = $zip.GetEntry('marklore-mcp.exe')
+        if ($appEntry -and $mcpEntry) {
+            $zipAppPath = Join-Path $tempDir 'Marklore.exe'
+            $zipMcpPath = Join-Path $tempDir 'marklore-mcp.exe'
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($appEntry, $zipAppPath, $true)
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($mcpEntry, $zipMcpPath, $true)
+            if (Test-Path -LiteralPath $rawPath) {
+                Check "Portable Marklore.exe matches raw release exe" ((Get-FileHash -LiteralPath $zipAppPath).Hash -eq (Get-FileHash -LiteralPath $rawPath).Hash)
+            }
+            $appVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($zipAppPath)
+            $mcpVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($zipMcpPath)
+            Check "marklore-mcp.exe ProductVersion matches workspace version" ($mcpVer.ProductVersion -eq $version) "got '$($mcpVer.ProductVersion)', want '$version'"
+            Check "marklore-mcp.exe ProductVersion matches Marklore.exe" ($mcpVer.ProductVersion -eq $appVer.ProductVersion) "mcp '$($mcpVer.ProductVersion)' != app '$($appVer.ProductVersion)'"
+            Check "marklore-mcp.exe FileVersion matches Marklore.exe" ($mcpVer.FileVersion -eq $appVer.FileVersion) "mcp '$($mcpVer.FileVersion)' != app '$($appVer.FileVersion)'"
+            Check "marklore-mcp.exe ProductName is Marklore" ($mcpVer.ProductName -eq 'Marklore') "got '$($mcpVer.ProductName)'"
+            Check "marklore-mcp.exe FileDescription is Marklore AI connection" ($mcpVer.FileDescription -eq 'Marklore AI connection') "got '$($mcpVer.FileDescription)'"
+            Check "marklore-mcp.exe OriginalFilename is marklore-mcp.exe" ($mcpVer.OriginalFilename -eq 'marklore-mcp.exe') "got '$($mcpVer.OriginalFilename)'"
+        }
     }
     finally {
         $zip.Dispose()
+        if (Test-Path -LiteralPath $tempDir) { Remove-Item -Recurse -Force $tempDir }
     }
 }
 

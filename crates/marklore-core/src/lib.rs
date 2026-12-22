@@ -14,6 +14,7 @@ pub mod collate;
 pub mod columns;
 mod collate_data;
 pub mod ctxanchor;
+pub mod data_dir;
 pub mod details;
 pub mod diffview;
 pub mod doc;

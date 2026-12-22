@@ -912,6 +912,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 有新版本 v{version}：设置 → 系统与更新 → 版本	v{version} is out: Settings → System & updates → Version
 有未保存修改的笔记不改：{}	Notes with unsaved changes are left as they are: {}
 有未保存的笔记	You have unsaved notes
+服务器：{command}	Server: {command}
 服务器：{command} {args}	Server: {command} {args}
 未下载，暂用系统字体	Not downloaded; system fonts for now
 未保存的笔记	Unsaved note

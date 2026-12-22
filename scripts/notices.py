@@ -466,7 +466,7 @@ def render_notices_document(root: str, data: dict) -> str:
     lines.append("")
     lines.append(
         "Generated offline by scripts/notices.sh from Cargo.lock, cargo metadata, "
-        "cargo tree (-p marklore-gate --target x86_64-pc-windows-msvc -e normal,no-proc-macro),"
+        "cargo tree (-p marklore-gate and -p marklore-ai --target x86_64-pc-windows-msvc -e normal,no-proc-macro),"
     )
     lines.append(
         "vendored modification notes, and bundled/on-demand font license files."

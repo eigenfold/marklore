@@ -95,6 +95,7 @@ pub struct Status {
 #[derive(Clone, Debug)]
 pub struct Connections {
     setup: Setup,
+    aliases: Vec<(String, Vec<String>)>,
     home: PathBuf,
     claude_dir: Option<PathBuf>,
     codex_dir: PathBuf,
@@ -115,10 +116,18 @@ impl Connections {
         let codex_dir = codex_home.unwrap_or_else(|| home.join(".codex"));
         Self {
             setup,
+            aliases: Vec::new(),
             home,
             claude_dir: claude_config_dir,
             codex_dir,
         }
+    }
+
+    /// Adds an older command/args pair that still counts as connected to this
+    /// copy during `status()`, without rewriting the assistant's config file.
+    pub fn with_alias(mut self, command: String, args: Vec<String>) -> Self {
+        self.aliases.push((command, args));
+        self
     }
 
     /// From the environment (CLAUDE_CONFIG_DIR, CODEX_HOME, the home folder).
@@ -191,12 +200,11 @@ impl Connections {
             Err(()) => State::Unreadable,
             Ok((_, None)) => State::None,
             Ok((_, Some(entry))) => {
-                let ours = entry.command.as_deref().is_some_and(|c| same(c, &self.setup.command))
-                    && match (entry.args.first(), self.setup.args.first()) {
-                        (Some(a), Some(b)) => same(a, b),
-                        (None, None) => true,
-                        _ => false,
-                    };
+                let ours = entry_matches(&entry, &self.setup.command, &self.setup.args)
+                    || self
+                        .aliases
+                        .iter()
+                        .any(|(command, args)| entry_matches(&entry, command, args));
                 if ours {
                     State::Ok
                 } else {
@@ -257,6 +265,12 @@ impl Connections {
         };
         write_whole(&self.file(kind), &next)
     }
+}
+
+fn entry_matches(entry: &Entry, command: &str, args: &[String]) -> bool {
+    entry.command.as_deref().is_some_and(|c| same(c, command))
+        && entry.args.len() == args.len()
+        && entry.args.iter().zip(args).all(|(a, b)| same(a, b))
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -598,5 +612,126 @@ mod tests {
         let v: Value = serde_json::from_str(&setup().json()).unwrap();
         assert_eq!(v["mcpServers"]["marklore"]["args"], json!(["--mcp"]));
         assert_eq!(v["mcpServers"]["marklore"]["env"], json!({}));
+
+        let no_args = Setup {
+            command: r"C:\Apps\Marklore\marklore-mcp.exe".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+        };
+        let v2: Value = serde_json::from_str(&no_args.json()).unwrap();
+        assert_eq!(v2["mcpServers"]["marklore"]["command"], r"C:\Apps\Marklore\marklore-mcp.exe");
+        assert_eq!(v2["mcpServers"]["marklore"]["args"], json!([]));
+        assert_eq!(v2["mcpServers"]["marklore"]["env"], json!({}));
+    }
+
+    #[test]
+    fn recognizes_old_and_new_commands_across_all_formats_without_rewriting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let old_cmd = r"C:\Apps\Marklore\Marklore.exe";
+        let new_cmd = r"C:\Apps\Marklore\marklore-mcp.exe";
+        let other_cmd = r"C:\Other\Marklore.exe";
+        let c = Connections::new(
+            Setup {
+                command: new_cmd.into(),
+                args: Vec::new(),
+                env: Vec::new(),
+            },
+            home,
+            None,
+            None,
+        )
+        .with_alias(old_cmd.into(), vec!["--mcp".into()]);
+
+        // Claude .claude.json: old, new (empty args), new (omitted args), and negative cases.
+        let claude_file = c.file(Kind::Claude);
+        for ok_json in [
+            json!({"other": 1, "mcpServers": {"keep": {"command": "k"}, "marklore": {"type": "stdio", "command": old_cmd, "args": ["--mcp"], "env": {}}}}),
+            json!({"other": 1, "mcpServers": {"keep": {"command": "k"}, "marklore": {"type": "stdio", "command": new_cmd, "args": [], "env": {}}}}),
+            json!({"other": 1, "mcpServers": {"keep": {"command": "k"}, "marklore": {"command": new_cmd}}}),
+        ] {
+            let raw = serde_json::to_string_pretty(&ok_json).unwrap();
+            fs::write(&claude_file, &raw).unwrap();
+            assert_eq!(c.status(Kind::Claude).state, State::Ok, "{raw}");
+            assert_eq!(fs::read_to_string(&claude_file).unwrap(), raw, "status must not rewrite");
+        }
+        for bad_json in [
+            json!({"mcpServers": {"marklore": {"command": new_cmd, "args": ["--mcp"]}}}),
+            json!({"mcpServers": {"marklore": {"command": old_cmd, "args": []}}}),
+            json!({"mcpServers": {"marklore": {"command": old_cmd, "args": ["--mcp", "--extra"]}}}),
+            json!({"mcpServers": {"marklore": {"command": other_cmd, "args": ["--mcp"]}}}),
+        ] {
+            let raw = serde_json::to_string(&bad_json).unwrap();
+            fs::write(&claude_file, &raw).unwrap();
+            assert!(
+                matches!(c.status(Kind::Claude).state, State::Other { .. }),
+                "expected Other for {raw}"
+            );
+            assert_eq!(fs::read_to_string(&claude_file).unwrap(), raw);
+        }
+        // Renewing via connect() upgrades old command to marklore-mcp.exe with [] args and keeps sibling keys.
+        let before_claude = serde_json::to_string_pretty(&json!({
+            "numStartups": 7,
+            "mcpServers": {
+                "other": {"command": "x"},
+                "marklore": {"type": "stdio", "command": old_cmd, "args": ["--mcp"], "env": {}}
+            }
+        }))
+        .unwrap();
+        fs::write(&claude_file, &before_claude).unwrap();
+        assert_eq!(c.status(Kind::Claude).state, State::Ok);
+        assert_eq!(fs::read_to_string(&claude_file).unwrap(), before_claude);
+        assert_eq!(c.connect(Kind::Claude).unwrap().state, State::Ok);
+        let after: Value = serde_json::from_str(&fs::read_to_string(&claude_file).unwrap()).unwrap();
+        assert_eq!(after["numStartups"], 7);
+        assert_eq!(after["mcpServers"]["other"]["command"], "x");
+        assert_eq!(after["mcpServers"]["marklore"]["command"], new_cmd);
+        assert_eq!(after["mcpServers"]["marklore"]["args"], json!([]));
+
+        // Codex config.toml: table, inline table, and dotted forms.
+        let codex_file = c.file(Kind::Codex);
+        fs::create_dir_all(codex_file.parent().unwrap()).unwrap();
+        let codex_cases = [
+            "model = \"o3\"\r\n\r\n[mcp_servers.marklore]\r\ncommand = \"C:\\\\Apps\\\\Marklore\\\\Marklore.exe\"\r\nargs = [\"--mcp\"]\r\nenv = {  }\r\n",
+            "model = \"o3\"\n\n[mcp_servers.marklore]\ncommand = \"C:\\\\Apps\\\\Marklore\\\\marklore-mcp.exe\"\nargs = []\nenv = {  }\n",
+            "model = \"o3\"\n\n[mcp_servers.marklore]\ncommand = \"C:\\\\Apps\\\\Marklore\\\\marklore-mcp.exe\"\n",
+            "[mcp_servers]\nmarklore = { command = \"C:\\\\Apps\\\\Marklore\\\\Marklore.exe\", args = [\"--mcp\"] }\nother = { command = \"o\" }\n",
+            "[mcp_servers]\nmarklore = { command = \"C:\\\\Apps\\\\Marklore\\\\marklore-mcp.exe\", args = [] }\nother = { command = \"o\" }\n",
+            "mcp_servers.marklore = { command = \"C:\\\\Apps\\\\Marklore\\\\Marklore.exe\", args = [\"--mcp\"] }\n[x]\nk = 1\n",
+            "mcp_servers.marklore = { command = \"C:\\\\Apps\\\\Marklore\\\\marklore-mcp.exe\" }\n[x]\nk = 1\n",
+        ];
+        for raw in codex_cases {
+            fs::write(&codex_file, raw).unwrap();
+            assert_eq!(c.status(Kind::Codex).state, State::Ok, "{raw}");
+            assert_eq!(fs::read_to_string(&codex_file).unwrap(), raw, "status must not rewrite");
+        }
+        for bad in [
+            "[mcp_servers.marklore]\ncommand = \"C:\\\\Apps\\\\Marklore\\\\marklore-mcp.exe\"\nargs = [\"--mcp\"]\n",
+            "[mcp_servers.marklore]\ncommand = \"C:\\\\Apps\\\\Marklore\\\\Marklore.exe\"\nargs = []\n",
+            "[mcp_servers.marklore]\ncommand = \"C:\\\\Other\\\\Marklore.exe\"\nargs = [\"--mcp\"]\n",
+            "mcp_servers.marklore = { command = \"C:\\\\Apps\\\\Marklore\\\\Marklore.exe\", args = [\"--mcp\", \"--x\"] }\n",
+        ] {
+            fs::write(&codex_file, bad).unwrap();
+            assert!(
+                matches!(c.status(Kind::Codex).state, State::Other { .. }),
+                "expected Other for {bad}"
+            );
+            assert_eq!(fs::read_to_string(&codex_file).unwrap(), bad);
+        }
+        // Renewing Codex table upgrades to marklore-mcp.exe + [] while preserving comments, siblings, and CRLF.
+        let before_codex = "model = \"o3\"\r\n\r\n# keep comment\r\n[mcp_servers.other]\r\ncommand = \"x\"\r\n\r\n[mcp_servers.marklore]\r\ncommand = \"C:\\\\Apps\\\\Marklore\\\\Marklore.exe\"\r\nargs = [\"--mcp\"]\r\nenv = {  }\r\n";
+        fs::write(&codex_file, before_codex).unwrap();
+        assert_eq!(c.status(Kind::Codex).state, State::Ok);
+        assert_eq!(fs::read_to_string(&codex_file).unwrap(), before_codex);
+        assert_eq!(c.connect(Kind::Codex).unwrap().state, State::Ok);
+        let after_codex = fs::read_to_string(&codex_file).unwrap();
+        assert!(after_codex.contains("\r\n"));
+        assert!(!after_codex.replace("\r\n", "").contains('\n'));
+        assert!(after_codex.contains("# keep comment\r\n"));
+        assert!(after_codex.contains("[mcp_servers.other]\r\ncommand = \"x\""));
+        assert!(after_codex.contains(
+            "[mcp_servers.marklore]\r\ncommand = \"C:\\\\Apps\\\\Marklore\\\\marklore-mcp.exe\"\r\nargs = []\r\nenv = {  }\r\n"
+        ));
     }
 }

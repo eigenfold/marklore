@@ -73,6 +73,8 @@ if [ "$only" != scripts ]; then
     step shot bash scripts/cargo-test-nonzero.sh -- cargo test -q --locked --no-fail-fast -p marklore-gate --bin marklore-gate --features shot
     step windows "${win_cargo[@]}" clippy -q --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
         -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
+    step windows-mcp "${win_cargo[@]}" build -q --locked --profile gate --target x86_64-pc-windows-msvc \
+        -p marklore-ai --bin marklore-mcp
 fi
 if [ "$only" != build ] && [ "$only" != quick ]; then
     step arch bash scripts/arch-check.sh

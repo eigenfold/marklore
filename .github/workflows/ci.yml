@@ -169,6 +169,7 @@ jobs:
             cargo test --locked --no-run --workspace
           fi
           cargo test --locked --no-run -p marklore-gate --bin marklore-gate --features shot
+          cargo build --locked --profile gate --target x86_64-pc-windows-msvc -p marklore-ai --bin marklore-mcp
           cargo clippy --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
             -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
 

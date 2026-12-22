@@ -123,6 +123,60 @@ function Test-Launch([string]$label, [string]$exe) {
     }
 }
 
+function Start-McpProcess([string]$exe, [string]$dataDir) {
+    New-Item -ItemType Directory -Force $dataDir | Out-Null
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables['MARKLORE_DATA_DIR'] = $dataDir
+    $psi.EnvironmentVariables.Remove('FOLIO_DATA_DIR')
+    $psi.EnvironmentVariables.Remove('MARKLORE_RUN')
+    $proc = New-Object Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    return $proc
+}
+
+function Send-McpInitialize([Diagnostics.Process]$proc, [string]$label) {
+    $req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"codex","version":"1.0"}}}'
+    $proc.StandardInput.WriteLine($req)
+    $proc.StandardInput.Flush()
+    $readTask = $proc.StandardOutput.ReadLineAsync()
+    $got = $readTask.Wait(15000)
+    Check "$label marklore-mcp answers initialize" ($got -and -not [string]::IsNullOrEmpty($readTask.Result))
+    if ($got -and $readTask.Result) {
+        $resp = $readTask.Result | ConvertFrom-Json
+        Check "$label marklore-mcp serverInfo matches app" ($resp.result.serverInfo.name -eq 'marklore' -and $resp.result.serverInfo.version -eq $version) ($readTask.Result)
+    }
+}
+
+function Test-McpInitialize([string]$label, [string]$exe) {
+    $data = Join-Path $WorkDir "mcp-$label"
+    $proc = Start-McpProcess $exe $data
+    try {
+        Send-McpInitialize $proc $label
+        $proc.StandardInput.Close()
+        $exited = $proc.WaitForExit(10000)
+        Check "$label marklore-mcp exits after stdin closes" $exited
+        if ($exited) {
+            Check "$label marklore-mcp exit code 0" ($proc.ExitCode -eq 0) "code $($proc.ExitCode)"
+        }
+        $err = $proc.StandardError.ReadToEnd()
+        Check "$label marklore-mcp stderr is empty" ([string]::IsNullOrEmpty($err)) $err
+    }
+    finally {
+        if (-not $proc.HasExited) {
+            try { $proc.Kill() } catch {}
+            [void]$proc.WaitForExit(5000)
+        }
+        $proc.Dispose()
+    }
+}
+
 try {
     # 1. Silent install into the per-run folder (/D= must come last and is not quoted).
     $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -130,14 +184,20 @@ try {
     Check "setup /S exit code 0" ($setup.ExitCode -eq 0) "code $($setup.ExitCode)"
     Write-Host ("      install took {0:N1} s" -f $sw.Elapsed.TotalSeconds)
 
-    $expectedFiles = @('LICENSE', 'Marklore.exe', 'THIRD-PARTY-NOTICES.txt', $uninstName) | Sort-Object
+    $expectedFiles = @('LICENSE', 'Marklore.exe', 'marklore-mcp.exe', 'THIRD-PARTY-NOTICES.txt', $uninstName) | Sort-Object
     $actualFiles = @(Get-ChildItem -LiteralPath $instDir -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Sort-Object)
     Check "install folder holds exactly the installed files" (($actualFiles -join '|') -eq ($expectedFiles -join '|')) ($actualFiles -join ', ')
     $empty = @($expectedFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $instDir $_)) -or (Get-Item -LiteralPath (Join-Path $instDir $_)).Length -le 0 })
     Check "installed files are non-empty" ($empty.Count -eq 0) ($empty -join ', ')
     $installedExe = Join-Path $instDir 'Marklore.exe'
+    $installedMcp = Join-Path $instDir 'marklore-mcp.exe'
     if (Test-Path -LiteralPath $installedExe) {
         Check "installed Marklore.exe matches the raw release exe" ((Get-FileHash -LiteralPath $installedExe).Hash -eq (Get-FileHash -LiteralPath $rawPath).Hash)
+    }
+    if ((Test-Path -LiteralPath $installedExe) -and (Test-Path -LiteralPath $installedMcp)) {
+        $appVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($installedExe)
+        $mcpVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($installedMcp)
+        Check "installed marklore-mcp.exe matches app version and description" ($mcpVer.ProductVersion -eq $version -and $mcpVer.FileVersion -eq $appVer.FileVersion -and $mcpVer.ProductName -eq 'Marklore' -and $mcpVer.FileDescription -eq 'Marklore AI connection') "ver='$($mcpVer.ProductVersion)' fileVer='$($mcpVer.FileVersion)' desc='$($mcpVer.FileDescription)'"
     }
 
     Check "Start menu shortcut exists" (Test-Path -LiteralPath $shortcut) $shortcut
@@ -167,18 +227,41 @@ try {
         Check "uninstall entry EstimatedSize > 0" ([int]$reg.EstimatedSize -gt 0) "$($reg.EstimatedSize)"
     }
 
-    # 2. Launch the installed copy.
+    # 2. Launch the installed copy and verify marklore-mcp.exe.
     if (Test-Path -LiteralPath $installedExe) { Test-Launch "installed" $installedExe }
+    if (Test-Path -LiteralPath $installedMcp) { Test-McpInitialize "installed" $installedMcp }
     $afterRun = @(Get-ChildItem -LiteralPath $instDir -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Sort-Object)
     Check "installed app wrote nothing into the install folder" (($afterRun -join '|') -eq ($expectedFiles -join '|')) ($afterRun -join ', ')
 
-    # 3. Unzip the portable zip and launch it the same way.
+    # 2b. Reinstall silently while marklore-mcp.exe is running with open stdin.
+    if (Test-Path -LiteralPath $installedMcp) {
+        $busyProc = Start-McpProcess $installedMcp (Join-Path $WorkDir "mcp-reinstall")
+        try {
+            Send-McpInitialize $busyProc "reinstall"
+            $reinstall = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
+            Check "reinstall /S over running marklore-mcp.exe exit code 0" ($reinstall.ExitCode -eq 0) "code $($reinstall.ExitCode)"
+            $closed = $busyProc.WaitForExit(15000)
+            Check "reinstall stopped running marklore-mcp.exe" $closed
+            Check "marklore-mcp.exe intact after reinstall" ((Test-Path -LiteralPath $installedMcp) -and (Get-Item -LiteralPath $installedMcp).Length -gt 0)
+        }
+        finally {
+            if (-not $busyProc.HasExited) {
+                try { $busyProc.Kill() } catch {}
+                [void]$busyProc.WaitForExit(5000)
+            }
+            $busyProc.Dispose()
+        }
+    }
+
+    # 3. Unzip the portable zip and launch both executables the same way.
     $portDir = Join-Path $WorkDir "portable"
     Expand-Archive -LiteralPath $zipPath -DestinationPath $portDir
     $portExe = Join-Path $portDir 'Marklore.exe'
+    $portMcp = Join-Path $portDir 'marklore-mcp.exe'
     $portFiles = @(Get-ChildItem -LiteralPath $portDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
-    Check "portable zip unpacks Marklore.exe" (Test-Path -LiteralPath $portExe) ($portFiles -join ', ')
+    Check "portable zip unpacks Marklore.exe and marklore-mcp.exe" ((Test-Path -LiteralPath $portExe) -and (Test-Path -LiteralPath $portMcp)) ($portFiles -join ', ')
     if (Test-Path -LiteralPath $portExe) { Test-Launch "portable" $portExe }
+    if (Test-Path -LiteralPath $portMcp) { Test-McpInitialize "portable" $portMcp }
     $portAfter = @(Get-ChildItem -LiteralPath $portDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
     Check "portable app wrote nothing beside its exe" (($portAfter -join '|') -eq ($portFiles -join '|')) ($portAfter -join ', ')
 
