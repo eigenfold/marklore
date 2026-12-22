@@ -1151,18 +1151,21 @@ impl Editor {
     /// Takes image `at` out as one undo step. In a list or quote the caret stays where the image
     /// was: in what is left of its line, else in the text next to it.
     fn apply_image_removal(&mut self, edit: LayoutEdit, at: &ImagePlace, cx: &mut Context<Self>) -> bool {
-        self.apply_image_layout_landing(Some(edit), Some(at), cx)
+        let images = imglayout::document_line(&self.doc, &at.line).map_or(0, |line| line.images.len());
+        self.apply_image_layout_landing(Some(edit), Some((at, images > 1)), cx)
     }
 
-    /// The caret for a line of images in a container that lost image `at`: before the image now in
-    /// its place, else at the line's end. A column's line is written anew, so offsets from before
-    /// the removal say nothing.
-    fn landing_after_image(&self, at: &ImagePlace) -> Option<Caret> {
+    /// The caret for a line of images in a container that lost image `at`. If the line stays
+    /// (`row_stays`), before the image now in its place, else at the line's end: a column's line is
+    /// written anew, so offsets from before the removal say nothing. If it went, before the block
+    /// that stands there now, else in the text next to it.
+    fn landing_after_image(&self, at: &ImagePlace, row_stays: bool) -> Option<Caret> {
         let line = &at.line;
         let (_, holder) = line.steps.split_last()?;
         let len = |path: &TextPath| self.doc.flat(path).map(|flat| flat.text.len());
         if let Some(len) = len(line) {
-            return Some(Caret { path: line.clone(), at: self.image_atom_offset(at).unwrap_or(len) });
+            let at = if row_stays { self.image_atom_offset(at).unwrap_or(len) } else { 0 };
+            return Some(Caret { path: line.clone(), at });
         }
         let texts = self.doc.text_paths_in(line.block);
         let next = texts.iter().find(|path| *path > line);
@@ -1181,7 +1184,7 @@ impl Editor {
     fn apply_image_layout_landing(
         &mut self,
         edit: Option<LayoutEdit>,
-        removed: Option<&ImagePlace>,
+        removed: Option<(&ImagePlace, bool)>,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.image_editing() {
@@ -1201,7 +1204,7 @@ impl Editor {
             self.active = None;
             let block = range.start.min(self.doc.blocks.len().saturating_sub(1));
             self.caret = removed
-                .and_then(|at| self.landing_after_image(at))
+                .and_then(|(at, row_stays)| self.landing_after_image(at, row_stays))
                 .or_else(|| {
                     let leaves = self.doc.leaf_paths();
                     let path = leaves.iter().find(|p| p.block >= block).or(leaves.first())?.clone();
@@ -2713,6 +2716,8 @@ mod tests {
                 ("- First\n- ![A](a.png) ![B](b.png)\n- Last\n", Step::List(1, 0), 0, (Step::List(1, 0), 0)),
                 ("- First\n- ![A](a.png) ![B](b.png)\n- Last\n", Step::List(1, 0), 1, (Step::List(1, 0), gap)),
                 ("> First\n>\n> ![A](a.png)\n", Step::Quote(1), 0, (Step::Quote(0), 5)),
+                ("> ![A](a.png)\n>\n> Next one\n", Step::Quote(0), 0, (Step::Quote(0), 0)),
+                ("> ![A](a.png)\n>\n> Next ![B](b.png) one\n", Step::Quote(0), 0, (Step::Quote(0), 0)),
             ] {
                 let editor = crate::editor::state_tests::test_editor("land.md".into(), src, cx);
                 let at = ImagePlace { line: TextPath { block: 0, steps: vec![step], cell: None }, index };
