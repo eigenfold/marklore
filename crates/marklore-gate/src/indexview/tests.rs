@@ -2001,12 +2001,18 @@ mod suite {
 
     #[test]
     fn line_byte_range_maps_entry_lines_with_lf_and_crlf() {
-        let lf = "# Title\n\n- [Alpha](alpha.md)\n- [Beta](beta.md)\n";
-        assert_eq!(line_byte_range(lf, 3), lf.find("- [Alpha]").map(|s| s..s + "- [Alpha](alpha.md)".len()));
-        assert_eq!(line_byte_range(lf, 4), lf.find("- [Beta]").map(|s| s..s + "- [Beta](beta.md)".len()));
-        let crlf = "# Title\r\n\r\n- [Alpha](alpha.md)\r\n";
-        assert_eq!(line_byte_range(crlf, 3), crlf.find("- [Alpha]").map(|s| s..s + "- [Alpha](alpha.md)".len()));
-        assert_eq!(line_byte_range(crlf, 0), None);
+        for (text, rows) in [
+            ("# Title\n\n- [Alpha](alpha.md)\n- [Beta](beta.md)\n", 2),
+            ("# Title\r\n\r\n- [Alpha](alpha.md)\r\n- [Beta](beta.md)", 2),
+            ("- [Alpha](alpha.md)\n", 1),
+        ] {
+            let entries = marklore_core::index_list::scan_index(text).entries;
+            assert_eq!(entries.len(), rows);
+            for (entry, own) in entries.iter().zip(["- [Alpha](alpha.md)", "- [Beta](beta.md)"]) {
+                assert_eq!(line_byte_range(text, entry.line).map(|r| &text[r]), Some(own));
+            }
+            assert_eq!(line_byte_range(text, 9), None);
+        }
     }
 
     #[test]

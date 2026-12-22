@@ -2622,25 +2622,17 @@ impl Editor {
     }
 }
 
-fn line_byte_range(text: &str, line_1based: usize) -> Option<std::ops::Range<usize>> {
-    if line_1based == 0 {
-        return None;
-    }
-    let mut off = 0usize;
-    let mut cur = 1usize;
-    for chunk in text.split_inclusive('\n') {
-        let end = off + chunk.trim_end_matches(&['\r', '\n'][..]).len();
-        if cur == line_1based {
-            return Some(off..end);
+/// The bytes of line `line` of `text`, without its line ending. Lines count
+/// from 0, as `IndexListEntry::line` does.
+fn line_byte_range(text: &str, line: usize) -> Option<std::ops::Range<usize>> {
+    let mut start = 0;
+    for (ix, own) in text.split_inclusive('\n').enumerate() {
+        if ix == line {
+            return Some(start..start + own.trim_end_matches(['\r', '\n']).len());
         }
-        off += chunk.len();
-        cur += 1;
+        start += own.len();
     }
-    if cur == line_1based && off <= text.len() {
-        Some(off..text.len())
-    } else {
-        None
-    }
+    None
 }
 
 #[cfg(feature = "shot")]
