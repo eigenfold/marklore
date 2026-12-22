@@ -656,8 +656,8 @@ mod suite {
     }
 
     #[test]
-    fn list_peek_hover_policy_preserves_card_clicks_explicit_mode_and_list_or_card_rule() {
-        use super::super::{list_peek_hover_blocked, list_peek_pointer_inside};
+    fn list_peek_hover_policy_preserves_card_clicks_and_explicit_mode() {
+        use super::super::list_peek_hover_blocked;
 
         // Pressing/dragging inside the preview card never dismisses Explicit or Ctrl-hover previews.
         assert!(!list_peek_hover_blocked(true, false, false, false, true, true));
@@ -674,23 +674,18 @@ mod suite {
         // Modal/menu or sidebar drag/resize always blocks both.
         assert!(list_peek_hover_blocked(true, false, true, false, false, true));
         assert!(list_peek_hover_blocked(true, false, false, true, false, true));
-
-        // Pointer over list OR card stays inside; outside both starts leave grace.
-        assert!(list_peek_pointer_inside(true, false));
-        assert!(list_peek_pointer_inside(false, true));
-        assert!(list_peek_pointer_inside(true, true));
-        assert!(!list_peek_pointer_inside(false, false));
     }
 
     #[test]
     fn list_rows_keep_their_hover_while_their_card_is_open() {
         use super::super::{PeekListRow, PeekSourceKind, peek_list_row, row_lit};
 
-        let tree = PeekSourceKind::TreeRow;
+        let tree = PeekSourceKind::TreeRow { path: "a.md".into() };
         let search = PeekSourceKind::SearchResult { row: 3 };
         let backlink = PeekSourceKind::BacklinkEntry { block_ix: 2, entry_ix: 1 };
         let prose = PeekSourceKind::ProseLink { href: "a.md".into() };
-        assert_eq!(peek_list_row(true, Some(&tree)), Some(PeekListRow::Tree));
+        // The tree asks for the note's path instead (`NotePeek::tree_row`).
+        assert_eq!(peek_list_row(true, Some(&tree)), None);
         assert_eq!(peek_list_row(true, Some(&search)), Some(PeekListRow::Search(3)));
         assert_eq!(peek_list_row(true, Some(&backlink)), Some(PeekListRow::Backlink(2, 1)));
         // Body links mark their source in the text, not as a row; a closed card marks nothing.
@@ -702,7 +697,6 @@ mod suite {
         let open = peek_list_row(true, Some(&search));
         assert!(row_lit(false, open, PeekListRow::Search(3)));
         assert!(!row_lit(false, open, PeekListRow::Search(4)));
-        assert!(!row_lit(false, open, PeekListRow::Tree));
         assert!(row_lit(true, None, PeekListRow::Search(4)));
         // The card closed: only the pointer lights a row.
         assert!(!row_lit(false, None, PeekListRow::Search(3)));

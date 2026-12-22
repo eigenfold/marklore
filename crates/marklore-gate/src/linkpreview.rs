@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, KeyBinding, ListAlignment, ListOffset,
-    ListState, ModifiersChangedEvent, MouseMoveEvent, Pixels, Point, Size, Task, WeakEntity,
+    ListState, MouseMoveEvent, Pixels, Point, Size, Task, WeakEntity,
     Window, actions, div, point, px, size,
 };
 use marklore_core::backlinks::{is_markdown_path, note_stem, parse_line_col_anchor};
@@ -46,12 +46,15 @@ mod card_render;
 pub(crate) mod float_win;
 #[path = "linkpreview/float_ctl.rs"]
 mod float_ctl;
+#[path = "linkpreview/list_peek.rs"]
+mod list_peek;
 
 use self::prep::{
     DiskPrepResult, PREVIEW_HINT_COL_W, PreparedPreview, PreviewBundle, initial_target_offset,
     prepare_disk_preview_fast, prepare_live_preview_payload, preview_height_hints, preview_name,
     read_file_stamp, try_cached_disk_preview,
 };
+pub(crate) use self::list_peek::{ListPeek, list_peek_hover_blocked, resting_pointer, wait_to_peek};
 pub(crate) use self::prep::{LivePreviewDoc, PeekHitHighlight, preview_path_label};
 #[cfg(feature = "shot")]
 pub(crate) use self::prep::PreviewTiming;
@@ -234,24 +237,23 @@ pub(crate) enum PeekTrigger {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PeekSourceKind {
     ProseLink { href: String },
-    TreeRow,
+    TreeRow { path: PathBuf },
     SearchResult { row: usize },
     BacklinkEntry { block_ix: usize, entry_ix: usize },
 }
 
 /// A list row whose preview card is open: it keeps its hover background while
-/// the pointer is on the card.
+/// the pointer is on the card. A row of the tree is known by its path
+/// ([`NotePeek::tree_row`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PeekListRow {
-    Tree,
     Search(usize),
     Backlink(usize, usize),
 }
 
 pub(crate) fn peek_list_row(visible: bool, source: Option<&PeekSourceKind>) -> Option<PeekListRow> {
     match source.filter(|_| visible)? {
-        PeekSourceKind::ProseLink { .. } => None,
-        PeekSourceKind::TreeRow => Some(PeekListRow::Tree),
+        PeekSourceKind::ProseLink { .. } | PeekSourceKind::TreeRow { .. } => None,
         PeekSourceKind::SearchResult { row } => Some(PeekListRow::Search(*row)),
         PeekSourceKind::BacklinkEntry { block_ix, entry_ix } => Some(PeekListRow::Backlink(*block_ix, *entry_ix)),
     }
@@ -645,7 +647,21 @@ impl NotePeek {
     }
 
     pub(crate) fn is_tree_active(&self) -> bool {
-        self.visible && matches!(self.source, Some(PeekSourceKind::TreeRow))
+        self.tree_row().is_some()
+    }
+
+    /// The note of the tree row the card is open for.
+    pub(crate) fn tree_row(&self) -> Option<&Path> {
+        match &self.source {
+            Some(PeekSourceKind::TreeRow { path }) if self.visible => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Whether the card is open for a row of the sidebar: of the tree or of
+    /// the search results.
+    pub(crate) fn is_sidebar_active(&self) -> bool {
+        self.is_tree_active() || self.is_search_active()
     }
 
     pub(crate) fn is_search_active(&self) -> bool {
@@ -665,7 +681,7 @@ impl NotePeek {
         }
     }
 
-    /// The list row (tree, search result, backlinks entry) the card is open for.
+    /// The search result or backlinks entry the card is open for.
     pub(crate) fn list_row(&self) -> Option<PeekListRow> {
         peek_list_row(self.visible, self.source.as_ref())
     }
@@ -776,7 +792,7 @@ impl NotePeek {
     pub(crate) fn peek_debug_state(&self) -> String {
         let src = match &self.source {
             Some(PeekSourceKind::ProseLink { href }) => format!("prose({href})"),
-            Some(PeekSourceKind::TreeRow) => "tree".to_string(),
+            Some(PeekSourceKind::TreeRow { .. }) => "tree".to_string(),
             Some(PeekSourceKind::SearchResult { row }) => format!("search({})", row + 1),
             Some(PeekSourceKind::BacklinkEntry { block_ix, entry_ix }) => {
                 format!("backlink({block_ix},{})", entry_ix + 1)
@@ -2263,30 +2279,6 @@ impl NotePeek {
     }
 }
 
-/// Shared hover-guard policy for list-opened previews (backlinks, tree, search).
-/// Explicit previews ignore `link_preview == Off` and pointer presses, and any
-/// press/drag inside the preview card itself (clicking pin, selecting text)
-/// never dismisses the card.
-pub(crate) fn list_peek_hover_blocked(
-    is_explicit: bool,
-    mode_off: bool,
-    modal_or_menu: bool,
-    dragging_pane: bool,
-    pressed: bool,
-    over_peek: bool,
-) -> bool {
-    modal_or_menu
-        || dragging_pane
-        || (mode_off && !is_explicit)
-        || (pressed && !over_peek && !is_explicit)
-}
-
-/// Shared hover-stay rule for list-opened previews: keep open (cancel leave
-/// grace) whenever the pointer is over either the source list or the preview card.
-pub(crate) fn list_peek_pointer_inside(over_list: bool, over_peek: bool) -> bool {
-    over_list || over_peek
-}
-
 fn insert_cache_bundle(cache: &mut Vec<PreviewBundle>, bundle: PreviewBundle) {
     cache.retain(|e| e.key != bundle.key && e.note_key != bundle.note_key);
     cache.push(bundle);
@@ -2633,7 +2625,7 @@ impl Editor {
             return true;
         }
 
-        let ctrl = ev.modifiers.control || ev.modifiers.platform;
+        let ctrl = crate::keys::primary_or_ctrl(&ev.modifiers);
         if mode == LinkPreviewMode::Ctrl && !ctrl {
             self.schedule_preview_leave(cx);
             if !prose_visible {
@@ -2686,13 +2678,15 @@ impl Editor {
         }
     }
 
+    /// Ctrl went down or up with the pointer resting at `pointer` (`None`:
+    /// outside the window).
     pub(crate) fn on_preview_modifiers_changed(
         &mut self,
-        ev: &ModifiersChangedEvent,
+        ctrl: bool,
+        pointer: Option<Point<Pixels>>,
         cx: &mut Context<Self>,
     ) {
         let mode = crate::settings::current().link_preview;
-        let ctrl = ev.modifiers.control || ev.modifiers.platform;
         if mode == LinkPreviewMode::Hover && ctrl && self.prose_peek.pending.is_some() && !self.is_preview_visible(cx) {
             // Ctrl down during the dwell: the card opens after at most
             // `CTRL_DELAY`, the underline filling on from where it is.
@@ -2709,23 +2703,44 @@ impl Editor {
         if mode != LinkPreviewMode::Ctrl {
             return;
         }
-        let visible = self.is_preview_visible(cx);
         if !ctrl {
-            if self.prose_peek.pending.is_some() && !visible {
-                self.dismiss_link_preview(false, cx);
-            }
+            self.stop_ctrl_link_wait(cx);
             return;
         }
-        if visible || self.prose_peek.pending.is_some() {
+        if self.is_preview_visible(cx)
+            || self.prose_peek.pending.is_some()
+            || self.dragging
+            || self.ctx_menu.is_some()
+            || self.modal_dialog.is_some()
+            || self.backlinks.repair_dialog.is_some()
+        {
             return;
         }
-        if let (Some(hit), Some(pos)) = (self.prose_peek.hovered.clone(), self.prose_peek.rest_from)
+        // The link the pointer came to rest on, if the text under it is still that link.
+        if let (Some(pos), Some(rested)) = (pointer, self.prose_peek.hovered.as_ref())
+            && let Some(hit) = self.link_at_point(pos)
+            && hit.path == rested.path
+            && hit.range == rested.range
             && is_preview_eligible(&hit.dest)
-            && !self.dragging
         {
             self.prose_peek.dismissed_key = None;
             self.arm_link_preview(hit, pos, CTRL_DELAY, cx);
         }
+    }
+
+    /// Ctrl went up, or was part of a shortcut: the preview that waited for it
+    /// stays closed. The link stays the hovered one, for the next time.
+    pub(crate) fn stop_ctrl_link_wait(&mut self, cx: &mut Context<Self>) {
+        if crate::settings::current().link_preview != LinkPreviewMode::Ctrl
+            || self.prose_peek.pending.is_none()
+            || self.prose_peek.focused_link.is_some()
+        {
+            return;
+        }
+        self.prose_peek.pending = None;
+        self.prose_peek.prefetch_task = None;
+        self.prose_peek.hover_gen = self.prose_peek.hover_gen.wrapping_add(1);
+        self.mark_hover(|h, now| h.left(now), cx);
     }
 
     pub(crate) fn dismiss_link_preview(&mut self, remember_dismissed: bool, cx: &mut Context<Self>) {

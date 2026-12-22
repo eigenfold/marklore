@@ -286,8 +286,13 @@ impl Shell {
         let peek_key_shell = cx.weak_entity();
         let peek_key_win = window.window_handle();
         cx.intercept_keystrokes(move |ev, window, cx| {
-            if window.window_handle() != peek_key_win
-                || ev.keystroke.modifiers.modified()
+            if window.window_handle() != peek_key_win {
+                return;
+            }
+            if crate::keys::primary_or_ctrl(&ev.keystroke.modifiers) {
+                let _ = peek_key_shell.update(cx, |s, cx| s.stop_peek_waits(cx));
+            }
+            if ev.keystroke.modifiers.modified()
                 || (ev.keystroke.key != "escape" && ev.keystroke.key != "f2")
             {
                 return;
@@ -2938,6 +2943,9 @@ impl Render for Shell {
             );
         }
         shell
+            .on_modifiers_changed(cx.listener(|s, ev, w, cx| {
+                s.on_peek_modifiers(ev, crate::linkpreview::resting_pointer(w), w, cx);
+            }))
             .capture_key_down(cx.listener(|s, ev: &KeyDownEvent, _, cx| {
                 if s.file_drop_over && ev.keystroke.key == "escape" {
                     s.clear_file_drop(cx);

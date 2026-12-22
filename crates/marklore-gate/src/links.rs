@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, Context, ModifiersChangedEvent, MouseMoveEvent, Pixels, Point,
+    AnyElement, App, Bounds, Context, MouseMoveEvent, Pixels, Point,
     Subscription, Task, Window, px,
 };
 use marklore_core::edit::{Step, TextPath, block_at};
@@ -909,7 +909,7 @@ pub(crate) fn dispatch_editor_pointer_move(
             e.on_link_pointer_move(ev, over, cx);
             e.on_backlinks_pointer_move(
                 ev.position,
-                ev.modifiers.control || ev.modifiers.platform,
+                crate::keys::primary_or_ctrl(&ev.modifiers),
                 ev.pressed_button.is_some(),
                 window,
                 cx,
@@ -1091,7 +1091,7 @@ impl Editor {
             return;
         }
 
-        let ctrl = ev.modifiers.control || ev.modifiers.platform;
+        let ctrl = crate::keys::primary_or_ctrl(&ev.modifiers);
         if matches!(preview_mode, crate::settings::LinkPreviewMode::Ctrl) && !ctrl {
             self.link_hover.dismissed_key = None;
             self.dismiss_link_tooltip(false, cx);
@@ -1137,18 +1137,22 @@ impl Editor {
         self.arm_link_tooltip(hit, ev.position, ctrl, cx);
     }
 
+    /// Ctrl went down or up with the pointer resting at `pointer` (`None`:
+    /// outside the window).
     pub(crate) fn on_link_modifiers_changed(
         &mut self,
-        ev: &ModifiersChangedEvent,
+        ctrl: bool,
+        pointer: Option<Point<Pixels>>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.on_preview_modifiers_changed(ev, cx);
-        self.on_backlinks_peek_modifiers(ev, cx);
+        self.on_preview_modifiers_changed(ctrl, pointer, cx);
+        self.on_backlinks_ctrl_changed(ctrl, pointer, window, cx);
         let preview_mode = crate::settings::current().link_preview;
         if matches!(preview_mode, crate::settings::LinkPreviewMode::Off) {
             return;
         }
-        if !(ev.modifiers.control || ev.modifiers.platform) {
+        if !ctrl {
             if matches!(preview_mode, crate::settings::LinkPreviewMode::Ctrl) {
                 self.dismiss_link_tooltip(false, cx);
             }
@@ -1160,6 +1164,12 @@ impl Editor {
         if let (Some(hit), Some(pos)) = (self.link_hover.hovered.clone(), self.link_hover.rest_from) {
             self.arm_link_tooltip(hit, pos, true, cx);
         }
+    }
+
+    /// A shortcut with Ctrl was pressed: Ctrl was not held to see a preview.
+    pub(crate) fn stop_peek_waits(&mut self, cx: &mut Context<Self>) {
+        self.stop_backlinks_wait();
+        self.stop_ctrl_link_wait(cx);
     }
 
     pub(crate) fn dismiss_link_tooltip(&mut self, remember_dismissed: bool, cx: &mut Context<Self>) {

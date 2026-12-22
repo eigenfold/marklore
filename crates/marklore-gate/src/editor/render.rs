@@ -933,7 +933,6 @@ impl Render for Editor {
                                 ctx_mouse.update(cx, |e, cx| e.close_ctx_menu(in_view, window, cx));
                             }
                         });
-                        let mods = mover.clone();
                         let mover = mover.clone();
                         let hit = editor_hit.clone();
                         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
@@ -946,9 +945,6 @@ impl Render for Editor {
                             } else if phase == DispatchPhase::Bubble {
                                 crate::links::dispatch_editor_pointer_move(&mover, ev, hit.is_hovered(window), window, cx);
                             }
-                        });
-                        window.on_modifiers_changed(move |ev, _, cx| {
-                            mods.update(cx, |e, cx| e.on_link_modifiers_changed(ev, cx));
                         });
                         let zoomer = zoomer.clone();
                         window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
