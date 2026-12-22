@@ -1972,12 +1972,21 @@ fn image_bar_element(
     let ed_tab = ed.clone();
     let ed_stab = ed.clone();
     let ed_press = ed.clone();
+    let ed_focus = ed.clone();
     let bar = div()
         .id("image-layout-bar")
         .capture_any_mouse_down(move |ev, _, cx| {
             if ev.button == MouseButton::Left && !ed_press.update(cx, |e, cx| e.use_image_bar(&at, cx)) {
                 cx.stop_propagation();
             }
+        })
+        // A press beside the fields and buttons leaves Source too: the bar belongs to the page.
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            ed_focus.update(cx, |e, cx| {
+                if e.modes.source_focus.as_ref().is_some_and(|focus| focus.is_focused(window)) {
+                    window.focus(&e.focus, cx);
+                }
+            });
         })
         .key_context("ImageBox")
         .on_action(move |_: &ImageBoxTab, window, cx| {

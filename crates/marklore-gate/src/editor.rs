@@ -739,6 +739,10 @@ impl Editor {
         self.close_backlinks_card(cx);
         self.close_repair_dialog(window, cx);
         self.dismiss_link_preview(false, cx);
+        if let Some(pk) = self.note_peek().cloned() {
+            let page = cx.entity_id();
+            pk.update(cx, |p, cx| p.close_contents(Some(page), cx));
+        }
         self.close_color_picker(false, window, cx);
         self.commit_prop_edit(false, window, cx);
         if self.close_frontmatter_source_quiet() {

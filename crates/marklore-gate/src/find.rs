@@ -896,7 +896,9 @@ impl FindInput {
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         self.drag.stop();
         #[cfg(windows)]
-        { self.native_preedit = None; }
+        if let Some(ime) = self.native_preedit.take().filter(|_| self.marked.is_some()) {
+            cx.spawn(async move |_, _| ime.cancel()).detach();
+        }
         let ev = ime_cancel(&mut self.text, &mut self.sel, &mut self.reversed, &mut self.marked);
         self.emit_editor(ev, window, cx);
         cx.notify();
