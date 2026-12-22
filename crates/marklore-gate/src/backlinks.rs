@@ -23,7 +23,7 @@ use marklore_core::backlinks::{
     AnchorInfo, AnchorKind, BacklinkEntry, CandidateReason, LinkPickerNote, LinkStatus, MAX_BYTES,
     RepairAction, RepairOptions, SessionRenames, append_repair_candidates, block_anchor_ids,
     find_same_name_non_markdown, is_admitted_note_path, is_index_name, is_markdown_path,
-    is_within, link_picker_rel, note_stem, path_key, repair_apply_text, repair_create_note, repair_options,
+    is_within, link_picker_rel, note_stem, repair_apply_text, repair_create_note, repair_options,
     repair_options_with_renames_opts, scan_library_bfs_excluding, tidy_snippet,
 };
 use marklore_core::edit::{Flat, TextPath};
@@ -437,6 +437,7 @@ impl IndexCore {
 
     #[cfg(test)]
     fn has_indexed_descendant(&self, dir: &Path) -> bool {
+        use marklore_core::backlinks::path_key;
         let base = path_key(dir);
         let prefix = if base.ends_with('/') { base } else { format!("{base}/") };
         store_read(&self.store)
@@ -1435,6 +1436,8 @@ impl Editor {
             .iter()
             .map(|t| (t.block_ix, t.own_count))
             .collect();
+        // An entry can change even when the badge counts stay the same.
+        self.stop_backlinks_wait();
         let anchors = AnchorLookup::new(&self.doc);
         self.backlinks.targets = resolve_backlink_targets(&anchors, &incoming);
         let next_counts: Vec<(usize, usize)> = self
@@ -1446,8 +1449,6 @@ impl Editor {
         if prev_counts != next_counts {
             self.outline_dirty = true;
         }
-        // An entry can change even when the badge counts stay the same.
-        self.stop_backlinks_wait();
         let close_card = self
             .backlinks
             .card
