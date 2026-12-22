@@ -765,6 +765,14 @@ impl<'c, 't> BlockCx<'c, 't> {
     }
 }
 
+/// Whether a blank line stands strictly between `from`'s line and `to`'s line in `text`.
+fn has_blank_line_between(text: &str, from: usize, to: usize) -> bool {
+    let Some(slice) = text.get(from..to) else { return false };
+    let Some((_, rest)) = slice.split_once('\n') else { return false };
+    let Some((middle, _)) = rest.rsplit_once('\n') else { return false };
+    middle.split('\n').any(|line| line.trim_matches([' ', '\t', '\r']).is_empty())
+}
+
 /// Reads the block(s) starting at event `i`, pushing into `out` and returning the next index.
 fn read_block_into(
     text: &str,
@@ -809,10 +817,18 @@ fn read_block_into(
         Event::Start(Tag::List(start)) => {
             let mut items = Vec::new();
             let mut tight = true;
+            let mut prev_empty: Option<usize> = None;
             let mut j = i + 1;
             while j < next - 1 {
                 if matches!(events[j].0, Event::Start(Tag::Item)) {
                     let end = skip(events, j);
+                    let item_start = events[j].1.start.min(text.len());
+                    if let Some(prev) = prev_empty
+                        && has_blank_line_between(text, prev, item_start)
+                    {
+                        tight = false;
+                    }
+                    prev_empty = (j + 1 == end - 1).then_some(item_start);
                     let task_start = match events.get(j + 1) {
                         Some((Event::TaskListMarker(_), r)) => Some(r.start),
                         Some((Event::Start(Tag::Paragraph), _)) => match events.get(j + 2) {
@@ -2175,6 +2191,37 @@ mod tests {
                 assert!(doc.editable(), "not editable: {text:?}");
                 assert_eq!(doc.save(), text);
             }
+        }
+    }
+
+    #[test]
+    fn loose_empty_lists_read_as_loose_and_tight_empty_lists_stay_tight() {
+        for eol in ["\n", "\r\n"] {
+            for src in ["-\n\n-\n", "- \n\n- \n", "1.\n\n2.\n", "-\n  \n-\n-\n"] {
+                let text = src.replace('\n', eol);
+                let blocks = parse_blocks(&text);
+                let [Block::List { tight, .. }] = blocks.as_slice() else { panic!("{text:?} -> {blocks:?}") };
+                assert!(!*tight, "expected loose for {text:?}");
+            }
+            let quoted = "> -\n>\n> -\n".replace('\n', eol);
+            let blocks = parse_blocks(&quoted);
+            let [Block::Quote(children)] = blocks.as_slice() else { panic!("{quoted:?} -> {blocks:?}") };
+            let [Block::List { tight, .. }] = children.as_slice() else { panic!("{quoted:?} -> {blocks:?}") };
+            assert!(!*tight, "expected loose for {quoted:?}");
+
+            for src in ["-\n-\n", "- \n- \n", "-\n\n", "- [r]:\n  /url\n-\n"] {
+                let text = src.replace('\n', eol);
+                let blocks = parse_blocks(&text);
+                let [Block::List { tight, .. }] = blocks.as_slice() else { panic!("{text:?} -> {blocks:?}") };
+                assert!(*tight, "expected tight for {text:?}");
+            }
+
+            let src = "- \n\n- \n".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            let path = crate::edit::TextPath { block: 0, steps: vec![crate::edit::Step::List(1, 0)], cell: None };
+            doc.insert_text(&crate::edit::Caret { path: path.clone(), at: 0 }, "ab");
+            doc.enter(&crate::edit::Caret { path, at: 1 });
+            assert_eq!(doc.save(), "- \n\n- a\n\n- b\n".replace('\n', eol));
         }
     }
 }

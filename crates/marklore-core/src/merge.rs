@@ -149,7 +149,35 @@ pub fn splices(source: &str, before: &str, after: &str) -> Vec<String> {
     }
     let at = |a: usize, b: usize| format!("{}{}{}", text(&src[..a]), put, text(&src[b..]));
     if from <= to {
-        return vec![at(from, to)];
+        let mut out = vec![at(from, to)];
+        // When `before` has a separator line right before `p`'s line that `source`
+        // lacked (e.g. a nested quote right after a tight list in a quote), an edit
+        // on that line may need that separator restored so it does not join the list.
+        if let Some(w) = runs.windows(2).find(|w| {
+            w[0].1 < w[1].0
+                && w[1].2 == w[0].2 + (w[0].1 - w[0].0)
+                && w[1].0 <= p
+                && p <= w[1].1
+                && bef[w[0].1..w[1].0].contains(&'\n')
+                && !bef[(w[1].0 + usize::from(bef.get(w[1].0) == Some(&'\n'))).min(p)..p].contains(&'\n')
+        }) {
+            let mut gap_at = w[1].2;
+            if gap_at > 0 && src[gap_at - 1] == '\r' && src.get(gap_at) == Some(&'\n') {
+                gap_at -= 1;
+            }
+            if gap_at <= from {
+                let gap = crate::match_crlf(source, &text(&bef[w[0].1..w[1].0]));
+                out.push(format!(
+                    "{}{}{}{}{}",
+                    text(&src[..gap_at]),
+                    gap,
+                    text(&src[gap_at..from]),
+                    put,
+                    text(&src[to..]),
+                ));
+            }
+        }
+        return out;
     }
     if bef.len() - s == p { vec![at(from, from), at(to, to)] } else { vec![] }
 }
@@ -871,35 +899,102 @@ fn checked_table_rewrite(source: &str, node: &Block, written: String, inserting_
 /// `node` with the lists loose again that are tight now and were loose in `origin`, `None` when
 /// there are none. An edit that takes a list's only blank line leaves the list tight, and the tight
 /// writing differs from the loose one at every item; written like this the two differ at the edit
-/// alone. Blocks and items are paired by place, so not where their number changed.
+/// alone. Blocks and items are paired by matching equal siblings so moving, adding or removing
+/// items never pairs unrelated sublists by index.
 pub(crate) fn spaced_as(origin: &[Block], node: &[Block]) -> Option<Vec<Block>> {
-    fn copy(origin: &[Block], node: &mut [Block]) -> bool {
-        if origin.len() != node.len() {
-            return false;
-        }
-        let mut changed = false;
-        for pair in origin.iter().zip(node) {
-            changed |= match pair {
-                (
-                    Block::List { start: s0, marker: m0, tight: was, items: old },
-                    Block::List { start: s1, marker: m1, tight, items },
-                ) if s0.is_some() == s1.is_some() && *m0 == *m1 && old.len() == items.len() => {
-                    let mut differs = *tight && !*was;
-                    *tight &= *was;
-                    for (old, item) in old.iter().zip(items) {
-                        differs |= copy(&old.blocks, &mut item.blocks);
-                    }
-                    differs
+    fn same_list(old: &[crate::model::ListItem], new: &[crate::model::ListItem]) -> bool {
+        old.len() == new.len()
+            && (old.iter().any(|o| new.contains(o))
+                || (old.len() == 1
+                    && old[0].blocks.iter().any(|b| new[0].blocks.contains(b))))
+    }
+    fn copy_block(old: &Block, new: &mut Block) -> bool {
+        match (old, new) {
+            (
+                Block::List { start: s0, marker: m0, tight: was, items: old },
+                Block::List { start: s1, marker: m1, tight, items },
+            ) if s0.is_some() == s1.is_some() && *m0 == *m1 => {
+                let mut differs = false;
+                if *tight && !*was && same_list(old, items) {
+                    *tight = false;
+                    differs = true;
                 }
-                (Block::Quote(old), Block::Quote(children))
-                | (Block::Details { children: old, .. }, Block::Details { children, .. }) => copy(old, children),
-                _ => false,
-            };
+                differs |= copy_items(old, items);
+                differs
+            }
+            (Block::Quote(old), Block::Quote(children))
+            | (Block::Details { children: old, .. }, Block::Details { children, .. }) => {
+                copy_blocks(old, children)
+            }
+            _ => false,
+        }
+    }
+    fn copy_items(old: &[crate::model::ListItem], new: &mut [crate::model::ListItem]) -> bool {
+        let Some(matches) = sibling_matches(old, new) else {
+            return false;
+        };
+        let mut changed = false;
+        let (mut i, mut j) = (0, 0);
+        for (start, end, next) in matches {
+            if start - i == 1 && next - j == 1 {
+                changed |= copy_blocks(&old[i].blocks, &mut new[j].blocks);
+            }
+            i = end;
+            j = next + end - start;
+        }
+        changed
+    }
+    fn copy_blocks(origin: &[Block], node: &mut [Block]) -> bool {
+        let Some(matches) = sibling_matches(origin, node) else {
+            return false;
+        };
+        let mut changed = false;
+        let (mut i, mut j) = (0, 0);
+        for (start, end, next) in matches {
+            if start - i == 1 && next - j == 1 {
+                changed |= copy_block(&origin[i], &mut node[j]);
+            }
+            i = end;
+            j = next + end - start;
         }
         changed
     }
     let mut spaced = node.to_vec();
-    copy(origin, &mut spaced).then_some(spaced)
+    copy_blocks(origin, &mut spaced).then_some(spaced)
+}
+
+/// Every list `spaced_as` loosened (`node` tight, `spaced` loose) must read back tight in `parsed`.
+pub(crate) fn keeps_tight(node: &[Block], spaced: &[Block], parsed: &[Block]) -> bool {
+    node.len() == spaced.len()
+        && node.len() == parsed.len()
+        && node.iter().zip(spaced).zip(parsed).all(|((n, s), p)| match (n, s, p) {
+            (
+                Block::List { tight: nt, items: ni, .. },
+                Block::List { tight: st, items: si, .. },
+                Block::List { tight: pt, items: pi, .. },
+            ) => {
+                (!(*nt && !*st) || *pt)
+                    && ni.len() == si.len()
+                    && ni.len() == pi.len()
+                    && ni.iter().zip(si).zip(pi).all(|((a, b), c)| {
+                        keeps_tight(&a.blocks, &b.blocks, &c.blocks)
+                    })
+            }
+            (Block::Quote(a), Block::Quote(b), Block::Quote(c))
+            | (
+                Block::Details { children: a, .. },
+                Block::Details { children: b, .. },
+                Block::Details { children: c, .. },
+            ) => keeps_tight(a, b, c),
+            (Block::Columns(a), Block::Columns(b), Block::Columns(c)) => {
+                a.len() == b.len()
+                    && a.len() == c.len()
+                    && a.iter().zip(b).zip(c).all(|((a, b), c)| {
+                        keeps_tight(&a.blocks, &b.blocks, &c.blocks)
+                    })
+            }
+            _ => true,
+        })
 }
 
 /// The edited block's text: its own source with only the edit carried over
@@ -937,7 +1032,10 @@ fn merge_regular(source: &str, origin: &Block, node: &Block, inserting_table: bo
     }
     if let Some(spaced) = spaced_as(std::slice::from_ref(origin), std::slice::from_ref(node)) {
         for merged in splices(source, &write_with(origin, false), &write_with(&spaced[0], false)) {
-            if reads_as(&merged, node) {
+            let parsed = crate::read::parse_blocks(&merged);
+            if crate::write::same_blocks(std::slice::from_ref(node), &parsed)
+                && keeps_tight(std::slice::from_ref(node), &spaced, &parsed)
+            {
                 return Some(merged);
             }
         }
@@ -1170,6 +1268,55 @@ mod tests {
                 let src = src.trim_end();
                 assert_eq!(merge(src, &block(src), &block(&want)), want.trim_end(), "from {src:?}");
             }
+        }
+    }
+
+    #[test]
+    fn moving_adding_or_removing_items_never_pairs_unrelated_sublists_in_spaced_as() {
+        let block = |text: &str| crate::read::parse_blocks(text).remove(0);
+        for eol in ["\n", "\r\n"] {
+            // Reordering an item with a loose sublist past an edited tight sublist keeps the tight one tight.
+            let src = "- first\n  - a\n\n  - b\n- second\n  - c\n  - d".replace('\n', eol);
+            let want = "- second\n  - c!\n  - d\n- first\n  - a\n\n  - b".replace('\n', eol);
+            let (orig, next) = (block(&src), block(&want));
+            assert!(spaced_as(std::slice::from_ref(&orig), std::slice::from_ref(&next)).is_none(), "{src:?}");
+            let saved = merge(&src, &orig, &next);
+            let Block::List { items, .. } = block(&saved) else { panic!("{saved:?}") };
+            let Some(Block::List { tight: first_tight, .. }) = items[0].blocks.get(1) else { panic!("{saved:?}") };
+            let Some(Block::List { tight: second_tight, .. }) = items[1].blocks.get(1) else { panic!("{saved:?}") };
+            assert!(*first_tight && !*second_tight, "{saved:?}");
+
+            // Removing one item before and adding one after (same total length) keeps the tight sublist tight.
+            let src = "- first\n  - a\n\n  - b\n- second\n  - c\n  - d".replace('\n', eol);
+            let want = "- second\n  - c!\n  - d\n- third".replace('\n', eol);
+            let (orig, next) = (block(&src), block(&want));
+            assert!(spaced_as(std::slice::from_ref(&orig), std::slice::from_ref(&next)).is_none(), "{src:?}");
+            let saved = merge(&src, &orig, &next);
+            let Block::List { items, .. } = block(&saved) else { panic!("{saved:?}") };
+            let Some(Block::List { tight, .. }) = items[0].blocks.get(1) else { panic!("{saved:?}") };
+            assert!(*tight, "{saved:?}");
+
+            // Swapping two lists in a quote and editing the tight one keeps it tight.
+            let qsrc = "> - a\n>\n> - b\n>\n> sep\n>\n> - c\n> - d".replace('\n', eol);
+            let qwant = "> - c!\n> - d\n>\n> sep\n>\n> - a\n>\n> - b".replace('\n', eol);
+            let (qorig, qnext) = (block(&qsrc), block(&qwant));
+            assert!(spaced_as(std::slice::from_ref(&qorig), std::slice::from_ref(&qnext)).is_none(), "{qsrc:?}");
+            let qsaved = merge(&qsrc, &qorig, &qnext);
+            let Block::Quote(qchildren) = block(&qsaved) else { panic!("{qsaved:?}") };
+            let Block::List { tight: qfirst_tight, .. } = &qchildren[0] else { panic!("{qsaved:?}") };
+            let Block::List { tight: qlast_tight, .. } = &qchildren[2] else { panic!("{qsaved:?}") };
+            assert!(*qfirst_tight && !*qlast_tight, "{qsaved:?}");
+
+            // Adding an item before an untouched item still lets spaced_as loosen a surviving later item's sublist.
+            let src = "- keep\n- target\n  - ![A](a.png)\n\n  - sub\n  - _b_".replace('\n', eol);
+            let want = "- added\n- keep\n- target\n  - \n  - sub\n  - _b_".replace('\n', eol);
+            let (orig, next) = (block(&src), block(&want));
+            let Some(spaced) = spaced_as(std::slice::from_ref(&orig), std::slice::from_ref(&next)) else {
+                panic!("expected spaced_as to loosen surviving sublist in {want:?}");
+            };
+            let Block::List { items, .. } = &spaced[0] else { panic!("{spaced:?}") };
+            let Some(Block::List { tight, .. }) = items[2].blocks.get(1) else { panic!("{spaced:?}") };
+            assert!(!*tight, "{spaced:?}");
         }
     }
 

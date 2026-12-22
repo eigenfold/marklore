@@ -759,7 +759,9 @@ pub(super) fn render_html_block(
         let base = if is_row { "image-row" } else { "image-line" };
         return crate::export::render_image_group_html(&imgs, is_row, Some(base), None, ctx);
     }
-    if let Some(cols) = crate::columns::parse(trimmed) {
+    if ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH
+        && let Some(cols) = crate::columns::parse(trimmed)
+    {
         return render_columns(&cols, ctx);
     }
 
@@ -824,12 +826,14 @@ pub(super) fn render_html_block(
             continue;
         }
         i += 1;
-        if !tag.self_close && is_fold_or_wrapper(&name) {
+        if is_page_or_wrapper(&name) {
             if tag.closing {
                 if !state.close(&name, &mut out) {
                     continue;
                 }
-            } else {
+            } else if name == "li" && !state.has_open_list() {
+                continue;
+            } else if !tag.self_close {
                 state.open(name, at);
             }
         }
@@ -846,6 +850,14 @@ pub(super) fn render_html_block(
 
 fn is_fold_or_wrapper(name: &str) -> bool {
     name == "details" || crate::rawview::is_html_wrapper_container(name)
+}
+
+fn is_page_or_wrapper(name: &str) -> bool {
+    is_fold_or_wrapper(name)
+        || matches!(
+            name,
+            "summary" | "blockquote" | "ul" | "ol" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        )
 }
 
 struct Summary<'a> {
@@ -1341,7 +1353,7 @@ fn covers(ranges: &[Range<usize>], inner: &Range<usize>) -> bool {
 /// markers included; only a recognized label is parsed as math there. The
 /// blocks are those of the masked text: math that reaches across raw HTML
 /// stays math, as in the reader.
-pub(super) fn restore_raw_html_math(
+pub fn restore_raw_html_math(
     src: &str,
     masked: crate::mathdelim::MaskedMath,
 ) -> (String, HashMap<usize, crate::mathdelim::MathToken>) {
@@ -1419,12 +1431,12 @@ impl HtmlBlockState {
         for token in HtmlTokens::whole_block(raw).collect() {
             let Some(tag) = token.tag else { continue };
             let name = tag.name.to_ascii_lowercase();
-            if tag.self_close || !is_fold_or_wrapper(&name) {
+            if tag.self_close || !is_page_or_wrapper(&name) {
                 continue;
             }
             if tag.closing {
                 self.close(&name, &mut closed);
-            } else {
+            } else if name != "li" || self.has_open_list() {
                 self.open(name, (block, token.start));
             }
             if markdown_label {
@@ -1475,6 +1487,10 @@ impl HtmlBlockState {
         !self.open.is_empty()
     }
 
+    fn has_open_list(&self) -> bool {
+        ["ul", "ol"].iter().any(|list| self.counts.get(*list).copied().unwrap_or_default() > 0)
+    }
+
     /// Follows a tag in inline text, which has a state of its own: whether it
     /// is written. A closing tag that nothing in the text opened would end a
     /// container of the page around it, so it is left out and noted in
@@ -1485,11 +1501,7 @@ impl HtmlBlockState {
         let Some((closing, name, _, self_close)) = tag_name_and_rest(raw.trim()) else {
             return true;
         };
-        let page_uses = matches!(
-            name.as_str(),
-            "summary" | "blockquote" | "ul" | "ol" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-        );
-        if !page_uses && !is_fold_or_wrapper(&name) {
+        if !is_page_or_wrapper(&name) {
             return true;
         }
         if closing {
@@ -1499,7 +1511,7 @@ impl HtmlBlockState {
             }
             return kept;
         }
-        if name == "li" && ["ul", "ol"].iter().all(|list| self.counts.get(*list).copied().unwrap_or_default() == 0) {
+        if name == "li" && !self.has_open_list() {
             return false;
         }
         if !self_close {
@@ -2057,6 +2069,18 @@ mod tests {
         let limit = (0..16).fold(markdown_fold("x < y"), |body, _| column(&body));
         assert_folds(&limit, 1, 0);
         assert!(!article_of(&column(&limit)).contains("data-export-fold"));
+
+        // Nested columns stop recursing at columns::MAX_COL_DEPTH (matching the reader).
+        let wcol = |body: &str| {
+            format!("<div class=\"columns\">\n<div class=\"column\" data-width=\"50%\">\n\n{body}\n</div>\n</div>\n")
+        };
+        let over = (0..crate::columns::MAX_COL_DEPTH + 1).fold("Leaf\n".to_string(), |body, _| wcol(&body));
+        let art = article_of(&over);
+        assert_eq!(art.matches("style=\"--share: 50\"").count(), crate::columns::MAX_COL_DEPTH, "{art}");
+
+        let deep = (0..200).fold("Leaf\n".to_string(), |body, _| wcol(&body));
+        let deep_art = article_of(&deep);
+        assert_eq!(deep_art.matches("style=\"--share: 50\"").count(), crate::columns::MAX_COL_DEPTH);
     }
 
     #[test]

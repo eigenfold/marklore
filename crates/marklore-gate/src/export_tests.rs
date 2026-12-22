@@ -611,4 +611,15 @@ mod suite {
             live_src.replacen("<details>", "<details open>", 1)
         );
     }
+
+    #[test]
+    fn html_scopes_restore_math_inside_raw_html_blocks() {
+        let in_comment = "<p>Before</p>\n<!--\n\\[\na\n\n\\]\n<details>\n<summary>Label</summary>\n<p>Body</p>\n</details>\n<!-- End -->";
+        let spans = markdown_html_spans(in_comment);
+        assert_eq!(details_start_tags(in_comment, 0..in_comment.len(), &spans).len(), 1);
+
+        let in_script = "<script>\n\\( </script> \\)\n\n<details>\n<summary>Real</summary>\n\nBody $a <details> b$\n\n</details>\n";
+        let sspans = markdown_html_spans(in_script);
+        assert_eq!(details_start_tags(in_script, 0..in_script.len(), &sspans).len(), 1);
+    }
 }

@@ -41,10 +41,10 @@ use export_html::{
     ColumnEvents, HtmlBlockState, append_fold_css, closed_inline_folds, container_folds,
     ends_with_joinable_details_opener, has_fold_or_raw_text_html, is_pdf_kept_href,
     is_raw_anchor_open_or_close, is_safe_href, is_summary_label, linkify_bare_urls,
-    markdown_summary_folds, parse_export_img_tag, render_html_block, restore_raw_html_math,
-    sanitize_html_tag, starts_with_summary_opener,
+    markdown_summary_folds, parse_export_img_tag, render_html_block, sanitize_html_tag,
+    starts_with_summary_opener,
 };
-pub use export_html::{HtmlPart, scan_html_parts};
+pub use export_html::{HtmlPart, restore_raw_html_math, scan_html_parts};
 pub(crate) use export_html::{
     FmTitleMode, is_anchor_only_inline, render_properties_card,
     render_properties_card_with_title_mode, split_tags_and_text, strip_pdf_local_links,
@@ -1344,6 +1344,9 @@ fn try_columns_block(
     i: usize,
     ctx: &mut ExportContext<'_>,
 ) -> Result<Option<(String, usize)>, ExportError> {
+    if ctx.footnotes.column_depth >= crate::columns::MAX_COL_DEPTH {
+        return Ok(None);
+    }
     let Some((cols, next_i)) =
         try_columns_parse(buf.parse_src, events, events.len(), i, buf.marker, buf.columns)
     else {
@@ -1364,7 +1367,7 @@ fn markdown_labels(
         _ if footnotes.inline_depth != 0 => Vec::new(),
         0 => markdown_summary_folds(&prep.orig_src, events, prep.marker, &columns.containers),
         // The reader stops building columns at columns::MAX_COL_DEPTH.
-        1..=16 => container_folds(&prep.orig_src, events, prep.marker, false).unwrap_or_default(),
+        1..=crate::columns::MAX_COL_DEPTH => container_folds(&prep.orig_src, events, prep.marker, false).unwrap_or_default(),
         _ => Vec::new(),
     };
     Arc::new(folds.into_iter().map(|i| events[i].1.start).collect())
@@ -1404,8 +1407,9 @@ fn collect_footnote_defs(
                 i += 1;
             }
             Event::Start(Tag::HtmlBlock) => {
-                if let Some((cols, next_i)) =
-                    try_columns_parse(&prep.parse_src, events, events.len(), i, prep.marker, columns)
+                if ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH
+                    && let Some((cols, next_i)) =
+                        try_columns_parse(&prep.parse_src, events, events.len(), i, prep.marker, columns)
                 {
                     for col in cols {
                         let cprep = prepare_export_source(&col.body);
@@ -1575,7 +1579,12 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
     let mut top_out = String::new();
     let mut stack: Vec<SectionFrame> = Vec::new();
     let mut pending_anchors: Vec<String> = Vec::new();
-    let mut html_state = html_block_state(&buf, &events, true, &ctx.footnotes.ref_defs);
+    let mut html_state = html_block_state(
+        &buf,
+        &events,
+        ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH,
+        &ctx.footnotes.ref_defs,
+    );
     // Section folds are named by position among the editor's section headings.
     let section_spans = std::mem::take(&mut ctx.section_spans);
 
@@ -1761,8 +1770,8 @@ fn is_anchor_only_html(html: &str) -> bool {
 }
 
 /// The state to render the HTML blocks of a sequence with, which knows the
-/// folds no `</details>` closes. List items render their own HTML blocks,
-/// without the split columns rule (`split_columns`).
+/// folds no `</details>` closes. `split_columns` tracks whether column
+/// nesting is still below `columns::MAX_COL_DEPTH`.
 fn html_block_state(
     buf: &ParseBuf<'_>,
     events: &[(Event<'_>, std::ops::Range<usize>)],
@@ -1804,7 +1813,12 @@ fn render_block_sequence(
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
     let mut out = String::new();
-    let mut html_state = html_block_state(buf, events, true, &ctx.footnotes.ref_defs);
+    let mut html_state = html_block_state(
+        buf,
+        events,
+        ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH,
+        &ctx.footnotes.ref_defs,
+    );
     let mut i = 0;
     while i < events.len() {
         if let Some((cols_html, next_i)) = try_columns_block(buf, events, i, ctx)? {
@@ -2200,31 +2214,40 @@ fn render_list(
                 // pulldown-cmark emits Start(Paragraph) inside loose list items
                 is_tight = false;
             }
-            let mut item_inner = if is_tight && !inner[k..].iter().any(|(e, _)| is_block_start(e)) {
-                render_split_inlines(buf, &inner[k..], false, ctx)?
+            let body = &inner[k..];
+            let mut item_inner = if is_tight && !body.iter().any(|(e, _)| is_block_start(e)) {
+                render_split_inlines(buf, body, false, ctx)?
             } else {
                 let mut item_buf = String::new();
-                let mut html_state = html_block_state(buf, &inner[k..], false, &ctx.footnotes.ref_defs);
-                let mut m = k;
+                let mut html_state = html_block_state(
+                    buf,
+                    body,
+                    ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH,
+                    &ctx.footnotes.ref_defs,
+                );
+                let mut m = 0;
                 let mut loose_run = Vec::new();
-                while m < inner.len() {
-                    if is_block_start(&inner[m].0) {
+                while m < body.len() {
+                    if is_block_start(&body[m].0) {
                         if !loose_run.is_empty() {
                             item_buf.push_str(&render_split_inlines(buf, &loose_run, !is_tight, ctx)?);
                             loose_run.clear();
                         }
-                        if matches!(inner[m].0, Event::Start(Tag::Paragraph)) && is_tight {
-                            let bend = skip_event(inner, m);
-                            item_buf.push_str(&render_split_inlines(buf, &inner[m + 1..bend - 1], false, ctx)?);
+                        if let Some((cols_html, next_m)) = try_columns_block(buf, body, m, ctx)? {
+                            item_buf.push_str(&cols_html);
+                            m = next_m;
+                        } else if matches!(body[m].0, Event::Start(Tag::Paragraph)) && is_tight {
+                            let bend = skip_event(body, m);
+                            item_buf.push_str(&render_split_inlines(buf, &body[m + 1..bend - 1], false, ctx)?);
                             m = bend;
                         } else {
-                            let (html, bend) = render_next_block(buf, inner, m, &mut html_state, ctx)?;
+                            let (html, bend) = render_next_block(buf, body, m, &mut html_state, ctx)?;
                             item_buf.push_str(&html);
                             m = bend;
                         }
                     } else {
-                        let bend = skip_event(inner, m);
-                        loose_run.extend(inner[m..bend].iter().cloned());
+                        let bend = skip_event(body, m);
+                        loose_run.extend(body[m..bend].iter().cloned());
                         m = bend;
                     }
                 }
@@ -3364,6 +3387,34 @@ mod tests {
     }
 
     #[test]
+    fn columns_in_list_items_with_text_before_them_render_whole() {
+        let cols = "<div class=\"columns\">\n<div class=\"column\" data-width=\"60%\">\n\n**L**\n\n</div>\n<div class=\"column\" data-width=\"40%\">\n\n**R**\n\n</div>\n</div>\n";
+        let indented: String = cols.lines().map(|l| if l.is_empty() { "\n".to_string() } else { format!("  {l}\n") }).collect();
+        for md in [
+            format!("- intro\n\n{indented}"),
+            format!("- intro\n{indented}"),
+            format!("- [ ] intro\n\n{indented}"),
+        ] {
+            let parsed = crate::read::parse_blocks(&md);
+            let [crate::model::Block::List { items, .. }] = parsed.as_slice() else { panic!("{md:?} -> {parsed:?}") };
+            assert!(
+                items[0].blocks.iter().any(|b| matches!(b, crate::model::Block::Columns(_))),
+                "reader did not parse Columns whole: {md:?} -> {parsed:?}"
+            );
+            let art = article_of(&md);
+            assert!(art.contains("<div class=\"columns\">"), "{md:?}\n{art}");
+            assert!(art.contains("<div class=\"column\" style=\"--share: 60\">"), "{md:?}\n{art}");
+            assert!(art.contains("<div class=\"column\" style=\"--share: 40\">"), "{md:?}\n{art}");
+            assert!(art.contains("<strong>L</strong>") && art.contains("<strong>R</strong>"), "{md:?}\n{art}");
+        }
+        // An unclosed wrapper in the first column does not leak into the second column inside a list item.
+        let iso = "- intro\n\n  <div class=\"columns\">\n  <div class=\"column\">\n\n  <div>\n\n  Left\n\n  </div>\n  <div class=\"column\">\n\n  <details>\n  <summary>Fold</summary>\n\n  Body\n\n  </details>\n\n  </div>\n  </div>\n";
+        let art = article_of(iso);
+        assert!(art.contains("<div class=\"column\">\n<div>\n<p>Left</p>\n</div>\n</div>\n<div class=\"column\">"), "{art}");
+        assert!(art.contains("<details data-export-fold=\"\">"), "{art}");
+    }
+
+    #[test]
     fn html_blocks_preserve_multiline_imgs_tables_angles_and_entities() {
         let dir = std::env::temp_dir().join(format!("marklore-f8-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -3776,6 +3827,26 @@ mod tests {
             let art = article_of(md);
             assert!(art.contains(kept), "{md}\n{art}");
             for name in ["div", "details", "blockquote", "ul", "li"] {
+                let opened = art.matches(&format!("<{name}>")).count() + art.matches(&format!("<{name} ")).count();
+                assert_eq!(opened, art.matches(&format!("</{name}>")).count(), "{name}\n{md}\n{art}");
+            }
+        }
+    }
+
+    #[test]
+    fn raw_html_blocks_cannot_close_outer_quotes_or_lists() {
+        for (md, expected) in [
+            ("> <div>\n> hi\n> </div>\n>\n> </blockquote>\n>\n> after\n", "<blockquote>\n<div>\nhi\n</div>\n<p>after</p>\n</blockquote>"),
+            ("- </li>\n\n  after\n- next\n", "<li><p>after</p>\n</li>\n<li><p>next</p>\n</li>\n</ul>"),
+            ("- </ul>\n\n  after\n- next\n", "<li><p>after</p>\n</li>\n<li><p>next</p>\n</li>\n</ul>"),
+            ("1. </ol>\n\n   after\n2. next\n", "<li><p>after</p>\n</li>\n<li><p>next</p>\n</li>\n</ol>"),
+            ("- <li>stray</li>\n\n  after\n- next\n", "<li>stray\n<p>after</p>\n</li>\n<li><p>next</p>\n</li>\n</ul>"),
+            ("> <blockquote><p>inner</p></blockquote></blockquote>\n>\n> after\n", "<blockquote>\n<blockquote><p>inner</p></blockquote>\n<p>after</p>\n</blockquote>"),
+            ("- <ul><li>ok</li></ul>\n\n  after\n- next\n", "<li><ul><li>ok</li></ul>\n<p>after</p>\n</li>\n<li><p>next</p>\n</li>\n</ul>"),
+        ] {
+            let art = article_of(md);
+            assert!(art.contains(expected), "{md}\n{art}");
+            for name in ["div", "details", "blockquote", "ul", "ol", "li"] {
                 let opened = art.matches(&format!("<{name}>")).count() + art.matches(&format!("<{name} ")).count();
                 assert_eq!(opened, art.matches(&format!("</{name}>")).count(), "{name}\n{md}\n{art}");
             }
@@ -4520,5 +4591,28 @@ mod tests {
         assert!(art.contains("<p>After</p>"), "{art}");
         assert!(!art.contains("<script"), "{art}");
         assert!(searched > 0 && searched <= 64 * md.len(), "{searched} bytes searched for comment ends in {} bytes", md.len());
+    }
+
+    #[test]
+    fn repeated_script_blocks_with_comment_openers_stay_linear() {
+        for tail in ["", "-->", "<!--\n"] {
+            let md = format!("{}{tail}\n\nAfter\n", "<script><!--</script>".repeat(5_000));
+            export_html::take_comment_bytes();
+            let art = article_of(&md);
+            let searched = export_html::take_comment_bytes();
+            assert!(art.contains("<p>After</p>"), "{tail:?}: {art}");
+            assert!(!art.contains("<script"), "{tail:?}: {art}");
+            assert!(searched <= 8 * md.len(), "{tail:?}: {searched} bytes searched in {} bytes", md.len());
+
+            export_html::take_comment_bytes();
+            let parts = scan_html_parts(&md, &["script"], |_| true);
+            let scan_searched = export_html::take_comment_bytes();
+            assert!(!parts.is_empty());
+            assert!(scan_searched <= 8 * md.len(), "{tail:?}: scan {scan_searched} bytes searched in {} bytes", md.len());
+        }
+        let nested = "<script><!--</script><script><!--<script></script>--><details></details></script>\n\nAfter\n";
+        let art = article_of(nested);
+        assert!(!art.contains("<details"), "{art}");
+        assert!(art.contains("<p>After</p>"), "{art}");
     }
 }
