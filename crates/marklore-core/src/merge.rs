@@ -83,6 +83,17 @@ fn map_offset(runs: &[(usize, usize, usize)], i: usize, start: bool) -> Option<u
     None
 }
 
+/// The end `to` of a change of `a[from..i]`, when the kept text after it starts with text `b`
+/// lacks (a blank line the writer adds). Text equal to its end may then stand before that gap
+/// in `a`: it is kept rather than replaced, so a line break stays one.
+fn before_gap<T: PartialEq>(runs: &[(usize, usize, usize)], a: &[T], from: usize, i: usize, to: usize) -> usize {
+    let Some(gap) = runs.windows(2).find(|w| w[0].1 == i && w[1].0 > i && w[1].2 == w[0].2 + i - w[0].0) else {
+        return to;
+    };
+    let (start, next) = (gap[0].0.max(from), gap[1].0);
+    to - (0..i - start).take_while(|k| a[i - 1 - k] == a[next - 1 - k]).count()
+}
+
 /// The source with the change from `before` to `after` carried over where
 /// they line up: the ways it can be done (none where they do not).
 pub fn splices(source: &str, before: &str, after: &str) -> Vec<String> {
@@ -118,6 +129,12 @@ pub fn splices(source: &str, before: &str, after: &str) -> Vec<String> {
     let (Some(mut from), Some(mut to)) = (map_offset(&runs, p, true), map_offset(&runs, bef.len() - s, false)) else {
         return edge;
     };
+    if bef.len() - s > p {
+        to = before_gap(&runs, &bef, p, bef.len() - s, to);
+        if from < to && src[to - 1] == '\r' && src.get(to) == Some(&'\n') {
+            to -= 1;
+        }
+    }
     // Never split an existing `\r\n` pair when aligning LF writings onto CRLF source.
     if from < to {
         if from > 0 && src[from - 1] == '\r' && src[from] == '\n' {
@@ -777,6 +794,14 @@ mod tests {
     fn text_added_at_a_crlf_line_end_stays_on_its_line() {
         let out = splices("- one\r\n- two", "- one\n- two", "- one!\n- two");
         assert_eq!(out, vec!["- one!\r\n- two".to_string()]);
+    }
+
+    #[test]
+    fn text_removed_above_a_blank_line_the_source_lacks_keeps_its_line_break() {
+        let (before, after) = ("> - text\n>\n>   > Quote", "> - \n>   > Quote");
+        assert_eq!(splices("> - text\n>   > Quote", before, after), vec![after.to_string()]);
+        let crlf = splices("> - text\r\n>   > Quote", before, after);
+        assert_eq!(crlf, vec!["> - \r\n>   > Quote".to_string()]);
     }
 
     #[test]
