@@ -115,6 +115,7 @@ Builds and checks run on GitHub Actions: `ci.yml` (tests, shot tests, the Window
 | Crate map (ARCHITECTURE.md#Map matches the Cargo manifests) | `scripts/arch-check.sh` (`scripts/arch-map.pl`) |
 | State owners (spread, fields, foreign writes) | `scripts/arch-check.sh` |
 | Side effects (disk writes in UI code) | `scripts/arch-check.sh`, `cargo xwin clippy --profile gate --target x86_64-pc-windows-msvc --features shot -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods` |
+| `unsafe` only in modules a crate root allows by name | `[workspace.lints]` in `Cargo.toml`, `crates/marklore-core/tests/arch_audit.rs` |
 | File budgets | `scripts/arch-check.sh` |
 | Architecture check rules (self-test) | `scripts/arch-check-selftest.sh` |
 | Round trip | `regress.sh`, `treeops-rich.sh` (merge verification) |

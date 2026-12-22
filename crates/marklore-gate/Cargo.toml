@@ -6,6 +6,9 @@ version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "marklore-gate"
 path = "src/main.rs"

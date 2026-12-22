@@ -406,7 +406,17 @@ fn strip_cfg_test_mods(cur_rel: &str, src: &str, toks: &[Tok], out: &mut Vec<Tok
     }
 }
 
-fn count_guarded_allows(src: &str, toks: &[Tok]) -> usize {
+/// Whether the attributes from `i` on belong to a `mod` declaration.
+fn is_mod_decl(src: &str, toks: &[Tok], mut i: usize) -> bool {
+    while i + 1 < toks.len() && toks[i].kind == b'#' && toks[i + 1].kind == b'[' {
+        i = match_delim(toks, i + 1, b'[', b']') + 1;
+    }
+    parse_mod_head(src, toks, i).is_some()
+}
+
+/// Counts the suppressions of guarded lints. A crate root may allow
+/// `unsafe_code` on a module it declares; nothing else may allow it.
+fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool) -> usize {
     let (mut total, mut i, n) = (0, 0, toks.len());
     while i + 1 < n {
         if toks[i].kind != b'#' { i += 1; continue; }
@@ -414,6 +424,7 @@ fn count_guarded_allows(src: &str, toks: &[Tok]) -> usize {
             else if i + 2 < n && toks[i + 1].kind == b'!' && toks[i + 2].kind == b'[' { i + 2 }
             else { i += 1; continue; };
         let br_end = match_delim(toks, br_open, b'[', b']');
+        let unsafe_ok = crate_root && br_open == i + 1 && is_mod_decl(src, toks, i);
         let mut k = br_open + 1;
         while k + 1 < br_end {
             fn strip_r(s: &str) -> &str { s.strip_prefix("r#").unwrap_or(s) }
@@ -424,7 +435,8 @@ fn count_guarded_allows(src: &str, toks: &[Tok]) -> usize {
                     if toks[m].kind == K_IDENT {
                         let id = strip_r(toks[m].slice(src));
                         let prev_colons = m >= 2 && adj2(toks, m - 2, b':', b':');
-                        if !prev_colons && matches!(id, "unsafe_code" | "deprecated" | "warnings") {
+                        if !prev_colons && id == "unsafe_code" && unsafe_ok {
+                        } else if !prev_colons && matches!(id, "unsafe_code" | "deprecated" | "warnings") {
                             total += 1;
                         } else if id == "clippy" && adj2(toks, m + 1, b':', b':') && m + 3 < p_end
                             && toks[m + 3].ident(src).map(strip_r).is_some_and(|l| l == "all" || l.starts_with("disallowed_"))
@@ -690,7 +702,7 @@ fn scan_file(rel: &str, src: &str, raw_buf: &mut Vec<Tok>, stripped_buf: &mut Ve
     strip_cfg_test_mods(rel, src, raw_buf, stripped_buf, all_files, &mut sc);
     if sc.file_cfg_test { return sc; }
     let toks = &stripped_buf[..];
-    sc.allow = count_guarded_allows(src, toks);
+    sc.allow = count_guarded_allows(src, toks, rel.ends_with("/src/lib.rs") || rel.ends_with("/src/main.rs"));
     let (fm_consts, win_consts, lock_consts) = collect_file_consts(src, toks);
     for (i, &t) in toks.iter().enumerate() {
         if matches!(t.kind, K_STR | K_STR_ESC) && let Some(s) = t.str_val(src) {
@@ -898,6 +910,17 @@ fn arch_audit_repository() {
 }
 
 #[test]
+fn every_crate_takes_the_workspace_lints() {
+    let root = workspace_root();
+    let manifest = |p: PathBuf| fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).replace("\r\n", "\n");
+    assert!(manifest(root.join("Cargo.toml")).contains("[workspace.lints.rust]\nunsafe_code = \"deny\"\n"));
+    for krate in fs::read_dir(root.join("crates")).unwrap().flatten().filter(|e| e.path().is_dir()) {
+        let path = krate.path().join("Cargo.toml");
+        assert!(manifest(path.clone()).contains("\n[lints]\nworkspace = true\n"), "{} does not take the workspace lints", path.display());
+    }
+}
+
+#[test]
 #[ignore]
 fn update_arch_audit_baseline() {
     if let Err(errs) = run_arch_audit(&workspace_root(), true) { panic!("arch_audit update failed:\n{}", errs.join("\n")); }
@@ -965,6 +988,30 @@ mod fixture_tests {
         ]);
         let errs = run_arch_audit(&bad.0, false).unwrap_err().join("\n");
         assert!(errs.contains("allow:crates/demo/src/lib.rs = 1") && errs.contains("allow:crates/demo/src/leaf.rs = 2"), "{errs}");
+    }
+
+    #[test]
+    fn fixture_unsafe_is_allowed_only_on_modules_a_crate_root_declares() {
+        let root = "#[cfg(windows)]\n#[allow(unsafe_code)]\npub mod owners;\n#[allow(unsafe_code)]\n#[cfg_attr(windows, allow(dead_code))]\npub(crate) mod leaf;\n";
+        let files = |lib: &str, leaf: &str| ScratchRepo::new("unsafe", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/lib.rs", lib),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+            ("crates/demo/src/leaf.rs", leaf),
+        ]);
+        let ok = files(root, "pub fn ok() {}\n");
+        assert_eq!(run_arch_audit(&ok.0, false), Ok(()));
+        let leaf = files(root, "#[allow(unsafe_code)]\nmod inner {}\n");
+        assert!(run_arch_audit(&leaf.0, false).unwrap_err().join("\n").contains("allow:crates/demo/src/leaf.rs = 1"));
+        for lib in [
+            "#![allow(unsafe_code)]\npub mod leaf;\npub mod owners;\n",
+            "#[allow(unsafe_code)]\npub fn f() {}\npub mod leaf;\npub mod owners;\n",
+            "#[allow(deprecated)]\npub mod leaf;\npub mod owners;\n",
+        ] {
+            let bad = files(lib, "pub fn ok() {}\n");
+            assert!(run_arch_audit(&bad.0, false).unwrap_err().join("\n").contains("allow:crates/demo/src/lib.rs = 1"), "{lib}");
+        }
     }
 
     #[test]
