@@ -1038,10 +1038,7 @@ mod tests {
         // `a` over a lone `-` is a heading.
         refused("- a\n  - ![A](a.png)\n", &nested);
         refused_in(1, "Text\n- ![A](a.png)\n", &first);
-        // What is left is the block further down, and would be saved with that one's text:
-        // without the link's address, or with the other spelling.
-        let twin = "- keep\n\n  [r]: /url\n\n- b\n- c\n\n  ![A](a.png)\n\n# H\n\n- keep\n- b\n\n- c\n\n[go][r]\n";
-        refused(twin, &[Step::List(2, 1)]);
+        // What is left is the block further down, and would be saved with that one's spelling.
         refused("> ![A](a.png)\n>\n> keep _b_\n\n> keep *b*\n", &[Step::Quote(0)]);
         // What is left is the quote further down, which has fewer blank lines after it.
         refused("> keep\n>\n> ![A](a.png)\n\n\n# H\n\n> keep\n\n# Z\n", &[Step::Quote(1)]);
@@ -1096,6 +1093,18 @@ mod tests {
         for opened in [Document::open_index as fn(&str) -> Document, Document::open] {
             let saved = removed(src, 1, Step::Quote(0), opened, Document::open_index);
             assert_eq!(saved.as_deref(), Some("- [Page](page.md)\n\n> Body\n"));
+        }
+    }
+
+    #[test]
+    fn a_list_left_equal_to_one_further_down_keeps_its_link_address() {
+        let list = "- keep\n\n  [r]: /url\n\n- b\n- c\n";
+        let rest = "\n# H\n\n- keep\n- b\n\n- c\n\n[go][r]\n";
+        for eol in ["\n", "\r\n"] {
+            let mut doc = Document::open(&format!("{list}\n  ![A](a.png)\n{rest}").replace('\n', eol));
+            let line = ImageLine { block: 0, steps: vec![Step::List(2, 1)], cell: None };
+            remove_image(&doc, ImagePlace { line, index: 0 }, Document::open).expect("removal").apply(&mut doc);
+            assert_eq!(doc.save(), format!("{list}{rest}").replace('\n', eol));
         }
     }
 

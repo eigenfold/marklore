@@ -758,6 +758,17 @@ fn keep_list_items(source: &str, written: &str, origin: &Block, node: &Block) ->
             .collect()
     }
 
+    /// An item without the blank lines under it, which belong to the gap. In a quote they hold `>`.
+    fn body(text: &str) -> &str {
+        let mut text = text.trim_end_matches(['\r', '\n']);
+        while let Some(at) = text.rfind('\n')
+            && text[at..].chars().all(|c| matches!(c, '\n' | ' ' | '\t' | '>'))
+        {
+            text = text[..at].trim_end_matches(['\r', '\n']);
+        }
+        text
+    }
+
     // A change confined to one source line cannot cross another item.
     let left = source.bytes().zip(written.bytes()).take_while(|(a, b)| a == b).count();
     let right = source.bytes().rev().zip(written.bytes().rev()).take_while(|(a, b)| a == b).count();
@@ -783,8 +794,8 @@ fn keep_list_items(source: &str, written: &str, origin: &Block, node: &Block) ->
             if range.start < cursor {
                 continue; // Already kept with its enclosing item.
             }
-            let was = source.get(before[i].clone())?.trim_end_matches(['\r', '\n']);
-            let now = written.get(range.clone())?.trim_end_matches(['\r', '\n']);
+            let was = body(source.get(before[i].clone())?);
+            let now = body(written.get(range.clone())?);
             if was != now {
                 result.push_str(&written[cursor..range.start]);
                 if i != j && matches!(old[i].0, '.' | ')') {
