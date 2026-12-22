@@ -7,12 +7,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, CursorStyle, DispatchPhase, Empty, Entity, FocusHandle, Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ScrollStrategy, UniformListScrollHandle, Window, canvas, div, px};
+use gpui::{AnyElement, Bounds, Context, CursorStyle, DispatchPhase, Empty, Entity, FocusHandle, Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, UniformListScrollHandle, Window, canvas, div, px};
 use marklore_core::i18n::{is_en, t, tf};
 use marklore_core::library::{self, Entry};
 use marklore_core::treeops::{self, DropPlace, IndexEdit};
 
 use crate::icons::{self, Icon};
+use crate::indexrow::{Disclosure, HierarchyList, HierarchyRow, HorizontalStep, RowRole, VerticalStep};
 use crate::settings::LibraryRoots;
 use crate::shell::Shell;
 use crate::shell_style::{focus, sidebar as css, space, tabular_nums, typography, ui_font};
@@ -52,6 +53,36 @@ struct Row {
     separator: bool,
     unlisted_count: usize,
     unlisted_open: bool,
+}
+
+impl Row {
+    fn new(entry: Entry, depth: usize) -> Self {
+        Self {
+            entry, depth, has_pages: false, sortable: false, input: false, index_name: None,
+            missing_count: 0, closed_count: None, separator: false, unlisted_count: 0, unlisted_open: false,
+        }
+    }
+
+    fn synthetic(path: PathBuf, name: String, label: String, directory: bool, depth: usize) -> Self {
+        Self::new(Entry { path, name, label, directory, depth: 0, excerpt: None, page_count: None }, depth)
+    }
+}
+
+fn project_rows(rows: &[Row], is_expanded: impl Fn(&Row) -> bool) -> Vec<HierarchyRow> {
+    rows.iter().map(|r| {
+        let path = r.entry.path.to_string_lossy();
+        let (id, role) = if r.input {
+            ("input".into(), RowRole::InlineInput)
+        } else if r.separator {
+            (format!("unlisted:{path}"), RowRole::Group)
+        } else {
+            (path.into_owned(), RowRole::Item)
+        };
+        let expandable = !r.input && (r.separator || r.entry.directory || r.has_pages);
+        let disclosure = Disclosure::from_state(expandable, !is_expanded(r));
+        let fold_key = expandable.then(|| id.clone());
+        HierarchyRow::node(id.clone(), id, r.depth, disclosure, fold_key, role)
+    }).collect()
 }
 
 fn find_folder_rows_in<'a>(
@@ -146,6 +177,14 @@ impl FolderRows {
         ))
     }
 
+    fn child_index(&self, folder: &Path) -> Option<&(String, usize)> {
+        self.child_indexes.get(folder).or_else(|| {
+            self.child_indexes.iter()
+                .find(|(p, _)| marklore_core::backlinks::same_path(p, folder))
+                .map(|(_, info)| info)
+        })
+    }
+
     fn sortable(&self, entry: &Entry) -> bool {
         !treeops::is_index_name(&entry.name)
             && self.listed.as_ref().is_none_or(|names| names.contains(&entry.name.to_lowercase()))
@@ -227,58 +266,38 @@ enum NavOutcome {
     None,
 }
 
-fn plan_nav_key(rows: &[Row], cur: Option<usize>, key: NavKey, is_expanded: impl Fn(&Row) -> bool) -> NavOutcome {
-    let nav = |r: &Row| !r.input;
-    match key {
-        NavKey::Up => match cur {
-            Some(ix) => rows[..ix].iter().rposition(nav).map_or(NavOutcome::None, NavOutcome::MoveTo),
-            None => rows.iter().rposition(nav).map_or(NavOutcome::None, NavOutcome::MoveTo),
-        },
-        NavKey::Down => match cur {
-            Some(ix) => rows[ix + 1..].iter().position(nav).map_or(NavOutcome::None, |d| NavOutcome::MoveTo(ix + 1 + d)),
-            None => rows.iter().position(nav).map_or(NavOutcome::None, NavOutcome::MoveTo),
-        },
-        NavKey::Right => {
-            let Some(ix) = cur else { return NavOutcome::None };
-            let row = &rows[ix];
-            if !(row.separator || row.entry.directory || row.has_pages) {
-                return NavOutcome::None;
-            }
-            if !is_expanded(row) {
-                return NavOutcome::Expand(ix);
-            }
-            let Some(next) = rows.get(ix + 1) else { return NavOutcome::None };
-            if !nav(next) {
-                return NavOutcome::None;
-            }
-            let is_child = if row.separator {
-                !next.separator && next.depth >= row.depth
-            } else {
-                next.depth > row.depth
-            };
-            if is_child { NavOutcome::MoveTo(ix + 1) } else { NavOutcome::None }
-        }
-        NavKey::Left => {
-            let Some(ix) = cur else { return NavOutcome::None };
-            let row = &rows[ix];
-            if (row.separator || row.entry.directory || row.has_pages) && is_expanded(row) {
-                return NavOutcome::Collapse(ix);
-            }
-            rows[..ix].iter().rposition(|r| nav(r) && r.depth < row.depth)
-                .map_or(NavOutcome::None, NavOutcome::MoveTo)
-        }
-        NavKey::Enter => {
-            let Some(ix) = cur else { return NavOutcome::None };
-            let row = &rows[ix];
-            if !nav(row) {
-                NavOutcome::None
-            } else if row.separator || row.entry.directory {
-                NavOutcome::Toggle(ix)
-            } else {
-                NavOutcome::OpenNote(ix)
-            }
-        }
+fn nav_step(list: &HierarchyList, rows: &[Row], cur: Option<usize>, key: NavKey) -> NavOutcome {
+    if matches!(key, NavKey::Up | NavKey::Down) {
+        return match list.step_vertical_with_prose(cur, if key == NavKey::Up { -1 } else { 1 }, false) {
+            VerticalStep::Row(i) => NavOutcome::MoveTo(i),
+            _ => NavOutcome::None,
+        };
     }
+    let Some(ix) = cur else { return NavOutcome::None };
+    let row = &rows[ix];
+    if key == NavKey::Enter {
+        return if row.input { NavOutcome::None }
+            else if row.separator || row.entry.directory { NavOutcome::Toggle(ix) }
+            else { NavOutcome::OpenNote(ix) };
+    }
+    // Right enters the adjacent row only. Unlisted items align with their
+    // separator, so Left from one still returns to the enclosing folder.
+    match list.step_horizontal_with(ix, key == NavKey::Right, false, || {
+        let next = list.row(ix + 1)?;
+        let child = if row.separator { next.role != RowRole::Group && next.depth >= row.depth }
+            else { next.parent == Some(ix) };
+        (child && next.role.is_navigable()).then_some(ix + 1)
+    }) {
+        HorizontalStep::Open(i) => NavOutcome::Expand(i),
+        HorizontalStep::Close(i) => NavOutcome::Collapse(i),
+        HorizontalStep::Focus(i) => NavOutcome::MoveTo(i),
+        _ => NavOutcome::None,
+    }
+}
+
+#[cfg(test)]
+fn plan_nav_key(rows: &[Row], cur: Option<usize>, key: NavKey, is_expanded: impl Fn(&Row) -> bool) -> NavOutcome {
+    nav_step(&HierarchyList::from_rows(project_rows(rows, is_expanded)), rows, cur, key)
 }
 
 fn closed_parent_note_count(folded: bool, entries: &[Entry], ix: usize) -> Option<usize> {
@@ -314,6 +333,7 @@ pub(super) struct Tree {
     unlisted_open: HashSet<PathBuf>,
     loading: HashSet<PathBuf>,
     rows: Vec<Row>,
+    hierarchy: HierarchyList,
     scroll: UniformListScrollHandle,
     drag: Option<TreeDrag>,
     rebuild_after_drag: bool,
@@ -425,12 +445,7 @@ impl Tree {
         }
         if let Some(parent) = folder.parent()
             && let Some(rows) = self.find_folder_rows(parent)
-            && let Some((name, missing)) = rows.child_indexes.get(folder).or_else(|| {
-                rows.child_indexes
-                    .iter()
-                    .find(|(p, _)| marklore_core::backlinks::same_path(p, folder))
-                    .map(|(_, info)| info)
-            })
+            && let Some((name, missing)) = rows.child_index(folder)
         {
             return Some((name.as_str(), *missing));
         }
@@ -495,6 +510,7 @@ impl Tree {
             badges: BadgeDeps::default(),
             loading: HashSet::new(),
             rows: Vec::new(),
+            hierarchy: HierarchyList::default(),
             scroll: Default::default(),
             drag: None,
             rebuild_after_drag: false,
@@ -741,10 +757,13 @@ impl Tree {
         let entries = &listing.entries;
         let unlisted_count = entries.iter().filter(|e| listing.is_unlisted(e)).count();
         let show_unlisted = unlisted_open.contains(folder);
-        let mut hidden_below = None;
         let mut separated = false;
-        for (ix, entry) in entries.iter().enumerate() {
-            if hidden_below.is_some_and(|depth| entry.depth > depth) { continue; }
+        let visible = HierarchyList::visible_rows(entries, |ix, entry| {
+            let closed = !entry.directory && folded.contains(&entry.path)
+                && !treeops::is_index_name(&entry.name) && (show_unlisted || !listing.is_unlisted(entry));
+            closed_parent_note_count(closed, entries, ix)
+        });
+        for (ix, entry, hidden) in visible {
             if !entry.directory && treeops::is_index_name(&entry.name) {
                 continue;
             }
@@ -752,71 +771,35 @@ impl Tree {
             if !separated && unlisted {
                 separated = true;
                 rows.push(Row {
-                    entry: Entry {
-                        name: String::new(),
-                        label: t("未列入目录").into(),
-                        path: folder.to_path_buf(),
-                        directory: false,
-                        depth: 0,
-                        excerpt: None,
-                        page_count: None,
-                    },
-                    depth: level,
-                    has_pages: false,
-                    sortable: false,
-                    input: false,
-                    index_name: None,
-                    missing_count: 0,
-                    closed_count: None,
                     separator: true,
                     unlisted_count,
                     unlisted_open: show_unlisted,
+                    ..Row::synthetic(folder.to_owned(), String::new(), t("未列入目录").into(), false, level)
                 });
             }
             if unlisted && !show_unlisted {
                 continue;
             }
-            let has_pages = !entry.directory && entries.get(ix + 1).is_some_and(|next| next.depth > entry.depth);
-            hidden_below = (has_pages && folded.contains(&entry.path)).then_some(entry.depth);
             let depth = level + entry.depth;
-            let (index_name, missing_count) = if entry.directory {
-                if let Some(sub) = find_folder_rows_in(children, &entry.path) {
-                    (sub.index_name.clone(), sub.index_missing)
-                } else if let Some((name, missing)) = listing.child_indexes.get(&entry.path).or_else(|| {
-                    listing
-                        .child_indexes
-                        .iter()
-                        .find(|(p, _)| marklore_core::backlinks::same_path(p, &entry.path))
-                        .map(|(_, info)| info)
-                }) {
-                    (Some(name.clone()), *missing)
-                } else {
-                    (None, 0)
+            let mut row = Row::new(entry.clone(), depth);
+            row.sortable = listing.sortable(entry);
+            if entry.directory {
+                let sub = find_folder_rows_in(children, &entry.path);
+                if let Some(sub) = sub {
+                    row.index_name = sub.index_name.clone();
+                    row.missing_count = sub.index_missing;
+                } else if let Some((name, missing)) = listing.child_index(&entry.path) {
+                    row.index_name = Some(name.clone());
+                    row.missing_count = *missing;
                 }
+                row.closed_count = closed_folder_count(
+                    expanded.contains(&entry.path), sub.map(|f| f.entries.as_slice()), entry.page_count,
+                );
             } else {
-                (None, 0)
-            };
-            let closed_count = if entry.directory {
-                let cached = find_folder_rows_in(children, &entry.path).map(|f| f.entries.as_slice());
-                closed_folder_count(expanded.contains(&entry.path), cached, entry.page_count)
-            } else if has_pages {
-                closed_parent_note_count(folded.contains(&entry.path), entries, ix)
-            } else {
-                None
-            };
-            rows.push(Row {
-                entry: entry.clone(),
-                depth,
-                has_pages,
-                sortable: listing.sortable(entry),
-                input: false,
-                index_name,
-                missing_count,
-                closed_count,
-                separator: false,
-                unlisted_count: 0,
-                unlisted_open: false,
-            });
+                row.has_pages = entries.get(ix + 1).is_some_and(|next| next.depth > entry.depth);
+                row.closed_count = hidden;
+            }
+            rows.push(row);
             if entry.directory && expanded.contains(&entry.path) {
                 Self::visit_folder(&entry.path, depth + 1, expanded, folded, unlisted_open, children, rows);
             }
@@ -848,25 +831,8 @@ impl Tree {
                     .folder_index_info(&path)
                     .map_or((None, 0), |(n, m)| (Some(n.to_string()), m));
                 self.rows.push(Row {
-                    entry: Entry {
-                        name,
-                        label,
-                        path: path.clone(),
-                        directory: true,
-                        depth: 0,
-                        excerpt: None,
-                        page_count: None,
-                    },
-                    depth: 0,
-                    has_pages: false,
-                    sortable: false,
-                    input: false,
-                    index_name,
-                    missing_count,
-                    closed_count,
-                    separator: false,
-                    unlisted_count: 0,
-                    unlisted_open: false,
+                    index_name, missing_count, closed_count,
+                    ..Row::synthetic(path.clone(), name, label, true, 0)
                 });
                 if !folded {
                     Self::visit_folder(&path, 1, &self.expanded, &self.folded_pages, &self.unlisted_open, &self.children, &mut self.rows);
@@ -889,30 +855,14 @@ impl Tree {
                 None
             };
             if let Some((at, depth)) = insert_at {
-                let entry = Entry {
-                    name: String::new(),
-                    label: String::new(),
-                    path: PathBuf::new(),
-                    directory: false,
-                    depth: 0,
-                    excerpt: None,
-                    page_count: None,
-                };
                 self.rows.insert(at, Row {
-                    entry,
-                    depth,
-                    has_pages: false,
-                    sortable: false,
                     input: true,
-                    index_name: None,
-                    missing_count: 0,
-                    closed_count: None,
-                    separator: false,
-                    unlisted_count: 0,
-                    unlisted_open: false,
+                    ..Row::synthetic(PathBuf::new(), String::new(), String::new(), false, depth)
                 });
             }
         }
+        let rows = project_rows(&self.rows, |r| self.is_row_expanded(r));
+        self.hierarchy = HierarchyList::uniform(self.scroll.clone(), rows);
     }
 
     /// Starts or ends a name typed in place; a new entry's folder is opened.
@@ -1017,13 +967,14 @@ impl Tree {
         }).detach();
     }
 
-    fn follow(&self, path: &Path) {
-        if self.drag.is_some() { return; }
+    fn active_index(&self, path: &Path) -> Option<usize> {
         let path = tree_row_path(path);
-        if let Some(ix) = self.rows.iter().position(|r| {
-            !r.separator && marklore_core::backlinks::same_path(&r.entry.path, path)
-        }) {
-            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        self.rows.iter().position(|r| !r.separator && !r.input && marklore_core::backlinks::same_path(&r.entry.path, path))
+    }
+
+    fn follow(&self, path: &Path) {
+        if self.drag.is_none() && let Some(ix) = self.active_index(path) {
+            self.hierarchy.reveal_index(ix);
         }
     }
 
@@ -1176,11 +1127,7 @@ impl Tree {
         if let Some(p) = &self.selected_unlisted {
             return self.rows.iter().position(|r| r.separator && r.entry.path == *p);
         }
-        active.map(tree_row_path).and_then(|p| {
-            self.rows
-                .iter()
-                .position(|r| !r.separator && !r.input && marklore_core::backlinks::same_path(&r.entry.path, p))
-        })
+        active.and_then(|p| self.active_index(p))
     }
 
     fn selected_index_btn_folder(&self, active: Option<&Path>) -> Option<PathBuf> {
@@ -1211,10 +1158,8 @@ impl Tree {
             !self.top_folded(&row.entry.path)
         } else if row.entry.directory {
             self.expanded.contains(&row.entry.path)
-        } else if row.has_pages {
-            !self.folded_pages.contains(&row.entry.path)
         } else {
-            false
+            row.has_pages && !self.folded_pages.contains(&row.entry.path)
         }
     }
 
@@ -1621,7 +1566,7 @@ impl Shell {
         let active = self.active_path().map(Path::to_owned);
         let Some(tree) = self.tree.as_mut().filter(|t| t.drag.is_none() && t.editing.is_none()) else { return false };
         let cur = tree.focused_index(active.as_deref());
-        let outcome = plan_nav_key(&tree.rows, cur, key, |r| tree.is_row_expanded(r));
+        let outcome = nav_step(&tree.hierarchy, &tree.rows, cur, key);
         match outcome {
             NavOutcome::None => {
                 if tree.focus_index_btn {
@@ -1632,7 +1577,7 @@ impl Shell {
             NavOutcome::MoveTo(ix) => {
                 tree.set_focus_index(ix);
                 tree.kb_tip = true;
-                tree.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+                tree.hierarchy.reveal_index(ix);
                 let note_path = (!tree.rows[ix].separator && !tree.rows[ix].input && !tree.rows[ix].entry.directory)
                     .then(|| tree.rows[ix].entry.path.clone());
                 cx.notify();
@@ -2174,12 +2119,15 @@ fn render_tree_row(
     ctx: &tree_view::TreeRowRenderCtx,
 ) -> AnyElement {
     let Some(row) = tree.rows.get(ix) else { return Empty.into_any_element(); };
+    let Some(node) = tree.hierarchy.row(ix) else { return Empty.into_any_element(); };
+    let expanded = node.disclosure == Disclosure::Open;
     let p = ctx.palette;
+    let frame = div().w_full().h(px(css::ROW)).flex().overflow_hidden()
+        .children((0..node.depth).map(|_| div().flex_none().ml(px(css::STEP)).w(px(css::GUIDE)).h_full().bg(p.line)));
     let row_hovered = ctx.hovered_ix == Some(ix) || ctx.preview_row.as_ref() == Some(&row.entry.path);
     if row.separator {
         let xs = typography::CHROME_XS;
         let folder = &row.entry.path;
-        let open = row.unlisted_open;
         let selected = tree.selected_unlisted.as_ref() == Some(folder);
         let focused = selected && ctx.tree_focused;
         let (edge, ring) = tree_view::row_focus_look(selected, false, focused, ctx.keyboard);
@@ -2194,7 +2142,7 @@ fn render_tree_row(
             .child(div().flex_none().w(px(css::ARROW_COL)).h(px(css::ARROW_HEIGHT)).flex().items_center().justify_center()
                 .child(crate::motion::disclosure(
                     (gpui::ElementId::from("unlisted-chevron"), folder.to_string_lossy().into_owned()),
-                    open,
+                    expanded,
                     move |turn| icons::icon(Icon::ChevronRight, css::ARROW_SIZE, chevron_color)
                         .relative().top(px(-turn * css::ARROW_SIZE / 24.0)),
                 )))
@@ -2204,14 +2152,12 @@ fn render_tree_row(
             .child(div().flex_none().ml(px(space::S1))
                 .text_size(px(xs.size)).line_height(px(xs.line_height)).font_weight(xs.weight)
                 .font_features(tabular_nums()).text_color(p.muted).child(row.unlisted_count.to_string()));
-        return div().w_full().h(px(css::ROW)).flex().items_center().overflow_hidden()
-            .children((0..row.depth).map(|_| div().flex_none().ml(px(css::STEP)).w(px(css::GUIDE)).h_full().bg(p.line)))
-            .child(btn).into_any_element();
+        return frame.items_center().child(btn).into_any_element();
     }
     let entry = &row.entry;
     let renaming = matches!(&tree.editing, Some(TreeEditing::Rename(p)) if *p == entry.path);
     if row.input || renaming {
-        return name_box_row(state, row, renaming, ix);
+        return name_box_row(frame, state, row, renaming, ix);
     }
     let current = ctx.active_row_path.as_deref().is_some_and(|p| {
         marklore_core::backlinks::same_path(p, &entry.path)
@@ -2240,14 +2186,11 @@ fn render_tree_row(
     let drop = tree.drag.as_ref().and_then(|drag| drag.drop.as_ref())
         .filter(|drop| drop.target == entry.path).map(|drop| drop.place);
     let drop_into = drop == Some(DropPlace::Into);
-    let expanded = if top { !tree.top_folded(&path) }
-        else if directory { tree.expanded.contains(&path) }
-        else { !tree.folded_pages.contains(&path) };
 
     let needs_group = has_idx_btn;
     let group = needs_group.then(|| format!("library-row-{ix}"));
     let page_group = has_pages.then(|| format!("page-twisty-{ix}"));
-    let needs_arrow = directory || has_pages;
+    let needs_arrow = node.disclosure != Disclosure::None;
     let chevron_color = if row_hovered { p.ink } else { p.muted };
     let page_group_glyph = page_group.clone();
     let arrow = needs_arrow.then(|| {
@@ -2299,7 +2242,7 @@ fn render_tree_row(
         .when(current || drop_into || row_hovered, |d| d.bg(p.hover))
         .when(hover_expands_pad && row_hovered, |d| d.pr(px(hover_pad)))
         .when_some(leading, |d, el| d.child(el))
-        .child(title_cell(tree, entry, ix, row.depth, row_focused && tree.kb_tip, ctx))
+        .child(title_cell(tree, entry, ix, row_focused && tree.kb_tip, ctx))
         .when(outside, |d| d.child(div().flex_none().ml(px(space::S1))
             .text_size(px(typography::CHROME_XS.size)).text_color(p.muted).child(t("不在笔记库中"))))
         .when(row.missing_count > 0, |d| {
@@ -2372,9 +2315,7 @@ fn render_tree_row(
             )
         });
 
-    div().w_full().h(px(css::ROW)).flex().overflow_hidden()
-        .children((0..row.depth).map(|_| div().flex_none().ml(px(css::STEP)).w(px(css::GUIDE)).h_full().bg(p.line)))
-        .child(button).into_any_element()
+    frame.child(button).into_any_element()
 }
 
 /// Whether a one-line label `text_w` wide is cut off in a box `box_w` wide.
@@ -2402,7 +2343,6 @@ fn title_cell(
     tree: &Tree,
     entry: &Entry,
     ix: usize,
-    row_depth: usize,
     focus_tip: bool,
     ctx: &tree_view::TreeRowRenderCtx,
 ) -> AnyElement {
@@ -2415,7 +2355,7 @@ fn title_cell(
         .sum::<f32>()
         * ctx.nav_size;
     let min_box_w = tree.dock.shown
-        - (row_depth as f32 * css::STEP)
+        - tree.hierarchy.row_indent_px(ix, 0.0, css::STEP, None)
         - css::ROW_LEFT
         - css::ARROW_COL
         - css::ARROW_GAP
@@ -2489,7 +2429,7 @@ fn title_cell(
 
 // library-index.css #tree .tree-name (with .tree-new and summary > .tree-name):
 // a 1px accent border on the paper, 4px 6px padding, 5px radius.
-fn name_box_row(state: &Shell, row: &Row, renaming: bool, ix: usize) -> AnyElement {
+fn name_box_row(frame: gpui::Div, state: &Shell, row: &Row, renaming: bool, ix: usize) -> AnyElement {
     let p = crate::theme::palette();
     // A row's name starts after its 1 px border, the left pad, the chevron
     // column and its gap; the box's border and 4 px padding come out of that,
@@ -2524,16 +2464,7 @@ fn name_box_row(state: &Shell, row: &Row, renaming: bool, ix: usize) -> AnyEleme
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(state.tree_input.clone());
-    div()
-        .w_full()
-        .h(px(css::ROW))
-        .flex()
-        .items_center()
-        .overflow_hidden()
-        .children((0..row.depth).map(|_| div().flex_none().ml(px(css::STEP)).w(px(css::GUIDE)).h_full().bg(p.line)))
-        .child(lead)
-        .child(input)
-        .into_any_element()
+    frame.items_center().child(lead).child(input).into_any_element()
 }
 
 /// `search`: the library search box, and its results in the rows' place while

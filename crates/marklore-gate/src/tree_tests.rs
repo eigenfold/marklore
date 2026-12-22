@@ -1059,4 +1059,650 @@ mod suite {
         assert_eq!(all.len(), 6, "all non-root badge subfolders should be included: {all:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn pin_tree_row_order_visibility_and_nav_across_depths_and_unlisted() {
+        let dir = std::env::temp_dir().join(format!(
+            "marklore-tree-pin-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let root_a = dir.join("RootA");
+        let root_b = dir.join("RootB");
+        let sub = root_a.join("Sub");
+        let unl_dir = sub.join("UnlDir");
+        std::fs::create_dir_all(&unl_dir).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+
+        std::fs::write(
+            root_a.join("_目录.md"),
+            "- [Parent](parent.md)\n  - [Mid](mid.md)\n    - [Leaf](leaf.md)\n- [Sub](Sub/)\n- [Plain](plain.md)\n",
+        )
+        .unwrap();
+        for (p, body) in [
+            (root_a.join("parent.md"), "# Parent\n"),
+            (root_a.join("mid.md"), "# Mid\n"),
+            (root_a.join("leaf.md"), "# Leaf\n"),
+            (root_a.join("plain.md"), "# Plain\n"),
+            (root_a.join("draft.md"), "# Draft\n"),
+            (sub.join("SUMMARY.md"), "- [SubNote](sub_note.md)\n- [Missing](gone.md)\n"),
+            (sub.join("sub_note.md"), "# SubNote\n"),
+            (sub.join("sub_unlisted.md"), "# SubUnlisted\n"),
+            (unl_dir.join("deep_unl.md"), "# DeepUnl\n"),
+            (root_b.join("only.md"), "# Only\n"),
+        ] {
+            std::fs::write(p, body).unwrap();
+        }
+
+        let mut children = HashMap::new();
+        for folder in [&root_a, &sub, &unl_dir, &root_b] {
+            let root = if folder.starts_with(&root_b) { &root_b } else { &root_a };
+            let (loaded, _) = FolderRows::load(root, folder, false).unwrap();
+            children.insert(folder.clone(), loaded);
+        }
+
+        let build_rows = |fold_a: bool,
+                          fold_b: bool,
+                          expanded: &HashSet<PathBuf>,
+                          folded_pages: &HashSet<PathBuf>,
+                          unlisted_open: &HashSet<PathBuf>| {
+            let mut out = Vec::new();
+            for (top, folded) in [(&root_a, fold_a), (&root_b, fold_b)] {
+                let name = top.file_name().unwrap().to_string_lossy().into_owned();
+                out.push(Row {
+                    entry: mk_entry(top.parent().unwrap(), &name, &name, true, 0),
+                    depth: 0,
+                    has_pages: false,
+                    sortable: false,
+                    input: false,
+                    index_name: None,
+                    missing_count: 0,
+                    closed_count: None,
+                    separator: false,
+                    unlisted_count: 0,
+                    unlisted_open: false,
+                });
+                if !folded {
+                    Tree::visit_folder(top, 1, expanded, folded_pages, unlisted_open, &children, &mut out);
+                }
+            }
+            out
+        };
+        let summarize = |rows: &[Row]| -> Vec<(String, usize, bool, bool, bool)> {
+            rows.iter()
+                .map(|r| {
+                    let name = if r.separator { r.entry.label.clone() } else { r.entry.name.clone() };
+                    (name, r.depth, r.entry.directory, r.has_pages, r.separator)
+                })
+                .collect()
+        };
+
+        // 1. Default open RootA, folded RootB: child folder, unlisted group closed; index pages open.
+        let rows0 = build_rows(false, true, &HashSet::new(), &HashSet::new(), &HashSet::new());
+        assert_eq!(
+            summarize(&rows0),
+            vec![
+                ("RootA".into(), 0, true, false, false),
+                ("parent.md".into(), 1, false, true, false),
+                ("mid.md".into(), 2, false, true, false),
+                ("leaf.md".into(), 3, false, false, false),
+                ("Sub".into(), 1, true, false, false),
+                ("plain.md".into(), 1, false, false, false),
+                ("未列入目录".into(), 1, false, false, true),
+                ("RootB".into(), 0, true, false, false),
+            ]
+        );
+
+        assert_eq!(rows0[4].missing_count, 1);
+
+        // 2. Fold parent note `parent.md`, expand `Sub` + its unlisted group + `UnlDir`, open RootA unlisted + RootB.
+        let exp_all = HashSet::from([sub.clone(), unl_dir.clone()]);
+        let folded_parent = HashSet::from([root_a.join("parent.md")]);
+        let unl_all = HashSet::from([root_a.clone(), sub.clone()]);
+        let rows1 = build_rows(false, false, &exp_all, &folded_parent, &unl_all);
+        assert_eq!(
+            summarize(&rows1),
+            vec![
+                ("RootA".into(), 0, true, false, false),
+                ("parent.md".into(), 1, false, true, false),
+                ("Sub".into(), 1, true, false, false),
+                ("sub_note.md".into(), 2, false, false, false),
+                ("未列入目录".into(), 2, false, false, true),
+                ("UnlDir".into(), 2, true, false, false),
+                ("deep_unl.md".into(), 3, false, false, false),
+                ("sub_unlisted.md".into(), 2, false, false, false),
+                ("plain.md".into(), 1, false, false, false),
+                ("未列入目录".into(), 1, false, false, true),
+                ("draft.md".into(), 1, false, false, false),
+                ("RootB".into(), 0, true, false, false),
+                ("only.md".into(), 1, false, false, false),
+            ]
+        );
+
+        assert_eq!(rows1[2].missing_count, 1);
+        assert_eq!(rows1[1].closed_count, Some(2));
+        assert_eq!(rows1[4].unlisted_count, 2);
+
+        // 3. Fold top folder RootA: hides all descendants under RootA while RootB stays visible.
+        let rows_fold_top = build_rows(true, false, &exp_all, &HashSet::new(), &unl_all);
+        assert_eq!(
+            summarize(&rows_fold_top),
+            vec![
+                ("RootA".into(), 0, true, false, false),
+                ("RootB".into(), 0, true, false, false),
+                ("only.md".into(), 1, false, false, false),
+            ]
+        );
+
+        // Navigation across nested unlisted subfolder, parent note Enter vs Left/Right, and open empty top folder.
+        let is_exp1 = |r: &Row| {
+            if r.separator {
+                r.unlisted_open
+            } else if r.depth == 0 {
+                true
+            } else if r.entry.directory {
+                exp_all.contains(&r.entry.path)
+            } else {
+                !folded_parent.contains(&r.entry.path)
+            }
+        };
+        // Parent note (`parent.md` at ix 1, folded): Right expands, Left jumps to RootA (ix 0), Enter opens the note.
+        assert_eq!(plan_nav_key(&rows1, Some(1), NavKey::Right, is_exp1), NavOutcome::Expand(1));
+        assert_eq!(plan_nav_key(&rows1, Some(1), NavKey::Left, is_exp1), NavOutcome::MoveTo(0));
+        assert_eq!(plan_nav_key(&rows1, Some(1), NavKey::Enter, is_exp1), NavOutcome::OpenNote(1));
+        // Nested unlisted hierarchy inside `Sub` (ix 2): sep at ix 4 -> UnlDir at ix 5 -> deep_unl.md at ix 6 -> sub_unlisted.md at ix 7.
+        assert_eq!(plan_nav_key(&rows1, Some(4), NavKey::Right, is_exp1), NavOutcome::MoveTo(5));
+        assert_eq!(plan_nav_key(&rows1, Some(5), NavKey::Right, is_exp1), NavOutcome::MoveTo(6));
+        assert_eq!(plan_nav_key(&rows1, Some(6), NavKey::Left, is_exp1), NavOutcome::MoveTo(5));
+        assert_eq!(plan_nav_key(&rows1, Some(7), NavKey::Left, is_exp1), NavOutcome::MoveTo(2));
+        assert_eq!(plan_nav_key(&rows1, Some(0), NavKey::Up, is_exp1), NavOutcome::None);
+        assert_eq!(plan_nav_key(&rows1, Some(12), NavKey::Down, is_exp1), NavOutcome::None);
+
+        // Open empty top folder at ix 0 followed by sibling top folder at ix 1: Right does not cross into sibling.
+        let empty_open_tops = build_rows(true, true, &exp_all, &folded_parent, &unl_all);
+        assert_eq!(plan_nav_key(&empty_open_tops, Some(0), NavKey::Right, |_| true), NavOutcome::None);
+        assert_eq!(plan_nav_key(&empty_open_tops, Some(0), NavKey::Left, |_| false), NavOutcome::None);
+
+        // An inline name box cannot take selection; Right never steps past it.
+        let mut editing = rows1;
+        editing[1].input = true;
+        assert_eq!(plan_nav_key(&editing, Some(0), NavKey::Right, is_exp1), NavOutcome::None);
+        assert_eq!(plan_nav_key(&editing, Some(0), NavKey::Down, is_exp1), NavOutcome::MoveTo(2));
+        assert_eq!(plan_nav_key(&editing, Some(2), NavKey::Up, is_exp1), NavOutcome::MoveTo(0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_tree_navigation_has_no_range_selection_or_page_keys() {
+        let ks = |k: &'static str| gpui::Keystroke::parse(k).unwrap();
+        assert_eq!(NavKey::from_keystroke(&ks("up")), Some(NavKey::Up));
+        assert_eq!(NavKey::from_keystroke(&ks("down")), Some(NavKey::Down));
+        assert_eq!(NavKey::from_keystroke(&ks("left")), Some(NavKey::Left));
+        assert_eq!(NavKey::from_keystroke(&ks("right")), Some(NavKey::Right));
+        assert_eq!(NavKey::from_keystroke(&ks("enter")), Some(NavKey::Enter));
+        for unhandled in ["home", "end", "pageup", "pagedown", "ctrl-up", "alt-left"] {
+            assert_eq!(NavKey::from_keystroke(&ks(unhandled)), None, "{unhandled} must not map to NavKey");
+        }
+        for key in ["shift-up", "shift-down", "shift-home", "shift-end"] {
+            let stroke = ks(key);
+            assert_eq!(NavKey::from_keystroke(&stroke), None);
+            assert!(TreeKey::from_keystroke(&stroke).is_none());
+            assert_eq!(plan_index_btn_key(false, true, &stroke), IndexBtnKeyAction::Pass);
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn pin_tree_live_indent_keys_reveal_collapse_focus_and_rebuilds() {
+        use gpui::{px, size};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "marklore-tree-pin-live-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        let lib = dir.0.join("Vault");
+        let sub = lib.join("Sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut root_index = String::from(
+            "# Vault\n\n- [Parent](parent.md)\n  - [ChildPage](child_page.md)\n    - [DeepPage](deep_page.md)\n- [Sub](Sub/)\n",
+        );
+        for i in 1..=14usize {
+            let fname = format!("note_{i:02}.md");
+            root_index.push_str(&format!("- [Note {i:02}]({fname})\n"));
+            std::fs::write(lib.join(&fname), format!("# Note {i:02}\n")).unwrap();
+        }
+        std::fs::write(lib.join("_目录.md"), root_index).unwrap();
+        std::fs::write(lib.join("parent.md"), "# Parent\n").unwrap();
+        std::fs::write(lib.join("child_page.md"), "# ChildPage\n").unwrap();
+        std::fs::write(lib.join("deep_page.md"), "# DeepPage\n").unwrap();
+        std::fs::write(lib.join("root_unlisted.md"), "# RootUnlisted\n").unwrap();
+        std::fs::write(sub.join("SUMMARY.md"), "- [SubListed](sub_listed.md)\n").unwrap();
+        std::fs::write(sub.join("sub_listed.md"), "# SubListed\n").unwrap();
+        std::fs::write(sub.join("sub_unlisted.md"), "# SubUnlisted\n").unwrap();
+
+        let lib = lib.canonicalize().unwrap_or(lib);
+        let sub = lib.join("Sub");
+        let p_parent = lib.join("parent.md");
+        let p_child_page = lib.join("child_page.md");
+        let p_deep_page = lib.join("deep_page.md");
+        let p_sub_listed = sub.join("sub_listed.md");
+        let p_sub_unlisted = sub.join("sub_unlisted.md");
+        let p_root_unlisted = lib.join("root_unlisted.md");
+        let p_note_01 = lib.join("note_01.md");
+        let p_note_14 = lib.join("note_14.md");
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = dir.0.join("settings.cfg");
+        let lib_for_view = lib.clone();
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-pin", 100, settings_path, window, cx);
+            s.sidebar_visible = true;
+            let mut roots = LibraryRoots::default();
+            roots.add(lib_for_view);
+            let mut tree = Tree::new(roots, cx);
+            tree.refresh_all(&[], cx);
+            s.tree = Some(tree);
+            s
+        });
+        vcx.simulate_resize(size(px(1280.0), px(360.0)));
+        vcx.run_until_parked();
+
+        // Expand Sub and open Vault's unlisted group so depths 0, 1, 2, 3 and unlisted rows are visible together.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let tree = s.tree.as_mut().unwrap();
+                tree.toggle_child(sub.clone(), cx);
+                tree.toggle_unlisted(&lib, cx);
+            });
+            w.refresh();
+        });
+        vcx.run_until_parked();
+
+        // 1. Row order, uniform 28 px row height, rendered row bounds indentation (13 px/depth), and 1 px guide bars.
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let s = shell.read(cx);
+            let tree = s.tree.as_ref().unwrap();
+            let dbg = tree.debug_rows();
+            assert_eq!(
+                &dbg[..8],
+                &[
+                    "dir:.:d=0:Vault",
+                    "file:parent.md:d=1:Parent",
+                    "file:child_page.md:d=2:ChildPage",
+                    "file:deep_page.md:d=3:DeepPage",
+                    "dir:Sub:d=1:Sub",
+                    "file:Sub/sub_listed.md:d=2:SubListed",
+                    "sep:Sub:d=2:未列入目录:count=1:closed",
+                    "file:note_01.md:d=1:Note 01",
+                ]
+            );
+            assert_eq!(
+                &dbg[dbg.len() - 3..],
+                &[
+                    "file:note_14.md:d=1:Note 14",
+                    "sep:.:d=1:未列入目录:count=1:open",
+                    "file:root_unlisted.md:d=1:RootUnlisted",
+                ]
+            );
+
+            let list_b = tree.scroll.0.borrow().base_handle.bounds();
+            assert!(list_b.size.height > px(0.0));
+            let contents_h = tree
+                .scroll
+                .0
+                .borrow()
+                .last_item_size
+                .expect("tree uniform_list measured")
+                .contents
+                .height;
+            assert_eq!(contents_h, px(dbg.len() as f32 * css::ROW));
+
+            assert_eq!((css::ROW, css::STEP, css::GUIDE), (28.0, 12.0, 1.0));
+            assert!(!tree.row_bounds.borrow().contains_key(&p_root_unlisted));
+            let step_px = css::STEP + css::GUIDE;
+            let rb = tree.row_bounds.borrow();
+            let ub = tree.unlisted_bounds.borrow();
+            let indent_of = |b: &Bounds<Pixels>| f32::from(b.origin.x - list_b.origin.x);
+            assert!((indent_of(&rb[&lib]) - 0.0).abs() < 0.01);
+            assert!((indent_of(&rb[&p_parent]) - step_px).abs() < 0.01);
+            assert!((indent_of(&rb[&p_child_page]) - 2.0 * step_px).abs() < 0.01);
+            assert!((indent_of(&rb[&p_deep_page]) - 3.0 * step_px).abs() < 0.01);
+            assert!((indent_of(&rb[&sub]) - step_px).abs() < 0.01);
+            assert!((indent_of(&rb[&p_sub_listed]) - 2.0 * step_px).abs() < 0.01);
+            assert!((indent_of(&ub[&sub]) - 2.0 * step_px).abs() < 0.01);
+
+            // Verify actual painted 1 px guide bars for deep_page.md (depth 3 -> guides at x = 12, 25, 38).
+            let sf = w.scale_factor();
+            let line_col = crate::theme::palette().line;
+            let deep_b = rb[&p_deep_page];
+            let mut guide_xs: Vec<f32> = w
+                .painted_quads()
+                .into_iter()
+                .filter_map(|q| {
+                    let qx = q.bounds.origin.x.as_f32() / sf;
+                    let qy = q.bounds.origin.y.as_f32() / sf;
+                    let qw = q.bounds.size.width.as_f32() / sf;
+                    let qh = q.bounds.size.height.as_f32() / sf;
+                    (q.background.as_solid() == Some(line_col)
+                        && (qw - css::GUIDE).abs() < 0.1
+                        && (qh - css::ROW).abs() < 0.5
+                        && (qy - f32::from(deep_b.origin.y)).abs() < 0.5)
+                        .then_some(qx - f32::from(list_b.origin.x))
+                })
+                .collect();
+            guide_xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            assert_eq!(guide_xs.len(), 3);
+            for (k, gx) in guide_xs.iter().enumerate() {
+                assert!((gx - (k as f32 * step_px + css::STEP)).abs() < 0.1, "guide {k} at {gx}");
+            }
+        });
+
+        // Select the top row. Shift+Down does not extend or move the selection.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.tree.as_mut().unwrap().focus_row(lib.clone(), w, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        for key in ["up", "shift-down"] {
+            vcx.simulate_keystrokes(key);
+            vcx.run_until_parked();
+            assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().focused_index(None)), Some(0));
+        }
+
+        // Exercise the top fold without persisting temporary roots in global settings.
+        vcx.update(|_, cx| shell.update(cx, |s, cx| s.tree.as_mut().unwrap().toggle_top(&lib, cx)));
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().debug_rows()),
+            vec!["dir:.:d=0:Vault"]
+        );
+        vcx.simulate_keystrokes("left");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().focused_index(None)), Some(0));
+        vcx.update(|_, cx| shell.update(cx, |s, cx| s.tree.as_mut().unwrap().toggle_top(&lib, cx)));
+        vcx.run_until_parked();
+        // Right on open top folder moves to first child `parent.md`; Right again moves to `child_page.md`.
+        vcx.simulate_keystrokes("right");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().debug_focus()), "parent.md");
+
+        vcx.simulate_keystrokes("right");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().debug_focus()), "child_page.md");
+
+        vcx.simulate_keystrokes("right");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().debug_focus()), "deep_page.md");
+
+        // Left from leaf `deep_page.md` goes to `child_page.md`; next Left collapses `child_page.md`;
+        // next Left jumps to `parent.md`; next Left collapses `parent.md`.
+        vcx.simulate_keystrokes("left");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().debug_focus()), "child_page.md");
+
+        vcx.simulate_keystrokes("left");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().debug_focus()), "child_page.md");
+        assert!(
+            !vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().debug_rows())
+                .iter()
+                .any(|r| r.contains("deep_page.md"))
+        );
+
+        vcx.simulate_keystrokes("left");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().debug_focus()), "parent.md");
+
+        vcx.simulate_keystrokes("left");
+        vcx.run_until_parked();
+        assert!(
+            !vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().debug_rows())
+                .iter()
+                .any(|r| r.contains("child_page.md"))
+        );
+
+        // Right on collapsed `parent.md` re-expands its direct child `child_page.md`; Enter opens `parent.md`.
+        vcx.simulate_keystrokes("right");
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().debug_rows())
+                .iter()
+                .any(|r| r.contains("child_page.md"))
+        );
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| shell.read(cx).active_path().map(Path::to_path_buf)),
+            Some(p_parent.clone())
+        );
+
+        // Refocus tree and step Down to the bottom off-screen row (`root_unlisted.md`), verifying scroll + clamp.
+        let total_rows = vcx.update(|w, cx| {
+            let fh = shell.read(cx).tree.as_ref().unwrap().focus.clone();
+            w.focus(&fh, cx);
+            shell.read(cx).tree.as_ref().unwrap().debug_rows().len()
+        });
+        for _ in 0..(total_rows + 3) {
+            vcx.simulate_keystrokes("down");
+        }
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let tree = shell.read(cx).tree.as_ref().unwrap();
+            assert_eq!(tree.debug_focus(), "root_unlisted.md", "Down clamps at final visible row");
+            assert!(tree.row_bounds.borrow().contains_key(&p_root_unlisted));
+            assert!(!tree.row_bounds.borrow().contains_key(&lib));
+            let sy = tree.scroll_offset_y();
+            let list_h = f32::from(tree.scroll.0.borrow().base_handle.bounds().size.height);
+            let last_top = (total_rows - 1) as f32 * css::ROW;
+            assert!(sy > 0.0, "off-screen row scrolled into view");
+            assert!(last_top >= sy - 0.5 && last_top + css::ROW <= sy + list_h + 0.5);
+        });
+
+        // Home, End, PageUp, PageDown are unhandled and leave selection and scroll untouched.
+        let sy_before = vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().scroll_offset_y());
+        for key in ["home", "end", "pageup", "pagedown"] {
+            vcx.simulate_keystrokes(key);
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let tree = shell.read(cx).tree.as_ref().unwrap();
+                assert_eq!(tree.debug_focus(), "root_unlisted.md", "{key} should not move tree selection");
+                assert!((tree.scroll_offset_y() - sy_before).abs() < 0.01);
+            });
+        }
+
+        // The separator and its first item share a depth. Left from the item skips the separator.
+        for (key, focus) in [("up", "sep:."), ("left", "sep:."), ("right", "sep:."), ("right", "root_unlisted.md"), ("left", "")] {
+            vcx.simulate_keystrokes(key);
+            vcx.run_until_parked();
+            assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().debug_focus()), focus);
+        }
+        assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().focused_index(None)), Some(0));
+
+        // 3. Focus when a folder collapses under it:
+        //    - Keyboard Left+Left from `Sub/sub_listed.md` moves focus to `Sub` and collapses `Sub`.
+        //    - Direct collapse of `Sub` while `Sub/sub_listed.md` is selected retains `selected_row` (hidden ->
+        //      focused_index is None until re-expanded, or Down restarts from row 0).
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.tree.as_mut().unwrap().focus_row(p_sub_listed.clone(), w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("left");
+        vcx.simulate_keystrokes("left");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let tree = shell.read(cx).tree.as_ref().unwrap();
+            assert_eq!(tree.debug_focus(), "Sub");
+            assert!(!tree.debug_rows().iter().any(|r| r.contains("sub_listed.md")));
+        });
+
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let tree = s.tree.as_mut().unwrap();
+                tree.toggle_child(sub.clone(), cx);
+                tree.focus_row(p_sub_listed.clone(), w, cx);
+                tree.toggle_child(sub.clone(), cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let tree = shell.read(cx).tree.as_ref().unwrap();
+            assert_eq!(tree.selected_row.as_ref(), Some(&p_sub_listed));
+            assert_eq!(tree.focused_index(Some(&p_parent)), None);
+        });
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| s.tree.as_mut().unwrap().toggle_child(sub.clone(), cx));
+        });
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().focused_index(None)).is_some());
+
+        // Collapse again while `p_sub_listed` is selected; pressing Down enters from top row 0.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let tree = s.tree.as_mut().unwrap();
+                tree.toggle_child(sub.clone(), cx);
+                w.focus(&tree.focus, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().selected_row.clone()), Some(lib.clone()));
+
+        // 4. Reveal into view: unfolds folded page ancestors, expands collapsed folder ancestors,
+        //    opens the unlisted group when revealing an unlisted note, and scrolls off-screen notes into view.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let tree = s.tree.as_mut().unwrap();
+                tree.toggle_page(&p_parent, cx); // fold parent.md
+                tree.toggle_unlisted(&lib, cx); // close root unlisted
+                tree.focus_row(lib.clone(), w, cx);
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+
+        // Reveal `deep_page.md` (unfolds `parent.md`) and off-screen `note_14.md` (scrolls down).
+        for path in [&p_deep_page, &p_note_14] {
+            vcx.update(|w, cx| {
+                shell.update(cx, |s, cx| {
+                    s.tree.as_mut().unwrap().reveal(path, cx);
+                    cx.notify();
+                });
+                w.refresh();
+            });
+            vcx.run_until_parked();
+            vcx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                let tree = shell.read(cx).tree.as_ref().unwrap();
+                assert!(tree.row_bounds.borrow().contains_key(path), "{path:?} must be visible");
+            });
+        }
+        assert!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().scroll_offset_y()) > 0.0);
+
+        // Reveal `Sub/sub_unlisted.md` while `Sub` is collapsed and `Sub`'s unlisted group is closed.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let tree = s.tree.as_mut().unwrap();
+                tree.focus_row(lib.clone(), w, cx);
+                tree.reveal(&p_sub_unlisted, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| s.tree.as_mut().unwrap().reveal(&p_sub_unlisted, cx));
+            w.draw(cx).clear(cx);
+            let dbg = shell.read(cx).tree.as_ref().unwrap().debug_rows();
+            assert!(dbg.iter().any(|r| r == "sep:Sub:d=2:未列入目录:count=1:open"), "{dbg:?}");
+            assert!(dbg.iter().any(|r| r == "file:Sub/sub_unlisted.md:d=2:SubUnlisted"), "{dbg:?}");
+        });
+
+        // Also reveal `root_unlisted.md` while root's unlisted group is closed.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| s.tree.as_mut().unwrap().reveal(&p_root_unlisted, cx));
+            w.draw(cx).clear(cx);
+            let dbg = shell.read(cx).tree.as_ref().unwrap().debug_rows();
+            assert!(dbg.iter().any(|r| r == "file:root_unlisted.md:d=1:RootUnlisted"), "{dbg:?}");
+        });
+
+        // 5. Focus after rebuilds: rename, move, and delete of the focused row.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| s.tree.as_mut().unwrap().focus_row(p_note_01.clone(), w, cx));
+        });
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().debug_focus()), "note_01.md");
+
+        // Rename `note_01.md` -> `note_01_renamed.md`.
+        let p_renamed = lib.join("note_01_renamed.md");
+        std::fs::rename(&p_note_01, &p_renamed).unwrap();
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.tree.as_mut().unwrap().refresh_all(&[(p_note_01.clone(), p_renamed.clone())], cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let tree = shell.read(cx).tree.as_ref().unwrap();
+            assert_eq!(tree.debug_focus(), "note_01_renamed.md");
+            assert!(tree.focused_index(None).is_some());
+        });
+
+        // Move `note_01_renamed.md` -> `Sub/note_01_moved.md`.
+        let p_moved = sub.join("note_01_moved.md");
+        std::fs::rename(&p_renamed, &p_moved).unwrap();
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.tree.as_mut().unwrap().refresh_all(&[(p_renamed.clone(), p_moved.clone())], cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let tree = shell.read(cx).tree.as_ref().unwrap();
+            assert_eq!(tree.debug_focus(), "Sub/note_01_moved.md");
+            assert!(tree.focused_index(None).is_some());
+        });
+
+        // Delete `Sub/note_01_moved.md`: focused_index clears to None and next Down restarts at row 0.
+        std::fs::remove_file(&p_moved).unwrap();
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| s.tree.as_mut().unwrap().refresh_all(&[], cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let fh = {
+                let tree = shell.read(cx).tree.as_ref().unwrap();
+                assert!(!tree.debug_rows().iter().any(|r| r.contains("note_01_moved.md")));
+                assert_eq!(tree.selected_row.as_ref(), Some(&p_moved));
+                assert_eq!(tree.focused_index(None), None);
+                tree.focus.clone()
+            };
+            w.focus(&fh, cx);
+        });
+        vcx.simulate_keystrokes("down");
+        vcx.run_until_parked();
+        assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().selected_row.clone()), Some(lib));
+    }
 }
