@@ -245,7 +245,8 @@ impl Editor {
 
     /// The painted text blocks the pointer at `pos` may act on: all but the
     /// cells of a table scrolled sideways or unwrapped code blocks whose frame
-    /// does not show `pos`. Every lookup of a block from the pointer uses it.
+    /// does not show `pos`. Every lookup of a block from the pointer uses it, or
+    /// `painted_beside` for the block nearest to it.
     pub(crate) fn painted_for(&self, pos: gpui::Point<Pixels>) -> impl Iterator<Item = (&TextPath, &(gpui::Bounds<Pixels>, std::rc::Rc<crate::textblock::BlockLayout>))> {
         self.painted.iter().filter(move |(p, _)| !self.table_hits.hides(p, pos) && !self.code_hides(p, pos))
     }

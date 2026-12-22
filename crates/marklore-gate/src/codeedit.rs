@@ -10,12 +10,13 @@ use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Entity, MouseDownEvent, Window, div, point, px};
+use gpui::{AnyElement, Bounds, Context, Entity, MouseDownEvent, Pixels, Point, Window, div, point, px};
 use marklore_core::edit::{Caret, Flat, TextPath};
 
 use crate::editor::Editor;
 use crate::highlight::{canonical_lang, spans};
-use crate::textblock::{CodeSpan, TextStyle};
+use crate::quoteedit::{CodeClip, PointerTarget};
+use crate::textblock::{BlockLayout, CodeSpan, TextStyle};
 
 const MAX_HIGHLIGHT_CHARS: usize = 100_000;
 const MAX_CACHE_ENTRIES: usize = 256;
@@ -201,6 +202,53 @@ impl Editor {
         let y = local.y.max(px(0.0)).min((bounds.size.height - px(1.0)).max(px(0.0)));
         let at = lay.index_for(point(local.x, y));
         self.click(Caret { path: path.clone(), at }, ev.modifiers.shift, ev.click_count, None, window, cx);
+    }
+
+    /// Where the code block at `path` was painted at this document revision.
+    pub(crate) fn code_clip(&self, path: &TextPath) -> Option<CodeClip> {
+        let found = self.drag_state().code_clips.borrow().get(path).copied();
+        found.filter(|&(rev, _)| rev == self.doc_rev && self.doc.is_code(path)).map(|(_, clip)| clip)
+    }
+
+    /// The painted text blocks a pointer over, beside or between them may
+    /// resolve to, with the bounds they are measured by. Unlike `painted_for`,
+    /// an unwrapped code block stays in reach from beside its frame and from
+    /// its toolbar, as a wrapped one does; it is as wide as its frame, not as
+    /// its longest line.
+    pub(crate) fn painted_beside(&self, pos: Point<Pixels>) -> impl Iterator<Item = (&TextPath, Bounds<Pixels>, &BlockLayout)> {
+        self.painted.iter().filter_map(move |(path, (text, lay))| {
+            let mut shown = *text;
+            match self.code_clip(path) {
+                Some(CodeClip::Scroll(frame)) => {
+                    // A fold hides the lines that run on below the frame.
+                    if pos.y >= frame.bottom() && text.top() + lay.height > frame.bottom() {
+                        return None;
+                    }
+                    shown.origin.x = frame.left();
+                    shown.size = gpui::size(frame.size.width, lay.height);
+                }
+                Some(clip) if clip.hides(pos) => return None,
+                _ => {}
+            }
+            (!self.table_hits.hides(path, pos)).then_some((path, shown, &**lay))
+        })
+    }
+
+    /// `target` with a place in a line of an unwrapped code block read inside
+    /// its frame: from beside the frame it is where the line meets that edge,
+    /// not text scrolled out of view.
+    pub(crate) fn hit_in_code_frame(&self, target: Option<PointerTarget>, pos: Point<Pixels>) -> Option<PointerTarget> {
+        if let Some(PointerTarget::Text(caret, _)) = &target
+            && let Some(CodeClip::Scroll(frame)) = self.code_clip(&caret.path)
+            && let Some((text, lay)) = self.painted.get(&caret.path)
+            && text.top() <= pos.y
+            && pos.y < text.top() + lay.height
+        {
+            let x = pos.x.max(frame.left()).min(frame.right());
+            let (at, upstream) = lay.hit_for(point(x, pos.y) - text.origin);
+            return Some(PointerTarget::Text(Caret { path: caret.path.clone(), at }, upstream));
+        }
+        target
     }
 
     /// Up or Down from the first or last line when a code block is involved.
