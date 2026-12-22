@@ -535,21 +535,6 @@ impl Focusable for SourceView {
     }
 }
 
-pub(crate) fn resolve_painted_source_index(
-    painted_rev: u64,
-    current_rev: u64,
-    ix: usize,
-    starts: &[usize],
-    line_len: impl FnOnce(usize) -> usize,
-    rel: usize,
-) -> Option<usize> {
-    if painted_rev != current_rev {
-        return None;
-    }
-    let start = *starts.get(ix)?;
-    Some(start + rel.min(line_len(ix)))
-}
-
 pub(crate) fn validate_captured_source_range(
     text: &str,
     current_rev: u64,
@@ -1189,8 +1174,7 @@ impl SourceView {
 
     // --- Moving ---------------------------------------------------------------
 
-    // The wrapped-row helpers live in `wrapgeom`; these names stay for the
-    // settings template input and the test scripts.
+    // The wrapped-row helpers live in `wrapgeom`; these names stay for the test scripts.
     pub(crate) fn rows(w: &WrappedLine) -> Vec<usize> {
         wrapgeom::rows(w)
     }
@@ -2760,21 +2744,6 @@ mod tests {
         assert_eq!(caption_text(&b), "MARKDOWN · 行 2, 列 4");
         b.move_to(b.text.len(), true);
         assert_eq!(caret_line_col(&b), (3, 3));
-    }
-
-    #[test]
-    fn resolve_painted_source_index_rejects_stale_or_out_of_bounds_rows() {
-        let starts = [0usize];
-        // Stale painted_rev after deleting lines 1..4 must return None instead of indexing starts[4].
-        assert_eq!(resolve_painted_source_index(1, 2, 4, &starts, |_| 0, 0), None);
-        // Stale painted_rev even for an in-bounds line index must be rejected.
-        assert_eq!(resolve_painted_source_index(1, 2, 0, &starts, |_| 0, 0), None);
-        // Matching revision but out-of-bounds row returns None safely.
-        assert_eq!(resolve_painted_source_index(2, 2, 4, &starts, |_| 0, 0), None);
-        // Matching revision and valid row returns exact clamped byte offset.
-        let starts2 = [0usize, 6];
-        assert_eq!(resolve_painted_source_index(2, 2, 1, &starts2, |l| if l == 1 { 5 } else { 5 }, 3), Some(9));
-        assert_eq!(resolve_painted_source_index(2, 2, 1, &starts2, |_| 5, 99), Some(11));
     }
 
     #[test]
