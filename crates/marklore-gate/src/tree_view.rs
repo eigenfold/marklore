@@ -424,9 +424,8 @@ impl Render for TreeListView {
         }
         if self.peek_sub.is_none() {
             let peek = shell.read(cx).note_peek().clone();
-            let sh = shell_weak.clone();
-            self.peek_sub = Some(cx.observe(&peek, move |v: &mut TreeListView, _, cx| {
-                let row = sh.upgrade().and_then(|s| tree_preview_row(s.read(cx), cx));
+            self.peek_sub = Some(cx.observe(&peek, |v: &mut TreeListView, peek, cx| {
+                let row = peek.read(cx).tree_row().map(Path::to_owned);
                 if v.preview_row != row {
                     v.preview_row = row;
                     cx.notify();

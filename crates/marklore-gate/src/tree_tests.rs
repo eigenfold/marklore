@@ -1327,6 +1327,22 @@ mod suite {
         assert_eq!((waiting(vcx), shown(vcx)), (false, None));
         vcx.simulate_modifiers_change(Modifiers::default());
 
+        // The sidebar goes away meanwhile.
+        vcx.simulate_modifiers_change(ctrl);
+        assert!(waiting(vcx));
+        vcx.update(|_, cx| shell.update(cx, |s, _| s.sidebar_visible = false));
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert_eq!((waiting(vcx), shown(vcx)), (false, None));
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.sidebar_visible = true;
+                cx.notify();
+            });
+            w.refresh();
+        });
+        vcx.run_until_parked();
+        vcx.simulate_modifiers_change(Modifiers::default());
+
         // Held long enough: the card opens, and stays when Ctrl goes up.
         vcx.simulate_modifiers_change(ctrl);
         rest(vcx, motion::LINK_PREVIEW_CTRL);

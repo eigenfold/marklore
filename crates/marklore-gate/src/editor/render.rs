@@ -783,6 +783,10 @@ impl Render for Editor {
                             if phase != DispatchPhase::Capture {
                                 return;
                             }
+                            // A press is no rest: what was waiting for one does not open.
+                            if ctx_mouse.read(cx).has_peek_wait() {
+                                ctx_mouse.update(cx, |e, cx| e.stop_peek_waits(cx));
+                            }
                             if ctx_mouse.read(cx).link_hover.is_pointer_active() {
                                 ctx_mouse.update(cx, |e, cx| e.dismiss_link_tooltip(true, cx));
                             }

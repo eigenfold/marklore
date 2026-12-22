@@ -1507,6 +1507,9 @@ impl Shell {
             cx.notify();
             return;
         }
+        if next.library_placement == LibraryPlacement::Hidden {
+            self.dismiss_list_peek(cx);
+        }
         if only_dock_changed {
             self.sidebar_visible = next.library_placement != LibraryPlacement::Hidden;
             if next.library_placement != LibraryPlacement::Hidden {

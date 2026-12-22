@@ -884,7 +884,7 @@ pub(crate) fn dispatch_editor_pointer_move(
             e.dragging
                 || e.math_edit.pressed.is_some()
                 || e.backlinks.has_close_timer()
-                || e.prose_peek.has_pending()
+                || e.has_peek_wait()
                 || e.note_peek().is_some_and(|pk| pk.read(cx).has_leave_timer())
         } else {
             e.dragging
@@ -1166,7 +1166,12 @@ impl Editor {
         }
     }
 
-    /// A shortcut with Ctrl was pressed: Ctrl was not held to see a preview.
+    /// Whether a link or a row of the backlinks card waits for its preview.
+    pub(crate) fn has_peek_wait(&self) -> bool {
+        self.prose_peek.has_pending() || self.backlinks.card.as_ref().is_some_and(|open| open.peek.is_waiting())
+    }
+
+    /// A shortcut with Ctrl or a press: Ctrl was not held to see a preview.
     pub(crate) fn stop_peek_waits(&mut self, cx: &mut Context<Self>) {
         self.stop_backlinks_wait();
         self.stop_ctrl_link_wait(cx);
@@ -1222,6 +1227,7 @@ impl Editor {
 
     pub(crate) fn open_link(&mut self, dest: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_link_tooltip(true, cx);
+        self.stop_link_preview_wait(cx);
         let resolved = resolve_link(&self.file, dest);
         self.open_resolved_link(resolved, window, cx);
     }

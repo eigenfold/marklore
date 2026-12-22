@@ -2706,13 +2706,15 @@ impl Editor {
             || self.prose_peek.pending.is_some()
             || self.dragging
             || self.ctx_menu.is_some()
-            || self.modal_dialog.is_some()
-            || self.backlinks.repair_dialog.is_some()
+            || self.link_box.is_some()
+            || self.has_l3_modal()
         {
             return;
         }
         // The link the pointer came to rest on, if the text under it is still that link.
         if let (Some(pos), Some(rested)) = (pointer, self.prose_peek.hovered.as_ref())
+            && self.list.viewport_bounds().contains(&pos)
+            && !self.preview_overlay_contains(pos, cx)
             && let Some(hit) = self.link_at_point(pos)
             && hit.path == rested.path
             && hit.range == rested.range
@@ -2732,6 +2734,21 @@ impl Editor {
         {
             return;
         }
+        self.end_link_wait(cx);
+    }
+
+    /// A link is being opened: its preview must not follow, not even when the
+    /// pointer stays on it.
+    pub(crate) fn stop_link_preview_wait(&mut self, cx: &mut Context<Self>) {
+        if let Some(hit) = &self.prose_peek.hovered {
+            self.prose_peek.dismissed_key = Some((hit.path.clone(), hit.range.clone()));
+        }
+        if self.prose_peek.pending.is_some() {
+            self.end_link_wait(cx);
+        }
+    }
+
+    fn end_link_wait(&mut self, cx: &mut Context<Self>) {
         self.prose_peek.pending = None;
         self.prose_peek.prefetch_task = None;
         self.prose_peek.hover_gen = self.prose_peek.hover_gen.wrapping_add(1);

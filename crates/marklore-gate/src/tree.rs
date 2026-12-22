@@ -1815,7 +1815,13 @@ impl Shell {
     }
 
     fn is_over_sidebar_list(&self, pos: Point<Pixels>) -> bool {
-        self.sidebar_list_bounds().is_some_and(|b| b.contains(&pos))
+        self.sidebar_visible && self.sidebar_list_bounds().is_some_and(|b| b.contains(&pos))
+    }
+
+    /// Whether a dialog, or a menu of the sidebar or the tabs, is open above
+    /// the rows and the page: no preview opens then.
+    fn is_peek_blocked(&self, cx: &gpui::App) -> bool {
+        self.has_l3_modal(cx) || self.tree_menu.is_some() || self.tab_ext.menu.is_some()
     }
 
     /// The row at `pos` that can show its note in a card.
@@ -1854,7 +1860,7 @@ impl Shell {
             (p.card_bounds().is_some_and(|b| b.contains(&pos)), open, open && p.is_explicit())
         };
         let mode_off = crate::settings::current().link_preview == crate::settings::LinkPreviewMode::Off;
-        let modal_or_menu = self.has_l3_modal(cx) || self.tree_menu.is_some();
+        let modal_or_menu = self.is_peek_blocked(cx);
         let dragging_pane = self.tree.as_ref().is_some_and(Tree::is_dragging_or_resizing);
         if list_peek_hover_blocked(is_explicit, mode_off, modal_or_menu, dragging_pane, pressed, over_card) {
             self.dismiss_list_peek(cx);
@@ -1873,9 +1879,15 @@ impl Shell {
         };
         let rested = row.clone();
         let task = wait_to_peek(&pk, cx, move |shell: &mut Self, cx| {
-            let blocked = shell.has_l3_modal(cx) || shell.tree_menu.is_some();
             let tree = shell.tree.as_mut()?;
-            if !tree.preview.finish_wait(&rested) || blocked || tree.is_dragging_or_resizing() {
+            if !tree.preview.finish_wait(&rested) || tree.is_dragging_or_resizing() {
+                return None;
+            }
+            // The rows may have changed under the pointer meanwhile.
+            if shell.is_peek_blocked(cx)
+                || !shell.is_over_sidebar_list(pos)
+                || shell.sidebar_note_at(pos).as_ref() != Some(&rested)
+            {
                 return None;
             }
             match rested {
@@ -1908,7 +1920,9 @@ impl Shell {
         if self.sidebar_visible && (pointer.is_some() || !ctrl) && self.list_peek_wants(pos, ctrl, cx) {
             self.hover_list_peek(pos, ctrl, false, f32::from(window.viewport_size().width), cx);
         }
-        let ctrl_on_page = ctrl && pointer.is_some() && !self.has_l3_modal(cx);
+        // What lies above the page keeps Ctrl from it.
+        let pointer = pointer.filter(|&pos| !ctrl || !(self.is_peek_blocked(cx) || self.is_over_sidebar_list(pos)));
+        let ctrl_on_page = ctrl && pointer.is_some();
         self.note_peek().clone().update(cx, |p, cx| p.follow_contents(ctrl_on_page, pos, cx));
         if let Some(ed) = self.editor().cloned() {
             ed.update(cx, |ed, cx| ed.on_link_modifiers_changed(ctrl, pointer, window, cx));

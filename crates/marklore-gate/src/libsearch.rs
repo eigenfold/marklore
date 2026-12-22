@@ -1108,7 +1108,8 @@ impl Shell {
             s.hierarchy.scroll_to_top();
         }
         if !keep {
-            self.dismiss_search_peek(cx);
+            // Also the card of a tree row: the results take the tree's place.
+            self.dismiss_list_peek(cx);
         }
         cx.notify();
     }

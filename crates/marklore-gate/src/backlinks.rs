@@ -1445,6 +1445,8 @@ impl Editor {
             .collect();
         if prev_counts != next_counts {
             self.outline_dirty = true;
+            // The row waiting for its preview may be another entry now.
+            self.stop_backlinks_wait();
         }
         let close_card = self
             .backlinks
@@ -1453,6 +1455,12 @@ impl Editor {
             .is_some_and(|open| self.backlinks.target_for_block(open.block_ix).is_none());
         if close_card {
             self.backlinks.card = None;
+            if let Some(pk) = self.note_peek().cloned() {
+                // Later: this runs while the window is drawn.
+                cx.defer(move |cx| {
+                    pk.update(cx, |p, cx| p.is_backlink_active() && p.dismiss(false, None, cx));
+                });
+            }
         }
 
         // 2. Outgoing broken links: anchors in the note here, the rest (index and disk) off the UI thread.
