@@ -3372,6 +3372,39 @@ mod suite {
     }
 
     #[test]
+    fn a_new_index_page_names_each_folder_by_the_heading_of_its_own_index() {
+        let root = temp_dir("new-index-headings");
+        let folder = |name: &str, index: Option<(&str, &str)>| {
+            fs::create_dir_all(root.join(name)).unwrap();
+            if let Some((file, text)) = index {
+                fs::write(root.join(name).join(file), text).unwrap();
+            }
+        };
+        folder("01-intro", Some(("_目录.md", "# Notes [draft]\n\n- [A](a.md)\n")));
+        folder("02-book", Some(("SUMMARY.md", "- [A](a.md)\n")));
+        folder("03-plain", None);
+        fs::write(root.join("note.md"), "# Another title\n").unwrap();
+
+        let index = create_index(&root, &root).unwrap();
+        let text = fs::read_to_string(&index).unwrap();
+        let entries: Vec<&str> = text.lines().filter(|l| l.starts_with("- ")).collect();
+        assert_eq!(
+            entries,
+            [
+                r"- [Notes \[draft\]](01-intro/_目录.md)",
+                "- [02-book](02-book/SUMMARY.md)",
+                "- [03-plain](03-plain/)",
+                "- [note](note.md)",
+            ]
+        );
+        let shown: Vec<_> = parse_index(&text).entries.iter().map(|e| unescape_index_title(&e.text)).collect();
+        assert_eq!(shown, ["Notes [draft]", "02-book", "03-plain", "note"]);
+        let title = format!("# {}", root.canonicalize().unwrap().file_name().unwrap().to_string_lossy());
+        assert_eq!(text.lines().next(), Some(title.as_str()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn create_folder_with_index_and_checked_recycle() {
         assert_eq!(starter_index_name_for(None), "_目录.md");
         assert_eq!(starter_index_name_for(Some("_目录.md")), "_目录.md");

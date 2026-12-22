@@ -967,16 +967,19 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Tab {
         let observer = self.observe_editor(&editor, cx);
-        Tab {
+        let mut tab = Tab {
             id: TabId::next(),
             path,
             body: TabBody::Editor(editor),
             dirty: false,
             untitled,
+            index_heading: None,
             group_id: None,
             focus: cx.focus_handle(),
             _observer: Some(observer),
-        }
+        };
+        tab.sync_index_heading(cx);
+        tab
     }
 
     pub(crate) fn insert_tab(&mut self, path: PathBuf, editor: Entity<Editor>, untitled: bool, cx: &mut Context<Self>) -> usize {
@@ -2237,12 +2240,7 @@ impl Shell {
 
     pub(crate) fn sync_window_title(&mut self, window: &mut Window) {
         let active = self.active_tab().filter(|t| !t.is_start());
-        let name = active.and_then(|t| if t.untitled {
-            Some(marklore_core::i18n::t(crate::appshell::UNTITLED).to_string())
-        } else {
-            let n = t.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            (!n.is_empty()).then_some(n)
-        });
+        let name = active.map(crate::tabbar_ext::tab_display_name);
         let dirty = active.is_some_and(|t| t.dirty);
         let mut title = crate::winchrome::window_title(name.as_deref(), dirty);
         if self.disk.kept_session.is_some() {

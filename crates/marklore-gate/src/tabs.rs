@@ -120,6 +120,9 @@ pub(super) struct Tab {
     pub body: TabBody,
     pub dirty: bool,
     pub untitled: bool,
+    /// The heading of an index page, which names the tab instead of the file
+    /// (`tab_display_name`); none for any other tab.
+    pub index_heading: Option<String>,
     pub group_id: Option<String>,
     pub focus: FocusHandle,
     pub _observer: Option<Subscription>,
@@ -162,6 +165,22 @@ impl Tab {
             TabBody::Lazy(st) => st.generated,
             TabBody::Start => false,
         }
+    }
+
+    /// Whether the tab shows the index page a folder has as a file.
+    pub(crate) fn is_index_page(&self) -> bool {
+        self.is_note_tab() && !self.untitled && crate::indexview::is_index_file(&self.path)
+    }
+
+    /// Keeps `index_heading` as the page now has it; whether it changed.
+    pub(crate) fn sync_index_heading(&mut self, cx: &App) -> bool {
+        let heading = match self.editor() {
+            Some(ed) if self.is_index_page() => marklore_core::breadcrumb::leading_h1_title(&ed.read(cx).doc),
+            _ => None,
+        };
+        let changed = self.index_heading != heading;
+        self.index_heading = heading;
+        changed
     }
 
     pub(crate) fn has_changes(&self, cx: &App) -> bool {
@@ -682,7 +701,7 @@ fn tab_element(
         let is_folder = tab.is_generated_folder(cx);
         let tab_icon = if is_start {
             Some(Icon::Home)
-        } else if is_folder {
+        } else if is_folder || tab.is_index_page() {
             Some(Icon::Folder)
         } else {
             None

@@ -2727,15 +2727,16 @@ pub fn create_index(root: &Path, folder: &Path) -> Result<PathBuf, String> {
     }
     let entries = library::list(&root.canonicalize().unwrap_or_else(|_| root.to_path_buf()), &folder_canon)
         .map_err(|e| e.to_string())?;
-    let children: Vec<(String, bool, Option<String>)> = entries
+    let children: Vec<NewIndexChild> = entries
         .into_iter()
         .map(|e| {
-            let idx = if e.directory {
+            let index = if e.directory {
                 find_index_file(&e.path).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
             } else {
                 None
             };
-            (e.name, e.directory, idx)
+            let heading = index.as_ref().and_then(|_| library::folder_heading(&e.path));
+            NewIndexChild { name: e.name, folder: e.directory, index, heading }
         })
         .collect();
     let title = folder_canon

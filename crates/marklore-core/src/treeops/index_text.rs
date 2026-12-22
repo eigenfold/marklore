@@ -833,19 +833,25 @@ pub fn subtree_of(text: &str, name: &str) -> Vec<SubtreeItem> {
     out
 }
 
-pub fn new_index_text(title: &str, children: &[(String, bool, Option<String>)]) -> String {
+/// A note or folder listed on a new index page.
+pub struct NewIndexChild {
+    pub name: String,
+    pub folder: bool,
+    /// The file name of a folder's own index page.
+    pub index: Option<String>,
+    /// The heading of a folder's own index page, which its entry shows.
+    pub heading: Option<String>,
+}
+
+pub fn new_index_text(title: &str, children: &[NewIndexChild]) -> String {
     let mut lines = vec![format!("# {title}"), String::new()];
-    for (name, folder, child_index) in children {
-        let href = if *folder {
-            let mut h = format!("{}/", href_for(name, false));
-            if let Some(idx) = child_index {
-                h.push_str(&href_for(idx, false));
-            }
-            h
-        } else {
-            href_for(name, false)
-        };
-        lines.push(format!("- [{}]({href})", escape_index_title(title_for(name))));
+    for child in children {
+        let mut href = href_for(&child.name, child.folder);
+        if let Some(index) = child.index.as_deref().filter(|_| child.folder) {
+            href.push_str(&href_for(index, false));
+        }
+        let shown = child.heading.as_deref().filter(|h| child.folder && !h.trim().is_empty());
+        lines.push(format!("- [{}]({href})", escape_index_title(shown.unwrap_or_else(|| title_for(&child.name)))));
     }
     lines.push(String::new());
     lines.join("\n")

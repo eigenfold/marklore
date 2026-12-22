@@ -731,6 +731,7 @@ impl Shell {
             body: crate::tabs::TabBody::Start,
             dirty: false,
             untitled: false,
+            index_heading: None,
             group_id: None,
             focus: cx.focus_handle(),
             _observer: None,
