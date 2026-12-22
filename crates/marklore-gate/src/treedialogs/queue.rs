@@ -581,12 +581,14 @@ pub(crate) struct PendingDraftUndoUpdate {
     pub applied: treeops::AppliedDraftPatch,
 }
 
-pub(super) type DeferredUndo = (treeops::UndoBatch, u64, Vec<PendingDraftUndoUpdate>);
+/// What `save_last_move` keeps, and the id of the record it belongs to.
+pub(super) type DeferredUndo = (Option<treeops::UndoBatch>, u64, Vec<PendingDraftUndoUpdate>);
 
 pub(crate) struct AppliedOutcome {
     pub patched_count: usize,
     pub patched_links: usize,
     pub skipped_conflicts: usize,
+    pub recorded_move: bool,
     pub deferred_undo: Option<DeferredUndo>,
 }
 
@@ -598,22 +600,15 @@ async fn finish_deferred_undo(
     last_move_path: PathBuf,
     cx: &mut gpui::AsyncWindowContext,
 ) {
-    if let Some((mut undo, move_id, updates)) = deferred {
-        let updated = cx
+    if let Some((undo, move_id, updates)) = deferred {
+        let kept = cx
             .background_executor()
-            .spawn(async move {
-                let updates: Vec<_> = updates
-                    .into_iter()
-                    .map(|u| (u.path, u.live_before, u.applied))
-                    .collect();
-                if let Err(e) = undo.apply_draft_updates_and_save(&updates, &backups, &last_move_path) {
-                    crate::log(&format!("last move not kept: {e}"));
-                }
-                undo
-            })
+            .spawn(async move { save_last_move(undo, updates, &backups, &last_move_path) })
             .await;
         let _ = this.update_in(cx, |shell, window, cx| {
-            with_tree_queue(shell, |q| q.update_last_move_if_matching(move_id, updated));
+            if let Some(kept) = kept {
+                with_tree_queue(shell, |q| q.update_last_move_if_matching(move_id, kept));
+            }
             finish_tree_op(shell, true, close_window, window, cx);
         });
     }
@@ -1111,11 +1106,9 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
         .saturating_sub(outcome.rewritten_paths.len());
     let moved = !outcome.moves.is_empty();
     let failed = outcome.failed.clone();
-    let move_id_before = with_tree_queue(this_shell, |q| q.last_move_id());
     let applied = this_shell.apply_outcome_with_reloads(outcome, reloads, window, cx);
-    let (recorded_move, move_id) = with_tree_queue(this_shell, |q| {
-        (q.has_last_move() && q.last_move_id() != move_id_before, q.last_move_id())
-    });
+    let recorded_move = applied.recorded_move;
+    let move_id = with_tree_queue(this_shell, |q| q.last_move_id());
     let (patched, conflicts) = (applied.patched_count, applied.skipped_conflicts);
     let recovery_msg = crate::indexview::format_case_recovery_toast(&plan.case_recovery);
 
@@ -2299,7 +2292,6 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 let _ = this.update_in(cx, |shell, window, cx| {
                     match res {
                         Ok((outcome, reloads, changed, ai_err)) => {
-                            let has_undo = outcome.undo.is_some();
                             let failed = outcome.failed.clone();
                             let count = outcome.rewritten_count;
                             let applied =
@@ -2316,7 +2308,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 ),
                                 ai_err.as_deref(),
                             );
-                            shell.show_toast(msg, has_undo, cx);
+                            shell.show_toast(msg, applied.recorded_move, cx);
                         }
                         Err(e) => shell.show_toast(e, false, cx),
                     }

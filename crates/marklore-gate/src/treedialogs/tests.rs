@@ -1180,7 +1180,17 @@ mod suite {
     fn skipped_anchor_patch_alone_still_reports_the_conflict() {
         let _guard = tree_write_test_guard();
         let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-anchor-skip-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let (backups, last_move) = (dir.join(".backups"), dir.join("last-move"));
+        let scope = treeops::LinkScope { roots: std::slice::from_ref(&dir), excluded: &[] };
+        let moved = dir.join("Earlier.md");
+        std::fs::write(&moved, "# Earlier\n").unwrap();
+        let none = std::collections::HashMap::new();
+        let plan = treeops::plan_library_move(&dir, &moved, &dest, &none, scope).unwrap();
+        treeops::execute_library_move_with_undo(scope, &plan, false, true, &none, &backups, Some(&last_move)).unwrap();
+        let earlier = treeops::UndoBatch::load(&last_move).unwrap();
         let note = dir.join("New.md");
         let other = dir.join("Other.md");
         let draft = "See [page](New.md#old)\n";
@@ -1189,8 +1199,7 @@ mod suite {
         let drafts = std::collections::HashMap::from([(treeops::path_key(&other.to_string_lossy()), draft.to_owned())]);
         let (plan, outcome) = treeops::execute_saved_heading_rename(
             &dir, &note, "New", "Old", treeops::path_identity(&note).as_ref(),
-            treeops::LinkScope { roots: std::slice::from_ref(&dir), excluded: &[] },
-            true, &drafts, &dir.join(".backups"), None,
+            scope, true, &drafts, &backups, Some(&last_move),
         ).unwrap().unwrap();
         assert!(outcome.moves.is_empty() && outcome.disk_rewrites.is_empty());
         assert_eq!(outcome.draft_patches.len(), 1);
@@ -1205,20 +1214,80 @@ mod suite {
             let ed = reload_test_editor(other.clone(), draft, cx);
             s.insert_tab(other, ed.clone(), false, cx);
             ed.update(cx, |e, _| e.marked = Some(0..1));
+            let previous = with_tree_queue(s, |q| q.record_move(earlier.clone()));
             for kind in [
                 RenameSuccessKind::SavedHeading { editor_id: saved.entity_id() },
                 RenameSuccessKind::TreeOrIndex { affected_len: 1, update_links: true },
             ] {
                 let generation = s.toast_gen;
-                let _ = apply_rename_committed(s, &plan, outcome.clone(), OutcomeReloads::new(),
+                outcome.undo.as_ref().unwrap().save(&last_move).unwrap();
+                assert_ne!(treeops::UndoBatch::load(&last_move).as_ref(), Some(&earlier));
+                let deferred = apply_rename_committed(s, &plan, outcome.clone(), OutcomeReloads::new(),
                     None, kind, None, None, window, cx);
                 assert_eq!(ed.read(cx).file_text(), draft);
                 assert!(s.toast_gen > generation);
                 let zero = t_plural(0, "已更新 {n} 篇笔记", "{n} note updated", "{n} notes updated");
                 assert_eq!(s.toast.as_ref().unwrap().message, Shell::with_conflicts(zero, conflicts));
+
+                // Nothing changed: the move before it is still the one to undo.
+                assert!(!s.toast.as_ref().unwrap().can_undo);
+                assert_eq!(s.last_move_token(), Some(previous));
+                assert_eq!(s.last_move.as_ref(), Some(&earlier));
+                let (undo, id, updates) = deferred.unwrap();
+                assert_eq!(id, previous);
+                assert_eq!(save_last_move(undo, updates, &backups, &last_move).as_ref(), Some(&earlier));
+                assert_eq!(treeops::UndoBatch::load(&last_move).as_ref(), Some(&earlier));
             }
         }).unwrap();
         drop(cx);
+        let mut kept = treeops::UndoBatch::load(&last_move).unwrap();
+        treeops::undo_last_move_recoverable(&mut kept, &drafts, &backups).unwrap();
+        assert!(moved.exists() && !dest.join("Earlier.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_move_is_undone_when_a_draft_being_typed_in_kept_its_old_link() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-move-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        let (backups, last_move) = (dir.join(".backups"), dir.join("last-move"));
+        let (target, other) = (dir.join("Target.md"), dir.join("Other.md"));
+        let draft = "See [T](Target.md)\n";
+        std::fs::write(&target, "# Target\n").unwrap();
+        std::fs::write(&other, "See\n").unwrap();
+        let drafts = std::collections::HashMap::from([(treeops::path_key(&other.to_string_lossy()), draft.to_owned())]);
+        let scope = treeops::LinkScope { roots: std::slice::from_ref(&dir), excluded: &[] };
+        let plan = treeops::plan_library_move(&dir, &target, &dest, &drafts, scope).unwrap();
+        let mut outcome =
+            treeops::execute_library_move_with_undo(scope, &plan, false, true, &drafts, &backups, Some(&last_move)).unwrap();
+        assert_eq!(outcome.draft_patches.len(), 1);
+        // No open tab moves, and following a move would write the app's own session file.
+        outcome.moves.clear();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, window, cx| {
+            let ed = reload_test_editor(other.clone(), draft, cx);
+            s.insert_tab(other, ed.clone(), false, cx);
+            ed.update(cx, |e, _| e.marked = Some(0..1));
+            let applied = s.apply_outcome_with_reloads(outcome, OutcomeReloads::new(), window, cx);
+            assert!(applied.recorded_move && applied.skipped_conflicts > 0);
+            assert_eq!(ed.read(cx).file_text(), draft);
+            let batch = match applied.deferred_undo {
+                Some((undo, _, updates)) => save_last_move(undo, updates, &backups, &last_move),
+                None => s.last_move.clone(),
+            };
+            let mut batch = batch.unwrap();
+            assert_eq!(treeops::UndoBatch::load(&last_move).as_ref(), Some(&batch));
+            let (undone, skipped) = treeops::undo_last_move_recoverable(&mut batch, &drafts, &backups).unwrap();
+            assert!(undone.draft_patches.is_empty() && skipped.is_empty());
+        }).unwrap();
+        drop(cx);
+        assert!(target.exists() && !dest.join("Target.md").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

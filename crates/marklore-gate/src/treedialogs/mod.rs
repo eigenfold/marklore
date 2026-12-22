@@ -886,6 +886,25 @@ pub struct ShellToast {
     pub gen_id: u64,
 }
 
+/// Saves the undo record that stays after a rename or move, with what its drafts took (`updates`).
+/// None when there is none to keep: the one saved ahead is removed.
+fn save_last_move(
+    mut undo: Option<UndoBatch>,
+    updates: Vec<PendingDraftUndoUpdate>,
+    backups: &Path,
+    file: &Path,
+) -> Option<UndoBatch> {
+    let updates: Vec<_> = updates.into_iter().map(|u| (u.path, u.live_before, u.applied)).collect();
+    let saved = match &mut undo {
+        Some(undo) => undo.apply_draft_updates_and_save(&updates, backups, file),
+        None => UndoBatch::forget(file),
+    };
+    if let Err(e) = saved {
+        crate::log(&format!("last move not kept: {e}"));
+    }
+    undo
+}
+
 pub(super) fn render_checkbox(
     id: &'static str,
     checked: bool,
@@ -2575,12 +2594,12 @@ impl Shell {
         for patch in &outcome.draft_patches {
             let key = treeops::path_key(&patch.path.to_string_lossy());
             patched_keys.insert(key.clone());
-            let mut live_before_and_applied = None;
+            let mut live_before_and_applied: Option<(String, treeops::AppliedDraftPatch)> = None;
             for ed in self.tabs.iter().filter_map(|t| (treeops::path_key(&t.path.to_string_lossy()) == key).then(|| t.editor()).flatten()) {
                 let live_before = ed.read(cx).file_text();
                 let applied = ed.update(cx, |ed, cx| ed.apply_draft_patch(patch, cx));
                 skipped_conflicts += applied.skipped_conflicts;
-                if live_before_and_applied.is_none() {
+                if live_before_and_applied.as_ref().is_none_or(|(_, kept)| kept.applied_edits.is_empty()) {
                     live_before_and_applied = Some((live_before, applied));
                 }
             }
@@ -2592,7 +2611,7 @@ impl Shell {
             }
             if undo.is_some()
                 && let Some((live_before, applied)) = live_before_and_applied
-                && live_before != patch.base_text
+                && (applied.applied_edits.is_empty() || live_before != patch.base_text)
                 && updated_keys.insert(key)
             {
                 pending_updates.push(PendingDraftUndoUpdate {
@@ -2689,13 +2708,19 @@ impl Shell {
         if !outcome.moves.is_empty() && let Err(e) = self.save_session_now(cx) {
             crate::log(&format!("session not written: {e}"));
         }
-        let deferred_undo = if let Some(undo) = undo {
+        // Only drafts were to change and none did: the record from before stays, and goes back to
+        // disk over the one this operation saved.
+        let nothing_changed = patched_count == 0
+            && undo.as_ref().is_some_and(|u| !u.draft_undos.is_empty() && u.moves.is_empty() && u.writes.is_empty());
+        let recorded_move = undo.is_some() && !nothing_changed;
+        let deferred_undo = undo.and_then(|undo| {
+            if nothing_changed {
+                return Some(queue::with_tree_queue(self, |q| (q.last_move().cloned(), q.last_move_id(), Vec::new())));
+            }
             let move_id = queue::with_tree_queue(self, |q| q.record_move(undo.clone()));
-            (!pending_updates.is_empty()).then_some((undo, move_id, pending_updates))
-        } else {
-            None
-        };
-        AppliedOutcome { patched_count, patched_links, skipped_conflicts, deferred_undo }
+            (!pending_updates.is_empty()).then_some((Some(undo), move_id, pending_updates))
+        });
+        AppliedOutcome { patched_count, patched_links, skipped_conflicts, recorded_move, deferred_undo }
     }
 
     pub(crate) fn with_conflicts(mut msg: String, skipped_conflicts: usize) -> String {

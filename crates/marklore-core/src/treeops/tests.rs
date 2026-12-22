@@ -2790,11 +2790,6 @@ mod suite {
         };
         #[cfg(not(windows))]
         let open_elsewhere = |file: &Path| File::open(file).unwrap();
-        let take_away = |_: usize, _: &Path| {
-            if cfg!(not(windows)) {
-                fs::rename(&root, &away).unwrap();
-            }
-        };
         let bring_back = || {
             if cfg!(not(windows)) {
                 fs::rename(&away, &root).unwrap();
@@ -2806,6 +2801,13 @@ mod suite {
         let plan = plan_library_move(&root, &root.join("Earlier.md"), &root.join("Dest"), &drafts, scope).unwrap();
         execute_library_move_with_undo(scope, &plan, false, true, &drafts, &backups, Some(&lmp)).unwrap();
         let earlier = UndoBatch::load(&lmp).unwrap();
+        let take_away = |_: usize, _: &Path| {
+            // The backup was made: this batch's own record is on disk already.
+            assert_ne!(UndoBatch::load(&lmp).unwrap(), earlier);
+            if cfg!(not(windows)) {
+                fs::rename(&root, &away).unwrap();
+            }
+        };
 
         let plan = test_plan_rename(&root, &root, "New.md", "New", &drafts).unwrap();
         let held = open_elsewhere(&root.join("New.md"));
