@@ -67,27 +67,7 @@ fn apply_wrap_aligns(blocks: &[marklore_core::Entry], places: &mut [Place]) {
     }
 }
 
-/// `isAnchorOnlyNode`: a block holding nothing but `<a id=…></a>` anchors.
-pub(crate) fn is_anchor(b: &Block) -> bool {
-    match b {
-        Block::Raw { source, kind: RawKind::Html } => {
-            let s = source.trim();
-            s.starts_with("<a ") && s.ends_with("</a>") && !s[3..s.len() - 4].contains('<')
-        }
-        Block::Paragraph(inl) => {
-            let mut anchors = 0;
-            for i in inl {
-                match i {
-                    Inline::Raw { source } if source.starts_with("<a ") || source == "</a>" => anchors += 1,
-                    Inline::Text { text, .. } if text.trim().is_empty() => {}
-                    _ => return false,
-                }
-            }
-            anchors > 0
-        }
-        _ => false,
-    }
-}
+pub(crate) use marklore_core::outline::is_anchor_only as is_anchor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockShape {
@@ -932,6 +912,16 @@ mod tests {
             text: text.to_string(),
             marks: Marks::default(),
         }])
+    }
+
+    #[test]
+    fn lines_of_anchors_take_no_room() {
+        for anchors in ["<a id=\"x\"></a>", "<a id=\"x\"></a>\n<a name=\"y\"></a>"] {
+            let doc = marklore_core::Document::open(&format!("a\n\n{anchors}\n\nb\n"));
+            let refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+            let anchor: Vec<bool> = places(&refs, 16.0).iter().map(|p| p.anchor).collect();
+            assert_eq!(anchor, [false, true, false], "{anchors}");
+        }
     }
 
     #[test]

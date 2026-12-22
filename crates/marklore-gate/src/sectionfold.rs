@@ -96,17 +96,27 @@ pub struct Section {
     /// "N 块": blocks under it, a nested section counting its own blocks
     /// (not its heading), link-target-only blocks not at all.
     pub blocks: usize,
-    /// The thematic break that ends it, when a rail turns into that break.
+    /// The thematic break that ends it, when a rail turns into that break
+    /// (`Sections::join_breaks`).
     closing: Option<ClosingBreak>,
 }
 
-/// A thematic break that is the last block of one or more sections. The rail
-/// of the outermost of them turns into it; the others stop at the text above.
+/// A thematic break that is the last block of one or more sections.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ClosingBreak {
     block: usize,
-    /// This section's rail is the one that turns into the break.
-    joined: bool,
+    rail: BreakRail,
+}
+
+/// What the rail of a section does at the break that ends it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BreakRail {
+    /// Turns into the break: the outermost section that ends there.
+    Joins,
+    /// Stops at the text above: the sections inside that one.
+    Stops,
+    /// As `Stops`, but only the heading is above: there is no rail to draw.
+    Bare,
 }
 
 /// The sections of a note.
@@ -160,15 +170,23 @@ impl Sections {
     /// Finds the thematic breaks that end sections and the rail each joins:
     /// that of the outermost section ending there, which the level of the next
     /// heading decides (the end of the note ends them all). Never the rail of
-    /// the heading right above the break. Link targets count as nothing.
-    fn join_breaks(&mut self, blocks: &[&Block]) {
+    /// the heading right above the break. Link targets and definitions, which
+    /// are not shown in their place, count as nothing. In a piece of a note
+    /// (`partial`), a break that a section missing from it may end on as well
+    /// joins none.
+    pub(crate) fn join_breaks(&mut self, doc: &marklore_core::Document, footnotes: &FootnoteIndex, partial: bool) {
         for own in 0..self.list.len() {
             let (head, end) = (self.list[own].head, self.list[own].end);
-            if self.list.get(own + 1).is_some_and(|next| next.head < end) {
+            let next = self.list.get(own + 1).map(|n| (n.head, n.level));
+            if next.is_some_and(|(at, _)| at < end) {
                 continue; // Its last block is in a section nested in it.
             }
-            let mut body = (head + 1..end).rev().filter(|&b| !crate::sections::is_anchor(blocks[b]));
-            let Some(block) = body.next().filter(|&b| matches!(blocks[b], Block::Raw { kind: RawKind::Rule, .. })) else {
+            let mut body = (head + 1..end)
+                .rev()
+                .filter(|&b| !footnotes.is_def_block(b) && !crate::sections::is_anchor(&doc.blocks[b].block));
+            let Some(block) =
+                body.next().filter(|&b| matches!(doc.blocks[b].block, Block::Raw { kind: RawKind::Rule, .. }))
+            else {
                 continue;
             };
             let under_heading = body.next().is_none();
@@ -178,10 +196,28 @@ impl Sections {
             if under_heading && ending.len() == 1 {
                 continue;
             }
+            let outer = &self.list[ending[ending.len() - 1]];
+            if partial && outer.parent.is_none() && next.is_none_or(|(_, level)| level < outer.level) {
+                continue;
+            }
             for (i, &s) in ending.iter().enumerate() {
-                self.list[s].closing = Some(ClosingBreak { block, joined: i + 1 == ending.len() });
+                let rail = if i + 1 == ending.len() {
+                    BreakRail::Joins
+                } else if i == 0 && under_heading {
+                    BreakRail::Bare
+                } else {
+                    BreakRail::Stops
+                };
+                self.list[s].closing = Some(ClosingBreak { block, rail });
             }
         }
+    }
+
+    /// The heading id of the section whose rail turns into the break `block`.
+    #[cfg(test)]
+    pub(crate) fn joined_at(&self, block: usize) -> Option<&str> {
+        let joins = Some(ClosingBreak { block, rail: BreakRail::Joins });
+        self.list.iter().find(|s| s.closing == joins).map(|s| s.key.as_str())
     }
 
     /// The sections holding block `ix`, innermost first (its own section
@@ -379,6 +415,15 @@ pub fn summary(count: usize) -> String {
     marklore_core::i18n::t_plural(count, "{n} 块", "{n} block", "{n} blocks")
 }
 
+/// Where a break that ends a section is: the top of its row (the end of the
+/// text above) and the lower edge of what shows it, which for a section on
+/// the move is that of its clip.
+#[derive(Clone, Copy)]
+struct BreakRow {
+    top: Pixels,
+    edge: Pixels,
+}
+
 /// Per-editor state for the continuous Read-mode section rail overlay.
 #[derive(Default)]
 struct RailLayerState {
@@ -391,6 +436,8 @@ struct RailLayerState {
     places_rc: RefCell<Option<(u64, usize, u32, u64, Rc<Vec<crate::sections::Place>>)>>,
     folded_rc: RefCell<Option<(u64, Rc<HashSet<String>>)>>,
     control_rects: RefCell<Vec<Bounds<Pixels>>>,
+    /// The breaks painted inside the clip of a moving section, by block.
+    clip_breaks: RefCell<HashMap<usize, BreakRow>>,
     #[cfg(feature = "shot")]
     paint_count: Cell<usize>,
     #[cfg(feature = "shot")]
@@ -465,9 +512,7 @@ fn guide_ink(p: &crate::theme::Palette, folded: bool, hot: bool) -> Hsla {
 pub(crate) fn build_sections(doc: &marklore_core::Document) -> Sections {
     let heads = marklore_core::outline::section_headings(doc);
     let blocks: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
-    let mut map = Sections::build(&heads, blocks.len(), |b| !crate::sections::is_anchor(blocks[b]));
-    map.join_breaks(&blocks);
-    map
+    Sections::build(&heads, blocks.len(), |b| !crate::sections::is_anchor(blocks[b]))
 }
 
 impl Editor {
@@ -478,7 +523,15 @@ impl Editor {
                 return map.clone();
             }
         }
-        let map = Rc::new(build_sections(&self.doc));
+        let mut map = build_sections(&self.doc);
+        if self.footnotes_rev == self.doc_rev {
+            map.join_breaks(&self.doc, &self.footnotes, false);
+        } else {
+            // Asked for between an edit and the next frame, which brings the
+            // index up to date: the map is kept, so it takes one of its own.
+            map.join_breaks(&self.doc, &FootnoteIndex::build(&self.doc), false);
+        }
+        let map = Rc::new(map);
         self.modes.folds.map = Some((self.doc_rev, map.clone()));
         map
     }
@@ -1370,6 +1423,7 @@ fn collect_rail_geoms(
     places: &[crate::sections::Place],
     folded: &HashSet<String>,
     animating_sections: &HashSet<String>,
+    clip_breaks: &HashMap<usize, BreakRow>,
     footnotes: &FootnoteIndex,
     block_slots: Option<&[Option<(usize, usize)>]>,
     head0_extra: Pixels,
@@ -1385,6 +1439,18 @@ fn collect_rail_geoms(
             Some(map) => map.get(b).copied().flatten(),
             None => Some((b, b)),
         }
+    };
+    // Where the break ending `sec` is in the clip of the section on the move
+    // that ends there too. A row left over from an earlier move is not read,
+    // nor is any for a section whose own heading is in the clip.
+    let clip_row = |sec: &Section| {
+        let block = sec.closing?.block;
+        let moving = !animating_sections.is_empty()
+            && !hidden.get(sec.head).copied().unwrap_or(false)
+            && sections.chain(block).into_iter().map(|a| &sections.list[a]).any(|a| {
+                a.closing.is_some_and(|c| c.block == block) && animating_sections.contains(&a.key)
+            });
+        if moving { clip_breaks.get(&block).copied() } else { None }
     };
     let mut out = Vec::new();
     for (s, sec) in sections.list.iter().enumerate() {
@@ -1415,12 +1481,13 @@ fn collect_rail_geoms(
         } else {
             (None, viewport.top(), viewport.top(), None)
         };
-        let (line_bottom, sec_bottom, rule_join) = if is_folded {
+        let (line_bottom, sec_bottom, break_row) = if is_folded {
             let Some((hy, hh)) = head_span else { continue };
             let pad = if Some(head_slot) == last_visible { bottom_pad } else { px(0.0) };
             let sb = (hy + hh - pad).max(line_top + px(STUB));
             let lb = if is_animating { sb } else { line_top + px(STUB) };
-            (lb, sb, None)
+            let row = if is_animating { clip_row(sec) } else { None };
+            (lb, sb, row)
         } else {
             let last_ix = last_visible_in_section(sec, |b| {
                 !hidden.get(b).copied().unwrap_or(false)
@@ -1437,7 +1504,6 @@ fn collect_rail_geoms(
             } else {
                 let span = if last_slot == head_slot { head_span } else { item_span(last_slot) };
                 let Some((ly, lh)) = span else { continue };
-                let last_place = places.get(last_ix).copied().unwrap_or_default();
                 let pad = if Some(last_slot) == last_visible { bottom_pad } else { px(0.0) };
                 let last_extra = if last_slot == 0 { head0_extra } else { px(0.0) };
                 let bottom = if Some(last_slot) == last_visible {
@@ -1445,25 +1511,42 @@ fn collect_rail_geoms(
                 } else {
                     ly + lh
                 };
-                match sec.closing.filter(|c| c.block == last_ix) {
-                    Some(c) if c.joined => {
-                        let stroke_y = ly + px(last_place.space_above + RULE_PAD_EM * body_px);
-                        let hr_left = col_left + px(last_place.indent);
-                        let hr_w = (col_right - hr_left).max(px(0.0));
-                        let rj = RuleJoinGeom {
-                            hr_bounds: Bounds::new(point(hr_left, stroke_y), size(hr_w, px(1.0))),
-                            reach: last_place.indent - (head_place.indent - AXIS) + 0.5,
-                        };
-                        (stroke_y, bottom, Some(rj))
-                    }
-                    // The rail and the area that points at this section stop
-                    // above the break. Pointing at the break points at the section
-                    // it is joined to, so the line and that rail share one tint.
-                    Some(_) => (ly, ly, None),
-                    None => (bottom, bottom, None),
-                }
+                let row = if sec.closing.is_some_and(|c| c.block == last_ix) {
+                    Some(BreakRow { top: ly, edge: bottom })
+                } else {
+                    clip_row(sec)
+                };
+                (bottom, bottom, row)
             }
         };
+        let (line_bottom, sec_bottom, rule_join) = match sec.closing.zip(break_row) {
+            Some((c, row)) if c.rail == BreakRail::Joins => {
+                let place = places.get(c.block).copied().unwrap_or_default();
+                let stroke_y = row.top + px(place.space_above + RULE_PAD_EM * body_px);
+                if stroke_y + px(1.0) <= row.edge.min(line_bottom) {
+                    let hr_left = col_left + px(place.indent);
+                    let hr_w = (col_right - hr_left).max(px(0.0));
+                    let rj = RuleJoinGeom {
+                        hr_bounds: Bounds::new(point(hr_left, stroke_y), size(hr_w, px(1.0))),
+                        reach: place.indent - (head_place.indent - AXIS) + 0.5,
+                    };
+                    (stroke_y, sec_bottom, Some(rj))
+                } else {
+                    // The clip's edge covers the break: down to that edge.
+                    (line_bottom, sec_bottom, None)
+                }
+            }
+            // The rail and the area that points at this section stop above
+            // the break. Pointing at the break points at the section it is
+            // joined to, so the line and that rail share one tint.
+            Some((_, row)) => {
+                let stop = row.top.min(line_bottom);
+                (stop, stop, None)
+            }
+            None => (line_bottom, sec_bottom, None),
+        };
+        let bare = (!is_folded || is_animating) && sec.closing.is_some_and(|c| c.rail == BreakRail::Bare);
+        let line_bottom = if bare { line_top } else { line_bottom };
         let hit_top = marker_y
             .map_or(viewport.top(), |my| my + px(HALF_HIT))
             .max(viewport.top());
@@ -1701,6 +1784,7 @@ impl gpui::Render for SectionRailView {
                     &prepaint_places,
                     &prepaint_folded,
                     &animating_sections,
+                    &prepaint_state.clip_breaks.borrow(),
                     &prepaint_footnotes,
                     prepaint_block_slots.as_deref().map(Vec::as_slice),
                     head0_extra,
@@ -2036,6 +2120,7 @@ fn build_section_rail(
     s: usize,
     ix: usize,
     joined: bool,
+    bare: bool,
     heading: bool,
     is_folded: bool,
     place: crate::sections::Place,
@@ -2052,7 +2137,7 @@ fn build_section_rail(
     let p = crate::theme::palette();
     let mut join = None;
     let line_top = if heading { node + RAIL_GAP } else { 0.0 };
-    if heading || !is_folded {
+    if (heading || !is_folded) && !bare {
         let half_px = 0.5_f32;
         let line = div().absolute().left(px(axis - half_px)).top(px(line_top)).w(px(1.0));
         let rail = if is_folded {
@@ -2120,10 +2205,11 @@ pub(crate) fn render_preview_section_decor(
     for s in sections.chain(ix) {
         let sec = &sections.list[s];
         let closing = sec.closing.filter(|c| c.block == ix);
-        if closing.is_some_and(|c| !c.joined) {
+        if closing.is_some_and(|c| c.rail != BreakRail::Joins) {
             continue; // Its rail stops above this break.
         }
         let is_folded = folded.contains(&sec.key);
+        let bare = !is_folded && sec.closing.is_some_and(|c| c.rail == BreakRail::Bare);
         let head_place = places.get(sec.head).copied().unwrap_or_default();
         let axis = pad_x + head_place.indent - AXIS;
         let heading = sec.head == ix;
@@ -2134,7 +2220,7 @@ pub(crate) fn render_preview_section_decor(
         };
         let fill = guide_ink(p, is_folded, false);
         if let Some(j) = build_section_rail(
-            s, ix, closing.is_some(), heading, is_folded, place, top_pad, pad_x, axis, node, fill, style,
+            s, ix, closing.is_some(), bare, heading, is_folded, place, top_pad, pad_x, axis, node, fill, style,
             "preview-sec-rail", on_toggle.clone(), &mut out,
         ) {
             join = Some(j);
@@ -2195,6 +2281,16 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
         let ed_id = self.ed.entity_id();
         let fold_key = motion::FoldKey::Section(self.key.clone());
         let build_children = self.frame.need_measure || self.frame.cur_h > 0.5;
+        // The break that ends the section says where it is in the clip, as
+        // long as it is built, for the rails that end there.
+        let (rails, closing) = {
+            let folds = &self.ed.read(cx).modes.folds;
+            let sec = folds.map.as_ref().and_then(|(_, map)| map.list.get(self.sec_ix));
+            (folds.rails.clone(), sec.and_then(|sec| sec.closing).map(|c| c.block))
+        };
+        if let Some(block) = closing {
+            rails.clip_breaks.borrow_mut().remove(&block);
+        }
         let content: AnyElement = if build_children {
             let ed = self.ed.read(cx);
             let Some((_, map)) = ed.modes.folds.map.as_ref() else {
@@ -2246,6 +2342,18 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                     block_el = section_heading(j, block_el, folded);
                 }
                 let nested_summary = ed.section_summary(&self.ed, j);
+                let place_break = (closing == Some(j)).then(|| {
+                    let rails = rails.clone();
+                    canvas(
+                        move |b, window, _| {
+                            let row = BreakRow { top: b.top(), edge: window.content_mask().bounds.bottom() };
+                            rails.clip_breaks.borrow_mut().insert(j, row);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                });
                 let el = div()
                     .w_full()
                     .relative()
@@ -2254,6 +2362,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                     .children(decor)
                     .child(block_el)
                     .children(nested_summary)
+                    .children(place_break)
                     .into_any_element();
                 let block_h = place.space_above
                     + crate::sections::block_height_hint(
@@ -2620,7 +2729,8 @@ fn electron_visible_geoms(ed: &mut Editor) -> (Bounds<Pixels>, Pixels, Pixels, s
         &hidden,
         &ed.places,
         &ed.modes.folds.folded,
-        &HashSet::new(),
+        &ed.modes.folds.owner_id().map(motion::fold_animating_sections).unwrap_or_default(),
+        &ed.modes.folds.rails.clip_breaks.borrow(),
         &ed.footnotes,
         block_slots.as_deref(),
         head0_extra,
@@ -2817,24 +2927,34 @@ mod tests {
         assert_eq!(m.level_state(&f), (false, false));
     }
 
-    /// The heading whose rail turns into the note's one break ("": none does),
-    /// and those whose rails stop above it, innermost first.
-    fn rails_at_break(src: &str) -> (String, Vec<String>) {
+    /// The sections of `src` with their breaks joined; `partial`: `src` is a piece of a note.
+    fn joined_sections(src: &str, partial: bool) -> (marklore_core::Document, Sections) {
         let doc = marklore_core::Document::open(src);
-        let map = build_sections(&doc);
-        let is_rule = |b: &Block| matches!(b, Block::Raw { kind: RawKind::Rule, .. });
-        let ix = doc.blocks.iter().position(|e| is_rule(&e.block)).expect("a break");
-        let key = |joined: bool| {
-            map.chain(ix)
-                .into_iter()
-                .map(|s| &map.list[s])
-                .filter(|sec| sec.closing == Some(ClosingBreak { block: ix, joined }))
-                .map(|sec| sec.key.clone())
-                .collect::<Vec<_>>()
-        };
-        let joined = key(true);
-        assert!(joined.len() <= 1, "{src}");
-        (joined.concat(), key(false))
+        let mut map = build_sections(&doc);
+        map.join_breaks(&doc, &FootnoteIndex::build(&doc), partial);
+        (doc, map)
+    }
+
+    fn breaks(doc: &marklore_core::Document) -> Vec<usize> {
+        (0..doc.blocks.len()).filter(|&b| matches!(doc.blocks[b].block, Block::Raw { kind: RawKind::Rule, .. })).collect()
+    }
+
+    /// The heading whose rail turns into the note's one break ("": none does),
+    /// and those whose rails stop above it, innermost first ("bare": one with
+    /// nothing under its heading, so without a rail).
+    fn rails_at_break(src: &str, partial: bool) -> (String, Vec<String>) {
+        let (doc, map) = joined_sections(src, partial);
+        let ix = breaks(&doc)[0];
+        let (mut joined, mut above) = (String::new(), Vec::new());
+        for sec in map.chain(ix).into_iter().map(|s| &map.list[s]) {
+            match sec.closing.filter(|c| c.block == ix).map(|c| c.rail) {
+                Some(BreakRail::Joins) => joined += &sec.key,
+                Some(BreakRail::Stops) => above.push(sec.key.clone()),
+                Some(BreakRail::Bare) => above.push(format!("{} bare", sec.key)),
+                None => {}
+            }
+        }
+        (joined, above)
     }
 
     #[test]
@@ -2865,31 +2985,58 @@ mod tests {
             // Right after a heading: never that heading's own rail.
             ("## top\n\n---\n\n## next\n", "", &[]),
             ("## top\n\np\n\n### sub\n\n---\n\n### next\n", "", &[]),
-            ("## top\n\np\n\n### sub\n\n---\n\n## next\n", "top", &["sub"]),
+            ("## top\n\np\n\n### sub\n\n---\n\n## next\n", "top", &["sub bare"]),
+            ("# zero\n\n# top\n\n## sub\n\n### leaf\n\n---\n", "top", &["leaf bare", "sub"]),
+            // Two lines of link targets.
+            ("## top\n\np\n\n---\n\n<a id=\"x\"></a>\n<a id=\"y\"></a>\n\n## next\n", "top", &[]),
+            // Definitions are not shown in their place: no text after the break,
+            ("## top\n\np[^a]\n\n---\n\n[^a]: note\n\n## next\n", "top", &[]),
+            ("## top\n\np\n\n### sub\n\np\n\n---\n\n[x]: https://example.org\n", "top", &["sub"]),
+            // nor above it.
+            ("## top[^a]\n\n[^a]: note\n\n---\n\n## next\n", "", &[]),
+            ("## top\n\np\n\n### sub\n\n[x]: https://example.org\n\n---\n\n## next\n", "top", &["sub bare"]),
         ];
         for (src, joined, stopped) in table {
-            let (got, above) = rails_at_break(src);
+            let (got, above) = rails_at_break(src, false);
             assert_eq!(got, *joined, "{src}");
             assert_eq!(above, *stopped, "{src}");
         }
     }
 
     #[test]
+    fn a_piece_of_a_note_joins_a_break_only_where_it_can_know() {
+        let table: &[(&str, &str)] = &[
+            // The next heading is of the outermost level that ends: no section around it does.
+            ("## top\n\np\n\n---\n\n## next\n", "top"),
+            // A section that stays open is in the piece.
+            ("## top\n\np\n\n### sub\n\np\n\n---\n\n### next\n", "sub"),
+            // A `##` above the piece would end there too.
+            ("### sub\n\np\n\n---\n\n## next\n", ""),
+            // The next heading is not in the piece.
+            ("## top\n\np\n\n---\n", ""),
+        ];
+        for (src, joined) in table {
+            assert_eq!(rails_at_break(src, true).0, *joined, "{src}");
+            assert!(!rails_at_break(src, false).0.is_empty(), "{src}");
+        }
+    }
+
+    #[test]
     fn each_break_of_a_note_joins_its_own_rail() {
         // Breaks: before any section, amid A, ending A1 and so A, ending B, right under C.
-        let src = "p\n\n---\n\n## A\n\na\n\n---\n\nb\n\n### A1\n\nc\n\n---\n\n## B\n\nd\n\n---\n\n## C\n\n---\n";
-        let doc = marklore_core::Document::open(src);
-        let map = build_sections(&doc);
-        let breaks: Vec<usize> =
-            (0..doc.blocks.len()).filter(|&b| matches!(doc.blocks[b].block, Block::Raw { kind: RawKind::Rule, .. })).collect();
+        let (doc, map) = joined_sections(
+            "p\n\n---\n\n## A\n\na\n\n---\n\nb\n\n### A1\n\nc\n\n---\n\n## B\n\nd\n\n---\n\n## C\n\n---\n",
+            false,
+        );
+        let breaks = breaks(&doc);
         assert_eq!(breaks.len(), 5);
         let closing: Vec<_> = map.list.iter().map(|s| s.closing).collect();
         assert_eq!(
             closing,
             vec![
-                Some(ClosingBreak { block: breaks[2], joined: true }),
-                Some(ClosingBreak { block: breaks[2], joined: false }),
-                Some(ClosingBreak { block: breaks[3], joined: true }),
+                Some(ClosingBreak { block: breaks[2], rail: BreakRail::Joins }),
+                Some(ClosingBreak { block: breaks[2], rail: BreakRail::Stops }),
+                Some(ClosingBreak { block: breaks[3], rail: BreakRail::Joins }),
                 None,
             ]
         );
@@ -2899,16 +3046,23 @@ mod tests {
     /// 7 `## Next`, 8 p: the break ends Sub and Top, and joins Top's rail.
     const NESTED_BREAK: &str = "## Top\n\np\n\n### Before\n\nb\n\n### Sub\n\nq\n\n---\n\n## Next\n\nr\n";
 
-    /// The rails of `NESTED_BREAK` in Read mode with `folded` sections, each
-    /// block in a row of 100 px.
-    fn nested_rails(folded: &[&str]) -> (Vec<RailGeom>, Vec<crate::sections::Place>) {
-        let doc = marklore_core::Document::open(NESTED_BREAK);
-        let map = build_sections(&doc);
-        assert_eq!(map.list.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), ["top", "before", "sub", "next"]);
+    /// The rails of `src` in Read mode with `folded` sections, each block in a
+    /// row of 100 px. `moving`: a section on the move and the height of its
+    /// clip, which adds to the row of its heading.
+    fn rails_of(src: &str, folded: &[&str], moving: Option<(&str, f32)>) -> (Vec<RailGeom>, Vec<crate::sections::Place>) {
+        let (doc, map) = joined_sections(src, false);
         let blocks: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
         let places = crate::sections::places(&blocks, 16.0);
         let folded = set(folded);
-        let hidden: Vec<bool> = (0..blocks.len()).map(|b| map.hidden(b, &folded)).collect();
+        let animating = set(moving.map(|(key, _)| key).as_slice());
+        let away: HashSet<String> = folded.union(&animating).cloned().collect();
+        let hidden: Vec<bool> = (0..blocks.len()).map(|b| map.hidden(b, &away)).collect();
+        let clip = moving.map(|(key, h)| (map.list.iter().find(|s| s.key == key).expect("the moving section").head, h));
+        // A row in the clip is where it is in the unfolded note. Left over
+        // from the last move when nothing moves.
+        let rule = breaks(&doc)[0];
+        let edge = clip.map_or(px(10_000.0), |(head, h)| px((head + 1) as f32 * 100.0 + h));
+        let clip_breaks = HashMap::from([(rule, BreakRow { top: px(rule as f32 * 100.0), edge })]);
         let geoms = collect_rail_geoms(
             Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(900.0))),
             0..blocks.len(),
@@ -2918,8 +3072,9 @@ mod tests {
             &hidden,
             &places,
             &folded,
-            &HashSet::new(),
-            &FootnoteIndex::default(),
+            &animating,
+            &clip_breaks,
+            &FootnoteIndex::build(&doc),
             None,
             px(0.0),
             None,
@@ -2927,9 +3082,16 @@ mod tests {
             [16.0; 6],
             Some(blocks.len() - 1),
             px(0.0),
-            |ix| Some((px(ix as f32 * 100.0), px(100.0))),
+            |ix| {
+                let more = clip.filter(|(head, _)| *head == ix).map_or(0.0, |(_, h)| h);
+                Some((px(ix as f32 * 100.0), px(100.0 + more)))
+            },
         );
         (geoms, places)
+    }
+
+    fn nested_rails(folded: &[&str]) -> (Vec<RailGeom>, Vec<crate::sections::Place>) {
+        rails_of(NESTED_BREAK, folded, None)
     }
 
     #[test]
@@ -2971,6 +3133,55 @@ mod tests {
         assert!(rails[0].folded && rails[0].rule_join.is_none());
     }
 
+    /// Sub, whose rail stops above the break, and Top, whose rail joins it,
+    /// each folding and unfolding: from the page as it is unfolded to the page
+    /// as it is folded, the rails keep to the break until the clip covers it.
+    #[test]
+    fn rails_of_a_moving_section_end_at_the_break_in_its_clip() {
+        let (still, places) = nested_rails(&[]);
+        let stroke = still[0].line_bottom;
+        assert!(stroke > px(630.0) && places[6].space_above > 20.0);
+        for folded in [&["sub"][..], &[]] {
+            let rails = |h: f32| {
+                let (rails, _) = rails_of(NESTED_BREAK, folded, Some(("sub", h)));
+                (rails[0].rule_join.map(|j| j.hr_bounds.top()), rails[0].line_bottom, rails[2].line_bottom)
+            };
+            // The clip shows q and the break: as on the page at rest.
+            assert_eq!(rails(200.0), (Some(stroke), stroke, px(600.0)), "{folded:?}");
+            assert_eq!(rails(f32::from(stroke) - 498.0), (Some(stroke), stroke, px(600.0)), "{folded:?}");
+            // Its edge has covered the break, then the end of the text.
+            assert_eq!(rails(f32::from(stroke) - 501.0), (None, stroke - px(1.0), px(600.0)), "{folded:?}");
+            assert_eq!(rails(50.0), (None, px(550.0), px(550.0)), "{folded:?}");
+            assert_eq!(rails(0.0).1, nested_rails(&["sub"]).0[0].line_bottom, "{folded:?}");
+        }
+        for folded in [&["top"][..], &[]] {
+            let top = |h: f32| {
+                let (rails, _) = rails_of(NESTED_BREAK, folded, Some(("top", h)));
+                (rails[0].rule_join.map(|j| j.hr_bounds.top()), rails[0].line_bottom)
+            };
+            assert_eq!(top(600.0), (Some(stroke), stroke), "{folded:?}");
+            assert_eq!(top(510.0), (None, px(610.0)), "{folded:?}");
+        }
+    }
+
+    #[test]
+    fn a_heading_alone_above_a_joined_break_has_no_rail() {
+        // Blocks 0 `## Top`, 1 p, 2 `### Sub`, 3 `---`, 4 `## Next`.
+        let src = "## Top\n\np\n\n### Sub\n\n---\n\n## Next\n";
+        let cases: [(&[&str], Option<(&str, f32)>); 3] =
+            [(&[], None), (&["sub"], Some(("sub", 100.0))), (&[], Some(("sub", 40.0)))];
+        for (folded, moving) in cases {
+            let (rails, _) = rails_of(src, folded, moving);
+            assert_eq!(rails[1].line_bottom, rails[1].line_top, "{folded:?}");
+            assert!(rails[1].hit_bottom <= rails[1].hit_top, "nothing to click either");
+            assert!(rails[1].marker_y.is_some());
+        }
+        assert!(rails_of(src, &[], None).0[0].rule_join.is_some());
+        // Folded, it has the stub every folded heading has.
+        let (rails, _) = rails_of(src, &["sub"], None);
+        assert_eq!(rails[1].line_bottom, rails[1].line_top + px(STUB));
+    }
+
     fn text_style() -> crate::textblock::TextStyle {
         let font = gpui::font("sans");
         crate::textblock::TextStyle {
@@ -2991,20 +3202,96 @@ mod tests {
 
     #[test]
     fn the_preview_card_joins_a_nested_break_as_the_page_does() {
-        let doc = marklore_core::Document::open(NESTED_BREAK);
-        let map = build_sections(&doc);
-        let blocks: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
-        let places = crate::sections::places(&blocks, 16.0);
-        let decor = |ix: usize| {
+        let decor = |src: &str, ix: usize| {
+            let (doc, map) = joined_sections(src, false);
+            let blocks: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+            let places = crate::sections::places(&blocks, 16.0);
             let (els, join, _) = render_preview_section_decor(
                 &map, &places, &HashSet::new(), ix, places[ix], places[ix].space_above, 24.0, &text_style(), Rc::new(|_, _| {}),
             );
             (els.len(), join.map(|j| j.reach))
         };
         // Beside the text: a line and a hit box for each of Top and Sub.
-        assert_eq!(decor(5), (4, None));
+        assert_eq!(decor(NESTED_BREAK, 5), (4, None));
         // Beside the break: Top's alone, bending into it.
-        assert_eq!(decor(6), (2, Some(NESTED_INSET + AXIS + 0.5)));
+        assert_eq!(decor(NESTED_BREAK, 6), (2, Some(NESTED_INSET + AXIS + 0.5)));
+        // Beside a heading: Top's line and hit box, and its own with the marker;
+        // no line of its own when the break is right under it.
+        assert_eq!(decor(NESTED_BREAK, 4), (5, None));
+        assert_eq!(decor("## Top\n\np\n\n### Sub\n\n---\n\n## Next\n", 2), (4, None));
+    }
+
+    /// The map is kept until the note changes, and follows a change that
+    /// leaves the break and all before it alone, asked for before a frame has
+    /// brought the note's other indexes up to date.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_join_follows_an_edit_below_the_break() {
+        gpui::TestAppContext::single().update(|cx| {
+            let ed = crate::editor::state_tests::test_editor("Note.md".into(), NESTED_BREAK, cx);
+            ed.update(cx, |ed, cx| {
+                let joined = |ed: &mut Editor| ed.sections().joined_at(6).map(str::to_string);
+                assert_eq!(joined(ed).as_deref(), Some("top"));
+                ed.apply_document_text(NESTED_BREAK.replace("## Next", "### Next"), true, cx);
+                assert_eq!(joined(ed).as_deref(), Some("sub"));
+                ed.apply_document_text(NESTED_BREAK.replace("## Next", "[^a]: note\n\n## Next"), true, cx);
+                assert_eq!(joined(ed).as_deref(), Some("top"));
+            });
+        });
+    }
+
+    /// A real fold, frame by frame: the corner stays where it was until the
+    /// clip's edge has covered the break.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_folding_section_keeps_the_corner_until_its_clip_covers_the_break() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 100, Default::default(), cx)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(900.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+        vcx.run_until_parked();
+        // The stroke Top's rail turns into, where that rail ends, and where Sub's does.
+        let rails = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, _| {
+                    let rails = electron_visible_geoms(e).4;
+                    let stroke = rails[0].rule_join.map(|j| f32::from(j.hr_bounds.top()));
+                    (stroke, f32::from(rails[0].line_bottom), f32::from(rails[2].line_bottom))
+                })
+            })
+        };
+        let near = |a: f32, b: f32| (a - b).abs() <= 1.0;
+        let (stroke, _, stop) = rails(vcx);
+        let stroke = stroke.expect("Top's rail joins the break");
+
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.toggle_section(2, cx)));
+        vcx.run_until_parked();
+        let moving = |vcx: &mut gpui::VisualTestContext| vcx.update(|_, _| motion::fold_has_active(ed.entity_id()));
+        assert!(moving(vcx));
+        let first = rails(vcx);
+        assert!(first.0.is_some_and(|y| near(y, stroke)), "the first frame keeps the corner: {first:?}, {stroke}");
+        assert!(near(first.2, stop), "and Sub's rail its end: {first:?}, {stop}");
+
+        let mut frames = 0;
+        while moving(vcx) {
+            assert!(frames < 400, "the fold did not end");
+            frames += 1;
+            let (join, top, sub) = rails(vcx);
+            match join {
+                Some(y) => assert!(near(y, stroke) && near(sub, stop), "frame {frames}"),
+                None => assert!(top <= stroke + 2.0 && sub <= stop + 1.0, "frame {frames}: {top} {sub}"),
+            }
+            vcx.update(|w, cx| {
+                w.simulate_next_frame(cx);
+                w.refresh();
+            });
+            vcx.run_until_parked();
+        }
+        let (join, top, _) = rails(vcx);
+        assert!(join.is_none() && top < stop, "folded: the break is gone and Top's rail ends with Sub's heading");
     }
 
     /// The painted page: pointing at the joined break tints the rail it is

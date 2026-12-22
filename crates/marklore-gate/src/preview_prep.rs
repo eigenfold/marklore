@@ -754,7 +754,9 @@ fn build_bundle_from_doc(
     is_partial: bool,
 ) -> (PreviewBundle, f64) {
     let _mem = crate::memprof::scope(crate::memprof::TAG_PREVIEW);
-    let sections = Arc::new(crate::sectionfold::build_sections(&doc));
+    let mut sections = crate::sectionfold::build_sections(&doc);
+    sections.join_breaks(&doc, &footnotes, is_partial);
+    let sections = Arc::new(sections);
     let hints_t = Instant::now();
     let hints = Arc::new(preview_height_hints(
         &doc,
