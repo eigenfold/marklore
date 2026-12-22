@@ -1318,86 +1318,63 @@ impl MultiExportDialog {
     }
 
     pub(super) fn step_choice_or_dropdown(&mut self, delta: isize) -> bool {
-        if self.running.is_some() || self.prompting || self.is_planning() {
-            return false;
-        }
-        self.reveal_focus = true;
-        if let Some(dd) = self.open_dropdown {
-            let len = match dd {
-                AdvancedDropdown::Theme => ExportThemePref::ALL.len(),
-                AdvancedDropdown::PaperSize => PAPER_SIZES.len(),
-            };
-            self.dropdown_highlight = step_choice_index(len, self.dropdown_highlight, delta);
-            return true;
-        }
-        match self.kb_focus {
-            Some(MultiExportFocus::Format) => {
-                let opts = self.format_choices();
-                if opts.len() > 1 {
-                    let cur = opts.iter().position(|(f, _)| *f == self.format).unwrap_or(0);
-                    let next = step_choice_index(opts.len(), cur, delta);
-                    self.set_format(opts[next].0);
-                    return true;
-                }
-                false
-            }
-            Some(MultiExportFocus::Theme) => {
-                let cur = ExportThemePref::ALL
-                    .iter()
-                    .position(|&t| t == self.theme_pref)
-                    .unwrap_or(0);
-                let next = step_choice_index(ExportThemePref::ALL.len(), cur, delta);
-                self.set_theme_pref(ExportThemePref::ALL[next]);
-                true
-            }
-            Some(MultiExportFocus::PaperSize) => {
-                let cur = PAPER_SIZES
-                    .iter()
-                    .position(|&s| s == self.paper_size)
-                    .unwrap_or(0);
-                let next = step_choice_index(PAPER_SIZES.len(), cur, delta);
-                self.set_paper_size(PAPER_SIZES[next]);
-                true
-            }
-            _ => false,
-        }
+        self.move_choice(ListStep::By(delta))
     }
 
     pub(super) fn set_choice_edge(&mut self, last: bool) -> bool {
+        self.move_choice(ListStep::Edge(last))
+    }
+
+    fn move_choice(&mut self, step: ListStep) -> bool {
         if self.running.is_some() || self.prompting || self.is_planning() {
             return false;
         }
-        self.reveal_focus = true;
+        let next = |len: usize, cur: usize| match step {
+            ListStep::By(delta) => step_choice_index(len, cur, delta),
+            ListStep::Edge(last) => if last { len - 1 } else { 0 },
+        };
         if let Some(dd) = self.open_dropdown {
             let len = match dd {
                 AdvancedDropdown::Theme => ExportThemePref::ALL.len(),
                 AdvancedDropdown::PaperSize => PAPER_SIZES.len(),
             };
-            self.dropdown_highlight =
-                step_list_cursor(None, ListStep::Edge(last), len, |_| true, ListEdge::Wrap).unwrap_or(0);
-            return true;
-        }
-        match self.kb_focus {
-            Some(MultiExportFocus::Format) => {
-                let opts = self.format_choices();
-                if let Some(&(fmt, _)) = if last { opts.last() } else { opts.first() } {
-                    self.set_format(fmt);
-                    return true;
+            let ix = next(len, self.dropdown_highlight);
+            if ix == self.dropdown_highlight {
+                return false;
+            }
+            self.dropdown_highlight = ix;
+        } else {
+            match self.kb_focus {
+                Some(MultiExportFocus::Format) => {
+                    let opts = self.format_choices();
+                    let cur = opts.iter().position(|(f, _)| *f == self.format).unwrap_or(0);
+                    let ix = next(opts.len(), cur);
+                    if ix == cur {
+                        return false;
+                    }
+                    self.set_format(opts[ix].0);
                 }
-                false
+                Some(MultiExportFocus::Theme) => {
+                    let cur = ExportThemePref::ALL.iter().position(|&t| t == self.theme_pref).unwrap_or(0);
+                    let ix = next(ExportThemePref::ALL.len(), cur);
+                    if ix == cur {
+                        return false;
+                    }
+                    self.set_theme_pref(ExportThemePref::ALL[ix]);
+                }
+                Some(MultiExportFocus::PaperSize) => {
+                    let cur = PAPER_SIZES.iter().position(|&s| s == self.paper_size).unwrap_or(0);
+                    let ix = next(PAPER_SIZES.len(), cur);
+                    if ix == cur {
+                        return false;
+                    }
+                    self.set_paper_size(PAPER_SIZES[ix]);
+                }
+                _ => return false,
             }
-            Some(MultiExportFocus::Theme) => {
-                let ix = if last { ExportThemePref::ALL.len() - 1 } else { 0 };
-                self.set_theme_pref(ExportThemePref::ALL[ix]);
-                true
-            }
-            Some(MultiExportFocus::PaperSize) => {
-                let ix = if last { PAPER_SIZES.len() - 1 } else { 0 };
-                self.set_paper_size(PAPER_SIZES[ix]);
-                true
-            }
-            _ => false,
         }
+        self.reveal_focus = true;
+        true
     }
 
     pub(super) fn commit_dropdown_highlight(&mut self) {

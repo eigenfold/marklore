@@ -948,6 +948,25 @@ mod tests {
     }
 
     #[test]
+    fn splitting_after_image_removal_keeps_the_other_items_in_a_fold() {
+        for eol in ["\n", "\r\n"] {
+            let head = "<details open>\n<summary>S</summary>\n\n";
+            let tail = "- [ref]: /url\n  _b_\n- last\n\n</details>\n\n[go][ref]\n";
+            let src = format!("{head}- ![A](a.png)\n\n  xy\n{tail}").replace('\n', eol);
+            let mut doc = Document::open(&src);
+            let line = ImageLine { block: 0, steps: vec![Step::Details(1), Step::List(0, 0)], cell: None };
+            let at = ImagePlace { line: line.clone(), index: 0 };
+            remove_image(&doc, at, Document::open).expect("removal").apply(&mut doc);
+            assert_eq!(doc.save(), format!("{head}- xy\n{tail}").replace('\n', eol));
+            doc.enter(&crate::edit::Caret { path: line, at: 1 });
+            let saved = doc.save();
+            assert_eq!(saved, format!("{head}- x\n\n- y\n{tail}").replace('\n', eol));
+            let back = Document::open(&saved);
+            assert_eq!(back.flat(&ImageLine::top(1)).unwrap().link_ranges()[0].1.dest, "/url");
+        }
+    }
+
+    #[test]
     fn removing_the_only_image_keeps_the_task_and_the_quote() {
         let removed = |src: &str, step: Step| {
             let mut doc = Document::open(src);

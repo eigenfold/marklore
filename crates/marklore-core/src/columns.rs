@@ -519,7 +519,7 @@ pub(crate) fn merge_columns(source: &str, orig: &[ColumnBlock], now: &[ColumnBlo
                 let after_full = format!("\n{after}\n");
                 crate::merge::splices(orig_col, &before_full, &after_full)
                     .into_iter()
-                    .find(|cand| parse_blocks(cand) == now[k].blocks)
+                    .find(|cand| crate::write::same_blocks(&now[k].blocks, &parse_blocks(cand)))
             });
             if let Some(cand) = spliced {
                 out.push_str(&cand);

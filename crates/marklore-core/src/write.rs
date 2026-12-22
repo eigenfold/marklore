@@ -623,10 +623,14 @@ pub fn write_with(block: &Block, escaping: bool) -> String {
     }
 }
 
-/// Whether `text` reads back as exactly `block`.
+/// Whether the writing reads back as the same blocks apart from list tightness.
+pub(crate) fn same_blocks(expected: &[Block], parsed: &[Block]) -> bool {
+    expected.len() == parsed.len()
+        && expected.iter().zip(parsed).all(|(a, b)| crate::merge::same_writing(a, b, None))
+}
+
 pub fn reads_as(text: &str, block: &Block) -> bool {
-    let back = parse_blocks(text);
-    back.len() == 1 && &back[0] == block
+    same_blocks(std::slice::from_ref(block), &parse_blocks(text))
 }
 
 /// A block written unescaped when that reads back as it, else escaped
@@ -852,6 +856,8 @@ mod tests {
             let [Block::List { items, .. }] = back.as_slice() else { panic!("{back:?}") };
             let [Block::Paragraph(_), Block::List { start, .. }] = items[0].blocks.as_slice() else { panic!("{back:?}") };
             assert_eq!(*start, Some(n));
+            let with_underscore = list(None, vec![text("foo_bar"), list(Some(n), vec![text("b")])]);
+            assert_eq!(write_block(&with_underscore), want.replace("- a", "- foo_bar"));
         }
     }
 
@@ -913,6 +919,29 @@ mod tests {
             let doc = Document::open(src);
             let Block::List { items, .. } = &doc.blocks[0].block else { panic!("{src:?}") };
             assert_eq!(items[0].blocks.len(), 1, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn a_blank_before_a_sublist_keeps_sibling_spelling_and_link_definitions() {
+        for eol in ["\n", "\r\n"] {
+            for (first, indent) in [("- foo_bar\n  - b", false), ("- foo_bar\n- ", true)] {
+                let siblings = "- [r]: /u\n  see [x][r]\n-   _c_\n";
+                let src = format!("{first}\n{siblings}").replace('\n', eol);
+                let mut doc = Document::open(&src);
+                if indent {
+                    let path = TextPath { block: 0, steps: vec![Step::List(1, 0)], cell: None };
+                    doc.indent(&Caret { path, at: 0 }).unwrap();
+                } else {
+                    let path = TextPath { block: 0, steps: vec![Step::List(0, 1), Step::List(0, 0)], cell: None };
+                    doc.delete_range(&path, 0, 1);
+                }
+                let saved = doc.save();
+                assert_eq!(saved, format!("- foo_bar\n\n  - \n{siblings}").replace('\n', eol));
+                let back = Document::open(&saved);
+                let link = TextPath { block: 0, steps: vec![Step::List(1, 0)], cell: None };
+                assert_eq!(back.flat(&link).unwrap().link_ranges()[0].1.dest, "/u");
+            }
         }
     }
 

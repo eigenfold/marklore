@@ -81,6 +81,25 @@ pub fn extract(src: &str) -> RefDefs {
     }
 }
 
+/// A list can hold definitions that have no node in the edited tree. Check
+/// the writing on its own: a document-wide resolver can mask their loss.
+pub(crate) fn keep_missing(source: &str, written: &mut String) {
+    if !source.contains("]:") {
+        return;
+    }
+    let parser = Parser::new_ext(source, crate::read::options());
+    let present = extract(written);
+    let mut missing: Vec<_> = parser.reference_definitions().iter()
+        .filter_map(|(label, def)| present.get(label).is_none().then(|| def.span.clone()))
+        .collect();
+    missing.sort_by_key(|span| span.start);
+    let gap = if source.contains("\r\n") { "\r\n\r\n" } else { "\n\n" };
+    for span in missing {
+        written.push_str(gap);
+        written.push_str(source[span].trim_end_matches(['\r', '\n']));
+    }
+}
+
 /// Returns `true` when a raw block `source` consists solely of one or more
 /// link reference definitions (`[id]: url ...`).
 pub fn is_link_ref_def_source(source: &str) -> bool {
