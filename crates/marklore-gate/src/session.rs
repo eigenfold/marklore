@@ -1055,6 +1055,11 @@ impl Shell {
         );
         match res {
             Ok(plan) => {
+                // An undo matching the last completed snapshot must still
+                // supersede a move whose write is in flight.
+                if plan.is_some() {
+                    self.disk.session_written.clear();
+                }
                 self.disk.draft_over_cap = over_cap;
                 Ok(plan)
             }
@@ -1091,8 +1096,10 @@ impl Shell {
         clear_debounce: bool,
     ) -> bool {
         let Ok(prepared) = this.update(cx, |shell, cx| {
-            if clear_debounce {
-                shell.disk.session_debounce = None;
+            if clear_debounce && let Some(task) = shell.disk.session_debounce.take() {
+                // The timer has fired. Dropping its task here would cancel
+                // the save when it yields to the background writer.
+                task.detach();
             }
             if shell.disk.closing {
                 return None;
@@ -3067,6 +3074,32 @@ mod tests {
             &[PathBuf::from(r"D:\lib")],
             |_| false,
         ));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn undo_before_the_move_write_finishes_still_saves_the_original_tab_path() {
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, "settings.json".into(), None, false);
+        shell.update(&mut cx, |s, _, cx| {
+            let path = PathBuf::from("old.md");
+            let ed = crate::editor::state_tests::test_editor(path.clone(), "text\n", cx);
+            s.insert_tab(path, ed, false, cx);
+            let original = s.capture_session(cx).unwrap().encode();
+            s.disk.session_written = original.clone();
+            assert!(s.prepare_session_write(MAX_SESSION_BYTES, cx).unwrap().is_none());
+
+            for (from, to) in [("old.md", "new.md"), ("new.md", "old.md")] {
+                crate::treedialogs::remap_tabs_for_moves(
+                    s, &[(from.into(), to.into())], &Default::default(), &HashSet::new(), cx,
+                );
+                let plan = s.prepare_session_write(MAX_SESSION_BYTES, cx).unwrap().unwrap();
+                assert_eq!(Session::decode(&plan.text).unwrap().tabs[0].path, PathBuf::from(to));
+                if to == "old.md" {
+                    assert_eq!(plan.text, original);
+                }
+            }
+        }).unwrap();
     }
 
     #[test]

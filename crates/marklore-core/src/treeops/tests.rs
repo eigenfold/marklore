@@ -3482,8 +3482,8 @@ mod suite {
         assert_eq!(parsed_titles, expected_titles);
         let scan_titles: Vec<_> = crate::index_list::scan_index(&text)
             .entries
-            .iter()
-            .map(|e| e.title.as_str())
+            .into_iter()
+            .map(|e| e.title)
             .collect();
         assert_eq!(scan_titles, expected_titles);
         let bc_entries = crate::breadcrumb::parse_folder_index(&text);
@@ -3521,13 +3521,13 @@ mod suite {
         assert_eq!(ex_treeops, ["Notes <!--", "After"]);
         let ex_list: Vec<_> = crate::index_list::scan_index(existing)
             .entries
-            .iter()
-            .map(|e| e.title.as_str())
+            .into_iter()
+            .map(|e| e.title)
             .collect();
         assert_eq!(ex_list, ["Notes <!--", "After"]);
         let ex_bc: Vec<_> = crate::breadcrumb::parse_folder_index(existing)
-            .iter()
-            .map(|e| e.text.as_str())
+            .into_iter()
+            .map(|e| e.text)
             .collect();
         assert_eq!(ex_bc, ["Notes <!--", "After"]);
 

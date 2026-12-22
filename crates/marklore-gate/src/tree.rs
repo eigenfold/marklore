@@ -2058,7 +2058,8 @@ fn render_tree_row(
     let btn_focused = focused && has_idx_btn && tree.focus_index_btn;
     let row_focused = focused && !btn_focused;
     let (row_edge, row_ring) = tree_view::row_focus_look(selected, current, row_focused, ctx.keyboard);
-    let show_closed = row.closed_count.filter(|_| !outside && !(directory && excluded));
+    let has_status = outside || (directory && excluded);
+    let show_closed = row.closed_count.filter(|_| !has_status);
     let hover_pad = icons::COMPACT_BOX + space::S1;
     let folder_right_pad = if has_idx_btn && (focused || show_closed.is_some()) {
         hover_pad
@@ -2125,7 +2126,7 @@ fn render_tree_row(
         .when(current || drop_into || row_hovered, |d| d.bg(p.hover))
         .when(hover_expands_pad && row_hovered, |d| d.pr(px(hover_pad)))
         .when_some(leading, |d, el| d.child(el))
-        .child(title_cell(tree, entry, ix, row_focused && tree.kb_tip, ctx))
+        .child(title_cell(tree, row, ix, row_focused && tree.kb_tip, has_status, ctx))
         .when(outside, |d| d.child(div().flex_none().ml(px(space::S1))
             .text_size(px(typography::CHROME_XS.size)).text_color(p.muted).child(t("不在笔记库中"))))
         .when(row.missing_count > 0, |d| {
@@ -2201,6 +2202,12 @@ fn render_tree_row(
     frame.child(button).into_any_element()
 }
 
+/// The dock estimate omits the badges. For those rows use the title's
+/// actual bounds after layout, including any translated status label.
+fn title_needs_measure(row: &Row, has_status: bool, max_glyphs_w: f32, min_box_w: f32) -> bool {
+    has_status || row.missing_count > 0 || row.closed_count.is_some() || max_glyphs_w >= min_box_w
+}
+
 /// Whether a one-line label `text_w` wide is cut off in a box `box_w` wide.
 fn is_clipped(text_w: f32, box_w: f32) -> bool {
     text_w > box_w + 0.5
@@ -2224,11 +2231,13 @@ fn library_path(root: Option<&Path>, path: &Path) -> String {
 /// path ends in the folder's name on disk.
 fn title_cell(
     tree: &Tree,
-    entry: &Entry,
+    row: &Row,
     ix: usize,
     focus_tip: bool,
+    has_status: bool,
     ctx: &tree_view::TreeRowRenderCtx,
 ) -> AnyElement {
+    let entry = &row.entry;
     let label: gpui::SharedString = entry.label.clone().into();
     let renamed = entry.directory && entry.label != entry.name;
     let already_clipped = tree.clipped.borrow().contains(&entry.path);
@@ -2244,7 +2253,7 @@ fn title_cell(
         - css::ARROW_GAP
         - css::NOTE_RIGHT
         - 24.0;
-    let need_measure = focus_tip || already_clipped || min_box_w <= 0.0 || max_glyphs_w >= min_box_w;
+    let need_measure = title_needs_measure(row, has_status, max_glyphs_w, min_box_w);
     if !focus_tip && !already_clipped && !need_measure && !renamed {
         return div()
             .relative()
@@ -2265,7 +2274,7 @@ fn title_cell(
         canvas(move |bounds, window, cx| {
             let box_w = f32::from(bounds.size.width);
             let was = clipped.borrow().contains(&path);
-            let now = if !was && max_glyphs_w <= box_w {
+            let now = if !was && !need_measure && max_glyphs_w <= box_w {
                 false
             } else {
                 let w = widths.borrow_mut().width_or_measure(&font.family, nav_size, window.scale_factor(), &label, || {

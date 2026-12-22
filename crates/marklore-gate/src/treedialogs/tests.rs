@@ -897,6 +897,27 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn cancelling_an_ordinary_save_as_keeps_the_pending_close() {
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, "settings.json".into(), None, false);
+        shell.update(&mut cx, |s, window, cx| {
+            let path = PathBuf::from("note.md");
+            let ed = reload_test_editor(path.clone(), "text\n", cx);
+            let ix = s.insert_tab(path, ed, false, cx);
+            s.save_as_dialog(ix, None, window, cx);
+            s.set_save_close_active(true);
+            s.disk.quit_after_close = true;
+        }).unwrap();
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        shell.update(&mut cx, |s, _, _| {
+            assert!(s.has_pending_save_close());
+            assert!(s.disk.quit_after_close);
+        }).unwrap();
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn save_as_resolves_breadcrumb_with_the_destination_root() {
         let _guard = tree_write_test_guard();
         let dir = std::env::temp_dir().join(format!("marklore-save-as-root-{}", std::process::id()));
@@ -1032,7 +1053,7 @@ mod suite {
                 assert!(s.tabs[ix].is_generated_folder(cx));
                 assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "gen-dir");
 
-                super::queue::upgrade_generated_editor_tab(s, ed_id, index_path.clone(), text.clone(), window, cx);
+                upgrade_generated_editor_tab(s, ed_id, index_path.clone(), text.clone(), window, cx);
                 assert!(!s.tabs[ix].is_generated_folder(cx));
                 assert!(s.tabs[ix].is_index_page());
                 assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "Upgraded Title");
@@ -1040,6 +1061,42 @@ mod suite {
             .unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn indent_rereads_an_index_when_the_watcher_has_not_loaded_the_external_edit() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-indent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("SUMMARY.md");
+        let stale = "- [A](a.md)\n- [B](b.md)\n";
+        let external = "- [Edited](a.md)\n- [B](b.md)\n";
+        std::fs::write(&path, external).unwrap();
+        std::fs::write(dir.join("a.md"), "a\n").unwrap();
+        std::fs::write(dir.join("b.md"), "b\n").unwrap();
+        let (index, text) = treeops::edit_tree_index(
+            &dir, &dir, "b.md", &treeops::IndexEdit::Indent, &Default::default(), &dir.join("backups"),
+        ).unwrap().unwrap();
+        let twins = treeops::CaseTwins::read([&index]);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(written, external);
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        let ed = shell.update(&mut cx, |s, _, cx| {
+            let ed = reload_test_editor(path.clone(), stale, cx);
+            s.insert_tab(path, ed.clone(), false, cx);
+            apply_tree_index_rewrite(s, &index, text, &twins, cx);
+            assert_eq!(ed.read(cx).file_text(), stale);
+            ed
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(ed.read(cx).file_text(), written);
+            assert_eq!(ed.read(cx).saved_text(), &written);
+        });
+        drop(cx);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(feature = "shot")]
@@ -1353,11 +1410,9 @@ mod suite {
         let drafts = std::collections::HashMap::from([(treeops::path_key(&other.to_string_lossy()), draft.to_owned())]);
         let scope = treeops::LinkScope { roots: std::slice::from_ref(&dir), excluded: &[] };
         let plan = treeops::plan_library_move(&dir, &target, &dest, &drafts, scope).unwrap();
-        let mut outcome =
+        let outcome =
             treeops::execute_library_move_with_undo(scope, &plan, false, true, &drafts, &backups, Some(&last_move)).unwrap();
         assert_eq!(outcome.draft_patches.len(), 1);
-        // No open tab moves, and following a move would write the app's own session file.
-        outcome.moves.clear();
         let drafts = if open { drafts } else { Default::default() };
 
         let mut cx = gpui::TestAppContext::single();
@@ -1369,10 +1424,19 @@ mod suite {
                 ed.update(cx, |e, _| e.marked = Some(0..1));
                 ed
             });
+            // No open tab moves. The snapshot is unchanged, and the draft size
+            // check must wait for the scheduled save too.
+            s.disk.session_written = s.capture_session(cx).unwrap_or_default().encode();
+            s.disk.session_on = true;
+            if let Some(ed) = &ed {
+                s.disk.draft_over_cap.insert(ed.entity_id());
+            }
             let applied = s.apply_outcome_with_reloads(outcome, OutcomeReloads::new(), window, cx);
+            assert!(s.disk.session_debounce.take().is_some());
             assert!(applied.recorded_move);
             assert_eq!(applied.skipped_conflicts > 0, open);
             if let Some(ed) = ed {
+                assert!(s.disk.draft_over_cap.contains(&ed.entity_id()));
                 assert_eq!(ed.read(cx).file_text(), draft);
             }
             let batch = match applied.deferred_undo {
@@ -1387,6 +1451,9 @@ mod suite {
             assert_eq!(treeops::UndoBatch::load(&last_move).as_ref(), Some(&batch));
             let (undone, skipped) = treeops::undo_last_move_recoverable(&mut batch, &drafts, &backups).unwrap();
             assert!(undone.draft_patches.is_empty() && skipped.is_empty());
+            s.apply_outcome_with_reloads(undone, OutcomeReloads::new(), window, cx);
+            assert!(s.disk.session_debounce.take().is_some());
+            assert_eq!(s.disk.draft_over_cap.is_empty(), !open);
         }).unwrap();
         drop(cx);
         assert!(target.exists() && !dest.join("Target.md").exists());
@@ -1428,10 +1495,11 @@ mod suite {
             let mut earlier = ahead.clone();
             earlier.links = true;
             let id = s.tree_queue.record_move(earlier.clone());
+            s.set_save_close_active(true);
             s.show_toast("kept your input", false, cx);
             let (backups, last_move) = (dir.join("backups"), last_move.clone());
             cx.spawn_in(window, async move |this, cx| {
-                finish_deferred_undo(&this, Some((Some(earlier), id, Vec::new())), false, backups, last_move, cx).await;
+                finish_deferred_undo(&this, Some((Some(earlier), id, Vec::new())), None, backups, last_move, cx).await;
             }).detach();
         }).unwrap();
         cx.run_until_parked();
@@ -1442,6 +1510,7 @@ mod suite {
             assert!(message.starts_with("kept your input"), "{message}");
             assert!(message.len() > "kept your input".len(), "the failed save is not told");
             assert!(s.tree_queue.last_move().unwrap().links, "the earlier move can still be undone");
+            assert!(s.has_pending_save_close(), "the unrelated save dialog still owns the close");
         }).unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2217,7 +2286,14 @@ mod suite {
 
         q.set_active_save_close(true);
         assert!(q.is_save_close());
+        q.begin_save(false);
+        q.clear_active(false);
+        assert!(q.is_save_close());
         q.set_active_save_close(false);
+        assert!(!q.is_save_close());
+        q.begin_save(true);
+        assert!(q.is_save_close());
+        q.clear_active(true);
         assert!(!q.is_save_close());
 
         let dummy_id = gpui::EntityId::from(1u64);

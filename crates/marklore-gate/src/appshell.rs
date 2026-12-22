@@ -839,12 +839,12 @@ impl Shell {
             self.set_save_close_active(true);
         }
         self.ask_new_path(req, window, cx, move |s, chosen, overwrite, w, cx| {
-            s.set_save_close_active(false);
+            if after.is_some() {
+                s.set_save_close_active(false);
+            }
             let Some(ix) = s.index_of(id) else { return };
             let Some(chosen) = chosen else {
-                s.disk.closing = false;
-                s.disk.quit_after_close = false;
-                s.tab_ext.pending_batch_close.clear();
+                s.cancel_save_close(after.is_some());
                 return s.restore_focus(w, cx);
             };
             s.enqueue_save_as_to(ix, &chosen, overwrite, after, w, cx);

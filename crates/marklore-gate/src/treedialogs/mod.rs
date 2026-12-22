@@ -1622,6 +1622,14 @@ impl Shell {
         self.tree_queue.set_active_save_close(closing);
     }
 
+    pub(crate) fn cancel_save_close(&mut self, closing: bool) {
+        if closing {
+            self.disk.closing = false;
+            self.disk.quit_after_close = false;
+            self.tab_ext.pending_batch_close.clear();
+        }
+    }
+
     pub(crate) fn record_marklore_save(
         &mut self,
         path: &Path,
@@ -1704,16 +1712,14 @@ impl Shell {
                 (t, overwrite_id)
             }
             Err(e) => {
-                self.disk.closing = false;
-                self.disk.quit_after_close = false;
+                self.cancel_save_close(after.is_some());
                 self.show_toast(tf!("保存失败：{}", e), false, cx);
                 self.restore_focus(window, cx);
                 return;
             }
         };
         let Some(folder) = t.parent().filter(|p| !p.as_os_str().is_empty()) else {
-            self.disk.closing = false;
-            self.disk.quit_after_close = false;
+            self.cancel_save_close(after.is_some());
             self.show_toast(marklore_core::i18n::t("保存失败：无效路径").to_string(), false, cx);
             self.restore_focus(window, cx);
             return;
@@ -1721,8 +1727,7 @@ impl Shell {
         let folder = match folder.canonicalize() {
             Ok(f) => f,
             Err(e) => {
-                self.disk.closing = false;
-                self.disk.quit_after_close = false;
+                self.cancel_save_close(after.is_some());
                 self.show_toast(
                     tf!(
                         "保存失败：{}：{}",
@@ -1737,8 +1742,7 @@ impl Shell {
             }
         };
         let Some(fname) = t.file_name() else {
-            self.disk.closing = false;
-            self.disk.quit_after_close = false;
+            self.cancel_save_close(after.is_some());
             self.show_toast(marklore_core::i18n::t("保存失败：无效路径").to_string(), false, cx);
             self.restore_focus(window, cx);
             return;
@@ -2562,6 +2566,7 @@ impl Shell {
             if excluded_changed || ai_changed || roots_changed {
                 self.apply_settings(next, window, cx);
             }
+            // Also schedules the session save after the tabs have followed the move.
             self.sync_library_services(cx);
             self.refresh_ai_marks(window, cx);
         }
@@ -2684,9 +2689,6 @@ impl Shell {
         }
         if let Some(lib) = self.library_index.clone() {
             lib.update(cx, |l, cx| l.on_folders_changed(None, cx));
-        }
-        if !outcome.moves.is_empty() && let Err(e) = self.save_session_now(cx) {
-            crate::log(&format!("session not written: {e}"));
         }
         // Only drafts were to change and none did: the record from before stays, and goes back to
         // disk over the one this operation saved.

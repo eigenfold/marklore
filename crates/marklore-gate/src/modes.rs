@@ -498,7 +498,7 @@ impl Editor {
         self.marked.is_some()
             || self.prop_card.editing.is_some()
             || self.math_pop.is_some()
-            || self.index_view.as_ref().is_some_and(|ix| ix.title_edit.is_some())
+            || self.index_view.as_ref().is_some_and(|ix| ix.has_inline_edit())
     }
 
     /// A text patch can merge ordinary draft edits, but rebuilding the
