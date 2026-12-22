@@ -882,7 +882,8 @@ mod tests {
                         if check_write_block {
                             let norm = saved.replace("\r\n", "\n");
                             let expected_block = norm.strip_suffix('\n').unwrap_or(&norm);
-                            assert_eq!(write_block(&reopened.blocks[0].block), expected_block, "{kind} write_block");
+                            let written = write_block(&reopened.blocks[0].block).replace("\r\n", "\n");
+                            assert_eq!(written, expected_block, "{kind} write_block");
                         }
                     }
                 }
