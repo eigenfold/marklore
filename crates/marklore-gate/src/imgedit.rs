@@ -2442,6 +2442,32 @@ mod tests {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn a_refused_removal_leaves_the_note_the_selection_and_undo_alone() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let src = "- [x] ![A](a.png)\n\n  > Quote\n";
+            let editor = crate::editor::state_tests::test_editor("refused.md".into(), src, cx);
+            let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::List(0, 0)], cell: None };
+            let at = ImagePlace { line, index: 0 };
+            let (rev, caret, anchor) = editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                ed.select_image(at.clone(), cx);
+                (ed.doc_rev, ed.caret.clone(), ed.anchor.clone())
+            });
+            let click = image_bar_click(editor.clone(), at.clone(), rev, Editor::remove_image);
+            click(&gpui::ClickEvent::default(), window, cx);
+            editor.update(cx, |ed, cx| {
+                assert_eq!((ed.file_text().as_str(), ed.doc_rev, ed.dirty), (src, rev, false));
+                assert_eq!(ed.img_edit.selected, Some(at));
+                assert!(ed.caret == caret && ed.anchor == anchor, "the image stays selected");
+                ed.undo(&crate::editor::Undo, window, cx);
+                assert_eq!((ed.file_text().as_str(), ed.doc_rev), (src, rev), "there is nothing to undo");
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn leaving_the_image_box_writes_only_the_fields_that_changed() {
         let mut cx = gpui::TestAppContext::single();
         cx.add_empty_window().update(|window, cx| {

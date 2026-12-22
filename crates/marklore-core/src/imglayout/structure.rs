@@ -237,14 +237,18 @@ fn replace_body(column: &mut Column, index: usize, count: usize, text: &str) -> 
 }
 
 fn block_text(doc: &Document, index: usize) -> Option<String> {
-    let e = doc.blocks.get(index)?;
-    Some(match e.origin.and_then(|k| doc.slots().get(k)).and_then(|s| Some((s.text.as_deref()?, &s.node))) {
+    Some(entry_text(doc, doc.blocks.get(index)?))
+}
+
+/// The text saving gives `e` in `doc`.
+fn entry_text(doc: &Document, e: &Entry) -> String {
+    match e.origin.and_then(|k| doc.slots().get(k)).and_then(|s| Some((s.text.as_deref()?, &s.node))) {
         Some((source, origin)) if origin == &e.block => source.to_owned(),
         Some((source, origin)) => crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
             crate::merge::merge(source, origin, &e.block)
         }),
         None => write::write_block(&e.block),
-    })
+    }
 }
 
 fn beside_block(doc: &Document, top: usize, image: LineImage, right: bool) -> Option<(Vec<Entry>, ImagePlace)> {
@@ -309,8 +313,8 @@ fn replace_line(
     Some(empty)
 }
 
-/// Whether the block at `path` is all its list item or quote holds, or stands before a block
-/// that would run into the marker or task checkbox without it.
+/// Whether the block at `path` is all its list item or quote holds, or stands before the item's
+/// sublist: without it the item or quote would go with its image, or the sublist run into the marker.
 fn holds_its_container(doc: &Document, path: &ImageLine) -> bool {
     let mut next = path.clone();
     match next.steps.last_mut() {
@@ -319,22 +323,66 @@ fn holds_its_container(doc: &Document, path: &ImageLine) -> bool {
     }
     match doc.node(&next) {
         None => true,
-        Some(block) => {
-            let Some(&Step::List(item_ix, 0)) = path.steps.last() else {
-                return false;
-            };
-            if matches!(block, Block::List { .. }) {
-                return true;
-            }
-            let mut list_path = path.clone();
-            list_path.steps.pop();
-            let is_task = matches!(
-                doc.node(&list_path),
-                Some(Block::List { items, .. }) if items.get(item_ix).is_some_and(|i| i.task.is_some())
-            );
-            is_task && !matches!(block, Block::Paragraph(_))
-        }
+        Some(block) => matches!(path.steps.last(), Some(Step::List(..))) && matches!(block, Block::List { .. }),
     }
+}
+
+/// `now`, the top-level block without the image line at `at`, if the note can hold it: saving
+/// must cut nothing but that line out of the block's text, and the rest must read back as `now`.
+/// `None` where Markdown has no such text (a quote beside a task's box is the task's text) or
+/// the block would be written anew. The blank line beside the image may be all that made its
+/// list loose, so a list that does not save loose is tried as a tight one.
+fn saved_without_line(doc: &Document, at: &ImageLine, mut now: Entry) -> Option<Entry> {
+    let before = block_text(doc, at.block)?;
+    let image_lines = write::write_block(doc.node(at)?).lines().count();
+    let saves = |now: &Entry| {
+        let after = entry_text(doc, now);
+        let back = read::with_ref_defs_arc(doc.ref_defs_arc(), || read::parse_blocks(&after));
+        let [back] = back.as_slice() else { return false };
+        cuts_lines(&before, &after, image_lines) && (now.block == *back || {
+            let mut read = now.block.clone();
+            drop_unwritten(&mut read);
+            read == *back
+        })
+    };
+    if saves(&now) {
+        return Some(now);
+    }
+    let (_, list) = at.steps.split_last()?;
+    match block_at_mut(&mut now.block, list)? {
+        Block::List { tight, .. } if !*tight => *tight = true,
+        _ => return None,
+    }
+    saves(&now).then_some(now)
+}
+
+/// What a list holds without a mark in its text: an empty paragraph reads back as nothing, and
+/// a list without any paragraph as tight.
+fn drop_unwritten(block: &mut Block) {
+    match block {
+        Block::List { tight, items, .. } => {
+            for item in items.iter_mut() {
+                item.blocks.retain(|b| *b != Block::empty_paragraph());
+                item.blocks.iter_mut().for_each(drop_unwritten);
+            }
+            *tight |= !items.iter().flat_map(|item| &item.blocks).any(|b| matches!(b, Block::Paragraph(_)));
+        }
+        Block::Quote(children) | Block::Details { children, .. } => children.iter_mut().for_each(drop_unwritten),
+        _ => {}
+    }
+}
+
+/// Whether `after` is `before` with one piece cut out that holds at most `lines` lines of text,
+/// blank lines and quote marks aside.
+fn cuts_lines(before: &str, after: &str, lines: usize) -> bool {
+    let (before, after) = (before.as_bytes(), after.as_bytes());
+    let Some(cut) = before.len().checked_sub(after.len()) else { return false };
+    let start = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+    let end = before.iter().rev().zip(after.iter().rev()).take_while(|(a, b)| a == b).count();
+    (after.len() - end..=start).any(|from| {
+        let text = |line: &&[u8]| line.iter().any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'>'));
+        before[from..from + cut].split(|b| *b == b'\n').filter(text).count() <= lines
+    })
 }
 
 fn remove(doc: &Document, at: &ImagePlace, mut line: Line) -> Option<Vec<Entry>> {
@@ -350,12 +398,17 @@ fn remove(doc: &Document, at: &ImagePlace, mut line: Line) -> Option<Vec<Entry>>
         let mut subtree = Document::from_blocks(vec![root.block.clone()]);
         subtree.blocks[0].origin = root.origin;
         let path = ImageLine { block: 0, ..at.line.clone() };
-        if line.images.is_empty() && holds_its_container(&subtree, &path) {
-            *subtree.node_mut(&path)? = Block::empty_paragraph();
-        } else if line.images.is_empty() {
-            subtree.remove_text_block(&path);
-        } else {
+        if !line.images.is_empty() {
             *subtree.node_mut(&path)? = patch_row(doc, &at.line, [(at.index, String::new())])?;
+            return Some(subtree.blocks);
+        }
+        if holds_its_container(&subtree, &path) {
+            *subtree.node_mut(&path)? = Block::empty_paragraph();
+        } else {
+            subtree.remove_text_block(&path);
+        }
+        if matches!(path.steps.last(), Some(Step::List(..) | Step::Quote(_))) {
+            return Some(vec![saved_without_line(doc, &at.line, subtree.blocks.pop()?)?]);
         }
         return Some(subtree.blocks);
     }
@@ -521,7 +574,8 @@ pub fn edit_image_attrs(doc: &Document, at: ImagePlace, src: &str, alt: &str, ti
 }
 
 /// Removes image `at` from its line/block (collapsing columns or keeping an
-/// empty paragraph if it was the sole block of the document).
+/// empty paragraph if it was the sole block of the document). `None` when the
+/// list or quote around it could not be saved without it (`saved_without_line`).
 pub fn remove_image(doc: &Document, at: ImagePlace) -> Option<LayoutEdit> {
     let line = document_line(doc, &at.line)?;
     let top = at.line.block;
@@ -741,36 +795,72 @@ mod tests {
     }
 
     #[test]
-    fn removing_the_only_image_of_a_task_keeps_a_following_quote_code_or_heading() {
-        let remove_first = |src: &str| {
-            let mut doc = Document::open(src);
-            let line = ImageLine { block: 0, steps: vec![Step::List(0, 0)], cell: None };
-            remove_image(&doc, ImagePlace { line, index: 0 }).expect("removal").apply(&mut doc);
-            doc
+    fn an_only_image_stays_where_the_rest_could_not_be_saved() {
+        let refused = |src: &str, steps: &[Step]| {
+            let doc = Document::open(src);
+            let line = ImageLine { block: 0, steps: steps.to_vec(), cell: None };
+            assert!(document_line(&doc, &line).is_some(), "no image in {src:?}");
+            assert!(remove_image(&doc, ImagePlace { line, index: 0 }).is_none(), "removed from {src:?}");
+            assert_eq!(doc.save(), src);
         };
-        for (body, kind) in [
-            ("  > Quote\n", "quote"),
-            ("  ```rs\n  let x = 1;\n  ```\n", "code"),
-            ("  ## Sub\n", "heading"),
+        let first = [Step::List(0, 0)];
+        let nested = [Step::List(0, 1), Step::List(0, 0)];
+        let quoted = [Step::Quote(0), Step::List(0, 0)];
+        for (marker, indent, steps, next) in [
+            ("- ", "  ", &first[..], ""),
+            ("* ", "  ", &first[..], ""),
+            ("1. ", "   ", &first[..], ""),
+            ("- a\n  - ", "    ", &nested[..], ""),
+            ("> - ", ">   ", &quoted[..], ""),
+            ("- ", "  ", &first[..], "- [ ] Next _b_\n"),
+            ("- ", "  ", &first[..], "\n- [ ] Next _b_\n"),
+            ("> - ", ">   ", &quoted[..], "> - Next _b_\n"),
         ] {
-            let src = format!("- [x] ![A](a.png)\n\n{body}");
-            let saved = remove_first(&src).save();
-            assert_eq!(saved, format!("- [x] \n\n{body}"), "{kind}");
-            let reopened = Document::open(&saved);
-            let Block::List { items, .. } = &reopened.blocks[0].block else {
-                panic!("expected list for {kind}: {:?}", reopened.blocks[0].block);
-            };
-            assert_eq!(items[0].task, Some(true), "{kind}");
-            let kept = items[0].blocks.iter().any(|b| match kind {
-                "quote" => matches!(b, Block::Quote(_)),
-                "code" => matches!(b, Block::Raw { kind: crate::model::RawKind::Code, .. }),
-                "heading" => matches!(b, Block::Heading { level: 2, .. }),
-                _ => unreachable!(),
-            });
-            assert!(kept, "missing {kind} block in {:?}", items[0].blocks);
+            // Beside the box each of these would be the task's text.
+            for body in ["> Quote", "```rs\nlet x = 1;\n```", "## Sub"] {
+                let body: String = body.lines().map(|line| format!("{indent}{line}\n")).collect();
+                refused(&format!("{marker}[x] ![A](a.png)\n{}\n{body}{next}", indent.trim_end()), steps);
+                refused(&format!("{marker}[x] ![A](a.png)\n{body}{next}"), steps);
+            }
         }
-        let para = remove_first("- [x] ![A](a.png)\n\n  Body\n");
-        assert_eq!(para.save(), "- [x] Body\n");
+        // The items around the image would be written anew.
+        refused("- [x] ![A](a.png)\n\n  - Sub\n- Next _b_\n", &first);
+        refused("- [x] ![A](a.png)\n- [ ] Next _b_\n", &first);
+        refused("- [x] \n  ## H\n- ![A](a.png)\n- b\n\n- c\n", &[Step::List(1, 0)]);
+        // `a` over a lone `-` is a heading.
+        refused("- a\n  - ![A](a.png)\n", &nested);
+    }
+
+    #[test]
+    fn a_note_without_its_only_image_reads_back_as_it_was_left() {
+        let first = [Step::List(0, 0)];
+        let quoted = [Step::Quote(0), Step::List(0, 0)];
+        for (src, steps, saved) in [
+            ("- [x] ![A](a.png)\n", &first[..], "- [x] \n"),
+            ("- ![A](a.png)\n\n- ![B](b.png)\n", &first[..], "- \n\n- ![B](b.png)\n"),
+            ("- [x] ![A](a.png)\n\n  Body\n", &first[..], "- [x] Body\n"),
+            ("- [x] ![A](a.png)\n\n  Body a_b\n\n- [ ] Next _b_\n", &first[..], "- [x] Body a_b\n\n- [ ] Next _b_\n"),
+            ("- [x] ![A](a.png)\n\n  - Sub\n", &first[..], "- [x] \n  - Sub\n"),
+            ("- ![A](a.png)\n\n  > Quote\n", &first[..], "- > Quote\n"),
+            ("> ![A](a.png)\n", &[Step::Quote(0)][..], "> \n"),
+            ("> ![A](a.png)\n>\n> Body\n", &[Step::Quote(0)][..], "> Body\n"),
+            ("> - [x] ![A](a.png)\n> - Next _b_\n", &quoted[..], "> - [x] \n> - Next _b_\n"),
+        ] {
+            let mut doc = Document::open(src);
+            let line = ImageLine { block: 0, steps: steps.to_vec(), cell: None };
+            remove_image(&doc, ImagePlace { line, index: 0 }).unwrap_or_else(|| panic!("refused in {src:?}")).apply(&mut doc);
+            assert_eq!(doc.save(), saved);
+            let mut reopened = Document::open(saved);
+            assert_eq!(reopened.blocks.len(), 1, "{saved:?}");
+            let live = doc.blocks[0].block.clone();
+            let mut read = live.clone();
+            drop_unwritten(&mut read);
+            let back = &reopened.blocks[0].block;
+            assert!(live == *back || read == *back, "{live:?} reads back from {saved:?} as {back:?}");
+            // Saving what was left again changes nothing.
+            reopened.blocks[0].block = live;
+            assert_eq!(reopened.save(), saved);
+        }
     }
 
     #[test]
