@@ -544,11 +544,11 @@ fn starts_below_box(item: &ListItem) -> bool {
         })
 }
 
-/// Whether the list's first line is a bare marker, spaces after it or not. Right under text that
-/// is no list: `-` makes the text a heading, and any other marker joins it.
-fn starts_bare(list: &Block, escaping: bool) -> bool {
-    let Block::List { items, .. } = list else { return false };
-    items.first().is_some_and(|item| {
+/// Whether the list needs a blank line under text. Its first line is a bare marker, spaces after
+/// it or not (`-` makes the text a heading, any other joins it), or its number is not 1 (joins it).
+pub(crate) fn joins_text_above(list: &Block, escaping: bool) -> bool {
+    let Block::List { start, items, .. } = list else { return false };
+    start.is_some_and(|n| n != 1) || items.first().is_some_and(|item| {
         item.task.is_none()
             && item.blocks.first().is_none_or(|b| {
                 matches!(b, Block::Paragraph(text) if write_paragraph_inlines(text, escaping)
@@ -577,7 +577,7 @@ fn write_item(item: &ListItem, marker: &str, tight: bool, escaping: bool) -> Str
         if k > 0 || starts_below_box(item) {
             let under_text = k > 0 && matches!(item.blocks[k - 1], Block::Paragraph(_));
             let close = body.len() == head
-                || (tight && matches!(b, Block::List { .. }) && !(under_text && starts_bare(b, escaping)));
+                || (tight && matches!(b, Block::List { .. }) && !(under_text && joins_text_above(b, escaping)));
             body.push_str(if close { "\n" } else { "\n\n" });
         }
         body.push_str(&write_with(b, escaping));
@@ -833,6 +833,53 @@ mod tests {
             assert_eq!(toggled.save(), "1. item!\n\n   ```rust\n   let a = 1;\n   ```\n");
             assert!(toggled.toggle_structure(&p, &p, Structure::Bullet).is_some());
             assert_eq!(toggled.save(), "- item!\n\n  ```rust\n  let a = 1;\n  ```\n");
+        }
+    }
+
+    #[test]
+    fn a_sublist_numbered_from_another_number_stays_a_list_under_text() {
+        let text = |s: &str| Block::Paragraph(vec![Inline::Text { text: s.into(), marks: Default::default() }]);
+        let list = |start, blocks| Block::List {
+            start,
+            marker: if start.is_some() { '.' } else { '-' },
+            tight: true,
+            items: vec![ListItem::new(None, blocks)],
+        };
+        for (n, want) in [(1, "- a\n  1. b"), (3, "- a\n\n  3. b"), (0, "- a\n\n  0. b")] {
+            let written = write_block(&list(None, vec![text("a"), list(Some(n), vec![text("b")])]));
+            assert_eq!(written, want);
+            let back = parse_blocks(&written);
+            let [Block::List { items, .. }] = back.as_slice() else { panic!("{back:?}") };
+            let [Block::Paragraph(_), Block::List { start, .. }] = items[0].blocks.as_slice() else { panic!("{back:?}") };
+            assert_eq!(*start, Some(n));
+        }
+    }
+
+    #[test]
+    fn an_emptied_first_item_leaves_the_paragraph_right_above_the_list_text() {
+        let top = |block| TextPath { block, steps: vec![Step::List(0, 0)], cell: None };
+        let quoted = TextPath { block: 0, steps: vec![Step::Quote(1), Step::List(0, 0)], cell: None };
+        for (src, path, want) in [
+            ("text\n- a\n", top(1), "text\n\n- \n"),
+            ("text\n- a\n- b\n", top(1), "text\n\n- \n- b\n"),
+            ("text\n1. a\n", top(1), "text\n\n1. \n"),
+            // Nothing joins a heading, or a list that starts with text.
+            ("# text\n- a\n", top(1), "# text\n- \n"),
+            ("text\n- a\n- b\n", TextPath { block: 1, steps: vec![Step::List(1, 0)], cell: None }, "text\n- a\n- \n"),
+            ("> text\n> - a\n", quoted, "> text\n>\n> - \n"),
+        ] {
+            for (src, want) in [
+                (src.to_string(), want.to_string()),
+                (src.replace('\n', "\r\n"), want.replace('\n', "\r\n")),
+            ] {
+                let mut doc = Document::open(&src);
+                doc.delete_range(&path, 0, 1);
+                let saved = doc.save();
+                assert_eq!(saved, want, "from {src:?}");
+                assert!(doc.saves_as(&want), "from {src:?}");
+                assert_eq!(doc.save_prefix(want.len()), want, "from {src:?}");
+                assert_eq!(Document::open(&saved).blocks.len(), doc.blocks.len(), "{saved:?}");
+            }
         }
     }
 

@@ -143,13 +143,9 @@ pub fn splices(source: &str, before: &str, after: &str) -> Vec<String> {
             from -= 1;
         }
     } else if from > 0 && src[from - 1] == '\r' && src.get(from) == Some(&'\n') {
-        if from == to {
-            from += 1;
-            to += 1;
-        } else {
-            // Text put in at a line's end: it goes before the whole pair.
-            from -= 1;
-        }
+        // Text put in at a line's end: it goes before the whole pair.
+        from -= 1;
+        to = to.min(from);
     }
     let at = |a: usize, b: usize| format!("{}{}{}", text(&src[..a]), put, text(&src[b..]));
     if from <= to {
@@ -796,6 +792,9 @@ mod tests {
     fn text_added_at_a_crlf_line_end_stays_on_its_line() {
         let out = splices("- one\r\n- two", "- one\n- two", "- one!\n- two");
         assert_eq!(out, vec!["- one!\r\n- two".to_string()]);
+        // Also where the text before it is written differently.
+        let out = splices("- a _b_\r\n- c", "- a *b*\n- c", "- a *b*!\n- c");
+        assert_eq!(out, vec!["- a _b_!\r\n- c".to_string()]);
     }
 
     #[test]
