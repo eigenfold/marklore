@@ -457,16 +457,11 @@ impl Editor {
     /// Writes what is typed in the image box before the note is left or its images stop being
     /// editable: the box hears of the lost focus only later. A composition ends as it stands.
     pub(crate) fn leave_image_box(&mut self, cx: &mut Context<Self>) {
-        if !self.image_box_typed(cx) {
-            return;
-        }
         if let Some(bx) = &self.img_edit.box_inputs {
             for input in [&bx.src, &bx.alt, &bx.title] {
-                input.update(cx, |input, cx| {
-                    if input.marked.take().is_some() {
-                        cx.notify();
-                    }
-                });
+                if input.read(cx).marked.is_some() {
+                    input.update(cx, |input, cx| input.end_composition(cx));
+                }
             }
         }
         self.commit_image_box(cx);
@@ -822,6 +817,10 @@ impl Editor {
             bx.keep_typed = saving;
         }
         let applied = self.apply_image_layout(edit, cx);
+        if applied {
+            // Beside the source pane the note is saved from the text of the pane used last.
+            self.sync_rich_to_source(cx);
+        }
         if let Some(bx) = &mut self.img_edit.box_inputs {
             bx.keep_typed = false;
             if applied && saving {
@@ -1277,6 +1276,8 @@ impl Editor {
                     };
                     if may_hit {
                         if let Some(focus) = e.update(cx, |e, cx| e.image_mouse_down(ev.position, cx)) {
+                            // The press ends here, so the pane does not hear of it.
+                            e.update(cx, |e, _| e.modes.set_last_pane(crate::editsplit::ActivePane::Preview));
                             window.focus(&focus, cx);
                             cx.stop_propagation();
                         }
@@ -3033,17 +3034,35 @@ mod tests {
     fn leaving_the_note_or_its_images_writes_what_is_typed_in_the_box() {
         use crate::modes::Mode;
         type Leave = fn(&mut Editor, &mut Window, &mut Context<Editor>);
-        let ways: [(&str, Leave); 4] = [
+        let ways: [(&str, Leave); 6] = [
+            ("a save", |ed, _, cx| {
+                ed.leave_image_box(cx);
+                ed.commit_edits_quiet(cx);
+            }),
+            ("the source pane alone", |ed, window, cx| {
+                ed.modes.rich_blocked = true;
+                ed.apply_edit_split_settings(window, cx);
+            }),
             ("reading", |ed, window, cx| ed.set_mode(Mode::Read, window, cx)),
             ("source", |ed, window, cx| ed.set_mode(Mode::Source, window, cx)),
             ("another tab", |ed, window, cx| ed.leave_tab(window, cx)),
             ("a dialog of the window", |ed, window, cx| ed.begin_shell_modal(window, cx)),
         ];
-        for (way, leave) in ways {
+        let typed = "![Typed ni](a.png)\n\nText\n";
+        for ((way, leave), split) in ways.into_iter().flat_map(|way| [(way, false), (way, true)]) {
             let mut cx = gpui::TestAppContext::single();
             let (editor, win) = drawn_editor("![A](a.png)\n\nText\n", &mut cx);
             cx.update_window(win, |_, window, cx| {
                 editor.update(cx, |ed, cx| {
+                    if split {
+                        // The split setting is one for all tests; a note that cannot be edited
+                        // shows the source pane too, and here it can be all the same.
+                        ed.modes.rich_blocked = true;
+                        ed.apply_edit_split_settings(window, cx);
+                        ed.editable = true;
+                        ed.modes.set_last_pane(crate::editsplit::ActivePane::Source);
+                        assert!(ed.is_split_shown());
+                    }
                     ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
                     let alt = ed.img_edit.box_inputs.as_ref().unwrap().alt.clone();
                     window.focus(&alt.read(cx).focus_handle(cx), cx);
@@ -3053,15 +3072,39 @@ mod tests {
                         input.marked = Some(6..8);
                     });
                     leave(ed, window, cx);
-                    assert_eq!(ed.file_text(), "![Typed ni](a.png)\n\nText\n", "{way}");
-                    assert!(ed.has_changes(), "{way}");
+                    assert_eq!(ed.file_text(), typed, "{way}, split: {split}");
+                    assert!(ed.has_changes(), "{way}, split: {split}");
+                    assert!(alt.read(cx).marked.is_none(), "{way}, split: {split}");
+                    if let Some(src) = &ed.modes.source {
+                        assert!(src.read(cx).text() == typed, "{way}, split: {split}");
+                    }
                 });
             })
             .unwrap();
             cx.run_until_parked();
             let text = cx.update(|cx| editor.read(cx).file_text());
-            assert_eq!(text, "![Typed ni](a.png)\n\nText\n", "{way}, after the box heard of it");
+            assert_eq!(text, typed, "{way}, split: {split}, after the box heard of it");
         }
+    }
+
+    /// The composition may stand where the same text stood before.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn leaving_the_note_ends_a_composition_that_changes_nothing() {
+        let mut cx = gpui::TestAppContext::single();
+        let (editor, win) = drawn_editor("![A](a.png)\n\nText\n", &mut cx);
+        cx.update_window(win, |_, window, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                let alt = ed.img_edit.box_inputs.as_ref().unwrap().alt.clone();
+                alt.update(cx, |input, _| input.marked = Some(0..1));
+                ed.leave_tab(window, cx);
+                let input = alt.read(cx);
+                assert_eq!((input.text.as_str(), &input.marked), ("A", &None));
+                assert!(!ed.has_changes());
+            });
+        })
+        .unwrap();
     }
 
     /// A window with one note in Edit, its first image picked and "Typed" in the box, the caret there.

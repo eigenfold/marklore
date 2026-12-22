@@ -1867,6 +1867,24 @@ mod tests {
         assert_eq!(plain_path(&p(r"D:\a.md")), p(r"D:\a.md"));
     }
 
+    /// `std::fs` puts the prefix back by itself where a path is too long without it.
+    #[cfg(windows)]
+    #[test]
+    fn a_note_under_a_long_path_is_found_by_its_plain_form() {
+        let root = std::env::temp_dir().join(format!("marklore-long-path-{}", std::process::id()));
+        let dir = root.join("d".repeat(120)).join("e".repeat(120));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.md"), "Text\n").unwrap();
+        let long = std::fs::canonicalize(dir.join("note.md")).unwrap();
+        let mut recent = Recent::default();
+        recent.add(&long);
+        let entry = recent.entries[0].to_string_lossy().into_owned();
+        assert!(!entry.starts_with(r"\?\") && entry.encode_utf16().count() >= 260, "{entry}");
+        assert!(!recent.retain_present(Path::is_file));
+        assert_eq!(std::fs::read_to_string(&recent.entries[0]).unwrap(), "Text\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn save_overwrite_tracker_scopes_approval_to_accepted_submission() {
         let id = |n| marklore_core::treeops::FileIdentity {
