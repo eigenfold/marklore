@@ -35,7 +35,7 @@ pub(crate) fn ensure_keys_bound(cx: &mut App) {
         KeyBinding::new("shift-tab", ImageBoxShiftTab, ctx),
     ]);
 }
-use marklore_core::edit::{Caret, TextPath};
+use marklore_core::edit::{Caret, Step, TextPath};
 use marklore_core::imglayout::{self, ImageLine, ImagePlace, LayoutEdit, SideTarget};
 use marklore_core::Block;
 
@@ -45,6 +45,17 @@ use crate::floating::{AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side};
 use crate::icons::{self, Icon};
 use crate::shell_style::{layout, radius, space, typography, ui_font};
 use crate::tooltip::Tooltip;
+
+/// An image about to be taken out, for the caret after it.
+struct RemovedImage<'a> {
+    at: &'a ImagePlace,
+    /// Whether its line keeps other images.
+    row_stays: bool,
+    /// The images before it, in a column those of the columns before it too.
+    before: usize,
+    /// The top-level blocks written for the one it was in.
+    blocks: usize,
+}
 
 /// `.rich-image-handle`: 8 × 36 px (at most 70% of the image's height),
 /// standing 6 px out from the image's side.
@@ -1148,25 +1159,47 @@ impl Editor {
         self.apply_image_layout(edit, cx)
     }
 
-    /// Takes image `at` out as one undo step. In a list or quote the caret stays where the image
-    /// was: in what is left of its line, else in the text next to it.
+    /// Takes image `at` out as one undo step. The caret stays where the image was: in what is left
+    /// of its line, else in the text next to it.
     fn apply_image_removal(&mut self, edit: LayoutEdit, at: &ImagePlace, cx: &mut Context<Self>) -> bool {
-        let images = imglayout::document_line(&self.doc, &at.line).map_or(0, |line| line.images.len());
-        self.apply_image_layout_landing(Some(edit), Some((at, images > 1)), cx)
+        let images = |line: &TextPath| imglayout::document_line(&self.doc, line).map_or(0, |line| line.images.len());
+        let mut before = at.index;
+        if matches!(at.line.steps.first(), Some(Step::Column(..))) {
+            let leaves = self.doc.leaf_paths();
+            before += leaves.iter().filter(|p| p.block == at.line.block && **p < at.line).map(images).sum::<usize>();
+        }
+        let removed = RemovedImage { at, row_stays: images(&at.line) > 1, before, blocks: edit.entries.len() };
+        self.apply_image_layout_landing(Some(edit), Some(removed), cx)
     }
 
-    /// The caret for a line of images in a container that lost image `at`. If the line stays
-    /// (`row_stays`), before the image now in its place, else at the line's end: a column's line is
-    /// written anew, so offsets from before the removal say nothing. If it went, before the block
-    /// that stands there now, else in the text next to it.
-    fn landing_after_image(&self, at: &ImagePlace, row_stays: bool) -> Option<Caret> {
+    /// The caret for a line of images that lost one. If the line stays, before the image now in its
+    /// place, else at the line's end: a column's line is written anew, so offsets from before the
+    /// removal say nothing. If it went, before the block that stands there now, else in the text
+    /// next to it. `None`: at the start of the block the image was in.
+    fn landing_after_image(&self, removed: RemovedImage) -> Option<Caret> {
+        let RemovedImage { at, row_stays, before, blocks } = removed;
         let line = &at.line;
-        let (_, holder) = line.steps.split_last()?;
         let len = |path: &TextPath| self.doc.flat(path).map(|flat| flat.text.len());
+        if let Some(&Step::Column(col, _)) = line.steps.first()
+            && !matches!(self.doc.blocks.get(line.block).map(|e| &e.block), Some(Block::Columns(_)))
+        {
+            // No columns any more: one line of their images, or what the only one left held.
+            let row = TextPath::top(line.block);
+            if blocks == 1 && imglayout::document_line(&self.doc, &row).is_some() {
+                let next = self.image_atom_offset(&ImagePlace { line: row.clone(), index: before });
+                return Some(Caret { at: next.or_else(|| len(&row))?, path: row });
+            }
+            if col == 0 {
+                return None;
+            }
+            let path = self.doc.text_paths_in(line.block + blocks.checked_sub(1)?).pop()?;
+            return Some(Caret { at: len(&path)?, path });
+        }
         if let Some(len) = len(line) {
             let at = if row_stays { self.image_atom_offset(at).unwrap_or(len) } else { 0 };
             return Some(Caret { path: line.clone(), at });
         }
+        let (_, holder) = line.steps.split_last()?;
         let texts = self.doc.text_paths_in(line.block);
         let next = texts.iter().find(|path| *path > line);
         let prev = texts.iter().rev().find(|path| *path < line);
@@ -1184,7 +1217,7 @@ impl Editor {
     fn apply_image_layout_landing(
         &mut self,
         edit: Option<LayoutEdit>,
-        removed: Option<(&ImagePlace, bool)>,
+        removed: Option<RemovedImage>,
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.image_editing() {
@@ -1204,7 +1237,7 @@ impl Editor {
             self.active = None;
             let block = range.start.min(self.doc.blocks.len().saturating_sub(1));
             self.caret = removed
-                .and_then(|(at, row_stays)| self.landing_after_image(at, row_stays))
+                .and_then(|removed| self.landing_after_image(removed))
                 .or_else(|| {
                     let leaves = self.doc.leaf_paths();
                     let path = leaves.iter().find(|p| p.block >= block).or(leaves.first())?.clone();
@@ -2759,6 +2792,60 @@ mod tests {
                 ed.redo(&crate::editor::Redo, window, cx);
                 assert_eq!(ed.file_text(), removed);
             });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_caret_stays_where_the_image_was_when_its_columns_collapse() {
+        use marklore_core::edit::Step;
+        let (a, b, c) = ("![A](a.png)", "![B](b.png)", "![C](c.png)");
+        let (ab, bc) = (format!("{a} {b}"), format!("{b} {c}"));
+        let list = "- a\n- b";
+        let first: &[Step] = &[];
+        // `Ok`: an offset in the text; `Err`: before that image of the line, or at its end.
+        let cases: [(&[&str], usize, usize, &[Step], Result<usize, usize>); 9] = [
+            (&[a, "**Text**"], 0, 0, first, Ok(0)),
+            (&["**Text**", a], 1, 0, first, Ok(4)),
+            (&[a, list], 0, 0, &[Step::List(0, 0)], Ok(0)),
+            (&[list, a], 1, 0, &[Step::List(1, 0)], Ok(1)),
+            (&[&ab, c], 0, 0, first, Err(0)),
+            (&[&ab, c], 0, 1, first, Err(1)),
+            (&[&bc, a], 1, 0, first, Err(2)),
+            (&[a, b, c], 1, 0, first, Err(1)),
+            (&[&format!("{ab} {c}")], 0, 1, first, Err(1)),
+        ];
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            for (bodies, col, index, steps, want) in cases {
+                let (src, line) = if let [row] = bodies {
+                    (format!("{row}\n"), TextPath::top(0))
+                } else {
+                    let columns: String = bodies.iter()
+                        .map(|body| format!("<div class=\"column\">\n\n{body}\n\n</div>\n"))
+                        .collect();
+                    let line = TextPath { block: 0, steps: vec![Step::Column(col, 0)], cell: None };
+                    (format!("<div class=\"columns\">\n{columns}</div>\n\nAfter\n"), line)
+                };
+                let editor = crate::editor::state_tests::test_editor("collapse.md".into(), &src, cx);
+                editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.select_image(ImagePlace { line, index }, cx);
+                    ed.delete_forward(cx);
+                    let removed = ed.file_text();
+                    assert!(!removed.contains("class=\"columns\"") && removed != src, "{removed:?}");
+                    let path = TextPath { block: 0, steps: steps.to_vec(), cell: None };
+                    let at = want.unwrap_or_else(|index| {
+                        let end = ed.doc.flat(&path).unwrap().text.len();
+                        ed.image_atom_offset(&ImagePlace { line: path.clone(), index }).unwrap_or(end)
+                    });
+                    assert_eq!(ed.caret, Caret { path, at }, "{src:?} {index}");
+                    ed.undo(&crate::editor::Undo, window, cx);
+                    assert_eq!(ed.file_text(), src);
+                    ed.redo(&crate::editor::Redo, window, cx);
+                    assert_eq!(ed.file_text(), removed);
+                });
+            }
         });
     }
 

@@ -342,17 +342,25 @@ fn replace_line(
 }
 
 /// Whether the block at `path` is all its list item or quote holds, or stands before the item's
-/// sublist: without it the item or quote would go with its image, or the sublist run into the marker.
+/// sublist: without it the item or quote would go with its image, or the sublist run into the
+/// marker. Below a task's box a sublist stands by itself.
 fn holds_its_container(doc: &Document, path: &ImageLine) -> bool {
     let mut next = path.clone();
-    match next.steps.last_mut() {
-        Some(Step::List(_, child) | Step::Quote(child)) if *child == 0 => *child = 1,
+    let item = match next.steps.last_mut() {
+        Some(Step::List(item, child)) if *child == 0 => {
+            *child = 1;
+            Some(*item)
+        }
+        Some(Step::Quote(child)) if *child == 0 => {
+            *child = 1;
+            None
+        }
         _ => return false,
-    }
-    match doc.node(&next) {
-        None => true,
-        Some(block) => matches!(path.steps.last(), Some(Step::List(..))) && matches!(block, Block::List { .. }),
-    }
+    };
+    let Some(below) = doc.node(&next) else { return true };
+    let (Some(item), Block::List { .. }) = (item, below) else { return false };
+    next.steps.pop();
+    !matches!(doc.node(&next), Some(Block::List { items, .. }) if items[item].task.is_some())
 }
 
 /// `now`, the top-level block without the only image `at` of a list item or quote, if the note
@@ -955,6 +963,7 @@ mod tests {
         assert_eq!(task.save(), "- [x] \n- [ ] Next\n");
         let parent = removed("- [x] ![A](a.png)\n  - Sub\n", Step::List(0, 0));
         assert_eq!(parent.save(), "- [x] \n  - Sub\n");
+        assert_eq!(parent.blocks[0].block, Document::open("- [x] \n  - Sub\n").blocks[0].block);
         let quote = removed("> ![A](a.png)\n", Step::Quote(0));
         assert!(matches!(&quote.blocks[0].block, Block::Quote(children) if children.len() == 1));
     }
@@ -968,7 +977,7 @@ mod tests {
             ("- ", "  ", &first[..], "\n- [ ] Next _b_\n", &[false][..]),
             ("> - ", ">   ", &quoted[..], "> - Next _b_\n", &[true, false][..]),
         ] {
-            for body in ["> Quote", "```rs\nlet x = 1;\n```", "## Sub"] {
+            for body in ["> Quote", "```rs\nlet x = 1;\n```", "## Sub", "- Sub", "- Sub _b_\n- Two"] {
                 let body: String = body.lines().map(|line| format!("{indent}{line}\n")).collect();
                 for &blank in gaps {
                     let sep = if blank { format!("{}\n", indent.trim_end()) } else { String::new() };
@@ -1001,7 +1010,6 @@ mod tests {
         let first = [Step::List(0, 0)];
         let nested = [Step::List(0, 1), Step::List(0, 0)];
         // The items around the image would be written anew.
-        refused("- [x] ![A](a.png)\n\n  - Sub\n- Next _b_\n", &first);
         refused("- [x] ![A](a.png)\n- [ ] Next _b_\n", &first);
         refused("- [x] \n  ## H\n- ![A](a.png)\n- b\n\n- c\n", &[Step::List(1, 0)]);
         // `a` over a lone `-` is a heading.
