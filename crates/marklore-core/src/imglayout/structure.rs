@@ -968,7 +968,7 @@ mod tests {
             ("- ", "  ", &first[..], "\n- [ ] Next _b_\n", &[false][..]),
             ("> - ", ">   ", &quoted[..], "> - Next _b_\n", &[true, false][..]),
         ] {
-            for body in ["> Quote", "```rs\nlet x = 1;\n```", "## Sub", "- Sub"] {
+            for body in ["> Quote", "```rs\nlet x = 1;\n```", "## Sub"] {
                 let body: String = body.lines().map(|line| format!("{indent}{line}\n")).collect();
                 for &blank in gaps {
                     let sep = if blank { format!("{}\n", indent.trim_end()) } else { String::new() };
@@ -1001,6 +1001,7 @@ mod tests {
         let first = [Step::List(0, 0)];
         let nested = [Step::List(0, 1), Step::List(0, 0)];
         // The items around the image would be written anew.
+        refused("- [x] ![A](a.png)\n\n  - Sub\n- Next _b_\n", &first);
         refused("- [x] ![A](a.png)\n- [ ] Next _b_\n", &first);
         refused("- [x] \n  ## H\n- ![A](a.png)\n- b\n\n- c\n", &[Step::List(1, 0)]);
         // `a` over a lone `-` is a heading.

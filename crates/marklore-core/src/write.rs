@@ -544,14 +544,17 @@ fn starts_below_box(item: &ListItem) -> bool {
         })
 }
 
-/// Whether the list's first line is a bare marker. Right under text that is no list: `-` makes
-/// the text a heading, and any other marker joins it.
+/// Whether the list's first line is a bare marker, spaces after it or not. Right under text that
+/// is no list: `-` makes the text a heading, and any other marker joins it.
 fn starts_bare(list: &Block, escaping: bool) -> bool {
     let Block::List { items, .. } = list else { return false };
     items.first().is_some_and(|item| {
         item.task.is_none()
             && item.blocks.first().is_none_or(|b| {
-                matches!(b, Block::Paragraph(text) if write_paragraph_inlines(text, escaping).is_empty())
+                matches!(b, Block::Paragraph(text) if write_paragraph_inlines(text, escaping)
+                    .split('\n')
+                    .next()
+                    .is_none_or(|line| line.trim_matches([' ', '\t', '\r']).is_empty()))
             })
     })
 }
@@ -845,9 +848,13 @@ mod tests {
             doc.delete_range(&path, 0, 1);
             let saved = doc.save();
             assert_eq!(saved, want, "from {src:?}");
-            let back = Document::open(&saved);
-            let Block::List { items, .. } = &back.blocks[0].block else { panic!("{saved:?}") };
-            assert!(matches!(items[0].blocks.as_slice(), [Block::Paragraph(_), Block::List { .. }]), "{saved:?}");
+            // A space typed there does not count as text.
+            doc.insert_text(&crate::edit::Caret { path, at: 0 }, " ");
+            for saved in [saved, doc.save()] {
+                let back = Document::open(&saved);
+                let Block::List { items, .. } = &back.blocks[0].block else { panic!("{saved:?}") };
+                assert!(matches!(items[0].blocks.as_slice(), [Block::Paragraph(_), Block::List { .. }]), "{saved:?}");
+            }
         }
     }
 
