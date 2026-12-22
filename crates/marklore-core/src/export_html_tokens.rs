@@ -233,6 +233,22 @@ fn script_comment_opens_before_close(comment: &[u8]) -> bool {
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes `skip_raw_close` searched for comment ends on this thread.
+    static COMMENT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::export) fn take_comment_bytes() -> usize {
+    COMMENT_BYTES.replace(0)
+}
+
+fn count_comment_bytes(_bytes: usize) {
+    #[cfg(test)]
+    COMMENT_BYTES.set(COMMENT_BYTES.get() + _bytes);
+}
+
 /// One past the matching `</tag …>` closing a raw-text element starting at
 /// `from`, or `bytes.len()` when unclosed (or for `<plaintext>`).
 fn skip_raw_close(bytes: &[u8], from: usize, tag: &[u8]) -> usize {
@@ -249,7 +265,9 @@ fn skip_raw_close(bytes: &[u8], from: usize, tag: &[u8]) -> usize {
             && i + 4 > checked_comment_end
             && bytes[i..].starts_with(b"<!--")
         {
-            match find_bytes(&bytes[i + 4..], b"-->") {
+            let close = find_bytes(&bytes[i + 4..], b"-->");
+            count_comment_bytes(close.unwrap_or(bytes.len() - i - 4));
+            match close {
                 Some(rel) => {
                     let end = i + 4 + rel;
                     if script_comment_opens_before_close(&bytes[i + 4..end]) {

@@ -556,6 +556,27 @@ mod suite {
     }
 
     #[test]
+    fn html_left_open_in_one_column_does_not_reach_the_folds_of_the_next() {
+        use marklore_core::edit::{Step, TextPath};
+        let fold = "<details>\n<summary>S</summary>\n\nBody.\n\n</details>\n";
+        for (left, right) in [("<!-- note\n", "<!-- end -->\n"), ("<script>\nlet a = 1;\n", "<script>const s = \"<details>\";</script>\n")] {
+            let columns = |fold: &str| format!(
+                "Before\n\n<div class=\"columns\">\n<div class=\"column\">\n\n{fold}\n{left}\n</div>\n<div class=\"column\">\n\n{fold}\n{right}\n</div>\n</div>\n\nAfter\n"
+            );
+            let src = columns(fold);
+            let mut doc = marklore_core::Document::open(&src);
+            for column in 0..2 {
+                let path = TextPath { block: 1, steps: vec![Step::Column(column, 0)], cell: None };
+                assert!(doc.set_folded(&path, false), "{src}");
+            }
+            assert_eq!(
+                export_markdown_with_live_folds(&doc),
+                columns(&fold.replace("<details>", "<details open>"))
+            );
+        }
+    }
+
+    #[test]
     fn script_comment_with_nested_script_tags_does_not_count_inner_details() {
         let fixture = "<details open>\n<summary>Overview</summary>\n<script>/*<!--<script></script><details>-->*/</script>\n<p>Body</p>\n</details>\n\nAfter";
         let spans = markdown_html_spans(fixture);

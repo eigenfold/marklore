@@ -4420,11 +4420,11 @@ mod tests {
             "<script>{}-->\n</script>\n\nAfter\n",
             "<!-- ".repeat(20_000)
         );
-        let t0 = std::time::Instant::now();
+        export_html::take_comment_bytes();
         let art = article_of(&md);
-        let elapsed = t0.elapsed();
+        let searched = export_html::take_comment_bytes();
         assert!(art.contains("<p>After</p>"), "{art}");
         assert!(!art.contains("<script"), "{art}");
-        assert!(elapsed < std::time::Duration::from_secs(1), "quadratic rescan in skip_raw_close: {elapsed:?}");
+        assert!(searched > 0 && searched <= 64 * md.len(), "{searched} bytes searched for comment ends in {} bytes", md.len());
     }
 }

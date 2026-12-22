@@ -22,6 +22,8 @@ mod html_tokens;
 use html_tokens::{HtmlToken, HtmlTokens};
 pub use html_tokens::{HtmlPart, scan_html_parts};
 pub(crate) use html_tokens::split_tags_and_text;
+#[cfg(test)]
+pub(super) use html_tokens::take_comment_bytes;
 
 pub(super) const ALLOWED_HTML_TAGS: &[&str] = &[
     "span", "mark", "u", "ins", "sub", "sup", "small", "kbd", "b", "i", "strong", "em", "s",
