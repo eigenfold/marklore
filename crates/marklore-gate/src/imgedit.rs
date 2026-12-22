@@ -428,7 +428,7 @@ impl Editor {
     pub(crate) fn replace_doc(&mut self, doc: marklore_core::Document) -> marklore_core::Document {
         let old = std::mem::replace(&mut self.doc, doc);
         if let Some((_, source, _)) = &self.img_edit.selected_id
-            && [&old, &self.doc].iter().any(|d| d.save().matches(source.as_str()).count() != 1)
+            && [&old, &self.doc].iter().any(|d| d.save().matches(source.as_str()).take(2).count() != 1)
         {
             self.img_edit.selected = None;
             self.img_edit.selected_id = None;
@@ -442,6 +442,18 @@ impl Editor {
             && self.img_edit.box_inputs.as_ref().is_some_and(|bx| {
                 [&bx.src, &bx.alt, &bx.title].into_iter().zip(&bx.shown).any(|(input, shown)| input.read(cx).text != *shown)
             })
+    }
+
+    /// Writes what is typed in the image box into the note, for a save that comes before the
+    /// box loses the focus.
+    pub(crate) fn commit_image_box(&mut self, cx: &mut Context<Self>) {
+        if self.image_box_typed(cx) {
+            self.apply_image_box_inputs(cx);
+        }
+    }
+
+    fn tell_image_kept(&mut self, cx: &mut Context<Self>) {
+        self.show_toast(marklore_core::i18n::t("没有删除图片：删除会改动笔记的其他内容，可在源码模式中删除"), cx);
     }
 
     /// Undo or redo replaced the document: end any active image gesture and
@@ -571,6 +583,7 @@ impl Editor {
     ) -> bool {
         if let Some(at) = self.selected_image_only() {
             let Some(edit) = imglayout::remove_image(&self.doc, at, |text| Self::open_doc_for_file(&self.file, text)) else {
+                self.tell_image_kept(cx);
                 return true;
             };
             if copy {
@@ -781,6 +794,9 @@ impl Editor {
 
     fn remove_image(&mut self, at: ImagePlace, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let edit = imglayout::remove_image(&self.doc, at, |text| Self::open_doc_for_file(&self.file, text));
+        if edit.is_none() {
+            self.tell_image_kept(cx);
+        }
         let removed = self.apply_image_layout(edit, cx);
         if removed {
             window.focus(&self.focus, cx);
@@ -2566,6 +2582,7 @@ mod tests {
                         assert_eq!((ed.file_text().as_str(), ed.doc_rev, ed.dirty), (src, rev, false), "op={op}");
                         assert_eq!((ed.undo.past.len(), ed.undo.future.len()), steps, "no undo step op={op}");
                         assert_eq!(ed.img_edit.selected, Some(at.clone()), "stays selected op={op}");
+                        assert!(ed.img_insert.toast.take().is_some(), "says why op={op}");
                         assert!(ed.caret == caret && ed.anchor == anchor, "selection kept op={op}");
                     });
                     assert_eq!(
@@ -2841,6 +2858,33 @@ mod tests {
         let text = "![Atyped](a.png)\n\nText\n";
         assert_eq!(vcx.update(|_, cx| editor.read(cx).file_text()), text);
         assert_eq!(*saves.borrow(), [text]);
+    }
+
+    /// "Save my copy" in the bar about a changed file leaves the focus in the box.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_save_from_outside_the_image_box_writes_what_is_typed_there() {
+        let mut cx = gpui::TestAppContext::single();
+        let (editor, win) = drawn_editor("![A](a.png)\n\nText\n", &mut cx);
+        let mut vcx = gpui::VisualTestContext::from_window(win, &cx);
+        vcx.update(|_, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let alt = editor.read(cx).img_edit.box_inputs.as_ref().unwrap().alt.clone();
+            alt.update(cx, |input, cx| input.set_text("Typed", cx));
+            let saved = editor.update(cx, |ed, cx| {
+                assert!(ed.image_box_typed(cx));
+                ed.prepare_for_save(cx).expect("can be saved").3
+            });
+            assert_eq!(saved, "![Typed](a.png)\n\nText\n");
+        });
     }
 
     /// The first of two equal images is removed by another program, or in the Source pane.

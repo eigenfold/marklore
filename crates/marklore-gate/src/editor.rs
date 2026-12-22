@@ -3425,6 +3425,7 @@ impl Editor {
     }
 
     pub(crate) fn commit_pending_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_image_box(cx);
         self.commit_prop_edit(false, window, cx);
         self.flush_source_before_save(cx);
     }
