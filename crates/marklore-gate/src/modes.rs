@@ -509,6 +509,7 @@ impl Editor {
     /// document would discard a live input session or its marked range.
     pub(crate) fn has_active_input(&self, cx: &App) -> bool {
         self.has_uncommitted_inline_edit()
+            || self.image_box_typed(cx)
             || self.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some())
     }
 
