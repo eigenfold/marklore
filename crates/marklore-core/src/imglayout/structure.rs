@@ -370,7 +370,7 @@ fn saved_without_image(
     let image = doc.node(at)?;
     let image_text = write::write_block(image);
     let beside = has_beside(doc, at)?;
-    let cuts = |before: &str, after: &str| cuts_only(before, after, &image_text, beside);
+    let cuts = |before: &str, after: &str| cuts_only(before, after, |piece| shows_same(piece, &image_text), beside);
     let (before, ranges) = doc.save_with_ranges();
     let old = ranges.get(at.block)?.clone();
     // Copying and opening a long note is slow: only what the block's own text allows gets there.
@@ -410,8 +410,9 @@ fn saved_without_image(
 }
 
 /// `now`, the top-level block without image `at` of a list item or quote, whose line keeps other
-/// images, if the note opens again without that image alone: a list left equal to one further down
-/// is saved with that one's text, and what else stood in its own (a link definition) would be gone.
+/// images, if the note opens again without that image alone and nothing else of its text changed:
+/// a list left equal to one further down is saved with that one's text, and what else stood in its
+/// own (a link definition, `_b_` for `*b*`) would be gone.
 fn saved_without_row_image(
     doc: &Document,
     at: &ImagePlace,
@@ -419,13 +420,24 @@ fn saved_without_row_image(
     open: impl Fn(&str) -> Document,
 ) -> Option<Entry> {
     let top = at.line.block;
+    let row = write::write_block(doc.node(&at.line)?);
+    let span = |text: &str, index| {
+        read::with_ref_defs_arc(doc.ref_defs_arc(), || super::line_image_span(text, index))
+    };
+    let image = &row[span(&row, at.index)?];
+    // The image may be spelled another way in the note than in `row`.
+    let is_image = |piece: &str| shows_same(piece, image) || span(piece, 0) == Some(0..piece.len());
+    let beside = (at.index > 0, span(&row, at.index + 1).is_some());
     let (before, ranges) = doc.save_with_ranges();
     let old = ranges.get(top)?.clone();
     let mut edited = doc.clone();
     edited.blocks[top] = now.clone();
     let (after, ranges) = edited.save_with_ranges();
     let new = ranges.get(top)?.clone();
-    if before[..old.start] != after[..new.start] || before[old.end..] != after[new.end..] {
+    if before[..old.start] != after[..new.start]
+        || before[old.end..] != after[new.end..]
+        || !cuts_only(&before[old], &after[new], is_image, beside)
+    {
         return None;
     }
     let after = open(&after);
@@ -471,22 +483,33 @@ fn has_beside(doc: &Document, at: &ImageLine) -> Option<(bool, bool)> {
     Some((blocks.get(..child)?.iter().any(saved), blocks.get(child + 1..)?.iter().any(saved)))
 }
 
-/// Whether `after` is `before` with one piece cut out: `image`, and beside it only indent, quote
-/// marks and line breaks. A line break goes only on a side where the image's own item or quote
-/// has something (`beside`: before, after); elsewhere it parts what stays, such as two items.
-fn cuts_only(before: &str, after: &str, image: &str, beside: (bool, bool)) -> bool {
+/// Whether a byte is neither blank nor a quote mark.
+fn shown(b: &u8) -> bool {
+    !matches!(*b, b' ' | b'\t' | b'\r' | b'\n' | b'>')
+}
+
+fn shows_same(a: &str, b: &str) -> bool {
+    a.bytes().filter(shown).eq(b.bytes().filter(shown))
+}
+
+/// Whether `after` is `before` with one piece cut out: the image (`is_image`), and beside it only
+/// indent, quote marks and line breaks. A line break goes only on a side where the image's own
+/// item, quote or row has something (`beside`: before, after); elsewhere it parts what stays,
+/// such as two items.
+fn cuts_only(before: &str, after: &str, is_image: impl Fn(&str) -> bool, beside: (bool, bool)) -> bool {
+    let text = before;
     let (before, after) = (before.as_bytes(), after.as_bytes());
     let Some(cut) = before.len().checked_sub(after.len()) else { return false };
     let start = before.iter().zip(after).take_while(|(a, b)| a == b).count();
     let end = before.iter().rev().zip(after.iter().rev()).take_while(|(a, b)| a == b).count();
-    let shown = |b: &u8| !matches!(*b, b' ' | b'\t' | b'\r' | b'\n' | b'>');
     // Where the text around the cut repeats, the same cut can be made at several places.
     (after.len() - end..=start).any(|from| {
         let piece = &before[from..from + cut];
         let (Some(first), Some(last)) = (piece.iter().position(shown), piece.iter().rposition(shown)) else {
             return false;
         };
-        piece.iter().filter(|&b| shown(b)).eq(image.as_bytes().iter().filter(|&b| shown(b)))
+        // A position inside a character is no cut; the end of a tag is `>`.
+        text.get(from..from + cut).is_some_and(|piece| is_image(piece.trim()))
             && (beside.0 || !piece[..first].contains(&b'\n'))
             && (beside.1 || !piece[last..].contains(&b'\n'))
     })
@@ -990,7 +1013,21 @@ mod tests {
         let src = "- keep\n\n  [r]: /url\n\n- ![A](a.png) ![B](b.png)\n\n# H\n\n- keep\n\n- ![B](b.png)\n\n[go][r]\n";
         let doc = Document::open(src);
         assert!(remove_image(&doc, place(Step::List(1, 0), 0), Document::open).is_none());
+        // The same, where the note opens again as it was: another definition of the link counts, or
+        // only the emphasis is spelled another way.
+        for (def, line) in [("[r]: /url\n\n", "\n  [r]: /backup\n"), ("", "")] {
+            let src = format!("{def}- keep _b_\n{line}\n- ![A](a.png) ![B](b.png)\n\n# H\n\n- keep *b*\n\n- ![B](b.png)\n\n[go][r]\n");
+            for src in [src.replace('\n', "\r\n"), src] {
+                let doc = Document::open(&src);
+                let block = doc.blocks.iter().position(|e| matches!(e.block, Block::List { .. })).unwrap();
+                let line = ImageLine { block, steps: vec![Step::List(1, 0)], cell: None };
+                assert!(document_line(&doc, &line).is_some(), "{src:?}");
+                assert!(remove_image(&doc, ImagePlace { line, index: 0 }, Document::open).is_none(), "{src:?}");
+            }
+        }
         for (src, step, index, want) in [
+            ("- _k_ x\n- ![A](<a.png>)  ![B](b.png) ![C](c.png)\n", Step::List(1, 0), 0, "- _k_ x\n- ![B](b.png) ![C](c.png)\n"),
+            ("> ![A](a.png) ![B](b.png)\r\n", Step::Quote(0), 0, "> ![B](b.png)\r\n"),
             ("- ![A](a.png) ![B](b.png)\n- b\n", Step::List(0, 0), 0, "- ![B](b.png)\n- b\n"),
             ("- ![A](a.png) ![B](b.png)\n- b\n", Step::List(0, 0), 1, "- ![A](a.png)\n- b\n"),
             ("> Text\n>\n> ![A](a.png) ![B](b.png)\n", Step::Quote(1), 0, "> Text\n>\n> ![B](b.png)\n"),
