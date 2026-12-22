@@ -196,7 +196,8 @@ pub(crate) fn reveal(mut bounds: Bounds<Pixels>, line: &LineLayout, caret: usize
     bounds
 }
 
-#[cfg(all(test, feature = "shot"))]
+#[cfg(feature = "shot")]
+#[cfg(test)]
 mod tests {
     use crate::find::FindInput;
     use crate::mathpop::MathInput;

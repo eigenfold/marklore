@@ -909,6 +909,8 @@ impl Render for TemplateInput {
                     .relative()
                     .w_full()
                     .min_h(px(if single { 20.0 } else { 64.0 }))
+                    // Scrolled text ends at the padding, as in the find box.
+                    .when(single, |d| d.overflow_hidden())
                     .flex()
                     .flex_col()
                     .children((0..lines).map(|ix| TemplateLine {
