@@ -215,7 +215,7 @@ pub(crate) fn unescape_md_punct(s: &str) -> String {
     out
 }
 
-pub(super) fn strip_frontmatter_lines<'a>(lines: &[&'a str]) -> usize {
+fn strip_frontmatter_lines<'a>(lines: &[&'a str]) -> usize {
     if lines.len() < 3 || lines[0].trim_end_matches([' ', '\t']) != "---" {
         return 0;
     }

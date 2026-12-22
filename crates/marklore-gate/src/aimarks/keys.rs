@@ -1,13 +1,10 @@
 //! Keyboard focus order, stepping, and DESIGN.md focus rings for AI marks
 //! panel, non-input mark card, proposals menu, reject menu, and review bar.
 
-use std::cell::Cell;
-use std::rc::Rc;
-
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClickEvent, Context, CursorStyle, Div, Hsla, KeyDownEvent, MouseButton, Pixels,
-    Stateful, WeakEntity, Window, canvas, div, px,
+    App, ClickEvent, Context, CursorStyle, Div, Hsla, KeyDownEvent, MouseButton, Stateful,
+    WeakEntity, Window, div, px,
 };
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
@@ -223,12 +220,6 @@ pub(crate) fn action_shell<A>(
     }
 }
 
-pub(crate) fn measure(cell: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
-    canvas(|_, _, _| (), move |bounds, _, _, _| cell.set(Some(bounds)))
-        .absolute()
-        .inset_0()
-}
-
 pub(crate) fn bar_btn_styled(
     id: &'static str,
     label: impl Into<gpui::SharedString>,
@@ -383,11 +374,6 @@ pub(crate) fn reconcile_focus<T: PartialEq + Clone>(
     } else {
         None
     }
-}
-
-pub(crate) fn step_index(len: usize, cur: usize, delta: isize, wrap: bool) -> usize {
-    let edge = if wrap { ListEdge::Wrap } else { ListEdge::Clamp };
-    step_list_cursor(Some(cur), ListStep::By(delta), len, |_| true, edge).unwrap_or(0)
 }
 
 pub(crate) fn panel_focus_order(
@@ -600,19 +586,6 @@ mod tests {
         assert_eq!(step_wrap(&pair, None, true), Some(CardFocus::Close));
         assert_eq!(step_wrap(&pair, Some(&CardFocus::FollowUp), false), Some(CardFocus::Remove));
         assert_eq!(step_wrap(&pair, Some(&CardFocus::FollowUp), true), Some(CardFocus::Close));
-
-        // step_index: empty, single, wrap vs clamp at both ends.
-        assert_eq!(step_index(0, 0, 1, true), 0);
-        assert_eq!(step_index(0, 0, -1, false), 0);
-        assert_eq!(step_index(1, 0, 1, true), 0);
-        assert_eq!(step_index(1, 0, -1, true), 0);
-        assert_eq!(step_index(1, 0, 1, false), 0);
-        assert_eq!(step_index(1, 0, -1, false), 0);
-        assert_eq!(step_index(3, 0, -1, true), 2);
-        assert_eq!(step_index(3, 2, 1, true), 0);
-        assert_eq!(step_index(3, 0, -1, false), 0);
-        assert_eq!(step_index(3, 2, 1, false), 2);
-        assert_eq!(step_index(3, 2, -5, false), 0);
 
         // step_panel_marks: empty, single, absent/non-mark focus, RemoveMark sibling, edges, clamp.
         let no_marks: [String; 0] = [];

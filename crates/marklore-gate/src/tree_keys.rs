@@ -285,7 +285,7 @@ pub(super) fn open_tree_menu_by_keyboard(
         return;
     };
 
-    shell.dismiss_sidebar_preview(cx);
+    shell.dismiss_list_peek(cx);
     if let Some(tree) = shell.tree.as_mut() {
         tree.kb_tip = false;
         tree.focus_index_btn = false;

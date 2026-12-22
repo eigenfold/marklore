@@ -72,11 +72,7 @@ pub struct Shell {
     pub(crate) tree_dialog: Option<TreeDialog>,
     pub(crate) tree_dialog_focus: DialogFocus,
     pub(crate) tree_input: Entity<FindInput>,
-    pub(crate) tree_op_queue: std::collections::VecDeque<crate::treedialogs::TreeOpJob>,
-    pub(crate) tree_op_active: Option<gpui::Task<()>>,
-    pub(crate) active_save_close: bool,
-    pub(crate) last_move: Option<marklore_core::treeops::UndoBatch>,
-    pub(crate) last_move_id: u64,
+    pub(crate) tree_queue: crate::treedialogs::TreeWriteQueue,
     pub(crate) toast: Option<ShellToast>,
     pub(crate) toast_gen: u64,
     /// The folder watcher, conflicts with the disk and the session (`extsync.rs`, `session.rs`).
@@ -92,6 +88,7 @@ pub struct Shell {
     pub(crate) desktop: crate::desktop::DesktopState,
     fonts: crate::fonts::FontStore,
     note_peek: Entity<crate::linkpreview::NotePeek>,
+    overlay_docks: [crate::floating::BoundsCell; 2],
     pub(crate) split_drag: crate::editsplit::SplitDragState,
     window_resize: crate::winresize::WindowResizeState,
     file_drop_over: bool,
@@ -187,14 +184,9 @@ impl Shell {
             tree_dialog: None,
             tree_dialog_focus: DialogFocus::new(cx),
             tree_input,
-            tree_op_queue: std::collections::VecDeque::new(),
-            tree_op_active: None,
-            active_save_close: false,
-            last_move: marklore_core::treeops::UndoBatch::load_with_backups(
-                &crate::last_move_path(),
-                &crate::backups_dir(),
+            tree_queue: crate::treedialogs::TreeWriteQueue::new(
+                marklore_core::treeops::UndoBatch::load_with_backups(&crate::last_move_path(), &crate::backups_dir()),
             ),
-            last_move_id: 0,
             toast: None,
             toast_gen: 0,
             disk: Default::default(),
@@ -207,6 +199,7 @@ impl Shell {
             desktop: crate::desktop::DesktopState::new(crate::appshell::scripted()),
             fonts: crate::fonts::FontStore::default(),
             note_peek,
+            overlay_docks: Default::default(),
             split_drag: crate::editsplit::SplitDragState::new(cx),
             window_resize: crate::winresize::WindowResizeState::new(window.viewport_size()),
             file_drop_over: false,
@@ -230,15 +223,58 @@ impl Shell {
             }
             shell.sync_library_services(cx);
         }
+        // Before the return for a start without a file: both belong to every window.
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| weak.update(cx, |shell, cx|
+            shell.request_window_close(window, cx)).unwrap_or(true));
+        let peek_key_shell = cx.weak_entity();
+        let peek_key_win = window.window_handle();
+        cx.intercept_keystrokes(move |ev, window, cx| {
+            if window.window_handle() != peek_key_win {
+                return;
+            }
+            if crate::keys::primary_or_ctrl(&ev.keystroke.modifiers) {
+                let _ = peek_key_shell.update(cx, |s, cx| s.stop_peek_waits(cx));
+            }
+            if ev.keystroke.modifiers.modified()
+                || (ev.keystroke.key != "escape" && ev.keystroke.key != "f2")
+            {
+                return;
+            }
+            let Some(shell_ent) = peek_key_shell.upgrade() else {
+                return;
+            };
+            let peek = {
+                let s = shell_ent.read(cx);
+                if (ev.keystroke.key == "escape" && s.file_drop_over)
+                    || s.has_l3_modal(cx)
+                    || !s.note_peek.read(cx).is_visible()
+                {
+                    None
+                } else {
+                    Some(s.note_peek.clone())
+                }
+            };
+            let Some(pk) = peek else {
+                return;
+            };
+            let handled = if ev.keystroke.key == "f2" {
+                pk.update(cx, |pk, cx| pk.toggle_card_focus(window, cx));
+                true
+            } else {
+                pk.update(cx, |pk, cx| pk.handle_escape(window, cx))
+            };
+            if handled {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
         let Some(file) = file else {
             window.focus(&shell.focus, cx);
             shell.start_disk_watch(window, cx);
             if !crate::appshell::scripted() {
                 shell.refresh_jump_list();
             }
-            let weak = cx.weak_entity();
-            window.on_window_should_close(cx, move |window, cx| weak.update(cx, |shell, cx|
-                shell.request_window_close(window, cx)).unwrap_or(true));
             return shell;
         };
         if file.is_dir() {
@@ -280,46 +316,6 @@ impl Shell {
         if !crate::appshell::scripted() {
             shell.refresh_jump_list();
         }
-        let weak = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| weak.update(cx, |shell, cx|
-            shell.request_window_close(window, cx)).unwrap_or(true));
-        let peek_key_shell = cx.weak_entity();
-        let peek_key_win = window.window_handle();
-        cx.intercept_keystrokes(move |ev, window, cx| {
-            if window.window_handle() != peek_key_win
-                || ev.keystroke.modifiers.modified()
-                || (ev.keystroke.key != "escape" && ev.keystroke.key != "f2")
-            {
-                return;
-            }
-            let Some(shell_ent) = peek_key_shell.upgrade() else {
-                return;
-            };
-            let peek = {
-                let s = shell_ent.read(cx);
-                if (ev.keystroke.key == "escape" && s.file_drop_over)
-                    || s.has_l3_modal(cx)
-                    || !s.note_peek.read(cx).is_visible()
-                {
-                    None
-                } else {
-                    Some(s.note_peek.clone())
-                }
-            };
-            let Some(pk) = peek else {
-                return;
-            };
-            let handled = if ev.keystroke.key == "f2" {
-                pk.update(cx, |pk, cx| pk.toggle_card_focus(window, cx));
-                true
-            } else {
-                pk.update(cx, |pk, cx| pk.handle_escape(window, cx))
-            };
-            if handled {
-                cx.stop_propagation();
-            }
-        })
-        .detach();
         shell
     }
 
@@ -973,16 +969,20 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Tab {
         let observer = self.observe_editor(&editor, cx);
-        Tab {
+        let mut tab = Tab {
             id: TabId::next(),
             path,
             body: TabBody::Editor(editor),
             dirty: false,
             untitled,
+            index_heading: None,
+            index_heading_rev: None,
             group_id: None,
             focus: cx.focus_handle(),
             _observer: Some(observer),
-        }
+        };
+        tab.sync_index_heading(cx);
+        tab
     }
 
     pub(crate) fn insert_tab(&mut self, path: PathBuf, editor: Entity<Editor>, untitled: bool, cx: &mut Context<Self>) -> usize {
@@ -1012,8 +1012,7 @@ impl Shell {
     }
 
     pub(crate) fn has_pending_save_close(&self) -> bool {
-        self.active_save_close
-            || self.tree_op_queue.iter().any(crate::treedialogs::TreeOpJob::is_save_close)
+        self.tree_queue.is_save_close()
     }
 
     pub(crate) fn note_focus_handles(&self, cx: &App) -> Vec<FocusHandle> {
@@ -1151,8 +1150,8 @@ impl Shell {
     pub(super) fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.accepting_input() || self.has_pending_save_close() || ix >= self.tabs.len() { return; }
         if let Some(ed) = self.tabs[ix].editor().cloned() {
-            // A keyboard close can arrive while a property field still has focus.
-            ed.update(cx, |e, cx| e.commit_prop_edit(false, window, cx));
+            // A keyboard close can arrive while a field still has focus.
+            ed.update(cx, |e, cx| e.commit_before_leaving(window, cx));
             if ed.read(cx).has_changes() {
                 self.confirm(ix, AfterClose::Tab, window, cx);
             } else {
@@ -1252,7 +1251,7 @@ impl Shell {
             return;
         }
         if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_prop_edit(false, window, cx));
+            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
         }
         let _ = self.flush_session_for_close(cx);
         self.save_window_bounds(window);
@@ -1275,7 +1274,7 @@ impl Shell {
             return false;
         }
         if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.commit_prop_edit(false, window, cx));
+            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
         }
         let failure = self.flush_session_for_close(cx);
         let dirty = self.tabs.iter().any(|t| t.has_changes(cx));
@@ -1387,13 +1386,14 @@ impl Shell {
         }
     }
 
+    pub(crate) fn close_prompt_message(&self, ix: usize) -> String {
+        let mut msg = crate::tabbar_ext::tab_display_name(&self.tabs[ix]);
+        if let Some(error) = &self.message { msg.push('\n'); msg.push_str(error); }
+        msg
+    }
+
     fn prompt(&self, ix: usize, cx: &Context<Self>) -> AnyElement {
-        let mut message = if self.tabs[ix].untitled {
-            t(crate::appshell::UNTITLED).to_string()
-        } else {
-            self.tabs[ix].path.file_name().unwrap_or_default().to_string_lossy().into_owned()
-        };
-        if let Some(error) = &self.message { message.push('\n'); message.push_str(error); }
+        let message = self.close_prompt_message(ix);
         let buttons = [("save-cancel", t("取消"), Choice::Cancel, ButtonTone::Secondary),
             ("save-discard", t("放弃修改"), Choice::Discard, ButtonTone::Secondary), ("save-save", t("保存"), Choice::Save, ButtonTone::Primary)]
             .into_iter().map(|(id, label, choice, tone)| {
@@ -1513,6 +1513,9 @@ impl Shell {
         self.settings_search.update(cx, |_, cx| cx.notify());
             cx.notify();
             return;
+        }
+        if next.library_placement == LibraryPlacement::Hidden {
+            self.dismiss_list_peek(cx);
         }
         if only_dock_changed {
             self.sidebar_visible = next.library_placement != LibraryPlacement::Hidden;
@@ -2041,6 +2044,12 @@ impl Shell {
         crate::settings_ui::on_key_down(self, ev, window, cx);
     }
 
+    pub(crate) fn allows_page_peek(&self, pos: gpui::Point<gpui::Pixels>, cx: &App) -> bool {
+        !self.is_peek_blocked(cx)
+            && !self.is_over_sidebar_list(pos)
+            && !self.overlay_docks.iter().any(|cell| cell.get().is_some_and(|b| b.contains(&pos)))
+    }
+
     pub(crate) fn has_l3_modal(&self, cx: &gpui::App) -> bool {
         self.pending.is_some()
             || self.disk.quit_prompt.is_some()
@@ -2241,12 +2250,7 @@ impl Shell {
 
     pub(crate) fn sync_window_title(&mut self, window: &mut Window) {
         let active = self.active_tab().filter(|t| !t.is_start());
-        let name = active.and_then(|t| if t.untitled {
-            Some(marklore_core::i18n::t(crate::appshell::UNTITLED).to_string())
-        } else {
-            let n = t.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            (!n.is_empty()).then_some(n)
-        });
+        let name = active.map(crate::tabbar_ext::tab_display_name);
         let dirty = active.is_some_and(|t| t.dirty);
         let mut title = crate::winchrome::window_title(name.as_deref(), dirty);
         if self.disk.kept_session.is_some() {
@@ -2394,7 +2398,7 @@ impl Render for Shell {
         let showing_start = self.is_showing_start();
         let start_el = showing_start.then(|| self.start_page(cx));
         if !showing_start {
-            self.start_contents.update(cx, |s, _| s.hidden());
+            self.start_contents.update(cx, |s, cx| s.hidden(cx));
         }
         let vp_size = window.viewport_size();
         let viewport = f32::from(vp_size.width);
@@ -2510,6 +2514,8 @@ impl Render for Shell {
         };
         let spacer_bg = if self.active.is_some() { p.reading_paper } else { chrome.paper };
         let place_dock = |right_side: bool, el: Option<AnyElement>| -> (Option<AnyElement>, Option<AnyElement>) {
+            let bounds = &self.overlay_docks[usize::from(right_side)];
+            bounds.set(None);
             let Some(el) = el else {
                 return (None, None);
             };
@@ -2528,6 +2534,7 @@ impl Render for Shell {
                         .when(right_side, |d| d.right_0())
                         .when(!right_side, |d| d.left_0())
                         .occlude()
+                        .child(crate::floating::record_bounds(bounds.clone(), None))
                 })
                 .when(slide.opacity < 1.0, |d| d.opacity(slide.opacity))
                 .child(crate::motion::SlideOffset::new(dx, el))
@@ -2842,6 +2849,7 @@ impl Render for Shell {
                         });
                     }
                 }))
+                .child(crate::linkpreview::contents_events(self.note_peek.downgrade()))
                 .child(strip_el).child(workspace)
         };
         if self.file_drop_over && (!cx.has_active_drag() || self.has_l3_modal(cx)) {
@@ -2938,6 +2946,9 @@ impl Render for Shell {
             );
         }
         shell
+            .on_modifiers_changed(cx.listener(|s, ev, w, cx| {
+                s.on_peek_modifiers(ev, crate::linkpreview::resting_pointer(w), w, cx);
+            }))
             .capture_key_down(cx.listener(|s, ev: &KeyDownEvent, _, cx| {
                 if s.file_drop_over && ev.keystroke.key == "escape" {
                     s.clear_file_drop(cx);

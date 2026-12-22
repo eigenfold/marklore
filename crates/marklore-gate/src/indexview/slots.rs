@@ -1743,7 +1743,7 @@ pub(super) fn handle_index_activate(
                 }
                 (IndexSlot::Entry(row), IxRowAction::RelocateMissing) => {
                     let (Some(ei), Some(ln)) = (row.entry_index, row.line) else { return };
-                    let bounds = ix.row_bounds.borrow().get(&row.ix_id).map(|b| b.bounds);
+                    let bounds = ix.painted_row(&row.ix_id, this_ed.doc_rev());
                     Activate::MissingRelocate(
                         ClickedRowTarget {
                             ix_id: row.ix_id.clone(),

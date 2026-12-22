@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::backlinks::has_uri_scheme;
+use crate::i18n::t;
 use crate::library;
 use super::*;
 
@@ -76,65 +77,6 @@ pub(super) fn columns(indent: &str) -> usize {
         width = if c == '\t' { width + 4 - (width % 4) } else { width + 1 };
     }
     width
-}
-
-pub(super) fn is_fence_open(line: &str) -> Option<(char, usize, &str)> {
-    let mut i = 0;
-    let b = line.as_bytes();
-    while i < b.len() && i < 3 && b[i] == b' ' {
-        i += 1;
-    }
-    let ch = *b.get(i)? as char;
-    if ch != '`' && ch != '~' {
-        return None;
-    }
-    let count = b[i..].iter().take_while(|&&x| x == ch as u8).count();
-    (count >= 3).then_some((ch, count, &line[i + count..]))
-}
-
-pub(super) fn index_skips(lines: &[&str]) -> Vec<bool> {
-    let mut skip = vec![false; lines.len()];
-    let mut i = strip_frontmatter_lines(lines);
-    for s in &mut skip[..i] {
-        *s = true;
-    }
-    let mut fence: Option<(char, usize)> = None;
-    let mut comment = false;
-    while i < lines.len() {
-        let line = lines[i];
-        if let Some((fch, flen)) = fence {
-            skip[i] = true;
-            if let Some((ch, len, rest)) = is_fence_open(line) {
-                if ch == fch && len >= flen && rest.trim().is_empty() {
-                    fence = None;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if comment {
-            skip[i] = true;
-            if line.contains("-->") {
-                comment = false;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some((ch, len, _)) = is_fence_open(line) {
-            fence = Some((ch, len));
-            skip[i] = true;
-            i += 1;
-            continue;
-        }
-        if let Some(at) = line.find("<!--") {
-            skip[i] = true;
-            if !line[at + 4..].contains("-->") {
-                comment = true;
-            }
-        }
-        i += 1;
-    }
-    skip
 }
 
 #[derive(Debug, Clone)]
@@ -268,7 +210,7 @@ pub fn parse_index(text: &str) -> ParsedIndex {
         .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
         .collect();
     let line_refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
-    let skip = index_skips(&line_refs);
+    let skip = crate::index_list::index_skips(&line_refs);
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
     for (at, line) in lines.iter().enumerate() {
@@ -386,14 +328,7 @@ pub fn href_for(name: &str, folder: bool) -> String {
 }
 
 pub(super) fn escape_index_title(title: &str) -> String {
-    let mut out = String::with_capacity(title.len());
-    for c in title.chars() {
-        if matches!(c, '[' | ']' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
+    crate::index_list::escape_label(title)
 }
 
 pub(super) fn unescape_index_title(text: &str) -> String {
@@ -833,19 +768,88 @@ pub fn subtree_of(text: &str, name: &str) -> Vec<SubtreeItem> {
     out
 }
 
-pub fn new_index_text(title: &str, children: &[(String, bool, Option<String>)]) -> String {
-    let mut lines = vec![format!("# {title}"), String::new()];
-    for (name, folder, child_index) in children {
-        let href = if *folder {
-            let mut h = format!("{}/", href_for(name, false));
-            if let Some(idx) = child_index {
-                h.push_str(&href_for(idx, false));
-            }
-            h
-        } else {
-            href_for(name, false)
+/// A note or folder listed on a new index page.
+pub struct NewIndexChild {
+    pub name: String,
+    pub folder: bool,
+    /// The file name of a folder's own index page.
+    pub index: Option<String>,
+    /// The heading of a folder's own index page, which its entry shows.
+    pub heading: Option<String>,
+}
+
+pub(super) fn collect_new_index_children(folder: &Path) -> Result<Vec<NewIndexChild>, String> {
+    collect_new_index_children_with(folder, &mut |idx| library::file_leading_heading(idx))
+}
+
+pub(super) fn collect_new_index_children_with(
+    folder: &Path,
+    read_heading: &mut impl FnMut(&Path) -> Option<String>,
+) -> Result<Vec<NewIndexChild>, String> {
+    let mut items: Vec<(String, PathBuf, bool)> = Vec::new();
+    for entry in fs::read_dir(folder).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if library::hidden(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
         };
-        lines.push(format!("- [{}]({href})", escape_index_title(title_for(name))));
+        if library::link(&meta) {
+            continue;
+        }
+        if meta.is_file() && is_index_name(&name) {
+            return Err(t("这个文件夹已有目录文件").to_string());
+        }
+        let is_dir = meta.is_dir();
+        let is_md = meta.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+        if is_dir || is_md {
+            items.push((name, path, is_dir));
+        }
+    }
+    items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| library::name_order(&a.0, &b.0)));
+    let children = items
+        .into_iter()
+        .map(|(name, path, is_dir)| {
+            let (index, heading) = if is_dir {
+                match find_index_file(&path) {
+                    Some(idx_path) => {
+                        let idx_name = idx_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned());
+                        let heading = read_heading(&idx_path);
+                        (idx_name, heading)
+                    }
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+            NewIndexChild {
+                name,
+                folder: is_dir,
+                index,
+                heading,
+            }
+        })
+        .collect();
+    Ok(children)
+}
+
+pub fn new_index_text(title: &str, children: &[NewIndexChild]) -> String {
+    let mut lines = vec![format!("# {title}"), String::new()];
+    for child in children {
+        let mut href = href_for(&child.name, child.folder);
+        if let Some(index) = child.index.as_deref().filter(|_| child.folder) {
+            href.push_str(&href_for(index, false));
+        }
+        let shown = child.heading.as_deref().filter(|h| child.folder && !h.trim().is_empty());
+        lines.push(format!("- [{}]({href})", escape_index_title(shown.unwrap_or_else(|| title_for(&child.name)))));
     }
     lines.push(String::new());
     lines.join("\n")

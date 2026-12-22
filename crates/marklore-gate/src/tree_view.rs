@@ -134,9 +134,7 @@ impl TreeListView {
 /// The tree row whose preview card is open: it keeps its hover background
 /// while the pointer is on the card.
 fn tree_preview_row(shell: &Shell, cx: &App) -> Option<PathBuf> {
-    let open = shell.note_peek().read(cx).list_row();
-    let note = shell.tree.as_ref()?.preview.active_note.as_ref()?;
-    crate::linkpreview::row_lit(false, open, crate::linkpreview::PeekListRow::Tree).then(|| note.clone())
+    shell.note_peek().read(cx).tree_row().map(Path::to_owned)
 }
 
 fn start_tree_row_drag(
@@ -293,7 +291,7 @@ fn handle_tree_row_left_click(
             }
         }
         TreePressTarget::Row(path) => {
-            shell.dismiss_sidebar_preview(cx);
+            shell.dismiss_list_peek(cx);
             let Some((top, dir)) = shell.tree.as_ref().and_then(|t| {
                 let r = t.rows.iter().find(|r| !r.separator && r.entry.path == path)?;
                 Some((
@@ -354,7 +352,7 @@ fn handle_tree_row_right_click(
         }) else {
             return false;
         };
-        shell.dismiss_sidebar_preview(cx);
+        shell.dismiss_list_peek(cx);
         if let Some(tree) = shell.tree.as_mut() {
             tree.kb_tip = false;
             tree.focus_index_btn = false;
@@ -426,9 +424,8 @@ impl Render for TreeListView {
         }
         if self.peek_sub.is_none() {
             let peek = shell.read(cx).note_peek().clone();
-            let sh = shell_weak.clone();
-            self.peek_sub = Some(cx.observe(&peek, move |v: &mut TreeListView, _, cx| {
-                let row = sh.upgrade().and_then(|s| tree_preview_row(s.read(cx), cx));
+            self.peek_sub = Some(cx.observe(&peek, |v: &mut TreeListView, peek, cx| {
+                let row = peek.read(cx).tree_row().map(Path::to_owned);
                 if v.preview_row != row {
                     v.preview_row = row;
                     cx.notify();

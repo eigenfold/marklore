@@ -432,7 +432,7 @@ impl Editor {
     }
 
     fn needs_post_paint_core(&self, window: &Window) -> bool {
-        if self.painted_doc_rev != self.doc_rev
+        if !self.paint_shows_doc()
             || !self.drag.fresh_blocks.borrow().is_empty()
             || self.img_edit.hits.has_pending()
             || self.has_pending_pin()
@@ -783,6 +783,10 @@ impl Render for Editor {
                             if phase != DispatchPhase::Capture {
                                 return;
                             }
+                            // A press is no rest: what was waiting for one does not open.
+                            if ctx_mouse.read(cx).has_peek_wait() {
+                                ctx_mouse.update(cx, |e, cx| e.stop_peek_waits(cx));
+                            }
                             if ctx_mouse.read(cx).link_hover.is_pointer_active() {
                                 ctx_mouse.update(cx, |e, cx| e.dismiss_link_tooltip(true, cx));
                             }
@@ -933,7 +937,6 @@ impl Render for Editor {
                                 ctx_mouse.update(cx, |e, cx| e.close_ctx_menu(in_view, window, cx));
                             }
                         });
-                        let mods = mover.clone();
                         let mover = mover.clone();
                         let hit = editor_hit.clone();
                         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
@@ -947,13 +950,13 @@ impl Render for Editor {
                                 crate::links::dispatch_editor_pointer_move(&mover, ev, hit.is_hovered(window), window, cx);
                             }
                         });
-                        window.on_modifiers_changed(move |ev, _, cx| {
-                            mods.update(cx, |e, cx| e.on_link_modifiers_changed(ev, cx));
-                        });
                         let zoomer = zoomer.clone();
                         window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
                             if !crate::smooth_scroll::is_capture(phase) {
                                 return;
+                            }
+                            if zoomer.read(cx).has_peek_wait() {
+                                zoomer.update(cx, |e, cx| e.stop_peek_waits(cx));
                             }
                             // The diagram viewer takes the wheel itself (zoom).
                             if zoomer.read(cx).diagram_viewer.is_some() {
@@ -1182,7 +1185,7 @@ impl Render for Editor {
                         }
                         if post.read(cx).needs_post_paint_core(window) {
                             post.update(cx, |e, ecx| {
-                                e.painted_doc_rev = e.doc_rev;
+                                e.finish_paint();
                                 let list_w = f32::from(e.list.viewport_bounds().size.width);
                                 let width_remeasured = !e.modes.window_live_resize.get()
                                     && list_w > 1.0

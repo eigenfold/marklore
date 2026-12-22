@@ -732,19 +732,6 @@ impl SourceView {
         cx.notify();
     }
 
-    pub(crate) fn set_plain_text(&mut self, plain_text: bool, cx: &mut Context<Self>) {
-        if self.plain_text == plain_text {
-            return;
-        }
-        self.plain_text = plain_text;
-        self.kinds.clear();
-        self.fence_after.clear();
-        self.shaped.borrow_mut().clear();
-        self.list.remeasure();
-        self.rev += 1;
-        cx.notify();
-    }
-
     pub(crate) fn cancel_pending_sync(&mut self) {
         self.sync = None;
     }
@@ -2788,10 +2775,9 @@ mod tests {
         // Shared buffer holds preedit immediately so flushing before save sees committed text.
         let shared = Rc::new(RefCell::new(String::from("abc")));
         let mut sb = Buffer::with_shared("abc".to_string(), shared.clone());
-        let mut s_marked = None;
         let mut s_compose = None;
         let (sr, _) = ime_compose_into(&mut sb, &mut s_compose, 3..3, "你好");
-        s_marked = Some(sr);
+        let mut s_marked = Some(sr);
         assert!(ime_commit(&mut sb, &mut s_marked, &mut s_compose));
         assert_eq!(s_marked, None);
         assert_eq!(*shared.borrow(), "abc你好");

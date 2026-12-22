@@ -743,14 +743,6 @@ mod suite {
     }
 
     #[test]
-    fn sidebar_preview_respects_link_preview_setting() {
-        use crate::settings::LinkPreviewMode;
-        assert!(sidebar_preview_allowed(LinkPreviewMode::Hover));
-        assert!(sidebar_preview_allowed(LinkPreviewMode::Ctrl));
-        assert!(!sidebar_preview_allowed(LinkPreviewMode::Off));
-    }
-
-    #[test]
     fn tree_click_guard_drops_click_after_root_removed() {
         let base = std::env::temp_dir().join("marklore-tree-click-guard");
         let lib_a = base.join("LibA");
@@ -1250,6 +1242,162 @@ mod suite {
             assert!(TreeKey::from_keystroke(&stroke).is_none());
             assert_eq!(plan_index_btn_key(false, true, &stroke), IndexBtnKeyAction::Pass);
         }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn ctrl_under_a_resting_pointer_previews_the_row_unless_it_is_a_shortcut() {
+        use crate::shell_style::motion;
+        use gpui::{Modifiers, PlatformInput, ScrollDelta, TouchPhase, point, size};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!("marklore-tree-peek-{}", std::process::id())));
+        let lib = dir.0.join("Vault");
+        std::fs::create_dir_all(&lib).unwrap();
+        for name in ["one.md", "two.md"] {
+            std::fs::write(lib.join(name), "# Note\n\ntext\n").unwrap();
+        }
+        let lib = lib.canonicalize().unwrap_or(lib);
+        let (one, two) = (lib.join("one.md"), lib.join("two.md"));
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = dir.0.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-peek", 100, settings_path, window, cx);
+            s.sidebar_visible = true;
+            let mut roots = LibraryRoots::default();
+            roots.add(lib);
+            let mut tree = Tree::new(roots, cx);
+            tree.refresh_all(&[], cx);
+            window.focus(&tree.focus, cx);
+            s.tree = Some(tree);
+            s
+        });
+        vcx.simulate_resize(size(px(1280.0), px(700.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+
+        let waiting = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().preview.is_waiting())
+        };
+        let shown = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).tree_row().map(Path::to_owned))
+        };
+        let rest = |vcx: &mut gpui::VisualTestContext, time| {
+            vcx.executor().advance_clock(time);
+            vcx.run_until_parked();
+        };
+        let at = |vcx: &mut gpui::VisualTestContext, path: &Path| {
+            vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().row_bounds.borrow()[path].center())
+        };
+        let ctrl = Modifiers { control: true, ..Default::default() };
+
+        // Resting without Ctrl opens nothing.
+        let on_one = at(vcx, &one);
+        vcx.simulate_mouse_move(on_one, None, Modifiers::default());
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 4);
+        assert_eq!((waiting(vcx), shown(vcx)), (false, None));
+
+        // Ctrl goes down while the pointer rests; released early, nothing opens.
+        vcx.simulate_modifiers_change(ctrl);
+        assert!(waiting(vcx));
+        vcx.simulate_modifiers_change(Modifiers::default());
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert_eq!((waiting(vcx), shown(vcx)), (false, None));
+
+        // Ctrl as part of a shortcut.
+        vcx.simulate_modifiers_change(ctrl);
+        assert!(waiting(vcx));
+        vcx.simulate_keystrokes("ctrl-f9");
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert_eq!((waiting(vcx), shown(vcx)), (false, None));
+        vcx.simulate_modifiers_change(Modifiers::default());
+
+        // The sidebar goes away meanwhile.
+        vcx.simulate_modifiers_change(ctrl);
+        assert!(waiting(vcx));
+        vcx.update(|_, cx| shell.update(cx, |s, _| s.sidebar_visible = false));
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert_eq!((waiting(vcx), shown(vcx)), (false, None));
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.sidebar_visible = true;
+                cx.notify();
+            });
+            w.refresh();
+        });
+        vcx.run_until_parked();
+        vcx.simulate_modifiers_change(Modifiers::default());
+
+        // The settings path cancels the wait immediately, before the next frame.
+        vcx.simulate_modifiers_change(ctrl);
+        assert!(waiting(vcx));
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.toggle_sidebar(w, cx)));
+        assert!(!waiting(vcx));
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert_eq!(shown(vcx), None);
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.toggle_sidebar(w, cx)));
+        vcx.run_until_parked();
+        vcx.simulate_modifiers_change(Modifiers::default());
+
+        // Held long enough: the card opens, and stays when Ctrl goes up.
+        vcx.simulate_modifiers_change(ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        assert_eq!(shown(vcx), Some(one));
+        vcx.simulate_modifiers_change(Modifiers::default());
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        assert!(shown(vcx).is_some());
+
+        // On to the next row: the card changes over sooner.
+        let on_two = at(vcx, &two);
+        vcx.simulate_mouse_move(on_two, None, ctrl);
+        rest(vcx, motion::PEEK_RETARGET_HOVER);
+        assert_eq!(shown(vcx), Some(two));
+
+        // The rows move away under the pointer: the card closes.
+        vcx.update(|w, cx| {
+            w.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: on_two,
+                    delta: ScrollDelta::Lines(point(0.0, -1.0)),
+                    modifiers: Modifiers::default(),
+                    touch_phase: TouchPhase::Moved,
+                    source: Default::default(),
+                }),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        assert_eq!((waiting(vcx), shown(vcx)), (false, None));
+
+        // In a narrow window both docks cover the page, including the
+        // library header above the list. The gap between them stays live.
+        vcx.simulate_resize(size(px(640.0), px(700.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let s = shell.read(cx);
+            let list = s.sidebar_list_bounds().unwrap();
+            let header = point(list.center().x, list.top() - px(8.0));
+            assert!(!s.is_over_sidebar_list(header));
+            assert!(!s.allows_page_peek(header, cx));
+            assert!(!s.allows_page_peek(point(px(620.0), header.y), cx));
+            assert!(s.allows_page_peek(point(px(320.0), header.y), cx));
+        });
     }
 
     #[cfg(feature = "shot")]

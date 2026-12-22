@@ -19,6 +19,8 @@ mod tests;
 mod section_fold_tests;
 #[cfg(all(test, feature = "shot"))]
 mod group_fold_tests;
+#[cfg(all(test, feature = "shot"))]
+mod peek_tests;
 #[cfg(test)]
 mod status_tests;
 
@@ -37,6 +39,7 @@ use marklore_core::{Block, Document, RawKind, treeops};
 
 use crate::backlinks::LibraryChange;
 use crate::editor::Editor;
+use crate::editor::hitmap::HitMap;
 use marklore_core::edit::Caret;
 use crate::find::FindInput;
 use crate::sectionfold::Level;
@@ -438,7 +441,6 @@ pub(crate) struct PaintedRowBound {
     pub(crate) entry_index: usize,
     pub(crate) line: usize,
     pub(crate) href: String,
-    pub(crate) doc_rev: u64,
     pub(crate) bounds: Bounds<Pixels>,
 }
 
@@ -561,8 +563,10 @@ pub(crate) struct IndexViewState {
     pub(crate) just_undid_rename: Option<JustUndidIndexRename>,
     pub(crate) drag: Option<IxDragState>,
     pub(crate) suppress_next_click: bool,
-    pub(crate) row_bounds: Rc<RefCell<HashMap<String, PaintedRowBound>>>,
-    pub(crate) focused_row_bounds: Rc<RefCell<Option<(String, Bounds<Pixels>)>>>,
+    /// The index's own rows that can be edited, by row id.
+    pub(crate) row_bounds: HitMap<HashMap<String, PaintedRowBound>>,
+    /// The focused row (or header, or unlisted page) with its id.
+    pub(crate) focused_row_bounds: HitMap<Option<(String, Bounds<Pixels>)>>,
     pub(crate) folder_task: Option<Task<()>>,
     pub(crate) prep_gen: u64,
     /// Entries created, deleted or renamed elsewhere while a cold snapshot
@@ -646,8 +650,8 @@ impl IndexViewState {
             just_undid_rename: None,
             drag: None,
             suppress_next_click: false,
-            row_bounds: Rc::new(RefCell::new(HashMap::new())),
-            focused_row_bounds: Rc::new(RefCell::new(None)),
+            row_bounds: HitMap::default(),
+            focused_row_bounds: HitMap::default(),
             folder_task: None,
             prep_gen: 0,
             prep_changes: Some(Vec::new()),
@@ -673,6 +677,14 @@ impl IndexViewState {
 
     pub(crate) fn mark_dirty(&mut self) {
         self.slots_rev = self.slots_rev.wrapping_add(1);
+    }
+
+    /// Where row `id` was painted, if that paint shows revision `rev`.
+    pub(crate) fn painted_row(&self, id: &str, rev: u64) -> Option<Bounds<Pixels>> {
+        self.focused_row_bounds
+            .get(rev)
+            .and_then(|row| row.as_ref().filter(|(k, _)| k == id).map(|(_, b)| *b))
+            .or_else(|| self.row_bounds.get(rev).and_then(|rows| rows.get(id).map(|rb| rb.bounds)))
     }
 
     pub(crate) fn clear_rejected_cold_prep(&mut self, req_prep_gen: u64) -> bool {
@@ -1766,8 +1778,8 @@ impl Editor {
             drop(hv);
             ix.last_raw_open_block = raw_open;
             ix.last_details_sig = details_sig;
-            ix.row_bounds.borrow_mut().clear();
-            *ix.focused_row_bounds.borrow_mut() = None;
+            ix.row_bounds.begin(ix.doc_rev);
+            ix.focused_row_bounds.begin(ix.doc_rev);
             #[cfg(feature = "shot")]
             {
                 let mut b = ix.shot_bounds.borrow_mut();
@@ -2590,14 +2602,9 @@ impl Editor {
         source_text: &str,
     ) -> Option<std::ops::Range<usize>> {
         let ix = self.index_view.as_ref().filter(|_| self.is_index_view())?;
-        let bounds_map = ix.row_bounds.borrow();
-        if let Some(hit) = bounds_map
-            .values()
-            .find(|b| b.doc_rev == self.doc_rev() && b.bounds.contains(&pos))
-        {
-            return line_byte_range(source_text, hit.line);
-        }
-        None
+        let rows = ix.row_bounds.get(self.doc_rev())?;
+        let line = rows.values().find(|b| b.bounds.contains(&pos))?.line;
+        line_byte_range(source_text, line)
     }
 
     pub(crate) fn commit_index_inline_edits(
@@ -2617,25 +2624,17 @@ impl Editor {
     }
 }
 
-fn line_byte_range(text: &str, line_1based: usize) -> Option<std::ops::Range<usize>> {
-    if line_1based == 0 {
-        return None;
-    }
-    let mut off = 0usize;
-    let mut cur = 1usize;
-    for chunk in text.split_inclusive('\n') {
-        let end = off + chunk.trim_end_matches(&['\r', '\n'][..]).len();
-        if cur == line_1based {
-            return Some(off..end);
+/// The bytes of line `line` of `text`, without its line ending. Lines count
+/// from 0, as `IndexListEntry::line` does.
+fn line_byte_range(text: &str, line: usize) -> Option<std::ops::Range<usize>> {
+    let mut start = 0;
+    for (ix, own) in text.split_inclusive('\n').enumerate() {
+        if ix == line {
+            return Some(start..start + own.trim_end_matches(['\r', '\n']).len());
         }
-        off += chunk.len();
-        cur += 1;
+        start += own.len();
     }
-    if cur == line_1based && off <= text.len() {
-        Some(off..text.len())
-    } else {
-        None
-    }
+    None
 }
 
 #[cfg(feature = "shot")]

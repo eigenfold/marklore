@@ -8,7 +8,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, Bounds, Context, Focusable, FontWeight, MouseButton, Pixels, Point, ScrollHandle,
-    Size, Window, canvas, div, px, size,
+    Size, Window, div, px, size,
 };
 #[cfg(test)]
 use gpui::point;
@@ -18,7 +18,7 @@ use marklore_core::backlinks::{
 
 use crate::editor::Editor;
 use crate::find::SearchField;
-use crate::floating::{FloatSpec, Side, mount_in_window, place_floating};
+use crate::floating::{FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::shell_style::{elevation, layout, radius, space, ui_font};
 
 pub struct LinkPickerState {
@@ -306,7 +306,6 @@ impl Editor {
 
         let list = self.render_link_picker_list(max_h, cx);
 
-        let bounds_cell = self.link_picker.bounds.clone();
         let panel = elevation::apply_depth(
             div()
                 .id("link-picker")
@@ -324,24 +323,7 @@ impl Editor {
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(list)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        bounds_cell.set(Some(bounds));
-                        #[cfg(feature = "shot")]
-                        crate::chromefont::record(
-                            "link-picker",
-                            window.text_style().font_family.as_ref(),
-                            false,
-                        );
-                        #[cfg(not(feature = "shot"))]
-                        let _ = window;
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            );
+            .child(record_bounds(self.link_picker.bounds.clone(), Some("link-picker")));
 
         Some(mount_in_window(origin, elevation::z::FLOAT_CARD, panel))
     }

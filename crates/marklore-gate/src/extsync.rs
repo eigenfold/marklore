@@ -883,6 +883,8 @@ impl Shell {
                     }
                     e.set_file_path_with_root(to, next_root, cx);
                 });
+                tab.invalidate_index_heading();
+                tab.sync_index_heading(cx);
                 self.attach_missing_library_index(&ed, cx);
             }
         }
@@ -1118,7 +1120,7 @@ impl Shell {
             self.disk.missing.remove(&id);
         }
         let decision = decide(&disk, &base, changed);
-        let name = self.tabs[ix].path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let name = crate::tabbar_ext::tab_display_name(&self.tabs[ix]);
         let first_missing = matches!(decision, Decision::Missing) && !manual && self.disk.missing.insert(id);
         let toast = disk_refresh_toast(&decision, &name, manual, active, first_missing);
         match decision {
@@ -1128,6 +1130,7 @@ impl Shell {
             Decision::Reload => {
                 let Disk::Text(text) = disk else { return };
                 reload_keeping_place(&ed, text, window, cx);
+                self.tabs[ix].sync_index_heading(cx);
                 self.disk.conflicts.remove(&id);
                 if active {
                     // The outline follows the note's new headings.
@@ -2411,6 +2414,34 @@ mod tests {
             .unwrap();
         assert!(watched_after.is_empty(), "outside dir watches should stop after closing last tab: {watched_after:?}");
         assert!(polled_after.is_empty(), "outside badge polling should stop after closing last tab: {polled_after:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn missing_disk_toast_names_index_page_by_its_folder_display_name() {
+        let dir = std::env::temp_dir().join(format!("marklore-extsync-index-toast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("titled");
+        std::fs::create_dir_all(&folder).unwrap();
+        let idx = folder.join("_目录.md");
+        std::fs::write(&idx, "# Own heading\n\n- [A](a.md)\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell
+            .update(&mut cx, |s, window, cx| {
+                let ed = crate::editor::state_tests::test_editor(idx.clone(), "# Own heading\n\n- [A](a.md)\n", cx);
+                let ix = s.insert_tab(idx.clone(), ed.clone(), false, cx);
+                s.activate(ix, window, cx);
+                s.apply_disk_inner(ed.entity_id(), Disk::Missing, true, window, cx);
+                assert_eq!(
+                    s.toast.as_ref().map(|t| t.message.as_str()),
+                    Some("保留当前内容：Own heading 已不在磁盘上")
+                );
+            })
+            .unwrap();
+        drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

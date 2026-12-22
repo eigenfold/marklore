@@ -1459,7 +1459,7 @@ pub(super) fn index_drag_move(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut
     let next_drop = hit_test_index_drop(
         pos,
         viewport,
-        &ix.row_bounds.borrow(),
+        &ix.row_bounds,
         &drag.source,
         &ix.scan,
         ix.doc_rev,
@@ -1527,7 +1527,7 @@ pub(super) fn index_drag_end(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut 
         let drop = hit_test_index_drop(
             pos,
             viewport,
-            &ix.row_bounds.borrow(),
+            &ix.row_bounds,
             &drag.source,
             &ix.scan,
             cur_rev,
@@ -1865,7 +1865,7 @@ pub(super) fn resolve_folder_index_target(
 pub(super) fn hit_test_index_drop(
     pos: Point<Pixels>,
     viewport: Bounds<Pixels>,
-    row_bounds: &HashMap<String, PaintedRowBound>,
+    row_bounds: &HitMap<HashMap<String, PaintedRowBound>>,
     source: &IxDragSource,
     scan: &IndexScan,
     cur_doc_rev: u64,
@@ -1885,10 +1885,8 @@ pub(super) fn hit_test_index_drop(
     if src_rev != cur_doc_rev {
         return None;
     }
-    for (target_ix_id, rb) in row_bounds {
-        if rb.doc_rev != cur_doc_rev {
-            continue;
-        }
+    let rows = row_bounds.get(cur_doc_rev)?;
+    for (target_ix_id, rb) in rows.iter() {
         let b = rb.bounds;
         if pos.x < b.left() || pos.x > b.right() || pos.y < b.top() || pos.y > b.bottom() {
             continue;
@@ -2363,16 +2361,11 @@ pub(super) fn open_index_ctx_menu_by_keyboard(
     {
         return false;
     }
+    let rev = this_ed.doc_rev();
     let Some((focused_id, focused_bounds, slot_ix)) = this_ed.index_view.as_ref().and_then(|ix| {
         let id = ix.focused_ix_id.clone()?;
         let slot_ix = slots::live_hierarchy(ix).index_of_id(&id);
-        let fb = ix
-            .focused_row_bounds
-            .borrow()
-            .as_ref()
-            .filter(|(k, _)| k == &id)
-            .map(|(_, b)| *b)
-            .or_else(|| ix.row_bounds.borrow().get(&id).map(|rb| rb.bounds));
+        let fb = ix.painted_row(&id, rev);
         Some((id, fb, slot_ix))
     }) else {
         return false;

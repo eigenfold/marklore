@@ -46,9 +46,6 @@ pub(crate) use events::*;
 
 #[path = "hitmap.rs"]
 pub(crate) mod hitmap;
-#[cfg(test)]
-pub(crate) use hitmap::is_preview_hit_stale;
-pub(crate) use hitmap::is_preview_paint_stale;
 
 #[path = "toolbar.rs"]
 pub(crate) mod toolbar;
@@ -179,7 +176,8 @@ pub struct Editor {
     /// (scripts find text on screen with it).
     pub painted: std::collections::HashMap<TextPath, (Bounds<Pixels>, Rc<BlockLayout>)>,
     /// `doc_rev` that `painted` and the preview hit maps belong to (`u64::MAX` while painting).
-    pub(crate) painted_doc_rev: u64,
+    /// Other modules ask `paint_shows_doc`, `paint_is_stale` or `hit_is_stale`.
+    painted_doc_rev: u64,
     /// Layout and bounds of the caret's block as last painted.
     pub active: Option<(Bounds<Pixels>, Rc<BlockLayout>)>,
     pub formulas: Formulas,
@@ -732,6 +730,7 @@ impl Editor {
     pub(crate) fn set_note_peek(&mut self, peek: Entity<crate::linkpreview::NotePeek>) { self.note_peek = Some(peek); }
     pub(crate) fn note_peek(&self) -> Option<&Entity<crate::linkpreview::NotePeek>> { self.note_peek.as_ref() }
     pub(crate) fn leave_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_image_box(cx);
         self.end_source_composition(cx);
         self.close_editing_tools(window, cx);
         self.close_ctx_menu(false, window, cx);
@@ -814,6 +813,7 @@ impl Editor {
     }
 
     pub(crate) fn open_dialog(&mut self, dlg: crate::dialog::ModalDialog, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_image_box(cx);
         self.modal_dialog = Some(dlg);
         self.dialog_focus.sync(true, &self.focus, window, cx);
         cx.notify();
@@ -2083,6 +2083,20 @@ impl Editor {
     pub(crate) fn last_saved_id(&self) -> Option<&marklore_core::treeops::FileIdentity> { self.baseline.saved_id() }
     pub(crate) fn is_dirty(&self) -> bool { self.dirty }
     pub(crate) fn doc_rev(&self) -> u64 { self.doc_rev }
+    /// The last paint is done and shows the document as it stands.
+    pub(crate) fn paint_shows_doc(&self) -> bool { self.painted_doc_rev == self.doc_rev }
+    /// `PaintRev::is_stale` of the last paint at `rev`, a pending source edit included.
+    pub(crate) fn paint_is_stale(&self, rev: u64) -> bool {
+        hitmap::PaintRev::at(self.painted_doc_rev).is_stale(self.modes.source_pending(), rev)
+    }
+    /// `PaintRev::hit_is_stale` of the last paint, for a handler the paint of `paint_rev` made.
+    pub(crate) fn hit_is_stale(&self, rev: u64, paint_rev: u64) -> bool {
+        hitmap::PaintRev::at(self.painted_doc_rev).hit_is_stale(self.modes.source_pending(), rev, paint_rev)
+    }
+    /// What was painted no longer counts, until `finish_paint`.
+    pub(crate) fn forget_paint(&mut self) { self.painted_doc_rev = u64::MAX; }
+    /// The paint is done: it shows the document's current revision.
+    pub(crate) fn finish_paint(&mut self) { self.painted_doc_rev = self.doc_rev; }
     pub(crate) fn set_dirty(&mut self, dirty: bool) { self.dirty = dirty; }
     pub(crate) fn mark_dirty(&mut self) { self.dirty = true; }
     /// `dirty` from whether `live` (the note as it stands) differs from the baseline.
@@ -2464,6 +2478,12 @@ impl Editor {
         self.commit_image_box(cx);
         self.commit_prop_edit(false, window, cx);
         self.flush_source_before_save(cx);
+    }
+
+    /// Takes what is typed in an open field into the note before its tab or window closes.
+    pub(crate) fn commit_before_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_image_box(cx);
+        self.commit_prop_edit(false, window, cx);
     }
 
     pub(crate) fn prepare_for_save(

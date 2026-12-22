@@ -221,37 +221,36 @@ mod suite {
     fn hit_test_index_drop_requires_both_axes_in_viewport_and_row() {
         let scan = index_list::scan_index("- [A](A.md)\n  - [A1](A1.md)\n- [B](B.md)\n");
         let viewport = Bounds::new(point(px(240.0), px(100.0)), gpui::size(px(800.0), px(400.0)));
-        let mut row_bounds = HashMap::new();
-        row_bounds.insert(
+        let row_bounds = HitMap::<HashMap<String, PaintedRowBound>>::default();
+        let mut rows = row_bounds.begin(1);
+        rows.insert(
             "own:0".to_string(),
             PaintedRowBound {
                 entry_index: 0,
                 line: 0,
                 href: "A.md".into(),
-                doc_rev: 1,
                 bounds: Bounds::new(point(px(260.0), px(120.0)), gpui::size(px(760.0), px(28.0))),
             },
         );
-        row_bounds.insert(
+        rows.insert(
             "own:1".to_string(),
             PaintedRowBound {
                 entry_index: 1,
                 line: 1,
                 href: "A1.md".into(),
-                doc_rev: 1,
                 bounds: Bounds::new(point(px(260.0), px(148.0)), gpui::size(px(760.0), px(28.0))),
             },
         );
-        row_bounds.insert(
+        rows.insert(
             "own:2".to_string(),
             PaintedRowBound {
                 entry_index: 2,
                 line: 2,
                 href: "B.md".into(),
-                doc_rev: 1,
                 bounds: Bounds::new(point(px(260.0), px(176.0)), gpui::size(px(760.0), px(28.0))),
             },
         );
+        drop(rows);
         let src = IxDragSource::Entry {
             ix_id: "own:0".into(),
             entry_index: 0,
@@ -350,6 +349,26 @@ mod suite {
         assert!(should_show_row_excerpt(IndexExcerptMode::Below, true, true));
         assert!(!should_show_row_excerpt(IndexExcerptMode::Hover, true, true));
         assert!(should_show_row_excerpt(IndexExcerptMode::Hover, true, false));
+    }
+
+    #[test]
+    fn painted_row_takes_the_focused_row_first_and_only_at_the_painted_revision() {
+        let at = |y: f32| Bounds::new(point(px(0.0), px(y)), gpui::size(px(100.0), px(20.0)));
+        let ix = IndexViewState::new();
+        assert_eq!(ix.painted_row("own:0", 0), None, "nothing before the first paint");
+        let row = PaintedRowBound { entry_index: 0, line: 1, href: "A.md".into(), bounds: at(10.0) };
+        ix.row_bounds.begin(3).insert("own:0".into(), row);
+        ix.focused_row_bounds.begin(3);
+        assert_eq!(ix.painted_row("own:0", 3), Some(at(10.0)));
+        ix.focused_row_bounds.record(3, |row| *row = Some(("unlisted:header".into(), at(50.0))));
+        assert_eq!(ix.painted_row("own:0", 3), Some(at(10.0)), "another row has the focus");
+        assert_eq!(ix.painted_row("unlisted:header", 3), Some(at(50.0)));
+        for id in ["own:0", "unlisted:header"] {
+            assert_eq!(ix.painted_row(id, 4), None, "{id}: changed since the paint");
+        }
+        ix.row_bounds.invalidate();
+        ix.focused_row_bounds.invalidate();
+        assert_eq!(ix.painted_row("own:0", 3), None);
     }
 
     #[test]
@@ -1982,12 +2001,18 @@ mod suite {
 
     #[test]
     fn line_byte_range_maps_entry_lines_with_lf_and_crlf() {
-        let lf = "# Title\n\n- [Alpha](alpha.md)\n- [Beta](beta.md)\n";
-        assert_eq!(line_byte_range(lf, 3), lf.find("- [Alpha]").map(|s| s..s + "- [Alpha](alpha.md)".len()));
-        assert_eq!(line_byte_range(lf, 4), lf.find("- [Beta]").map(|s| s..s + "- [Beta](beta.md)".len()));
-        let crlf = "# Title\r\n\r\n- [Alpha](alpha.md)\r\n";
-        assert_eq!(line_byte_range(crlf, 3), crlf.find("- [Alpha]").map(|s| s..s + "- [Alpha](alpha.md)".len()));
-        assert_eq!(line_byte_range(crlf, 0), None);
+        for (text, rows) in [
+            ("# Title\n\n- [Alpha](alpha.md)\n- [Beta](beta.md)\n", 2),
+            ("# Title\r\n\r\n- [Alpha](alpha.md)\r\n- [Beta](beta.md)", 2),
+            ("- [Alpha](alpha.md)\n", 1),
+        ] {
+            let entries = marklore_core::index_list::scan_index(text).entries;
+            assert_eq!(entries.len(), rows);
+            for (entry, own) in entries.iter().zip(["- [Alpha](alpha.md)", "- [Beta](beta.md)"]) {
+                assert_eq!(line_byte_range(text, entry.line).map(|r| &text[r]), Some(own));
+            }
+            assert_eq!(line_byte_range(text, 9), None);
+        }
     }
 
     #[test]

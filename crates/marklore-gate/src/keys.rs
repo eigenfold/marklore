@@ -41,6 +41,8 @@ pub(crate) fn active_os(cx: &App) -> KeyOs {
     if let Some(ov) = cx.try_global::<KeyOsOverride>() {
         return ov.0;
     }
+    #[cfg(not(test))]
+    let _ = cx;
     KeyOs::current()
 }
 

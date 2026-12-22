@@ -251,6 +251,34 @@ mod suite {
         );
     }
 
+    #[cfg(all(windows, feature = "shot"))]
+    #[test]
+    fn moving_the_caret_or_finishing_text_releases_the_windows_preedit() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let field = cx.new(|cx| FindInput::new_inner("field".into(), "FindInput", "".into(), false, None, None, cx));
+            field.update(cx, |input, cx| {
+                // A headless window has no IME. The empty handle cannot match a live composition.
+                for action in ["click", "replace", "unmark", "result"] {
+                    input.set_text("ni", cx);
+                    input.marked = Some(0..2);
+                    input.native_preedit = Some(Default::default());
+                    match action {
+                        "click" => input.on_down(&MouseDownEvent { click_count: 1, ..Default::default() }, window, cx),
+                        "replace" => input.set_text("new", cx),
+                        "unmark" => input.unmark_text(window, cx),
+                        _ => input.replace_text_in_range(None, "你", window, cx),
+                    }
+                    assert!(input.marked.is_none() && input.native_preedit.is_none(), "{action}");
+                    if action == "click" {
+                        assert_eq!(input.committed_text(), "ni");
+                    }
+                }
+            });
+        });
+        cx.run_until_parked();
+    }
+
     #[test]
     fn find_input_ime_defers_changed_until_commit_clear_or_cancel() {
         let mut text = String::new();
@@ -905,13 +933,13 @@ mod suite {
                 e.find_input.read(cx).bounds_for_script().expect("find input painted"),
             )
         });
-        assert_eq!(f32::from(bar_closed.origin.y), 12.0);
-        assert_eq!(1000.0 - f32::from(bar_closed.origin.x + bar_closed.size.width), 8.0);
+        assert_eq!(f32::from(bar_closed.origin.y), 8.0);
+        assert_eq!(1000.0 - f32::from(bar_closed.origin.x + bar_closed.size.width), 12.0);
         assert_eq!(f32::from(bar_closed.size.height), 36.0);
         assert_eq!(f32::from(q_closed.size.width), 182.0);
         assert_eq!(f32::from(q_closed.size.height), 20.0);
-        assert_eq!(f32::from(q_closed.origin.x - bar_closed.origin.x), 37.0);
-        assert_eq!(f32::from(q_closed.origin.y - bar_closed.origin.y), 4.0);
+        assert_eq!(f32::from(q_closed.origin.x - bar_closed.origin.x), 41.0);
+        assert_eq!(f32::from(q_closed.origin.y - bar_closed.origin.y), 8.0);
 
         // 2. Edit mode, replace open: query stays put; replace field aligns at same x, +32 px y.
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_find_replace(w, cx)));
@@ -955,7 +983,7 @@ mod suite {
             assert_eq!(r.size, q.size);
         });
 
-        // 4. Read mode omits the 24 px expand toggle (+4 px gap), placing query inner at +9 px from bar canvas origin.
+        // 4. Read mode omits the 24 px expand toggle (+4 px gap), placing query inner at +13 px from the bar's left edge.
         vcx.update(|w, cx| {
             ed.update(cx, |e, cx| {
                 e.chrome_insets.set(ChromeInsets::default());
@@ -971,11 +999,11 @@ mod suite {
             assert_eq!(f32::from(bar.size.height), 36.0);
             assert_eq!(f32::from(q.size.width), 182.0);
             assert_eq!(f32::from(q.size.height), 20.0);
-            assert_eq!(f32::from(q.origin.x - bar.origin.x), 9.0);
+            assert_eq!(f32::from(q.origin.x - bar.origin.x), 13.0);
         });
     }
 
-    /// Every field that hands its text to a host (image box, insert form, code language): the host
+    /// Every field that hands its text to a host (insert form, code language): the host
     /// reads the field, which must not happen while the field handles the key.
     #[cfg(feature = "shot")]
     #[test]

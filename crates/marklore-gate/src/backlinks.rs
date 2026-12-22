@@ -16,15 +16,14 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, FocusHandle, KeyBinding, ModifiersChangedEvent,
-    MouseButton, Pixels, Point, ScrollHandle, Size, Task, Window, actions, canvas, div, point, px,
-    size,
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, KeyBinding, MouseButton, Pixels, Point,
+    ScrollHandle, Size, Task, Window, actions, canvas, div, point, px, size,
 };
 use marklore_core::backlinks::{
     AnchorInfo, AnchorKind, BacklinkEntry, CandidateReason, LinkPickerNote, LinkStatus, MAX_BYTES,
     RepairAction, RepairOptions, SessionRenames, append_repair_candidates, block_anchor_ids,
     find_same_name_non_markdown, is_admitted_note_path, is_index_name, is_markdown_path,
-    is_within, link_picker_rel, note_stem, path_key, repair_apply_text, repair_create_note, repair_options, repair_options_with_renames,
+    is_within, link_picker_rel, note_stem, repair_apply_text, repair_create_note, repair_options,
     repair_options_with_renames_opts, scan_library_bfs_excluding, tidy_snippet,
 };
 use marklore_core::edit::{Flat, TextPath};
@@ -43,11 +42,11 @@ pub(crate) use status::BrokenMarks;
 pub(crate) use status::store_link_status;
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
 use crate::editor::Editor;
-use crate::floating::{Align, FloatSpec, Side, mount_in_window, place_floating};
+use crate::floating::{Align, FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::linkpreview::{
-    PeekLocation, PeekPlacement, PeekRequest, PeekSourceKind, PeekStepControl, PeekTrigger,
-    list_peek_pointer_inside,
+    ListPeek, PeekLocation, PeekPlacement, PeekRequest, PeekSourceKind, PeekStepControl, PeekTrigger,
+    wait_to_peek,
 };
 use crate::links::AnchorLookup;
 use crate::shell_style::{elevation, layout, motion, space};
@@ -141,6 +140,7 @@ pub(crate) fn store_link_targets(store: &Store, from: &Path) -> Vec<LinkPickerNo
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn store_repair_options_with_renames(
     store: &Store,
     roots: &[PathBuf],
@@ -149,7 +149,7 @@ pub(crate) fn store_repair_options_with_renames(
     note: &Path,
     href: &str,
 ) -> Option<RepairOptions> {
-    repair_options_with_renames(
+    marklore_core::backlinks::repair_options_with_renames(
         store.notes.values().map(|n| Path::new(&n.path)),
         roots,
         excluded,
@@ -435,7 +435,9 @@ impl IndexCore {
         }
     }
 
+    #[cfg(test)]
     fn has_indexed_descendant(&self, dir: &Path) -> bool {
+        use marklore_core::backlinks::path_key;
         let base = path_key(dir);
         let prefix = if base.ends_with('/') { base } else { format!("{base}/") };
         store_read(&self.store)
@@ -900,10 +902,6 @@ impl LibraryIndex {
         }
     }
 
-    pub fn has_indexed_descendant(&self, dir: &Path) -> bool {
-        self.core.has_indexed_descendant(dir)
-    }
-
     pub fn on_entry_removed(&mut self, target: &Path, cx: &mut Context<Self>) {
         let removed = self.core.remove_subtree(target);
         if removed.is_empty() {
@@ -931,18 +929,6 @@ impl LibraryIndex {
 
     pub fn record_renames(&mut self, moves: &[(PathBuf, PathBuf)]) {
         self.renames.record(moves);
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn repair_options(&self, note: &Path, href: &str) -> Option<RepairOptions> {
-        store_repair_options_with_renames(
-            &store_read(&self.core.store),
-            &self.roots,
-            &self.excluded,
-            Some(&self.renames),
-            note,
-            href,
-        )
     }
 
     pub(crate) fn repair_options_for_dialog(
@@ -997,9 +983,8 @@ pub struct BacklinkCardOpen {
     pub selected: Option<usize>,
     pub row_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     pub row_child_ix: Rc<RefCell<HashMap<usize, usize>>>,
-    pub hovered_entry: Option<usize>,
-    pub ctrl_down: bool,
-    pub peek_pending: Option<Task<()>>,
+    /// The wait for the preview of an entry.
+    pub(crate) peek: ListPeek,
     #[cfg(feature = "shot")]
     pub peek_btn_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
 }
@@ -1451,6 +1436,8 @@ impl Editor {
             .iter()
             .map(|t| (t.block_ix, t.own_count))
             .collect();
+        // An entry can change even when the badge counts stay the same.
+        self.stop_backlinks_wait();
         let anchors = AnchorLookup::new(&self.doc);
         self.backlinks.targets = resolve_backlink_targets(&anchors, &incoming);
         let next_counts: Vec<(usize, usize)> = self
@@ -1469,6 +1456,12 @@ impl Editor {
             .is_some_and(|open| self.backlinks.target_for_block(open.block_ix).is_none());
         if close_card {
             self.backlinks.card = None;
+            if let Some(pk) = self.note_peek().cloned() {
+                // Later: this runs while the window is drawn.
+                cx.defer(move |cx| {
+                    pk.update(cx, |p, cx| p.is_backlink_active() && p.dismiss(false, None, cx));
+                });
+            }
         }
 
         // 2. Outgoing broken links: anchors in the note here, the rest (index and disk) off the UI thread.
@@ -1672,9 +1665,7 @@ impl Editor {
             selected,
             row_bounds: Rc::new(RefCell::new(HashMap::new())),
             row_child_ix: Rc::new(RefCell::new(HashMap::new())),
-            hovered_entry: None,
-            ctrl_down: false,
-            peek_pending: None,
+            peek: ListPeek::default(),
             #[cfg(feature = "shot")]
             peek_btn_bounds: Rc::new(RefCell::new(HashMap::new())),
         });
@@ -1695,8 +1686,7 @@ impl Editor {
     pub(crate) fn close_backlinks_card(&mut self, cx: &mut Context<Self>) {
         self.backlinks.open_timer = None;
         self.backlinks.close_timer = None;
-        if let Some(mut card) = self.backlinks.card.take() {
-            card.peek_pending = None;
+        if self.backlinks.card.take().is_some() {
             if let Some(pk) = self.note_peek().cloned() {
                 pk.update(cx, |p, cx| {
                     if p.is_backlink_active() {
@@ -1780,6 +1770,10 @@ impl Editor {
                 ed.follow_backlink_entry(&ent, window, cx);
             });
         });
+        // An explicit preview can run inside this editor's update. Supply
+        // the live source for line and column lookup without reading it again.
+        let live_doc = marklore_core::backlinks::same_path(&entry.source, &self.file)
+            .then(|| Some(crate::linkpreview::LivePreviewDoc::of(self, true)));
         Some(PeekRequest {
             path: entry.source,
             library_root: self.library_root.clone(),
@@ -1795,7 +1789,7 @@ impl Editor {
             step,
             on_open: Some(on_open),
             above_modal: false,
-            live_doc: None,
+            live_doc,
         })
     }
 
@@ -1874,119 +1868,79 @@ impl Editor {
         cx.notify();
     }
 
-    fn arm_backlinks_peek(
+    /// Follows the pointer over the backlinks card as the sidebar does over
+    /// its rows: with Ctrl held, the entry it rests on opens in a preview.
+    /// Whether `pos` is on the backlinks card or on the preview.
+    fn hover_backlink_row(
         &mut self,
-        block_ix: usize,
-        entry_ix: usize,
-        card_focused: bool,
+        pos: Point<Pixels>,
+        ctrl: bool,
+        pressed: bool,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) {
-        if crate::settings::current().link_preview == crate::settings::LinkPreviewMode::Off {
-            return;
+    ) -> bool {
+        let over_preview = self.preview_bounds(cx).is_some_and(|b| b.contains(&pos));
+        let over_card = self.backlinks.card_bounds().is_some_and(|b| b.contains(&pos));
+        let inside = over_card || over_preview;
+        if inside {
+            self.backlinks.close_timer = None;
         }
-        let card_open = self.note_peek().is_some_and(|pk| pk.read(cx).is_backlink_active());
-        if let Some(pk) = self.note_peek().cloned() {
-            pk.update(cx, |p, _| p.cancel_leave());
+        let Some(pk) = self.note_peek().cloned() else { return inside };
+        if pk.read(cx).is_backlink_active() {
+            pk.update(cx, |p, cx| if inside { p.cancel_leave() } else { p.schedule_leave(cx) });
         }
-        let delay = if card_open {
-            motion::PEEK_RETARGET_HOVER
-        } else {
-            motion::LINK_PREVIEW_CTRL
-        };
-        let Some(open) = self.backlinks.card.as_mut() else { return };
-        open.peek_pending = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            let ready = this
-                .update(cx, |ed, cx| {
-                    if crate::settings::current().link_preview
-                        == crate::settings::LinkPreviewMode::Off
-                    {
-                        return None;
-                    }
-                    if ed.modal_dialog.is_some()
-                        || ed.backlinks.repair_dialog.is_some()
-                        || ed.ctx_menu.is_some()
-                    {
-                        return None;
-                    }
-                    let return_focus = {
-                        let open = ed.backlinks.card.as_mut()?;
-                        open.peek_pending = None;
-                        if open.block_ix != block_ix
-                            || !open.ctrl_down
-                            || open.hovered_entry != Some(entry_ix)
-                        {
-                            return None;
-                        }
-                        card_focused.then(|| open.focus.clone())
-                    };
-                    let req = ed.build_backlink_peek_request(
-                        block_ix,
-                        entry_ix,
-                        PeekTrigger::ListCtrlHover,
-                        return_focus,
-                        cx,
-                    )?;
-                    let pk = ed.note_peek()?.clone();
-                    Some((pk, req))
-                })
-                .ok()
-                .flatten();
-            if let Some((pk, req)) = ready {
-                pk.update(cx, |p, cx| p.request(req, cx));
+        let shown = pk.read(cx).source().cloned();
+        let Some(open) = self.backlinks.card.as_mut() else { return inside };
+        let block_ix = open.block_ix;
+        let entry = (over_card && !over_preview && !pressed)
+            .then(|| open.row_bounds.borrow().iter().find_map(|(&ix, b)| b.contains(&pos).then_some(ix)))
+            .flatten();
+        let row = entry.map(|entry_ix| PeekSourceKind::BacklinkEntry { block_ix, entry_ix });
+        let Some(row) = open.peek.hover(row, ctrl, shown.as_ref()) else { return inside };
+        let return_focus = open.focus.is_focused(window).then(|| open.focus.clone());
+        let rested = row.clone();
+        let task = wait_to_peek(&pk, &row, window, cx, move |ed: &mut Self, pointer, cx| {
+            let covered = ed.blocks_hover_peek();
+            let open = ed.backlinks.card.as_mut()?;
+            if !open.peek.finish_wait(&rested) || covered {
+                return None;
             }
-        }));
+            let PeekSourceKind::BacklinkEntry { block_ix, entry_ix } = rested else { return None };
+            let pos = pointer?;
+            let on_entry = open.bounds.get().is_some_and(|b| b.contains(&pos))
+                && open.row_bounds.borrow().get(&entry_ix).is_some_and(|b| b.contains(&pos));
+            if !on_entry || ed.preview_contains(pos, cx) {
+                return None;
+            }
+            ed.build_backlink_peek_request(block_ix, entry_ix, PeekTrigger::ListCtrlHover, return_focus, cx)
+        });
+        if let Some(open) = self.backlinks.card.as_mut() {
+            open.peek.wait(row, task);
+        }
+        inside
     }
 
-    pub(crate) fn on_backlinks_peek_modifiers(
+    /// Ctrl went down or up with the pointer resting at `pointer`.
+    pub(crate) fn on_backlinks_ctrl_changed(
         &mut self,
-        ev: &ModifiersChangedEvent,
+        ctrl: bool,
+        pointer: Option<Point<Pixels>>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let ctrl = ev.modifiers.control || ev.modifiers.platform;
-        if crate::settings::current().link_preview == crate::settings::LinkPreviewMode::Off {
-            if let Some(open) = self.backlinks.card.as_mut() {
-                open.ctrl_down = ctrl;
-                open.peek_pending = None;
-            }
-            if let Some(pk) = self.note_peek().cloned() {
-                pk.update(cx, |p, cx| {
-                    if p.is_backlink_active() && !p.is_explicit() {
-                        p.dismiss(false, None, cx);
-                    }
-                });
-            }
-            return;
+        if !ctrl {
+            self.stop_backlinks_wait();
+        } else if let Some(pos) = pointer
+            && self.backlinks.card.is_some()
+            && !self.blocks_hover_peek()
+        {
+            self.hover_backlink_row(pos, ctrl, false, window, cx);
         }
-        let card_open = self.note_peek().is_some_and(|pk| pk.read(cx).is_backlink_active());
-        let active_src = self.note_peek().and_then(|pk| pk.read(cx).source().cloned());
-        let blocked = self.modal_dialog.is_some()
-            || self.backlinks.repair_dialog.is_some()
-            || self.ctx_menu.is_some();
-        let arm = {
-            let Some(open) = self.backlinks.card.as_mut() else { return };
-            open.ctrl_down = ctrl;
-            if !ctrl {
-                open.peek_pending = None;
-                None
-            } else if let Some(entry_ix) = open.hovered_entry {
-                let already = card_open
-                    && active_src
-                        == Some(PeekSourceKind::BacklinkEntry {
-                            block_ix: open.block_ix,
-                            entry_ix,
-                        });
-                if !already && open.peek_pending.is_none() && !blocked {
-                    Some((open.block_ix, entry_ix, open.selected.is_some()))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some((block_ix, entry_ix, card_focused)) = arm {
-            self.arm_backlinks_peek(block_ix, entry_ix, card_focused, cx);
+    }
+
+    pub(crate) fn stop_backlinks_wait(&mut self) {
+        if let Some(open) = self.backlinks.card.as_mut() {
+            open.peek.stop_waiting();
         }
     }
 
@@ -1998,113 +1952,13 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.modal_dialog.is_some()
-            || self.backlinks.repair_dialog.is_some()
-            || self.ctx_menu.is_some()
-        {
+        if self.blocks_hover_peek() || self.hover_backlink_row(pos, ctrl, pressed, window, cx) {
             return;
         }
-        let (peek_open, explicit_peek) = self.note_peek().map_or((false, false), |pk| {
+        let explicit_peek = self.note_peek().is_some_and(|pk| {
             let p = pk.read(cx);
-            let active = p.is_backlink_active();
-            (active, active && p.is_explicit())
+            p.is_backlink_active() && p.is_explicit()
         });
-        let over_peek = self.preview_bounds(cx).is_some_and(|b| b.contains(&pos));
-        let over_card = self
-            .backlinks
-            .card_bounds()
-            .is_some_and(|b| b.contains(&pos));
-        if list_peek_pointer_inside(over_card, over_peek) {
-            self.backlinks.close_timer = None;
-            if peek_open && let Some(pk) = self.note_peek().cloned() {
-                pk.update(cx, |p, _| p.cancel_leave());
-            }
-        }
-        if over_peek {
-            if let Some(open) = self.backlinks.card.as_mut() {
-                open.ctrl_down = ctrl;
-            }
-            return;
-        }
-        if over_card {
-            if pressed
-                || crate::settings::current().link_preview == crate::settings::LinkPreviewMode::Off
-            {
-                if let Some(open) = self.backlinks.card.as_mut() {
-                    open.hovered_entry = None;
-                    open.ctrl_down = ctrl;
-                    open.peek_pending = None;
-                }
-                return;
-            }
-            let card_focused = self
-                .backlinks
-                .card
-                .as_ref()
-                .is_some_and(|open| open.focus.is_focused(window));
-            let fast_skip = !ctrl
-                && !peek_open
-                && self
-                    .backlinks
-                    .card
-                    .as_ref()
-                    .is_none_or(|open| open.hovered_entry.is_none() && open.peek_pending.is_none());
-            if fast_skip {
-                if let Some(open) = self.backlinks.card.as_mut() {
-                    open.ctrl_down = false;
-                }
-                return;
-            }
-            let active_src = self.note_peek().and_then(|pk| pk.read(cx).source().cloned());
-            let mut arm = None;
-            {
-                let Some(open) = self.backlinks.card.as_mut() else { return };
-                open.ctrl_down = ctrl;
-                let hit = open
-                    .row_bounds
-                    .borrow()
-                    .iter()
-                    .find_map(|(&ix, &b)| b.contains(&pos).then_some(ix));
-                if let Some(entry_ix) = hit {
-                    let same_hover = open.hovered_entry == Some(entry_ix);
-                    open.hovered_entry = Some(entry_ix);
-                    if !ctrl {
-                        open.peek_pending = None;
-                    } else {
-                        let already = peek_open
-                            && active_src
-                                == Some(PeekSourceKind::BacklinkEntry {
-                                    block_ix: open.block_ix,
-                                    entry_ix,
-                                });
-                        if !already && !(same_hover && open.peek_pending.is_some()) {
-                            arm = Some((open.block_ix, entry_ix));
-                        }
-                    }
-                } else {
-                    open.hovered_entry = None;
-                    open.peek_pending = None;
-                }
-            }
-            if let Some((block_ix, entry_ix)) = arm {
-                self.arm_backlinks_peek(block_ix, entry_ix, card_focused, cx);
-            }
-            return;
-        }
-        if peek_open
-            && let Some(pk) = self.note_peek().cloned()
-        {
-            pk.update(cx, |p, cx| {
-                if p.is_backlink_active() {
-                    p.schedule_leave(cx);
-                }
-            });
-        }
-        if let Some(open) = self.backlinks.card.as_mut() {
-            open.hovered_entry = None;
-            open.ctrl_down = ctrl;
-            open.peek_pending = None;
-        }
         let hit_badge = self
             .backlinks
             .badge_hits
@@ -2440,7 +2294,6 @@ impl Editor {
         ));
 
         let card_focus = open.focus.clone();
-        let bounds_cell = open.bounds.clone();
         let panel = crate::shell_style::elevation::apply_depth(
             div()
                 .id("backlinks-card")
@@ -2509,24 +2362,7 @@ impl Editor {
                     ),
             )
             .child(list)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        bounds_cell.set(Some(bounds));
-                        #[cfg(feature = "shot")]
-                        crate::chromefont::record(
-                            "backlinks-card",
-                            window.text_style().font_family.as_ref(),
-                            false,
-                        );
-                        #[cfg(not(feature = "shot"))]
-                        let _ = window;
-                    },
-                )
-                .absolute()
-                .size_full(),
-            );
+            .child(record_bounds(open.bounds.clone(), Some("backlinks-card")));
 
         Some(mount_in_window(origin, elevation::z::FLOAT_CARD, panel))
     }

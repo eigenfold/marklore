@@ -26,6 +26,17 @@ pub(super) const PREVIEW_HINT_COL_W: f32 = 512.0;
 
 pub(super) type FileStamp = (Option<SystemTime>, u64);
 
+/// The footnotes of the note open in `ed`, as it is there now. A tab in the
+/// background that was read again from disk has not drawn since, and drawing is
+/// what brings its index up to date.
+pub(crate) fn footnotes_now(ed: &Editor) -> Arc<FootnoteIndex> {
+    if ed.footnotes_rev == ed.doc_rev() {
+        Arc::clone(&ed.footnotes)
+    } else {
+        Arc::new(FootnoteIndex::build(&ed.doc))
+    }
+}
+
 pub(crate) struct LivePreviewDoc {
     pub doc: Document,
     pub places: Vec<Place>,
@@ -39,17 +50,10 @@ pub(crate) struct LivePreviewDoc {
 impl LivePreviewDoc {
     /// The note open in `ed`, as it is there now.
     pub(crate) fn of(ed: &Editor, need_source: bool) -> Self {
-        // A tab in the background that was read again from disk has not drawn
-        // since, and drawing is what brings its index up to date.
-        let footnotes = if ed.footnotes_rev == ed.doc_rev() {
-            Arc::clone(&ed.footnotes)
-        } else {
-            Arc::new(FootnoteIndex::build(&ed.doc))
-        };
         Self {
             doc: ed.doc.clone(),
             places: ed.places.clone(),
-            footnotes,
+            footnotes: footnotes_now(ed),
             doc_rev: ed.doc_rev(),
             draft: ed.is_dirty(),
             same_scale: true,

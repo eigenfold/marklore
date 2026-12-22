@@ -121,15 +121,11 @@ pub fn recent_path() -> PathBuf {
 }
 
 /// A path as the user wrote it: without the verbatim prefix that canonical paths
-/// carry on Windows (drive paths only; UNC paths keep their form).
+/// carry on Windows. A volume without a drive letter keeps it: the path has no
+/// other form.
 pub fn plain_path(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    let stripped = marklore_core::paths::strip_verbatim_prefix(&s);
-    if stripped != s && stripped.as_bytes().get(1) == Some(&b':') {
-        PathBuf::from(stripped)
-    } else {
-        p.to_path_buf()
-    }
+    let plain = marklore_core::paths::strip_verbatim_path(p);
+    if absolute(&plain) { plain.into_owned() } else { p.to_path_buf() }
 }
 
 /// Where a note that was never saved lives until Save As: a folder that
@@ -222,7 +218,8 @@ impl Recent {
         }
         let mut r = Recent::default();
         for l in lines {
-            let p = PathBuf::from(l.trim_end_matches('\r'));
+            // Lists saved by earlier versions hold notes on a network share as `\\?\UNC\…`.
+            let p = plain_path(Path::new(l.trim_end_matches('\r')));
             if absolute(&p) && !r.entries.iter().any(|e| Self::same(e, &p)) {
                 r.entries.push(p);
             }
@@ -734,6 +731,8 @@ impl Shell {
             body: crate::tabs::TabBody::Start,
             dirty: false,
             untitled: false,
+            index_heading: None,
+            index_heading_rev: None,
             group_id: None,
             focus: cx.focus_handle(),
             _observer: None,
@@ -861,6 +860,7 @@ impl Shell {
         shown: &[PathBuf],
         library: bool,
         focused: Option<&crate::startcontents::StartFocus>,
+        peek_row: impl Fn(&Path) -> Option<(crate::linkpreview::ContentsRow, bool)>,
     ) -> AnyElement {
         use crate::startcontents::{StartAction, StartFocus};
         let p = crate::theme::palette();
@@ -1004,6 +1004,8 @@ impl Shell {
                 let sh_click = shell.clone();
                 let sh_aux = shell.clone();
                 let is_focused = focused == Some(&StartFocus::Recent(i));
+                let (peek, peek_open) = peek_row(path).unzip();
+                let peek_open = peek_open.unwrap_or(false);
                 div()
                     .id(("recent-item", i))
                     .relative()
@@ -1013,11 +1015,12 @@ impl Shell {
                     .items_center()
                     .gap(px(css::ROW_GAP))
                     .rounded(px(radius::SM))
-                    .when(is_focused, |d| d.bg(p.hover))
+                    .when(is_focused || peek_open, |d| d.bg(p.hover))
                     .cursor_pointer()
                     .hover(move |s| s.bg(p.hover))
                     .active(move |s| s.bg(p.pressed))
-                    .tooltip(crate::tooltip::Tooltip::text(full))
+                    .when(!peek_open, |d| d.tooltip(crate::tooltip::Tooltip::text(full)))
+                    .when_some(peek, |d, row| row.follow(d))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |ev: &gpui::ClickEvent, w, cx| {
                         let keep = ev.modifiers().control || ev.modifiers().platform;
@@ -1158,8 +1161,10 @@ impl Shell {
             .cloned()
             .collect();
         let shell = cx.weak_entity();
-        self.start_contents.update(cx, |s, _| {
+        let peek = self.note_peek().clone();
+        self.start_contents.update(cx, |s, cx| {
             s.sync_page(roots, shown, shell);
+            s.watch_peek(&peek, cx);
         });
         self.start_contents.clone().into_any_element()
     }
@@ -1293,14 +1298,7 @@ pub(crate) fn new_note_button(shell: WeakEntity<Shell>, bounds_slot: Rc<Cell<Opt
         .on_click(move |_, window, cx| {
             let _ = shell.update(cx, |s, cx| s.open_start_tab(window, cx));
         })
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |b, _, _, _| bounds_slot.set(Some(b)),
-            )
-            .absolute()
-            .inset_0(),
-        );
+        .child(crate::floating::record_bounds(bounds_slot, None));
     crate::motion::button_tint(button, "new-note", p.hover, p.pressed).into_any_element()
 }
 
@@ -1634,6 +1632,7 @@ impl Shell {
             .map(|ed| ed.read(cx).focus.clone());
         let pk = self.note_peek().clone();
         pk.update(cx, |pk, cx| {
+            pk.close_contents(None, cx);
             if pk.is_pinned() {
                 pk.set_return_focus(new_focus);
             } else if is_untitled || pk.is_prose_active() {
@@ -1844,6 +1843,19 @@ mod tests {
     }
 
     #[test]
+    fn recent_shows_notes_on_a_network_share_as_the_user_writes_them() {
+        let saved = format!("{RECENT_HEADER}\n\\\\?\\UNC\\srv\\share\\a.md\n\\\\srv\\Share\\A.md\n\\\\?\\D:\\b.md\n");
+        let mut r = Recent::decode(&saved);
+        assert_eq!(r.entries, vec![p(r"\\srv\share\a.md"), p(r"D:\b.md")]);
+        r.add(&p(r"\\?\UNC\srv\share\a.md"));
+        assert_eq!(r.entries, vec![p(r"\\srv\share\a.md"), p(r"D:\b.md")]);
+        assert!(r.rename(&[(p(r"\\?\UNC\srv\share\a.md"), p(r"\\?\UNC\srv\share\sub\a.md"))]));
+        assert_eq!(r.entries[0], p(r"\\srv\share\sub\a.md"));
+        assert!(r.remove_under(&p(r"\\?\UNC\srv\share\sub")));
+        assert_eq!(r.entries, vec![p(r"D:\b.md")]);
+    }
+
+    #[test]
     fn save_as_targets_follow_electrons_rules() {
         let cur = p(r"D:\lib\a.md");
         let others = vec![p(r"D:\lib\b.md")];
@@ -1856,10 +1868,34 @@ mod tests {
     }
 
     #[test]
-    fn plain_paths_drop_the_verbatim_prefix_of_drive_paths_only() {
+    fn plain_paths_drop_the_verbatim_prefix_where_a_plain_form_exists() {
         assert_eq!(plain_path(&p(r"\\?\D:\a\b.md")), p(r"D:\a\b.md"));
-        assert_eq!(plain_path(&p(r"\\?\UNC\srv\share\b.md")), p(r"\\?\UNC\srv\share\b.md"));
+        assert_eq!(plain_path(&p(r"\\?\UNC\srv\share\b.md")), p(r"\\srv\share\b.md"));
+        let tail = format!(r"srv\share\{}\{}\note.md", "d".repeat(120), "e".repeat(120));
+        let share = format!(r"\\{tail}");
+        assert!(share.encode_utf16().count() >= 260);
+        assert_eq!(plain_path(&p(&format!(r"\\?\UNC\{tail}"))), p(&share));
+        let volume = r"\\?\Volume{0a1b2c3d-0000-0000-0000-100000000000}\b.md";
+        assert_eq!(plain_path(&p(volume)), p(volume));
         assert_eq!(plain_path(&p(r"D:\a.md")), p(r"D:\a.md"));
+    }
+
+    /// `std::fs` puts the prefix back by itself where a path is too long without it.
+    #[cfg(windows)]
+    #[test]
+    fn a_note_under_a_long_path_is_found_by_its_plain_form() {
+        let root = std::env::temp_dir().join(format!("marklore-long-path-{}", std::process::id()));
+        let dir = root.join("d".repeat(120)).join("e".repeat(120));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.md"), "Text\n").unwrap();
+        let long = std::fs::canonicalize(dir.join("note.md")).unwrap();
+        let mut recent = Recent::default();
+        recent.add(&long);
+        let entry = recent.entries[0].to_string_lossy().into_owned();
+        assert!(!entry.starts_with(r"\\?\") && entry.encode_utf16().count() >= 260, "{entry}");
+        assert!(!recent.retain_present(Path::is_file));
+        assert_eq!(std::fs::read_to_string(&recent.entries[0]).unwrap(), "Text\n");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable, HighlightStyle, KeyBinding,
-    ModifiersChangedEvent, MouseButton, Pixels, Point, ScrollHandle, StyledText, Task, Window,
+    MouseButton, Pixels, Point, ScrollHandle, StyledText, Task, Window,
     actions, canvas, div, px,
 };
 use marklore_core::collate::locale_compare;
@@ -634,9 +634,6 @@ pub(crate) struct LibrarySearch {
     formulas: crate::textblock::Formulas,
     pub(crate) row_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     pub(crate) list_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    pub(crate) hover_row: Option<usize>,
-    pub(crate) hover_ctrl: bool,
-    pub(crate) peek_pending: Option<Task<()>>,
     #[cfg(feature = "shot")]
     pub(crate) peek_btn_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     _type_pause: Option<Task<()>>,
@@ -696,9 +693,18 @@ impl LibrarySearch {
         self.shown = None;
         self.sync_hierarchy();
         self.selected = None;
-        self.hover_row = None;
-        self.peek_pending = None;
     }
+
+    /// The row of a note or of a hit drawn at `pos`.
+    pub(crate) fn note_row_at(&self, pos: Point<Pixels>) -> Option<usize> {
+        let shown = self.shown.as_ref()?;
+        let bounds = self.row_bounds.borrow();
+        bounds.iter().find_map(|(&ix, b)| {
+            let row = shown.rows.get(ix).filter(|_| b.contains(&pos))?;
+            matches!(row.kind, RowKind::Name | RowKind::Hit(_)).then_some(ix)
+        })
+    }
+
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub(crate) fn idle(&self) -> bool {
         self._type_pause.is_none() && self._query.is_none()
@@ -807,9 +813,6 @@ impl Shell {
             formulas: Default::default(),
             row_bounds: Rc::new(RefCell::new(HashMap::new())),
             list_bounds: Rc::new(Cell::new(None)),
-            hover_row: None,
-            hover_ctrl: false,
-            peek_pending: None,
             #[cfg(feature = "shot")]
             peek_btn_bounds: Rc::new(RefCell::new(HashMap::new())),
             _type_pause: None,
@@ -1104,12 +1107,12 @@ impl Shell {
             s.selected = None;
             s.hierarchy.scroll_to_top();
         }
-        if !keep {
-            if let Some(s) = self.search.as_mut() {
-                s.hover_row = None;
-                s.peek_pending = None;
-            }
-            self.dismiss_search_peek(cx);
+        if keep {
+            // Even the same row number can now refer to a different note.
+            self.stop_sidebar_wait();
+        } else {
+            // Also the card of a tree row: the results take the tree's place.
+            self.dismiss_list_peek(cx);
         }
         cx.notify();
     }
@@ -1186,7 +1189,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn build_search_peek_request(
+    pub(crate) fn build_search_peek_request(
         &self,
         row_ix: usize,
         trigger: PeekTrigger,
@@ -1335,234 +1338,6 @@ impl Shell {
         };
         let pk = self.note_peek().clone();
         pk.update(cx, |p, cx| p.retarget_if_open(req, motion::PEEK_RETARGET_KEY, cx));
-    }
-
-    pub(crate) fn dismiss_search_peek(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(s) = self.search.as_mut() {
-            s.peek_pending = None;
-        }
-        let pk = self.note_peek().clone();
-        pk.update(cx, |p, cx| p.is_search_active() && p.dismiss(false, None, cx))
-    }
-
-    fn arm_search_peek(&mut self, row: usize, viewport_w: f32, cx: &mut Context<Self>) {
-        if crate::settings::current().link_preview == crate::settings::LinkPreviewMode::Off {
-            return;
-        }
-        let card_open = self.note_peek().read(cx).is_search_active();
-        self.note_peek().clone().update(cx, |p, _| p.cancel_leave());
-        let delay = if card_open {
-            motion::PEEK_RETARGET_HOVER
-        } else {
-            motion::LINK_PREVIEW_CTRL
-        };
-        let Some(s) = self.search.as_mut() else { return };
-        s.peek_pending = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            let ready = this
-                .update(cx, |shell, cx| {
-                    if crate::settings::current().link_preview
-                        == crate::settings::LinkPreviewMode::Off
-                    {
-                        return None;
-                    }
-                    let blocked = shell.has_l3_modal(cx) || shell.tree_menu.is_some();
-                    let still_ok = {
-                        let s = shell.search.as_mut()?;
-                        s.peek_pending = None;
-                        s.hover_ctrl && s.hover_row == Some(row) && !blocked
-                    };
-                    if !still_ok {
-                        return None;
-                    }
-                    let req = shell.build_search_peek_request(
-                        row,
-                        PeekTrigger::ListCtrlHover,
-                        None,
-                        viewport_w,
-                        cx,
-                    )?;
-                    Some((shell.note_peek().clone(), req))
-                })
-                .ok()
-                .flatten();
-            if let Some((pk, req)) = ready {
-                pk.update(cx, |p, cx| p.request(req, cx));
-            }
-        }));
-    }
-
-    pub(crate) fn update_search_peek_hover(
-        &mut self,
-        pos: Point<Pixels>,
-        ctrl: bool,
-        pressed: bool,
-        viewport_w: f32,
-        cx: &mut Context<Self>,
-    ) {
-        let over_peek = self
-            .note_peek()
-            .read(cx)
-            .card_bounds()
-            .is_some_and(|b| b.contains(&pos));
-        let (card_open, is_explicit) = {
-            let pk = self.note_peek().read(cx);
-            let active = pk.is_search_active();
-            (active, active && pk.is_explicit())
-        };
-        let mode_off = crate::settings::current().link_preview == crate::settings::LinkPreviewMode::Off;
-        let modal_or_menu = self.has_l3_modal(cx) || self.tree_menu.is_some();
-        let dragging_pane = self
-            .tree
-            .as_ref()
-            .is_some_and(|t| t.is_dragging_or_resizing());
-        if crate::linkpreview::list_peek_hover_blocked(
-            is_explicit,
-            mode_off,
-            modal_or_menu,
-            dragging_pane,
-            pressed,
-            over_peek,
-        ) {
-            if let Some(s) = self.search.as_mut() {
-                s.hover_row = None;
-                s.hover_ctrl = ctrl;
-            }
-            self.dismiss_search_peek(cx);
-            return;
-        }
-        if over_peek {
-            if let Some(s) = self.search.as_mut() {
-                s.hover_ctrl = ctrl;
-            }
-            self.note_peek().clone().update(cx, |p, _| p.cancel_leave());
-            return;
-        }
-        if pressed || mode_off {
-            if let Some(s) = self.search.as_mut() {
-                s.hover_row = None;
-                s.peek_pending = None;
-                s.hover_ctrl = ctrl;
-            }
-            return;
-        }
-        if !ctrl
-            && !card_open
-            && self
-                .search
-                .as_ref()
-                .is_none_or(|s| s.peek_pending.is_none() && s.hover_row.is_none())
-        {
-            if let Some(s) = self.search.as_mut() {
-                s.hover_ctrl = false;
-            }
-            return;
-        }
-        let (in_list, hit) = {
-            let Some(s) = self.search.as_ref() else { return };
-            let Some(shown) = s.shown.as_ref() else { return };
-            let list_bounds = s.list_bounds.get().unwrap_or_default();
-            if !list_bounds.contains(&pos) {
-                (false, None)
-            } else {
-                let hit = s.row_bounds.borrow().iter().find_map(|(&ix, &b)| {
-                    if !b.contains(&pos) {
-                        return None;
-                    }
-                    shown
-                        .rows
-                        .get(ix)
-                        .is_some_and(|r| matches!(r.kind, RowKind::Name | RowKind::Hit(_)))
-                        .then_some(ix)
-                });
-                (true, hit)
-            }
-        };
-        let keep_open = crate::linkpreview::list_peek_pointer_inside(in_list, over_peek);
-        let active_match = self.note_peek().read(cx).source().cloned();
-        let mut arm = None;
-        let mut leave = false;
-        let mut cancel_peek_leave = card_open && keep_open;
-        {
-            let Some(s) = self.search.as_mut() else { return };
-            s.hover_ctrl = ctrl;
-            if let Some(row_ix) = hit {
-                let same_hover = s.hover_row == Some(row_ix);
-                s.hover_row = Some(row_ix);
-                if !ctrl {
-                    s.peek_pending = None;
-                } else {
-                    cancel_peek_leave = true;
-                    let already_open = card_open
-                        && active_match == Some(PeekSourceKind::SearchResult { row: row_ix });
-                    if !already_open && !(same_hover && s.peek_pending.is_some()) {
-                        arm = Some(row_ix);
-                    }
-                }
-            } else {
-                s.hover_row = None;
-                s.peek_pending = None;
-                if card_open && !keep_open {
-                    leave = true;
-                }
-            }
-        }
-        if cancel_peek_leave {
-            self.note_peek().clone().update(cx, |p, _| p.cancel_leave());
-        }
-        if leave {
-            let pk = self.note_peek().clone();
-            pk.update(cx, |p, cx| {
-                if p.is_search_active() {
-                    p.schedule_leave(cx);
-                }
-            });
-        } else if let Some(row_ix) = arm {
-            self.arm_search_peek(row_ix, viewport_w, cx);
-        }
-    }
-
-    pub(crate) fn on_search_peek_modifiers(
-        &mut self,
-        ev: &ModifiersChangedEvent,
-        viewport_w: f32,
-        cx: &mut Context<Self>,
-    ) {
-        let ctrl = ev.modifiers.control || ev.modifiers.platform;
-        if crate::settings::current().link_preview == crate::settings::LinkPreviewMode::Off {
-            if let Some(s) = self.search.as_mut() {
-                s.hover_ctrl = ctrl;
-                s.peek_pending = None;
-            }
-            if !self.note_peek().read(cx).is_explicit() {
-                self.dismiss_search_peek(cx);
-            }
-            return;
-        }
-        let card_open = self.note_peek().read(cx).is_search_active();
-        let active_match = self.note_peek().read(cx).source().cloned();
-        let blocked = self.has_l3_modal(cx) || self.tree_menu.is_some();
-        let arm = {
-            let Some(s) = self.search.as_mut() else { return };
-            s.hover_ctrl = ctrl;
-            if !ctrl {
-                s.peek_pending = None;
-                None
-            } else if let Some(row_ix) = s.hover_row {
-                let already_open = card_open
-                    && active_match == Some(PeekSourceKind::SearchResult { row: row_ix });
-                if !already_open && s.peek_pending.is_none() && !blocked {
-                    Some(row_ix)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(row_ix) = arm {
-            self.arm_search_peek(row_ix, viewport_w, cx);
-        }
     }
 
     #[cfg(feature = "shot")]
@@ -1952,16 +1727,7 @@ fn results(shell: &Shell, s: &LibrarySearch, shown: &Shown, focus: SearchFocus, 
         .flex()
         .flex_col()
         .child(list)
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, _, _| {
-                    list_bounds.set(Some(bounds));
-                },
-            )
-            .absolute()
-            .inset_0(),
-        )
+        .child(crate::floating::record_bounds(list_bounds, None))
         .into_any_element()
 }
 
@@ -3135,6 +2901,27 @@ mod tests {
             assert_eq!(s.scroll_offset_y(), Some(0.0));
             assert!(rb[&12].bottom() > lb.bottom(), "last row starts off screen");
         });
+
+        // A background refresh preserves the query but replaces the note at row zero.
+        let first = vcx.update(|_, cx| shell.read(cx).search_row_bounds(1).unwrap().center());
+        vcx.simulate_mouse_move(first, None, gpui::Modifiers { control: true, ..Default::default() });
+        let refresh = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| shell.update(cx, |s, cx| {
+                let search = s.search.as_ref().unwrap();
+                let mut found = search.shown.as_ref().unwrap().found.clone();
+                found.results.swap(0, 1);
+                s.show_library_results(search.epoch, search.query.clone(), Some(found), None, Vec::new(), 0.0, true, cx);
+            }));
+        };
+        assert!(vcx.update(|_, cx| shell.read(cx).sidebar_waiting()));
+        refresh(vcx);
+        assert!(!vcx.update(|_, cx| shell.read(cx).sidebar_waiting()));
+        vcx.executor().advance_clock(crate::shell_style::motion::LINK_PREVIEW_CTRL * 2);
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_search_active()));
+        vcx.simulate_modifiers_change(gpui::Modifiers::default());
+        refresh(vcx);
+        vcx.run_until_parked();
 
         // 2. Keyboard stepping at both ends (Up in input no-op, Down enters 0, clamps at end, Home/End unhandled,
         //    Up from 0 returns focus to input) and off-screen reveal into view.

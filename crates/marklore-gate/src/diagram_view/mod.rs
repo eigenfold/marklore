@@ -2378,7 +2378,7 @@ mod tests {
         let mid_z = zoom.unwrap();
         assert!(mid_z > 1.0 && mid_z < 1.5);
         // Drag interruption drops animation while keeping mid-flight zoom & pan.
-        anim = None;
+        drop(anim.take());
         assert_eq!(zoom, Some(mid_z));
         // Reset completion clears zoom back to None (fit) and pan to (0, 0).
         anim = Some(ZoomAnim {
