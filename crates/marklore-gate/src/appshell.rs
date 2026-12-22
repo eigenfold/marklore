@@ -121,15 +121,11 @@ pub fn recent_path() -> PathBuf {
 }
 
 /// A path as the user wrote it: without the verbatim prefix that canonical paths
-/// carry on Windows (drive paths only; UNC paths keep their form).
+/// carry on Windows. A volume without a drive letter keeps it: the path has no
+/// other form.
 pub fn plain_path(p: &Path) -> PathBuf {
-    let s = p.to_string_lossy();
-    let stripped = marklore_core::paths::strip_verbatim_prefix(&s);
-    if stripped != s && stripped.as_bytes().get(1) == Some(&b':') {
-        PathBuf::from(stripped)
-    } else {
-        p.to_path_buf()
-    }
+    let plain = marklore_core::paths::strip_verbatim_path(p);
+    if absolute(&plain) { plain.into_owned() } else { p.to_path_buf() }
 }
 
 /// Where a note that was never saved lives until Save As: a folder that
@@ -222,7 +218,8 @@ impl Recent {
         }
         let mut r = Recent::default();
         for l in lines {
-            let p = PathBuf::from(l.trim_end_matches('\r'));
+            // Lists saved by earlier versions hold notes on a network share as `\\?\UNC\…`.
+            let p = plain_path(Path::new(l.trim_end_matches('\r')));
             if absolute(&p) && !r.entries.iter().any(|e| Self::same(e, &p)) {
                 r.entries.push(p);
             }
@@ -1837,6 +1834,19 @@ mod tests {
     }
 
     #[test]
+    fn recent_shows_notes_on_a_network_share_as_the_user_writes_them() {
+        let saved = format!("{RECENT_HEADER}\n\\\\?\\UNC\\srv\\share\\a.md\n\\\\srv\\Share\\A.md\n\\\\?\\D:\\b.md\n");
+        let mut r = Recent::decode(&saved);
+        assert_eq!(r.entries, vec![p(r"\\srv\share\a.md"), p(r"D:\b.md")]);
+        r.add(&p(r"\\?\UNC\srv\share\a.md"));
+        assert_eq!(r.entries, vec![p(r"\\srv\share\a.md"), p(r"D:\b.md")]);
+        assert!(r.rename(&[(p(r"\\?\UNC\srv\share\a.md"), p(r"\\?\UNC\srv\share\sub\a.md"))]));
+        assert_eq!(r.entries[0], p(r"\\srv\share\sub\a.md"));
+        assert!(r.remove_under(&p(r"\\?\UNC\srv\share\sub")));
+        assert_eq!(r.entries, vec![p(r"D:\b.md")]);
+    }
+
+    #[test]
     fn save_as_targets_follow_electrons_rules() {
         let cur = p(r"D:\lib\a.md");
         let others = vec![p(r"D:\lib\b.md")];
@@ -1849,9 +1859,11 @@ mod tests {
     }
 
     #[test]
-    fn plain_paths_drop_the_verbatim_prefix_of_drive_paths_only() {
+    fn plain_paths_drop_the_verbatim_prefix_where_a_plain_form_exists() {
         assert_eq!(plain_path(&p(r"\\?\D:\a\b.md")), p(r"D:\a\b.md"));
-        assert_eq!(plain_path(&p(r"\\?\UNC\srv\share\b.md")), p(r"\\?\UNC\srv\share\b.md"));
+        assert_eq!(plain_path(&p(r"\\?\UNC\srv\share\b.md")), p(r"\\srv\share\b.md"));
+        let volume = r"\\?\Volume{0a1b2c3d-0000-0000-0000-100000000000}\b.md";
+        assert_eq!(plain_path(&p(volume)), p(volume));
         assert_eq!(plain_path(&p(r"D:\a.md")), p(r"D:\a.md"));
     }
 
