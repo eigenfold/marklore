@@ -1167,13 +1167,7 @@ impl Editor {
     }
 
     pub(crate) fn code_hides(&self, path: &TextPath, pos: gpui::Point<Pixels>) -> bool {
-        self.doc.is_code(path)
-            && self
-                .drag_state()
-                .code_clips
-                .borrow()
-                .get(path)
-                .is_some_and(|&(rev, clip)| rev == self.doc_rev && clip.hides(pos))
+        self.code_clip(path).is_some_and(|clip| clip.hides(pos))
     }
 
     /// The code block whose painted padded body covers `pos` at the current
@@ -1357,14 +1351,13 @@ impl Editor {
             view.size.height <= px(0.0) || (b.bottom() > view.top() && b.top() < view.bottom())
         };
         let text_items: Vec<_> = self
-            .painted_for(pos)
-            .filter(|(p, (b, _))| {
+            .painted_beside(pos)
+            .filter(|(p, b, _)| {
                 in_view(b)
                     && !self.folded_away(p.block)
                     && !self.doc.is_folded_away(p)
                     && (!for_drag || self.may_select_to(p))
             })
-            .map(|(p, (b, lay))| (p, *b, lay.as_ref()))
             .collect();
         let math_hits = self.math_edit.hits.borrow();
         let atom_hits = self.math_edit.atom_hits.borrow();
@@ -1384,7 +1377,7 @@ impl Editor {
             })
             .map(|(p, b)| (p, *b))
             .collect();
-        resolve_target_from_items(&text_items, &atom_items, pos)
+        self.hit_in_code_frame(resolve_target_from_items(&text_items, &atom_items, pos), pos)
     }
 
     pub(crate) fn apply_drag_target(&mut self, target: PointerTarget, cx: &mut Context<Self>) {
