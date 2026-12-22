@@ -1870,6 +1870,10 @@ mod tests {
     fn plain_paths_drop_the_verbatim_prefix_where_a_plain_form_exists() {
         assert_eq!(plain_path(&p(r"\\?\D:\a\b.md")), p(r"D:\a\b.md"));
         assert_eq!(plain_path(&p(r"\\?\UNC\srv\share\b.md")), p(r"\\srv\share\b.md"));
+        let tail = format!(r"srv\share\{}\{}\note.md", "d".repeat(120), "e".repeat(120));
+        let share = format!(r"\\{tail}");
+        assert!(share.encode_utf16().count() >= 260);
+        assert_eq!(plain_path(&p(&format!(r"\\?\UNC\{tail}"))), p(&share));
         let volume = r"\\?\Volume{0a1b2c3d-0000-0000-0000-100000000000}\b.md";
         assert_eq!(plain_path(&p(volume)), p(volume));
         assert_eq!(plain_path(&p(r"D:\a.md")), p(r"D:\a.md"));
@@ -1887,7 +1891,7 @@ mod tests {
         let mut recent = Recent::default();
         recent.add(&long);
         let entry = recent.entries[0].to_string_lossy().into_owned();
-        assert!(!entry.starts_with(r"\?\") && entry.encode_utf16().count() >= 260, "{entry}");
+        assert!(!entry.starts_with(r"\\?\") && entry.encode_utf16().count() >= 260, "{entry}");
         assert!(!recent.retain_present(Path::is_file));
         assert_eq!(std::fs::read_to_string(&recent.entries[0]).unwrap(), "Text\n");
         let _ = std::fs::remove_dir_all(&root);
