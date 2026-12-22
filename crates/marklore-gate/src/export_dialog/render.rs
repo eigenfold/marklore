@@ -59,9 +59,12 @@ impl MultiExportDialog {
         })
     }
 
+    /// Records where a popup of the control hangs: nowhere while the control
+    /// is scrolled out of the dialog's body.
     fn popup_anchor(cell: Rc<Cell<Option<Bounds<Pixels>>>>, active: bool) -> impl IntoElement {
         canvas(move |bounds, w, _| {
-            if cell.replace(Some(bounds)) != Some(bounds) && active {
+            let anchor = bounds.intersects(&w.content_mask().bounds).then_some(bounds);
+            if cell.replace(anchor) != anchor && active {
                 w.request_animation_frame();
             }
         }, |_, _, _, _| {}).absolute().inset_0()
@@ -1241,6 +1244,7 @@ impl Render for MultiExportDialog {
                     this.commit_dropdown_highlight();
                     cx.notify();
                 } else {
+                    this.reveal_focus = true;
                     match this.kb_focus {
                         Some(MultiExportFocus::Theme) if this.advanced_open => {
                             this.open_advanced_dropdown(AdvancedDropdown::Theme);
@@ -1294,6 +1298,7 @@ impl Render for MultiExportDialog {
                         Some(MultiExportFocus::Cancel) => this.cancel_or_close(window, cx),
                         Some(MultiExportFocus::Export) => this.prompt_and_start(window, cx),
                         Some(_) => {
+                            this.reveal_focus = true;
                             if this.toggle_focused_control(window, cx) {
                                 cx.notify();
                             }

@@ -1321,6 +1321,7 @@ impl MultiExportDialog {
         if self.running.is_some() || self.prompting || self.is_planning() {
             return false;
         }
+        self.reveal_focus = true;
         if let Some(dd) = self.open_dropdown {
             let len = match dd {
                 AdvancedDropdown::Theme => ExportThemePref::ALL.len(),
@@ -1366,6 +1367,7 @@ impl MultiExportDialog {
         if self.running.is_some() || self.prompting || self.is_planning() {
             return false;
         }
+        self.reveal_focus = true;
         if let Some(dd) = self.open_dropdown {
             let len = match dd {
                 AdvancedDropdown::Theme => ExportThemePref::ALL.len(),

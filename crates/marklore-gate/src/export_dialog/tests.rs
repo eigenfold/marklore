@@ -717,6 +717,31 @@ mod short_window {
                     assert_eq!(popup.origin, origin);
                     vcx.simulate_keystrokes("escape");
                     vcx.run_until_parked();
+
+                    // Wheeled out of the body, the open popup goes too, and Enter
+                    // brings the control back before it opens again.
+                    vcx.simulate_keystrokes("enter");
+                    vcx.run_until_parked();
+                    // Beside the popup, which keeps the wheel over it to itself.
+                    let side = Bounds::new(card.origin, size(px(40.0), card.size.height));
+                    let hidden = [720.0, -720.0].into_iter().any(|dy| {
+                        wheel(vcx, side, dy);
+                        settle(vcx);
+                        vcx.update(|_, cx| dlg.read(cx).theme_select_bounds.get()).is_none()
+                    });
+                    assert!(hidden);
+                    assert!(vcx.debug_bounds("export-advanced-popup").is_none());
+                    vcx.simulate_keystrokes("escape");
+                    vcx.run_until_parked();
+                    vcx.simulate_keystrokes("enter");
+                    vcx.run_until_parked();
+                    settle(vcx);
+                    let anchor = vcx.update(|_, cx| dlg.read(cx).theme_select_bounds.get().unwrap());
+                    let popup = vcx.debug_bounds("export-advanced-popup").unwrap();
+                    let (origin, _) = render::place_advanced_dropdown(anchor, 3, size(px(1000.0), px(400.0)));
+                    assert_eq!(popup.origin, origin);
+                    vcx.simulate_keystrokes("escape");
+                    vcx.run_until_parked();
                 }
                 MultiExportFocus::Checklist => break,
                 _ => {}
