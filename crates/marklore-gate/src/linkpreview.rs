@@ -54,7 +54,7 @@ use self::prep::{
     prepare_disk_preview_fast, prepare_live_preview_payload, preview_height_hints, preview_name,
     read_file_stamp, try_cached_disk_preview,
 };
-pub(crate) use self::list_peek::{ContentsRow, ListPeek, contents_events, list_peek_hover_blocked, page_allows_peek, resting_pointer, wait_to_peek};
+pub(crate) use self::list_peek::{ContentsRow, ContentsSurface, ListPeek, contents_events, list_peek_hover_blocked, page_allows_peek, resting_pointer, wait_to_peek};
 pub(crate) use self::prep::{LivePreviewDoc, PeekHitHighlight, footnotes_now, preview_path_label};
 #[cfg(feature = "shot")]
 pub(crate) use self::prep::PreviewTiming;
@@ -224,6 +224,11 @@ pub(crate) enum PeekPlacement {
         pane_bounds: Bounds<Pixels>,
         prefer_right: bool,
     },
+    BesidePopup {
+        row_bounds: Bounds<Pixels>,
+        popup_bounds: Bounds<Pixels>,
+        avoid_bounds: Option<Bounds<Pixels>>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,7 +305,7 @@ pub(crate) struct NotePeekHost {
     pub snap_guides: Rc<dyn Fn(f32, &App) -> float_win::SnapGuides>,
 }
 
-fn place_peek_spec(mut spec: FloatSpec<'_>) -> (f32, f32, f32, f32) {
+pub(super) fn place_peek_spec(mut spec: FloatSpec<'_>) -> (f32, f32, f32, f32) {
     spec.inset = layout::PEEK_WIN_MARGIN;
     let (w, h, vh) = (f32::from(spec.size.width), f32::from(spec.size.height), f32::from(spec.viewport.size.height));
     let origin = place_floating(spec).origin;
@@ -354,6 +359,9 @@ fn place_peek_card(placement: PeekPlacement, viewport: Size<Pixels>) -> (f32, f3
         }
         PeekPlacement::BesidePane { row_bounds, pane_bounds, prefer_right } => {
             place_beside_pane(row_bounds, pane_bounds, prefer_right, viewport)
+        }
+        PeekPlacement::BesidePopup { row_bounds, popup_bounds, avoid_bounds } => {
+            list_peek::place_beside_popup(row_bounds, popup_bounds, avoid_bounds, viewport)
         }
     }
 }
@@ -2538,8 +2546,12 @@ impl Editor {
                 _ => None,
             };
             if ed.prose_peek.backlink_src != bl || ed.prose_peek.contents_src != contents {
+                let was_bc = ed.prose_peek.contents_src.as_deref().is_some_and(|k| k.starts_with("breadcrumb:"));
                 ed.prose_peek.backlink_src = bl;
                 ed.prose_peek.contents_src = contents;
+                if was_bc && ed.prose_peek.contents_src.is_none() {
+                    ed.on_breadcrumb_peek_closed(cx);
+                }
                 cx.notify();
             }
         }));

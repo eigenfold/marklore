@@ -246,14 +246,9 @@ impl Shell {
             };
             let peek = {
                 let s = shell_ent.read(cx);
-                if (ev.keystroke.key == "escape" && s.file_drop_over)
-                    || s.has_l3_modal(cx)
-                    || !s.note_peek.read(cx).is_visible()
-                {
-                    None
-                } else {
-                    Some(s.note_peek.clone())
-                }
+                let pk = s.note_peek.read(cx);
+                let allowed = pk.is_visible() && !pk.has_modal() && (!s.has_l3_modal(cx) || pk.is_above_modal());
+                (!(ev.keystroke.key == "escape" && s.file_drop_over) && allowed).then(|| s.note_peek.clone())
             };
             let Some(pk) = peek else {
                 return;
@@ -2049,7 +2044,7 @@ impl Shell {
             && !self.overlay_docks.iter().any(|cell| cell.get().is_some_and(|b| b.contains(&pos)))
     }
 
-    pub(crate) fn has_l3_modal(&self, cx: &gpui::App) -> bool {
+    pub(crate) fn has_shell_modal(&self, cx: &gpui::App) -> bool {
         self.pending.is_some()
             || self.disk.quit_prompt.is_some()
             || self.showcase.has_prompt()
@@ -2057,10 +2052,11 @@ impl Shell {
             || self.tab_ext.group_dialog.is_some()
             || self.multi_export.is_some()
             || self.note_peek.read(cx).has_modal()
-            || self
-                .tree_dialog
-                .as_ref()
-                .is_some_and(|d| !matches!(d, TreeDialog::NamePrompt { .. }))
+            || self.tree_dialog.as_ref().is_some_and(|d| !matches!(d, TreeDialog::NamePrompt { .. }))
+    }
+
+    pub(crate) fn has_l3_modal(&self, cx: &gpui::App) -> bool {
+        self.has_shell_modal(cx)
             || self.editor().is_some_and(|ed| {
                 let e = ed.read(cx);
                 e.modal_dialog.is_some() || e.backlinks.repair_dialog.is_some()
@@ -2876,25 +2872,15 @@ impl Render for Shell {
             if let Some(preview) = self.render_tab_preview(window, cx) {
                 shell = shell.child(preview);
             }
-            let peek_visible = {
-                let pk = self.note_peek.read(cx);
-                pk.is_visible() && !pk.is_above_modal()
-            };
-            if peek_visible
-                && let Some(preview) = crate::linkpreview::render_peek_card(&self.note_peek, window, cx)
-            {
-                shell = shell.child(preview);
-            }
-        } else {
-            let peek_visible = {
-                let pk = self.note_peek.read(cx);
-                pk.is_visible() && pk.is_above_modal()
-            };
-            if peek_visible
-                && let Some(preview) = crate::linkpreview::render_peek_card(&self.note_peek, window, cx)
-            {
-                shell = shell.child(preview);
-            }
+        }
+        let peek_visible = {
+            let pk = self.note_peek.read(cx);
+            pk.is_visible() && (!self.has_l3_modal(cx) || (pk.is_above_modal() && !pk.has_modal()))
+        };
+        if peek_visible
+            && let Some(preview) = crate::linkpreview::render_peek_card(&self.note_peek, window, cx)
+        {
+            shell = shell.child(preview);
         }
         if let Some(toast) = self.render_shell_toast(cx) {
             shell = shell.child(toast);

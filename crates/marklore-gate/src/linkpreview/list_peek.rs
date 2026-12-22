@@ -9,14 +9,15 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Div, Entity, EntityId, MouseMoveEvent, Pixels, Point, Stateful, Task, WeakEntity, Window,
+    App, Bounds, Context, Div, Entity, EntityId, MouseMoveEvent, Pixels, Point, Size, Stateful,
+    Task, WeakEntity, Window, point, px, size,
 };
 
 use super::{NotePeek, PeekLocation, PeekPlacement, PeekRequest, PeekSourceKind, PeekTrigger};
-use crate::floating::{BoundsCell, record_bounds};
+use crate::floating::{Align, BoundsCell, FloatSpec, Side, record_bounds};
 use crate::keys::primary_or_ctrl;
 use crate::settings::LinkPreviewMode;
-use crate::shell_style::motion;
+use crate::shell_style::{layout, motion, space};
 
 /// The wait of one list before the preview of a row opens.
 #[derive(Default)]
@@ -62,14 +63,99 @@ impl ListPeek {
     }
 }
 
+/// Which surface owns a [`ContentsRow`] preview request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ContentsSurface {
+    #[default]
+    Page,
+    LinkPicker,
+    RepairDialog,
+    BreadcrumbMenu,
+}
+
+/// Check the window before borrowing the card or editor. The shell reads both.
+pub(crate) fn surface_allows_peek(
+    surface: ContentsSurface,
+    window: &Window,
+    pos: Point<Pixels>,
+    cx: &App,
+) -> bool {
+    window
+        .root::<crate::shell::Shell>()
+        .flatten()
+        .is_none_or(|s| s.read(cx).allows_contents_peek(surface, pos, cx))
+}
+
 /// Check the window before borrowing the card or editor. The shell reads both.
 pub(crate) fn page_allows_peek(window: &Window, pos: Point<Pixels>, cx: &App) -> bool {
-    window.root::<crate::shell::Shell>().flatten().is_none_or(|s| s.read(cx).allows_page_peek(pos, cx))
+    surface_allows_peek(ContentsSurface::Page, window, pos, cx)
+}
+
+pub(super) fn contents_allows_peek(
+    peek: &Entity<NotePeek>,
+    window: &Window,
+    pos: Point<Pixels>,
+    cx: &App,
+) -> bool {
+    let surface = peek.read(cx).hovered_contents_surface();
+    surface_allows_peek(surface, window, pos, cx)
+}
+
+fn bounds_union(a: Bounds<Pixels>, b: Bounds<Pixels>) -> Bounds<Pixels> {
+    let left = a.left().min(b.left());
+    let top = a.top().min(b.top());
+    let right = a.right().max(b.right());
+    let bottom = a.bottom().max(b.bottom());
+    Bounds::new(point(left, top), size(right - left, bottom - top))
+}
+
+pub(super) fn place_beside_popup(
+    row_bounds: Bounds<Pixels>,
+    popup_bounds: Bounds<Pixels>,
+    avoid_bounds: Option<Bounds<Pixels>>,
+    viewport: Size<Pixels>,
+) -> (f32, f32, f32, f32) {
+    let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+    let margin = layout::PEEK_WIN_MARGIN;
+    let shell_bounds = avoid_bounds.map_or(popup_bounds, |a| bounds_union(popup_bounds, a));
+    let avail_right = vw - (f32::from(shell_bounds.right()) + space::S2) - margin;
+    let avail_left = (f32::from(shell_bounds.left()) - space::S2) - margin;
+    if avail_right >= 240.0 || avail_left >= 240.0 {
+        let use_right = avail_right >= 320.0 || avail_right >= avail_left;
+        let avail_side = if use_right { avail_right } else { avail_left };
+        let card_w = 560.0f32.min(avail_side).min((vw - margin * 2.0).max(240.0));
+        let card_h = 440.0f32.min((vh - margin * 2.0).max(140.0));
+        let edge_x = if use_right {
+            shell_bounds.right() + px(space::S2)
+        } else {
+            shell_bounds.left() - px(space::S2)
+        };
+        let anchor = Bounds::new(point(edge_x, row_bounds.top()), Size::default());
+        return super::place_peek_spec(FloatSpec {
+            gap: 0.0,
+            align: if use_right { Align::Start } else { Align::End },
+            keep: Some(Side::Below),
+            ..FloatSpec::in_window(anchor, size(px(card_w), px(card_h)), viewport, Side::Below)
+        });
+    }
+    let keep_clear = avoid_bounds.map_or(row_bounds, |a| bounds_union(row_bounds, a));
+    let card_w = 560.0f32.min((vw - margin * 2.0).max(240.0));
+    let max_h = 440.0f32.min((vh - margin * 2.0).max(140.0));
+    let below = (vh - f32::from(keep_clear.bottom()) - (margin + space::S2)).max(0.0);
+    let above = (f32::from(keep_clear.top()) - (margin + space::S2)).max(0.0);
+    let side = if below >= 240.0f32.min(max_h) || below >= above { Side::Below } else { Side::Above };
+    let avail_h = if side == Side::Below { below } else { above };
+    let card_h = max_h.min(avail_h.max(80.0));
+    super::place_peek_spec(FloatSpec {
+        gap: space::S2,
+        keep: Some(side),
+        ..FloatSpec::in_window(keep_clear, size(px(card_w), px(card_h)), viewport, side)
+    })
 }
 
 pub(super) fn after_rest<T: 'static>(
     delay: Duration,
-    on_page: bool,
+    surface: Option<ContentsSurface>,
     window: &Window,
     cx: &Context<T>,
     ready: impl FnOnce(WeakEntity<T>, Option<Point<Pixels>>, &Window, &mut App) + 'static,
@@ -77,7 +163,8 @@ pub(super) fn after_rest<T: 'static>(
     cx.spawn_in(window, async move |this, cx| {
         cx.background_executor().timer(delay).await;
         let _ = cx.update(|window, cx| {
-            let pointer = resting_pointer(window).filter(|&pos| !on_page || page_allows_peek(window, pos, cx));
+            let pointer = resting_pointer(window)
+                .filter(|&pos| surface.is_none_or(|s| surface_allows_peek(s, window, pos, cx)));
             ready(this, pointer, window, cx);
         });
     })
@@ -96,8 +183,8 @@ pub(crate) fn wait_to_peek<T: 'static>(
     let delay = peek.read(cx).list_peek_delay()?;
     peek.update(cx, |p, _| p.cancel_leave());
     let peek = peek.clone();
-    let on_page = matches!(row, PeekSourceKind::BacklinkEntry { .. });
-    Some(after_rest(delay, on_page, window, cx, move |this, pointer, _, cx| {
+    let surface = matches!(row, PeekSourceKind::BacklinkEntry { .. }).then_some(ContentsSurface::Page);
+    Some(after_rest(delay, surface, window, cx, move |this, pointer, _, cx| {
         // The card reads the list's owner, so the request goes out after its update.
         if let Some(req) = this.update(cx, |owner, cx| ready(owner, pointer, cx)).ok().flatten() {
             peek.update(cx, |p, cx| p.request(req, cx));
@@ -114,6 +201,11 @@ pub(crate) struct ContentsRow {
     path: PathBuf,
     library_root: Option<PathBuf>,
     bounds: BoundsCell,
+    location: PeekLocation,
+    surface: ContentsSurface,
+    popup_bounds: Option<BoundsCell>,
+    avoid_bounds: Option<BoundsCell>,
+    above_modal: bool,
 }
 
 impl ContentsRow {
@@ -134,7 +226,37 @@ impl ContentsRow {
         // again: a card that opens later finds where the row is now.
         let hovered = peek.read(cx).contents.hovered.as_ref();
         let bounds = hovered.filter(|row| row.source == source).map(|row| row.bounds.clone()).unwrap_or_default();
-        Some(Self { peek: peek.downgrade(), source, path: path.to_path_buf(), library_root, bounds })
+        Some(Self {
+            peek: peek.downgrade(),
+            source,
+            path: path.to_path_buf(),
+            library_root,
+            bounds,
+            location: PeekLocation::Top,
+            surface: ContentsSurface::Page,
+            popup_bounds: None,
+            avoid_bounds: None,
+            above_modal: false,
+        })
+    }
+
+    pub(crate) fn with_location(mut self, location: PeekLocation) -> Self {
+        self.location = location;
+        self
+    }
+
+    pub(crate) fn in_popup(
+        mut self,
+        surface: ContentsSurface,
+        popup_bounds: BoundsCell,
+        avoid_bounds: Option<BoundsCell>,
+        above_modal: bool,
+    ) -> Self {
+        self.surface = surface;
+        self.popup_bounds = Some(popup_bounds);
+        self.avoid_bounds = avoid_bounds;
+        self.above_modal = above_modal;
+        self
     }
 
     /// Notes where the row is and closes its card at a press. `el` must be
@@ -154,11 +276,23 @@ impl ContentsRow {
         self.track(el).on_hover(move |on, window, cx| self.hovered(*on, window, cx))
     }
 
+    /// [`Self::track`] for a row that also runs `on_hover` when hover changes.
+    pub(crate) fn follow_with(
+        self,
+        el: Stateful<Div>,
+        on_hover: impl Fn(bool, &Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        self.track(el).on_hover(move |on, window, cx| {
+            on_hover(*on, window, cx);
+            self.hovered(*on, window, cx);
+        })
+    }
+
     /// The pointer came onto the row or left it.
     pub(crate) fn hovered(&self, on: bool, window: &Window, cx: &mut App) {
         let on = on && !window.last_input_was_touch();
         let pointer = window.mouse_position();
-        let ctrl = primary_or_ctrl(&window.modifiers()) && page_allows_peek(window, pointer, cx);
+        let ctrl = primary_or_ctrl(&window.modifiers()) && surface_allows_peek(self.surface, window, pointer, cx);
         let _ = self.peek.update(cx, |p, cx| {
             if on {
                 p.contents.hovered = Some(self.clone());
@@ -169,18 +303,30 @@ impl ContentsRow {
         });
     }
 
+    /// Opens the card if the pointer still rests inside this row (and popup).
     fn request(self, pos: Point<Pixels>) -> Option<PeekRequest> {
+        let row_bounds = self.bounds.get().filter(|b| b.contains(&pos))?;
+        let placement = if let Some(popup_cell) = self.popup_bounds {
+            let popup_bounds = popup_cell.get().filter(|b| b.contains(&pos))?;
+            PeekPlacement::BesidePopup {
+                row_bounds,
+                popup_bounds,
+                avoid_bounds: self.avoid_bounds.and_then(|c| c.get()),
+            }
+        } else {
+            PeekPlacement::InlineRect(row_bounds)
+        };
         Some(PeekRequest {
-            placement: PeekPlacement::InlineRect(self.bounds.get().filter(|b| b.contains(&pos))?),
+            placement,
             path: self.path,
             library_root: self.library_root,
-            location: PeekLocation::Top,
+            location: self.location,
             trigger: PeekTrigger::ListCtrlHover,
             source: self.source,
             return_focus: None,
             step: None,
             on_open: None,
-            above_modal: false,
+            above_modal: self.above_modal,
             live_doc: None,
         })
     }
@@ -190,6 +336,7 @@ impl ContentsRow {
 #[derive(Default)]
 pub(super) struct ContentsPeek {
     hovered: Option<ContentsRow>,
+    active_surface: Option<ContentsSurface>,
     wait: ListPeek,
 }
 
@@ -217,6 +364,18 @@ impl NotePeek {
         }
     }
 
+    pub(crate) fn contents_surface(&self) -> Option<ContentsSurface> {
+        self.is_contents_active().then_some(self.contents.active_surface).flatten()
+    }
+
+    pub(crate) fn is_surface_active(&self, surface: ContentsSurface) -> bool {
+        self.contents_surface() == Some(surface)
+    }
+
+    pub(crate) fn hovered_contents_surface(&self) -> ContentsSurface {
+        self.contents.hovered.as_ref().map_or(ContentsSurface::Page, |row| row.surface)
+    }
+
     /// The pointer or Ctrl changed: waits for the row under the pointer, and
     /// closes the card soon when the pointer is on neither it nor its row.
     pub(crate) fn follow_contents(&mut self, ctrl: bool, pointer: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
@@ -229,7 +388,7 @@ impl NotePeek {
             && row.bounds.get().is_some_and(|b| b.contains(&pointer))
             && let Some(delay) = self.list_peek_delay()
         {
-            let task = after_rest(delay, true, window, cx, move |this, pointer, _, cx| {
+            let task = after_rest(delay, Some(row.surface), window, cx, move |this, pointer, _, cx| {
                 let _ = this.update(cx, |p, cx| {
                     if p.contents.wait.finish_wait(&row.source)
                         && let Some(pos) = pointer
@@ -238,7 +397,12 @@ impl NotePeek {
                         && current.source == row.source && current.path == row.path
                         && let Some(req) = current.clone().request(pos)
                     {
+                        let surface = current.surface;
+                        let source = req.source.clone();
                         p.request(req, cx);
+                        if p.visible && p.source.as_ref() == Some(&source) {
+                            p.contents.active_surface = Some(surface);
+                        }
                     }
                 });
             });
@@ -294,6 +458,17 @@ impl NotePeek {
         }
     }
 
+    /// Ends the wait and closes the card opened from `surface`.
+    pub(crate) fn close_contents_surface(&mut self, surface: ContentsSurface, cx: &mut Context<Self>) {
+        if self.contents.hovered.as_ref().is_some_and(|row| row.surface == surface) {
+            self.contents.wait.stop_waiting();
+            self.contents.hovered = None;
+        }
+        if self.is_surface_active(surface) {
+            self.dismiss(false, None, cx);
+        }
+    }
+
     #[cfg(all(test, feature = "shot"))]
     pub(crate) fn is_waiting_for_contents(&self) -> bool {
         self.contents.wait.is_waiting()
@@ -305,12 +480,25 @@ impl NotePeek {
 pub(crate) fn contents_events(weak: WeakEntity<NotePeek>) -> impl IntoElement {
     gpui::canvas(|_, _, _| (), move |_, _, window, _| {
         let press = weak.clone();
-        window.on_mouse_event(move |_: &gpui::MouseDownEvent, phase, _, cx| {
+        window.on_mouse_event(move |ev: &gpui::MouseDownEvent, phase, _, cx| {
             if phase == gpui::DispatchPhase::Capture
                 && let Some(pk) = press.upgrade()
-                && pk.read(cx).contents.wait.is_waiting()
             {
-                pk.update(cx, |p, _| p.stop_contents_wait());
+                let (waiting, dismiss) = {
+                    let p = pk.read(cx);
+                    (
+                        p.contents.wait.is_waiting(),
+                        p.is_contents_active() && !p.holds_grant_dialog() && !p.contains_pointer(ev.position),
+                    )
+                };
+                if waiting || dismiss {
+                    pk.update(cx, |p, cx| {
+                        p.stop_contents_wait();
+                        if dismiss {
+                            p.dismiss(false, None, cx);
+                        }
+                    });
+                }
             }
         });
         let wheel = weak.clone();
@@ -360,14 +548,17 @@ mod tests {
 
     #[test]
     fn the_contents_row_must_still_contain_the_pointer_when_the_wait_ends() {
-        use gpui::{Bounds, point, px, size};
-
         let row = ContentsRow {
             peek: WeakEntity::new_invalid(),
             source: PeekSourceKind::ContentsRow { list: EntityId::from(1u64), key: "a".into() },
             path: "a.md".into(),
             library_root: None,
             bounds: BoundsCell::default(),
+            location: PeekLocation::Top,
+            surface: ContentsSurface::Page,
+            popup_bounds: None,
+            avoid_bounds: None,
+            above_modal: false,
         };
         let first = Bounds::new(point(px(8.0), px(8.0)), size(px(80.0), px(24.0)));
         let next = Bounds::new(point(px(8.0), px(48.0)), first.size);
@@ -376,6 +567,57 @@ mod tests {
         row.bounds.set(Some(next));
         assert!(waiting.request(first.center()).is_none());
         assert!(row.request(next.center()).is_some());
+    }
+
+    #[test]
+    fn place_beside_popup_avoids_popup_row_and_companion_surface() {
+        let b = |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let overlaps = |card: (f32, f32, f32, f32), rect: Bounds<Pixels>| {
+            let (cl, ct, cw, ch) = card;
+            cl < f32::from(rect.right())
+                && cl + cw > f32::from(rect.left())
+                && ct < f32::from(rect.bottom())
+                && ct + ch > f32::from(rect.top())
+        };
+        let vp = size(px(1280.0), px(800.0));
+
+        // Wide window: opens to the right of the popup + avoid box.
+        let popup = b(120.0, 200.0, 320.0, 200.0);
+        let row = b(124.0, 208.0, 312.0, 28.0);
+        let avoid = b(120.0, 160.0, 360.0, 36.0);
+        let card = place_beside_popup(row, popup, Some(avoid), vp);
+        assert!(card.0 >= f32::from(avoid.right()) + space::S2 - 0.5);
+        assert!(!overlaps(card, popup) && !overlaps(card, avoid) && !overlaps(card, row));
+
+        // Near right edge: flips to the left side of the popup.
+        let right_popup = b(920.0, 200.0, 320.0, 200.0);
+        let right_row = b(924.0, 208.0, 312.0, 28.0);
+        let card_left = place_beside_popup(right_row, right_popup, None, vp);
+        assert!(card_left.0 + card_left.2 <= f32::from(right_popup.left()) - space::S2 + 0.5);
+        assert!(!overlaps(card_left, right_popup) && !overlaps(card_left, right_row));
+
+        // Centered 440 px dialog in 1000 px window: fits beside it without overlapping.
+        let dlg = b(280.0, 200.0, 440.0, 300.0);
+        let dlg_row = b(300.0, 280.0, 400.0, 28.0);
+        let card_dlg = place_beside_popup(dlg_row, dlg, None, size(px(1000.0), px(800.0)));
+        assert!(!overlaps(card_dlg, dlg) && !overlaps(card_dlg, dlg_row));
+        assert!(card_dlg.0 >= f32::from(dlg.right()) + space::S2 - 0.5 || card_dlg.0 + card_dlg.2 <= f32::from(dlg.left()) - space::S2 + 0.5);
+
+        // Narrow window: falls back vertically, clearing both row and companion input field.
+        let narrow = size(px(480.0), px(700.0));
+        let top_popup = b(60.0, 120.0, 360.0, 200.0);
+        let top_row = b(64.0, 128.0, 352.0, 28.0);
+        let top_avoid = b(60.0, 80.0, 360.0, 36.0);
+        let card_below = place_beside_popup(top_row, top_popup, Some(top_avoid), narrow);
+        assert!(!overlaps(card_below, top_row) && !overlaps(card_below, top_avoid));
+        assert!(card_below.1 >= f32::from(top_row.bottom()) + space::S2 - 0.5);
+
+        let low_popup = b(60.0, 420.0, 360.0, 200.0);
+        let low_row = b(64.0, 560.0, 352.0, 28.0);
+        let low_avoid = b(60.0, 624.0, 360.0, 36.0);
+        let card_above = place_beside_popup(low_row, low_popup, Some(low_avoid), narrow);
+        assert!(!overlaps(card_above, low_row) && !overlaps(card_above, low_avoid));
+        assert!(card_above.1 + card_above.3 <= f32::from(low_row.top()) - space::S2 + 0.5);
     }
 
     #[test]

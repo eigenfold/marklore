@@ -2408,6 +2408,7 @@ impl Editor {
         let kb_focus = RepairDialogFocus::initial(opts.creatable, !opts.candidates.is_empty());
         let lower_name = opts.name.to_lowercase();
         let note_path = self.file.clone();
+        self.dismiss_link_preview(false, cx);
         self.backlinks.repair_dialog = Some(RepairDialogState {
             note_path: note_path.clone(),
             href,
@@ -2416,6 +2417,9 @@ impl Editor {
             scroll: ScrollHandle::new(),
             searching: needs_walk,
             kb_focus,
+            bounds: crate::floating::BoundsCell::default(),
+            #[cfg(feature = "shot")]
+            row_bounds: Rc::new(RefCell::new(Vec::new())),
         });
         self.backlinks.repair_focus.sync(true, &self.focus, window, cx);
         if needs_walk {
@@ -2457,6 +2461,7 @@ impl Editor {
     pub(crate) fn close_repair_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.backlinks.repair_task = None;
         self.backlinks.repair_gen = self.backlinks.repair_gen.wrapping_add(1);
+        self.close_contents_peek(crate::linkpreview::ContentsSurface::RepairDialog, cx);
         if self.backlinks.repair_dialog.take().is_some() {
             self.backlinks.repair_focus.sync(false, &self.focus, window, cx);
             cx.notify();
@@ -2495,6 +2500,7 @@ impl Editor {
     ) {
         self.backlinks.repair_task = None;
         self.backlinks.repair_gen = self.backlinks.repair_gen.wrapping_add(1);
+        self.close_contents_peek(crate::linkpreview::ContentsSurface::RepairDialog, cx);
         let Some(dlg) = self.backlinks.repair_dialog.take() else {
             return;
         };
@@ -2643,6 +2649,28 @@ impl Editor {
         let ed_cand = weak.clone();
         let ed_step = weak.clone();
         let ed_reloc = weak.clone();
+        let list_id = cx.entity_id();
+        let peek_entity = self.note_peek();
+        let candidate_peeks = dlg
+            .opts
+            .candidates
+            .iter()
+            .enumerate()
+            .map(|(ix, cand)| {
+                let pk = peek_entity?;
+                let key = format!("repair:{ix}:{}", cand.rel);
+                let root = self.library_root_for_path(&cand.path, cx);
+                let row = crate::linkpreview::ContentsRow::new(pk, list_id, &key, &cand.path, root, cx)?
+                    .in_popup(
+                        crate::linkpreview::ContentsSurface::RepairDialog,
+                        dlg.bounds.clone(),
+                        None,
+                        true,
+                    );
+                Some((row, self.prose_peek.is_contents_source(&key)))
+            })
+            .collect();
+        let ed_watch = weak.clone();
         let actions = repair_dialog::RepairDialogActions {
             on_select_or_relocate: Rc::new(move |ix, double_click, window, cx| {
                 let _ = ed_row.update(cx, |e, cx| {
@@ -2684,6 +2712,10 @@ impl Editor {
             }),
             on_relocate: Rc::new(move |to, window, cx| {
                 let _ = ed_reloc.update(cx, |e, cx| e.apply_repair_action(RepairAction::Relocate { to: to.clone() }, window, cx));
+            }),
+            candidate_peeks,
+            on_watch_peek: Rc::new(move |cx| {
+                let _ = ed_watch.update(cx, |e, cx| e.watch_peek(cx));
             }),
         };
         Some(repair_dialog::render_repair_dialog_card(

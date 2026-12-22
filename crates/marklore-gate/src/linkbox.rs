@@ -236,6 +236,8 @@ impl Editor {
         }
         ensure_keys_bound(cx);
         self.close_ctx_menu(false, window, cx);
+        self.close_breadcrumb_menu(cx);
+        self.dismiss_link_preview(false, cx);
         self.dismiss_link_tooltip(false, cx);
 
         let anchor_rect = self

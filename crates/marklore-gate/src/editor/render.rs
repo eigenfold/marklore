@@ -872,6 +872,7 @@ impl Render for Editor {
                             if has_bc_menu
                                 && !bc_menu_bounds.is_some_and(|b| b.contains(&ev.position))
                                 && !bc_anchor_hit
+                                && !preview_card_bounds
                             {
                                 ctx_mouse.update(cx, |e, cx| e.close_breadcrumb_menu(cx));
                             }
@@ -903,6 +904,7 @@ impl Render for Editor {
                             if has_link_box
                                 && !link_bounds.is_some_and(|b| b.contains(&ev.position))
                                 && !picker_nav_bounds.is_some_and(|b| b.contains(&ev.position))
+                                && !preview_card_bounds
                             {
                                 let restore = ev.button != MouseButton::Right && in_view;
                                 ctx_mouse.update(cx, |e, cx| e.close_link_box(restore, window, cx));
@@ -966,12 +968,14 @@ impl Render for Editor {
                             if zoomer.read(cx).diagram_viewer.is_some() {
                                 return;
                             }
+                            if zoomer.read(cx).preview_contains(ev.position, cx) {
+                                return;
+                            }
                             if zoomer.read(cx).modal_dialog.is_some() || zoomer.read(cx).backlinks.repair_dialog.is_some() {
                                 cx.stop_propagation();
                                 return;
                             }
-                            if zoomer.read(cx).preview_contains(ev.position, cx)
-                                || zoomer.read(cx).backlinks.card_bounds().is_some_and(|b| b.contains(&ev.position))
+                            if zoomer.read(cx).backlinks.card_bounds().is_some_and(|b| b.contains(&ev.position))
                                 || zoomer.read(cx).link_picker_bounds().is_some_and(|b| b.contains(&ev.position))
                                 || zoomer.read(cx).math_pop_bounds().is_some_and(|b| b.contains(&ev.position))
                                 || zoomer.read(cx).breadcrumb.menu_bounds.get().is_some_and(|b| b.contains(&ev.position))

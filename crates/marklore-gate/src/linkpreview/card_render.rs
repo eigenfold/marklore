@@ -1096,7 +1096,7 @@ impl NotePeek {
                                     });
                                 } else if pk.read(cx).is_contents_active() {
                                     let ctrl = crate::keys::primary_or_ctrl(&ev.modifiers)
-                                        && super::list_peek::page_allows_peek(window, ev.position, cx);
+                                        && super::list_peek::contents_allows_peek(&pk, window, ev.position, cx);
                                     pk.update(cx, |p, cx| p.on_contents_pointer_move(ev, ctrl, window, cx));
                                 }
                             });
@@ -1119,7 +1119,7 @@ impl NotePeek {
                 .size_full(),
             );
 
-        let priority = if self.above_modal {
+        let priority = if self.above_modal && !self.has_modal() {
             elevation::z::MODAL_SELECT
         } else {
             elevation::z::FLOAT_CARD

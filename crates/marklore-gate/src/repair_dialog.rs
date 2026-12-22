@@ -77,6 +77,9 @@ pub struct RepairDialogState {
     pub scroll: ScrollHandle,
     pub(crate) searching: bool,
     pub kb_focus: RepairDialogFocus,
+    pub(crate) bounds: crate::floating::BoundsCell,
+    #[cfg(feature = "shot")]
+    pub(crate) row_bounds: Rc<std::cell::RefCell<Vec<Option<gpui::Bounds<gpui::Pixels>>>>>,
 }
 
 pub(super) struct RepairDialogActions {
@@ -88,6 +91,8 @@ pub(super) struct RepairDialogActions {
     pub on_cancel: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_create: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_relocate: Rc<dyn Fn(PathBuf, &mut Window, &mut App)>,
+    pub candidate_peeks: Vec<Option<(crate::linkpreview::ContentsRow, bool)>>,
+    pub on_watch_peek: Rc<dyn Fn(&mut App)>,
 }
 
 pub(super) fn render_repair_dialog_card(
@@ -138,48 +143,80 @@ pub(super) fn render_repair_dialog_card(
             .flex()
             .flex_col()
             .gap(px(crate::shell_style::space::INSET_HAIR));
+        #[cfg(feature = "shot")]
+        {
+            let mut rb = dlg.row_bounds.borrow_mut();
+            rb.clear();
+            rb.resize(dlg.opts.candidates.len(), None);
+        }
+        let mut peeks = actions.candidate_peeks.into_iter();
         for (ix, cand) in dlg.opts.candidates.iter().enumerate() {
             let is_sel = dlg.selected == Some(ix);
             let row_cb = actions.on_select_or_relocate.clone();
-            list = list.child(
-                div()
-                    .id(("repair-cand", ix))
-                    .px(px(crate::shell_style::space::S2))
-                    .py(px(crate::shell_style::space::S1))
-                    .rounded(px(crate::shell_style::radius::SM))
-                    .cursor_pointer()
-                    .when(is_sel, |d| d.bg(p.hover))
-                    .hover(move |s| s.bg(p.hover))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |ev: &ClickEvent, window, cx| {
-                        cx.stop_propagation();
-                        row_cb(ix, ev.click_count() >= 2, window, cx);
+            let (peek_row, peek_lit) = peeks.next().flatten().map_or((None, false), |(r, lit)| (Some(r), lit));
+            let watch_cb = actions.on_watch_peek.clone();
+            let mut row = div()
+                .id(("repair-cand", ix))
+                .relative()
+                .px(px(crate::shell_style::space::S2))
+                .py(px(crate::shell_style::space::S1))
+                .rounded(px(crate::shell_style::radius::SM))
+                .cursor_pointer()
+                .when(is_sel || peek_lit, |d| d.bg(p.hover))
+                .hover(move |s| s.bg(p.hover))
+                .when_some(peek_row, |d, pr| {
+                    pr.follow_with(d, move |on, _, cx| {
+                        if on {
+                            watch_cb(cx);
+                        }
                     })
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(crate::shell_style::space::S2))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_size(px(md.size))
-                            .line_height(px(md.line_height))
-                            .text_color(p.ink)
-                            .child(cand.rel.clone()),
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |ev: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    row_cb(ix, ev.click_count() >= 2, window, cx);
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(crate::shell_style::space::S2))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_size(px(md.size))
+                        .line_height(px(md.line_height))
+                        .text_color(p.ink)
+                        .child(cand.rel.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(sm.size))
+                        .line_height(px(sm.line_height))
+                        .text_color(p.muted)
+                        .child(cand.reason.label()),
+                );
+            #[cfg(feature = "shot")]
+            {
+                let rb = dlg.row_bounds.clone();
+                row = row.child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, _, _, _| {
+                            if let Some(slot) = rb.borrow_mut().get_mut(ix) {
+                                *slot = Some(bounds);
+                            }
+                        },
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(sm.size))
-                            .line_height(px(sm.line_height))
-                            .text_color(p.muted)
-                            .child(cand.reason.label()),
-                    ),
-            );
+                    .absolute()
+                    .inset_0(),
+                );
+            }
+            list = list.child(row);
         }
         list = list.child(crate::smooth_scroll::wheel_for_handle(
             "repair-options-smooth",
@@ -251,6 +288,7 @@ pub(super) fn render_repair_dialog_card(
     let step_cand = actions.on_step_candidate;
 
     let card = Dialog::new("repair-dialog")
+        .relative()
         .title(title)
         .description(desc)
         .footer(footer)
@@ -270,7 +308,8 @@ pub(super) fn render_repair_dialog_card(
                 step_cand(k == "down", cx);
             }
         })
-        .child(body);
+        .child(body)
+        .child(crate::floating::record_bounds(dlg.bounds.clone(), None));
 
     ModalFrame::new("repair-dialog", ModalPlacement::Centered, card).into_any_element()
 }
@@ -343,5 +382,147 @@ mod tests {
         // [Remove, Cancel, Create] (Relocate absent): missing Relocate steps from Remove
         assert_eq!(Relocate.step(false, true, false), Cancel);
         assert_eq!(Relocate.step(true, true, false), Create);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn repair_dialog_candidate_previews_above_dialog_closes_with_it_and_blocks_behind() {
+        use gpui::{Bounds, Modifiers, Pixels, VisualTestContext, point, size};
+        use marklore_core::backlinks::{CandidateReason, RepairCandidate, RepairOptions};
+        use crate::linkpreview::ContentsSurface;
+        use crate::shell_style::motion;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "marklore-repair-peek-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )));
+        let folder = dir.0.join("Vault");
+        let moved_dir = folder.join("moved");
+        std::fs::create_dir_all(&moved_dir).unwrap();
+        let folder = folder.canonicalize().unwrap_or(folder);
+        let hub = folder.join("hub.md");
+        let other = folder.join("other.md");
+        let cand_path = folder.join("moved").join("gone.md");
+        std::fs::write(&hub, "# Hub\n\nSee [Other](other.md) and [gone](gone.md).\n").unwrap();
+        std::fs::write(&other, "# Other\n\nOther note.\n").unwrap();
+        std::fs::write(&cand_path, "# Gone\n\nMoved content.\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            crate::dialog::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = dir.0.join("settings.cfg");
+        let hub_open = hub.clone();
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            crate::shell::Shell::new(Some(hub_open), Default::default(), style, "test-repair-peek", 100, settings_path, window, cx)
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().expect("editor open"));
+        let cand_for_dlg = cand_path.clone();
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.open_repair_dialog("gone.md".into(), w, cx);
+                if let Some(dlg) = &mut e.backlinks.repair_dialog {
+                    dlg.opts = RepairOptions {
+                        target: folder.join("gone.md"),
+                        name: "gone.md".into(),
+                        rel: "gone.md".into(),
+                        missing: true,
+                        candidates: vec![RepairCandidate {
+                            path: cand_for_dlg,
+                            rel: "moved/gone.md".into(),
+                            reason: CandidateReason::SameName,
+                        }],
+                        creatable: true,
+                    };
+                    dlg.selected = Some(0);
+                    dlg.kb_focus = RepairDialogFocus::initial(true, true);
+                }
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+
+        let overlaps = |a: Bounds<Pixels>, b: Bounds<Pixels>| {
+            a.left() < b.right() && a.right() > b.left() && a.top() < b.bottom() && a.bottom() > b.top()
+        };
+        let rest = |vcx: &mut VisualTestContext, time| {
+            vcx.executor().advance_clock(time);
+            vcx.run_until_parked();
+        };
+        let ctrl = Modifiers { control: true, ..Default::default() };
+        let (row0, dlg_b) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let dlg = e.backlinks.repair_dialog.as_ref().expect("repair dialog open");
+            let r0 = dlg.row_bounds.borrow()[0].expect("candidate row painted");
+            let db = dlg.bounds.get().expect("dialog card painted");
+            let s = shell.read(cx);
+            assert!(s.is_peek_blocked(cx));
+            assert!(!s.allows_contents_peek(ContentsSurface::Page, point(px(40.0), px(120.0)), cx));
+            assert!(s.allows_contents_peek(ContentsSurface::RepairDialog, r0.center(), cx));
+            (r0, db)
+        });
+
+        // Hovering a background row while the dialog is open opens nothing.
+        vcx.simulate_mouse_move(point(px(40.0), px(120.0)), None, ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()));
+
+        // Hovering the candidate without Ctrl opens nothing.
+        vcx.simulate_mouse_move(row0.center(), None, Modifiers::default());
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()));
+
+        // Ctrl opens the preview above the dialog and beside it.
+        vcx.simulate_modifiers_change(ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let card_b = vcx.update(|_, cx| {
+            let pk = shell.read(cx).note_peek().read(cx);
+            assert!(pk.is_visible());
+            assert!(pk.is_above_modal());
+            assert!(pk.is_surface_active(ContentsSurface::RepairDialog));
+            assert_eq!(pk.active_path(), Some(cand_path.as_path()));
+            pk.card_bounds().expect("card painted")
+        });
+        assert!(!overlaps(card_b, dlg_b));
+        assert!(!overlaps(card_b, row0));
+
+        // Escape closes the card first while keeping the dialog open.
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(!shell.read(cx).note_peek().read(cx).is_visible());
+            assert!(ed.read(cx).backlinks.repair_dialog.is_some());
+        });
+
+        // Closing the dialog closes a preview opened from its candidate row.
+        vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+        vcx.simulate_mouse_move(row0.center(), None, ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        assert!(vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_surface_active(ContentsSurface::RepairDialog)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_repair_dialog(w, cx)));
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()));
     }
 }

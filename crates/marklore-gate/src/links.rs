@@ -416,6 +416,32 @@ pub(crate) fn unsupported_link_message(target: &str) -> &'static str {
     }
 }
 
+/// Lexically resolves a note href (and optional `#anchor`) against `base_file`
+/// without touching the disk. Returns `None` for web URLs, unsupported schemes,
+/// non-note files, or same-note anchors when `base_file` is empty.
+pub(crate) fn resolve_note_target_lexical(base_file: &Path, href: &str) -> Option<(PathBuf, Option<String>)> {
+    let trimmed = href
+        .trim()
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(href.trim());
+    if trimmed.is_empty() || is_web_url(trimmed) {
+        return None;
+    }
+    let (target, anchor) = split_link(trimmed);
+    if target.is_empty() {
+        return (anchor.is_some() && !base_file.as_os_str().is_empty() && is_note_path(base_file))
+            .then(|| (base_file.to_path_buf(), anchor));
+    }
+    let local = strip_file_drive_prefix(&target);
+    if local.starts_with("//") || local.starts_with("\\\\") || has_uri_scheme(local) {
+        return None;
+    }
+    let base_dir = base_file.parent().unwrap_or_else(|| Path::new("."));
+    let path = normalize_path(base_dir, local);
+    is_note_path(&path).then_some((path, anchor))
+}
+
 pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
     let trimmed = href
         .trim()
@@ -1170,6 +1196,7 @@ impl Editor {
 
     pub(crate) fn blocks_hover_peek(&self) -> bool {
         self.dragging || self.has_l3_modal() || self.ctx_menu.is_some() || self.link_box.is_some()
+            || self.breadcrumb.has_open_menu()
             || self.index_view.as_ref().is_some_and(|ix| ix.drag.is_some() || ix.relocate.is_some())
     }
 
@@ -1191,6 +1218,26 @@ impl Editor {
     pub(crate) fn stop_peek_waits(&mut self, cx: &mut Context<Self>) {
         self.stop_backlinks_wait();
         self.stop_hover_link_wait(cx);
+    }
+
+    pub(crate) fn close_contents_peek(&self, surface: crate::linkpreview::ContentsSurface, cx: &mut Context<Self>) {
+        if let Some(pk) = self.note_peek().cloned() {
+            pk.update(cx, |p, cx| p.close_contents_surface(surface, cx));
+        }
+    }
+
+    pub(crate) fn library_root_for_path(&self, path: &Path, cx: &App) -> Option<PathBuf> {
+        self.library_index
+            .as_ref()
+            .and_then(|lib| {
+                lib.read(cx)
+                    .roots
+                    .iter()
+                    .filter(|r| path.starts_with(r))
+                    .max_by_key(|r| r.components().count())
+                    .cloned()
+            })
+            .or_else(|| self.library_root.clone())
     }
 
     pub(crate) fn dismiss_link_tooltip(&mut self, remember_dismissed: bool, cx: &mut Context<Self>) {
@@ -2089,6 +2136,37 @@ mod tests {
         assert!(open_local_file(&exe).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_note_target_lexical_handles_notes_anchors_uris_and_non_notes() {
+        let base = Path::new("/lib/sub/hub.md");
+        assert_eq!(
+            resolve_note_target_lexical(base, "alpha.md"),
+            Some((PathBuf::from("/lib/sub/alpha.md"), None))
+        );
+        assert_eq!(
+            resolve_note_target_lexical(base, "../top.md#sec"),
+            Some((PathBuf::from("/lib/top.md"), Some("sec".into())))
+        );
+        assert_eq!(
+            resolve_note_target_lexical(base, "#here"),
+            Some((base.to_path_buf(), Some("here".into())))
+        );
+        assert_eq!(resolve_note_target_lexical(Path::new(""), "#here"), None);
+        assert_eq!(resolve_note_target_lexical(base, "https://example.com/a.md"), None);
+        assert_eq!(resolve_note_target_lexical(base, "mailto:a@example.com"), None);
+        assert_eq!(resolve_note_target_lexical(base, "image.png"), None);
+        assert_eq!(resolve_note_target_lexical(base, ""), None);
+        assert_eq!(
+            resolve_note_target_lexical(base, "sub/note%201.md#h"),
+            Some((PathBuf::from("/lib/sub/sub/note 1.md"), Some("h".into())))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            resolve_note_target_lexical(base, "file:///E:/Other%20Drive/note%201.md#h"),
+            Some((PathBuf::from("E:/Other Drive/note 1.md"), Some("h".into())))
+        );
     }
 
     #[test]

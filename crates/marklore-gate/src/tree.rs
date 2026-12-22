@@ -1824,6 +1824,63 @@ impl Shell {
             || self.editor().is_some_and(|ed| ed.read(cx).blocks_hover_peek())
     }
 
+    /// Whether a contents row belonging to `surface` may open a preview at `pos`.
+    /// Rows of the active dialog/popup/menu are allowed through while everything behind stays blocked.
+    pub(crate) fn allows_contents_peek(
+        &self,
+        surface: crate::linkpreview::ContentsSurface,
+        pos: Point<Pixels>,
+        cx: &gpui::App,
+    ) -> bool {
+        use crate::linkpreview::ContentsSurface;
+        match surface {
+            ContentsSurface::Page => self.allows_page_peek(pos, cx),
+            ContentsSurface::LinkPicker => {
+                !self.has_shell_modal(cx)
+                    && self.tree_menu.is_none()
+                    && self.tab_ext.menu.is_none()
+                    && self.editor().is_some_and(|ed| {
+                        let e = ed.read(cx);
+                        e.link_picker.open
+                            && !e.dragging
+                            && !e.shell_modal_open
+                            && e.modal_dialog.is_none()
+                            && e.backlinks.repair_dialog.is_none()
+                            && e.ctx_menu.is_none()
+                            && !e.breadcrumb.has_open_menu()
+                            && (e.toolbar.is_link_form() || (e.link_box.is_some() && e.toolbar.form.is_none()))
+                    })
+            }
+            ContentsSurface::RepairDialog => {
+                !self.has_shell_modal(cx)
+                    && self.tree_menu.is_none()
+                    && self.tab_ext.menu.is_none()
+                    && self.editor().is_some_and(|ed| {
+                        let e = ed.read(cx);
+                        e.backlinks.repair_dialog.is_some()
+                            && !e.dragging
+                            && !e.shell_modal_open
+                            && e.modal_dialog.is_none()
+                            && e.toolbar.form.is_none()
+                            && e.ctx_menu.is_none()
+                    })
+            }
+            ContentsSurface::BreadcrumbMenu => {
+                !self.has_l3_modal(cx)
+                    && self.tree_menu.is_none()
+                    && self.tab_ext.menu.is_none()
+                    && self.editor().is_some_and(|ed| {
+                        let e = ed.read(cx);
+                        e.breadcrumb.has_open_menu()
+                            && !e.dragging
+                            && !e.has_l3_modal()
+                            && e.ctx_menu.is_none()
+                            && e.link_box.is_none()
+                    })
+            }
+        }
+    }
+
     /// The row at `pos` that can show its note in a card.
     fn sidebar_note_at(&self, pos: Point<Pixels>) -> Option<PeekSourceKind> {
         if self.is_search_results_shown() {
@@ -1927,10 +1984,11 @@ impl Shell {
         if self.sidebar_visible && (pointer.is_some() || !ctrl) && self.list_peek_wants(pos, ctrl, cx) {
             self.hover_list_peek(pos, ctrl, false, window, cx);
         }
-        // What lies above the page keeps Ctrl from it.
+        // What lies above the page keeps Ctrl from it; a hovered popup/dialog row checks its own surface.
+        let surface = self.note_peek().read(cx).hovered_contents_surface();
+        let ctrl_for_contents = ctrl && pointer.is_some_and(|pos| self.allows_contents_peek(surface, pos, cx));
+        self.note_peek().clone().update(cx, |p, cx| p.follow_contents(ctrl_for_contents, pos, window, cx));
         let pointer = pointer.filter(|&pos| !ctrl || self.allows_page_peek(pos, cx));
-        let ctrl_on_page = ctrl && pointer.is_some();
-        self.note_peek().clone().update(cx, |p, cx| p.follow_contents(ctrl_on_page, pos, window, cx));
         if let Some(ed) = self.editor().cloned() {
             ed.update(cx, |ed, cx| ed.on_link_modifiers_changed(ctrl, pointer, window, cx));
         }

@@ -188,6 +188,8 @@ pub(crate) struct InsertForm {
     /// Where the context menu was opened (`自定义尺寸…` there): the table goes
     /// after that block and no selection is replaced.
     table_spot: Option<marklore_core::edit::TextPath>,
+    bounds: crate::floating::BoundsCell,
+    fields_bounds: crate::floating::BoundsCell,
 }
 
 enum Insert {
@@ -299,6 +301,8 @@ impl Editor {
             header: crate::settings::current().table_insert_header,
             row_header: crate::settings::current().table_insert_row_header,
             table_spot: None,
+            bounds: Default::default(),
+            fields_bounds: Default::default(),
         });
         window.focus(&focus, cx);
         if kind == FormKind::Link {
@@ -336,6 +340,8 @@ impl Editor {
             header: false,
             row_header: false,
             table_spot: None,
+            bounds: Default::default(),
+            fields_bounds: Default::default(),
         });
         window.focus(&focus, cx);
         cx.notify();
@@ -814,11 +820,13 @@ impl Editor {
         };
         let fields = match form.kind {
             FormKind::Link => div()
+                .relative()
                 .flex_col()
                 .gap(px(space::S3))
                 .flex()
                 .child(input(t("显示文字"), &form.first))
-                .child(input(t("链接或文件路径"), form.second.as_ref()?)),
+                .child(input(t("链接或文件路径"), form.second.as_ref()?))
+                .child(crate::floating::record_bounds(form.fields_bounds.clone(), None)),
             FormKind::Table => div()
                 .flex()
                 .gap(px(space::S3))
@@ -828,8 +836,10 @@ impl Editor {
             FormKind::Anchor => return None,
         };
         let mut card = Dialog::new("toolbar-form")
+            .relative()
             .title(form.kind.title())
-            .child(fields);
+            .child(fields)
+            .child(crate::floating::record_bounds(form.bounds.clone(), None));
         if form.kind == FormKind::Table {
             let mut checks = div().flex().flex_col();
             for (which, id, checked, label) in [
@@ -850,7 +860,13 @@ impl Editor {
                     .bg(p.panel)
                     .rounded(px(radius::MD))
                     .p(px(space::S1))
-                    .child(self.render_link_picker_list(128.0, cx)),
+                    .child(self.render_link_picker_list(
+                        128.0,
+                        form.bounds.clone(),
+                        Some(form.fields_bounds.clone()),
+                        true,
+                        cx,
+                    )),
             );
         }
         if form.kind == FormKind::Code {
