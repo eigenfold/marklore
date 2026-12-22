@@ -2770,6 +2770,73 @@ mod suite {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The backups succeed and the replacements fail: on Windows the file is
+    /// open in another program, elsewhere its folder is away when they start.
+    #[test]
+    fn a_batch_that_wrote_nothing_keeps_the_earlier_undo_record() {
+        let dir = crate::paths::canonical_temp_dir().join(format!("marklore-wrote-nothing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (root, away) = (dir.join("kb"), dir.join("away"));
+        let (backups, lmp) = (dir.join("backups"), dir.join("last-move.txt"));
+        write_tree(&root, &[
+            ("Earlier.md", "# Earlier\n"), ("Dest/", ""), ("New.md", "# Old\n"),
+            ("Names/SUMMARY.md", "- [Wrong](Right.md)\n"), ("Names/Right.md", "# Right\n"),
+        ]);
+        #[cfg(windows)]
+        let open_elsewhere = |file: &Path| {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(file).unwrap()
+        };
+        #[cfg(not(windows))]
+        let open_elsewhere = |file: &Path| File::open(file).unwrap();
+        let take_away = |_: usize, _: &Path| {
+            if cfg!(not(windows)) {
+                fs::rename(&root, &away).unwrap();
+            }
+        };
+        let bring_back = || {
+            if cfg!(not(windows)) {
+                fs::rename(&away, &root).unwrap();
+            }
+        };
+
+        let drafts = HashMap::new();
+        let scope = LinkScope { roots: std::slice::from_ref(&root), excluded: &[] };
+        let plan = plan_library_move(&root, &root.join("Earlier.md"), &root.join("Dest"), &drafts, scope).unwrap();
+        execute_library_move_with_undo(scope, &plan, false, true, &drafts, &backups, Some(&lmp)).unwrap();
+        let earlier = UndoBatch::load(&lmp).unwrap();
+
+        let plan = test_plan_rename(&root, &root, "New.md", "New", &drafts).unwrap();
+        let held = open_elsewhere(&root.join("New.md"));
+        let CommitRenameOutcome::Committed(out) = execute_library_rename_with_hooks(
+            Some(&root), scope, &plan, true, &drafts, true, &backups, Some(&lmp),
+            hooks(|| {}, || {}, take_away),
+        ).unwrap() else { panic!("unchanged plan") };
+        drop(held);
+        bring_back();
+        assert_eq!(out.failed, ["New.md"]);
+        assert!(out.undo.is_none());
+        assert_eq!(UndoBatch::load(&lmp).as_ref(), Some(&earlier));
+
+        let held = open_elsewhere(&root.join("Names/SUMMARY.md"));
+        let (out, _) = execute_unify_with_undo_hook(
+            &root, &root.join("Names"), false, None, None, &drafts, &backups, Some(&lmp),
+            take_away, || {},
+        ).unwrap();
+        drop(held);
+        bring_back();
+        assert_eq!(out.failed, ["SUMMARY.md"]);
+        assert!(out.undo.is_none());
+        let mut kept = UndoBatch::load(&lmp).unwrap();
+        assert_eq!(kept, earlier);
+
+        undo_last_move_recoverable(&mut kept, &drafts, &backups).unwrap();
+        assert!(root.join("Earlier.md").exists());
+        assert!(!root.join("Dest/Earlier.md").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn rename_rolls_back_move_and_prior_writes_on_late_drift() {
         let dir = crate::paths::canonical_temp_dir().join(format!("marklore-tw2-late-drift-{}", std::process::id()));

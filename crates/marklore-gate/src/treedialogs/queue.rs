@@ -1169,7 +1169,7 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
             let total = count + applied.patched_links;
             if update_links && total > 0 {
                 Some(tf!("已改名，{total} 篇笔记中的链接已更新", total => total))
-            } else if !update_links && affected_len > 0 {
+            } else if !update_links && affected_len > 0 && recorded_move {
                 Some(tf!("已重命名。{affected_len} 篇笔记中的链接仍指向旧名称", affected_len => affected_len))
             } else if moved || count > 0 || patched > 0 {
                 Some(tf!("已改名为“{to_display}”", to_display => to_display))
@@ -2299,6 +2299,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 let _ = this.update_in(cx, |shell, window, cx| {
                     match res {
                         Ok((outcome, reloads, changed, ai_err)) => {
+                            let has_undo = outcome.undo.is_some();
                             let failed = outcome.failed.clone();
                             let count = outcome.rewritten_count;
                             let applied =
@@ -2315,7 +2316,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 ),
                                 ai_err.as_deref(),
                             );
-                            shell.show_toast(msg, true, cx);
+                            shell.show_toast(msg, has_undo, cx);
                         }
                         Err(e) => shell.show_toast(e, false, cx),
                     }

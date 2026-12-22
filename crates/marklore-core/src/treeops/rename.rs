@@ -1502,8 +1502,8 @@ pub(super) fn execute_library_rename_with_hooks(
             anchors: plan.anchors.clone(),
         }
     });
-    if let (Some(lmp), Some(u)) = (last_move_path, &undo) {
-        let _ = u.save_locked(lmp);
+    if let Some(lmp) = last_move_path {
+        keep_last_move(lmp, pre_undo.is_some(), undo.as_ref(), prev_last_move)?;
     }
 
     Ok(CommitRenameOutcome::Committed(OpOutcome {

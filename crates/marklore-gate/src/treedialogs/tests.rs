@@ -1107,6 +1107,7 @@ mod suite {
     fn failed_rename_and_saved_heading_report_files_without_offering_undo_of_an_earlier_move() {
         let _guard = tree_write_test_guard();
         let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-rename-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let dest = dir.join("dest");
         std::fs::create_dir_all(&dest).unwrap();
         let backups = dir.join(".backups");
@@ -1146,13 +1147,17 @@ mod suite {
         let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
         shell.update(&mut cx, |s, window, cx| {
             let previous = with_tree_queue(s, |q| q.record_move(moved.undo.unwrap()));
-            let _ = apply_rename_committed(s, &plan, outcome, OutcomeReloads::new(), None,
-                RenameSuccessKind::TreeOrIndex { affected_len: plan.affected.len(), update_links: true },
-                None, None, window, cx);
-            let toast = s.toast.as_ref().unwrap();
-            assert!(toast.message.contains("New.md"));
-            assert!(!toast.can_undo);
-            assert_eq!(s.last_move_token(), Some(previous));
+            let not_renamed = Shell::with_failed(tf!("未改名为“{to_display}”", to_display => "New"), &outcome.failed);
+            for (affected_len, update_links) in [(plan.affected.len(), true), (1, false)] {
+                let _ = apply_rename_committed(s, &plan, outcome.clone(), OutcomeReloads::new(), None,
+                    RenameSuccessKind::TreeOrIndex { affected_len, update_links },
+                    None, None, window, cx);
+                let toast = s.toast.as_ref().unwrap();
+                assert_eq!(toast.message, not_renamed);
+                assert!(toast.message.contains("New.md"));
+                assert!(!toast.can_undo);
+                assert_eq!(s.last_move_token(), Some(previous));
+            }
 
             let ed = reload_test_editor(note.clone(), "# New\n", cx);
             s.insert_tab(note, ed.clone(), false, cx);

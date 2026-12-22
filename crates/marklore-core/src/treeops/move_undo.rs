@@ -375,6 +375,24 @@ pub(super) fn restore_previous_last_move(lmp: &Path, prev: Option<Vec<u8>>) -> s
     }
 }
 
+/// Keeps the undo record a batch ends with. A batch that changed nothing has
+/// none: the record from before it takes the place of the one saved ahead
+/// (`saved_ahead`), which lists writes never made.
+pub(super) fn keep_last_move(
+    lmp: &Path,
+    saved_ahead: bool,
+    undo: Option<&UndoBatch>,
+    prev: Option<Vec<u8>>,
+) -> Result<(), String> {
+    if let Some(undo) = undo {
+        let _ = undo.save_locked(lmp);
+    } else if saved_ahead {
+        restore_previous_last_move(lmp, prev)
+            .map_err(|e| tf!("未改动任何文件，但之前的撤销记录无法恢复：{e}", e => e))?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct MovePlan {
     pub source: PathBuf,
