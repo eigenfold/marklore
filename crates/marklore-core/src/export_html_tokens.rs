@@ -368,6 +368,8 @@ pub(crate) fn split_tags_and_text(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut pos = 0;
     let mut text_start = 0;
+    // Looked for once: no later comment has an end either.
+    let mut comment_close_missing = false;
     while pos < bytes.len() {
         let Some(rel) = s[pos..].find('<') else {
             break;
@@ -375,7 +377,9 @@ pub(crate) fn split_tags_and_text(s: &str) -> Vec<&str> {
         let lt = pos + rel;
         let rest = &s[lt..];
         let tag_end = if rest.starts_with("<!--") {
-            rest[4..].find("-->").map(|e| lt + 4 + e + 2)
+            let end = if comment_close_missing { None } else { rest[4..].find("-->") };
+            comment_close_missing = end.is_none();
+            end.map(|e| lt + 4 + e + 2)
         } else {
             next_tag_end(s, lt)
         };

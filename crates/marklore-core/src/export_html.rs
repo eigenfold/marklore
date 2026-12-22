@@ -1436,12 +1436,41 @@ impl HtmlBlockState {
         !self.open.is_empty()
     }
 
+    /// Follows a tag in inline text, which has a state of its own: whether it
+    /// is written. A closing tag that nothing in the text opened would end a
+    /// container of the page around it, so it is left out and noted in `ctx`.
+    pub(super) fn keeps_inline(
+        &mut self, raw: &str, at: TagAt, out: &mut String, ctx: &mut ExportContext<'_>,
+    ) -> bool {
+        let Some((closing, name, _, self_close)) = tag_name_and_rest(raw.trim()) else {
+            return true;
+        };
+        let page_uses = matches!(
+            name.as_str(),
+            "summary" | "blockquote" | "ul" | "ol" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        );
+        if !page_uses && !is_fold_or_wrapper(&name) {
+            return true;
+        }
+        if closing {
+            let kept = self.close(&name, out);
+            if !kept {
+                ctx.left_out_closers.push(name);
+            }
+            return kept;
+        }
+        if !self_close {
+            self.open(name, at);
+        }
+        true
+    }
+
     fn open(&mut self, name: String, at: TagAt) {
         *self.counts.entry(name.clone()).or_default() += 1;
         self.open.push((name, at));
     }
 
-    fn close(&mut self, name: &str, out: &mut String) -> bool {
+    pub(super) fn close(&mut self, name: &str, out: &mut String) -> bool {
         if self.counts.get(name).copied().unwrap_or_default() == 0 {
             return false;
         }

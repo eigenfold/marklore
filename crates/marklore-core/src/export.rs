@@ -754,6 +754,9 @@ pub(crate) struct ExportContext<'a> {
     pub(crate) continue_on_image_error: bool,
     pub(crate) note_label: Option<String>,
     pub(crate) raw_link_kept: Vec<bool>,
+    /// Closing tags left out of the inline text being rendered, as nothing in
+    /// it opened them (`HtmlBlockState::keeps_inline`).
+    pub(crate) left_out_closers: Vec<String>,
     /// Byte spans, in the body as `render_markdown_body` reads it (CRLF as
     /// LF), of the note's section headings when some are folded
     /// (`body_section_spans`).
@@ -1959,7 +1962,19 @@ fn render_next_block(
         return Ok((render_html_block(&raw, block, buf.markdown_labels.contains(&block), html_state, ctx)?, end));
     }
     let end = skip_event(events, start);
-    Ok((render_single_block(buf, &events[start..end], html_state, ctx)?, end))
+    let outer = std::mem::take(&mut ctx.left_out_closers);
+    let html = render_single_block(buf, &events[start..end], html_state, ctx);
+    let closers = std::mem::replace(&mut ctx.left_out_closers, outer);
+    let mut html = html?;
+    // The text of a paragraph may end an element that a block before it opened.
+    if matches!(events[start].0, Event::Start(Tag::Paragraph)) {
+        for name in closers {
+            if html_state.close(&name, &mut html) {
+                html.push_str(&format!("</{name}>\n"));
+            }
+        }
+    }
+    Ok((html, end))
 }
 
 fn render_single_block(
@@ -2479,6 +2494,7 @@ fn render_inlines(
     let mut link_emitted: Vec<bool> = Vec::new();
     let mut link_depth = 0usize;
     let mut raw_a_depth = 0usize;
+    let mut html_state = HtmlBlockState::default();
 
     while i < events.len() {
         match &events[i].0 {
@@ -2625,7 +2641,7 @@ fn render_inlines(
                     out.push_str(&escape_html(&raw));
                 } else if let Some((spec, height)) = parse_export_img_tag(&raw) {
                     out.push_str(&ctx.resolve_and_render_img_with_height(&spec, height.as_deref())?);
-                } else {
+                } else if html_state.keeps_inline(&raw, (0, i), &mut out, ctx) {
                     let (opens, closes) = is_raw_anchor_open_or_close(&raw);
                     if opens {
                         raw_a_depth += 1;
@@ -2656,6 +2672,7 @@ fn render_inlines(
         }
         i += 1;
     }
+    html_state.close_all(&mut out);
     Ok(out)
 }
 
@@ -2866,6 +2883,7 @@ pub fn export_html_document_with_assets(
         continue_on_image_error: false,
         note_label: None,
         raw_link_kept: Vec::new(),
+        left_out_closers: Vec::new(),
         section_spans: body_section_spans(opts, source, rest_src),
     };
 
@@ -3726,6 +3744,29 @@ mod tests {
             (1, 1),
             &["<details data-export-fold=\"\">", "One", "</details>", "<details open=\"\">", "Two", "<p>After</p>"],
         );
+    }
+
+    #[test]
+    fn a_tag_in_a_paragraph_ends_no_container_of_the_page() {
+        for (md, kept) in [
+            // Nothing opened these: the section goes on around the next block.
+            ("## Part\n\nOne </div> two </details> three\n\nNext\n", "<p>One  two  three</p>\n<p>Next</p>\n</div></details>"),
+            ("> One </blockquote> two\n\nNext\n", "<blockquote>\n<p>One  two</p>\n</blockquote>\n<p>Next</p>"),
+            ("- One </li></ul> two\n- Next\n", "<li>One  two</li>\n<li>Next</li>\n</ul>"),
+            // An element of the paragraph's own ends with it at the latest.
+            ("One <div>two</div> three\n\nNext\n", "<p>One <div>two</div> three</p>\n<p>Next</p>"),
+            ("One <div>two\n\nNext\n", "<p>One <div>two</div>\n</p>\n<p>Next</p>"),
+            // One a block before it opened ends after it, whatever stands between.
+            ("<div align=\"center\">\n\nOne </div>\n\n## Next\n", "<div align=\"center\">\n<p>One </p>\n</div>\n<details class=\"note-section\""),
+            ("<div>\n\nOne </div> ^[Two </div> three]\n\nNext\n", "</p>\n</div>\n<p>Next</p>"),
+        ] {
+            let art = article_of(md);
+            assert!(art.contains(kept), "{md}\n{art}");
+            for name in ["div", "details", "blockquote", "ul", "li"] {
+                let opened = art.matches(&format!("<{name}>")).count() + art.matches(&format!("<{name} ")).count();
+                assert_eq!(opened, art.matches(&format!("</{name}>")).count(), "{name}\n{md}\n{art}");
+            }
+        }
     }
 
     #[test]
