@@ -383,7 +383,7 @@ fn saved_without_image(
     let old = ranges.get(at.block)?.clone();
     // Copying and opening a long note is slow: only what the block's own text allows gets there.
     let (mut edited, mut opened): (Option<Document>, Option<Document>) = (None, None);
-    let mut saves = |now: &Entry| {
+    let mut saves = |now: &mut Entry| {
         // Where an equal block of the file lends its text, the block's own says nothing.
         let borrowed = doc.slots().iter().any(|slot| slot.node == now.block);
         if !borrowed && !cuts(&before[old.clone()], &entry_text(doc, now)) {
@@ -400,13 +400,26 @@ fn saved_without_image(
         {
             return false;
         }
-        let after = open(&after);
+        let reopened = open(&after);
         // A note without edits is already what its text opens as, unless it was renamed to or
         // from a folder's index.
-        is_as_opened(doc) && lacks_only(doc, &after, at, image)
-            || lacks_only(opened.get_or_insert_with(|| open(&before)), &after, at, image)
+        let changed = is_as_opened(doc).then(|| lacks_only(doc, &reopened, at, image)).flatten()
+            .or_else(|| lacks_only(opened.get_or_insert_with(|| open(&before)), &reopened, at, image));
+        let Some(block) = changed else { return false };
+        // The next Enter uses the live list's spacing. Changing it can also
+        // change which source slot the writer reuses, so check the bytes again.
+        if let Some((Step::List(..), holder)) = at.steps.split_last()
+            && let Some(Block::List { tight, .. }) = block_at_mut(&mut now.block, holder)
+            && let Some(Block::List { tight: saved, .. }) = block_at(&reopened.blocks[block].block, holder)
+            && *tight != *saved
+        {
+            *tight = *saved;
+            edited.blocks[at.block] = now.clone();
+            return edited.saves_as(&after);
+        }
+        true
     };
-    if saves(&now) {
+    if saves(&mut now) {
         return Some(now);
     }
     let (_, list) = at.steps.split_last()?;
@@ -414,7 +427,7 @@ fn saved_without_image(
         Block::List { tight, .. } if !*tight => *tight = true,
         _ => return None,
     }
-    saves(&now).then_some(now)
+    saves(&mut now).then_some(now)
 }
 
 /// `now`, the top-level block without image `at` of a list item or quote, whose line keeps other
@@ -523,19 +536,19 @@ fn cuts_only(before: &str, after: &str, is_image: impl Fn(&str) -> bool, beside:
     })
 }
 
-/// Whether the opened note `now` is `was` without `image`, the only one of the list item or
+/// The changed block if the opened note `now` is `was` without `image`, the only one of the list item or
 /// quote at `at`: the same link definitions and blocks, but for how tight the list around the
 /// image is. An item or quote left empty has an empty paragraph.
 /// `was` is the note as saved before, not the one being edited, whose other blocks need not read
 /// back as they are (a space typed at a line's end). A top-level block may stand at another
 /// index there.
-fn lacks_only(was: &Document, now: &Document, at: &ImageLine, image: &Block) -> bool {
-    let Some(block) = only_changed_block(was, now) else { return false };
+fn lacks_only(was: &Document, now: &Document, at: &ImageLine, image: &Block) -> Option<usize> {
+    let block = only_changed_block(was, now)?;
     if was.node(&ImageLine { block, ..at.clone() }) != Some(image) {
-        return false;
+        return None;
     }
     let (mut want, now) = (was.blocks[block].block.clone(), &now.blocks[block].block);
-    let Some((&last, holder)) = at.steps.split_last() else { return false };
+    let (&last, holder) = at.steps.split_last()?;
     match (last, block_at_mut(&mut want, holder), block_at(now, holder)) {
         (Step::List(item, child), Some(Block::List { items, tight, .. }), Some(Block::List { tight: tight_now, .. })) => {
             let blocks = &mut items[item].blocks;
@@ -551,9 +564,9 @@ fn lacks_only(was: &Document, now: &Document, at: &ImageLine, image: &Block) -> 
                 children.push(Block::empty_paragraph());
             }
         }
-        _ => return false,
+        _ => return None,
     }
-    want == *now
+    (want == *now).then_some(block)
 }
 
 fn remove(doc: &Document, at: &ImagePlace, mut line: Line) -> Option<Vec<Entry>> {
@@ -962,15 +975,41 @@ mod tests {
             let tail = "- [ref]: /url\n  _b_\n- last\n\n</details>\n\n[go][ref]\n";
             let src = format!("{head}- ![A](a.png)\n\n  xy\n{tail}").replace('\n', eol);
             let mut doc = Document::open(&src);
+            assert_eq!(doc.save(), src);
             let line = ImageLine { block: 0, steps: vec![Step::Details(1), Step::List(0, 0)], cell: None };
             let at = ImagePlace { line: line.clone(), index: 0 };
             remove_image(&doc, at, Document::open).expect("removal").apply(&mut doc);
             assert_eq!(doc.save(), format!("{head}- xy\n{tail}").replace('\n', eol));
+            assert_eq!(doc.blocks[0].block, Document::open(&doc.save()).blocks[0].block);
             doc.enter(&crate::edit::Caret { path: line, at: 1 });
             let saved = doc.save();
-            assert_eq!(saved, format!("{head}- x\n\n- y\n{tail}").replace('\n', eol));
+            assert_eq!(saved, format!("{head}- x\n- y\n{tail}").replace('\n', eol));
             let back = Document::open(&saved);
             assert_eq!(back.flat(&ImageLine::top(1)).unwrap().link_ranges()[0].1.dest, "/url");
+
+            // The splice now crosses the item holding the definition.
+            let path = ImageLine { block: 0, steps: vec![Step::Details(1), Step::List(3, 0)], cell: None };
+            doc.enter(&crate::edit::Caret { path, at: 2 });
+            let crossed = doc.save();
+            assert_eq!(crossed, saved.replace("last", &format!("la{eol}- st")));
+            let back = Document::open(&crossed);
+            assert_eq!(back.flat(&ImageLine::top(1)).unwrap().link_ranges()[0].1.dest, "/url");
+        }
+    }
+
+    #[test]
+    fn splitting_a_sibling_after_removing_a_task_image_keeps_the_list_tight() {
+        for eol in ["\n", "\r\n"] {
+            let src = "- [x] ![A](a.png)\n\n  - Sub\n- ab\n".replace('\n', eol);
+            let mut doc = Document::open(&src);
+            assert_eq!(doc.save(), src);
+            let line = ImageLine { block: 0, steps: vec![Step::List(0, 0)], cell: None };
+            remove_image(&doc, ImagePlace { line, index: 0 }, Document::open).unwrap().apply(&mut doc);
+            assert_eq!(doc.save(), "- [x] \n  - Sub\n- ab\n".replace('\n', eol));
+            assert_eq!(doc.blocks[0].block, Document::open(&doc.save()).blocks[0].block);
+            let path = ImageLine { block: 0, steps: vec![Step::List(1, 0)], cell: None };
+            doc.enter(&crate::edit::Caret { path, at: 1 });
+            assert_eq!(doc.save(), "- [x] \n  - Sub\n- a\n- b\n".replace('\n', eol));
         }
     }
 
@@ -1105,6 +1144,10 @@ mod tests {
             let line = ImageLine { block: 0, steps: vec![Step::List(2, 1)], cell: None };
             remove_image(&doc, ImagePlace { line, index: 0 }, Document::open).expect("removal").apply(&mut doc);
             assert_eq!(doc.save(), format!("{list}{rest}").replace('\n', eol));
+            let back = Document::open(&doc.save());
+            assert_eq!(doc.blocks[0].block, doc.blocks[2].block);
+            assert_eq!(doc.blocks[0].block, back.blocks[0].block);
+            assert_eq!(back.flat(&ImageLine::top(3)).unwrap().link_ranges()[0].1.dest, "/url");
         }
     }
 

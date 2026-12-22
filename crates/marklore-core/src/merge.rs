@@ -734,19 +734,20 @@ fn has_inserted_table(origin: &Block, node: &Block) -> bool {
 /// One splice can span several edits. Put matching items between them back
 /// verbatim, including definitions with no node. Keep automatic renumbering.
 fn keep_list_items(source: &str, written: &str, origin: &Block, node: &Block) -> Option<String> {
-    fn items<'a>(block: &'a Block, out: &mut Vec<(char, &'a crate::model::ListItem)>) {
+    fn items<'a>(block: &'a Block, quotes: usize, out: &mut Vec<(char, usize, &'a crate::model::ListItem)>) {
         match block {
             Block::List { marker, items: list, .. } => {
                 for item in list {
-                    out.push((*marker, item));
+                    out.push((*marker, quotes, item));
                     for child in &item.blocks {
-                        items(child, out);
+                        items(child, quotes, out);
                     }
                 }
             }
             Block::Quote(children) | Block::Details { children, .. } => {
+                let depth = quotes + usize::from(matches!(block, Block::Quote(_)));
                 for child in children {
-                    items(child, out);
+                    items(child, depth, out);
                 }
             }
             _ => {}
@@ -759,14 +760,40 @@ fn keep_list_items(source: &str, written: &str, origin: &Block, node: &Block) ->
     }
 
     /// An item without the blank lines under it, which belong to the gap. In a quote they hold `>`.
-    fn body(text: &str) -> &str {
+    fn body(text: &str, quotes: usize) -> &str {
         let mut text = text.trim_end_matches(['\r', '\n']);
         while let Some(at) = text.rfind('\n')
-            && text[at..].chars().all(|c| matches!(c, '\n' | ' ' | '\t' | '>'))
+            && text[at + 1..].bytes().all(|b| matches!(b, b' ' | b'\t' | b'>'))
+            && text[at + 1..].matches('>').count() <= quotes
         {
             text = text[..at].trim_end_matches(['\r', '\n']);
         }
         text
+    }
+
+    // Padding for a right-aligned number can stand before the item span.
+    fn number(text: &str, start: usize, item: &str) -> Option<(u64, usize, usize)> {
+        let digits = item.trim_start_matches(' ');
+        let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+        let end = item.len() - digits.len() + len;
+        let column = text[..start + end].rsplit('\n').next()?.len();
+        Some((digits[..len].parse().ok()?, end, column))
+    }
+
+    fn continuation(out: &mut String, line: &str, quotes: usize, from: usize, to: usize) -> Option<()> {
+        out.push('\n');
+        if from == to || line.trim().is_empty() {
+            out.push_str(line);
+            return Some(());
+        }
+        let mut rest = line;
+        for _ in 0..quotes {
+            rest = rest.trim_start_matches(' ').strip_prefix('>')?;
+        }
+        out.push_str(&line[..line.len() - rest.len()]);
+        out.push_str(&" ".repeat(to.saturating_sub(from)));
+        crate::read::push_stripped_cols(out, rest, from.saturating_sub(to), false);
+        Some(())
     }
 
     // A change confined to one source line cannot cross another item.
@@ -776,8 +803,8 @@ fn keep_list_items(source: &str, written: &str, origin: &Block, node: &Block) ->
         return None;
     }
     let (mut old, mut new) = (Vec::new(), Vec::new());
-    items(origin, &mut old);
-    items(node, &mut new);
+    items(origin, 0, &mut old);
+    items(node, 0, &mut new);
     if old.is_empty() || new.is_empty() {
         return None;
     }
@@ -794,19 +821,27 @@ fn keep_list_items(source: &str, written: &str, origin: &Block, node: &Block) ->
             if range.start < cursor {
                 continue; // Already kept with its enclosing item.
             }
-            let was = body(source.get(before[i].clone())?);
-            let now = body(written.get(range.clone())?);
-            if was != now {
-                result.push_str(&written[cursor..range.start]);
-                if i != j && matches!(old[i].0, '.' | ')') {
-                    let digits = |c: char| c.is_ascii_digit();
-                    result.push_str(&now[..now.len() - now.trim_start_matches(digits).len()]);
-                    result.push_str(was.trim_start_matches(digits));
-                } else {
-                    result.push_str(was);
-                }
-                cursor = range.start + now.len();
+            let was = body(source.get(before[i].clone())?, old[i].1);
+            let now = body(written.get(range.clone())?, new[j].1);
+            if was == now {
+                continue;
             }
+            result.push_str(&written[cursor..range.start]);
+            if matches!(old[i].0, '.' | ')')
+                && let Some((prev, a, left)) = number(source, before[i].start, was)
+                && let Some((next, b, right)) = number(written, range.start, now)
+                && (prev != next || left != right)
+            {
+                result.push_str(&now[..b]);
+                let mut lines = was[a..].split('\n');
+                result.push_str(lines.next()?);
+                for line in lines {
+                    continuation(&mut result, line, old[i].1, left, right)?;
+                }
+            } else {
+                result.push_str(was);
+            }
+            cursor = range.start + now.len();
         }
     }
     if cursor == 0 {
@@ -848,13 +883,11 @@ pub(crate) fn spaced_as(origin: &[Block], node: &[Block]) -> Option<Vec<Block>> 
                 (
                     Block::List { start: s0, marker: m0, tight: was, items: old },
                     Block::List { start: s1, marker: m1, tight, items },
-                ) if s0.is_some() == s1.is_some() && *m0 == *m1 => {
+                ) if s0.is_some() == s1.is_some() && *m0 == *m1 && old.len() == items.len() => {
                     let mut differs = *tight && !*was;
                     *tight &= *was;
-                    if old.len() == items.len() {
-                        for (old, item) in old.iter().zip(items) {
-                            differs |= copy(&old.blocks, &mut item.blocks);
-                        }
+                    for (old, item) in old.iter().zip(items) {
+                        differs |= copy(&old.blocks, &mut item.blocks);
                     }
                     differs
                 }
@@ -888,7 +921,7 @@ pub fn merge(source: &str, origin: &Block, node: &Block) -> String {
         if !inserting_table && let Some(kept) = keep_list_items(source, &written, origin, node) {
             written = kept;
         }
-        crate::refdefs::keep_missing(source, &mut written);
+        crate::refdefs::keep_missing(source, origin, &mut written);
     }
     written
 }
@@ -944,6 +977,66 @@ mod tests {
     }
 
     #[test]
+    fn quote_and_code_lines_at_the_end_of_an_item_stay_with_it() {
+        for eol in ["\n", "\r\n"] {
+            for (prefix, middle, gap) in [
+                ("", "- keep _b_\n  >", "\n"),
+                ("", "- >\n  >", "\n"),
+                ("", "- > _a_\n  > >", "\n"),
+                ("", "- keep _b_\n  >\n  [r]: /url", "\n"),
+                ("", "- [r]: /url\n  >", "\n"),
+                ("", "- keep _b_\n\n  > q\n  >", "\n\n"),
+                ("", "- keep _b_\n\n  >     a\n  >     >", "\n\n"),
+                ("", "-   keep _b_\n\n        x\n        >", "\n\n"),
+                ("> ", "- keep _b_\n>   >", "\n"),
+                ("> > ", "- keep _b_\n> >   >", "\n> >\n"),
+            ] {
+                let src = format!("{prefix}- first{gap}{prefix}{middle}{gap}{prefix}- last\n").replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                assert_eq!(doc.save(), src);
+                for item in [0, 2] {
+                    let mut steps = vec![Step::Quote(0); prefix.matches('>').count()];
+                    steps.push(Step::List(item, 0));
+                    let path = crate::edit::TextPath { block: 0, steps, cell: None };
+                    doc.insert_text(&crate::edit::Caret { path, at: 0 }, "x");
+                }
+                assert_eq!(doc.save(), src.replace("first", "xfirst").replace("last", "xlast"), "{src:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn removing_a_sublist_and_splitting_its_parent_renumbers_the_following_items() {
+        for eol in ["\n", "\r\n"] {
+            let src = "1. xy\n   - sub\n2. [r]: /url\n   _b_\n3. last\n".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            assert_eq!(doc.save(), src);
+            let path = |child| crate::edit::TextPath { block: 0, steps: vec![Step::List(0, child)], cell: None };
+            doc.delete_node(&path(1)).unwrap();
+            doc.enter(&crate::edit::Caret { path: path(0), at: 1 });
+            assert_eq!(doc.save(), "1. x\n2. y\n3. [r]: /url\n   _b_\n4. last\n".replace('\n', eol));
+        }
+    }
+
+    #[test]
+    fn wider_numbers_indent_the_rest_of_the_item_including_its_definition() {
+        for eol in ["\n", "\r\n"] {
+            let src = "1. xy\n2. [r]: /url\n   _b_\n3. c\n4. d\n5. e\n6. f\n7. g\n8. h\n9. [s]: /end\n   _i_\n";
+            let want = " 1. x\n 2. y\n 3. [r]: /url\n    _b_\n 4. c\n 5. d\n 6. e\n 7. f\n 8. g\n 9. h\n10. [s]: /end\n    _i_\n";
+            let src = src.replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            assert_eq!(doc.save(), src);
+            let path = crate::edit::TextPath { block: 0, steps: vec![Step::List(0, 0)], cell: None };
+            doc.enter(&crate::edit::Caret { path, at: 1 });
+            let saved = doc.save();
+            assert_eq!(saved, want.replace('\n', eol));
+            let back = crate::Document::open(&saved);
+            assert_eq!(back.ref_defs(), doc.ref_defs());
+            assert_eq!(back.blocks[0].block, doc.blocks[0].block);
+        }
+    }
+
+    #[test]
     fn renumbering_keeps_an_items_definition_and_emphasis() {
         for eol in ["\n", "\r\n"] {
             let src = "1. xy\n2. [r]: /url\n   _b_\n3. last\n\n[go][r]\n".replace('\n', eol);
@@ -969,6 +1062,63 @@ mod tests {
             let links = back.flat(&crate::edit::TextPath::top(2)).unwrap().link_ranges();
             assert_eq!(links[0].1.dest, "/url");
             assert_eq!(links[0].1.title, "title");
+        }
+    }
+
+    #[test]
+    fn recovered_definitions_read_alone_without_their_container_prefixes() {
+        for eol in ["\n", "\r\n"] {
+            for (src, label) in [
+                ("> - [r]:\n>   /url\n>   old", "r"),
+                ("> - [r]: /url\n>   \"Title\"\n>   old", "r"),
+                ("> - [my\n>   ref]: /url\n>   old", "my ref"),
+                ("- [r]: /url \"a\n  b\"\n  old", "r"),
+                ("- > - [r]:\n  >   <a b>\n  >   old", "r"),
+            ] {
+                let src = src.replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                assert_eq!(doc.save(), src);
+                assert!(doc.ref_defs().get(label).is_some(), "{src:?}");
+                doc.blocks[0].block = crate::read::parse_blocks("+ new").remove(0);
+                let saved = doc.save();
+                let definition = saved.strip_prefix(&format!("+ new{eol}{eol}")).unwrap();
+                assert!(crate::refdefs::is_link_ref_def_source(definition), "{saved:?}");
+                assert_eq!(&crate::refdefs::extract(definition), doc.ref_defs(), "{src:?}");
+                assert_eq!(crate::Document::open(&saved).ref_defs(), doc.ref_defs());
+            }
+            let src = "a\n\n- [r]: /url\n".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            assert_eq!(doc.save(), src);
+            doc.blocks[1].block = crate::read::parse_blocks("+ new").remove(0);
+            assert_eq!(doc.save(), "a\n\n+ new\n\n[r]: /url\n".replace('\n', eol));
+        }
+    }
+
+    #[test]
+    fn deleting_or_renaming_a_definition_block_inside_a_quote_removes_the_old_label() {
+        for eol in ["\n", "\r\n"] {
+            for (src, steps) in [
+                ("> Text\n>\n> [r]: /url", vec![Step::Quote(1)]),
+                ("- > Text\n  >\n  > [r]: /url", vec![Step::List(0, 0), Step::Quote(1)]),
+                ("<details open>\n<summary>S</summary>\n\n> Text\n>\n> [r]: /url\n\n</details>",
+                    vec![Step::Details(1), Step::Quote(1)]),
+                ("<div class=\"columns\">\n<div class=\"column\">\n\n> Text\n>\n> [r]: /url\n\n</div>\n<div class=\"column\">\n\nOther\n\n</div>\n</div>",
+                    vec![Step::Column(0, 0), Step::Quote(1)]),
+            ] {
+                let src = src.replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                assert_eq!(doc.save(), src);
+                let path = crate::edit::TextPath { block: 0, steps, cell: None };
+                let Some(Block::Raw { kind: RawKind::Other, source }) = doc.node_mut(&path) else {
+                    panic!("missing definition block in {src:?}");
+                };
+                *source = "[new]: /url".to_string();
+                assert_eq!(doc.save(), src.replace("[r]", "[new]"));
+                doc.delete_node(&path).unwrap();
+                let saved = doc.save();
+                assert!(saved.contains("Text") && !saved.contains("/url"), "{saved:?}");
+                assert!(crate::refdefs::extract(&saved).is_empty());
+            }
         }
     }
 

@@ -51,6 +51,44 @@ fn starts_with_md_entity(rest: &str) -> bool {
     text != candidate
 }
 
+pub(crate) fn write_link_target(out: &mut String, dest: &str, title: &str) {
+    if dest.is_empty() || dest.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '(' | ')')) {
+        out.push('<');
+        for (i, c) in dest.char_indices() {
+            match c {
+                '\n' | '\r' => out.push(' '),
+                '<' | '>' | '\\' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                '&' if starts_with_md_entity(&dest[i..]) => out.push_str("&amp;"),
+                _ => out.push(c),
+            }
+        }
+        out.push('>');
+    } else {
+        for (i, c) in dest.char_indices() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '&' if starts_with_md_entity(&dest[i..]) => out.push_str("&amp;"),
+                _ => out.push(c),
+            }
+        }
+    }
+    if !title.is_empty() {
+        out.push_str(" \"");
+        for (i, c) in title.char_indices() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '&' if starts_with_md_entity(&title[i..]) => out.push_str("&amp;"),
+                _ => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum WriteMark {
     Link { dest: String, title: String, ref_close: Option<String> },
@@ -96,41 +134,7 @@ impl WriteMark {
                     return close.clone();
                 }
                 let mut out = String::from("](");
-                if dest.is_empty() || dest.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '(' | ')')) {
-                    out.push('<');
-                    for (i, c) in dest.char_indices() {
-                        match c {
-                            '\n' | '\r' => out.push(' '),
-                            '<' | '>' | '\\' => {
-                                out.push('\\');
-                                out.push(c);
-                            }
-                            '&' if starts_with_md_entity(&dest[i..]) => out.push_str("&amp;"),
-                            _ => out.push(c),
-                        }
-                    }
-                    out.push('>');
-                } else {
-                    for (i, c) in dest.char_indices() {
-                        match c {
-                            '\\' => out.push_str("\\\\"),
-                            '&' if starts_with_md_entity(&dest[i..]) => out.push_str("&amp;"),
-                            _ => out.push(c),
-                        }
-                    }
-                }
-                if !title.is_empty() {
-                    out.push_str(" \"");
-                    for (i, c) in title.char_indices() {
-                        match c {
-                            '\\' => out.push_str("\\\\"),
-                            '"' => out.push_str("\\\""),
-                            '&' if starts_with_md_entity(&title[i..]) => out.push_str("&amp;"),
-                            _ => out.push(c),
-                        }
-                    }
-                    out.push('"');
-                }
+                write_link_target(&mut out, dest, title);
                 out.push(')');
                 out
             }

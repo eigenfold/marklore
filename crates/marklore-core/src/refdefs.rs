@@ -2,10 +2,12 @@
 //! resolution for reference links/images across blocks, and standalone
 //! definition detection so Read hides them and Edit keeps them editable.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use pulldown_cmark::Parser;
+
+use crate::model::{Block, RawKind};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefDefs {
@@ -83,20 +85,67 @@ pub fn extract(src: &str) -> RefDefs {
 
 /// A list can hold definitions that have no node in the edited tree. Check
 /// the writing on its own: a document-wide resolver can mask their loss.
-pub(crate) fn keep_missing(source: &str, written: &mut String) {
+pub(crate) fn keep_missing(source: &str, origin: &Block, written: &mut String) {
     if !source.contains("]:") {
         return;
     }
     let parser = Parser::new_ext(source, crate::read::options());
     let present = extract(written);
     let mut missing: Vec<_> = parser.reference_definitions().iter()
-        .filter_map(|(label, def)| present.get(label).is_none().then(|| def.span.clone()))
+        .filter(|(label, _)| present.get(label).is_none())
         .collect();
-    missing.sort_by_key(|span| span.start);
+    if missing.is_empty() {
+        return;
+    }
+    // A definition with its own block can be deleted or renamed in the editor.
+    let mut editable = HashSet::new();
+    crate::slug::walk_block::<()>(origin, 0, |_, block, _| {
+        if let Block::Raw { source, kind: RawKind::Other | RawKind::Quote } = block {
+            editable.extend(extract(source).map.into_keys());
+        }
+        None
+    });
+    missing.sort_by_key(|(_, def)| def.span.start);
     let gap = if source.contains("\r\n") { "\r\n\r\n" } else { "\n\n" };
-    for span in missing {
+    let end = written.len();
+    for (label, def) in missing {
+        let key = normalize_label(label);
+        if editable.contains(&key) {
+            continue;
+        }
+        // A span can include quote markers and item indentation on later lines.
+        let exact = |text: &str| {
+            let mut check = Parser::new_ext(text, crate::read::options());
+            if check.next().is_some() {
+                return false;
+            }
+            let mut defs = check.reference_definitions().iter();
+            let Some((name, back)) = defs.next() else { return false };
+            defs.next().is_none() && normalize_label(name) == key && back.dest == def.dest && back.title == def.title
+        };
+        let raw = source[def.span.clone()].trim_end_matches(['\r', '\n']);
+        let mut text = raw.to_owned();
+        if !exact(raw) {
+            text = format!("[{label}]: ");
+            crate::write::write_link_target(&mut text, &def.dest, def.title.as_deref().unwrap_or(""));
+            if def.title.as_deref() == Some("") {
+                text.push_str(" \"\"");
+            }
+            text = crate::match_crlf(source, &text);
+            if !exact(&text) {
+                continue;
+            }
+        }
         written.push_str(gap);
-        written.push_str(source[span].trim_end_matches(['\r', '\n']));
+        written.push_str(&text);
+    }
+    // An unclosed fence, for example, would swallow the appended definitions.
+    if written.len() > end {
+        let added = extract(&written[end..]);
+        let saved = extract(written);
+        if added.map.iter().any(|(k, v)| saved.map.get(k) != Some(v)) {
+            written.truncate(end);
+        }
     }
 }
 

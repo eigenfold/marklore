@@ -464,6 +464,12 @@ impl Document {
             k < self.slots.len() && self.slots[k].text.is_some() && self.slots[k].node == e.block
         });
         let hit = own.or_else(|| {
+            // A list can hold link definitions no block shows: one that now equals
+            // another still has to be written from its own text.
+            let source = e.origin.and_then(|k| self.slots.get(k)?.text.as_deref());
+            if source.is_some_and(|text| text.contains("]:")) {
+                return None;
+            }
             (*next..self.slots.len())
                 .find(|&k| self.slots[k].text.is_some() && self.slots[k].node == e.block)
         })?;
@@ -485,7 +491,16 @@ impl Document {
         let origin = e.origin.filter(|&k| self.slots[k].text.is_some());
         let text = match origin {
             Some(k) => with_ref_defs_arc(&self.ref_defs, || {
-                merge(self.slots[k].text.as_deref().unwrap(), &self.slots[k].node, &e.block)
+                let slot = &self.slots[k];
+                let source = slot.text.as_deref().unwrap();
+                let merged = merge(source, &slot.node, &e.block);
+                // A one-line slot has no line ending of its own for a recovered definition.
+                if !source.contains('\n') && source.contains("]:") && merged.contains('\n') {
+                    let gap = if slot.gap.is_empty() { self.default_blank_gap() } else { &slot.gap };
+                    crate::match_crlf(gap, &merged)
+                } else {
+                    merged
+                }
             }),
             None => write_block(&e.block),
         };
