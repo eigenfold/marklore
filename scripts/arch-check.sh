@@ -187,8 +187,9 @@ CORE_WRITE_NAMES='save_note[a-z_]*|save_new_or_existing_note[a-z_]*|create_file_
 CORE_WRITE_CHANNEL="$GATE/treedialogs/queue.rs"
 
 # Ownership: fields with one owner that other files write. Editor's `dirty` and
-# `doc_rev` change only in editor.rs (its writer methods); ModeState's pane and
-# Source sync state only in modes*.rs (`set_last_pane`, `mark_source_pending`,
+# `doc_rev` change only in `editor-state` (AGENTS.md#Mechanism Owners:
+# editor.rs, editor_savebase.rs); ModeState's pane and Source sync state only in
+# `mode-state` (modes.rs: `set_last_pane`, `mark_source_pending`,
 # `source_synced`). A write counts through a receiver that is an editor: named
 # like one (e, this, ed*, editor*, *_ed, *_editor, also at the end of a path such
 # as `self.editor.dirty`), typed as one (`x: &mut Editor`, `x: Entity<Editor>`),
@@ -833,10 +834,11 @@ else
       body "$f" > "$tb"
       n=$(grep -cE "$WRITE_RE" "$tb")
       if (( n > 0 )); then echo "disk:${f#$ROOT/} $n" >> "$cur"; fi
-      base="${f##*/}" skipcore=0 ed=1 md=1
+      skipcore=0 ed=1 md=1
       [[ "$f" == "$CORE_WRITE_CHANNEL" ]] && skipcore=1
-      [[ "$base" == editor.rs || "$base" == editor_*.rs ]] && ed=0
-      [[ "$base" == modes.rs || "$base" == modes_*.rs ]] && md=0
+      # Exact owner paths from AGENTS.md#Mechanism Owners (`editor-state`, `mode-state`).
+      [[ "$f" == "$GATE/editor.rs" || "$f" == "$GATE/editor_savebase.rs" ]] && ed=0
+      [[ "$f" == "$GATE/modes.rs" ]] && md=0
       if ! cw_fw="$(awk -v names="$CORE_WRITE_NAMES" -v galias="$pub_aliases" -v gfnret="$pub_fn_rets" -v skipcore="$skipcore" -v ed="$ed" -v md="$md" -v show="${ARCH_CHECK_SHOW:-0}" -v file="${f#$ROOT/}" -f "$awkf" "$tb" "$tb")"; then
         say_fail "analyze failed on ${f#$ROOT/}"
         continue
