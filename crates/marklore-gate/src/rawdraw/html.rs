@@ -426,7 +426,7 @@ pub(super) fn render_html_flow(
                 Align::Right => row.justify_end(),
                 Align::Center | Align::None => row.justify_center(),
             };
-            let preview = images.and_then(|ctx| ctx.hits.as_ref()?.row_preview(ctx.layout?.line));
+            let preview = images.and_then(|ctx| ctx.hits.as_ref()?.row_preview(&ctx.layout.as_ref()?.line));
             for (index, (src, alt, title, width)) in only_imgs.into_iter().enumerate() {
                 let width = if stacked { Some(marklore_core::images::ImageWidth::Percent(100.0)) } else { width };
                 let width = preview.and_then(|(left, pair)| pair.get(index.checked_sub(left)?).copied())

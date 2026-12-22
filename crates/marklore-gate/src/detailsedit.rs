@@ -324,7 +324,15 @@ impl Editor {
                         .child(el)
                         .into_any_element(),
                 );
-                est_h += gap + crate::sections::block_height_hint(child, n, self.style.line_height, eff_w);
+                let ed_id = this.entity_id();
+                est_h += gap + crate::sections::block_height_hint_for(
+                    child,
+                    p,
+                    n,
+                    self.style.line_height,
+                    eff_w,
+                    &|cp, src| crate::rawdraw::codetoolbar::code_drawn_height_cap(self, ed_id, cp, src, n),
+                );
             }
             out
         };
@@ -470,6 +478,9 @@ impl Editor {
         let next_folded = !was_folded;
         if !self.doc.set_folded(fold_path, next_folded) {
             return;
+        }
+        if next_folded {
+            self.clear_folded_image(cx);
         }
         if next_folded
             && fold_hides_focus(

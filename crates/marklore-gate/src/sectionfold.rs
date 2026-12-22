@@ -345,7 +345,7 @@ pub fn summary(count: usize) -> String {
 struct RailLayerState {
     hot: Cell<Option<usize>>,
     tweens: RefCell<HashMap<usize, motion::Tween<f32>>>,
-    tweens_rev: Cell<(u64, u64)>,
+    tweens_doc_rev: Cell<u64>,
     head0_offset: Cell<Option<(u64, u64, u32, bool, Pixels)>>,
     head0_inner_top: Cell<Option<(u64, u64, u32, bool, Pixels)>>,
     last_block_h: Cell<Option<(u64, u64, usize, u32, Pixels)>>,
@@ -779,7 +779,7 @@ impl Editor {
         let (clip_slots, open_h) = if target_expanded {
             (Vec::new(), None)
         } else if in_index {
-            let (slots, h) = self.collect_section_clip_slots_for(sec.head, sec.end);
+            let (slots, h) = self.collect_section_clip_slots_for(&sec.key, sec.head, sec.end);
             (slots, h.map(|v| v.min(viewport_h)))
         } else {
             (Vec::new(), self.section_open_height_hint(map, s, &before, viewport_h))
@@ -895,7 +895,7 @@ impl Editor {
                 let (clip_slots, open_h) = if target_expanded {
                     (Vec::new(), None)
                 } else if in_index {
-                    let (slots, h) = self.collect_section_clip_slots_for(sec.head, sec.end);
+                    let (slots, h) = self.collect_section_clip_slots_for(&sec.key, sec.head, sec.end);
                     (slots, h.map(|v| v.min(viewport_h)))
                 } else {
                     (Vec::new(), self.section_open_height_hint(&map, s, &before, viewport_h))
@@ -1735,9 +1735,10 @@ impl gpui::Render for SectionRailView {
                 let mut any_running = false;
                 let mut amounts: Vec<f32> = Vec::with_capacity(rails.len());
                 if animate {
-                    if rails_state.tweens_rev.get() != (doc_rev, fold_rev) {
+                    // Section indices survive a fold and its settlement. Keep
+                    // the current hover tint across both layout revisions.
+                    if rails_state.tweens_doc_rev.replace(doc_rev) != doc_rev {
                         rails_state.tweens.borrow_mut().clear();
-                        rails_state.tweens_rev.set((doc_rev, fold_rev));
                     }
                     let any_need_tick = {
                         let tweens = rails_state.tweens.borrow();
@@ -2208,14 +2209,15 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                     .child(block_el)
                     .children(nested_summary)
                     .into_any_element();
-                let block_h = place.space_above
-                    + crate::sections::block_height_hint(
-                        &entry.block,
-                        size,
-                        ed.style.line_height,
-                        f32::from(block_w),
-                    );
-                Some((el, block_h))
+                let body_h = crate::sections::block_height_hint_for(
+                    &entry.block,
+                    TextPath::top(j),
+                    size,
+                    ed.style.line_height,
+                    f32::from(block_w),
+                    &|p, src| crate::rawdraw::codetoolbar::code_drawn_height_cap(ed, ed_id, p, src, size),
+                );
+                Some((el, place.space_above + body_h))
             };
             if ed.is_index_view()
                 && let Some(clip_slots) = ed.index_view.as_ref().and_then(|ix| ix.fold_clips.get(&fold_key))
@@ -2868,6 +2870,159 @@ mod tests {
         let m = sample();
         assert_eq!(m.chain(2), vec![0]);
         assert_eq!(m.chain(4), vec![1, 0]);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn fold_motion_budgets_code_at_its_drawn_height() {
+        struct MotionClipHost {
+            ed: Entity<Editor>,
+            frame: Option<motion::FoldFrame>,
+        }
+
+        impl gpui::Render for MotionClipHost {
+            fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+                let Some(frame) = self.frame else {
+                    return div().into_any_element();
+                };
+                let key = self
+                    .ed
+                    .read(cx)
+                    .modes
+                    .folds
+                    .map
+                    .as_ref()
+                    .and_then(|(_, m)| m.list.first())
+                    .map(|s| s.key.clone())
+                    .unwrap_or_default();
+                SectionFoldMotionElement {
+                    ed: self.ed.clone(),
+                    sec_ix: 0,
+                    head: 0,
+                    key,
+                    frame,
+                }
+                .into_any_element()
+            }
+        }
+
+        let code: String = (1..=100).map(|i| format!("let line_{i:03} = {i};\n")).collect();
+        let src = format!("## Section\n\n```text\n{code}```\n\nAfter folded code.\n");
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        };
+        let mut cx = gpui::TestAppContext::single();
+        let (host, vcx) = cx.add_window_view(move |_, cx| {
+            let ed = cx.new(|cx| {
+                Editor::from_text(
+                    std::path::PathBuf::from("FoldCode.md"),
+                    src,
+                    None,
+                    style,
+                    "test",
+                    100,
+                    std::path::PathBuf::new(),
+                    cx,
+                )
+            });
+            MotionClipHost { ed, frame: None }
+        });
+        let ed = vcx.update(|_, cx| host.read(cx).ed.clone());
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                e.set_mode(crate::modes::Mode::Read, window, cx);
+                e.viewport_h = 700.0;
+                let _ = e.sections();
+                assert!(!e.editable);
+            });
+        });
+
+        // Case 1: expand animation frame after measuring (need_measure = false).
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, _| e.painted.clear());
+            host.update(cx, |h, cx| {
+                h.frame = Some(motion::FoldFrame {
+                    target_expanded: true,
+                    cur_h: 450.0,
+                    cur_opacity: 1.0,
+                    raw_t: 0.5,
+                    start_opacity: 1.0,
+                    need_measure: false,
+                    viewport_h: 700.0,
+                });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(
+                ed.read(cx).painted.contains_key(&TextPath::top(2)),
+                "paragraph after folded code must be painted during expand animation"
+            );
+        });
+
+        // Case 2: collapse animation frame (need_measure = false).
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, _| e.painted.clear());
+            host.update(cx, |h, cx| {
+                h.frame = Some(motion::FoldFrame {
+                    target_expanded: false,
+                    cur_h: 450.0,
+                    cur_opacity: 1.0,
+                    raw_t: 0.5,
+                    start_opacity: 1.0,
+                    need_measure: false,
+                    viewport_h: 700.0,
+                });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(
+                ed.read(cx).painted.contains_key(&TextPath::top(2)),
+                "paragraph after folded code must be painted during collapse animation"
+            );
+        });
+
+        // Case 3: manually unfolded code block on measuring frame (need_measure = true).
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, _| {
+                e.set_code_open(&TextPath::top(1), true);
+                e.painted.clear();
+            });
+            host.update(cx, |h, cx| {
+                h.frame = Some(motion::FoldFrame {
+                    target_expanded: true,
+                    cur_h: 450.0,
+                    cur_opacity: 1.0,
+                    raw_t: 0.0,
+                    start_opacity: 1.0,
+                    need_measure: true,
+                    viewport_h: 700.0,
+                });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(
+                !ed.read(cx).painted.contains_key(&TextPath::top(2)),
+                "unfolded long code block should exhaust the measuring frame budget before block 2"
+            );
+        });
     }
 
 }

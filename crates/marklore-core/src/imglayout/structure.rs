@@ -2,31 +2,34 @@ use std::ops::Range;
 
 use crate::columns::{self, Column};
 use crate::doc::{Document, Entry};
+use crate::edit::{Step, block_at_mut};
+pub use crate::edit::TextPath as ImageLine;
 use crate::model::{Block, RawKind};
 use crate::{read, write};
 
 use super::{Line, LineImage, line_of, percent, write_line};
 
-/// An image line, either a top-level block or a block in a column.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ImageLine {
-    pub block: usize,
-    pub inside: Option<(usize, usize)>,
-}
-
-impl ImageLine {
-    pub fn top(block: usize) -> Self {
-        Self { block, inside: None }
+fn column(line: &ImageLine) -> Option<(usize, usize)> {
+    match line.steps.as_slice() {
+        [Step::Column(col, index)] => Some((*col, *index)),
+        _ => None,
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ImagePlace {
     pub line: ImageLine,
     pub index: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl ImagePlace {
+    /// Row and column moves splice top-level entries, never a nested container.
+    pub fn can_move(&self) -> bool {
+        self.line.steps.is_empty() || column(&self.line).is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SideTarget {
     Image(ImagePlace),
     Column { block: usize, column: usize },
@@ -67,39 +70,39 @@ fn cols_in(doc: &Document, top: usize) -> Option<Vec<Column>> {
     }
 }
 
-pub fn document_line(doc: &Document, at: ImageLine) -> Option<Line> {
+pub fn document_line(doc: &Document, at: &ImageLine) -> Option<Line> {
     document_line_with(doc, at, true)
 }
 
 /// Returns the un-normalized `(src, alt)` of image `at` for editing in the image box.
-pub fn document_image_raw_attrs(doc: &Document, at: ImagePlace) -> Option<(String, String, String)> {
-    let line = document_line_with(doc, at.line, false)?;
+pub fn document_image_raw_attrs(doc: &Document, at: &ImagePlace) -> Option<(String, String, String)> {
+    let line = document_line_with(doc, &at.line, false)?;
     let image = line.images.get(at.index)?;
     Some((image.src.clone(), image.alt.clone(), image.title.clone().unwrap_or_default()))
 }
 
-fn document_line_with(doc: &Document, at: ImageLine, normalize: bool) -> Option<Line> {
+fn document_line_with(doc: &Document, at: &ImageLine, normalize: bool) -> Option<Line> {
+    if at.cell.is_some() || doc.is_folded_away(at) || crate::details::is_details_summary(doc, at) {
+        return None;
+    }
     let parse_line = if normalize { line_of } else { super::raw_line_of };
     crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
-        let block = &doc.blocks.get(at.block)?.block;
-        match (block, at.inside) {
-            (Block::Columns(cols), Some((col, block_index))) => {
-                parse_line(cols.get(col)?.blocks.get(block_index)?)
-            }
-            (_, Some((col, block_index))) => {
-                let Block::Raw { kind: RawKind::Html, source } = block else { return None };
-                let inner = columns::parse(source)?
-                    .get(col)
-                    .and_then(|c| columns::blocks(c).into_iter().nth(block_index))?;
-                parse_line(&inner)
-            }
-            (_, None) => parse_line(block),
+        if let Some(block) = doc.node(at) {
+            return parse_line(block);
         }
+        let (col, index) = column(at)?;
+        let Block::Raw { kind: RawKind::Html, source } = &doc.blocks.get(at.block)?.block else { return None };
+        let inner = columns::parse(source)?.get(col).and_then(|c| columns::blocks(c).into_iter().nth(index))?;
+        parse_line(&inner)
     })
 }
 
 fn place(block: usize, inside: Option<(usize, usize)>, index: usize) -> ImagePlace {
-    ImagePlace { line: ImageLine { block, inside }, index }
+    let mut line = ImageLine::top(block);
+    if let Some((col, item)) = inside {
+        line.steps.push(Step::Column(col, item));
+    }
+    ImagePlace { line, index }
 }
 
 fn in_one(range: Range<usize>, entries: Vec<Entry>, selected: ImagePlace) -> LayoutEdit {
@@ -234,14 +237,18 @@ fn replace_body(column: &mut Column, index: usize, count: usize, text: &str) -> 
 }
 
 fn block_text(doc: &Document, index: usize) -> Option<String> {
-    let e = doc.blocks.get(index)?;
-    Some(match e.origin.and_then(|k| doc.slots().get(k)).and_then(|s| Some((s.text.as_deref()?, &s.node))) {
+    Some(entry_text(doc, doc.blocks.get(index)?))
+}
+
+/// The text saving gives `e` in `doc`.
+fn entry_text(doc: &Document, e: &Entry) -> String {
+    match e.origin.and_then(|k| doc.slots().get(k)).and_then(|s| Some((s.text.as_deref()?, &s.node))) {
         Some((source, origin)) if origin == &e.block => source.to_owned(),
         Some((source, origin)) => crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
             crate::merge::merge(source, origin, &e.block)
         }),
         None => write::write_block(&e.block),
-    })
+    }
 }
 
 fn beside_block(doc: &Document, top: usize, image: LineImage, right: bool) -> Option<(Vec<Entry>, ImagePlace)> {
@@ -249,7 +256,7 @@ fn beside_block(doc: &Document, top: usize, image: LineImage, right: bool) -> Op
     if matches!(block, Block::Raw { kind: RawKind::FrontMatter, .. }) {
         return None;
     }
-    if let Some(line) = document_line(doc, ImageLine::top(top)) {
+    if let Some(line) = document_line(doc, &ImageLine::top(top)) {
         let mut images = line.images;
         let index = if right { images.len() } else { 0 };
         images.insert(index, image);
@@ -269,16 +276,17 @@ fn beside_block(doc: &Document, top: usize, image: LineImage, right: bool) -> Op
 }
 
 pub fn beside_before(doc: &Document, at: ImagePlace) -> Option<LayoutEdit> {
-    let line = document_line(doc, at.line)?;
+    if !at.can_move() { return None; }
+    let line = document_line(doc, &at.line)?;
     let [image] = line.images.try_into().ok()?;
     if at.index != 0 {
         return None;
     }
     let top = at.line.block;
-    if let Some((col, index)) = at.line.inside {
+    if let Some((col, index)) = column(&at.line) {
         let mut columns = cols_in(doc, top)?;
         let prev = index.checked_sub(1)?;
-        let mut images = document_line(doc, ImageLine { block: top, inside: Some((col, prev)) })?.images;
+        let mut images = document_line(doc, &place(top, Some((col, prev)), 0).line)?.images;
         let column = columns.get_mut(col)?;
         let selected = place(top, Some((col, prev)), images.len());
         images.push(image);
@@ -305,12 +313,104 @@ fn replace_line(
     Some(empty)
 }
 
-fn remove(doc: &Document, at: ImagePlace, mut line: Line) -> Option<Vec<Entry>> {
+/// Whether the block at `path` is all its list item or quote holds, or stands before the item's
+/// sublist: without it the item or quote would go with its image, or the sublist run into the marker.
+fn holds_its_container(doc: &Document, path: &ImageLine) -> bool {
+    let mut next = path.clone();
+    match next.steps.last_mut() {
+        Some(Step::List(_, child) | Step::Quote(child)) if *child == 0 => *child = 1,
+        _ => return false,
+    }
+    match doc.node(&next) {
+        None => true,
+        Some(block) => matches!(path.steps.last(), Some(Step::List(..))) && matches!(block, Block::List { .. }),
+    }
+}
+
+/// `now`, the top-level block without the image line at `at`, if the note can hold it: saving
+/// must cut nothing but that line out of the block's text, and the rest must read back as `now`.
+/// `None` where Markdown has no such text (a quote beside a task's box is the task's text) or
+/// the block would be written anew. The blank line beside the image may be all that made its
+/// list loose, so a list that does not save loose is tried as a tight one.
+fn saved_without_line(doc: &Document, at: &ImageLine, mut now: Entry) -> Option<Entry> {
+    let before = block_text(doc, at.block)?;
+    let image_lines = write::write_block(doc.node(at)?).lines().count();
+    let saves = |now: &Entry| {
+        let after = entry_text(doc, now);
+        let back = read::with_ref_defs_arc(doc.ref_defs_arc(), || read::parse_blocks(&after));
+        let [back] = back.as_slice() else { return false };
+        cuts_lines(&before, &after, image_lines) && (now.block == *back || {
+            let mut read = now.block.clone();
+            drop_unwritten(&mut read);
+            read == *back
+        })
+    };
+    if saves(&now) {
+        return Some(now);
+    }
+    let (_, list) = at.steps.split_last()?;
+    match block_at_mut(&mut now.block, list)? {
+        Block::List { tight, .. } if !*tight => *tight = true,
+        _ => return None,
+    }
+    saves(&now).then_some(now)
+}
+
+/// What a list holds without a mark in its text: an empty paragraph reads back as nothing, and
+/// a list without any paragraph as tight.
+fn drop_unwritten(block: &mut Block) {
+    match block {
+        Block::List { tight, items, .. } => {
+            for item in items.iter_mut() {
+                item.blocks.retain(|b| *b != Block::empty_paragraph());
+                item.blocks.iter_mut().for_each(drop_unwritten);
+            }
+            *tight |= !items.iter().flat_map(|item| &item.blocks).any(|b| matches!(b, Block::Paragraph(_)));
+        }
+        Block::Quote(children) | Block::Details { children, .. } => children.iter_mut().for_each(drop_unwritten),
+        _ => {}
+    }
+}
+
+/// Whether `after` is `before` with one piece cut out that holds at most `lines` lines of text,
+/// blank lines and quote marks aside.
+fn cuts_lines(before: &str, after: &str, lines: usize) -> bool {
+    let (before, after) = (before.as_bytes(), after.as_bytes());
+    let Some(cut) = before.len().checked_sub(after.len()) else { return false };
+    let start = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+    let end = before.iter().rev().zip(after.iter().rev()).take_while(|(a, b)| a == b).count();
+    (after.len() - end..=start).any(|from| {
+        let text = |line: &&[u8]| line.iter().any(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'>'));
+        before[from..from + cut].split(|b| *b == b'\n').filter(text).count() <= lines
+    })
+}
+
+fn remove(doc: &Document, at: &ImagePlace, mut line: Line) -> Option<Vec<Entry>> {
+    line.images.get(at.index)?;
     line.images.remove(at.index);
-    if let Some((col, index)) = at.line.inside {
+    if let Some((col, index)) = column(&at.line) {
         let mut columns = cols_in(doc, at.line.block)?;
         replace_line(&mut columns, col, index, line.images)?;
         return Some(finish_columns(doc, columns, at.line.block, None)?.0);
+    }
+    if !at.line.steps.is_empty() {
+        let root = doc.blocks.get(at.line.block)?;
+        let mut subtree = Document::from_blocks(vec![root.block.clone()]);
+        subtree.blocks[0].origin = root.origin;
+        let path = ImageLine { block: 0, ..at.line.clone() };
+        if !line.images.is_empty() {
+            *subtree.node_mut(&path)? = patch_row(doc, &at.line, [(at.index, String::new())])?;
+            return Some(subtree.blocks);
+        }
+        if holds_its_container(&subtree, &path) {
+            *subtree.node_mut(&path)? = Block::empty_paragraph();
+        } else {
+            subtree.remove_text_block(&path);
+        }
+        if matches!(path.steps.last(), Some(Step::List(..) | Step::Quote(_))) {
+            return Some(vec![saved_without_line(doc, &at.line, subtree.blocks.pop()?)?]);
+        }
+        return Some(subtree.blocks);
     }
     if line.images.is_empty() {
         Some(Vec::new())
@@ -320,18 +420,19 @@ fn remove(doc: &Document, at: ImagePlace, mut line: Line) -> Option<Vec<Entry>> 
 }
 
 pub fn take_out(doc: &Document, at: ImagePlace) -> Option<LayoutEdit> {
-    let mut line = document_line(doc, at.line)?;
+    if !at.can_move() { return None; }
+    let mut line = document_line(doc, &at.line)?;
     let image = line.images.get(at.index)?.clone();
     let top = at.line.block;
-    let mut entries = if let Some((col, index)) = at.line.inside.filter(|_| line.images.len() > 1) {
+    let mut entries = if let Some((col, index)) = column(&at.line).filter(|_| line.images.len() > 1) {
         let mut columns = cols_in(doc, top)?;
         line.images.remove(at.index);
         let rest = write_line(&line_from(line.images));
         let own = super::write_image(&loose(image));
         replace_body(columns.get_mut(col)?, index, 1, &format!("{rest}\n\n{own}"))?;
         return Some(in_one(top..top + 1, vec![entry(columns_block(&columns))], place(top, Some((col, index + 1)), 0)));
-    } else if at.line.inside.is_some() || line.images.len() > 1 {
-        remove(doc, at, line)?
+    } else if column(&at.line).is_some() || line.images.len() > 1 {
+        remove(doc, &at, line)?
     } else {
         return None;
     };
@@ -389,7 +490,7 @@ pub fn set_row_shares(doc: &Document, at: ImageLine, left: usize, shares: [f32; 
     if !valid_shares(shares) {
         return None;
     }
-    let mut line = document_line(doc, at)?;
+    let mut line = document_line(doc, &at)?;
     let pair = line.images.get_mut(left..)?.get_mut(..2)?;
     if pair.iter().zip(shares).all(|(i, share)| i.width.as_deref() == Some(percent(share).as_str())) {
         return None;
@@ -400,21 +501,52 @@ pub fn set_row_shares(doc: &Document, at: ImageLine, left: usize, shares: [f32; 
     replace_document_line(doc, at, line, None)
 }
 
-/// Updates `src` and/or `alt` of image `at`, changing only the modified attribute
-/// bytes in the note source. Returns `None` if nothing changed or `src` is empty.
+fn patched_block(doc: &Document, patched: String) -> Option<Block> {
+    let mut blocks = read::with_ref_defs_arc(doc.ref_defs_arc(), || read::parse_blocks(&patched));
+    if blocks.len() != 1 {
+        return None;
+    }
+    let mut block = blocks.pop()?;
+    if let Block::Raw { kind: RawKind::Html, source } = &mut block {
+        *source = patched;
+    }
+    Some(block)
+}
+
+/// Apply replacements right to left so earlier image offsets stay valid.
+fn patch_row(doc: &Document, path: &ImageLine, changes: impl IntoIterator<Item = (usize, String)>) -> Option<Block> {
+    let mut source = write::write_block(doc.node(path)?);
+    read::with_ref_defs_arc(doc.ref_defs_arc(), || {
+        for (index, replacement) in changes {
+            let mut span = super::line_image_span(&source, index)?;
+            if replacement.is_empty() {
+                // The gap after a removed image goes too: at the start of the line it would indent the rest.
+                let rest = &source[span.end..];
+                span.end += rest.len() - rest.trim_start().len();
+            }
+            source.replace_range(span, &replacement);
+        }
+        Some(())
+    })?;
+    patched_block(doc, source)
+}
+
+/// Updates `src`, `alt` and/or `title` of image `at`, changing only the modified attribute
+/// bytes in the note source. A value as `document_image_raw_attrs` gives it is unchanged, even
+/// one this would clean. Returns `None` if nothing changed or `src` is empty.
 pub fn edit_image_attrs(doc: &Document, at: ImagePlace, src: &str, alt: &str, title: &str) -> Option<LayoutEdit> {
-    let (cur_src, cur_alt, cur_title) = document_image_raw_attrs(doc, at)?;
+    let (cur_src, cur_alt, cur_title) = document_image_raw_attrs(doc, &at)?;
     let trimmed_src = src.trim();
     let clean_title = super::single_line_title(title);
-    let src_change = (!trimmed_src.is_empty() && trimmed_src != cur_src).then_some(trimmed_src);
+    let src_change = (src != cur_src && !trimmed_src.is_empty() && trimmed_src != cur_src).then_some(trimmed_src);
     let alt_change = (alt != cur_alt).then_some(alt);
-    let title_change = (clean_title != cur_title).then_some(clean_title.as_str());
+    let title_change = (title != cur_title && clean_title != cur_title).then_some(clean_title.as_str());
     if src_change.is_none() && alt_change.is_none() && title_change.is_none() {
         return None;
     }
     let top = at.line.block;
     let origin = doc.blocks.get(top)?.origin;
-    let block = if let Some((col, index)) = at.line.inside {
+    let block = if let Some((col, index)) = column(&at.line) {
         let mut columns = cols_in(doc, top)?;
         let span = body_spans(columns.get(col)?)?.get(index)?.clone();
         let orig = &columns[col].body[span.from..span.to];
@@ -424,19 +556,15 @@ pub fn edit_image_attrs(doc: &Document, at: ImagePlace, src: &str, alt: &str, ti
         replace_body(columns.get_mut(col)?, index, 1, &patched)?;
         columns_block(&columns)
     } else {
-        let orig = block_text(doc, top)?;
+        let orig = if at.line.steps.is_empty() {
+            block_text(doc, top)?
+        } else {
+            write::write_block(doc.node(&at.line)?)
+        };
         let patched = crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
             super::patch_line_image_source(&orig, at.index, src_change, alt_change, title_change)
         })?;
-        let mut blocks = crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || read::parse_blocks(&patched));
-        if blocks.len() != 1 {
-            return None;
-        }
-        let mut b = blocks.pop()?;
-        if let Block::Raw { kind: RawKind::Html, source } = &mut b {
-            *source = patched;
-        }
-        b
+        replace_leaf(doc, &at.line, patched_block(doc, patched)?)?
     };
     Some(LayoutEdit {
         range: top..top + 1,
@@ -446,11 +574,12 @@ pub fn edit_image_attrs(doc: &Document, at: ImagePlace, src: &str, alt: &str, ti
 }
 
 /// Removes image `at` from its line/block (collapsing columns or keeping an
-/// empty paragraph if it was the sole block of the document).
+/// empty paragraph if it was the sole block of the document). `None` when the
+/// list or quote around it could not be saved without it (`saved_without_line`).
 pub fn remove_image(doc: &Document, at: ImagePlace) -> Option<LayoutEdit> {
-    let line = document_line(doc, at.line)?;
+    let line = document_line(doc, &at.line)?;
     let top = at.line.block;
-    let mut entries = remove(doc, at, line)?;
+    let mut entries = remove(doc, &at, line)?;
     if entries.is_empty() && doc.blocks.len() == 1 {
         entries.push(entry(Block::empty_paragraph()));
     }
@@ -461,15 +590,33 @@ pub fn remove_image(doc: &Document, at: ImagePlace) -> Option<LayoutEdit> {
     })
 }
 
+fn replace_leaf(doc: &Document, at: &ImageLine, leaf: Block) -> Option<Block> {
+    if at.steps.is_empty() {
+        return Some(leaf);
+    }
+    let mut root = doc.blocks.get(at.block)?.block.clone();
+    *block_at_mut(&mut root, &at.steps)? = leaf;
+    Some(root)
+}
+
 /// A line edit, including a size or alignment change within a column.
 pub fn replace_document_line(doc: &Document, at: ImageLine, line: Line, index: Option<usize>) -> Option<LayoutEdit> {
     let top = at.block;
-    let block = if let Some((col, index)) = at.inside {
+    let block = if let Some((col, index)) = column(&at) {
         let mut columns = cols_in(doc, top)?;
         replace_body(columns.get_mut(col)?, index, 1, &write_line(&line))?;
         columns_block(&columns)
     } else {
-        super::as_block(&line)?
+        let leaf = if !at.steps.is_empty() && line.images.len() > 1 {
+            let old = document_line(doc, &at)?;
+            let changes = line.images.iter().enumerate().rev()
+                .filter(|(i, image)| old.images.get(*i) != Some(*image))
+                .map(|(i, image)| (i, super::write_image(image)));
+            patch_row(doc, &at, changes)?
+        } else {
+            super::as_block(&line)?
+        };
+        replace_leaf(doc, &at, leaf)?
     };
     Some(LayoutEdit {
         range: top..top + 1,
@@ -504,25 +651,27 @@ fn two(
 }
 
 pub fn move_out_to_gap(doc: &Document, from: ImagePlace, gap: usize) -> Option<LayoutEdit> {
+    if !from.can_move() { return None; }
     if gap > doc.blocks.len() || (gap == 0 && matches!(doc.blocks.first()?.block, Block::Raw { kind: RawKind::FrontMatter, .. })) {
         return None;
     }
-    let line = document_line(doc, from.line)?;
+    let line = document_line(doc, &from.line)?;
     let image = line.images.get(from.index)?.clone();
-    if from.line.inside.is_none() && line.images.len() < 2 {
+    if column(&from.line).is_none() && line.images.len() < 2 {
         return None;
     }
-    let removed = remove(doc, from, line)?;
+    let removed = remove(doc, &from, line)?;
     Some(two(doc, from.line.block, removed, gap, false, vec![line_entry(vec![image])?], place(gap, None, 0)))
 }
 
 pub fn move_beside(doc: &Document, from: ImagePlace, target: SideTarget, right: bool) -> Option<LayoutEdit> {
-    let mut source = document_line(doc, from.line)?;
+    if !from.can_move() { return None; }
+    let mut source = document_line(doc, &from.line)?;
     let image = source.images.get(from.index)?.clone();
     let top = from.line.block;
-    let to = match target {
+    let to = match &target {
         SideTarget::Image(at) => {
-            if from == at { return None; }
+            if !at.can_move() || &from == at { return None; }
             if from.line == at.line {
                 let index = at.index.checked_sub(usize::from(from.index < at.index))? + usize::from(right);
                 if at.index >= source.images.len() || index == from.index { return None; }
@@ -533,25 +682,25 @@ pub fn move_beside(doc: &Document, from: ImagePlace, target: SideTarget, right: 
             at.line.block
         }
         SideTarget::Column { block, .. } | SideTarget::Block(block) => {
-            if block == top { return None; }
-            block
+            if *block == top { return None; }
+            *block
         }
     };
     let (entries, selected) = match target {
         SideTarget::Image(at) => {
-            let mut line = document_line(doc, at.line)?;
+            let mut line = document_line(doc, &at.line)?;
             line.images.get(at.index)?;
             let index = at.index + usize::from(right);
             line.images.insert(index, loose(image));
-            if let Some((mut c, mut b)) = at.line.inside {
+            if let Some((mut c, mut b)) = column(&at.line) {
                 let mut columns = cols_in(doc, to)?;
                 if to == top {
-                    let (src_col, src_block) = from.line.inside?;
+                    let (src_col, src_block) = column(&from.line)?;
                     source.images.remove(from.index);
                     let no_line = source.images.is_empty();
                     let no_col = replace_line(&mut columns, src_col, src_block, source.images)?;
                     if no_col && src_col < c { c -= 1; }
-                    if no_line && src_col == at.line.inside?.0 && src_block < b { b -= 1; }
+                    if no_line && src_col == column(&at.line)?.0 && src_block < b { b -= 1; }
                     replace_line(&mut columns, c, b, line.images)?;
                     let (entries, selected) = finish_columns(doc, columns, to, Some((c, b, index)))?;
                     return Some(in_one(to..to + 1, entries, selected?));
@@ -572,7 +721,7 @@ pub fn move_beside(doc: &Document, from: ImagePlace, target: SideTarget, right: 
         }
         SideTarget::Block(_) => beside_block(doc, to, loose(image), right)?,
     };
-    let removed = remove(doc, from, source)?;
+    let removed = remove(doc, &from, source)?;
     Some(two(doc, top, removed, to, true, entries, selected))
 }
 
@@ -585,14 +734,161 @@ mod tests {
         assert_eq!(doc.save(), src);
         let before = doc.blocks.clone();
         let edit = make(&doc).expect("layout edit");
-        let selected = edit.selected;
+        let selected = edit.selected.clone();
         edit.apply(&mut doc);
         assert_eq!(doc.save(), expected);
         if let Some(p) = selected {
-            assert!(document_line(&doc, p.line).unwrap().images.get(p.index).is_some());
+            assert!(document_line(&doc, &p.line).unwrap().images.get(p.index).is_some());
         }
         doc.blocks = before;
         assert_eq!(doc.save(), src);
+    }
+
+    #[test]
+    fn nested_image_edits_preserve_the_container_and_refuse_moves() {
+        let src = "Before  \n\n<details open>\n<summary>S</summary>\n\nKeep *this*.\n\n![A](a.png)\n\n</details>\n\nAfter  \n";
+        let line = ImageLine { block: 1, steps: vec![Step::Details(2)], cell: None };
+        let at = ImagePlace { line: line.clone(), index: 0 };
+        check(src, &src.replace("![A](a.png)", "![B](b.png \"Cap\")"), |doc| {
+            edit_image_attrs(doc, at.clone(), "b.png", "B", "Cap")
+        });
+        let aligned = "<p align=\"left\"><img src=\"a.png\" alt=\"A\" width=\"50%\"></p>";
+        check(src, &src.replace("![A](a.png)", aligned), |doc| {
+            let mut updated = document_line(doc, &line)?;
+            updated.images[0].align = Some("left".into());
+            updated.images[0].width = Some("50%".into());
+            replace_document_line(doc, line.clone(), updated, Some(0))
+        });
+        check(src, &src.replace("![A](a.png)\n\n", ""), |doc| remove_image(doc, at.clone()));
+        let mut doc = Document::open(src);
+        assert!(move_beside(&doc, at.clone(), SideTarget::Block(0), true).is_none());
+        assert!(move_out_to_gap(&doc, at, 0).is_none());
+        assert!(doc.set_folded(&ImageLine::top(1), true));
+        assert!(document_line(&doc, &line).is_none());
+        for (prefix, steps) in [
+            ("> ", vec![Step::Quote(0)]),
+            ("- ", vec![Step::List(0, 0)]),
+            ("> - ", vec![Step::Quote(0), Step::List(0, 0)]),
+        ] {
+            let src = format!("{prefix}![A](a.png)\n");
+            let line = ImageLine { block: 0, steps, cell: None };
+            check(&src, &src.replace("[A]", "[B]"), |doc| {
+                edit_image_attrs(doc, ImagePlace { line, index: 0 }, "a.png", "B", "")
+            });
+        }
+    }
+
+    #[test]
+    fn removing_the_only_image_keeps_the_task_and_the_quote() {
+        let removed = |src: &str, step: Step| {
+            let mut doc = Document::open(src);
+            let line = ImageLine { block: 0, steps: vec![step], cell: None };
+            remove_image(&doc, ImagePlace { line, index: 0 }).expect("removal").apply(&mut doc);
+            doc
+        };
+        let task = removed("- [x] ![A](a.png)\n- [ ] Next\n", Step::List(0, 0));
+        assert_eq!(task.save(), "- [x] \n- [ ] Next\n");
+        let parent = removed("- [x] ![A](a.png)\n  - Sub\n", Step::List(0, 0));
+        assert_eq!(parent.save(), "- [x] \n  - Sub\n");
+        let quote = removed("> ![A](a.png)\n", Step::Quote(0));
+        assert!(matches!(&quote.blocks[0].block, Block::Quote(children) if children.len() == 1));
+    }
+
+    #[test]
+    fn an_only_image_stays_where_the_rest_could_not_be_saved() {
+        let refused = |src: &str, steps: &[Step]| {
+            let doc = Document::open(src);
+            let line = ImageLine { block: 0, steps: steps.to_vec(), cell: None };
+            assert!(document_line(&doc, &line).is_some(), "no image in {src:?}");
+            assert!(remove_image(&doc, ImagePlace { line, index: 0 }).is_none(), "removed from {src:?}");
+            assert_eq!(doc.save(), src);
+        };
+        let first = [Step::List(0, 0)];
+        let nested = [Step::List(0, 1), Step::List(0, 0)];
+        let quoted = [Step::Quote(0), Step::List(0, 0)];
+        for (marker, indent, steps, next) in [
+            ("- ", "  ", &first[..], ""),
+            ("* ", "  ", &first[..], ""),
+            ("1. ", "   ", &first[..], ""),
+            ("- a\n  - ", "    ", &nested[..], ""),
+            ("> - ", ">   ", &quoted[..], ""),
+            ("- ", "  ", &first[..], "- [ ] Next _b_\n"),
+            ("- ", "  ", &first[..], "\n- [ ] Next _b_\n"),
+            ("> - ", ">   ", &quoted[..], "> - Next _b_\n"),
+        ] {
+            // Beside the box each of these would be the task's text.
+            for body in ["> Quote", "```rs\nlet x = 1;\n```", "## Sub"] {
+                let body: String = body.lines().map(|line| format!("{indent}{line}\n")).collect();
+                refused(&format!("{marker}[x] ![A](a.png)\n{}\n{body}{next}", indent.trim_end()), steps);
+                refused(&format!("{marker}[x] ![A](a.png)\n{body}{next}"), steps);
+            }
+        }
+        // The items around the image would be written anew.
+        refused("- [x] ![A](a.png)\n\n  - Sub\n- Next _b_\n", &first);
+        refused("- [x] ![A](a.png)\n- [ ] Next _b_\n", &first);
+        refused("- [x] \n  ## H\n- ![A](a.png)\n- b\n\n- c\n", &[Step::List(1, 0)]);
+        // `a` over a lone `-` is a heading.
+        refused("- a\n  - ![A](a.png)\n", &nested);
+    }
+
+    #[test]
+    fn a_note_without_its_only_image_reads_back_as_it_was_left() {
+        let first = [Step::List(0, 0)];
+        let quoted = [Step::Quote(0), Step::List(0, 0)];
+        for (src, steps, saved) in [
+            ("- [x] ![A](a.png)\n", &first[..], "- [x] \n"),
+            ("- ![A](a.png)\n\n- ![B](b.png)\n", &first[..], "- \n\n- ![B](b.png)\n"),
+            ("- [x] ![A](a.png)\n\n  Body\n", &first[..], "- [x] Body\n"),
+            ("- [x] ![A](a.png)\n\n  Body a_b\n\n- [ ] Next _b_\n", &first[..], "- [x] Body a_b\n\n- [ ] Next _b_\n"),
+            ("- [x] ![A](a.png)\n\n  - Sub\n", &first[..], "- [x] \n  - Sub\n"),
+            ("- ![A](a.png)\n\n  > Quote\n", &first[..], "- > Quote\n"),
+            ("> ![A](a.png)\n", &[Step::Quote(0)][..], "> \n"),
+            ("> ![A](a.png)\n>\n> Body\n", &[Step::Quote(0)][..], "> Body\n"),
+            ("> - [x] ![A](a.png)\n> - Next _b_\n", &quoted[..], "> - [x] \n> - Next _b_\n"),
+        ] {
+            let mut doc = Document::open(src);
+            let line = ImageLine { block: 0, steps: steps.to_vec(), cell: None };
+            remove_image(&doc, ImagePlace { line, index: 0 }).unwrap_or_else(|| panic!("refused in {src:?}")).apply(&mut doc);
+            assert_eq!(doc.save(), saved);
+            let mut reopened = Document::open(saved);
+            assert_eq!(reopened.blocks.len(), 1, "{saved:?}");
+            let live = doc.blocks[0].block.clone();
+            let mut read = live.clone();
+            drop_unwritten(&mut read);
+            let back = &reopened.blocks[0].block;
+            assert!(live == *back || read == *back, "{live:?} reads back from {saved:?} as {back:?}");
+            // Saving what was left again changes nothing.
+            reopened.blocks[0].block = live;
+            assert_eq!(reopened.save(), saved);
+        }
+    }
+
+    #[test]
+    fn removing_the_first_image_takes_the_gap_that_would_indent_the_rest() {
+        for gap in ["    ", "\n", "\n   "] {
+            let src = format!("<details open>\n<summary>S</summary>\n\n![A](a.png){gap}![B](b.png)\n\n</details>\n");
+            let mut doc = Document::open(&src);
+            let line = ImageLine { block: 0, steps: vec![Step::Details(1)], cell: None };
+            remove_image(&doc, ImagePlace { line: line.clone(), index: 0 }).expect("removal").apply(&mut doc);
+            let left = document_line(&doc, &line).expect("still a line of images");
+            assert_eq!(left.images.iter().map(|i| i.src.as_str()).collect::<Vec<_>>(), ["b.png"]);
+        }
+    }
+
+    #[test]
+    fn editing_one_nested_image_keeps_the_other_tag_verbatim() {
+        let other = r#"<img width="31%" alt="Keep" src="b.png"/>"#;
+        let first = r#"<img src="a.png" alt="A" width="49%">"#;
+        let src = format!("<details open>\n<summary>S</summary>\n\n{first}  {other}\n\n</details>\n");
+        let path = ImageLine { block: 0, steps: vec![Step::Details(1)], cell: None };
+        check(&src, &src.replace("49%", "55%"), |doc| {
+            let mut line = document_line(doc, &path)?;
+            line.images[0].width = Some("55%".into());
+            replace_document_line(doc, path.clone(), line, Some(0))
+        });
+        check(&src, &src.replace(&format!("{first}  "), ""), |doc| {
+            remove_image(doc, ImagePlace { line: path, index: 0 })
+        });
     }
 
     const ROW: &str = "<img src=\"a.png\" alt=\"A\" width=\"49%\"> <img src=\"b.png\" alt=\"B\" width=\"49%\">";
@@ -726,6 +1022,15 @@ mod tests {
             html_src,
             "<img width=\"60%\" alt=\"Old\" src=\"a.png\"/>\n",
             |doc| edit_image_attrs(doc, place(0, None, 0), "a.png", "Old", ""),
+        );
+
+        // Values a rewrite would clean stay as written when they are given back unchanged.
+        let odd = "<img src=\" a.png\" alt=\"A&#10;B\" title=\"x&#10;y\">\n";
+        assert!(edit_image_attrs(&Document::open(odd), place(0, None, 0), " a.png", "A\nB", "x\ny").is_none());
+        check(
+            odd,
+            "<img src=\" a.png\" alt=\"New\" title=\"x&#10;y\">\n",
+            |doc| edit_image_attrs(doc, place(0, None, 0), " a.png", "New", "x\ny"),
         );
 
         // Missing alt / title on HTML <img> inserts cleanly.
