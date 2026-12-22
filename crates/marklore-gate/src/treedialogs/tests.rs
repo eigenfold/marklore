@@ -1053,7 +1053,7 @@ mod suite {
                 assert!(s.tabs[ix].is_generated_folder(cx));
                 assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "gen-dir");
 
-                super::queue::upgrade_generated_editor_tab(s, ed_id, index_path.clone(), text.clone(), window, cx);
+                upgrade_generated_editor_tab(s, ed_id, index_path.clone(), text.clone(), window, cx);
                 assert!(!s.tabs[ix].is_generated_folder(cx));
                 assert!(s.tabs[ix].is_index_page());
                 assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "Upgraded Title");
