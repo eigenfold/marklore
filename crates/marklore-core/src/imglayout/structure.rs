@@ -4,7 +4,7 @@ use crate::columns::{self, Column};
 use crate::doc::{Document, Entry};
 use crate::edit::{Step, block_at_mut};
 pub use crate::edit::TextPath as ImageLine;
-use crate::model::{Block, RawKind};
+use crate::model::{Block, Inline, RawKind};
 use crate::{read, write};
 
 use super::{Line, LineImage, line_of, percent, write_line};
@@ -81,19 +81,48 @@ pub fn document_image_raw_attrs(doc: &Document, at: &ImagePlace) -> Option<(Stri
     Some((image.src.clone(), image.alt.clone(), image.title.clone().unwrap_or_default()))
 }
 
+/// What tells an image from another one that came to its place: its attributes (a reference's
+/// address, the alignment around the line), its source as written, and how many images its line
+/// has, so that a twin moving up beside it is noticed. Twins on lines of their own look alike.
+pub type ImageIdentity = (LineImage, String, usize);
+
+pub fn image_identity(doc: &Document, at: &ImagePlace) -> Option<ImageIdentity> {
+    with_line_block(doc, &at.line, |block| {
+        let images = super::raw_line_of(block)?.images;
+        let source = match block {
+            Block::Paragraph(inlines) => inlines
+                .iter()
+                .filter_map(|inline| match inline {
+                    Inline::Raw { source } => Some(source.clone()),
+                    _ => None,
+                })
+                .nth(at.index)?,
+            Block::Raw { source, .. } => source[super::line_image_span(source, at.index)?].to_owned(),
+            _ => return None,
+        };
+        let count = images.len();
+        Some((images.into_iter().nth(at.index)?, source, count))
+    })
+}
+
 fn document_line_with(doc: &Document, at: &ImageLine, normalize: bool) -> Option<Line> {
+    let parse_line = if normalize { line_of } else { super::raw_line_of };
+    with_line_block(doc, at, parse_line)
+}
+
+/// `f` on the block at `at`, unless no line of images can be edited there.
+fn with_line_block<T>(doc: &Document, at: &ImageLine, f: impl FnOnce(&Block) -> Option<T>) -> Option<T> {
     if at.cell.is_some() || doc.is_folded_away(at) || crate::details::is_details_summary(doc, at) {
         return None;
     }
-    let parse_line = if normalize { line_of } else { super::raw_line_of };
     crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
         if let Some(block) = doc.node(at) {
-            return parse_line(block);
+            return f(block);
         }
         let (col, index) = column(at)?;
         let Block::Raw { kind: RawKind::Html, source } = &doc.blocks.get(at.block)?.block else { return None };
         let inner = columns::parse(source)?.get(col).and_then(|c| columns::blocks(c).into_iter().nth(index))?;
-        parse_line(&inner)
+        f(&inner)
     })
 }
 
@@ -966,6 +995,24 @@ mod tests {
         let expected = "<img src=\"plot.png\" alt=\"Plot\" width=\"49%\"> <img src=\"b.png\" alt=\"B\" width=\"49%\">\n\n[p]: plot.png\n";
         check(src, expected, |doc| beside_before(doc, place(1, None, 0)));
         check(src, expected, |doc| move_beside(doc, place(1, None, 0), SideTarget::Block(0), true));
+    }
+
+    #[test]
+    fn an_image_identity_tells_apart_what_only_the_source_does() {
+        let of = |src: &str, at: ImagePlace| image_identity(&Document::open(src), &at).unwrap_or_else(|| panic!("no image in {src:?}"));
+        let first = || place(0, None, 0);
+        for (a, b) in [
+            ("<img src=\"a.png\" alt=\"A\" width=\"30%\">\n", "<img src=\"a.png\" alt=\"A\" width=\"80%\">\n"),
+            ("<p align=\"left\"><img src=\"a.png\" alt=\"A\"></p>\n", "<p align=\"right\"><img src=\"a.png\" alt=\"A\"></p>\n"),
+            ("![A](<a b.png>)\n", "![A](a%20b.png)\n"),
+            ("<img src=\"a.png\" alt=\"A\" title=\"\">\n", "<img src=\"a.png\" alt=\"A\">\n"),
+            ("![A][r]\n\n[r]: a.png\n", "![A][r]\n\n[r]: b.png\n"),
+            ("![A](a.png) ![A](a.png)\n", "![A](a.png)\n"),
+        ] {
+            assert_ne!(of(a, first()), of(b, first()), "{a:?} {b:?}");
+            assert_eq!(of(a, first()), of(&format!("{a}\nMore.\n"), first()), "{a:?}");
+        }
+        assert_eq!(of(COLS, place(0, Some((1, 0)), 0)), of("![B](b.png)\n", first()));
     }
 
     #[test]
