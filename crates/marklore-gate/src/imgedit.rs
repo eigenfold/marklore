@@ -693,7 +693,7 @@ impl Editor {
     }
 
     fn remove_image(&mut self, at: ImagePlace, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let edit = imglayout::remove_image(&self.doc, at);
+        let edit = imglayout::remove_image(&self.doc, at, |text| Self::open_doc_for_file(&self.file, text));
         let removed = self.apply_image_layout(edit, cx);
         if removed {
             window.focus(&self.focus, cx);
@@ -2039,7 +2039,7 @@ mod tests {
                 ed.set_mode(crate::modes::Mode::Edit, window, cx);
                 let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::List(0, 0)], cell: None };
                 let first = ImagePlace { line, index: 0 };
-                let edit = imglayout::remove_image(&ed.doc, first.clone());
+                let edit = imglayout::remove_image(&ed.doc, first.clone(), marklore_core::Document::open);
                 assert!(ed.apply_image_layout(edit, cx));
                 ed.select_image(first.clone(), cx);
                 ed.snapshot_images();
@@ -2081,7 +2081,7 @@ mod tests {
                 ed.set_mode(crate::modes::Mode::Edit, window, cx);
                 let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::List(0, 0)], cell: None };
                 let first = ImagePlace { line: line.clone(), index: 0 };
-                let edit = imglayout::remove_image(&ed.doc, first.clone());
+                let edit = imglayout::remove_image(&ed.doc, first.clone(), marklore_core::Document::open);
                 assert!(ed.apply_image_layout(edit, cx));
                 ed.select_image(first, cx);
                 ed.img_edit.drag = Some(Drag {
@@ -2118,7 +2118,7 @@ mod tests {
             editor.update(cx, |ed, cx| {
                 ed.set_mode(crate::modes::Mode::Edit, window, cx);
                 let first = ImagePlace { line: TextPath::top(0), index: 0 };
-                let edit = imglayout::remove_image(&ed.doc, first.clone());
+                let edit = imglayout::remove_image(&ed.doc, first.clone(), marklore_core::Document::open);
                 assert!(ed.apply_image_layout(edit, cx));
                 ed.undo(&crate::editor::Undo, window, cx);
                 ed.select_image(first.clone(), cx);
@@ -2200,7 +2200,7 @@ mod tests {
                 assert!(ed.img_edit.drag.is_none());
                 assert!(ed.img_edit.moving.is_none());
 
-                let edit = imglayout::remove_image(&ed.doc, first.clone());
+                let edit = imglayout::remove_image(&ed.doc, first.clone(), marklore_core::Document::open);
                 assert!(ed.apply_image_layout(edit, cx));
                 ed.select_image(first, cx);
                 ed.doc = marklore_core::Document::open(src);
@@ -2435,6 +2435,28 @@ mod tests {
                 assert_eq!(ed.img_edit.selected, Some(at));
                 assert!(ed.caret == caret && ed.anchor == anchor, "the image stays selected");
             });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_folder_index_refuses_a_removal_that_would_make_an_entry_of_the_text() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let src = "- ![A](a.png)\n\n  [Text](page.md)\n";
+            for (file, saved) in [("SUMMARY.md", src), ("note.md", "- [Text](page.md)\n")] {
+                let editor = crate::editor::state_tests::test_editor(file.into(), src, cx);
+                let line = TextPath { block: 0, steps: vec![marklore_core::edit::Step::List(0, 0)], cell: None };
+                let at = ImagePlace { line, index: 0 };
+                editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.select_image(at.clone(), cx);
+                    assert_eq!(ed.current_image(), Some(&at));
+                });
+                let click = image_bar_click(editor.clone(), at, Editor::remove_image);
+                click(&gpui::ClickEvent::default(), window, cx);
+                assert_eq!(editor.read(cx).file_text(), saved, "{file}");
+            }
         });
     }
 
