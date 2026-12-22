@@ -58,10 +58,6 @@ pub struct Place {
     /// Only link targets (`<a id=…></a>`): no height, a small `#` hanging
     /// left of the next block (Electron's `p.anchor-only`).
     pub anchor: bool,
-    /// A thematic break that ends a top-level section after at least one
-    /// other block: the section's guide line turns into it (Electron's
-    /// `.prose > .note-section > .section-body > hr:nth-last-child(…)`).
-    pub rule_join: bool,
     /// Inherited alignment from enclosing multi-block HTML wrappers.
     pub wrap_align: marklore_core::rawview::WrapAlign,
 }
@@ -72,27 +68,7 @@ fn apply_wrap_aligns(blocks: &[marklore_core::Entry], places: &mut [Place]) {
     }
 }
 
-/// `isAnchorOnlyNode`: a block holding nothing but `<a id=…></a>` anchors.
-pub(crate) fn is_anchor(b: &Block) -> bool {
-    match b {
-        Block::Raw { source, kind: RawKind::Html } => {
-            let s = source.trim();
-            s.starts_with("<a ") && s.ends_with("</a>") && !s[3..s.len() - 4].contains('<')
-        }
-        Block::Paragraph(inl) => {
-            let mut anchors = 0;
-            for i in inl {
-                match i {
-                    Inline::Raw { source } if source.starts_with("<a ") || source == "</a>" => anchors += 1,
-                    Inline::Text { text, .. } if text.trim().is_empty() => {}
-                    _ => return false,
-                }
-            }
-            anchors > 0
-        }
-        _ => false,
-    }
-}
+pub(crate) use marklore_core::outline::is_anchor_only as is_anchor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockShape {
@@ -466,10 +442,6 @@ fn place_at(i: usize, shapes: &[BlockShape], e: &Entry, margins: &[(f32, f32)], 
         space_above,
         title: matches!(shape, BlockShape::Heading(_)) && e.mt_kind == MtKind::None,
         anchor: e.sig == Sig::Anchor,
-        rule_join: e.depth == 0
-            && e.sec_last
-            && !e.sec_first
-            && shape == BlockShape::RawRule,
         wrap_align: marklore_core::rawview::WrapAlign::default(),
     }
 }
@@ -1001,31 +973,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_break_ending_a_top_level_section_joins_its_rail() {
-        let h = |level: u8| Block::Heading {
-            level,
-            content: vec![Inline::Text { text: "H".to_string(), marks: Marks::default() }],
-        };
-        let rule = || Block::Raw { source: "---".to_string(), kind: RawKind::Rule };
-        let blocks = [
-            rule(),        // 0: before any section
-            h(2),          // 1
-            para("a"),     // 2
-            rule(),        // 3: mid-section
-            para("b"),     // 4
-            h(3),          // 5
-            para("c"),     // 6
-            rule(),        // 7: ends a nested section
-            h(2),          // 8
-            para("d"),     // 9
-            rule(),        // 10: ends a top-level section
-            h(2),          // 11
-            rule(),        // 12: the section's only block
-        ];
-        let refs: Vec<&Block> = blocks.iter().collect();
-        let joined: Vec<usize> = places(&refs, 16.0).iter().enumerate()
-            .filter(|(_, p)| p.rule_join).map(|(i, _)| i).collect();
-        assert_eq!(joined, vec![10]);
+    fn lines_of_anchors_take_no_room() {
+        for anchors in ["<a id=\"x\"></a>", "<a id=\"x\"></a>\n<a name=\"y\"></a>", "<a id = \"x\"></a>"] {
+            let doc = marklore_core::Document::open(&format!("a\n\n{anchors}\n\nb\n"));
+            let refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+            let anchor: Vec<bool> = places(&refs, 16.0).iter().map(|p| p.anchor).collect();
+            assert_eq!(anchor, [false, true, false], "{anchors}");
+            // The links to the anchor are counted beside the text it marks.
+            assert!(crate::backlinks::block_can_have_backlink_badge(&doc, 2), "{anchors}");
+        }
     }
 
     #[test]
@@ -1111,8 +1067,8 @@ mod tests {
             assert_eq!(places.len(), full.len());
             for (i, (a, b)) in places.iter().zip(full.iter()).enumerate() {
                 assert_eq!(
-                    (a.indent, a.space_above, a.title, a.anchor, a.rule_join),
-                    (b.indent, b.space_above, b.title, b.anchor, b.rule_join),
+                    (a.indent, a.space_above, a.title, a.anchor),
+                    (b.indent, b.space_above, b.title, b.anchor),
                     "mismatch at block {i}"
                 );
             }
@@ -1134,7 +1090,7 @@ mod tests {
         let ch = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 2, old_hi: 3, new_hi: 3, rev: 3 }), 2, 3);
         assert!(!ch.is_empty());
 
-        // 3. Last body block -> Rule at end of top-level section (`rule_join` + neighbor).
+        // 3. Last body block -> Rule at end of top-level section (its own margins).
         doc.blocks[4].block = Block::Raw {
             source: "---".to_string(),
             kind: RawKind::Rule,

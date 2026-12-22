@@ -61,13 +61,8 @@ impl TreeWriteQueue {
         self.last_move_id
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn last_move_token(&self) -> Option<u64> {
         self.last_move.is_some().then_some(self.last_move_id)
-    }
-
-    pub(crate) fn has_last_move(&self) -> bool {
-        self.last_move.is_some()
     }
 
     pub(crate) fn push_back(&mut self, job: TreeOpJob) {
@@ -99,7 +94,21 @@ impl TreeWriteQueue {
         self.last_move_id
     }
 
-    pub(crate) fn take_last_move(&mut self) -> Option<treeops::UndoBatch> {
+    pub(super) fn apply_batch_error(&mut self, error: treeops::BatchError) -> (String, bool) {
+        match error {
+            treeops::BatchError::Failed(message) => (message, false),
+            treeops::BatchError::Incomplete { message, undo } => {
+                self.last_move = undo.map(|batch| *batch);
+                self.bump_move_id();
+                (message, self.last_move.is_some())
+            }
+        }
+    }
+
+    pub(crate) fn take_last_move(&mut self, move_id: u64) -> Option<treeops::UndoBatch> {
+        if self.last_move_token() != Some(move_id) {
+            return None;
+        }
         self.last_move.take()
     }
 
@@ -556,6 +565,11 @@ fn with_ai_err(mut msg: String, ai_err: Option<&str>) -> String {
     msg
 }
 
+fn show_batch_error(shell: &mut Shell, error: treeops::BatchError, cx: &mut Context<Shell>) {
+    let (message, can_undo) = with_tree_queue(shell, |q| q.apply_batch_error(error));
+    shell.show_toast(message, can_undo, cx);
+}
+
 fn show_rename_toast(
     shell: &mut Shell,
     msg: Option<String>,
@@ -590,9 +604,36 @@ pub(crate) struct AppliedOutcome {
     pub skipped_conflicts: usize,
     pub recorded_move: bool,
     pub deferred_undo: Option<DeferredUndo>,
+    pub(super) failed: Vec<String>,
+    pub(super) notices: Vec<String>,
 }
 
-async fn finish_deferred_undo(
+impl AppliedOutcome {
+    pub(super) fn unify_report(&self, changed: usize, moved: usize, written: usize) -> String {
+        let total = written + self.patched_count;
+        let msg = if changed == 0 {
+            t("名字都已统一，没有要改的。").to_string()
+        } else if !self.recorded_move {
+            t("未能统一名字").to_string()
+        } else if !self.failed.is_empty() || self.skipped_conflicts > 0 {
+            tf!("已重命名 {moved} 个文件，更新了 {total} 个文件的内容", moved => moved, total => total)
+        } else {
+            tf!("已统一 {changed} 篇笔记的名字，更新了 {total} 个文件", changed => changed, total => total)
+        };
+        self.report(msg)
+    }
+
+    fn report(&self, message: String) -> String {
+        let mut msg = Shell::with_failed(message, &self.failed);
+        for notice in &self.notices {
+            msg.push_str(t("；"));
+            msg.push_str(notice);
+        }
+        Shell::with_conflicts(msg, self.skipped_conflicts)
+    }
+}
+
+pub(super) async fn finish_deferred_undo(
     this: &gpui::WeakEntity<Shell>,
     deferred: Option<DeferredUndo>,
     close_window: bool,
@@ -601,13 +642,23 @@ async fn finish_deferred_undo(
     cx: &mut gpui::AsyncWindowContext,
 ) {
     if let Some((undo, move_id, updates)) = deferred {
-        let kept = cx
+        let (kept, warning) = cx
             .background_executor()
             .spawn(async move { save_last_move(undo, updates, &backups, &last_move_path) })
             .await;
         let _ = this.update_in(cx, |shell, window, cx| {
             if let Some(kept) = kept {
                 with_tree_queue(shell, |q| q.update_last_move_if_matching(move_id, kept));
+            }
+            if let Some(warning) = warning {
+                // Beside what the notice says: conflicts and failed files are told nowhere else.
+                if let Some(toast) = &mut shell.toast {
+                    toast.message.push_str(t("；"));
+                    toast.message.push_str(&warning);
+                    cx.notify();
+                } else {
+                    shell.show_toast(warning, false, cx);
+                }
             }
             finish_tree_op(shell, true, close_window, window, cx);
         });
@@ -764,6 +815,7 @@ pub(crate) enum TreeOpJob {
         message: String,
     },
     UndoLastMove {
+        move_id: u64,
         index_origin: Option<(gpui::EntityId, crate::indexview::PendingIndexRename)>,
     },
     RecoverCaseTemps {
@@ -1099,13 +1151,10 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
 ) -> Option<DeferredUndo> {
     let target_path = outcome.target_path.clone();
     let count = outcome.rewritten_count;
-    let index_writes = outcome
-        .undo
-        .as_ref()
-        .map_or(0, |u| u.writes.len())
-        .saturating_sub(outcome.rewritten_paths.len());
+    let writes = outcome.undo.as_ref().map_or(&[][..], |u| u.writes.as_slice());
+    let written = writes.len();
+    let title_written = writes.iter().any(|w| w.path == target_path);
     let moved = !outcome.moves.is_empty();
-    let failed = outcome.failed.clone();
     let applied = this_shell.apply_outcome_with_reloads(outcome, reloads, window, cx);
     let recorded_move = applied.recorded_move;
     let move_id = with_tree_queue(this_shell, |q| q.last_move_id());
@@ -1164,9 +1213,13 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
                 Some(tf!("已改名，{total} 篇笔记中的链接已更新", total => total))
             } else if !update_links && affected_len > 0 && recorded_move {
                 Some(tf!("已重命名。{affected_len} 篇笔记中的链接仍指向旧名称", affected_len => affected_len))
-            } else if moved || count > 0 || patched > 0 {
+            } else if moved || patched > 0 {
                 Some(tf!("已改名为“{to_display}”", to_display => to_display))
-            } else if !failed.is_empty() {
+            } else if title_written {
+                Some(tf!("已将标题改为“{to_display}”", to_display => to_display))
+            } else if written > 0 {
+                Some(t("已更新目录条目").to_string())
+            } else if !applied.failed.is_empty() {
                 Some(tf!("未改名为“{to_display}”", to_display => to_display))
             } else {
                 None
@@ -1180,12 +1233,12 @@ pub(super) fn apply_rename_committed(this_shell: &mut Shell,
                 ed.update(cx, |e, cx| e.restore_nav_anchor_preserving_folds(&anchor, window, cx));
             }
             this_shell.follow_disk(cx);
-            let total = count + index_writes + patched;
+            let total = written + patched;
             (moved || total > 0).then(|| updated(total))
         }
     }
-    .or_else(|| (conflicts > 0 || !failed.is_empty()).then(|| updated(0)));
-    let full = msg.map(|m| Shell::with_conflicts(Shell::with_failed(m, &failed), conflicts));
+    .or_else(|| (conflicts > 0 || !applied.failed.is_empty() || !applied.notices.is_empty()).then(|| updated(0)));
+    let full = msg.map(|m| applied.report(m));
     show_rename_toast(this_shell, full, recovery_msg, ai_err, recorded_move, cx);
     applied.deferred_undo
 }
@@ -1514,7 +1567,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     LinksChanged(RenamePlan),
                 }
                 let (backups_bg, lmp_bg) = (backups.clone(), last_move_path.clone());
-                let res: Result<PlanOrCommit, String> = cx
+                let res: Result<PlanOrCommit, treeops::BatchError> = cx
                     .background_executor()
                     .spawn(async move {
                         let scope = LinkScope { roots: &roots, excluded: &excluded };
@@ -1575,10 +1628,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 cx,
                             );
                         }
-                        Err(msg) => {
-                            shell.show_toast(msg, false, cx);
-                            cx.notify();
-                        }
+                        Err(e) => show_batch_error(shell, e, cx),
                     }
                     if deferred_undo.is_none() {
                         finish_tree_op(shell, false, false, window, cx);
@@ -1617,7 +1667,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         } else {
                             (OutcomeReloads::new(), None)
                         };
-                        Ok::<_, String>((plan, out, reloads, ai_err))
+                        Ok::<_, treeops::BatchError>((plan, out, reloads, ai_err))
                     })
                     .await;
                 let mut deferred_undo = None;
@@ -1647,10 +1697,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 cx,
                             );
                         }
-                        Err(e) => {
-                            shell.show_toast(e, false, cx);
-                            cx.notify();
-                        }
+                        Err(e) => show_batch_error(shell, e, cx),
                     }
                     if deferred_undo.is_none() {
                         finish_tree_op(shell, false, false, window, cx);
@@ -1710,7 +1757,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             let reloads = read_outcome_reloads(&outcome, editors, false);
                             (plan, outcome, reloads, ai_err)
                         });
-                        Ok::<_, String>(out)
+                        Ok::<_, treeops::BatchError>(out)
                     })
                     .await;
                 let mut deferred_undo = None;
@@ -1730,10 +1777,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             );
                         }
                         Ok(None) => {}
-                        Err(e) => {
-                            shell.show_toast(e, false, cx);
-                            cx.notify();
-                        }
+                        Err(e) => show_batch_error(shell, e, cx),
                     }
                     if deferred_undo.is_none() {
                         finish_tree_op(shell, true, close_window, window, cx);
@@ -2030,7 +2074,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         };
                         let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &ai_roots);
                         let reloads = read_outcome_reloads(&outcome, editors, !tree_drop);
-                        Ok::<_, String>((outcome, reloads, ai_err))
+                        Ok::<_, treeops::BatchError>((outcome, reloads, ai_err))
                     })
                     .await;
                 let mut deferred_undo = None;
@@ -2038,33 +2082,22 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     match res {
                         Ok((outcome, reloads, ai_err)) => {
                             let count = outcome.rewritten_count;
-                            let failed = outcome.failed.clone();
                             let applied = shell.apply_outcome_with_reloads(
                                 outcome,
                                 reloads,
                                 window,
                                 cx,
                             );
-                            deferred_undo = applied.deferred_undo;
                             let total = count + applied.patched_links;
                             let msg = if !tree_drop && update_links && total > 0 {
                                 tf!("已移到“{to_name}”，{total} 篇笔记中的链接已更新", to_name => to_name, total => total)
                             } else {
                                 tf!("已移到“{to_name}”", to_name => to_name)
                             };
-                            shell.show_toast(
-                                with_ai_err(
-                                    Shell::with_conflicts(
-                                        Shell::with_failed(msg, &failed),
-                                        applied.skipped_conflicts,
-                                    ),
-                                    ai_err.as_deref(),
-                                ),
-                                true,
-                                cx,
-                            );
+                            shell.show_toast(with_ai_err(applied.report(msg), ai_err.as_deref()), true, cx);
+                            deferred_undo = applied.deferred_undo;
                         }
-                        Err(e) => shell.show_toast(e, false, cx),
+                        Err(e) => show_batch_error(shell, e, cx),
                     }
                     if deferred_undo.is_none() {
                         finish_tree_op(shell, false, false, window, cx);
@@ -2285,32 +2318,22 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         )?;
                         let ai_err = sync_ai_moves(&ai_store, &outcome.moves, &ai_roots);
                         let reloads = read_outcome_reloads(&outcome, editors, true);
-                        Ok::<_, String>((outcome, reloads, changed, ai_err))
+                        Ok::<_, treeops::BatchError>((outcome, reloads, changed, ai_err))
                     })
                     .await;
                 let mut deferred_undo = None;
                 let _ = this.update_in(cx, |shell, window, cx| {
                     match res {
                         Ok((outcome, reloads, changed, ai_err)) => {
-                            let failed = outcome.failed.clone();
                             let count = outcome.rewritten_count;
+                            let moved = outcome.moves.len();
                             let applied =
                                 shell.apply_outcome_with_reloads(outcome, reloads, window, cx);
+                            let msg = applied.unify_report(changed, moved, count);
+                            shell.show_toast(with_ai_err(msg, ai_err.as_deref()), applied.recorded_move, cx);
                             deferred_undo = applied.deferred_undo;
-                            let total = count + applied.patched_count;
-                            let msg = with_ai_err(
-                                Shell::with_conflicts(
-                                    Shell::with_failed(
-                                        tf!("已统一 {changed} 篇笔记的名字，更新了 {total} 个文件", changed => changed, total => total),
-                                        &failed,
-                                    ),
-                                    applied.skipped_conflicts,
-                                ),
-                                ai_err.as_deref(),
-                            );
-                            shell.show_toast(msg, applied.recorded_move, cx);
                         }
-                        Err(e) => shell.show_toast(e, false, cx),
+                        Err(e) => show_batch_error(shell, e, cx),
                     }
                     if deferred_undo.is_none() {
                         finish_tree_op(shell, false, false, window, cx);
@@ -2620,18 +2643,9 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             });
             set_active_task(this_shell, task);
         }
-        TreeOpJob::UndoLastMove { index_origin } => {
-            let mismatch = index_origin.as_ref().is_some_and(|(_, pending)| {
-                with_tree_queue(this_shell, |q| {
-                    !q.has_last_move() || q.last_move_id() != pending.move_id
-                })
-            });
-            if mismatch {
-                pump_tree_op_queue(this_shell, window, cx);
-                return;
-            }
-            let Some(mut batch) = with_tree_queue(this_shell, |q| q.take_last_move()) else {
-                this_shell.show_toast(t("没有可撤销的改名或移动"), false, cx);
+        TreeOpJob::UndoLastMove { move_id, index_origin } => {
+            let Some(mut batch) = with_tree_queue(this_shell, |q| q.take_last_move(move_id)) else {
+                this_shell.show_toast(t("这次操作已无法撤销"), false, cx);
                 pump_tree_op_queue(this_shell, window, cx);
                 return;
             };
@@ -2662,11 +2676,9 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     clear_active_task(shell, false);
                     match res {
                         Ok((outcome, reloads, skipped, ai_err)) => {
-                            let notices = outcome.notices.clone();
                             with_tree_queue(shell, |q| q.bump_move_id());
                             let applied =
                                 shell.apply_outcome_with_reloads(outcome, reloads, window, cx);
-                            let conflicts = applied.skipped_conflicts;
                             if let Some((ed_id, pending)) = index_origin
                                 && let Some(ed) =
                                     shell.tabs.iter().find(|t| t.editor_id() == Some(ed_id)).and_then(|t| t.editor().cloned())
@@ -2691,7 +2703,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     cx.notify();
                                 });
                             }
-                            let mut msg = if skipped.is_empty() {
+                            let msg = if skipped.is_empty() {
                                 t("已撤销上次改名/移动").to_string()
                             } else {
                                 tf!(
@@ -2700,18 +2712,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     skipped.join(", ")
                                 )
                             };
-                            if !notices.is_empty() {
-                                msg.push_str(t("；"));
-                                msg.push_str(&notices.join(t("；")));
-                            }
-                            shell.show_toast(
-                                with_ai_err(
-                                    Shell::with_conflicts(msg, conflicts),
-                                    ai_err.as_deref(),
-                                ),
-                                false,
-                                cx,
-                            );
+                            shell.show_toast(with_ai_err(applied.report(msg), ai_err.as_deref()), false, cx);
                         }
                         Err((batch, e)) => {
                             with_tree_queue(shell, |q| q.restore_last_move(batch));

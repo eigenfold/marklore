@@ -631,7 +631,7 @@ impl Editor {
             && let Some(src) = self.modes.source.clone()
         {
             src.update(cx, |s, cx| s.apply_text_edits(&applied.applied_edits, cx));
-            let mut old_doc = std::mem::replace(&mut self.doc, Self::open_doc_for_file(&self.file, &applied.text));
+            let mut old_doc = self.replace_doc(Self::open_doc_for_file(&self.file, &applied.text));
             self.undo.materialize_raw_text(&mut old_doc);
             self.caret = sanitize_caret(&self.doc, self.caret.clone());
             self.anchor = None;
@@ -681,7 +681,7 @@ impl Editor {
         }
         let (new_doc, next_diff) = self.open_reader_doc(text);
         self.diff_offsets = next_diff;
-        let mut old = std::mem::replace(&mut self.doc, new_doc);
+        let mut old = self.replace_doc(new_doc);
         let new = &self.doc.blocks;
         let lo = old
             .blocks
@@ -3152,7 +3152,7 @@ impl Editor {
         self.drop_overlays_on_doc_replace(cx);
         self.drop_prop_edit();
         let (next_doc, next_diff) = self.open_reader_doc(&text);
-        let mut old_doc = std::mem::replace(&mut self.doc, next_doc);
+        let mut old_doc = self.replace_doc(next_doc);
         self.diff_offsets = next_diff;
         self.undo.materialize_raw_text(&mut old_doc);
         self.editable = self.doc.editable();

@@ -371,7 +371,7 @@ pub(crate) fn editor_dirty_for_sync(e: &Editor, cx: &App) -> bool {
         e.index_view.as_ref().is_some_and(|ix| ix.title_edit.is_some()),
         e.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some()),
         e.modes.source_pending,
-    )
+    ) || e.image_box_typed(cx)
 }
 
 /// Electron's `runCheckDisk`: `base` is the text the note was last read or

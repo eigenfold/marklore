@@ -266,14 +266,17 @@ fn replace_body(column: &mut Column, index: usize, count: usize, text: &str) -> 
 }
 
 fn block_text(doc: &Document, index: usize) -> Option<String> {
-    let e = doc.blocks.get(index)?;
-    Some(match e.origin.and_then(|k| doc.slots().get(k)).and_then(|s| Some((s.text.as_deref()?, &s.node))) {
+    Some(entry_text(doc, doc.blocks.get(index)?))
+}
+
+fn entry_text(doc: &Document, e: &Entry) -> String {
+    match e.origin.and_then(|k| doc.slots().get(k)).and_then(|s| Some((s.text.as_deref()?, &s.node))) {
         Some((source, origin)) if origin == &e.block => source.to_owned(),
         Some((source, origin)) => crate::read::with_ref_defs_arc(doc.ref_defs_arc(), || {
             crate::merge::merge(source, origin, &e.block)
         }),
         None => write::write_block(&e.block),
-    })
+    }
 }
 
 fn beside_block(doc: &Document, top: usize, image: LineImage, right: bool) -> Option<(Vec<Entry>, ImagePlace)> {
@@ -353,23 +356,47 @@ fn holds_its_container(doc: &Document, path: &ImageLine) -> bool {
 }
 
 /// `now`, the top-level block without the only image `at` of a list item or quote, if the note
-/// can hold it: the note is saved with it and opened again, and nothing but the image may be
-/// gone. `None` otherwise: beside a task's box a quote is the task's text, a lone `-` under text
-/// makes it a heading, and a block written anew respells its other items.
-/// The blank line beside the image may be all that made its list loose, so a list that does not
-/// save loose is tried as a tight one.
-fn saved_without_image(doc: &Document, at: &ImageLine, mut now: Entry) -> Option<Entry> {
+/// can hold it: the note is saved with it and opened again by `open`, and nothing but the image
+/// may be gone. `None` otherwise: beside a task's box a quote is the task's text, a lone `-` under
+/// text makes it a heading, and a block written anew respells its other items.
+/// The blank line between the image and what follows it in its item may be all that made the list
+/// loose, so a list that does not save loose is tried as a tight one.
+fn saved_without_image(
+    doc: &Document,
+    at: &ImageLine,
+    mut now: Entry,
+    open: impl Fn(&str) -> Document,
+) -> Option<Entry> {
     let image = doc.node(at)?;
     let image_text = write::write_block(image);
-    let is_index = doc.slots().iter().any(|s| matches!(s.node, Block::Raw { kind: RawKind::IndexRun, .. }));
-    let open = |text: &str| if is_index { Document::open_index(text) } else { Document::open(text) };
-    let before = doc.save();
-    let was = open(&before);
-    let mut edited = doc.clone();
+    let beside = has_beside(doc, at)?;
+    let cuts = |before: &str, after: &str| cuts_only(before, after, &image_text, beside);
+    let (before, ranges) = doc.save_with_ranges();
+    let old = ranges.get(at.block)?.clone();
+    // Copying and opening a long note is slow: only what the block's own text allows gets there.
+    let (mut edited, mut opened): (Option<Document>, Option<Document>) = (None, None);
     let mut saves = |now: &Entry| {
+        // Where an equal block of the file lends its text, the block's own says nothing.
+        let borrowed = doc.slots().iter().any(|slot| slot.node == now.block);
+        if !borrowed && !cuts(&before[old.clone()], &entry_text(doc, now)) {
+            return false;
+        }
+        let edited = edited.get_or_insert_with(|| doc.clone());
         edited.blocks[at.block] = now.clone();
-        let after = edited.save();
-        cuts_only(&before, &after, &image_text) && lacks_only(&was, &open(&after), at, image)
+        let (after, ranges) = edited.save_with_ranges();
+        let new = ranges[at.block].clone();
+        // What stands around the block stays, the blank lines next to it included.
+        if before[..old.start] != after[..new.start]
+            || before[old.end..] != after[new.end..]
+            || !cuts(&before[old.clone()], &after[new])
+        {
+            return false;
+        }
+        let after = open(&after);
+        // A note without edits is already what its text opens as, unless it was renamed to or
+        // from a folder's index.
+        is_as_opened(doc) && lacks_only(doc, &after, at, image)
+            || lacks_only(opened.get_or_insert_with(|| open(&before)), &after, at, image)
     };
     if saves(&now) {
         return Some(now);
@@ -382,17 +409,44 @@ fn saved_without_image(doc: &Document, at: &ImageLine, mut now: Entry) -> Option
     saves(&now).then_some(now)
 }
 
+fn is_as_opened(doc: &Document) -> bool {
+    doc.editable()
+        && doc.blocks.len() == doc.slots().len()
+        && doc.blocks.iter().zip(doc.slots()).enumerate().all(|(i, (e, slot))| e.origin == Some(i) && e.block == slot.node)
+}
+
+/// Whether the list item or quote holding the block at `at` has something before it, and after
+/// it. An empty paragraph is not saved, so it does not count.
+fn has_beside(doc: &Document, at: &ImageLine) -> Option<(bool, bool)> {
+    let (&last, holder) = at.steps.split_last()?;
+    let (blocks, child) = match (block_at(&doc.blocks.get(at.block)?.block, holder)?, last) {
+        (Block::List { items, .. }, Step::List(item, child)) => (&items.get(item)?.blocks, child),
+        (Block::Quote(children), Step::Quote(child)) => (children, child),
+        _ => return None,
+    };
+    let saved = |block: &Block| *block != Block::empty_paragraph();
+    Some((blocks.get(..child)?.iter().any(saved), blocks.get(child + 1..)?.iter().any(saved)))
+}
+
 /// Whether `after` is `before` with one piece cut out: `image`, and beside it only indent, quote
-/// marks and line breaks.
-fn cuts_only(before: &str, after: &str, image: &str) -> bool {
+/// marks and line breaks. A line break goes only on a side where the image's own item or quote
+/// has something (`beside`: before, after); elsewhere it parts what stays, such as two items.
+fn cuts_only(before: &str, after: &str, image: &str, beside: (bool, bool)) -> bool {
     let (before, after) = (before.as_bytes(), after.as_bytes());
     let Some(cut) = before.len().checked_sub(after.len()) else { return false };
     let start = before.iter().zip(after).take_while(|(a, b)| a == b).count();
     let end = before.iter().rev().zip(after.iter().rev()).take_while(|(a, b)| a == b).count();
-    let shown = |b: &&u8| !matches!(**b, b' ' | b'\t' | b'\r' | b'\n' | b'>');
+    let shown = |b: &u8| !matches!(*b, b' ' | b'\t' | b'\r' | b'\n' | b'>');
     // Where the text around the cut repeats, the same cut can be made at several places.
-    (after.len() - end..=start)
-        .any(|from| before[from..from + cut].iter().filter(shown).eq(image.as_bytes().iter().filter(shown)))
+    (after.len() - end..=start).any(|from| {
+        let piece = &before[from..from + cut];
+        let (Some(first), Some(last)) = (piece.iter().position(shown), piece.iter().rposition(shown)) else {
+            return false;
+        };
+        piece.iter().filter(|&b| shown(b)).eq(image.as_bytes().iter().filter(|&b| shown(b)))
+            && (beside.0 || !piece[..first].contains(&b'\n'))
+            && (beside.1 || !piece[last..].contains(&b'\n'))
+    })
 }
 
 /// Whether the opened note `now` is `was` without `image`, the only one of the list item or
@@ -614,14 +668,15 @@ pub fn edit_image_attrs(doc: &Document, at: ImagePlace, src: &str, alt: &str, ti
 /// Removes image `at` from its line/block (collapsing columns or keeping an
 /// empty paragraph if it was the sole block of the document). `None` when the
 /// note could not be saved without the only image of a list item or quote
-/// (`saved_without_image`).
-pub fn remove_image(doc: &Document, at: ImagePlace) -> Option<LayoutEdit> {
+/// (`saved_without_image`); `open` reads a text the way this note is opened, as a folder's index
+/// or not.
+pub fn remove_image(doc: &Document, at: ImagePlace, open: impl Fn(&str) -> Document) -> Option<LayoutEdit> {
     let line = document_line(doc, &at.line)?;
     let top = at.line.block;
     let only = line.images.len() == 1 && matches!(at.line.steps.last(), Some(Step::List(..) | Step::Quote(_)));
     let mut entries = remove(doc, &at, line)?;
     if only {
-        entries = vec![saved_without_image(doc, &at.line, entries.pop()?)?];
+        entries = vec![saved_without_image(doc, &at.line, entries.pop()?, open)?];
     }
     if entries.is_empty() && doc.blocks.len() == 1 {
         entries.push(entry(Block::empty_paragraph()));
@@ -802,7 +857,7 @@ mod tests {
             updated.images[0].width = Some("50%".into());
             replace_document_line(doc, line.clone(), updated, Some(0))
         });
-        check(src, &src.replace("![A](a.png)\n\n", ""), |doc| remove_image(doc, at.clone()));
+        check(src, &src.replace("![A](a.png)\n\n", ""), |doc| remove_image(doc, at.clone(), Document::open));
         let mut doc = Document::open(src);
         assert!(move_beside(&doc, at.clone(), SideTarget::Block(0), true).is_none());
         assert!(move_out_to_gap(&doc, at, 0).is_none());
@@ -826,7 +881,7 @@ mod tests {
         let removed = |src: &str, step: Step| {
             let mut doc = Document::open(src);
             let line = ImageLine { block: 0, steps: vec![step], cell: None };
-            remove_image(&doc, ImagePlace { line, index: 0 }).expect("removal").apply(&mut doc);
+            remove_image(&doc, ImagePlace { line, index: 0 }, Document::open).expect("removal").apply(&mut doc);
             doc
         };
         let task = removed("- [x] ![A](a.png)\n- [ ] Next\n", Step::List(0, 0));
@@ -844,7 +899,7 @@ mod tests {
                 let doc = Document::open(&src);
                 let line = ImageLine { block, steps: steps.to_vec(), cell: None };
                 assert!(document_line(&doc, &line).is_some(), "no image in {src:?}");
-                assert!(remove_image(&doc, ImagePlace { line, index: 0 }).is_none(), "removed from {src:?}");
+                assert!(remove_image(&doc, ImagePlace { line, index: 0 }, Document::open).is_none(), "removed from {src:?}");
                 assert_eq!(doc.save(), src);
             }
         };
@@ -878,6 +933,53 @@ mod tests {
         let twin = "- keep\n\n  [r]: /url\n\n- b\n- c\n\n  ![A](a.png)\n\n# H\n\n- keep\n- b\n\n- c\n\n[go][r]\n";
         refused(twin, &[Step::List(2, 1)]);
         refused("> ![A](a.png)\n>\n> keep _b_\n\n> keep *b*\n", &[Step::Quote(0)]);
+        // The blank line parts the emptied item from the next one, and the list is loose by it.
+        refused("- b\n- ![A](a.png)\n\n- b\n", &[Step::List(1, 0)]);
+        // What is left is the quote further down, which has fewer blank lines after it.
+        refused("> keep\n>\n> ![A](a.png)\n\n\n# H\n\n> keep\n\n# Z\n", &[Step::Quote(1)]);
+    }
+
+    #[test]
+    fn a_removal_is_checked_the_way_the_note_opens() {
+        let removed = |src: &str, block: usize, step: Step, opened: fn(&str) -> Document, open: fn(&str) -> Document| {
+            let mut doc = opened(src);
+            let line = ImageLine { block, steps: vec![step], cell: None };
+            remove_image(&doc, ImagePlace { line, index: 0 }, open)?.apply(&mut doc);
+            Some(doc.save())
+        };
+        // Without the image the text of the item is an entry of the index.
+        let src = "- ![A](a.png)\n\n  [Text](page.md)\n";
+        assert_eq!(removed(src, 0, Step::List(0, 0), Document::open_index, Document::open_index), None);
+        assert_eq!(removed(src, 0, Step::List(0, 0), Document::open, Document::open).as_deref(), Some("- [Text](page.md)\n"));
+        let src = "- [Page](page.md)\n\n> ![A](a.png)\n>\n> Body\n";
+        // The second was renamed to an index while it was open.
+        for opened in [Document::open_index as fn(&str) -> Document, Document::open] {
+            let saved = removed(src, 1, Step::Quote(0), opened, Document::open_index);
+            assert_eq!(saved.as_deref(), Some("- [Page](page.md)\n\n> Body\n"));
+        }
+    }
+
+    #[test]
+    fn a_removal_opens_the_whole_note_no_more_than_it_needs() {
+        let opened = |src: &str, step: Step, edited: bool| {
+            let mut doc = Document::open(src);
+            if edited {
+                doc.insert_text(&crate::edit::Caret { path: ImageLine::top(1), at: 3 }, "!");
+            }
+            let count = std::cell::Cell::new(0);
+            let line = ImageLine { block: 0, steps: vec![step], cell: None };
+            let edit = remove_image(&doc, ImagePlace { line, index: 0 }, |text| {
+                count.set(count.get() + 1);
+                Document::open(text)
+            });
+            (edit.is_some(), count.get())
+        };
+        let respelled = "- [x] ![A](a.png)\n- [ ] Next _b_\n\nEnd\n";
+        assert_eq!(opened(respelled, Step::List(0, 0), false), (false, 0));
+        assert_eq!(opened(respelled, Step::List(0, 0), true), (false, 0));
+        let plain = "> ![A](a.png)\n>\n> Body\n\nEnd\n";
+        assert_eq!(opened(plain, Step::Quote(0), false), (true, 1));
+        assert_eq!(opened(plain, Step::Quote(0), true), (true, 2));
     }
 
     #[test]
@@ -894,12 +996,12 @@ mod tests {
             ("> ![A](a.png)\n", &[Step::Quote(0)][..], "> \n"),
             ("> ![A](a.png)\n>\n> Body\n", &[Step::Quote(0)][..], "> Body\n"),
             ("> - [x] ![A](a.png)\n> - Next _b_\n", &quoted[..], "> - [x] \n> - Next _b_\n"),
-            // The blank line beside the image goes with it.
-            ("- b\n- ![A](a.png)\n\n- b\n", &[Step::List(1, 0)][..], "- b\n- \n- b\n"),
+            // The blank lines before the image go with it, those between the items stay.
+            ("- a\n\n  ![A](a.png)\n\n\n- b\n", &[Step::List(0, 1)][..], "- a\n\n\n- b\n"),
         ] {
             let mut doc = Document::open(src);
             let line = ImageLine { block: 0, steps: steps.to_vec(), cell: None };
-            remove_image(&doc, ImagePlace { line, index: 0 }).unwrap_or_else(|| panic!("refused in {src:?}")).apply(&mut doc);
+            remove_image(&doc, ImagePlace { line, index: 0 }, Document::open).unwrap_or_else(|| panic!("refused in {src:?}")).apply(&mut doc);
             assert_eq!(doc.save(), saved);
             // Opened again: the blocks there were, without the image.
             let reopened = Document::open(saved);
@@ -951,7 +1053,7 @@ mod tests {
                         let mut doc = Document::open(&src);
                         let before = doc.blocks.clone();
                         let line = ImageLine { block: 0, steps: steps.to_vec(), cell: None };
-                        remove_image(&doc, ImagePlace { line, index: 0 })
+                        remove_image(&doc, ImagePlace { line, index: 0 }, Document::open)
                             .unwrap_or_else(|| panic!("refused in {src:?}"))
                             .apply(&mut doc);
                         let saved = doc.save();
@@ -985,7 +1087,7 @@ mod tests {
         doc.blocks.insert(1, entry(Block::empty_paragraph()));
         let line = ImageLine { block: 2, steps: vec![Step::List(0, 0)], cell: None };
         let before = doc.save();
-        remove_image(&doc, ImagePlace { line, index: 0 }).expect("removal").apply(&mut doc);
+        remove_image(&doc, ImagePlace { line, index: 0 }, Document::open).expect("removal").apply(&mut doc);
         assert_eq!(doc.save(), before.replace("![A](a.png)", ""));
     }
 
@@ -995,7 +1097,7 @@ mod tests {
             let src = format!("<details open>\n<summary>S</summary>\n\n![A](a.png){gap}![B](b.png)\n\n</details>\n");
             let mut doc = Document::open(&src);
             let line = ImageLine { block: 0, steps: vec![Step::Details(1)], cell: None };
-            remove_image(&doc, ImagePlace { line: line.clone(), index: 0 }).expect("removal").apply(&mut doc);
+            remove_image(&doc, ImagePlace { line: line.clone(), index: 0 }, Document::open).expect("removal").apply(&mut doc);
             let left = document_line(&doc, &line).expect("still a line of images");
             assert_eq!(left.images.iter().map(|i| i.src.as_str()).collect::<Vec<_>>(), ["b.png"]);
         }
@@ -1013,7 +1115,7 @@ mod tests {
             replace_document_line(doc, path.clone(), line, Some(0))
         });
         check(&src, &src.replace(&format!("{first}  "), ""), |doc| {
-            remove_image(doc, ImagePlace { line: path, index: 0 })
+            remove_image(doc, ImagePlace { line: path, index: 0 }, Document::open)
         });
     }
 
@@ -1230,11 +1332,11 @@ mod tests {
 
     #[test]
     fn remove_image_handles_single_multi_row_and_columns() {
-        check("![A](a.png)\n", "\n", |doc| remove_image(doc, place(0, None, 0)));
+        check("![A](a.png)\n", "\n", |doc| remove_image(doc, place(0, None, 0), Document::open));
         check("Keep\n\n![A](a.png)\n\nTail\n", "Keep\n\nTail\n", |doc| {
-            remove_image(doc, place(1, None, 0))
+            remove_image(doc, place(1, None, 0), Document::open)
         });
-        check(ROW, "![B](b.png)", |doc| remove_image(doc, place(0, None, 0)));
-        check(COLS, "**Text**", |doc| remove_image(doc, place(0, Some((1, 0)), 0)));
+        check(ROW, "![B](b.png)", |doc| remove_image(doc, place(0, None, 0), Document::open));
+        check(COLS, "**Text**", |doc| remove_image(doc, place(0, Some((1, 0)), 0), Document::open));
     }
 }

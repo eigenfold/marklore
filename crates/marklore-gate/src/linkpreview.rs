@@ -2499,15 +2499,7 @@ impl Editor {
         let need_source = anchor_opt
             .as_deref()
             .is_some_and(|a| parse_line_col_anchor(a).is_some());
-        let live_self = Some(LivePreviewDoc {
-            doc: self.doc.clone(),
-            places: self.places.clone(),
-            footnotes: Arc::clone(&self.footnotes),
-            doc_rev: self.doc_rev,
-            draft: self.dirty,
-            same_scale: true,
-            source: need_source.then(|| self.doc.save()),
-        });
+        let live_self = Some(LivePreviewDoc::of(self, need_source));
         let host_file = self.file.clone();
         let lib_root = self.library_root.clone();
         let return_focus = Some(self.focus.clone());
