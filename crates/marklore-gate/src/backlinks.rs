@@ -1446,7 +1446,9 @@ impl Editor {
         if prev_counts != next_counts {
             self.outline_dirty = true;
             // The row waiting for its preview may be another entry now.
-            self.stop_backlinks_wait();
+            if let Some(open) = self.backlinks.card.as_mut() {
+                open.peek.stop_waiting();
+            }
         }
         let close_card = self
             .backlinks
