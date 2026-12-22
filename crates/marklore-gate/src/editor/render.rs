@@ -955,6 +955,9 @@ impl Render for Editor {
                             if !crate::smooth_scroll::is_capture(phase) {
                                 return;
                             }
+                            if zoomer.read(cx).has_peek_wait() {
+                                zoomer.update(cx, |e, cx| e.stop_peek_waits(cx));
+                            }
                             // The diagram viewer takes the wheel itself (zoom).
                             if zoomer.read(cx).diagram_viewer.is_some() {
                                 return;

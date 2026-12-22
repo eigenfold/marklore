@@ -706,6 +706,80 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn a_press_a_menu_or_a_shortcut_ends_the_normal_link_hover_wait() {
+        use gpui::{Modifiers, MouseButton, VisualTestContext};
+
+        let dir = std::env::temp_dir().join(format!("marklore-prose-hover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("here.md");
+        std::fs::write(&path, "# Here\n\nSee [this note](here.md).\n").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            crate::find::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |w, cx| {
+            w.set_scroll_layers(false);
+            crate::shell::Shell::new(Some(path), Default::default(), style, "test-hover", 100, settings, w, cx)
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
+        vcx.run_until_parked();
+        let pending = |vcx: &mut VisualTestContext| vcx.update(|_, cx| ed.read(cx).prose_peek.has_pending());
+        let hover = |vcx: &mut VisualTestContext| {
+            vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+            let pos = vcx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                let (bounds, layout) = &ed.read(cx).painted[&TextPath::top(1)];
+                bounds.origin + layout.rects(layout.links[0].0.clone())[0].center()
+            });
+            vcx.simulate_mouse_move(pos, None, Modifiers::default());
+            assert!(pending(vcx));
+            pos
+        };
+        let stays_closed = |vcx: &mut VisualTestContext| {
+            vcx.executor().advance_clock(DEFAULT_DELAY * 2);
+            vcx.run_until_parked();
+            assert!(!pending(vcx));
+            assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()));
+        };
+
+        hover(vcx);
+        vcx.executor().advance_clock(DEFAULT_DELAY * 2);
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_prose_active()));
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.dismiss_link_preview(false, cx)));
+
+        for button in [MouseButton::Left, MouseButton::Right] {
+            let pos = hover(vcx);
+            vcx.simulate_mouse_down(pos, button, Modifiers::default());
+            assert!(!pending(vcx));
+            vcx.simulate_mouse_up(pos, button, Modifiers::default());
+            stays_closed(vcx);
+        }
+        assert!(vcx.update(|_, cx| ed.read(cx).ctx_menu.is_some()));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_ctx_menu(true, w, cx)));
+        hover(vcx);
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_ctx_menu(point(px(40.0), px(500.0)), w, cx)));
+        stays_closed(vcx);
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_ctx_menu(true, w, cx)));
+        hover(vcx);
+        vcx.simulate_modifiers_change(Modifiers { control: true, ..Default::default() });
+        assert!(pending(vcx));
+        vcx.simulate_keystrokes("ctrl-f");
+        assert!(!pending(vcx));
+        stays_closed(vcx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn a_note_not_drawn_since_its_reload_is_previewed_with_its_new_definitions() {
         gpui::TestAppContext::single().update(|cx| {
             let ed = crate::editor::state_tests::test_editor("Note.md".into(), "a\n", cx);

@@ -54,7 +54,7 @@ use self::prep::{
     prepare_disk_preview_fast, prepare_live_preview_payload, preview_height_hints, preview_name,
     read_file_stamp, try_cached_disk_preview,
 };
-pub(crate) use self::list_peek::{ContentsRow, ListPeek, list_peek_hover_blocked, resting_pointer, wait_to_peek};
+pub(crate) use self::list_peek::{ContentsRow, ListPeek, contents_events, list_peek_hover_blocked, page_allows_peek, resting_pointer, wait_to_peek};
 pub(crate) use self::prep::{LivePreviewDoc, PeekHitHighlight, footnotes_now, preview_path_label};
 #[cfg(feature = "shot")]
 pub(crate) use self::prep::PreviewTiming;
@@ -2360,6 +2360,7 @@ impl Editor {
         hit: HoveredLink,
         pos: Point<Pixels>,
         delay: Duration,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let same_as_hovered = self
@@ -2403,21 +2404,20 @@ impl Editor {
                 });
             }));
         }
-        self.prose_peek.pending = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
+        self.prose_peek.pending = Some(list_peek::after_rest(delay, true, window, cx, move |this, pointer, window, cx| {
             let _ = this.update(cx, |ed, cx| {
                 if ed.prose_peek.hover_gen != gen_id {
                     return;
                 }
-                let Some(cur) = ed.prose_peek.hovered.clone() else {
+                let Some(cur) = pointer.and_then(|at| ed.preview_link_at(at, cx))
+                    .filter(|h| h.path == hit.path && h.range == hit.range && h.dest == hit.dest)
+                else {
+                    ed.end_link_wait(cx);
                     return;
                 };
-                if cur.path != hit.path || cur.range != hit.range {
-                    return;
-                }
                 if let Some(extra) = ed.prose_peek.selected_at.and_then(|t| SELECTION_QUIET.checked_sub(t.elapsed())) {
                     if !extra.is_zero() {
-                        ed.arm_link_preview(hit, pos, extra, cx);
+                        ed.arm_link_preview(hit, pos, extra, window, cx);
                         return;
                     }
                 }
@@ -2550,6 +2550,7 @@ impl Editor {
         &mut self,
         ev: &MouseMoveEvent,
         over_editor: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.preview_holds_grant_dialog(cx) {
@@ -2574,23 +2575,9 @@ impl Editor {
         }
 
         let mode = crate::settings::current().link_preview;
-        if !over_editor
-            || mode == LinkPreviewMode::Off
-            || self.dragging
-            || ev.pressed_button.is_some()
-            || self.ctx_menu.is_some()
-            || self.modal_dialog.is_some()
-            || self.backlinks.repair_dialog.is_some()
-            || self.link_box.is_some()
-            || self.find_bar_bounds().is_some_and(|b| b.contains(&ev.position))
-            || !self.list.viewport_bounds().contains(&ev.position)
-        {
-            self.prose_peek.dismissed_key = None;
-            self.schedule_preview_leave(cx);
-            return false;
-        }
-
-        let Some(hit) = self.link_at_point(ev.position) else {
+        let Some(hit) = (over_editor && mode != LinkPreviewMode::Off && ev.pressed_button.is_none())
+            .then(|| self.preview_link_at(ev.position, cx)).flatten()
+        else {
             self.prose_peek.dismissed_key = None;
             self.schedule_preview_leave(cx);
             return false;
@@ -2652,7 +2639,7 @@ impl Editor {
         if !prose_visible {
             self.prose_peek.opened_by_focus = false;
         }
-        self.arm_link_preview(hit, ev.position, delay, cx);
+        self.arm_link_preview(hit, ev.position, delay, window, cx);
         true
     }
 
@@ -2679,9 +2666,14 @@ impl Editor {
         &mut self,
         ctrl: bool,
         pointer: Option<Point<Pixels>>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let mode = crate::settings::current().link_preview;
+        if ctrl && pointer.is_none() {
+            self.stop_hover_link_wait(cx);
+            return;
+        }
         if mode == LinkPreviewMode::Hover && ctrl && self.prose_peek.pending.is_some() && !self.is_preview_visible(cx) {
             // Ctrl down during the dwell: the card opens after at most
             // `CTRL_DELAY`, the underline filling on from where it is.
@@ -2691,7 +2683,7 @@ impl Editor {
                 (self.prose_peek.hovered.clone(), self.prose_peek.rest_from, dwell)
                 && left > CTRL_DELAY
             {
-                self.arm_link_preview(hit, pos, CTRL_DELAY, cx);
+                self.arm_link_preview(hit, pos, CTRL_DELAY, window, cx);
                 self.prose_peek.mark.borrow_mut().resume(filled, now);
             }
         }
@@ -2699,39 +2691,27 @@ impl Editor {
             return;
         }
         if !ctrl {
-            self.stop_ctrl_link_wait(cx);
+            self.stop_hover_link_wait(cx);
             return;
         }
-        if self.is_preview_visible(cx)
-            || self.prose_peek.pending.is_some()
-            || self.dragging
-            || self.ctx_menu.is_some()
-            || self.link_box.is_some()
-            || self.has_l3_modal()
-        {
+        if self.is_preview_visible(cx) || self.prose_peek.pending.is_some() {
             return;
         }
         // The link the pointer came to rest on, if the text under it is still that link.
         if let (Some(pos), Some(rested)) = (pointer, self.prose_peek.hovered.as_ref())
-            && self.list.viewport_bounds().contains(&pos)
-            && !self.preview_overlay_contains(pos, cx)
-            && let Some(hit) = self.link_at_point(pos)
+            && let Some(hit) = self.preview_link_at(pos, cx)
             && hit.path == rested.path
             && hit.range == rested.range
             && is_preview_eligible(&hit.dest)
         {
             self.prose_peek.dismissed_key = None;
-            self.arm_link_preview(hit, pos, CTRL_DELAY, cx);
+            self.arm_link_preview(hit, pos, CTRL_DELAY, window, cx);
         }
     }
 
-    /// Ctrl went up, or was part of a shortcut: the preview that waited for it
-    /// stays closed. The link stays the hovered one, for the next time.
-    pub(crate) fn stop_ctrl_link_wait(&mut self, cx: &mut Context<Self>) {
-        if crate::settings::current().link_preview != LinkPreviewMode::Ctrl
-            || self.prose_peek.pending.is_none()
-            || self.prose_peek.focused_link.is_some()
-        {
+    /// Stop a pointer wait in either mode, preserving keyboard focus and the hovered link.
+    pub(crate) fn stop_hover_link_wait(&mut self, cx: &mut Context<Self>) {
+        if self.prose_peek.pending.is_none() || self.prose_peek.focused_link.is_some() {
             return;
         }
         self.end_link_wait(cx);

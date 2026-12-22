@@ -1745,7 +1745,7 @@ impl Shell {
         pk.update(cx, |p, cx| p.is_search_active() && p.dismiss(false, None, cx));
     }
 
-    fn stop_sidebar_wait(&mut self) -> bool {
+    pub(crate) fn stop_sidebar_wait(&mut self) -> bool {
         self.tree.as_mut().is_some_and(|tree| tree.preview.stop_waiting())
     }
 
@@ -1814,14 +1814,14 @@ impl Shell {
         Some(self.tree.as_ref()?.scroll.0.borrow().base_handle.bounds())
     }
 
-    fn is_over_sidebar_list(&self, pos: Point<Pixels>) -> bool {
+    pub(crate) fn is_over_sidebar_list(&self, pos: Point<Pixels>) -> bool {
         self.sidebar_visible && self.sidebar_list_bounds().is_some_and(|b| b.contains(&pos))
     }
 
-    /// Whether a dialog, or a menu of the sidebar or the tabs, is open above
-    /// the rows and the page: no preview opens then.
-    fn is_peek_blocked(&self, cx: &gpui::App) -> bool {
+    /// Menus and dialogs block hover previews throughout the window.
+    pub(crate) fn is_peek_blocked(&self, cx: &gpui::App) -> bool {
         self.has_l3_modal(cx) || self.tree_menu.is_some() || self.tab_ext.menu.is_some()
+            || self.editor().is_some_and(|ed| ed.read(cx).blocks_hover_peek())
     }
 
     /// The row at `pos` that can show its note in a card.
@@ -1834,11 +1834,15 @@ impl Shell {
         Some(PeekSourceKind::TreeRow { path })
     }
 
+    pub(crate) fn sidebar_waiting(&self) -> bool {
+        self.tree.as_ref().is_some_and(|tree| tree.preview.is_waiting())
+    }
+
     /// Whether a move, or a change of Ctrl, at `pos` can matter to the
     /// previews of the sidebar's rows.
     fn list_peek_wants(&self, pos: Point<Pixels>, ctrl: bool, cx: &gpui::App) -> bool {
         let pk = self.note_peek().read(cx);
-        self.tree.as_ref().is_some_and(|tree| tree.preview.is_waiting())
+        self.sidebar_waiting()
             || pk.is_sidebar_active()
             || (ctrl && self.is_over_sidebar_list(pos))
             || (pk.has_leave_timer() && pk.card_bounds().is_some_and(|b| b.contains(&pos)))
@@ -1847,7 +1851,7 @@ impl Shell {
     /// Follows the pointer over the tree or the search results: with Ctrl
     /// held, the note of the row it rests on opens in a card, which closes
     /// again soon after the pointer has left both.
-    fn hover_list_peek(&mut self, pos: Point<Pixels>, ctrl: bool, pressed: bool, viewport_w: f32, cx: &mut Context<Self>) {
+    fn hover_list_peek(&mut self, pos: Point<Pixels>, ctrl: bool, pressed: bool, window: &Window, cx: &mut Context<Self>) {
         let pk = self.note_peek().clone();
         if pk.read(cx).holds_grant_dialog() {
             self.stop_sidebar_wait();
@@ -1878,13 +1882,16 @@ impl Shell {
             return;
         };
         let rested = row.clone();
-        let task = wait_to_peek(&pk, cx, move |shell: &mut Self, cx| {
+        let viewport_w = f32::from(window.viewport_size().width);
+        let task = wait_to_peek(&pk, &row, window, cx, move |shell: &mut Self, pointer, cx| {
             let tree = shell.tree.as_mut()?;
             if !tree.preview.finish_wait(&rested) || tree.is_dragging_or_resizing() {
                 return None;
             }
+            let pos = pointer?;
             // The rows may have changed under the pointer meanwhile.
             if shell.is_peek_blocked(cx)
+                || shell.note_peek().read(cx).contains_pointer(pos)
                 || !shell.is_over_sidebar_list(pos)
                 || shell.sidebar_note_at(pos).as_ref() != Some(&rested)
             {
@@ -1918,12 +1925,12 @@ impl Shell {
         let ctrl = crate::keys::primary_or_ctrl(&ev.modifiers);
         let pos = pointer.unwrap_or_else(|| window.mouse_position());
         if self.sidebar_visible && (pointer.is_some() || !ctrl) && self.list_peek_wants(pos, ctrl, cx) {
-            self.hover_list_peek(pos, ctrl, false, f32::from(window.viewport_size().width), cx);
+            self.hover_list_peek(pos, ctrl, false, window, cx);
         }
         // What lies above the page keeps Ctrl from it.
-        let pointer = pointer.filter(|&pos| !ctrl || !(self.is_peek_blocked(cx) || self.is_over_sidebar_list(pos)));
+        let pointer = pointer.filter(|&pos| !ctrl || self.allows_page_peek(pos, cx));
         let ctrl_on_page = ctrl && pointer.is_some();
-        self.note_peek().clone().update(cx, |p, cx| p.follow_contents(ctrl_on_page, pos, cx));
+        self.note_peek().clone().update(cx, |p, cx| p.follow_contents(ctrl_on_page, pos, window, cx));
         if let Some(ed) = self.editor().cloned() {
             ed.update(cx, |ed, cx| ed.on_link_modifiers_changed(ctrl, pointer, window, cx));
         }
@@ -2379,8 +2386,7 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bo
                         s.tree_drag_end(None, window, cx);
                     }
                 }
-                let vw = f32::from(window.viewport_size().width);
-                s.hover_list_peek(ev.position, ctrl, ev.pressed_button.is_some(), vw, cx);
+                s.hover_list_peek(ev.position, ctrl, ev.pressed_button.is_some(), window, cx);
             });
         });
         // A Ctrl+click opens the row's note; its preview must not follow.
