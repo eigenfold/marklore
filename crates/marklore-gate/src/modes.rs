@@ -946,14 +946,15 @@ impl Editor {
         let had_source = self.modes.source.is_some();
         let was_editable = self.editable;
         let d = self.pane_decision();
+        if !d.rich_active && was_editable {
+            // What is typed in an open field is written only while the note can be edited.
+            self.leave_tab(window, cx);
+        }
         self.editable = d.rich_active;
         if self.editable {
             self.clear_fm_card_caret_for_edit();
         }
         if d.source_pane_shown {
-            if !d.rich_active && was_editable {
-                self.leave_tab(window, cx);
-            }
             if !had_source {
                 let text = self.note_text();
                 let top = self.list.logical_scroll_top().item_ix;

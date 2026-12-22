@@ -436,6 +436,9 @@ pub struct FindInput {
     sel: Range<usize>,
     reversed: bool,
     pub marked: Option<Range<usize>>,
+    /// What the IME showed when `marked` was last written.
+    #[cfg(windows)]
+    native_preedit: Option<crate::win_ime::Composition>,
     placeholder: SharedString,
     editor: Option<WeakEntity<Editor>>,
     scroll_x: Rc<Cell<Pixels>>,
@@ -479,6 +482,8 @@ impl FindInput {
             sel: 0..0,
             reversed: false,
             marked: None,
+            #[cfg(windows)]
+            native_preedit: None,
             placeholder,
             editor,
             scroll_x: Rc::new(Cell::new(px(0.0))),
@@ -569,6 +574,19 @@ impl FindInput {
         self.reversed = false;
         self.marked = None;
         self.scroll_x.set(px(0.0));
+        cx.notify();
+    }
+
+    /// Ends an open composition with its text as it stands, in the field and in the IME: a later
+    /// result of the IME would be typed a second time, wherever the caret is by then.
+    pub(crate) fn end_composition(&mut self, cx: &mut Context<Self>) {
+        if !ime_unmark(&mut self.marked) {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(ime) = self.native_preedit.take() {
+            cx.spawn(async move |_, _| ime.cancel()).detach();
+        }
         cx.notify();
     }
 
@@ -1178,6 +1196,8 @@ impl EntityInputHandler for FindInput {
             return;
         }
         self.drag.stop();
+        #[cfg(windows)]
+        { self.native_preedit = crate::win_ime::Composition::current(); }
         if ime_replace_and_mark(
             &mut self.text,
             &mut self.sel,
