@@ -16,7 +16,7 @@ use marklore_core::i18n::t;
 
 use super::Editor;
 use crate::bubble::BubbleAction;
-use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
+use crate::ctxmenu::{ListEdge, ListStep, MenuRow, menu_panel, step_list_cursor};
 use crate::floating::{FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{
@@ -874,87 +874,60 @@ impl Editor {
         if self.has_l3_modal() {
             return None;
         }
-        let p = crate::theme::palette();
         let current_level = self.current_toolbar_heading(cx);
-        let menu = elevation::apply_depth(
-            div()
-                .id("toolbar-heading-style")
-                .key_context("ToolbarStyleMenu")
-                .track_focus(&menu_state.focus)
-                .on_action(cx.listener(|e, _: &StyleMenuUp, _, cx| e.step_style_menu(Some(false), false, cx)))
-                .on_action(cx.listener(|e, _: &StyleMenuDown, _, cx| e.step_style_menu(Some(true), false, cx)))
-                .on_action(cx.listener(|e, _: &StyleMenuHome, _, cx| e.step_style_menu(None, false, cx)))
-                .on_action(cx.listener(|e, _: &StyleMenuEnd, _, cx| e.step_style_menu(None, true, cx)))
-                .on_action(cx.listener(|e, _: &StyleMenuConfirm, w, cx| {
-                    cx.stop_propagation();
-                    if let Some(level) = e.toolbar.style_menu.as_ref().map(|m| m.selected) {
-                        e.set_toolbar_heading(level as u8, w, cx);
-                    }
-                }))
-                .on_action(cx.listener(|e, _: &StyleMenuClose, w, cx| {
-                    cx.stop_propagation();
-                    e.close_style_menu(true, w, cx);
-                }))
-                .on_key_down(|_, _, cx| cx.stop_propagation())
-                .occlude()
-                .cursor(CursorStyle::Arrow)
-                .min_w(min_w)
-                .p(px(space::S1))
-                .rounded(px(radius::MD))
-                .flex()
-                .flex_col()
-                .bg(p.paper)
-                .text_color(p.ink)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_mouse_down_out(cx.listener(|e, ev: &gpui::MouseDownEvent, w, cx| {
-                    if e.toolbar
-                        .bounds
-                        .style
-                        .get()
-                        .is_none_or(|rect| !rect.contains(&ev.position))
-                    {
-                        e.close_style_menu(false, w, cx);
-                    }
-                })),
-            elevation::Elevation::L2,
-            crate::theme::current(),
-        )
-        .children(LEVELS.into_iter().enumerate().map(|(level, (id, label))| {
-            let is_sel = menu_state.selected == level;
-            let is_current = current_level == level;
-            let show_kb_ring = is_sel && window.last_input_was_keyboard();
-            let row = div()
-                .id(id)
-                .relative()
-                .h(px(layout::ROW_H))
-                .px(px(space::S2))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S2))
-                .rounded(px(radius::SM))
-                .cursor_pointer()
-                .when(is_sel, |d| d.bg(p.hover))
-                .when(is_current, |d| d.text_color(p.accent))
-                .when(show_kb_ring, |d| d.child(crate::ctxmenu::menu_row_focus_ring()))
-                .hover(|s| s.bg(p.hover))
-                .on_mouse_move(cx.listener(move |e, _, _, cx| {
-                    if let Some(m) = &mut e.toolbar.style_menu
-                        && m.selected != level
-                    {
-                        m.selected = level;
-                        cx.notify();
-                    }
-                }))
-                .child(div().whitespace_nowrap().child(t(label)))
-                .when(is_current, |d| {
-                    d.child(icons::icon(Icon::Check, icons::COMPACT_GLYPH, p.accent))
-                });
-            self.record_toolbar_control(id, row)
-                .on_click(cx.listener(move |e, _, w, cx| {
+        let show_kb_ring = window.last_input_was_keyboard();
+        let menu = menu_panel("toolbar-heading-style", cx)
+            .min_w(min_w)
+            .cursor(CursorStyle::Arrow)
+            .key_context("ToolbarStyleMenu")
+            .track_focus(&menu_state.focus)
+            .on_action(cx.listener(|e, _: &StyleMenuUp, _, cx| e.step_style_menu(Some(false), false, cx)))
+            .on_action(cx.listener(|e, _: &StyleMenuDown, _, cx| e.step_style_menu(Some(true), false, cx)))
+            .on_action(cx.listener(|e, _: &StyleMenuHome, _, cx| e.step_style_menu(None, false, cx)))
+            .on_action(cx.listener(|e, _: &StyleMenuEnd, _, cx| e.step_style_menu(None, true, cx)))
+            .on_action(cx.listener(|e, _: &StyleMenuConfirm, w, cx| {
+                cx.stop_propagation();
+                if let Some(level) = e.toolbar.style_menu.as_ref().map(|m| m.selected) {
                     e.set_toolbar_heading(level as u8, w, cx);
-                }))
-        }));
+                }
+            }))
+            .on_action(cx.listener(|e, _: &StyleMenuClose, w, cx| {
+                cx.stop_propagation();
+                e.close_style_menu(true, w, cx);
+            }))
+            .on_key_down(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(|e, ev: &gpui::MouseDownEvent, w, cx| {
+                if e.toolbar
+                    .bounds
+                    .style
+                    .get()
+                    .is_none_or(|rect| !rect.contains(&ev.position))
+                {
+                    e.close_style_menu(false, w, cx);
+                }
+            }))
+            .children(LEVELS.into_iter().enumerate().map(|(level, (id, label))| {
+                let ed = cx.entity();
+                let mut row = MenuRow::new(id, t(label))
+                    .selected(menu_state.selected == level, show_kb_ring)
+                    .on_hover(move |_, cx| {
+                        ed.update(cx, |e, cx| {
+                            if let Some(m) = &mut e.toolbar.style_menu
+                                && m.selected != level
+                            {
+                                m.selected = level;
+                                cx.notify();
+                            }
+                        });
+                    });
+                if current_level == level {
+                    row = row.checked();
+                }
+                self.record_toolbar_control(id, row.render())
+                    .on_click(cx.listener(move |e, _, w, cx| {
+                        e.set_toolbar_heading(level as u8, w, cx);
+                    }))
+            }));
         Some(mount_in_window(pos, elevation::z::FLOAT_MENU, menu))
     }
 
