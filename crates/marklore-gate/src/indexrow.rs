@@ -2,7 +2,7 @@
 //! move-folder chooser (`treedialogs/`), folder index (`indexview/`),
 //! start-page library contents (`startcontents.rs`), export plan/picker
 //! (`export_dialog/`), document heading outline (`outline.rs`), and library
-//! search results (`libsearch.rs`).
+//! search results (`libsearch.rs`), and the library sidebar (`tree.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -168,6 +168,22 @@ impl HierarchyList {
 
     pub(crate) fn uniform(scroll: UniformListScrollHandle, rows: Vec<HierarchyRow>) -> Self {
         Self { backing: HierarchyBacking::Uniform(scroll), ..Self::from_rows(rows) }
+    }
+
+    /// Walk a preorder listing. A closed row reports how many following
+    /// entries it hides, also used for its count badge.
+    pub(crate) fn visible_rows<T>(
+        rows: &[T],
+        hidden_count: impl Fn(usize, &T) -> Option<usize>,
+    ) -> impl Iterator<Item = (usize, &T, Option<usize>)> {
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            let ix = next;
+            let row = rows.get(ix)?;
+            let hidden = hidden_count(ix, row);
+            next += 1 + hidden.unwrap_or(0);
+            Some((ix, row, hidden))
+        })
     }
 
     pub(crate) fn row(&self, ix: usize) -> Option<&HierarchyRow> {
@@ -342,6 +358,12 @@ impl HierarchyList {
     }
 
     pub(crate) fn step_horizontal(&self, ix: usize, right: bool, allow_prose: bool) -> HorizontalStep {
+        self.step_horizontal_with(ix, right, allow_prose, || self.first_child_index(ix))
+    }
+
+    pub(crate) fn step_horizontal_with(
+        &self, ix: usize, right: bool, allow_prose: bool, first_child: impl FnOnce() -> Option<usize>,
+    ) -> HorizontalStep {
         let Some(row) = self.row(ix) else { return HorizontalStep::None };
         let prose_step = |fwd| {
             self.adjacent_prose(ix, fwd)
@@ -350,7 +372,7 @@ impl HierarchyList {
         if right {
             match row.disclosure {
                 Disclosure::Closed => HorizontalStep::Open(ix),
-                Disclosure::Open => self.first_child_index(ix).map_or(HorizontalStep::None, HorizontalStep::Focus),
+                Disclosure::Open => first_child().map_or(HorizontalStep::None, HorizontalStep::Focus),
                 Disclosure::None if allow_prose => prose_step(true),
                 Disclosure::None => HorizontalStep::None,
             }
@@ -475,13 +497,22 @@ impl HierarchyList {
         on_scroll: Option<crate::smooth_scroll::OnScrollHook>,
         render_rows: impl Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyElement> + 'static,
     ) -> E {
+        let (list, base) = self.uniform_element(id, render_rows);
+        el.child(list.size_full())
+            .child(crate::smooth_scroll::wheel_for_handle(smooth_id, base, on_scroll))
+    }
+
+    pub(crate) fn uniform_element(
+        &self,
+        id: &'static str,
+        render_rows: impl Fn(Range<usize>, &mut Window, &mut App) -> Vec<AnyElement> + 'static,
+    ) -> (gpui::UniformList, ScrollHandle) {
         let scroll = match &self.backing {
             HierarchyBacking::Uniform(s) => s.clone(),
             _ => UniformListScrollHandle::new(),
         };
         let base = scroll.0.borrow().base_handle.clone();
-        el.child(uniform_list(id, self.rows.len(), render_rows).track_scroll(&scroll).size_full())
-            .child(crate::smooth_scroll::wheel_for_handle(smooth_id, base, on_scroll))
+        (uniform_list(id, self.len(), render_rows).track_scroll(&scroll), base)
     }
 }
 
