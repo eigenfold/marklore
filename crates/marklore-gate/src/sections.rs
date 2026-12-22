@@ -57,10 +57,6 @@ pub struct Place {
     /// Only link targets (`<a id=…></a>`): no height, a small `#` hanging
     /// left of the next block (Electron's `p.anchor-only`).
     pub anchor: bool,
-    /// A thematic break that ends a top-level section after at least one
-    /// other block: the section's guide line turns into it (Electron's
-    /// `.prose > .note-section > .section-body > hr:nth-last-child(…)`).
-    pub rule_join: bool,
     /// Inherited alignment from enclosing multi-block HTML wrappers.
     pub wrap_align: marklore_core::rawview::WrapAlign,
 }
@@ -465,10 +461,6 @@ fn place_at(i: usize, shapes: &[BlockShape], e: &Entry, margins: &[(f32, f32)], 
         space_above,
         title: matches!(shape, BlockShape::Heading(_)) && e.mt_kind == MtKind::None,
         anchor: e.sig == Sig::Anchor,
-        rule_join: e.depth == 0
-            && e.sec_last
-            && !e.sec_first
-            && shape == BlockShape::RawRule,
         wrap_align: marklore_core::rawview::WrapAlign::default(),
     }
 }
@@ -943,34 +935,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_break_ending_a_top_level_section_joins_its_rail() {
-        let h = |level: u8| Block::Heading {
-            level,
-            content: vec![Inline::Text { text: "H".to_string(), marks: Marks::default() }],
-        };
-        let rule = || Block::Raw { source: "---".to_string(), kind: RawKind::Rule };
-        let blocks = [
-            rule(),        // 0: before any section
-            h(2),          // 1
-            para("a"),     // 2
-            rule(),        // 3: mid-section
-            para("b"),     // 4
-            h(3),          // 5
-            para("c"),     // 6
-            rule(),        // 7: ends a nested section
-            h(2),          // 8
-            para("d"),     // 9
-            rule(),        // 10: ends a top-level section
-            h(2),          // 11
-            rule(),        // 12: the section's only block
-        ];
-        let refs: Vec<&Block> = blocks.iter().collect();
-        let joined: Vec<usize> = places(&refs, 16.0).iter().enumerate()
-            .filter(|(_, p)| p.rule_join).map(|(i, _)| i).collect();
-        assert_eq!(joined, vec![10]);
-    }
-
-    #[test]
     fn height_estimates_scale_across_block_kinds() {
         let short_h = Block::Heading {
             level: 2,
@@ -1053,8 +1017,8 @@ mod tests {
             assert_eq!(places.len(), full.len());
             for (i, (a, b)) in places.iter().zip(full.iter()).enumerate() {
                 assert_eq!(
-                    (a.indent, a.space_above, a.title, a.anchor, a.rule_join),
-                    (b.indent, b.space_above, b.title, b.anchor, b.rule_join),
+                    (a.indent, a.space_above, a.title, a.anchor),
+                    (b.indent, b.space_above, b.title, b.anchor),
                     "mismatch at block {i}"
                 );
             }
@@ -1076,7 +1040,7 @@ mod tests {
         let ch = check_sync(&mut cache, &mut pl, &doc, 16.0, 1, Some(EditTouch { lo: 2, old_hi: 3, new_hi: 3, rev: 3 }), 2, 3);
         assert!(!ch.is_empty());
 
-        // 3. Last body block -> Rule at end of top-level section (`rule_join` + neighbor).
+        // 3. Last body block -> Rule at end of top-level section (its own margins).
         doc.blocks[4].block = Block::Raw {
             source: "---".to_string(),
             kind: RawKind::Rule,

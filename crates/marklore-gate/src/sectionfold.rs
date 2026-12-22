@@ -30,7 +30,7 @@ use gpui::{
     Hsla, ListState, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, Pixels, Point,
     Window, canvas, div, fill, point, px, size, svg,
 };
-use marklore_core::Block;
+use marklore_core::{Block, RawKind};
 use marklore_core::edit::TextPath;
 use marklore_core::footnotes::FootnoteIndex;
 
@@ -96,6 +96,17 @@ pub struct Section {
     /// "N 块": blocks under it, a nested section counting its own blocks
     /// (not its heading), link-target-only blocks not at all.
     pub blocks: usize,
+    /// The thematic break that ends it, when a rail turns into that break.
+    closing: Option<ClosingBreak>,
+}
+
+/// A thematic break that is the last block of one or more sections. The rail
+/// of the outermost of them turns into it; the others stop at the text above.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClosingBreak {
+    block: usize,
+    /// This section's rail is the one that turns into the break.
+    joined: bool,
 }
 
 /// The sections of a note.
@@ -129,6 +140,7 @@ impl Sections {
                 parent: stack.last().copied(),
                 depth: stack.len(),
                 blocks: 0,
+                closing: None,
             });
             stack.push(list.len() - 1);
         }
@@ -143,6 +155,33 @@ impl Sections {
             s.blocks = (s.head + 1..s.end.min(blocks)).filter(|&b| !heads_at.contains(&b) && counted(b)).count();
         }
         Sections { list, owner }
+    }
+
+    /// Finds the thematic breaks that end sections and the rail each joins:
+    /// that of the outermost section ending there, which the level of the next
+    /// heading decides (the end of the note ends them all). Never the rail of
+    /// the heading right above the break. Link targets count as nothing.
+    fn join_breaks(&mut self, blocks: &[&Block]) {
+        for own in 0..self.list.len() {
+            let (head, end) = (self.list[own].head, self.list[own].end);
+            if self.list.get(own + 1).is_some_and(|next| next.head < end) {
+                continue; // Its last block is in a section nested in it.
+            }
+            let mut body = (head + 1..end).rev().filter(|&b| !crate::sections::is_anchor(blocks[b]));
+            let Some(block) = body.next().filter(|&b| matches!(blocks[b], Block::Raw { kind: RawKind::Rule, .. })) else {
+                continue;
+            };
+            let under_heading = body.next().is_none();
+            let ending: Vec<usize> = std::iter::successors(Some(own), |&s| self.list[s].parent)
+                .take_while(|&s| self.list[s].end == end)
+                .collect();
+            if under_heading && ending.len() == 1 {
+                continue;
+            }
+            for (i, &s) in ending.iter().enumerate() {
+                self.list[s].closing = Some(ClosingBreak { block, joined: i + 1 == ending.len() });
+            }
+        }
     }
 
     /// The sections holding block `ix`, innermost first (its own section
@@ -426,7 +465,9 @@ fn guide_ink(p: &crate::theme::Palette, folded: bool, hot: bool) -> Hsla {
 pub(crate) fn build_sections(doc: &marklore_core::Document) -> Sections {
     let heads = marklore_core::outline::section_headings(doc);
     let blocks: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
-    Sections::build(&heads, blocks.len(), |b| !crate::sections::is_anchor(blocks[b]))
+    let mut map = Sections::build(&heads, blocks.len(), |b| !crate::sections::is_anchor(blocks[b]));
+    map.join_breaks(&blocks);
+    map
 }
 
 impl Editor {
@@ -1404,17 +1445,22 @@ fn collect_rail_geoms(
                 } else {
                     ly + lh
                 };
-                if last_place.rule_join && sec.depth == 0 && last_ix != sec.head {
-                    let stroke_y = ly + px(last_place.space_above + RULE_PAD_EM * body_px);
-                    let hr_left = col_left + px(last_place.indent);
-                    let hr_w = (col_right - hr_left).max(px(0.0));
-                    let rj = RuleJoinGeom {
-                        hr_bounds: Bounds::new(point(hr_left, stroke_y), size(hr_w, px(1.0))),
-                        reach: last_place.indent - (head_place.indent - AXIS) + 0.5,
-                    };
-                    (stroke_y, bottom, Some(rj))
-                } else {
-                    (bottom, bottom, None)
+                match sec.closing.filter(|c| c.block == last_ix) {
+                    Some(c) if c.joined => {
+                        let stroke_y = ly + px(last_place.space_above + RULE_PAD_EM * body_px);
+                        let hr_left = col_left + px(last_place.indent);
+                        let hr_w = (col_right - hr_left).max(px(0.0));
+                        let rj = RuleJoinGeom {
+                            hr_bounds: Bounds::new(point(hr_left, stroke_y), size(hr_w, px(1.0))),
+                            reach: last_place.indent - (head_place.indent - AXIS) + 0.5,
+                        };
+                        (stroke_y, bottom, Some(rj))
+                    }
+                    // The rail and the area that points at this section stop
+                    // above the break. Pointing at the break points at the section
+                    // it is joined to, so the line and that rail share one tint.
+                    Some(_) => (ly, ly, None),
+                    None => (bottom, bottom, None),
                 }
             }
         };
@@ -1989,7 +2035,7 @@ impl gpui::Render for SectionRailView {
 fn build_section_rail(
     s: usize,
     ix: usize,
-    inner: usize,
+    joined: bool,
     heading: bool,
     is_folded: bool,
     place: crate::sections::Place,
@@ -2018,7 +2064,7 @@ fn build_section_rail(
                 y += DASH_STEP;
             }
             stub
-        } else if place.rule_join && !heading && s == inner {
+        } else if joined {
             let size = f32::from(style.size);
             let stroke = top_pad + RULE_PAD_EM * size;
             let ink = p.reading_paper.blend(fill);
@@ -2067,15 +2113,16 @@ pub(crate) fn render_preview_section_decor(
     style: &crate::textblock::TextStyle,
     on_toggle: Rc<dyn Fn(usize, &mut App)>,
 ) -> (Vec<AnyElement>, Option<crate::rawdraw::RuleJoin>, Option<AnyElement>) {
-    let Some(inner) = sections.owner.get(ix).copied().flatten() else {
-        return Default::default();
-    };
     let p = crate::theme::palette();
     let mut out = Vec::new();
     let mut join = None;
     let mut summary_el = None;
     for s in sections.chain(ix) {
         let sec = &sections.list[s];
+        let closing = sec.closing.filter(|c| c.block == ix);
+        if closing.is_some_and(|c| !c.joined) {
+            continue; // Its rail stops above this break.
+        }
         let is_folded = folded.contains(&sec.key);
         let head_place = places.get(sec.head).copied().unwrap_or_default();
         let axis = pad_x + head_place.indent - AXIS;
@@ -2087,7 +2134,7 @@ pub(crate) fn render_preview_section_decor(
         };
         let fill = guide_ink(p, is_folded, false);
         if let Some(j) = build_section_rail(
-            s, ix, inner, heading, is_folded, place, top_pad, pad_x, axis, node, fill, style,
+            s, ix, closing.is_some(), heading, is_folded, place, top_pad, pad_x, axis, node, fill, style,
             "preview-sec-rail", on_toggle.clone(), &mut out,
         ) {
             join = Some(j);
@@ -2768,6 +2815,228 @@ mod tests {
         let f = set(&["h0"]);
         assert_eq!(m.revealed_by(&m.shallowest_folded(&f), &f), MAX_NEXT_ROWS + 1);
         assert_eq!(m.level_state(&f), (false, false));
+    }
+
+    /// The heading whose rail turns into the note's one break ("": none does),
+    /// and those whose rails stop above it, innermost first.
+    fn rails_at_break(src: &str) -> (String, Vec<String>) {
+        let doc = marklore_core::Document::open(src);
+        let map = build_sections(&doc);
+        let is_rule = |b: &Block| matches!(b, Block::Raw { kind: RawKind::Rule, .. });
+        let ix = doc.blocks.iter().position(|e| is_rule(&e.block)).expect("a break");
+        let key = |joined: bool| {
+            map.chain(ix)
+                .into_iter()
+                .map(|s| &map.list[s])
+                .filter(|sec| sec.closing == Some(ClosingBreak { block: ix, joined }))
+                .map(|sec| sec.key.clone())
+                .collect::<Vec<_>>()
+        };
+        let joined = key(true);
+        assert!(joined.len() <= 1, "{src}");
+        (joined.concat(), key(false))
+    }
+
+    #[test]
+    fn a_break_joins_the_rail_of_the_outermost_section_it_ends() {
+        let table: &[(&str, &str, &[&str])] = &[
+            // The break ends a top-level section.
+            ("## top\n\np\n\n---\n\n## next\n", "top", &[]),
+            ("## top\n\np\n\n---\n", "top", &[]),
+            // A link target after it is no text.
+            ("## top\n\np\n\n---\n\n<a id=\"x\"></a>\n\n## next\n", "top", &[]),
+            // It ends nothing: no section, or more text or a nested section follows.
+            ("# title\n\np\n\n---\n", "", &[]),
+            ("## top\n\np\n\n---\n\np\n", "", &[]),
+            ("## top\n\np\n\n---\n\n### sub\n\np\n", "", &[]),
+            // It ends a nested section: same level next, higher level next, end of the note.
+            ("## top\n\np\n\n### sub\n\np\n\n---\n\n### next\n", "sub", &[]),
+            ("## top\n\np\n\n### sub\n\np\n\n---\n\n## next\n", "top", &["sub"]),
+            ("## top\n\np\n\n### sub\n\np\n\n---\n", "top", &["sub"]),
+            // The note's title is no section.
+            ("# title\n\n## top\n\n### sub\n\np\n\n---\n", "top", &["sub"]),
+            // A skipped level: `###` closes the `####` only.
+            ("## top\n\np\n\n#### sub\n\np\n\n---\n\n### next\n", "sub", &[]),
+            // `###` inside `##` inside `#` (two of them, so neither is a title).
+            ("# zero\n\n# top\n\n## sub\n\n### leaf\n\np\n\n---\n\n### next\n", "leaf", &[]),
+            ("# zero\n\n# top\n\n## sub\n\n### leaf\n\np\n\n---\n\n## next\n", "sub", &["leaf"]),
+            ("# zero\n\n# top\n\n## sub\n\n### leaf\n\np\n\n---\n\n# next\n", "top", &["leaf", "sub"]),
+            ("# zero\n\n# top\n\n## sub\n\n### leaf\n\np\n\n---\n", "top", &["leaf", "sub"]),
+            // Right after a heading: never that heading's own rail.
+            ("## top\n\n---\n\n## next\n", "", &[]),
+            ("## top\n\np\n\n### sub\n\n---\n\n### next\n", "", &[]),
+            ("## top\n\np\n\n### sub\n\n---\n\n## next\n", "top", &["sub"]),
+        ];
+        for (src, joined, stopped) in table {
+            let (got, above) = rails_at_break(src);
+            assert_eq!(got, *joined, "{src}");
+            assert_eq!(above, *stopped, "{src}");
+        }
+    }
+
+    #[test]
+    fn each_break_of_a_note_joins_its_own_rail() {
+        // Breaks: before any section, amid A, ending A1 and so A, ending B, right under C.
+        let src = "p\n\n---\n\n## A\n\na\n\n---\n\nb\n\n### A1\n\nc\n\n---\n\n## B\n\nd\n\n---\n\n## C\n\n---\n";
+        let doc = marklore_core::Document::open(src);
+        let map = build_sections(&doc);
+        let breaks: Vec<usize> =
+            (0..doc.blocks.len()).filter(|&b| matches!(doc.blocks[b].block, Block::Raw { kind: RawKind::Rule, .. })).collect();
+        assert_eq!(breaks.len(), 5);
+        let closing: Vec<_> = map.list.iter().map(|s| s.closing).collect();
+        assert_eq!(
+            closing,
+            vec![
+                Some(ClosingBreak { block: breaks[2], joined: true }),
+                Some(ClosingBreak { block: breaks[2], joined: false }),
+                Some(ClosingBreak { block: breaks[3], joined: true }),
+                None,
+            ]
+        );
+    }
+
+    /// Blocks 0 `## Top`, 1 p, 2 `### Before`, 3 p, 4 `### Sub`, 5 p, 6 `---`,
+    /// 7 `## Next`, 8 p: the break ends Sub and Top, and joins Top's rail.
+    const NESTED_BREAK: &str = "## Top\n\np\n\n### Before\n\nb\n\n### Sub\n\nq\n\n---\n\n## Next\n\nr\n";
+
+    /// The rails of `NESTED_BREAK` in Read mode with `folded` sections, each
+    /// block in a row of 100 px.
+    fn nested_rails(folded: &[&str]) -> (Vec<RailGeom>, Vec<crate::sections::Place>) {
+        let doc = marklore_core::Document::open(NESTED_BREAK);
+        let map = build_sections(&doc);
+        assert_eq!(map.list.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), ["top", "before", "sub", "next"]);
+        let blocks: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+        let places = crate::sections::places(&blocks, 16.0);
+        let folded = set(folded);
+        let hidden: Vec<bool> = (0..blocks.len()).map(|b| map.hidden(b, &folded)).collect();
+        let geoms = collect_rail_geoms(
+            Bounds::new(point(px(0.0), px(0.0)), size(px(800.0), px(900.0))),
+            0..blocks.len(),
+            px(60.0),
+            px(740.0),
+            &map,
+            &hidden,
+            &places,
+            &folded,
+            &HashSet::new(),
+            &FootnoteIndex::default(),
+            None,
+            px(0.0),
+            None,
+            16.0,
+            [16.0; 6],
+            Some(blocks.len() - 1),
+            px(0.0),
+            |ix| Some((px(ix as f32 * 100.0), px(100.0))),
+        );
+        (geoms, places)
+    }
+
+    #[test]
+    fn the_outer_rail_turns_into_the_break_and_the_inner_one_stops_above_it() {
+        let (rails, places) = nested_rails(&[]);
+        let [top, before, sub, next] = &rails[..] else { panic!("four rails") };
+        let stroke = px(600.0) + px(places[6].space_above + RULE_PAD_EM * 16.0);
+        let join = top.rule_join.expect("Top's rail joins the break");
+        assert_eq!(join.hr_bounds.origin, point(px(60.0 + NESTED_INSET), stroke));
+        assert_eq!(join.reach, NESTED_INSET + AXIS + 0.5);
+        assert_eq!(top.line_bottom, stroke);
+        assert!(before.rule_join.is_none() && sub.rule_join.is_none() && next.rule_join.is_none());
+        assert_eq!(sub.line_bottom, px(600.0), "Sub's rail stops where the text above the break ends");
+        assert_eq!(before.line_bottom, px(400.0));
+
+        // The text of Sub is Sub's; the break is Top's, whose rail it carries on.
+        let hits: Vec<RailHit> = rails.iter().map(|r| r.hit.clone()).collect();
+        assert_eq!(hit_section(point(px(400.0), px(550.0)), &hits, true), Some(2));
+        assert_eq!(hit_section(point(px(400.0), stroke), &hits, true), Some(0));
+        assert_eq!(hit_section(point(top.hit.axis_x, px(550.0)), &hits, true), Some(0));
+    }
+
+    #[test]
+    fn folds_around_a_joined_break_keep_or_hide_the_join() {
+        // Beside the break's sections: nothing changes.
+        for folded in ["before", "next"] {
+            let (rails, _) = nested_rails(&[folded]);
+            assert!(rails[0].rule_join.is_some(), "{folded}");
+            assert_eq!(rails[2].line_bottom, px(600.0), "{folded}");
+        }
+        // The section holding it: the break is hidden, Top's rail ends with Sub's heading.
+        let (rails, _) = nested_rails(&["sub"]);
+        assert!(rails.iter().all(|r| r.rule_join.is_none()));
+        assert_eq!(rails[0].line_bottom, px(500.0));
+        assert!(rails[2].folded);
+        // The section it joins: only that heading and Next are left.
+        let (rails, _) = nested_rails(&["top"]);
+        assert_eq!(rails.iter().map(|r| r.hit.section).collect::<Vec<_>>(), [0, 3]);
+        assert!(rails[0].folded && rails[0].rule_join.is_none());
+    }
+
+    fn text_style() -> crate::textblock::TextStyle {
+        let font = gpui::font("sans");
+        crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: px(16.0),
+            color: Hsla::default(),
+            muted: Hsla::default(),
+            link: Hsla::default(),
+            code_bg: Hsla::default(),
+            caret: Hsla::default(),
+            selection: Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        }
+    }
+
+    #[test]
+    fn the_preview_card_joins_a_nested_break_as_the_page_does() {
+        let doc = marklore_core::Document::open(NESTED_BREAK);
+        let map = build_sections(&doc);
+        let blocks: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+        let places = crate::sections::places(&blocks, 16.0);
+        let decor = |ix: usize| {
+            let (els, join, _) = render_preview_section_decor(
+                &map, &places, &HashSet::new(), ix, places[ix], places[ix].space_above, 24.0, &text_style(), Rc::new(|_, _| {}),
+            );
+            (els.len(), join.map(|j| j.reach))
+        };
+        // Beside the text: a line and a hit box for each of Top and Sub.
+        assert_eq!(decor(5), (4, None));
+        // Beside the break: Top's alone, bending into it.
+        assert_eq!(decor(6), (2, Some(NESTED_INSET + AXIS + 0.5)));
+    }
+
+    /// The painted page: pointing at the joined break tints the rail it is
+    /// joined to, and pointing at the text above it tints that section's own.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn pointing_at_a_nested_break_tints_the_rail_it_joins() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 100, Default::default(), cx)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(900.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+        vcx.run_until_parked();
+        let (on_break, on_text) = vcx.update(|_, cx| {
+            ed.update(cx, |e, _| {
+                let (_, _, _, _, rails) = electron_visible_geoms(e);
+                let join = rails[0].rule_join.expect("Top's rail joins the break");
+                assert!(rails[2].rule_join.is_none());
+                assert!(rails[2].line_bottom < join.hr_bounds.top(), "Sub's rail stops above the break");
+                let text = e.painted.get(&TextPath::top(5)).expect("the text above the break is painted").0;
+                assert!(rails[2].line_bottom >= text.bottom() - px(1.0));
+                (join.hr_bounds.origin + point(px(40.0), px(0.5)), text.center())
+            })
+        });
+        for (at, section) in [(on_break, 0), (on_text, 2), (on_break, 0)] {
+            vcx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            let painted = vcx.update(|_, cx| ed.read(cx).modes.folds.rails.last_painted_hot.get());
+            assert_eq!(painted, Some(section));
+        }
     }
 
     #[test]
