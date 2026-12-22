@@ -960,6 +960,33 @@ mod tests {
     }
 
     #[test]
+    fn removing_the_only_image_leaves_the_block_under_it_below_the_box() {
+        let first = [Step::List(0, 0)];
+        let quoted = [Step::Quote(0), Step::List(0, 0)];
+        for (marker, indent, steps, next, gaps) in [
+            ("- ", "  ", &first[..], "- [ ] Next _b_\n", &[true, false][..]),
+            ("- ", "  ", &first[..], "\n- [ ] Next _b_\n", &[false][..]),
+            ("> - ", ">   ", &quoted[..], "> - Next _b_\n", &[true, false][..]),
+        ] {
+            for body in ["> Quote", "```rs\nlet x = 1;\n```", "## Sub", "- Sub"] {
+                let body: String = body.lines().map(|line| format!("{indent}{line}\n")).collect();
+                for &blank in gaps {
+                    let sep = if blank { format!("{}\n", indent.trim_end()) } else { String::new() };
+                    let src = format!("{marker}[x] ![A](a.png)\n{sep}{body}{next}");
+                    let want = format!("{marker}[x] \n{body}{next}");
+                    for (src, want) in [(src.replace('\n', "\r\n"), want.replace('\n', "\r\n")), (src, want)] {
+                        let mut doc = Document::open(&src);
+                        let line = ImageLine { block: 0, steps: steps.to_vec(), cell: None };
+                        let removed = remove_image(&doc, ImagePlace { line, index: 0 }, Document::open);
+                        removed.unwrap_or_else(|| panic!("refused in {src:?}")).apply(&mut doc);
+                        assert_eq!(doc.save(), want);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_only_image_stays_where_the_rest_could_not_be_saved() {
         let refused_in = |block: usize, src: &str, steps: &[Step]| {
             for src in [src.to_owned(), src.replace('\n', "\r\n")] {
@@ -973,23 +1000,7 @@ mod tests {
         let refused = |src: &str, steps: &[Step]| refused_in(0, src, steps);
         let first = [Step::List(0, 0)];
         let nested = [Step::List(0, 1), Step::List(0, 0)];
-        let quoted = [Step::Quote(0), Step::List(0, 0)];
-        for (marker, indent, steps, next, gaps) in [
-            ("- ", "  ", &first[..], "- [ ] Next _b_\n", &[true, false][..]),
-            ("- ", "  ", &first[..], "\n- [ ] Next _b_\n", &[false][..]),
-            ("> - ", ">   ", &quoted[..], "> - Next _b_\n", &[true, false][..]),
-        ] {
-            // Beside the box each of these would be the task's text, or the sibling would be rewritten.
-            for body in ["> Quote", "```rs\nlet x = 1;\n```", "## Sub"] {
-                let body: String = body.lines().map(|line| format!("{indent}{line}\n")).collect();
-                for &blank in gaps {
-                    let sep = if blank { format!("{}\n", indent.trim_end()) } else { String::new() };
-                    refused(&format!("{marker}[x] ![A](a.png)\n{sep}{body}{next}"), steps);
-                }
-            }
-        }
         // The items around the image would be written anew.
-        refused("- [x] ![A](a.png)\n\n  - Sub\n- Next _b_\n", &first);
         refused("- [x] ![A](a.png)\n- [ ] Next _b_\n", &first);
         refused("- [x] \n  ## H\n- ![A](a.png)\n- b\n\n- c\n", &[Step::List(1, 0)]);
         // `a` over a lone `-` is a heading.
