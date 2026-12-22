@@ -677,6 +677,7 @@ impl Editor {
                     }),
                     cx,
                 )
+                .read_by_save()
             })
         };
         let src = make_field("image-box-src", marklore_core::i18n::t("图片地址"), cx);
@@ -2945,7 +2946,9 @@ mod tests {
             let saves = saves.clone();
             cx.subscribe(&editor, move |ed: Entity<Editor>, ev: &crate::editor::EditorEvent, cx| {
                 if matches!(ev, crate::editor::EditorEvent::SaveRequest) {
-                    saves.borrow_mut().push(ed.read(cx).file_text());
+                    // As the shell does it.
+                    let text = ed.update(cx, |ed, cx| ed.prepare_for_save(cx).expect("can be saved").3);
+                    saves.borrow_mut().push(text);
                 }
             })
             .detach();
@@ -2978,6 +2981,7 @@ mod tests {
         let text = "![Atyped](a.png)\n\nText\n";
         assert_eq!(vcx.update(|_, cx| editor.read(cx).file_text()), text);
         assert_eq!(*saves.borrow(), [text]);
+        assert!(vcx.update(|window, cx| alt.read(cx).is_focused(window)));
     }
 
     /// "Save my copy" in the bar about a changed file leaves the focus in the box.
@@ -3144,7 +3148,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The window takes Ctrl+S before the field does: a composition and the caret stay where they are.
+    /// Saving reads the box, so the field hands Ctrl+S on: a composition and the caret stay where they are.
     #[cfg(feature = "shot")]
     #[test]
     fn ctrl_s_in_the_box_leaves_a_composition_and_the_focus_there() {

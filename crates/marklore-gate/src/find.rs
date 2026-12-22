@@ -444,6 +444,9 @@ pub struct FindInput {
     /// Text cannot change (a name waiting for its write); selecting and
     /// copying still work.
     read_only: bool,
+    /// Saving the note takes this field's text by itself, so Ctrl+S leaves the
+    /// field as it is typed in.
+    read_by_save: bool,
 }
 
 impl Focusable for FindInput {
@@ -482,6 +485,7 @@ impl FindInput {
             last_layout: Rc::new(RefCell::new(None)),
             drag: Drag::default(),
             read_only: false,
+            read_by_save: false,
         }
     }
 
@@ -511,6 +515,11 @@ impl FindInput {
         cx: &mut Context<Self>,
     ) -> Self {
         Self::new_inner(id.into(), key_ctx, placeholder.into(), false, None, Some(on_event), cx)
+    }
+
+    pub(crate) fn read_by_save(mut self) -> Self {
+        self.read_by_save = true;
+        self
     }
 
     #[cfg(feature = "shot")]
@@ -944,6 +953,10 @@ impl FindInput {
     }
 
     fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_by_save {
+            window.dispatch_action(Box::new(crate::editor::Save), cx);
+            return;
+        }
         if ime_unmark(&mut self.marked) {
             cx.notify();
         }
