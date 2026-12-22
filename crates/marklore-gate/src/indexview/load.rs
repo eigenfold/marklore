@@ -468,7 +468,6 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
             ix.title_edit = None;
             ix.new_page = None;
             ix.drag = None;
-            ix.suppress_next_click = false;
         }
         if scan_changed {
             ix.title_edit = None;

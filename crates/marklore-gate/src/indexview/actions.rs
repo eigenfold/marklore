@@ -1501,7 +1501,6 @@ pub(super) fn index_drag_end(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut 
         if !drag.active {
             return;
         }
-        ix.suppress_next_click = true;
         let drag_rev = match &drag.source {
             IxDragSource::Entry { doc_rev, .. } | IxDragSource::Unlisted { doc_rev, .. } => {
                 *doc_rev

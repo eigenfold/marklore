@@ -575,7 +575,6 @@ pub(crate) struct IndexViewState {
     pub(crate) pending_rename: Option<PendingIndexRename>,
     pub(crate) just_undid_rename: Option<JustUndidIndexRename>,
     pub(crate) drag: Option<IxDragState>,
-    pub(crate) suppress_next_click: bool,
     /// The index's own rows that can be edited, by row id.
     pub(crate) row_bounds: HitMap<HashMap<String, PaintedRowBound>>,
     /// The focused row (or header, or unlisted page) with its id.
@@ -662,7 +661,6 @@ impl IndexViewState {
             pending_rename: None,
             just_undid_rename: None,
             drag: None,
-            suppress_next_click: false,
             row_bounds: HitMap::default(),
             focused_row_bounds: HitMap::default(),
             folder_task: None,
@@ -1882,6 +1880,18 @@ impl Editor {
             } else if self.index_view.as_mut().is_some_and(|ix| ix.drag.take().is_some()) {
                 cx.notify();
             }
+        }
+    }
+
+    pub(crate) fn is_moving_index_row(&self) -> bool {
+        self.index_view.as_ref().is_some_and(|ix| ix.drag.as_ref().is_some_and(|drag| drag.active))
+    }
+
+    /// The button came up: a press that moved no row is over. A row being
+    /// moved waits for [`Self::handle_index_drag_up`].
+    pub(crate) fn end_index_press(&mut self) {
+        if let Some(ix) = &mut self.index_view {
+            ix.drag.take_if(|drag| !drag.active);
         }
     }
 
