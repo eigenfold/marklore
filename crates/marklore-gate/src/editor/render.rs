@@ -1,0 +1,1266 @@
+use super::*;
+
+impl Editor {
+    fn text_block(&self, this: &Entity<Editor>, path: TextPath, style: TextStyle) -> AnyElement {
+        let el = TextBlock::new(this.clone(), path.clone(), style)
+            .aligned(crate::rawdraw::html::wrap_text_align())
+            .into_any_element();
+        self.with_inline_pop(&path, el)
+    }
+
+    /// A list as `rich.css` lays it out: items indented 1.6 em, 0.35 em
+    /// apart; the marker hangs in that indent (disc, circle, square by depth).
+    fn render_list(
+        &self,
+        this: &Entity<Editor>,
+        items: &[ListItem],
+        start: Option<u64>,
+        mark: char,
+        base: &TextPath,
+        max_width: Pixels,
+        window: &mut Window,
+    ) -> AnyElement {
+        let n = f32::from(self.style.size);
+        let rs = crate::settings::current().reading_style;
+        let nesting = base.steps.iter().filter(|s| matches!(s, Step::List(_, _))).count();
+        let child_max_w = (max_width - px(1.6 * n)).max(px(40.0));
+        let mut col = div().flex().flex_col();
+        for (i, item) in items.iter().enumerate() {
+            // As Electron draws them: ink markers, numbers always "N." (CSS
+            // `decimal`, whatever the source's `.` or `)`), a task's box in
+            // place of the bullet.
+            let _ = mark;
+            let marker = match (item.task, start) {
+                (Some(done), _) => self.task_box(this, base, i, done, window),
+                (None, Some(k)) => format!("{}.", k + i as u64).into_any_element(),
+                (None, None) => ["•", "◦", "▪"][nesting.min(2)].into_any_element(),
+            };
+            let mut body = div().flex().flex_col().flex_1().min_w_0();
+            let child_wraps = marklore_core::rawview::block_wrapper_aligns(&item.blocks, crate::rawdraw::html::wrap_align());
+            for (c, b) in item.blocks.iter().enumerate() {
+                let mut p = base.clone();
+                p.steps.push(Step::List(i, c));
+                let gap = if c == 0 { 0.0 } else { crate::sections::list_child_gap(&item.blocks[c - 1], b, rs, n) };
+                let el = crate::rawdraw::html::with_wrap_align(child_wraps[c], || {
+                    self.render_block_node(this, b, &p, child_max_w, window)
+                });
+                body = body.child(div().pt(px(gap)).child(el));
+            }
+            let line = px(n * self.style.line_height);
+            col = col.child(
+                div()
+                    .pt(px(if i == 0 { 0.0 } else { crate::sections::list_item_gap(&items[i - 1], item, rs, n) }))
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(1.6 * n))
+                            .h(line)
+                            .pr(px(0.35 * n))
+                            .flex()
+                            .items_center()
+                            .when(item.task.is_none(), |d| d.justify_end())
+                            .when(item.task.is_some(), |d| d.pl(px((0.18 * n).max(2.0))))
+                            .font(self.style.font.clone())
+                            .text_color(self.style.color)
+                            .child(marker),
+                    )
+                    .child(body),
+            );
+        }
+        col.into_any_element()
+    }
+
+    pub(crate) fn render_block_node(
+        &self,
+        this: &Entity<Editor>,
+        block: &Block,
+        path: &TextPath,
+        max_width: Pixels,
+        window: &mut Window,
+    ) -> AnyElement {
+        let el = self.render_leaf(this, block, path, max_width, window);
+        let visual = self.atom_sel_visual(path);
+        let is_text_shell = matches!(block, Block::Paragraph(_) | Block::Heading { .. } | Block::List { .. } | Block::Quote(_) | Block::Details { .. })
+            || self.doc.is_html_image_line(path);
+        let core = if (is_text_shell && !self.node_covers(path))
+            || (matches!(block, Block::Columns(_)) && !self.node_covers(path))
+            || self.is_math_open(path) || self.raw_block_open.as_ref() == Some(path) || self.prop_card.source_open == Some(path.block) || self.is_diagram_open(path)
+        {
+            el
+        } else if matches!(block, Block::Columns(_)) {
+            div().relative().child(el).children(crate::quoteedit::paint_atom_sel_overlay(visual, crate::theme::palette().accent, self.style.selection)).into_any_element()
+        } else {
+            let paint_rev = self.doc_rev;
+            let mut wrap = div().relative();
+            if is_text_shell {
+                if self.node_covers(path) { wrap = wrap.bg(self.style.selection); }
+                wrap.child(el).into_any_element()
+            } else if self.doc.is_code(path) && !self.is_diagram_block(path) {
+                if visual != crate::quoteedit::AtomSelVisual::None { wrap = wrap.bg(self.style.selection); }
+                wrap.child(el).into_any_element()
+            } else {
+                if matches!(block, Block::Raw { kind: RawKind::Rule, .. }) {
+                    let (editor, path) = (this.clone(), path.clone());
+                    wrap = wrap.on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                        editor.update(cx, |e, cx| if !e.preview_hit_is_stale(paint_rev) { e.press_atom_block(&path, ev, window, cx); });
+                        cx.stop_propagation();
+                    });
+                }
+                if !self.doc.is_math_display(path) && (self.is_selectable_atom(path) || self.doc.table_cells(path).is_some()) {
+                    let (hits, hit_path) = (self.math_edit.atom_hits.clone(), path.clone());
+                    wrap = wrap.child(crate::mathedit::bounds_recorder(move |b| hits.borrow_mut().push((hit_path.clone(), b))));
+                }
+                let overlay = if visual == crate::quoteedit::AtomSelVisual::Covered && self.doc.raw_html_has_text_slots(path) {
+                    crate::quoteedit::AtomSelVisual::None
+                } else {
+                    visual
+                };
+                wrap.child(el).children(crate::quoteedit::paint_atom_sel_overlay(overlay, crate::theme::palette().accent, self.style.selection)).into_any_element()
+            }
+        };
+        let gap_side = self
+            .editable
+            .then_some(())
+            .and(self.block_gap.as_ref())
+            .and_then(|(gp, after)| (gp == path).then_some(*after));
+        match gap_side {
+            Some(after) => div()
+                .relative()
+                .w_full()
+                .child(core)
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.0))
+                        .bg(self.style.caret)
+                        .when(!after, |d| d.top(px(-3.0)))
+                        .when(after, |d| d.bottom(px(-3.0))),
+                )
+                .into_any_element(),
+            None => core,
+        }
+    }
+
+    fn render_leaf(
+        &self,
+        this: &Entity<Editor>,
+        block: &Block,
+        path: &TextPath,
+        max_width: Pixels,
+        window: &mut Window,
+    ) -> AnyElement {
+        let s = &self.style;
+        match block {
+            Block::Paragraph(_) => self.text_block(this, path.clone(), s.clone()),
+            Block::Heading { level, .. } => self.text_block(this, path.clone(), s.heading(*level)),
+            Block::List { start, marker, items, .. } => self.render_list(this, items, *start, *marker, path, max_width, window),
+            Block::MathDisplay { tex } => self.render_math_display(this, path, tex, window),
+            Block::Quote(children) => self.render_quote_block(this, children, path, max_width, window),
+            Block::Details { fold, children } => self.render_details_block(this, fold, children, path, max_width, window),
+            Block::Columns(cols) => self.render_columns_block(this, cols, path, max_width, window),
+            Block::Raw { kind: marklore_core::RawKind::Html, source }
+                if marklore_core::imglayout::html_image_line_inlines(source).is_some() =>
+            {
+                let align = marklore_core::imglayout::html_image_line_inlines(source).and_then(|(_, a)| a);
+                crate::textblock::TextBlock::new(this.clone(), path.clone(), s.clone())
+                    .with_image_align(align)
+                    .into_any_element()
+            }
+            Block::Raw { kind: marklore_core::RawKind::FrontMatter, source } => {
+                self.render_frontmatter_block(this, path, source)
+            }
+            Block::Raw { kind: marklore_core::RawKind::Other, source }
+                if self.raw_block_open.as_ref() == Some(path)
+                    || marklore_core::footnotes::is_footnote_def_source(source) =>
+            {
+                self.render_footnote_def_block(this, path, source)
+            }
+            Block::Raw { kind: marklore_core::RawKind::Html, source }
+                if self.raw_block_open.as_ref() == Some(path) =>
+            {
+                self.render_open_raw_block(this, path, source)
+            }
+            Block::Raw { kind: marklore_core::RawKind::IndexRun, .. } => div().into_any_element(),
+            Block::Raw { kind, source } => {
+                // A Mermaid block drawn as a diagram, or its source with
+                // Electron's error line under it (`diagram_view.rs`).
+                let diagram_error = match self.render_diagram(this, path, *kind, source, max_width, window) {
+                    Ok(drawn) => return drawn,
+                    Err(error) => error,
+                };
+                let mut images = self.image_context(path.block);
+                if path.steps.is_empty() && path.cell.is_none() && images.hits.is_some() {
+                    images.layout = Some(marklore_core::imglayout::ImagePlace {
+                        line: marklore_core::imglayout::ImageLine::top(path.block),
+                        index: 0,
+                    });
+                }
+                let raw_marks = self.ai_marks.raw.get(path).map(|spans| crate::rawdraw::RawMarksCtx {
+                    spans,
+                    editor: this.clone(),
+                    list: self.list.clone(),
+                    popup: self.ai_marks.popup.clone(),
+                    rects: self.ai_marks.raw_rects.clone(),
+                    pressed: self.ai_marks.pressed_raw.clone(),
+                    has_dialog: self.shell_modal_open || self.modal_dialog.is_some(),
+                });
+                let el = crate::rawdraw::render_with_marks(
+                    max_width,
+                    path,
+                    *kind,
+                    source,
+                    s,
+                    &self.formulas,
+                    Some(&images),
+                    self.find_raw_hits(path),
+                    raw_marks.as_ref(),
+                    Some(&self.table_hits),
+                    self.cell_renderer(this, path),
+                    self.sorted_order(path).as_deref(),
+                    self.code_renderer(this, path).as_deref(),
+                    self.html_select_ctx(this, path),
+                    window,
+                )
+                .unwrap_or_else(|| {
+                    let hits = self.find_raw_hits(path).and_then(|m| m.get(&0));
+                    if hits.is_some() || raw_marks.is_some() {
+                        crate::rawdraw::render_fallback_marks(
+                            source,
+                            s.muted,
+                            s,
+                            &self.formulas,
+                            hits.map(Vec::as_slice),
+                            raw_marks.as_ref(),
+                        )
+                    } else {
+                        self.raw(source, s.muted)
+                    }
+                });
+                let drawn = crate::diagram_view::with_error(el, diagram_error, s);
+                self.wrap_clickable_raw_html(this, path, drawn)
+            }
+        }
+    }
+
+    fn render_footnotes_section(
+        &self,
+        this: &Entity<Editor>,
+        host_ix: usize,
+        max_width: Pixels,
+        window: &mut Window,
+    ) -> AnyElement {
+        let ed_weak = this.downgrade();
+        let images = self.image_context(host_ix);
+        crate::linkpreview::render_editor_footnotes_section(
+            &self.doc,
+            max_width,
+            &self.style,
+            &self.formulas,
+            &self.file,
+            &ed_weak,
+            &images,
+            &self.footnotes,
+            &self.footnote_bounds,
+            window,
+        )
+    }
+
+    fn raw(&self, source: &str, color: Hsla) -> AnyElement {
+        let n = f32::from(self.style.size);
+        let mut col = div().flex().flex_col().font(self.style.mono.clone()).text_size(self.style.size * 0.85).text_color(color).bg(self.style.code_bg).px(px(0.5 * n)).py(px(0.25 * n));
+        for line in source.lines() {
+            col = col.child(div().child(if line.is_empty() { " ".to_string() } else { line.to_string() }));
+        }
+        col.into_any_element()
+    }
+
+    pub(crate) fn render_block(&self, this: &Entity<Editor>, ix: usize, window: &mut Window, cx: &App) -> AnyElement {
+        #[cfg(feature = "shot")]
+        crate::diagram_view::begin_row_render(this.entity_id(), self.doc_rev, ix);
+        let Some(e) = self.doc.blocks.get(ix) else { return div().into_any_element() };
+        if self.folded_away(ix) {
+            return div().into_any_element();
+        }
+        let is_read_fn_def = self.modes.is_read() && self.footnotes.is_def_block(ix);
+        let last_visible = (0..self.doc.blocks.len())
+            .rev()
+            .find(|&j| !self.folded_away(j) && !self.places.get(j).is_some_and(|p| p.anchor));
+        let show_footnotes = self.modes.is_read() && !self.footnotes.is_empty() && last_visible == Some(ix);
+        if is_read_fn_def && !show_footnotes {
+            return div().into_any_element();
+        }
+        let place = self.places.get(ix).copied().unwrap_or_default();
+        let bottom_pad = self.last_visible_bottom_pad(ix);
+        let col_w = px(crate::settings::current().column_width_px(f32::from(self.style.size)));
+        let list_w = if self.last_list_w > 1.0 {
+            self.last_list_w
+        } else {
+            f32::from(window.viewport_size().width)
+        };
+        let pane_w = px(list_w - crate::shell_style::space::S6 * 2.0);
+        let eff_col_w = if pane_w > px(120.0) { col_w.min(pane_w) } else { col_w };
+        let badge_slot = crate::backlinks::badge_slot(list_w, f32::from(eff_col_w), &self.doc, ix);
+        let reserve_right = match badge_slot {
+            crate::backlinks::BadgeSlot::ReservedRight { width } => width,
+            _ => 0.0,
+        };
+        let body_w = (eff_col_w - px(place.indent) - px(reserve_right)).max(px(120.0));
+        if is_read_fn_def && show_footnotes {
+            let fn_el = self.render_footnotes_section(this, ix, eff_col_w, window);
+            return div()
+                .w_full()
+                .when(bottom_pad > px(0.0), |d| d.pb(bottom_pad))
+                .flex()
+                .justify_center()
+                .child(div().w_full().max_w(col_w).child(fn_el))
+                .into_any_element();
+        }
+        let bc_bar = (ix == 0 && !self.is_index_view()).then(|| self.render_breadcrumb_bar(this, window, cx)).flatten();
+        if place.anchor {
+            // As `p.anchor-only .raw-inline[data-kind="anchor"]`: 0.75 em,
+            // muted at 60 %, 1.4 of its em left of the column (Edit only: the
+            // page draws nothing for an empty anchor).
+            let fs = 0.75 * f32::from(self.style.size);
+            let anchor_row = div()
+                .w_full()
+                .flex()
+                .justify_center()
+                .child(
+                    div().w_full().max_w(col_w).h(px(0.0)).relative().child(
+                        div()
+                            .absolute()
+                            .left(px(-1.4 * fs))
+                            .top(px(0.0))
+                            .px(px(0.3 * fs))
+                            .py(px(0.08 * fs))
+                            .font(self.style.font.clone())
+                            .text_size(px(fs))
+                            .line_height(px(1.3 * fs))
+                            .text_color(self.style.muted)
+                            .opacity(0.6)
+                            .when(!self.modes.is_read(), |d| d.child("#")),
+                    ),
+                );
+            if let Some(bc) = bc_bar {
+                return div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(div().w_full().max_w(col_w).child(bc))
+                    .child(anchor_row)
+                    .into_any_element();
+            }
+            return anchor_row.into_any_element();
+        }
+        let first_prompt = (ix == 0).then(|| self.render_first_property_prompt()).flatten();
+        let (decor, join) = self.section_decor(this, ix, place, window, cx);
+        let badge = self.render_backlink_badge(ix, this);
+        let mut body = {
+            crate::rawdraw::RULE_JOIN.with(|j| j.set(join));
+            let block_el = crate::rawdraw::html::with_wrap_align(place.wrap_align, || {
+                self.render_block_node(this, &e.block, &TextPath::top(ix), body_w, window)
+            });
+            crate::rawdraw::RULE_JOIN.with(|j| j.set(None));
+            block_el
+        };
+        if let Some(folded) = self.section_heading_folded(ix) {
+            body = crate::sectionfold::section_heading(ix, body, folded);
+        }
+        if reserve_right > 0.0 || badge.is_some() {
+            let badge_top = crate::backlinks::badge_first_line_top(&e.block, &self.style);
+            let margin_left = f32::from((eff_col_w - px(place.indent)).max(px(120.0)));
+            let mut wrap = div().w_full().relative();
+            if reserve_right > 0.0 {
+                wrap = wrap.pr(px(reserve_right));
+            }
+            wrap = wrap.child(body);
+            if let Some(b) = badge {
+                let pos = match badge_slot {
+                    crate::backlinks::BadgeSlot::RightMargin { gap } => {
+                        div().absolute().left(px(margin_left + gap)).top(px(badge_top)).child(b)
+                    }
+                    crate::backlinks::BadgeSlot::ReservedRight { .. }
+                    | crate::backlinks::BadgeSlot::None => {
+                        div().absolute().right(px(0.0)).top(px(badge_top)).child(b)
+                    }
+                };
+                wrap = wrap.child(pos);
+            }
+            body = wrap.into_any_element();
+        }
+        // The note's column: 680 px by default, centred (Electron's `--note-column`).
+        div()
+            .w_full()
+            .when(bottom_pad > px(0.0), |d| d.pb(bottom_pad))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(col_w)
+                    .child({
+                        let ed = this.clone();
+                        canvas(
+                            move |_, _, cx| ed.update(cx, |e, _| e.begin_block_paint(ix)),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_0()
+                    })
+                    .when(bc_bar.is_some() || first_prompt.is_some(), |d| d.flex().flex_col())
+                    .children(bc_bar)
+                    .child(
+                        div()
+                            .w_full()
+                            .relative()
+                            .when(first_prompt.is_some(), |d| d.flex().flex_col())
+                            .pt(px(place.space_above))
+                            .pl(px(place.indent))
+                            .children(decor)
+                            .children(first_prompt)
+                            .child(body)
+                            .children(self.section_summary(this, ix)),
+                    )
+                    .when(show_footnotes, |d| d.child(self.render_footnotes_section(this, ix, eff_col_w, window))),
+            )
+            .into_any_element()
+    }
+
+    fn needs_post_paint_core(&self, window: &Window) -> bool {
+        if self.painted_doc_rev != self.doc_rev
+            || !self.drag.fresh_blocks.borrow().is_empty()
+            || self.img_edit.hits.has_pending()
+            || self.has_pending_pin()
+            || self.drag.pending_drag_sample.is_some()
+            || self.math_pop.is_some()
+            || self.last_post_img_state != (self.image_editing(), crate::settings::revision())
+        {
+            return true;
+        }
+        let list_w = f32::from(self.list.viewport_bounds().size.width);
+        let dpr = window.scale_factor();
+        (!self.modes.window_live_resize.get()
+            && list_w > 1.0
+            && (list_w - self.last_list_w).abs() > 0.5)
+            || (dpr > 0.0 && (dpr - self.drag.last_scale_factor).abs() > 0.001)
+            || self.drag.row_ys_stale(&self.list, self.doc.blocks.len(), dpr)
+    }
+}
+
+impl Render for Editor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _editor_lease = enter_editor_lease();
+        if self.editable {
+            self.reveal_caret_fold();
+        }
+        if self.ctx_menu.as_ref().is_some_and(|m| !m.focus.is_focused(window)) {
+            self.ctx_menu = None;
+        }
+        self.dialog_focus.sync(self.modal_dialog.is_some(), &self.focus, window, cx);
+        self.sync_math_pop_focus(window, cx);
+        self.reconcile_breadcrumb_focus(window, cx);
+        self.sync_focus_origin_subs(window, cx);
+        if !self.doc.blocks.is_empty() {
+            self.smooth_scroll.warm_ahead_if_idle(window);
+        }
+        let t_render = crate::trace::begin();
+        self.snapshot_images();
+        self.modes.end_preview_press();
+        #[cfg(feature = "shot")]
+        crate::diagram_view::prune_invisible_paint_state(cx.entity_id(), self.doc_rev);
+        let touch = self.outline_touch.take();
+        if self.footnotes_rev != self.doc_rev {
+            let shifted = self.footnotes_rev.wrapping_add(1) == self.doc_rev
+                && touch.is_some_and(|t| {
+                    t.rev == self.doc_rev
+                        && std::sync::Arc::make_mut(&mut self.footnotes)
+                            .shift_after_edit(&self.doc, t.lo, t.old_hi, t.new_hi)
+                });
+            if !shifted {
+                self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
+            }
+            self.footnotes_rev = self.doc_rev;
+        }
+        self.sync_backlinks_if_needed(cx);
+        self.sync_prop_card_leading_h1();
+        let cur_anchor_mode = crate::settings::current().outline_anchors;
+        if self.outline_anchors_mode != cur_anchor_mode {
+            self.outline_anchors_mode = cur_anchor_mode;
+            self.outline_dirty = true;
+        }
+        let after_anchor = cur_anchor_mode != crate::settings::OutlineAnchorsMode::Off
+            && touch.is_some_and(|t| {
+                t.lo > 0 && self.places.get(t.lo - 1).is_some_and(|p| p.anchor)
+            });
+        let count_changed = touch.is_some_and(|t| t.old_hi != t.new_hi);
+        let in_index_view = self.is_index_view();
+        if !in_index_view
+            && self.index_view.as_mut().is_some_and(|ix| {
+                std::mem::replace(&mut ix.outline_slots_rev, u64::MAX) != u64::MAX
+            })
+        {
+            self.outline_dirty = true;
+        }
+        let outline_stale = !in_index_view
+            && (self.outline_dirty
+                || (self.outline_rev != self.doc_rev
+                    && (after_anchor
+                        || !crate::outline::splice_if_spared(
+                            &self.doc,
+                            &mut self.outline_flags,
+                            &mut self.outline_items,
+                            touch,
+                            self.doc_rev,
+                        ))));
+        if !in_index_view {
+            self.outline_rev = self.doc_rev;
+            self.outline_dirty = false;
+        }
+        if outline_stale {
+            let t_ol = crate::trace::begin();
+            let block_counts: std::collections::HashMap<usize, usize> = self
+                .backlinks
+                .targets
+                .iter()
+                .map(|t| (t.block_ix, t.own_count))
+                .collect();
+            self.outline_items = Rc::new(marklore_core::outline::extract_outline_with_anchors(
+                &self.doc,
+                cur_anchor_mode.to_core(),
+                &block_counts,
+            ));
+            self.outline_flags = crate::outline::outline_flags(&self.doc);
+            crate::trace::end(t_ol, "outline", "extract");
+            self.refresh_breadcrumb_title();
+            self.last_spy_sent = None;
+            self.emit_event(EditorEvent::OutlineItems(self.outline_items.clone()), cx);
+        } else if !in_index_view && count_changed {
+            self.last_spy_sent = None;
+            self.emit_event(EditorEvent::OutlineItems(self.outline_items.clone()), cx);
+        }
+        if self.prepare_folds(window, cx) {
+            window.refresh();
+        }
+        if let Some(src) = self.modes.source.as_ref().filter(|_| self.modes.is_source())
+            && let Some(list) = self.modes.source_list.as_ref()
+        {
+            let id = src.entity_id();
+            if self.source_list.as_ref().is_none_or(|(prev, _)| *prev != id) {
+                self.source_list = Some((id, list.clone()));
+            }
+        } else {
+            self.source_list = None;
+        }
+        if let Some(el) = self.render_source(window, cx) {
+            crate::trace::end(t_render, "render", "");
+            return el;
+        }
+        if self.prop_card.editing.is_some() {
+            if self.prop_input_focused(window, cx) {
+                self.prop_card.edit_saw_focus = true;
+            } else if self.prop_card.edit_saw_focus {
+                let commit_ed = cx.entity();
+                window.defer(cx, move |window, cx| {
+                    commit_ed.update(cx, |e, cx| e.commit_prop_edit_only(false, window, cx));
+                });
+            }
+        }
+        self.viewport_h = f32::from(self.list.viewport_bounds().size.height);
+        let preview_w = self.chrome_insets.get().preview_w;
+        if preview_w > 1.0 && (preview_w - self.last_list_w).abs() > 0.5 {
+            self.last_list_w = preview_w;
+            if !self.modes.window_live_resize.get() {
+                self.list.remeasure();
+            }
+        }
+        self.sync_viewport_style(window.scale_factor(), f32::from(window.viewport_size().width));
+        let inset = px(self.toolbar_note_top(window).max(Self::breadcrumb_bar_height()));
+        crate::smooth_scroll::set_first_item_inset(&self.list, &mut self.note_top_inset, inset);
+        self.sync_cached_hit_positions();
+        self.begin_hit_frame(self.last_list_w);
+        self.snapshot_bubble_anchor();
+        // Recompute section places only when document content or zoom size changes.
+        let font_px = f32::from(self.style.size);
+        let settings_rev = crate::settings::revision();
+        if self.places_rev != self.doc_rev
+            || !self.places_cache.matches(font_px, settings_rev, self.doc.blocks.len())
+        {
+            let t_places = crate::trace::begin();
+            let changed = self.places_cache.sync(
+                &self.doc.blocks,
+                font_px,
+                settings_rev,
+                touch,
+                self.places_rev,
+                self.doc_rev,
+                &mut self.places,
+            );
+            for i in changed {
+                self.remeasure_doc_block(i);
+            }
+            self.places_rev = self.doc_rev;
+            crate::trace::end(t_places, "places", "");
+        }
+        if self.prepare_index_view_render(window, cx)
+            && let Some((b, y)) = self.pending_index_scroll.take()
+            && let Some(off) = clamp_scroll_offset(b, y, self.list.item_count())
+        {
+            self.list.scroll_to(off);
+            window.refresh();
+        }
+        let this = cx.entity();
+        crate::motion::register_note_hover_owner(this.entity_id(), self.list.clone());
+        let name = self.file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let zoom_badge = if self.zoom_pct != 100 { format!("{}% · ", self.zoom_pct) } else { String::new() };
+        let header = format!(
+            "{}{} · {}{} · {} · Ctrl+S saves",
+            if self.dirty { "● " } else { "" },
+            name,
+            zoom_badge,
+            self.status,
+            self.backend
+        );
+        let show_debug = debug_bar_enabled();
+        let banner = if show_debug {
+            Some((self.style.muted, header))
+        } else if (!self.editable && self.modes.mode == crate::modes::Mode::Edit) || self.modes.save_failed {
+            let color = if self.modes.save_failed {
+                crate::theme::palette().danger
+            } else {
+                self.style.muted
+            };
+            Some((color, self.status.clone()))
+        } else {
+            None
+        };
+        let items = this.clone();
+        let key_ctx = if self.is_index_view() && self.index_row_focused() {
+            "Editor IndexView"
+        } else {
+            "Editor"
+        };
+        let out = div()
+            .key_context(key_ctx)
+            .track_focus(&self.focus)
+            .map(|d| crate::modes::editor_actions(d, cx))
+            .map(|d| Self::bind_index_extra_actions(d, cx))
+            .on_action(cx.listener(|e, _: &crate::ctxmenu::OpenContextMenu, w, cx| {
+                if !e.index_row_focused() && !e.has_l3_modal() && e.focus.is_focused(w) {
+                    e.open_ctx_menu_at_caret(w, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::enter))
+            .on_action(cx.listener(Self::shift_enter))
+            .on_action(cx.listener(Self::mod_enter))
+            .on_action(cx.listener(Self::tab))
+            .on_action(cx.listener(Self::shift_tab))
+            .on_action(cx.listener(Self::left))
+            .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::up))
+            .on_action(cx.listener(Self::down))
+            .on_action(cx.listener(Self::home))
+            .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::page_up))
+            .on_action(cx.listener(Self::page_down))
+            .on_action(cx.listener(Self::select_up))
+            .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::doc_start))
+            .on_action(cx.listener(Self::doc_end))
+            .on_action(cx.listener(Self::select_doc_start))
+            .on_action(cx.listener(Self::select_doc_end))
+            .on_action(cx.listener(Self::para_up))
+            .on_action(cx.listener(Self::para_down))
+            .on_action(cx.listener(Self::select_para_up))
+            .on_action(cx.listener(Self::select_para_down))
+            .on_action(cx.listener(Self::save))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
+            .on_action(cx.listener(Self::zoom_in))
+            .on_action(cx.listener(Self::zoom_out))
+            .on_action(cx.listener(Self::zoom_reset))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_word_right))
+            .on_action(cx.listener(|e, _: &OpenFind, window, cx| e.open_find(window, cx)))
+            .on_action(cx.listener(|e, _: &FindNext, window, cx| {
+                if e.find.is_some() {
+                    e.step_find(true, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|e, _: &FindPrev, window, cx| {
+                if e.find.is_some() {
+                    e.step_find(false, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|e, _: &CloseFind, window, cx| {
+                if e.cancel_image_gesture(cx) {
+                    return;
+                }
+                if e.breadcrumb.has_open_menu() {
+                    e.close_breadcrumb_menu(cx);
+                } else if e.is_preview_visible(cx) && !e.is_preview_pinned(cx) {
+                    e.dismiss_link_preview(true, cx);
+                } else if e.backlinks.card.is_some() {
+                    e.close_backlinks_card(cx);
+                } else if e.try_index_escape(window, cx) {
+                } else if e.find.is_some() {
+                    e.close_find(window, cx);
+                } else if e.prop_card.source_open.is_some() {
+                    e.exit_frontmatter_source(window, cx);
+                } else if e.raw_block_open.is_some() {
+                    e.exit_raw_block(false, window, cx);
+                } else if e.close_diagram_escape(window, cx) {
+                } else if e.math_pop.is_some() {
+                    e.finish_math_pop(false, cx);
+                    window.focus(&e.focus, cx);
+                } else if e.math_edit.open.is_some() {
+                    e.close_math_escape(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|e, _: &EditLink, window, cx| {
+                if e.toolbar_source().is_some() {
+                    e.open_source_link_form(window, cx);
+                } else {
+                    e.open_link_box(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|e, _: &ToggleBold, _, cx| {
+                e.toggle_format(marklore_core::rules::FormatMark::Strong, cx);
+            }))
+            .on_action(cx.listener(|e, _: &ToggleItalic, _, cx| {
+                e.toggle_format(marklore_core::rules::FormatMark::Em, cx);
+            }))
+            .map(|el| toolbar::bind_editor_actions(el, cx))
+            .on_action(cx.listener(|e, _: &crate::bubble::FocusBubble, window, cx| {
+                e.focus_bubble(window, cx);
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|e, ev: &gpui::MouseUpEvent, window, cx| {
+                if !e.handle_index_drag_up(ev.position, cx) { e.release_at(ev, window, cx); }
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|e, ev: &gpui::MouseUpEvent, window, cx| {
+                if !e.handle_index_drag_up(ev.position, cx) { e.release_at(ev, window, cx); }
+            }))
+            // A drag past the window's edge: the window holds the mouse, but
+            // no element is under the pointer there, so this listens to every
+            // move rather than to moves over the editor. A shell dialog owns
+            // the whole window, including these capture-phase handlers.
+            .when(!self.shell_modal_open, |d| d.child({
+                let mover = this.clone();
+                let zoomer = this.clone();
+                let ctx_mouse = this.clone();
+                canvas(
+                    |area, window, _| window.insert_hitbox(area, gpui::HitboxBehavior::Normal),
+                    move |_, editor_hit, window, _| {
+                        let ctx_mouse = ctx_mouse.clone();
+                        let hit = editor_hit.clone();
+                        window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                if ctx_mouse.read(cx).modes.has_active_preview_press() {
+                                    ctx_mouse.update(cx, |e, _| e.modes.end_preview_press());
+                                }
+                                return;
+                            }
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            if ctx_mouse.read(cx).link_hover.is_pointer_active() {
+                                ctx_mouse.update(cx, |e, cx| e.dismiss_link_tooltip(true, cx));
+                            }
+                            let (ctx_hit, bar_bounds, link_bounds, picker_nav_bounds, bl_card_bounds, preview_card_bounds, bubble_bounds, picker_bounds, prop_bounds, bc_menu_bounds, math_pop_bounds, math_pop_formula_hit, view_bounds, has_menu, has_link_box, has_bl_card, has_preview, has_color_picker, has_prop_edit, has_bc_menu, bc_anchor_hit, has_math_pop, has_dialog) = {
+                                let e = ctx_mouse.read(cx);
+                                (
+                                    e.ctx_menu_contains(ev.position),
+                                    e.find_bar_bounds(),
+                                    e.link_box_bounds(),
+                                    e.link_picker_bounds(),
+                                    e.backlinks.card_bounds(),
+                                    e.preview_contains(ev.position, cx),
+                                    e.bubble_bounds(),
+                                    e.color_picker_bounds(),
+                                    e.prop_edit_bounds(),
+                                    e.breadcrumb.menu_bounds.get(),
+                                    e.math_pop_bounds(),
+                                    e.math_pop_formula_contains(ev.position),
+                                    e.list.viewport_bounds(),
+                                    e.ctx_menu.is_some(),
+                                    e.link_box.is_some(),
+                                    e.backlinks.card.is_some(),
+                                    e.is_preview_visible(cx),
+                                    e.color_picker.open.is_some(),
+                                    e.prop_card.editing.is_some(),
+                                    e.breadcrumb.has_open_menu(),
+                                    e.breadcrumb_anchor_contains(ev.position),
+                                    e.math_pop.is_some(),
+                                    e.modal_dialog.is_some() || e.backlinks.repair_dialog.is_some() || e.diagram_viewer.is_some(),
+                                )
+                            };
+                            if has_dialog {
+                                return;
+                            }
+                            let in_view = view_bounds.contains(&ev.position) && hit.is_hovered(window);
+                            let (in_preview, need_press_update) = {
+                                let e = ctx_mouse.read(cx);
+                                let in_preview = in_view
+                                    && !e.preview_overlay_contains(ev.position, cx)
+                                    && matches!(ev.button, MouseButton::Left | MouseButton::Right);
+                                (in_preview, in_preview || e.modes.has_preview_press_state())
+                            };
+                            let fresh_press = if need_press_update {
+                                ctx_mouse.update(cx, |e, _| {
+                                    if in_preview {
+                                        e.modes
+                                            .begin_preview_press(
+                                                e.painted_doc_rev,
+                                                e.doc_rev,
+                                                ev.button,
+                                                ev.click_count,
+                                                true,
+                                            )
+                                            .is_some()
+                                    } else {
+                                        e.modes.clear_non_preview_press(ev.button, ev.click_count);
+                                        false
+                                    }
+                                })
+                            } else {
+                                false
+                            };
+                            if fresh_press {
+                                let end_mouse = ctx_mouse.clone();
+                                cx.defer(move |cx| {
+                                    if end_mouse.read(cx).modes.has_active_preview_press() {
+                                        end_mouse.update(cx, |e, _| e.modes.end_preview_press());
+                                    }
+                                });
+                            }
+                            if has_math_pop
+                                && !math_pop_bounds.is_some_and(|b| b.contains(&ev.position))
+                                && !math_pop_formula_hit
+                            {
+                                ctx_mouse.update(cx, |e, cx| {
+                                    e.finish_math_pop(true, cx);
+                                });
+                            }
+                            if has_bc_menu
+                                && !bc_menu_bounds.is_some_and(|b| b.contains(&ev.position))
+                                && !bc_anchor_hit
+                            {
+                                ctx_mouse.update(cx, |e, cx| e.close_breadcrumb_menu(cx));
+                            }
+                            if ev.button == MouseButton::Left && in_preview {
+                                ctx_mouse.update(cx, |e, cx| {
+                                    if !e.preview_paint_is_stale() {
+                                        e.note_manual_scroll(cx);
+                                    }
+                                });
+                            }
+                            let in_card = bl_card_bounds.is_some_and(|b| b.contains(&ev.position))
+                                || preview_card_bounds;
+                            if has_bl_card && !in_card && !ctx_mouse.read(cx).backlinks.badge_hits.borrow().values().any(|b| b.contains(&ev.position)) {
+                                ctx_mouse.update(cx, |e, cx| e.close_backlinks_card(cx));
+                            }
+                            if has_preview && !in_card {
+                                if let Some(pk) = ctx_mouse.read(cx).note_peek().cloned()
+                                    && pk.read(cx).has_ctx_menu()
+                                {
+                                    pk.update(cx, |p, cx| p.close_ctx_menu(cx));
+                                }
+                                if in_view {
+                                    ctx_mouse.update(cx, |e, cx| e.dismiss_link_preview(false, cx));
+                                }
+                            }
+                            if has_prop_edit && !prop_bounds.is_some_and(|b| b.contains(&ev.position)) {
+                                ctx_mouse.update(cx, |e, cx| e.commit_prop_edit_only(false, window, cx));
+                            }
+                            if has_link_box
+                                && !link_bounds.is_some_and(|b| b.contains(&ev.position))
+                                && !picker_nav_bounds.is_some_and(|b| b.contains(&ev.position))
+                            {
+                                let restore = ev.button != MouseButton::Right && in_view;
+                                ctx_mouse.update(cx, |e, cx| e.close_link_box(restore, window, cx));
+                            }
+                            if has_color_picker
+                                && !picker_bounds.is_some_and(|b| b.contains(&ev.position))
+                                && !bubble_bounds.is_some_and(|b| b.contains(&ev.position))
+                            {
+                                let restore = ev.button != MouseButton::Right && in_view;
+                                ctx_mouse.update(cx, |e, cx| e.close_color_picker(restore, window, cx));
+                            }
+                            if ev.button == MouseButton::Right {
+                                if ctx_hit
+                                    || (has_link_box && link_bounds.is_some_and(|b| b.contains(&ev.position)))
+                                    || bubble_bounds.is_some_and(|b| b.contains(&ev.position))
+                                    || (has_color_picker && picker_bounds.is_some_and(|b| b.contains(&ev.position)))
+                                {
+                                    // Let overlay buttons handle right-click without opening ctx_menu.
+                                    if !(bubble_bounds.is_some_and(|b| b.contains(&ev.position))) {
+                                        cx.stop_propagation();
+                                    }
+                                } else if in_view
+                                    && !in_card
+                                    && !bar_bounds.is_some_and(|b| b.contains(&ev.position))
+                                {
+                                    cx.stop_propagation();
+                                    ctx_mouse.update(cx, |e, cx| {
+                                        if !e.try_open_index_ctx_menu(ev.position, window, cx) {
+                                            e.open_ctx_menu(ev.position, window, cx);
+                                        }
+                                    });
+                                } else if has_menu {
+                                    ctx_mouse.update(cx, |e, cx| e.close_ctx_menu(false, window, cx));
+                                }
+                            } else if has_menu && !ctx_hit {
+                                ctx_mouse.update(cx, |e, cx| e.close_ctx_menu(in_view, window, cx));
+                            }
+                        });
+                        let mods = mover.clone();
+                        let mover = mover.clone();
+                        let hit = editor_hit.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Capture {
+                                if mover.read(cx).index_view.as_ref().is_some_and(|ix| ix.drag.is_some()) {
+                                    mover.update(cx, |e, cx| {
+                                        e.handle_index_drag_move(ev.position, ev.pressed_button == Some(MouseButton::Left), cx);
+                                    });
+                                }
+                            } else if phase == DispatchPhase::Bubble {
+                                crate::links::dispatch_editor_pointer_move(&mover, ev, hit.is_hovered(window), window, cx);
+                            }
+                        });
+                        window.on_modifiers_changed(move |ev, _, cx| {
+                            mods.update(cx, |e, cx| e.on_link_modifiers_changed(ev, cx));
+                        });
+                        let zoomer = zoomer.clone();
+                        window.on_mouse_event(move |ev: &ScrollEvent, phase, window, cx| {
+                            if !crate::smooth_scroll::is_capture(phase) {
+                                return;
+                            }
+                            // The diagram viewer takes the wheel itself (zoom).
+                            if zoomer.read(cx).diagram_viewer.is_some() {
+                                return;
+                            }
+                            if zoomer.read(cx).modal_dialog.is_some() || zoomer.read(cx).backlinks.repair_dialog.is_some() {
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if zoomer.read(cx).preview_contains(ev.position, cx)
+                                || zoomer.read(cx).backlinks.card_bounds().is_some_and(|b| b.contains(&ev.position))
+                                || zoomer.read(cx).link_picker_bounds().is_some_and(|b| b.contains(&ev.position))
+                                || zoomer.read(cx).math_pop_bounds().is_some_and(|b| b.contains(&ev.position))
+                                || zoomer.read(cx).breadcrumb.menu_bounds.get().is_some_and(|b| b.contains(&ev.position))
+                                || crate::diagram_view::diagram_takes_scroll(zoomer.entity_id(), ev.position, crate::keys::primary_or_ctrl(&ev.modifiers))
+                            {
+                                return;
+                            }
+                            if {
+                                let e = zoomer.read(cx);
+                                e.link_hover.is_pointer_active()
+                                    || e.is_preview_visible(cx)
+                                    || e.backlinks.card.as_ref().is_some_and(|c| !c.pinned)
+                            } {
+                                zoomer.update(cx, |e, cx| {
+                                    e.dismiss_link_tooltip(false, cx);
+                                    e.dismiss_link_preview(false, cx);
+                                    if e.backlinks.card.as_ref().is_some_and(|c| !c.pinned) {
+                                        e.close_backlinks_card(cx);
+                                    }
+                                });
+                            }
+                            if zoomer.read(cx).ctx_menu.is_some() {
+                                zoomer.update(cx, |e, cx| e.close_ctx_menu(true, window, cx));
+                            }
+                            if zoomer.read(cx).breadcrumb.has_open_menu() {
+                                zoomer.update(cx, |e, cx| e.close_breadcrumb_menu(cx));
+                            }
+                            if zoomer.read(cx).link_box.is_some() {
+                                zoomer.update(cx, |e, cx| e.close_link_box(true, window, cx));
+                            }
+                            if zoomer.read(cx).color_picker.open.is_some() {
+                                zoomer.update(cx, |e, cx| e.close_color_picker(true, window, cx));
+                            }
+                            if zoomer.read(cx).bubble.is_shown() {
+                                zoomer.update(cx, |e, cx| {
+                                    if e.bubble.focus.is_focused(window) {
+                                        window.focus(&e.focus, cx);
+                                    }
+                                    e.bubble.clear_shown();
+                                    cx.notify();
+                                });
+                            }
+                            // The narrow library overlays this editor. Its wheel must reach the tree.
+                            if !editor_hit.should_handle_scroll(window) { return; }
+                            if crate::keys::primary_or_ctrl(&ev.modifiers) {
+                                cx.stop_propagation();
+                                if let Some(step) = crate::smooth_scroll::ctrl_wheel_zoom(ev.delta) {
+                                    zoomer.update(cx, |e, cx| e.zoom_by(step, window, cx));
+                                }
+                            } else {
+                                let over = zoomer.read(cx).list.viewport_bounds().contains(&ev.position);
+                                if !over {
+                                    return;
+                                }
+                                // Wheel notches glide on the spring; touchpad
+                                // input is smoothed to an even pace per frame
+                                // (Electron's setting 触控板、滚轮与滚动条).
+                                if let Some((delta, motion)) = crate::smooth_scroll::wheel_dy(ev.delta) {
+                                    cx.stop_propagation();
+                                    let smooth = zoomer.read(cx).smooth_scroll.clone();
+                                    zoomer.update(cx, |e, cx| e.note_manual_scroll(cx));
+                                    smooth.scroll_wheel(delta, motion, window, cx);
+                                }
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0()
+            }))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(crate::theme::palette().reading_paper)
+            .text_color(self.style.color)
+            .font(crate::shell_style::ui_font(cx))
+            .text_size(self.style.size)
+            .when(cfg!(feature = "shot"), |d| {
+                #[cfg(feature = "shot")]
+                {
+                    d.child(crate::chromefont::probe("editor-root"))
+                }
+                #[cfg(not(feature = "shot"))]
+                d
+            })
+            .when_some(banner, |d, (color, text)| {
+                let sm = crate::shell_style::typography::CHROME_SM;
+                d.child(
+                    div()
+                        .px(px(crate::shell_style::space::S6))
+                        .py(px(crate::shell_style::space::S2))
+                        .font(crate::shell_style::ui_font(cx))
+                        .text_size(px(sm.size))
+                        .line_height(px(sm.line_height))
+                        .text_color(color)
+                        .child(text),
+                )
+            })
+            .child(
+                div()
+                    .id("editor-drop-zone")
+                    .relative()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .cursor(gpui::CursorStyle::IBeam)
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::click_editor_blank))
+                    .on_drag_move::<gpui::ExternalPaths>(cx.listener(|e, ev, _, cx| {
+                        e.on_file_drag_move(ev, cx);
+                    }))
+                    .on_file_drop_exit(cx.listener(|e, _, _, cx| {
+                        e.on_file_drag_exit(cx);
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child({
+                                let (list_h, pre) = (self.list_layout_h.clone(), this.clone());
+                                canvas(
+                                    move |bounds, window, cx| {
+                                        list_h.set(f32::from(bounds.size.height));
+                                        let ed = pre.read(cx);
+                                        ed.note_list_layout_bounds(bounds);
+                                        ed.begin_media_paint_frame(window, cx);
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .size_full()
+                            })
+                            .child(
+                                list(self.list.clone(), move |ix, window, cx| {
+                                    let t_rb = crate::trace::begin();
+                                    let el = items.read(cx).render_list_item(&items, ix, window, cx);
+                                    crate::trace::end(t_rb, "render_blocks", "");
+                                    el
+                                })
+                                .size_full()
+                                // Keep text inset inside the list clip in both Read and Edit so
+                                // margin fold/section controls can paint and receive input.
+                                .px(px(crate::shell_style::space::S6)),
+                            )
+                            .children(self.render_location_highlight(&this))
+                            .child(crate::textblock::linkhover::overlay(self, &this))
+                            .children(self.render_section_rails(&this))
+                            // Electron's #reader scrollbar sits on the pane's own edge.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .right(px(0.0))
+                                    .w(px(crate::shell_style::space::S6))
+                                    .child(self.scrollbar.render(
+                                        self.list.clone(),
+                                        self.style.color,
+                                        self.smooth_scroll.clone(),
+                                    )),
+                            ),
+                    )
+                    .children(self.render_find_bar(window, cx))
+                    .children(self.render_image_overlay(&this))
+                    .children(self.render_editing_toolbar(window, cx))
+                    .when(!self.has_l3_modal(), |d| {
+                        d.children(self.render_bubble(window, cx))
+                            .children(self.render_color_picker(window, cx))
+                            .children(self.render_link_box(window, cx))
+                            .children(self.render_link_picker(window, cx))
+                            .children(self.render_ctx_menu(window, cx))
+                            .children(self.render_index_overlays(&this, window, cx))
+                            .children(self.render_breadcrumb_menu(&this, window, cx))
+                            .children(self.render_link_tooltip(window, cx))
+                            .children(self.render_backlinks_card(window, cx))
+                    })
+                    .children(self.render_toast(cx)),
+            )
+            .children(self.modal_dialog.as_ref().map(|d| d.render(&self.dialog_focus)))
+            .children(self.render_repair_dialog(window, cx))
+            .children(self.render_diagram_viewer(window, cx))
+            .children(self.render_toolbar_form(window, cx))
+            // Runs after `list` paints: only request another animation frame when
+            // the active block was not painted (still off-screen).
+            .child({
+                let post = this.clone();
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, cx| {
+                        // The text input handler (IME, typing) is registered here,
+                        // outside the list: content holding one is kept off
+                        // gpui-fast's scroll layer, and every scroll frame would
+                        // then render and paint all rows again.
+                        let (focus, editable, area) = {
+                            let e = post.read(cx);
+                            #[cfg(feature = "shot")]
+                            crate::diagram_view::sync_paint_state(post.entity_id(), e.doc_rev, &e.list);
+                            (e.focus.clone(), e.editable && !e.index_row_focused(), e.list.viewport_bounds())
+                        };
+                        if editable && focus.is_focused(window) {
+                            window.handle_input(&focus, gpui::ElementInputHandler::new(area, post.clone()), cx);
+                        }
+                        {
+                            let (images, doc_rev, list) = {
+                                let e = post.read(cx);
+                                (e.images.clone(), e.doc_rev, e.list.clone())
+                            };
+                            crate::images::finish_media_paint_frame_from(
+                                &images,
+                                doc_rev,
+                                &list,
+                                post.entity_id(),
+                                cx,
+                            );
+                        }
+                        if post.read(cx).needs_post_paint_core(window) {
+                            post.update(cx, |e, ecx| {
+                                e.painted_doc_rev = e.doc_rev;
+                                let list_w = f32::from(e.list.viewport_bounds().size.width);
+                                let width_remeasured = !e.modes.window_live_resize.get()
+                                    && list_w > 1.0
+                                    && (list_w - e.last_list_w).abs() > 0.5;
+                                if width_remeasured {
+                                    e.last_list_w = list_w;
+                                    e.list.remeasure();
+                                    ecx.notify();
+                                }
+                                e.sync_hit_geometry(window.scale_factor(), true);
+                                e.sync_math_pop_anchor(window, ecx);
+                                e.snapshot_images();
+                                e.last_post_img_state = (e.image_editing(), crate::settings::revision());
+                                #[cfg(all(test, feature = "shot"))]
+                                crate::modes::note_painted_frame(post.entity_id(), e);
+                                e.flush_post_paint_drag_and_pin(width_remeasured, window, ecx);
+                            });
+                        } else {
+                            #[cfg(all(test, feature = "shot"))]
+                            crate::modes::note_painted_frame(post.entity_id(), post.read(cx));
+                        }
+                        if post.read(cx).needs_post_paint(window) {
+                            post.update(cx, |e, ecx| {
+                                e.sync_bubble_after_paint(window, ecx);
+                                e.step_pending_heading(window, ecx);
+                                e.step_outline_target(window, ecx);
+                                e.step_outline_spy(ecx);
+                                e.step_find_reveal(window);
+                                if e.zoom_pin.is_some() {
+                                    e.scroll_block_to_reveal(e.caret.path.block);
+                                    e.zoom_pin_tries += 1;
+                                    if e.zoom_pin_tries < 6 {
+                                        window.request_animation_frame();
+                                    } else {
+                                        e.zoom_pin = None;
+                                    }
+                                } else if e.reveal > 0 {
+                                    if e.dragging {
+                                        e.reveal = 0;
+                                    } else {
+                                        match e.reveal {
+                                        // The caret's block lies just past the
+                                        // edge: glide it in; the glide's end asks
+                                        // for the exact caret line.
+                                        2 if !ecx.reduce_motion() && e.near_reveal_shift().is_some() => {
+                                            let shift = e.near_reveal_shift().unwrap_or_default();
+                                            e.reveal = 0;
+                                            let smooth = e.smooth_scroll.clone();
+                                            smooth.scroll_by_caret(f32::from(shift), window, ecx);
+                                        }
+                                        2 => {
+                                            e.reveal = 1;
+                                            e.scroll_block_to_reveal(e.caret.path.block);
+                                            crate::trace::count_reveal_anim();
+                                            window.request_animation_frame();
+                                        }
+                                        1 => {
+                                            e.scroll_block_to_reveal(e.caret.path.block);
+                                            e.reveal_tries += 1;
+                                            if e.reveal_tries < 6 {
+                                                crate::trace::count_reveal_anim();
+                                                window.request_animation_frame();
+                                            } else {
+                                                e.reveal = 0;
+                                            }
+                                        }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    },
+                )
+                .absolute()
+                .size_0()
+            });
+        crate::trace::end(t_render, "render", "");
+        out.into_any_element()
+    }
+}
