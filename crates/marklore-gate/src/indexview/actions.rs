@@ -1021,10 +1021,14 @@ pub(super) fn focused_entry_row(this_ed: &Editor) -> Option<&EntryRowData> {
     }
 }
 
+impl IndexViewState {
+    pub(crate) fn has_inline_edit(&self) -> bool {
+        self.title_edit.is_some() || self.new_page.is_some()
+    }
+}
+
 pub(super) fn index_has_inline_edit(this_ed: &Editor) -> bool {
-    this_ed.index_view.as_ref().is_some_and(|ix| {
-        ix.title_edit.is_some() || ix.new_page.is_some()
-    })
+    this_ed.index_view.as_ref().is_some_and(IndexViewState::has_inline_edit)
 }
 
 pub(super) fn cancel_index_inline_edits(this_ed: &mut Editor,

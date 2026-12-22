@@ -2744,6 +2744,30 @@ mod suite {
         assert!(msg.contains("Chapter"));
     }
 
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_move_cannot_replace_the_index_while_a_new_page_name_is_being_typed() {
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, "settings.json".into(), None, false);
+        shell.update(&mut cx, |_, window, cx| {
+            let path = PathBuf::from("Folder/SUMMARY.md");
+            let ed = crate::editor::state_tests::test_editor(path, "- [A](a.md)\n", cx);
+            ed.update(cx, |e, cx| {
+                e.modes.mode = crate::modes::Mode::Edit;
+                sync_index_view(e, cx);
+                create::start_index_new_entry(e, NewEntryKind::Page, 0, None, window, cx);
+                let input = e.index_view.as_ref().unwrap().new_page.as_ref().unwrap().input.clone();
+                input.update(cx, |field, cx| field.set_text("Half typed", cx));
+                e.set_file_path(PathBuf::from("Moved/SUMMARY.md"), cx);
+                assert!(e.has_active_input(cx));
+                assert!(!e.reload_external_text("- [B](b.md)\n- [A](a.md)\n", cx));
+                sync_index_view(e, cx);
+                let page = e.index_view.as_ref().unwrap().new_page.as_ref().unwrap();
+                assert_eq!(page.input.read(cx).committed_text(), "Half typed");
+            });
+        }).unwrap();
+    }
+
     /// Submitting the new-entry input while the folder listing refreshes
     /// keeps the typed name; only an empty name closes the input.
     #[test]

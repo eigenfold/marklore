@@ -28,6 +28,21 @@ mod suite {
     }
 
     #[test]
+    fn badges_can_clip_a_title_that_fits_the_dock_estimate() {
+        let mut row = Row::new(mk_entry(Path::new("lib"), "a.md", "a", false, 0), 0);
+        assert!(!title_needs_measure(&row, false, 80.0, 120.0));
+        row.missing_count = 1;
+        assert!(title_needs_measure(&row, false, 80.0, 120.0));
+        row.missing_count = 0;
+        row.closed_count = Some(12);
+        assert!(title_needs_measure(&row, false, 80.0, 120.0));
+        row.closed_count = None;
+        row.entry.directory = true;
+        assert!(title_needs_measure(&row, true, 80.0, 120.0));
+        assert!(is_clipped(80.0, 72.0));
+    }
+
+    #[test]
     fn dock_width_clamps_and_snaps() {
         // 400 px at most, and 520 px left for reading beside the other dock.
         assert_eq!(width_max(1920.0, 224.0), 400.0);
