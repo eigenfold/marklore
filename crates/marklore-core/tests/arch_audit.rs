@@ -421,15 +421,15 @@ fn is_crate_root(rel: &str) -> bool {
         && matches!(parts.next(), Some("lib.rs" | "main.rs")) && parts.next().is_none()
 }
 
-/// Counts the suppressions of guarded lints. A crate root may allow
+/// Counts the suppressions of guarded lints; `warn` lowers a denied lint too. A crate root may allow
 /// `unsafe_code` on a module file it declares at its top level; nothing else may allow it.
 fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool) -> usize {
     let (mut total, mut i, mut depth, n) = (0, 0, 0usize, toks.len());
     while i + 1 < n {
         match toks[i].kind {
             b'#' => {}
-            b'{' => { depth += 1; i += 1; continue; }
-            b'}' => { depth = depth.saturating_sub(1); i += 1; continue; }
+            b'{' | b'(' | b'[' => { depth += 1; i += 1; continue; }
+            b'}' | b')' | b']' => { depth = depth.saturating_sub(1); i += 1; continue; }
             _ => { i += 1; continue; }
         }
         let br_open = if toks[i + 1].kind == b'[' { i + 1 }
@@ -440,14 +440,15 @@ fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool) -> usize {
         let mut k = br_open + 1;
         while k + 1 < br_end {
             fn strip_r(s: &str) -> &str { s.strip_prefix("r#").unwrap_or(s) }
-            if toks[k].kind == K_IDENT && toks[k + 1].kind == b'(' && matches!(strip_r(toks[k].slice(src)), "allow" | "expect") {
+            if toks[k].kind == K_IDENT && toks[k + 1].kind == b'(' && matches!(strip_r(toks[k].slice(src)), "allow" | "expect" | "warn") {
+                let warns = strip_r(toks[k].slice(src)) == "warn";
                 let p_end = match_delim(toks, k + 1, b'(', b')').min(br_end);
                 let mut m = k + 2;
                 while m < p_end {
                     if toks[m].kind == K_IDENT {
                         let id = strip_r(toks[m].slice(src));
                         let prev_colons = m >= 2 && adj2(toks, m - 2, b':', b':');
-                        if !prev_colons && id == "unsafe_code" && unsafe_ok {
+                        if !prev_colons && id == "unsafe_code" && unsafe_ok && !warns {
                         } else if !prev_colons && matches!(id, "unsafe_code" | "deprecated" | "warnings") {
                             total += 1;
                         } else if id == "clippy" && adj2(toks, m + 1, b':', b':') && m + 3 < p_end
@@ -1022,6 +1023,10 @@ mod fixture_tests {
             "#[allow(deprecated)]\npub mod leaf;\npub mod owners;\n",
             "#[allow(unsafe_code)]\nmod x { pub fn f() {} }\npub mod leaf;\npub mod owners;\n",
             "mod x {\n#[allow(unsafe_code)]\npub mod deep;\n}\npub mod leaf;\npub mod owners;\n",
+            "#[warn(unsafe_code)]\npub mod leaf;\npub mod owners;\n",
+            "#![warn(unsafe_code)]\npub mod leaf;\npub mod owners;\n",
+            "#[cfg_attr(all(), warn(unsafe_code))]\npub mod leaf;\npub mod owners;\n",
+            "m!(\n#[allow(unsafe_code)]\npub mod deep;\n);\npub mod leaf;\npub mod owners;\n",
         ] {
             let bad = files(lib, "pub fn ok() {}\n");
             assert!(run_arch_audit(&bad.0, false).unwrap_err().join("\n").contains("allow:crates/demo/src/lib.rs = 1"), "{lib}");
