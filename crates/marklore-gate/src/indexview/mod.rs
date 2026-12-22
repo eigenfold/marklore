@@ -1534,16 +1534,13 @@ impl Editor {
                 continue;
             };
             if b > head && b < end {
-                if matches!(slot, IndexSlot::Prose { .. })
-                    && ((self.modes.is_read() && self.footnotes.is_def_block(b))
-                        || self.places.get(b).is_some_and(|p| p.anchor))
-                {
+                if matches!(slot, IndexSlot::Prose { .. }) && self.block_has_no_row_height(b) {
                     continue;
                 }
                 slots_out.push(slot.clone());
-                if let Some(bounds) = self.list.bounds_for_item(slot_ix) {
+                if let Some((_, height)) = self.list.item_span(slot_ix) {
                     let pad = render::slot_bottom_pad(self.viewport_h, slot_ix, ix.slots.len());
-                    let h = f32::from(bounds.size.height - pad);
+                    let h = f32::from(height - pad);
                     if h > 0.5 {
                         sum_h += h;
                     } else {

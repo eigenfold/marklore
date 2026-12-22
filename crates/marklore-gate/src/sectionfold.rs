@@ -849,10 +849,7 @@ impl Editor {
         let mut sum = 0.0f32;
         for j in (sec.head + 1)..sec.end.min(self.doc.blocks.len()) {
             let hidden = map.hidden_within(j, sec_ix, folded_before);
-            if hidden
-                || (self.modes.is_read() && self.footnotes.is_def_block(j))
-                || self.places.get(j).is_some_and(|p| p.anchor)
-            {
+            if hidden || self.block_has_no_row_height(j) {
                 continue;
             }
             if let Some((_, h)) = self.list.item_span(j) {
