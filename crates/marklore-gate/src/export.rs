@@ -746,9 +746,19 @@ impl HtmlScope {
 
 /// Raw HTML spans in `markdown`, grouped by CommonMark block scope and read as
 /// the exporter reads them: formulas masked first (same byte length), so a tag
-/// written inside a formula is not HTML.
+/// written inside a formula is not HTML, and each column of a container on
+/// its own, so nothing left open in one column reaches into the next.
 fn markdown_html_spans(markdown: &str) -> Vec<HtmlScope> {
+    let mut scopes = Vec::new();
+    push_html_spans(markdown, 0..markdown.len(), 0, &mut scopes);
+    scopes
+}
+
+/// `markdown_html_spans` of the bytes `at`, which stand in `depth` columns.
+fn push_html_spans(markdown: &str, at: std::ops::Range<usize>, depth: usize, scopes: &mut Vec<HtmlScope>) {
+    use marklore_core::columns::{Containers, MAX_COL_DEPTH};
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let (base, markdown_all, markdown) = (at.start, markdown, &markdown[at]);
     let opts = Options::ENABLE_MATH
         | Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
@@ -756,7 +766,6 @@ fn markdown_html_spans(markdown: &str) -> Vec<HtmlScope> {
         | Options::ENABLE_FOOTNOTES;
     let masked = marklore_core::mathdelim::mask_for_export(markdown);
     let src = masked.as_ref().map_or(markdown, |m| m.src.as_str());
-    let mut scopes = Vec::new();
     let mut cur_spans: Vec<std::ops::Range<usize>> = Vec::new();
     let mut in_html_block = false;
     let flush = |scopes: &mut Vec<HtmlScope>, spans: &mut Vec<std::ops::Range<usize>>| {
@@ -789,32 +798,63 @@ fn markdown_html_spans(markdown: &str) -> Vec<HtmlScope> {
                 | TagEnd::Subscript
         )
     };
-    for (event, range) in Parser::new_ext(src, opts).into_offset_iter() {
+    let events: Vec<_> = Parser::new_ext(src, opts).into_offset_iter().collect();
+    // A container is read as columns only when a block beside its first one
+    // ends where it does: the end of another list item or quote is none.
+    let mut open = Vec::new();
+    let mut parents = Vec::with_capacity(events.len());
+    let mut ends = HashSet::new();
+    for (i, (event, range)) in events.iter().enumerate() {
+        if matches!(event, Event::End(_)) {
+            open.pop();
+        }
+        let parent = open.last().copied();
+        parents.push(parent);
+        if matches!(event, Event::Start(_)) {
+            open.push(i);
+        } else {
+            ends.insert((parent, src[..range.end].trim_end_matches(['\n', '\r']).len()));
+        }
+    }
+    let containers = Containers::new(markdown);
+    let mut read_to = 0;
+    for ((event, range), parent) in events.into_iter().zip(parents) {
+        if range.start < read_to {
+            continue;
+        }
+        let range = base + range.start..base + range.end;
         match event {
             Event::Start(Tag::HtmlBlock) => {
-                flush(&mut scopes, &mut cur_spans);
+                flush(scopes, &mut cur_spans);
+                let columns = (depth < MAX_COL_DEPTH).then(|| containers.bodies_at(range.start - base)).flatten();
+                if let Some((bodies, end)) = columns.filter(|(_, end)| ends.contains(&(parent, *end))) {
+                    for body in bodies {
+                        push_html_spans(markdown_all, base + body.start..base + body.end, depth + 1, scopes);
+                    }
+                    read_to = end;
+                    continue;
+                }
                 in_html_block = true;
             }
             Event::End(TagEnd::HtmlBlock) => {
-                flush(&mut scopes, &mut cur_spans);
+                flush(scopes, &mut cur_spans);
                 in_html_block = false;
             }
             Event::Html(_) => {
                 if in_html_block {
                     cur_spans.push(range);
                 } else {
-                    flush(&mut scopes, &mut cur_spans);
+                    flush(scopes, &mut cur_spans);
                     scopes.push(HtmlScope { range: range.clone(), spans: vec![range] });
                 }
             }
             Event::InlineHtml(_) => cur_spans.push(range),
-            Event::Start(ref tag) if !is_inline_start(tag) => flush(&mut scopes, &mut cur_spans),
-            Event::End(ref tag) if !is_inline_end(tag) => flush(&mut scopes, &mut cur_spans),
+            Event::Start(ref tag) if !is_inline_start(tag) => flush(scopes, &mut cur_spans),
+            Event::End(ref tag) if !is_inline_end(tag) => flush(scopes, &mut cur_spans),
             _ => {}
         }
     }
-    flush(&mut scopes, &mut cur_spans);
-    scopes
+    flush(scopes, &mut cur_spans);
 }
 
 /// The `<details …>` start tags that begin inside `range` and inside one of

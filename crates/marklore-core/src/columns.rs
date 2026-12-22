@@ -287,21 +287,21 @@ impl<'a> Scan<'a> {
         true
     }
 
+    /// The bytes of a column's body, from its open and close lines.
+    fn body(&self, open: usize, close: usize) -> std::ops::Range<usize> {
+        let ls = &self.lines;
+        let start = ls[open + 1].0;
+        if open + 1 == close {
+            return start..start;
+        }
+        start..ls[close - 1].0 + ls[close - 1].1.len()
+    }
+
     /// Extracts the `Column` bodies and shares for ranges returned by `container`.
     fn extract_columns(&self, columns: Vec<(usize, usize, Option<f32>)>) -> Vec<Column> {
-        let ls = &self.lines;
         columns
             .into_iter()
-            .map(|(open, close, width)| Column {
-                width,
-                body: if open + 1 == close {
-                    String::new()
-                } else {
-                    let start = ls[open + 1].0;
-                    let end = ls[close - 1].0 + ls[close - 1].1.len();
-                    self.src[start..end].to_owned()
-                },
-            })
+            .map(|(open, close, width)| Column { width, body: self.src[self.body(open, close)].to_owned() })
             .collect()
     }
 }
@@ -310,11 +310,19 @@ impl<'a> Scan<'a> {
 /// `container_len` of each rest of the text, every line looked at once in
 /// all (the lines of a container are not read again for each container
 /// opening inside it, closed or not).
-pub(crate) struct Containers<'a>(std::cell::RefCell<Scan<'a>>);
+pub struct Containers<'a>(std::cell::RefCell<Scan<'a>>);
 
 impl<'a> Containers<'a> {
-    pub(crate) fn new(src: &'a str) -> Self {
+    pub fn new(src: &'a str) -> Self {
         Containers(std::cell::RefCell::new(Scan::new(src)))
+    }
+
+    /// The bytes of each column's body in the container opening at `from`,
+    /// and the offset the container ends at.
+    pub fn bodies_at(&self, from: usize) -> Option<(Vec<std::ops::Range<usize>>, usize)> {
+        let mut scan = self.0.borrow_mut();
+        let (columns, _, end) = scan.container(from)?;
+        Some((columns.into_iter().map(|(open, close, _)| scan.body(open, close)).collect(), end))
     }
 
     /// `container_len(&src[from..])`.
@@ -388,7 +396,7 @@ pub(crate) fn with_shares(source: &str, left: usize, shares: [f32; 2]) -> Option
     (out != source).then_some(out)
 }
 
-const MAX_COL_DEPTH: usize = 16;
+pub const MAX_COL_DEPTH: usize = 16;
 
 thread_local! {
     static COL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -413,19 +421,11 @@ pub fn parse_block(source: &str) -> Option<Block> {
     if !scan.blank_after(end) {
         return None;
     }
-    let ls = &scan.lines;
     let out = columns
         .into_iter()
         .map(|(open, close, _)| {
-            let width = column_open_raw(ls[open].1).flatten();
-            let body = if open + 1 == close {
-                ""
-            } else {
-                let start = ls[open + 1].0;
-                let end = ls[close - 1].0 + ls[close - 1].1.len();
-                &source[start..end]
-            };
-            let mut blocks = parse_blocks(body);
+            let width = column_open_raw(scan.lines[open].1).flatten();
+            let mut blocks = parse_blocks(&source[scan.body(open, close)]);
             if blocks.is_empty() {
                 blocks.push(Block::empty_paragraph());
             }
