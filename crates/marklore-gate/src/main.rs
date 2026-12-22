@@ -30,7 +30,7 @@ mod ctxmenu;
 mod ctxprops;
 // Disk-write channel named in ARCHITECTURE.md ("Side effects").
 #[allow(clippy::disallowed_methods)]
-#[allow(unsafe_code)]
+#[cfg_attr(windows, allow(unsafe_code))]
 mod desktop;
 mod diagram;
 mod diagram_view;
@@ -39,9 +39,7 @@ mod detailsedit;
 mod dialog;
 mod editor;
 mod editsplit;
-#[allow(unsafe_code)]
 mod export;
-#[allow(unsafe_code)]
 mod export_ui;
 mod extsync;
 mod find;
@@ -51,12 +49,13 @@ mod fonts;
 mod formula;
 mod highlight;
 mod history;
-#[allow(unsafe_code)]
+#[cfg_attr(windows, allow(unsafe_code))]
 mod htmlclip;
 mod htmlstyle;
 mod icons;
-#[allow(unsafe_code)]
 mod images;
+#[cfg_attr(windows, allow(unsafe_code))]
+mod imgdecode;
 mod imgedit;
 mod imginsert;
 mod indexrow;
@@ -67,15 +66,23 @@ mod linkbox;
 mod linkpicker;
 mod linkpreview;
 mod libsearch;
-#[allow(unsafe_code)]
+#[cfg_attr(windows, allow(unsafe_code))]
 mod links;
 mod mathedit;
 mod mathpop;
-#[allow(unsafe_code)]
+#[cfg_attr(feature = "shot", allow(unsafe_code))]
 mod memprof;
 mod menu_bar;
 mod modes;
 mod outline;
+#[cfg(unix)]
+#[allow(unsafe_code)]
+mod pdf_print_unix;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod pdf_print_windows;
+#[cfg_attr(windows, allow(unsafe_code))]
+mod pdf_save_dialog;
 mod pickers;
 mod propcard;
 mod quoteedit;
@@ -115,7 +122,7 @@ mod treedialogs;
 // Disk-write channel named in ARCHITECTURE.md ("Side effects").
 #[allow(clippy::disallowed_methods)]
 #[cfg(feature = "shot")]
-#[allow(unsafe_code)]
+#[cfg_attr(windows, allow(unsafe_code))]
 mod script;
 mod smooth_scroll;
 mod startup_tabs;
@@ -125,7 +132,7 @@ mod sourcebuf;
 mod sourceedit;
 mod startcontents;
 mod textblock;
-#[allow(unsafe_code)]
+#[cfg_attr(windows, allow(unsafe_code))]
 mod watch;
 mod winchrome;
 #[cfg(windows)]

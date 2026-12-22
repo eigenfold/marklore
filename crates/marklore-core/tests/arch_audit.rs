@@ -406,25 +406,37 @@ fn strip_cfg_test_mods(cur_rel: &str, src: &str, toks: &[Tok], out: &mut Vec<Tok
     }
 }
 
-/// Whether the attributes from `i` on belong to a `mod` declaration.
+/// Whether the attributes from `i` on belong to a `mod` declaration that names a file.
 fn is_mod_decl(src: &str, toks: &[Tok], mut i: usize) -> bool {
     while i + 1 < toks.len() && toks[i].kind == b'#' && toks[i + 1].kind == b'[' {
         i = match_delim(toks, i + 1, b'[', b']') + 1;
     }
-    parse_mod_head(src, toks, i).is_some()
+    parse_mod_head(src, toks, i).is_some_and(|(_, after)| toks.get(after).is_some_and(|t| t.kind == b';'))
+}
+
+/// `crates/<crate>/src/lib.rs` or `main.rs`, not a file of that name further down.
+fn is_crate_root(rel: &str) -> bool {
+    let mut parts = rel.split('/');
+    parts.next() == Some("crates") && parts.next().is_some() && parts.next() == Some("src")
+        && matches!(parts.next(), Some("lib.rs" | "main.rs")) && parts.next().is_none()
 }
 
 /// Counts the suppressions of guarded lints. A crate root may allow
-/// `unsafe_code` on a module it declares; nothing else may allow it.
+/// `unsafe_code` on a module file it declares at its top level; nothing else may allow it.
 fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool) -> usize {
-    let (mut total, mut i, n) = (0, 0, toks.len());
+    let (mut total, mut i, mut depth, n) = (0, 0, 0usize, toks.len());
     while i + 1 < n {
-        if toks[i].kind != b'#' { i += 1; continue; }
+        match toks[i].kind {
+            b'#' => {}
+            b'{' => { depth += 1; i += 1; continue; }
+            b'}' => { depth = depth.saturating_sub(1); i += 1; continue; }
+            _ => { i += 1; continue; }
+        }
         let br_open = if toks[i + 1].kind == b'[' { i + 1 }
             else if i + 2 < n && toks[i + 1].kind == b'!' && toks[i + 2].kind == b'[' { i + 2 }
             else { i += 1; continue; };
         let br_end = match_delim(toks, br_open, b'[', b']');
-        let unsafe_ok = crate_root && br_open == i + 1 && is_mod_decl(src, toks, i);
+        let unsafe_ok = crate_root && depth == 0 && br_open == i + 1 && is_mod_decl(src, toks, i);
         let mut k = br_open + 1;
         while k + 1 < br_end {
             fn strip_r(s: &str) -> &str { s.strip_prefix("r#").unwrap_or(s) }
@@ -702,7 +714,7 @@ fn scan_file(rel: &str, src: &str, raw_buf: &mut Vec<Tok>, stripped_buf: &mut Ve
     strip_cfg_test_mods(rel, src, raw_buf, stripped_buf, all_files, &mut sc);
     if sc.file_cfg_test { return sc; }
     let toks = &stripped_buf[..];
-    sc.allow = count_guarded_allows(src, toks, rel.ends_with("/src/lib.rs") || rel.ends_with("/src/main.rs"));
+    sc.allow = count_guarded_allows(src, toks, is_crate_root(rel));
     let (fm_consts, win_consts, lock_consts) = collect_file_consts(src, toks);
     for (i, &t) in toks.iter().enumerate() {
         if matches!(t.kind, K_STR | K_STR_ESC) && let Some(s) = t.str_val(src) {
@@ -1008,6 +1020,8 @@ mod fixture_tests {
             "#![allow(unsafe_code)]\npub mod leaf;\npub mod owners;\n",
             "#[allow(unsafe_code)]\npub fn f() {}\npub mod leaf;\npub mod owners;\n",
             "#[allow(deprecated)]\npub mod leaf;\npub mod owners;\n",
+            "#[allow(unsafe_code)]\nmod x { pub fn f() {} }\npub mod leaf;\npub mod owners;\n",
+            "mod x {\n#[allow(unsafe_code)]\npub mod deep;\n}\npub mod leaf;\npub mod owners;\n",
         ] {
             let bad = files(lib, "pub fn ok() {}\n");
             assert!(run_arch_audit(&bad.0, false).unwrap_err().join("\n").contains("allow:crates/demo/src/lib.rs = 1"), "{lib}");

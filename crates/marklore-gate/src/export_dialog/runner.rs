@@ -19,12 +19,12 @@ use crate::export::{
     export_note_to_file, export_note_to_pdf, export_options_for, pdf_print::find_chromium,
     render_multi_pdf_html, render_pdf_html, LiveNote,
 };
-#[cfg(windows)]
-use crate::export_ui::pdf_save_dialog;
 use crate::export_ui::{
     ExportAction, finalize_export_path, finalize_export_path_ext, pick_export_folder_scripted,
     pick_export_path_scripted, pick_save_path_scripted,
 };
+#[cfg(windows)]
+use crate::pdf_save_dialog;
 use crate::settings::ExportPrefs;
 use crate::shell_style::motion;
 

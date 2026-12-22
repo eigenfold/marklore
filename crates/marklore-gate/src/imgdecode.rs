@@ -16,8 +16,8 @@ use marklore_core::images::{
     compute_display_size, compute_svg_display_size, image_density,
 };
 
-use super::raster_cache::MAX_GPU_TEXTURE_DIM;
-use super::{LocalImage, PATH_CHANGED};
+use crate::images::raster_cache::MAX_GPU_TEXTURE_DIM;
+use crate::images::{GRANT_PATH_CHANGED, LocalImage};
 
 #[derive(Clone)]
 pub(super) struct LoadFailure {
@@ -191,7 +191,7 @@ pub(super) fn load_local(
         return Err(failure(image_error(LocalImageError::FileTypeOrSize), false));
     }
     if opened_image_path(&file, &info.path).ok().as_ref() != Some(&info.path) {
-        return Err(failure(marklore_core::i18n::t(PATH_CHANGED).into(), false));
+        return Err(failure(marklore_core::i18n::t(GRANT_PATH_CHANGED).into(), false));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(MAX_LOCAL_IMAGE_BYTES + 1).read_to_end(&mut bytes)
