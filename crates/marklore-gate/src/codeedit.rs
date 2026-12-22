@@ -205,9 +205,10 @@ impl Editor {
     }
 
     /// Where the code block at `path` was painted at this document revision.
+    /// Only code cards record a clip, so one of this revision is a code block's.
     pub(crate) fn code_clip(&self, path: &TextPath) -> Option<CodeClip> {
         let found = self.drag_state().code_clips.borrow().get(path).copied();
-        found.filter(|&(rev, _)| rev == self.doc_rev && self.doc.is_code(path)).map(|(_, clip)| clip)
+        found.filter(|&(rev, _)| rev == self.doc_rev).map(|(_, clip)| clip)
     }
 
     /// The painted text blocks a pointer over, beside or between them may
@@ -216,9 +217,10 @@ impl Editor {
     /// its toolbar, as a wrapped one does; it is as wide as its frame, not as
     /// its longest line.
     pub(crate) fn painted_beside(&self, pos: Point<Pixels>) -> impl Iterator<Item = (&TextPath, Bounds<Pixels>, &BlockLayout)> {
+        let clips = self.drag_state().code_clips.borrow();
         self.painted.iter().filter_map(move |(path, (text, lay))| {
             let mut shown = *text;
-            match self.code_clip(path) {
+            match clips.get(path).filter(|(rev, _)| *rev == self.doc_rev).map(|&(_, clip)| clip) {
                 Some(CodeClip::Scroll(frame)) => {
                     // A fold hides the lines that run on below the frame.
                     if pos.y >= frame.bottom() && text.top() + lay.height > frame.bottom() {
