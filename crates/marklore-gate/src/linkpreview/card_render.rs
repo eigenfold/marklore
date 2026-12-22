@@ -1086,14 +1086,25 @@ impl NotePeek {
                             NotePeek::finish_paint_frame_entity(&pk, cx);
                             let move_pk = pk.downgrade();
                             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
-                                if phase == gpui::DispatchPhase::Capture
-                                    && let Some(pk) = move_pk.upgrade()
-                                    && pk.read(cx).is_dragging()
-                                {
+                                let Some(pk) = move_pk.upgrade().filter(|_| phase == gpui::DispatchPhase::Capture) else {
+                                    return;
+                                };
+                                if pk.read(cx).is_dragging() {
                                     let left_down = ev.pressed_button == Some(MouseButton::Left);
                                     pk.update(cx, |p, cx| {
                                         p.update_drag(ev.position, left_down, ev.modifiers.alt, window, cx);
                                     });
+                                } else if pk.read(cx).is_contents_active() {
+                                    pk.update(cx, |p, cx| p.on_contents_pointer_move(ev, cx));
+                                }
+                            });
+                            let wheel_pk = pk.downgrade();
+                            window.on_mouse_event(move |ev: &ScrollEvent, phase, _, cx| {
+                                if phase == gpui::DispatchPhase::Capture
+                                    && let Some(pk) = wheel_pk.upgrade()
+                                    && !pk.read(cx).contains_pointer(ev.position)
+                                {
+                                    pk.update(cx, |p, cx| p.close_contents(None, cx));
                                 }
                             });
                             let up_pk = pk.downgrade();

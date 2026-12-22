@@ -688,6 +688,8 @@ mod suite {
         assert_eq!(peek_list_row(true, Some(&tree)), None);
         assert_eq!(peek_list_row(true, Some(&search)), Some(PeekListRow::Search(3)));
         assert_eq!(peek_list_row(true, Some(&backlink)), Some(PeekListRow::Backlink(2, 1)));
+        let contents = PeekSourceKind::ContentsRow { list: gpui::EntityId::from(1u64), key: "a".into() };
+        assert_eq!(peek_list_row(true, Some(&contents)), None);
         // Body links mark their source in the text, not as a row; a closed card marks nothing.
         assert_eq!(peek_list_row(true, Some(&prose)), None);
         assert_eq!(peek_list_row(false, Some(&search)), None);

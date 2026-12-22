@@ -15,6 +15,7 @@ use crate::find::{HitSpan, current_match_bg, match_bg};
 use crate::floating::{FloatSpec, Side, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::indexrow;
+use crate::linkpreview::ContentsRow;
 use crate::motion;
 use crate::settings::IndexExcerptMode;
 use crate::shell_style::{elevation, focus, index_page as ix_css, radius, space, typography, ui_font};
@@ -47,6 +48,24 @@ fn record_focused_row_bounds<E: ParentElement>(el: E, focused: bool, ix_id: &str
         .absolute()
         .inset_0(),
     )
+}
+
+/// The preview of row `key` for the note at `path`, and whether its card is open.
+fn peek_row(this_ed: &Editor, this: &Entity<Editor>, key: &str, path: &Path, cx: &App) -> (Option<ContentsRow>, bool) {
+    let root = this_ed.library_root.clone();
+    let row = this_ed.note_peek().and_then(|peek| ContentsRow::new(peek, this.entity_id(), key, path, root, cx));
+    (row, this_ed.prose_peek.is_contents_source(key))
+}
+
+/// The pointer came onto `row` or left it. While something is dragged no
+/// preview opens.
+fn hover_peek_row(this: &Entity<Editor>, row: &ContentsRow, on: bool, window: &Window, cx: &mut App) {
+    let free = on
+        && this.update(cx, |e, cx| {
+            e.watch_peek(cx);
+            !e.dragging && e.index_view.as_ref().is_some_and(|ix| ix.drag.is_none())
+        });
+    row.hovered(free, window, cx);
 }
 
 pub(super) fn row_modality_flags(is_touch: bool, focused: bool, relocate_open: bool) -> (bool, bool) {
@@ -753,6 +772,8 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         .title_edit
         .as_ref()
         .is_some_and(|t| t.ix_id == row.ix_id);
+    let note = row.child_path.as_deref().filter(|_| !row.is_folder && !row.missing && !is_editing_title);
+    let (peek, peek_open) = note.map_or((None, false), |path| peek_row(this_ed, this, &row.ix_id, path, cx));
     let tip_text = if row.written.is_empty() {
         row.title.clone()
     } else if row.own_folder && !row.missing && ix.mode_is_edit {
@@ -797,7 +818,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 hits,
                 &look,
                 allow_link_hover,
-                Some(tip_text),
+                (!peek_open).then_some(tip_text),
                 p,
                 cx,
             )
@@ -807,7 +828,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 row.title.clone(),
                 &look,
                 allow_link_hover,
-                Some(tip_text),
+                (!peek_open).then_some(tip_text),
                 p,
                 cx,
             )
@@ -1295,11 +1316,13 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     };
     let bg_col = if drop_place == Some(IndexPlace::Into) {
         Some(p.accent_soft)
-    } else if focused {
+    } else if focused || peek_open {
         Some(p.hover)
     } else {
         None
     };
+    let hover_excerpt = !is_below_mode && allow_hover_excerpt;
+    let (peek_track, ed_peek) = (peek.clone(), this.clone());
 
     let mut row_div = indexrow::row_shell(
         row_id,
@@ -1313,14 +1336,17 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         p,
     )
     .when(is_drag_source, |d| d.opacity(DRAG_SOURCE_OPACITY))
-    .when(!is_below_mode && allow_hover_excerpt, |d| {
+    .when(hover_excerpt || peek.is_some(), |d| {
         d.on_hover(move |on, window, cx| {
-            if window.last_input_was_touch() {
-                return;
+            if let Some(row) = &peek {
+                hover_peek_row(&ed_peek, row, *on, window, cx);
             }
-            hover::IndexHoverState::set_row_hover(&hover_row, &row_ix_id_hover, *on, cx);
+            if hover_excerpt && !window.last_input_was_touch() {
+                hover::IndexHoverState::set_row_hover(&hover_row, &row_ix_id_hover, *on, cx);
+            }
         })
     })
+    .when_some(peek_track, |d, row| row.track(d))
     .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
             cx.stop_propagation();
             if edit_own {
@@ -1765,6 +1791,9 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
     let href = index_list::href_for(&child.name, child.directory);
     let is_dir = child.directory;
     let cname = child.name.clone();
+    let uid = format!("unlisted:{}", child.name.to_lowercase());
+    let (peek, peek_open) =
+        if is_dir { (None, false) } else { peek_row(this_ed, this, &uid, &child.path, cx) };
 
     let mut title_el = div()
         .id(SharedString::from(format!("ix-unlisted-link:{}", child.name)))
@@ -1775,7 +1804,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
         .min_w_0()
         .flex_shrink(1.0)
         .cursor_pointer()
-        .tooltip(crate::tooltip::Tooltip::text(tip));
+        .when(!peek_open, |d| d.tooltip(crate::tooltip::Tooltip::text(tip)));
     if is_dir {
         title_el = title_el.child(
             div()
@@ -1800,7 +1829,6 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
             .child(display.to_string()),
     );
 
-    let uid = format!("unlisted:{}", child.name.to_lowercase());
     let row_focused = ix.focused_ix_id.as_deref() == Some(uid.as_str());
     let act_idx = row_focused.then_some(ix.focused_action).flatten();
     let group_name = SharedString::from(format!("ix-unlisted-grp:{}", child.name));
@@ -1862,6 +1890,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
     });
 
     let ed_down = this.clone();
+    let ed_peek = this.clone();
     let child_drag = child.clone();
     let disp_drag = display.to_string();
     let drag_rev = ix.doc_rev;
@@ -1881,7 +1910,10 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
         .py(px(ix_css::ROW_PAD_Y * z))
         .rounded(px(radius::SM))
         .when(is_drag_source, |d| d.opacity(DRAG_SOURCE_OPACITY))
-        .when(row_focused, |d| d.bg(p.hover))
+        .when(row_focused || peek_open, |d| d.bg(p.hover))
+        .when_some(peek, |d, row| {
+            row.track(d).on_hover(move |on, window, cx| hover_peek_row(&ed_peek, &row, *on, window, cx))
+        })
         .when(row_focused && act_idx.is_none(), |d| d.children(focus_ring(this_ed, focus::Kind::Row)))
         .hover(move |s| s.bg(p.hover))
         .flex()

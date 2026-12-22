@@ -19,6 +19,8 @@ mod tests;
 mod section_fold_tests;
 #[cfg(all(test, feature = "shot"))]
 mod group_fold_tests;
+#[cfg(all(test, feature = "shot"))]
+mod peek_tests;
 #[cfg(test)]
 mod status_tests;
 

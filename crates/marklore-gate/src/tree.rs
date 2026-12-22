@@ -1908,6 +1908,8 @@ impl Shell {
         if self.sidebar_visible && (pointer.is_some() || !ctrl) && self.list_peek_wants(pos, ctrl, cx) {
             self.hover_list_peek(pos, ctrl, false, f32::from(window.viewport_size().width), cx);
         }
+        let ctrl_on_page = ctrl && pointer.is_some() && !self.has_l3_modal(cx);
+        self.note_peek().clone().update(cx, |p, cx| p.follow_contents(ctrl_on_page, pos, cx));
         if let Some(ed) = self.editor().cloned() {
             ed.update(cx, |ed, cx| ed.on_link_modifiers_changed(ctrl, pointer, window, cx));
         }
@@ -1916,6 +1918,7 @@ impl Shell {
     /// A shortcut with Ctrl was pressed: Ctrl was not held to see a preview.
     pub(crate) fn stop_peek_waits(&mut self, cx: &mut Context<Self>) {
         self.stop_sidebar_wait();
+        self.note_peek().clone().update(cx, |p, _| p.stop_contents_wait());
         if let Some(ed) = self.editor().cloned() {
             ed.update(cx, |ed, cx| ed.stop_peek_waits(cx));
         }

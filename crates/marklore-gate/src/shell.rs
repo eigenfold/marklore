@@ -2387,7 +2387,7 @@ impl Render for Shell {
         let showing_start = self.is_showing_start();
         let start_el = showing_start.then(|| self.start_page(cx));
         if !showing_start {
-            self.start_contents.update(cx, |s, _| s.hidden());
+            self.start_contents.update(cx, |s, cx| s.hidden(cx));
         }
         let vp_size = window.viewport_size();
         let viewport = f32::from(vp_size.width);

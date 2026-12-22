@@ -20,13 +20,14 @@ use gpui::prelude::*;
 #[cfg(feature = "shot")]
 use gpui::{Bounds, Pixels, canvas};
 use gpui::{
-    AnyElement, App, Context, FocusHandle, ListAlignment, ListState, MouseButton, SharedString,
-    WeakEntity, Window, div, list, px,
+    AnyElement, App, Context, Entity, EntityId, FocusHandle, ListAlignment, ListState, MouseButton,
+    SharedString, Subscription, WeakEntity, Window, div, list, px,
 };
 use marklore_core::library;
 use marklore_core::treeops;
 
 use crate::indexrow;
+use crate::linkpreview::{ContentsRow, NotePeek};
 use crate::shell::Shell;
 use crate::shell_style::{index_page as ix_css, radius, space, start as css, typography, ui_font};
 
@@ -495,6 +496,9 @@ pub(crate) struct StartContents {
     /// Hidden since last drawn: folders shown again are read again.
     stale: bool,
     hover: Option<String>,
+    /// The preview card, and the row it is open for: that row stays lit.
+    peek: Option<(Entity<NotePeek>, Subscription)>,
+    peek_open: Option<String>,
     on_open: Option<Rc<dyn Fn(Open, bool, &mut Window, &mut App)>>,
     fold_clips: HashMap<crate::motion::FoldKey, Vec<FlatRow>>,
     pending_expand_key: Option<String>,
@@ -618,6 +622,8 @@ impl StartContents {
             scrollbar: Rc::new(crate::scrollbar::Scrollbar::default()),
             stale: false,
             hover: None,
+            peek: None,
+            peek_open: None,
             on_open: None,
             fold_clips: HashMap::new(),
             pending_expand_key: None,
@@ -663,6 +669,30 @@ impl StartContents {
         }
         self.sanitize_kb_focus();
         self.shell_weak = Some(shell);
+    }
+
+    /// Follows the preview card, for the row it is open for.
+    pub(crate) fn watch_peek(&mut self, peek: &Entity<NotePeek>, cx: &mut Context<Self>) {
+        if self.peek.is_some() {
+            return;
+        }
+        let sub = cx.observe(peek, |s, peek, cx| {
+            let open = peek.read(cx).contents_row(cx.entity_id()).map(str::to_owned);
+            if s.peek_open != open {
+                s.peek_open = open;
+                cx.notify();
+            }
+        });
+        self.peek = Some((peek.clone(), sub));
+    }
+
+    /// The preview of row `key` for the note at `path`, and whether its card
+    /// is open. `list` is this page.
+    fn peek_row(&self, list: EntityId, key: &str, path: &Path, cx: &App) -> Option<(ContentsRow, bool)> {
+        let (peek, _) = self.peek.as_ref()?;
+        let root = self.roots.iter().filter(|r| path.starts_with(r)).max_by_key(|r| r.components().count());
+        let row = ContentsRow::new(peek, list, key, path, root.cloned(), cx)?;
+        Some((row, self.peek_open.as_deref() == Some(key)))
     }
 
     fn sanitize_kb_focus(&mut self) {
@@ -827,7 +857,14 @@ impl StartContents {
     }
 
     /// The start page left the window: what is shown next time is read again.
-    pub(crate) fn hidden(&mut self) {
+    pub(crate) fn hidden(&mut self, cx: &mut Context<Self>) {
+        if !self.stale
+            && let Some((peek, _)) = &self.peek
+        {
+            // Called while the window is drawn: the card goes with the next frame.
+            let (peek, list) = (peek.clone(), cx.entity_id());
+            cx.defer(move |cx| peek.update(cx, |p, cx| p.close_contents(Some(list), cx)));
+        }
         self.stale = true;
     }
 
@@ -1202,8 +1239,16 @@ impl StartContents {
         let folder_icon_el = is_folder.then(|| indexrow::render_folder_icon(look.line_height, 1.0, p));
 
         let clickable = !matches!(row.kind, Kind::Missing | Kind::Group);
+        let (peek, peek_open) = match &row.kind {
+            // A note may be listed twice: the place in the list tells the rows apart.
+            Kind::Note(note) => {
+                self.peek_row(this.entity_id(), &format!("{}:{}", row.id_path, row.fold_key), note, cx).unzip()
+            }
+            _ => (None, None),
+        };
+        let peek_open = peek_open.unwrap_or(false);
         let tip = match &row.kind {
-            Kind::Folder(p) | Kind::Note(p) => Some(crate::ai_settings::plain(p)),
+            Kind::Folder(p) | Kind::Note(p) if !peek_open => Some(crate::ai_settings::plain(p)),
             _ => None,
         };
         let display_title = if is_group {
@@ -1250,11 +1295,12 @@ impl StartContents {
             false,
             ix_css::ROW_PAD_Y,
             gpui::transparent_black(),
-            focused.then_some(p.hover),
+            (focused || peek_open).then_some(p.hover),
             clickable || (is_group && expandable),
             1.0,
             p,
         )
+        .when_some(peek, |d, row| row.follow(d))
         .when(focused, |d| {
             d.child(
                 crate::shell_style::focus::ring(radius::SM, crate::shell_style::focus::Kind::Row),
@@ -1548,6 +1594,7 @@ impl Render for StartContents {
                                 &recent,
                                 library,
                                 sc.kb_focus.as_ref(),
+                                |path| sc.peek_row(owner, &format!("recent:{}", lower(path)), path, cx),
                             ),
                             None => div().into_any_element(),
                         };
@@ -2183,6 +2230,84 @@ mod tests {
             step_start_arrow(Some(&StartFocus::Row(subdir_fk)), "right", true, 2, &open_rows),
             None
         );
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn ctrl_over_a_listed_note_or_a_recent_one_previews_it_until_the_page_goes() {
+        use crate::shell_style::motion;
+        use gpui::{Modifiers, VisualTestContext, point, size};
+        use crate::settings::LibraryRoots;
+
+        let dir = fixture("peek");
+        let lib = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
+        let recent = crate::appshell::Recent { entries: vec![lib.join("Extra.md")] };
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = dir.path().join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            let mut s = Shell::new(None, recent, style, "test-start-peek", 100, settings_path, window, cx);
+            s.sidebar_visible = false;
+            let mut roots = LibraryRoots::default();
+            roots.add(lib);
+            let mut tree = crate::tree::Tree::new(roots, cx);
+            tree.refresh_all(&[], cx);
+            s.tree = Some(tree);
+            s
+        });
+        vcx.simulate_resize(size(px(1280.0), px(1000.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+
+        let sc = vcx.update(|_, cx| shell.read(cx).start_contents.clone());
+        // The row the card is open for, and the one the page keeps lit.
+        let shown = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| {
+                let open = shell.read(cx).note_peek().read(cx).contents_row(sc.entity_id()).map(str::to_owned);
+                assert_eq!(sc.read(cx).peek_open, open);
+                open
+            })
+        };
+        let rest = |vcx: &mut VisualTestContext, time| {
+            vcx.executor().advance_clock(time);
+            vcx.run_until_parked();
+        };
+        let ctrl = Modifiers { control: true, ..Default::default() };
+
+        // Resting without Ctrl opens nothing; Ctrl then opens the note.
+        let listed = vcx.update(|_, cx| sc.read(cx).shot_bounds.borrow().rows["Real numbers"].center());
+        vcx.simulate_mouse_move(listed, None, Modifiers::default());
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 4);
+        assert_eq!(shown(vcx), None);
+        vcx.simulate_modifiers_change(ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        assert!(shown(vcx).is_some_and(|key| key.ends_with("real.md")));
+
+        // The recent note above it: the card changes over sooner.
+        let recent = crate::appshell::recent_item_bounds(0).expect("the recent row was painted").center();
+        vcx.simulate_mouse_move(recent, None, ctrl);
+        rest(vcx, motion::PEEK_RETARGET_HOVER);
+        assert!(shown(vcx).is_some_and(|key| key.starts_with("recent:") && key.ends_with("extra.md")));
+
+        // Beside both, the card closes.
+        vcx.simulate_mouse_move(point(px(3.0), px(990.0)), None, Modifiers::default());
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert_eq!(shown(vcx), None);
+
+        // A note takes the page's place: its card goes with it.
+        vcx.simulate_mouse_move(listed, None, ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        assert!(shown(vcx).is_some());
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.new_note(w, cx)));
+        vcx.run_until_parked();
+        assert_eq!(shown(vcx), None);
     }
 
     #[cfg(feature = "shot")]

@@ -54,7 +54,7 @@ use self::prep::{
     prepare_disk_preview_fast, prepare_live_preview_payload, preview_height_hints, preview_name,
     read_file_stamp, try_cached_disk_preview,
 };
-pub(crate) use self::list_peek::{ListPeek, list_peek_hover_blocked, resting_pointer, wait_to_peek};
+pub(crate) use self::list_peek::{ContentsRow, ListPeek, list_peek_hover_blocked, resting_pointer, wait_to_peek};
 pub(crate) use self::prep::{LivePreviewDoc, PeekHitHighlight, footnotes_now, preview_path_label};
 #[cfg(feature = "shot")]
 pub(crate) use self::prep::PreviewTiming;
@@ -240,11 +240,14 @@ pub(crate) enum PeekSourceKind {
     TreeRow { path: PathBuf },
     SearchResult { row: usize },
     BacklinkEntry { block_ix: usize, entry_ix: usize },
+    /// Row `key` of the contents list `list`: an index page or the start page.
+    ContentsRow { list: gpui::EntityId, key: String },
 }
 
 /// A list row whose preview card is open: it keeps its hover background while
 /// the pointer is on the card. A row of the tree is known by its path
-/// ([`NotePeek::tree_row`]).
+/// ([`NotePeek::tree_row`]), one of a contents list by its key
+/// ([`NotePeek::contents_row`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PeekListRow {
     Search(usize),
@@ -253,7 +256,7 @@ pub(crate) enum PeekListRow {
 
 pub(crate) fn peek_list_row(visible: bool, source: Option<&PeekSourceKind>) -> Option<PeekListRow> {
     match source.filter(|_| visible)? {
-        PeekSourceKind::ProseLink { .. } | PeekSourceKind::TreeRow { .. } => None,
+        PeekSourceKind::ProseLink { .. } | PeekSourceKind::TreeRow { .. } | PeekSourceKind::ContentsRow { .. } => None,
         PeekSourceKind::SearchResult { row } => Some(PeekListRow::Search(*row)),
         PeekSourceKind::BacklinkEntry { block_ix, entry_ix } => Some(PeekListRow::Backlink(*block_ix, *entry_ix)),
     }
@@ -355,6 +358,7 @@ fn place_peek_card(placement: PeekPlacement, viewport: Size<Pixels>) -> (f32, f3
     }
 }
 
+#[derive(Default)]
 pub(crate) struct ProseLinkPeek {
     pub hovered: Option<HoveredLink>,
     dismissed_key: Option<(TextPath, std::ops::Range<usize>)>,
@@ -371,26 +375,8 @@ pub(crate) struct ProseLinkPeek {
     peek_sub: Option<gpui::Subscription>,
     /// The backlinks entry whose card is open, for its row to stay lit.
     backlink_src: Option<(usize, usize)>,
-}
-
-impl Default for ProseLinkPeek {
-    fn default() -> Self {
-        Self {
-            hovered: None,
-            dismissed_key: None,
-            rest_from: None,
-            pending: None,
-            prefetch_task: None,
-            selected_at: None,
-            had_range_sel: false,
-            opened_by_focus: false,
-            focused_link: None,
-            hover_gen: 0,
-            mark: Rc::default(),
-            peek_sub: None,
-            backlink_src: None,
-        }
-    }
+    /// The same for a row of the index page.
+    contents_src: Option<String>,
 }
 
 impl ProseLinkPeek {
@@ -405,6 +391,11 @@ impl ProseLinkPeek {
     /// Whether backlinks entry `entry_ix` of block `block_ix` has its card open.
     pub(crate) fn is_backlink_source(&self, block_ix: usize, entry_ix: usize) -> bool {
         self.backlink_src == Some((block_ix, entry_ix))
+    }
+
+    /// Whether row `key` of the index page has its card open.
+    pub(crate) fn is_contents_source(&self, key: &str) -> bool {
+        self.contents_src.as_deref() == Some(key)
     }
 
     pub(crate) fn focused_link_range(&self, path: &TextPath) -> Option<std::ops::Range<usize>> {
@@ -451,6 +442,7 @@ pub struct NotePeek {
     upgrade_task: Option<Task<()>>,
     leave_timer: Option<Task<()>>,
     retarget_timer: Option<Task<()>>,
+    contents: list_peek::ContentsPeek,
     href: String,
     title: String,
     path_label: String,
@@ -545,6 +537,7 @@ impl NotePeek {
             upgrade_task: None,
             leave_timer: None,
             retarget_timer: None,
+            contents: Default::default(),
             href: String::new(),
             title: String::new(),
             path_label: String::new(),
@@ -797,6 +790,7 @@ impl NotePeek {
             Some(PeekSourceKind::BacklinkEntry { block_ix, entry_ix }) => {
                 format!("backlink({block_ix},{})", entry_ix + 1)
             }
+            Some(PeekSourceKind::ContentsRow { .. }) => "contents".to_string(),
             None => "none".to_string(),
         };
         let step = self
@@ -2527,25 +2521,26 @@ impl Editor {
     }
 
     /// Follows the preview card: a closed or retargeted card takes its
-    /// source link's mark away, and a backlinks entry stays lit while its
-    /// card is open.
+    /// source link's mark away, and a backlinks entry or a row of the index
+    /// page stays lit while its card is open.
     pub(crate) fn watch_peek(&mut self, cx: &mut Context<Self>) {
         if self.prose_peek.peek_sub.is_some() {
             return;
         }
         let Some(pk) = self.note_peek().cloned() else { return };
         self.prose_peek.peek_sub = Some(cx.observe(&pk, |ed, pk, cx| {
-            let (href, row) = {
+            let (href, row, contents) = {
                 let p = pk.read(cx);
-                (p.prose_card(), p.list_row())
+                (p.prose_card(), p.list_row(), p.contents_row(cx.entity_id()).map(str::to_owned))
             };
             ed.mark_hover(|h, now| h.sync_card(href.as_ref().map(|(o, s)| (*o, s.as_str())), now), cx);
             let bl = match row {
                 Some(PeekListRow::Backlink(b, e)) => Some((b, e)),
                 _ => None,
             };
-            if ed.prose_peek.backlink_src != bl {
+            if ed.prose_peek.backlink_src != bl || ed.prose_peek.contents_src != contents {
                 ed.prose_peek.backlink_src = bl;
+                ed.prose_peek.contents_src = contents;
                 cx.notify();
             }
         }));

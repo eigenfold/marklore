@@ -858,6 +858,7 @@ impl Shell {
         shown: &[PathBuf],
         library: bool,
         focused: Option<&crate::startcontents::StartFocus>,
+        peek_row: impl Fn(&Path) -> Option<(crate::linkpreview::ContentsRow, bool)>,
     ) -> AnyElement {
         use crate::startcontents::{StartAction, StartFocus};
         let p = crate::theme::palette();
@@ -1001,6 +1002,8 @@ impl Shell {
                 let sh_click = shell.clone();
                 let sh_aux = shell.clone();
                 let is_focused = focused == Some(&StartFocus::Recent(i));
+                let (peek, peek_open) = peek_row(path).unzip();
+                let peek_open = peek_open.unwrap_or(false);
                 div()
                     .id(("recent-item", i))
                     .relative()
@@ -1010,11 +1013,12 @@ impl Shell {
                     .items_center()
                     .gap(px(css::ROW_GAP))
                     .rounded(px(radius::SM))
-                    .when(is_focused, |d| d.bg(p.hover))
+                    .when(is_focused || peek_open, |d| d.bg(p.hover))
                     .cursor_pointer()
                     .hover(move |s| s.bg(p.hover))
                     .active(move |s| s.bg(p.pressed))
-                    .tooltip(crate::tooltip::Tooltip::text(full))
+                    .when(!peek_open, |d| d.tooltip(crate::tooltip::Tooltip::text(full)))
+                    .when_some(peek, |d, row| row.follow(d))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |ev: &gpui::ClickEvent, w, cx| {
                         let keep = ev.modifiers().control || ev.modifiers().platform;
@@ -1155,8 +1159,10 @@ impl Shell {
             .cloned()
             .collect();
         let shell = cx.weak_entity();
-        self.start_contents.update(cx, |s, _| {
+        let peek = self.note_peek().clone();
+        self.start_contents.update(cx, |s, cx| {
             s.sync_page(roots, shown, shell);
+            s.watch_peek(&peek, cx);
         });
         self.start_contents.clone().into_any_element()
     }
@@ -1624,6 +1630,7 @@ impl Shell {
             .map(|ed| ed.read(cx).focus.clone());
         let pk = self.note_peek().clone();
         pk.update(cx, |pk, cx| {
+            pk.close_contents(None, cx);
             if pk.is_pinned() {
                 pk.set_return_focus(new_focus);
             } else if is_untitled || pk.is_prose_active() {
