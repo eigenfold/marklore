@@ -18,10 +18,9 @@ use crate::export::{
     pdf_print::find_chromium,
 };
 use crate::icons::{Icon, standard_icon_box};
+#[cfg(windows)]
+use crate::pdf_save_dialog;
 use crate::shell::Shell;
-
-#[path = "pdf_save_dialog.rs"]
-pub(super) mod pdf_save_dialog;
 
 #[path = "export_dialog/mod.rs"]
 mod multi_ui;
