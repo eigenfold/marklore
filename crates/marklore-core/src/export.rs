@@ -1585,8 +1585,10 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
             Event::Start(Tag::Heading { level, .. }) => {
                 let end = skip_event(&events, i);
                 let lvl = *level as u8;
-                let (inner_html, plain_text, toc_label) =
-                    render_inlines_for_heading(&buf, &events[i + 1..end - 1], ctx)?;
+                let outer = std::mem::take(&mut ctx.left_out_closers);
+                let rendered = render_inlines_for_heading(&buf, &events[i + 1..end - 1], ctx);
+                let closers = std::mem::replace(&mut ctx.left_out_closers, outer);
+                let (inner_html, plain_text, toc_label) = rendered?;
                 let slug = ctx.slugger.next(&plain_text);
                 let id = ctx.prefix_id(&slug);
                 let at = events[i].1.start;
@@ -1625,11 +1627,9 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
                     for a in pending_anchors.drain(..) {
                         emit_block_html(&mut stack, &mut top_out, &a);
                     }
-                    emit_block_html(
-                        &mut stack,
-                        &mut top_out,
-                        &format!("<h{out_lvl} id=\"{}\">{inner_html}</h{out_lvl}>\n", escape_html(&id)),
-                    );
+                    let mut html = format!("<h{out_lvl} id=\"{}\">{inner_html}</h{out_lvl}>\n", escape_html(&id));
+                    close_after_text(closers, &mut html_state, &mut html);
+                    emit_block_html(&mut stack, &mut top_out, &html);
                 } else {
                     let interactive = ctx.interactive_folds();
                     // Nest sections by their Markdown level, not the clamped HTML tag level,
@@ -1777,7 +1777,11 @@ fn html_block_state(
     let mut i = 0;
     while i < events.len() {
         if !matches!(events[i].0, Event::Start(Tag::HtmlBlock)) {
-            i = skip_event(events, i);
+            let end = skip_event(events, i);
+            if matches!(events[i].0, Event::Start(Tag::Paragraph | Tag::Heading { .. })) {
+                state.track_text(&events[i + 1..end - 1], buf.marker);
+            }
+            i = end;
         } else if split_columns
             && let Some((_, next)) = try_columns_parse(buf.parse_src, events, events.len(), i, buf.marker, buf.columns)
         {
@@ -1966,15 +1970,19 @@ fn render_next_block(
     let html = render_single_block(buf, &events[start..end], html_state, ctx);
     let closers = std::mem::replace(&mut ctx.left_out_closers, outer);
     let mut html = html?;
-    // The text of a paragraph may end an element that a block before it opened.
-    if matches!(events[start].0, Event::Start(Tag::Paragraph)) {
-        for name in closers {
-            if html_state.close(&name, &mut html) {
-                html.push_str(&format!("</{name}>\n"));
-            }
-        }
+    if matches!(events[start].0, Event::Start(Tag::Paragraph | Tag::Heading { .. })) {
+        close_after_text(closers, html_state, &mut html);
     }
     Ok((html, end))
+}
+
+/// Closes what the text of a paragraph or heading ended of the blocks before it.
+fn close_after_text(closers: Vec<String>, html_state: &mut HtmlBlockState, html: &mut String) {
+    for name in closers {
+        if html_state.close(&name, html) {
+            html.push_str(&format!("</{name}>\n"));
+        }
+    }
 }
 
 fn render_single_block(
@@ -2641,7 +2649,7 @@ fn render_inlines(
                     out.push_str(&escape_html(&raw));
                 } else if let Some((spec, height)) = parse_export_img_tag(&raw) {
                     out.push_str(&ctx.resolve_and_render_img_with_height(&spec, height.as_deref())?);
-                } else if html_state.keeps_inline(&raw, (0, i), &mut out, ctx) {
+                } else if html_state.keeps_inline(&raw, (0, i), &mut out, &mut ctx.left_out_closers) {
                     let (opens, closes) = is_raw_anchor_open_or_close(&raw);
                     if opens {
                         raw_a_depth += 1;
@@ -3759,6 +3767,11 @@ mod tests {
             // One a block before it opened ends after it, whatever stands between.
             ("<div align=\"center\">\n\nOne </div>\n\n## Next\n", "<div align=\"center\">\n<p>One </p>\n</div>\n<details class=\"note-section\""),
             ("<div>\n\nOne </div> ^[Two </div> three]\n\nNext\n", "</p>\n</div>\n<p>Next</p>"),
+            ("<div align=\"center\">\n\n## Part</div>\n\nNext\n", "Part</h2>\n</div>\n<p>Next</p>"),
+            ("> <div>\n>\n> ## Part</div>\n>\n> Next\n", "Part</h2>\n</div>\n<p>Next</p>\n</blockquote>"),
+            // A list item of the text's own needs a list of its own.
+            ("- One <div>two<li>three\n- Next\n", "<li>One <div>twothree</div>\n</li>\n<li>Next</li>\n</ul>"),
+            ("One <ul><li>two</li></ul>\n\nNext\n", "<p>One <ul><li>two</li></ul></p>\n<p>Next</p>"),
         ] {
             let art = article_of(md);
             assert!(art.contains(kept), "{md}\n{art}");
@@ -3766,6 +3779,27 @@ mod tests {
                 let opened = art.matches(&format!("<{name}>")).count() + art.matches(&format!("<{name} ")).count();
                 assert_eq!(opened, art.matches(&format!("</{name}>")).count(), "{name}\n{md}\n{art}");
             }
+        }
+    }
+
+    #[test]
+    fn text_after_the_end_of_a_fold_in_the_same_block_is_never_hidden() {
+        let fold = "<details>\n<summary>One</summary>\n\n";
+        for (rest, open) in [
+            ("Body</details> after\n", true),
+            ("Body</details> ![](https://example.com/a.png)\n", true),
+            ("Body</details> `after`\n", true),
+            ("## Body</details> after\n", true),
+            ("Body</div> after\n\n</details>\n", true),
+            ("Body</details>\n", false),
+            ("Body **more</details>**  \n\nAfter\n", false),
+            // The text's own fold ends there, not the one around it.
+            ("<b>Two</b> <details><summary>Three</summary>Four</details> after\n\n</details>\n", false),
+        ] {
+            let art = article_of(&format!("<div>\n{fold}{rest}\n</div>\n\nLast\n"));
+            let outer = &art[art.find("<details").unwrap()..art.find("One").unwrap()];
+            assert_eq!(outer.contains("open=\"\""), open, "{rest}\n{art}");
+            assert_eq!(art.matches("<details").count(), art.matches("</details>").count(), "{rest}\n{art}");
         }
     }
 

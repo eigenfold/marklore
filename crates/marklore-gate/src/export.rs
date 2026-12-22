@@ -813,7 +813,11 @@ fn push_html_spans(markdown: &str, at: std::ops::Range<usize>, depth: usize, sco
         if matches!(event, Event::Start(_)) {
             open.push(i);
         } else {
-            ends.insert((parent, src[..range.end].trim_end_matches(['\n', '\r']).len()));
+            // Only the event's own text is searched: many events may be one blank line each.
+            let text = src[range.clone()].trim_end_matches(['\n', '\r']).len();
+            if text > 0 {
+                ends.insert((parent, range.start + text));
+            }
         }
     }
     let containers = Containers::new(markdown);

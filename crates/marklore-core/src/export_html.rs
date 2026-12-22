@@ -1403,7 +1403,8 @@ impl HtmlBlockState {
     /// A `<details>` still open then would hide the rest of the sequence when
     /// closed, so it renders open.
     pub(super) fn into_start(self) -> Self {
-        let never_closed = self.open.into_iter().filter(|(name, _)| name == "details").map(|(_, at)| at).collect();
+        let mut never_closed = self.never_closed;
+        never_closed.extend(self.open.into_iter().filter(|(name, _)| name == "details").map(|(_, at)| at));
         Self { never_closed, ..Self::default() }
     }
 
@@ -1432,15 +1433,54 @@ impl HtmlBlockState {
         }
     }
 
+    /// Follows the tags in the text of a paragraph or heading. What the text
+    /// ends of the blocks before it is closed after the whole text, so a fold
+    /// ended before more of the text would hide that when closed: it renders open.
+    pub(super) fn track_text(&mut self, events: &[(Event<'_>, Range<usize>)], marker: Option<char>) {
+        let mut text = Self::default();
+        let (mut out, mut left_out, mut ended) = (String::new(), Vec::new(), Vec::new());
+        let mut i = 0;
+        while let Some((event, _)) = events.get(i) {
+            let shown = match event {
+                Event::InlineHtml(html) => {
+                    let raw = super::unmask(html, marker);
+                    let image = parse_export_img_tag(&raw).is_some();
+                    if !image {
+                        text.keeps_inline(&raw, (0, i), &mut out, &mut left_out);
+                    }
+                    image
+                }
+                Event::Text(t) => !t.trim().is_empty(),
+                Event::Start(Tag::Image { .. }) => true,
+                Event::Start(_) | Event::End(_) | Event::SoftBreak | Event::HardBreak => false,
+                _ => true,
+            };
+            if shown {
+                self.never_closed.extend(ended.drain(..));
+            }
+            for name in left_out.drain(..) {
+                if self.counts.get(&name).copied().unwrap_or_default() > 0
+                    && let Some(from) = self.open.iter().rposition(|(open, _)| *open == name)
+                {
+                    ended.extend(self.open[from..].iter().filter(|(name, _)| name == "details").map(|(_, at)| *at));
+                    self.close(&name, &mut out);
+                }
+            }
+            // The alternative text of an image is not written.
+            i = if matches!(event, Event::Start(Tag::Image { .. })) { super::skip_event(events, i) } else { i + 1 };
+        }
+    }
+
     pub(super) fn has_open_wrappers(&self) -> bool {
         !self.open.is_empty()
     }
 
     /// Follows a tag in inline text, which has a state of its own: whether it
     /// is written. A closing tag that nothing in the text opened would end a
-    /// container of the page around it, so it is left out and noted in `ctx`.
+    /// container of the page around it, so it is left out and noted in
+    /// `left_out`. So would an `<li>` outside a list of the text's own.
     pub(super) fn keeps_inline(
-        &mut self, raw: &str, at: TagAt, out: &mut String, ctx: &mut ExportContext<'_>,
+        &mut self, raw: &str, at: TagAt, out: &mut String, left_out: &mut Vec<String>,
     ) -> bool {
         let Some((closing, name, _, self_close)) = tag_name_and_rest(raw.trim()) else {
             return true;
@@ -1455,9 +1495,12 @@ impl HtmlBlockState {
         if closing {
             let kept = self.close(&name, out);
             if !kept {
-                ctx.left_out_closers.push(name);
+                left_out.push(name);
             }
             return kept;
+        }
+        if name == "li" && ["ul", "ol"].iter().all(|list| self.counts.get(*list).copied().unwrap_or_default() == 0) {
+            return false;
         }
         if !self_close {
             self.open(name, at);
