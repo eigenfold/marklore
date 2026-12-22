@@ -741,23 +741,33 @@ fn checked_table_rewrite(source: &str, node: &Block, written: String, inserting_
         .then_some(written)
 }
 
-/// `node` with its lists as loose as they were in `origin`, `None` where they are already. An edit
-/// that takes a list's only blank line leaves the list tight, and the tight writing differs from
-/// the loose one at every item; written like this the two differ at the edit alone.
+/// `node` with the lists loose again that are tight now and were loose in `origin`, `None` when
+/// there are none. An edit that takes a list's only blank line leaves the list tight, and the tight
+/// writing differs from the loose one at every item; written like this the two differ at the edit
+/// alone. Blocks and items are paired by place, so not where their number changed.
 pub(crate) fn spaced_as(origin: &[Block], node: &[Block]) -> Option<Vec<Block>> {
     fn copy(origin: &[Block], node: &mut [Block]) -> bool {
+        if origin.len() != node.len() {
+            return false;
+        }
         let mut changed = false;
         for pair in origin.iter().zip(node) {
             changed |= match pair {
-                (Block::List { tight: was, items: old, .. }, Block::List { tight, items, .. }) => {
-                    let mut differs = *tight != *was;
-                    *tight = *was;
-                    for (old, item) in old.iter().zip(items) {
-                        differs |= copy(&old.blocks, &mut item.blocks);
+                (
+                    Block::List { start: s0, marker: m0, tight: was, items: old },
+                    Block::List { start: s1, marker: m1, tight, items },
+                ) if s0.is_some() == s1.is_some() && *m0 == *m1 => {
+                    let mut differs = *tight && !*was;
+                    *tight &= *was;
+                    if old.len() == items.len() {
+                        for (old, item) in old.iter().zip(items) {
+                            differs |= copy(&old.blocks, &mut item.blocks);
+                        }
                     }
                     differs
                 }
-                (Block::Quote(old), Block::Quote(children)) => copy(old, children),
+                (Block::Quote(old), Block::Quote(children))
+                | (Block::Details { children: old, .. }, Block::Details { children, .. }) => copy(old, children),
                 _ => false,
             };
         }
@@ -842,6 +852,28 @@ mod tests {
         assert_eq!(added, vec!["> - textfoo\r\n>   > Quote".to_string()]);
         // Only the text of the gap is kept, not what repeats before it.
         assert_eq!(splices("x1\n\ny", "x1\n\n\ny", "x2\ny"), vec!["x2\ny".to_string()]);
+    }
+
+    /// The list under or after what is deleted is loose, the one that stood in its place tight, or
+    /// the other way round.
+    #[test]
+    fn a_deletion_leaves_the_spacing_and_spelling_of_the_lists_after_it() {
+        let loose = "- loose 1 _a_\n\n- loose 2 _b_\n\n  para 2 _c_\n";
+        let tight = "- tight 1 _x_\n- tight 2\n";
+        let under = |prefix: &str, text: &str| -> String {
+            text.lines().map(|l| if l.is_empty() { format!("{}\n", prefix.trim_end()) } else { format!("{prefix}{l}\n") }).collect()
+        };
+        for (first, second) in [(tight, loose), (loose, tight), ("- sub\n", loose)] {
+            let kept = format!("- second\n{}", under("  ", second));
+            let list = (format!("- first\n{}{kept}", under("  ", first)), kept);
+            let kept = under("> ", &second.replace("- ", "* "));
+            let quote = (format!("{}>\n{kept}", under("> ", first)), kept);
+            for (src, want) in [list, quote] {
+                let block = |text: &str| crate::read::parse_blocks(text).remove(0);
+                let src = src.trim_end();
+                assert_eq!(merge(src, &block(src), &block(&want)), want.trim_end(), "from {src:?}");
+            }
+        }
     }
 
     #[test]

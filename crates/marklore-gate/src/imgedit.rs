@@ -1192,7 +1192,7 @@ impl Editor {
             if col == 0 {
                 return None;
             }
-            let path = self.doc.text_paths_in(line.block + blocks.checked_sub(1)?).pop()?;
+            let path = (line.block..line.block + blocks).rev().find_map(|block| self.doc.text_paths_in(block).pop())?;
             return Some(Caret { at: len(&path)?, path });
         }
         if let Some(len) = len(line) {
@@ -2804,11 +2804,12 @@ mod tests {
         let list = "- a\n- b";
         let first: &[Step] = &[];
         // `Ok`: an offset in the text; `Err`: before that image of the line, or at its end.
-        let cases: [(&[&str], usize, usize, &[Step], Result<usize, usize>); 9] = [
+        let cases: [(&[&str], usize, usize, &[Step], Result<usize, usize>); 10] = [
             (&[a, "**Text**"], 0, 0, first, Ok(0)),
             (&["**Text**", a], 1, 0, first, Ok(4)),
             (&[a, list], 0, 0, &[Step::List(0, 0)], Ok(0)),
             (&[list, a], 1, 0, &[Step::List(1, 0)], Ok(1)),
+            (&["Text\n\n---", a], 1, 0, first, Ok(4)),
             (&[&ab, c], 0, 0, first, Err(0)),
             (&[&ab, c], 0, 1, first, Err(1)),
             (&[&bc, a], 1, 0, first, Err(2)),

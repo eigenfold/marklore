@@ -972,10 +972,13 @@ mod tests {
     fn removing_the_only_image_leaves_the_block_under_it_below_the_box() {
         let first = [Step::List(0, 0)];
         let quoted = [Step::Quote(0), Step::List(0, 0)];
+        let folded = [Step::Details(1), Step::List(0, 0)];
+        let fold = "<details open>\n<summary>S</summary>\n\n- ";
         for (marker, indent, steps, next, gaps) in [
             ("- ", "  ", &first[..], "- [ ] Next _b_\n", &[true, false][..]),
             ("- ", "  ", &first[..], "\n- [ ] Next _b_\n", &[false][..]),
             ("> - ", ">   ", &quoted[..], "> - Next _b_\n", &[true, false][..]),
+            (fold, "  ", &folded[..], "- Next _b_\n\n</details>\n", &[true, false][..]),
         ] {
             for body in ["> Quote", "> Quote _b_", "```rs\nlet x = 1;\n```", "## Sub", "- Sub", "- Sub _b_\n- Two"] {
                 let body: String = body.lines().map(|line| format!("{indent}{line}\n")).collect();
