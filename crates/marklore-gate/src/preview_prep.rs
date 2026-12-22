@@ -15,6 +15,7 @@ use marklore_core::footnotes::FootnoteIndex;
 use marklore_core::preview_scan::{self, LineStarts, PreviewSlice, ScanResult};
 use marklore_core::{Block, Document};
 
+use crate::editor::Editor;
 use crate::find::find_in_str;
 use crate::sections::{self, Place};
 use crate::shell_style::space;
@@ -33,6 +34,28 @@ pub(crate) struct LivePreviewDoc {
     pub draft: bool,
     pub same_scale: bool,
     pub source: Option<String>,
+}
+
+impl LivePreviewDoc {
+    /// The note open in `ed`, as it is there now.
+    pub(crate) fn of(ed: &Editor, need_source: bool) -> Self {
+        // A tab in the background that was read again from disk has not drawn
+        // since, and drawing is what brings its index up to date.
+        let footnotes = if ed.footnotes_rev == ed.doc_rev {
+            Arc::clone(&ed.footnotes)
+        } else {
+            Arc::new(FootnoteIndex::build(&ed.doc))
+        };
+        Self {
+            doc: ed.doc.clone(),
+            places: ed.places.clone(),
+            footnotes,
+            doc_rev: ed.doc_rev,
+            draft: ed.dirty,
+            same_scale: true,
+            source: need_source.then(|| ed.doc.save()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

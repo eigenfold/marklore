@@ -82,14 +82,8 @@ pub fn is_anchor_only(block: &Block) -> bool {
 }
 
 fn is_anchor_tag(s: &str) -> bool {
-    let trimmed = s.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "</a>" {
-        return true;
-    }
-    lower.starts_with("<a")
-        && trimmed.as_bytes().get(2).is_some_and(|b| b.is_ascii_whitespace())
-        && (lower.contains("id=") || lower.contains("name="))
+    let tag = s.trim();
+    tag.eq_ignore_ascii_case("</a>") || crate::htmlmark::is_anchor_open(tag)
 }
 
 /// Returns the top-level block index of the note's sole leading `#` title heading,
@@ -604,6 +598,20 @@ mod tests {
         }).collect();
         assert!(text.contains("link") && text.contains("Plot") && !text.contains('<'));
         assert_eq!(items[1].rich, None);
+    }
+
+    #[test]
+    fn an_anchor_may_have_spaces_around_the_equals_sign() {
+        for tag in ["<a id=\"x\">", "<a id = \"x\">", "<A Name =\"x\">", "</a>", "</A>"] {
+            assert!(is_anchor_tag(tag), "{tag}");
+        }
+        for tag in ["<a>", "<a href=\"b.md\">", "<abbr id=\"x\">", "<a grid=\"x\">"] {
+            assert!(!is_anchor_tag(tag), "{tag}");
+        }
+        for (line, anchor) in [("<a id = \"x\"></a>", true), ("<a id = \"x\"></a> text", false)] {
+            let doc = Document::open(&format!("a\n\n{line}\n\nb\n"));
+            assert_eq!(is_anchor_only(&doc.blocks[1].block), anchor, "{line}");
+        }
     }
 
     #[test]

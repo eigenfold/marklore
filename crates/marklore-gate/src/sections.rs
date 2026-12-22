@@ -916,11 +916,13 @@ mod tests {
 
     #[test]
     fn lines_of_anchors_take_no_room() {
-        for anchors in ["<a id=\"x\"></a>", "<a id=\"x\"></a>\n<a name=\"y\"></a>"] {
+        for anchors in ["<a id=\"x\"></a>", "<a id=\"x\"></a>\n<a name=\"y\"></a>", "<a id = \"x\"></a>"] {
             let doc = marklore_core::Document::open(&format!("a\n\n{anchors}\n\nb\n"));
             let refs: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
             let anchor: Vec<bool> = places(&refs, 16.0).iter().map(|p| p.anchor).collect();
             assert_eq!(anchor, [false, true, false], "{anchors}");
+            // The links to the anchor are counted beside the text it marks.
+            assert!(crate::backlinks::block_can_have_backlink_badge(&doc, 2), "{anchors}");
         }
     }
 

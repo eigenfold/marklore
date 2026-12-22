@@ -524,13 +524,12 @@ impl Editor {
             }
         }
         let mut map = build_sections(&self.doc);
-        if self.footnotes_rev == self.doc_rev {
-            map.join_breaks(&self.doc, &self.footnotes, false);
-        } else {
-            // Asked for between an edit and the next frame, which brings the
-            // index up to date: the map is kept, so it takes one of its own.
-            map.join_breaks(&self.doc, &FootnoteIndex::build(&self.doc), false);
+        if self.footnotes_rev != self.doc_rev {
+            // Asked for between an edit and the next frame, which then has no index to build.
+            self.footnotes = Arc::new(FootnoteIndex::build(&self.doc));
+            self.footnotes_rev = self.doc_rev;
         }
+        map.join_breaks(&self.doc, &self.footnotes, false);
         let map = Rc::new(map);
         self.modes.folds.map = Some((self.doc_rev, map.clone()));
         map
@@ -2316,7 +2315,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
             let render_clip_block = |j: usize, est_h: f32, window: &mut Window| -> Option<(AnyElement, f32)> {
                 let entry = ed.doc.blocks.get(j)?;
                 let place = ed.places.get(j).copied().unwrap_or_default();
-                if place.anchor {
+                if place.anchor || ed.footnotes.is_def_block(j) {
                     return None;
                 }
                 let rel_indent = (place.indent - head_place.indent).max(0.0);
@@ -2398,8 +2397,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                 }
             } else {
                 for j in (sec.head + 1)..sec.end.min(ed.doc.blocks.len()) {
-                    let nested_hidden = map.hidden_within(j, self.sec_ix, &ed.modes.folds.folded);
-                    if nested_hidden || (ed.modes.is_read() && ed.footnotes.is_def_block(j)) {
+                    if map.hidden_within(j, self.sec_ix, &ed.modes.folds.folded) {
                         continue;
                     }
                     if est_h >= budget_h && built >= 1 {
@@ -2989,6 +2987,7 @@ mod tests {
             ("# zero\n\n# top\n\n## sub\n\n### leaf\n\n---\n", "top", &["leaf bare", "sub"]),
             // Two lines of link targets.
             ("## top\n\np\n\n---\n\n<a id=\"x\"></a>\n<a id=\"y\"></a>\n\n## next\n", "top", &[]),
+            ("## top\n\np\n\n---\n\n<a id = \"x\"></a>\n\n## next\n", "top", &[]),
             // Definitions are not shown in their place: no text after the break,
             ("## top\n\np[^a]\n\n---\n\n[^a]: note\n\n## next\n", "top", &[]),
             ("## top\n\np\n\n### sub\n\np\n\n---\n\n[x]: https://example.org\n", "top", &["sub"]),
@@ -3236,6 +3235,9 @@ mod tests {
                 assert_eq!(joined(ed).as_deref(), Some("sub"));
                 ed.apply_document_text(NESTED_BREAK.replace("## Next", "[^a]: note\n\n## Next"), true, cx);
                 assert_eq!(joined(ed).as_deref(), Some("top"));
+                // The index it was found with is the one the next frame uses.
+                assert_eq!(ed.footnotes_rev, ed.doc_rev);
+                assert!(ed.footnotes.is_def_block(7));
             });
         });
     }
@@ -3292,6 +3294,68 @@ mod tests {
         }
         let (join, top, _) = rails(vcx);
         assert!(join.is_none() && top < stop, "folded: the break is gone and Top's rail ends with Sub's heading");
+    }
+
+    /// An index page unfolds a section: its footnote definition, which Read
+    /// mode hides, takes no room on the way, so the corner comes into view
+    /// where it stays.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_unfolding_index_section_shows_no_definition_above_the_break() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let src = NESTED_BREAK.replace("q\n\n---", "q[^a]\n\n[^a]: note\n\n---");
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let path = std::path::Path::new("Folder").join("index.md");
+            let mut ed = Editor::from_text(path, src, None, text_style(), "test", 100, Default::default(), cx);
+            ed.index_view = Some(crate::indexview::IndexViewState::new());
+            ed
+        });
+        vcx.simulate_resize(size(px(1000.0), px(900.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+        vcx.run_until_parked();
+        // The stroke Top's rail turns into, and whether a section is moving.
+        let look = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, _| {
+                    assert!(e.is_index_view() && e.footnotes.is_def_block(6));
+                    let stroke = electron_visible_geoms(e).4[0].rule_join.map(|j| f32::from(j.hr_bounds.top()));
+                    (stroke, motion::fold_has_active(ed.entity_id()))
+                })
+            })
+        };
+        let next_frame = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|w, cx| {
+                w.simulate_next_frame(cx);
+                w.refresh();
+            });
+            vcx.run_until_parked();
+        };
+        let toggle_sub = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| ed.update(cx, |e, cx| e.toggle_section(2, cx)));
+            vcx.run_until_parked();
+        };
+        let settle = |vcx: &mut gpui::VisualTestContext| {
+            let mut strokes = Vec::new();
+            while look(vcx).1 {
+                assert!(strokes.len() < 400, "the fold did not end");
+                strokes.push(look(vcx).0);
+                next_frame(vcx);
+            }
+            strokes
+        };
+        let stroke = look(vcx).0.expect("Top's rail joins the break");
+
+        toggle_sub(vcx);
+        settle(vcx);
+        assert_eq!(look(vcx).0, None, "folded: the break is gone");
+        toggle_sub(vcx);
+        let on_the_way: Vec<f32> = settle(vcx).into_iter().flatten().collect();
+        assert!(!on_the_way.is_empty(), "the corner comes into view before the unfold ends");
+        let end = look(vcx).0.expect("the corner is back");
+        for y in on_the_way.into_iter().chain([end]) {
+            assert!((y - stroke).abs() <= 1.0, "{y}, {stroke}");
+        }
     }
 
     /// The painted page: pointing at the joined break tints the rail it is

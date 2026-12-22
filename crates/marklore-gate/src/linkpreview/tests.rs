@@ -708,6 +708,20 @@ mod suite {
         assert!(!row_lit(false, None, PeekListRow::Search(3)));
     }
 
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_note_not_drawn_since_its_reload_is_previewed_with_its_new_definitions() {
+        gpui::TestAppContext::single().update(|cx| {
+            let ed = crate::editor::state_tests::test_editor("Note.md".into(), "a\n", cx);
+            ed.update(cx, |ed, cx| {
+                ed.apply_document_text("a[^x]\n\n[^x]: note\n".into(), false, cx);
+                let live = super::super::LivePreviewDoc::of(ed, false);
+                assert_eq!((live.doc.blocks.len(), live.doc_rev), (2, ed.doc_rev));
+                assert!(live.footnotes.is_def_block(1), "the definition of the new text is known");
+            });
+        });
+    }
+
     #[test]
     fn a_piece_of_a_long_note_joins_no_break_to_an_inner_section() {
         use super::super::prep::prepare_disk_preview_fast;
