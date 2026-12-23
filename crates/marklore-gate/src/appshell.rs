@@ -369,12 +369,14 @@ impl Shell {
     pub(crate) fn close_trashed_tabs(&mut self, target: &Path, window: &mut Window, cx: &mut Context<Self>) {
         self.note_peek().clone().update(cx, |pk, cx| pk.on_path_deleted(target, cx));
         let target_str = target.to_string_lossy();
-        for ix in (0..self.tabs.len()).rev() {
-            let tab = &self.tabs[ix];
-            if tab.is_start() || !treeops::is_under(&tab.path.to_string_lossy(), &target_str) {
-                continue;
-            }
-            if let Some(ed) = tab.editor().cloned() {
+        let gone = |tab: &&crate::tabs::Tab| {
+            !tab.is_start() && treeops::is_under(&tab.path.to_string_lossy(), &target_str)
+        };
+        let ids: Vec<_> = self.tabs.iter().rev().filter(gone).map(|tab| tab.id).collect();
+        for id in ids {
+            // Closing the last note takes the start page with it.
+            let Some(ix) = self.index_of_tab(id) else { continue };
+            if let Some(ed) = self.tabs[ix].editor().cloned() {
                 ed.update(cx, |ed, cx| if ed.can_save() { ed.commit_edits_quiet(cx) });
             }
             let tab = &self.tabs[ix];

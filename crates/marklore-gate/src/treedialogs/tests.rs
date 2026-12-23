@@ -3674,6 +3674,14 @@ mod suite {
                 s.close_trashed_tabs(&folder, w, cx);
                 assert_eq!(open(s), [kept.clone()]);
                 assert!(s.editor().unwrap().read(cx).file_text().contains("edited"));
+                // The start page before the only note goes with it.
+                s.remove(0, w, cx);
+                s.open_paths(vec![closed.clone()], w, cx);
+                s.open_start_tab(w, cx);
+                s.tabs.swap(0, 1);
+                assert!(s.tabs[0].is_start() && s.tabs.len() == 2);
+                s.close_trashed_tabs(&folder, w, cx);
+                assert!(s.tabs.is_empty());
             })
             .unwrap();
 
