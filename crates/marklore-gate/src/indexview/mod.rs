@@ -183,15 +183,25 @@ pub(crate) struct FolderInfo {
     pub(crate) asked: HashSet<String>,
     pub(crate) statuses: HashMap<String, bool>,
     pub(crate) checking: HashSet<String>,
-    /// Display names of folders linked deeper than a direct child (#T308),
-    /// by status key: loaded with the status checks, kept until re-checked.
-    pub(crate) folder_names: HashMap<String, String>,
+    /// The folders linked deeper than a direct child (#T308), by status key:
+    /// loaded with the status checks, kept until re-checked.
+    pub(crate) linked_folders: HashMap<String, LinkedFolder>,
     /// The path each status key checks, lowercased: a change there, inside
     /// the folder or not, checks it again (#T349); the path itself, `file_only`,
     /// the monotonic observation generation for target polling (#T358, #T368),
     /// and whether a directory ancestor under a library root is a link.
     pub(crate) status_targets: HashMap<String, (String, PathBuf, bool, u64, bool)>,
     pub(crate) version: u64,
+}
+
+/// What a status check learns of the folder its link reaches.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LinkedFolder {
+    /// Its own heading, else its disk name.
+    pub(crate) name: String,
+    /// Known only through a link to its index file: a change inside a folder without one does
+    /// not check the link again.
+    pub(crate) page_count: Option<usize>,
 }
 
 impl FolderInfo {
@@ -209,7 +219,7 @@ impl FolderInfo {
             asked: HashSet::new(),
             statuses: HashMap::new(),
             checking: HashSet::new(),
-            folder_names: HashMap::new(),
+            linked_folders: HashMap::new(),
             status_targets: HashMap::new(),
             version: 0,
         }
@@ -834,7 +844,7 @@ impl IndexViewState {
             f.excerpts.clear();
             f.statuses.clear();
             f.checking.clear();
-            f.folder_names.clear();
+            f.linked_folders.clear();
             f.version += 1;
         }
         self.excerpt_queue.clear();

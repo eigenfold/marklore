@@ -737,7 +737,7 @@ impl MultiExportDialog {
                                         .whitespace_nowrap()
                                         .text_size(px(sm.size))
                                         .line_height(px(sm.line_height))
-                                        .text_color(if is_folder { p.muted } else { p.ink })
+                                        .text_color(p.ink)
                                         .child(title),
                                 )
                                 .into_any_element()

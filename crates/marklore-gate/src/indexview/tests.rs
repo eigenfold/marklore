@@ -2336,18 +2336,21 @@ mod suite {
         let scan = index_list::scan_index(index);
         let mut info = FolderInfo::new(dir.clone());
         seed_visible_status_checks_sync(Some(&dir), &scan, &mut info);
-        let name = |target: &str| info.folder_names.get(&status_check_key(&dir, target)).cloned();
+        let name = |target: &str| info.linked_folders.get(&status_check_key(&dir, target)).map(|f| f.name.clone());
         assert_eq!(name("a/b/_目录.md").as_deref(), Some("Own Heading"));
         assert_eq!(name("a/c/").as_deref(), Some("c"));
         assert_eq!(name("a/gone/_目录.md"), None);
         assert_eq!(name("a/n.md"), None);
+        let pages = |target: &str| info.linked_folders[&status_check_key(&dir, target)].page_count;
+        assert_eq!((pages("a/b/_目录.md"), pages("a/c/")), (Some(1), None));
         assert_eq!(info.statuses.get(&status_check_key(&dir, "a/gone/_目录.md")).copied(), Some(false));
 
         // The same name from the background check, and the outline takes it.
         let b_index = dir.join("a").join("b").join("_目录.md");
-        assert_eq!(checked_folder_name(&b_index, true).as_deref(), Some("Own Heading"));
-        assert_eq!(checked_folder_name(&dir.join("a").join("c"), false).as_deref(), Some("c"));
-        assert_eq!(checked_folder_name(&dir.join("a").join("n.md"), false), None);
+        let linked = |name: &str, page_count| Some(LinkedFolder { name: name.into(), page_count });
+        assert_eq!(checked_folder(&b_index, true), linked("Own Heading", Some(1)));
+        assert_eq!(checked_folder(&dir.join("a").join("c"), false), linked("c", None));
+        assert_eq!(checked_folder(&dir.join("a").join("n.md"), false), None);
         let mut row = make_entry_slot("alias", 1, true, false, "", None);
         if let IndexSlot::Entry(r) = &mut row {
             r.title = "Alias".into();
@@ -2360,7 +2363,7 @@ mod suite {
         let mut ix = IndexViewState::new();
         ix.folder = Some(info);
         ix.invalidate_folder();
-        assert!(ix.folder.as_ref().unwrap().folder_names.is_empty());
+        assert!(ix.folder.as_ref().unwrap().linked_folders.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
