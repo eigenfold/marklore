@@ -2682,13 +2682,18 @@ mod tests {
                 let src = src.replace('\n', eol);
                 let mut doc = crate::Document::open(&src);
                 let at = |item, child| TextPath { steps: vec![Step::List(item, child)], ..TextPath::top(0) };
-                // One edit and the table beside it are one splice, which the check before an
-                // insertion lets through; the edit past the link comes after it.
                 doc.insert_text(&Caret { path: at(0, 0), at: 1 }, "!");
                 let table = Block::Raw { source: "| H |\n| --- |".into(), kind: RawKind::Table };
-                doc.place_block_after(&at(0, after), table).unwrap();
+                let placed = doc.place_block_after(&at(0, after), table.clone());
+                // Beside an edit, the check before an insertion takes a table after a fence
+                // only. The writer has to keep the link in either place.
+                assert_eq!(placed.is_some(), after == 1, "{src:?}");
+                if placed.is_none() {
+                    let Block::List { items, .. } = &mut doc.blocks[0].block else { panic!("{src:?}") };
+                    items[0].blocks.insert(after + 1, table);
+                }
                 doc.insert_text(&Caret { path: at(2, 0), at: 1 }, "!");
-                assert_eq!(doc.save(), want.replace('\n', eol));
+                assert_eq!(doc.save(), want.replace('\n', eol), "{src:?}");
             }
         }
     }
