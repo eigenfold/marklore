@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{Context, ListOffset, Pixels, px};
-use marklore_core::index_list::{self, IndexScan};
+use marklore_core::index_list::{self, IndexListEntry, IndexScan};
 use marklore_core::{Block, RawKind, treeops};
 
 use crate::ctxmenu::{ListEdge, ListStep};
 use crate::editor::Editor;
 use crate::indexrow::{
-    Disclosure, HierarchyList, HierarchyRow, HorizontalStep, RowRole, VerticalStep,
+    self, Disclosure, HierarchyList, HierarchyRow, HorizontalStep, RowRole, VerticalStep,
 };
 use crate::settings::IndexExcerptMode;
 use crate::shell_style::{index_page as ix_css, space, typography};
@@ -166,29 +166,73 @@ pub(super) fn resolve_subfolder(
     })
 }
 
-pub(super) fn count_resolved_sub(res: &ResolvedSub) -> usize {
-    if let Some(scan) = &res.scan {
-        scan.entries.len()
-    } else if let Some(items) = &res.items {
-        items.len()
-    } else {
-        0
+impl ResolvedSub {
+    /// Drops what the entry of this `folder` has nested under it already (`listed`), and
+    /// gives how many rows are left, at every depth.
+    pub(super) fn leave_out(&mut self, folder: &Path, listed: &HashSet<String>) -> usize {
+        if let Some(scan) = &self.scan {
+            let target = |k: usize| entry_target(folder, &scan.entries[k]);
+            let children = |k: usize| scan.entries[k].children.clone();
+            self.roots = indexrow::rows_not_listed(&self.roots, listed, &target, &children);
+            indexrow::count_not_listed(&self.roots, listed, &target, &children)
+        } else if let Some(items) = &mut self.items {
+            items.retain(|c| !listed.contains(&path_lower(&c.path)));
+            items.len()
+        } else {
+            0
+        }
     }
 }
 
+/// The file or folder an entry of the index in `owner_folder` stands for.
+pub(super) fn entry_target(owner_folder: &Path, entry: &IndexListEntry) -> Option<String> {
+    if let Some(name) = &entry.name {
+        return Some(path_lower(&owner_folder.join(name)));
+    }
+    linked_path(owner_folder, entry).as_deref().map(path_lower)
+}
+
+/// Where the link of an entry of the index in `owner_folder` leads.
+fn linked_path(owner_folder: &Path, entry: &IndexListEntry) -> Option<PathBuf> {
+    let path = resolve_relative_local_path(owner_folder, &entry.href)?;
+    // A link to a folder's index is a link to the folder.
+    if explicit_folder_index_name(&entry.href).is_some() {
+        path.parent().map(Path::to_path_buf)
+    } else {
+        Some(path)
+    }
+}
+
+/// The folder an entry links deeper than a direct child: no list of `owner_folder` has it.
+fn deeper_folder(owner_folder: &Path, entry: &IndexListEntry) -> Option<FolderChild> {
+    let path = linked_path(owner_folder, entry)?;
+    if entry.name.is_some() || !is_same_or_under(&path_lower(&path), &path_lower(owner_folder)) {
+        return None;
+    }
+    Some(FolderChild {
+        name: path.file_name()?.to_string_lossy().into_owned(),
+        path,
+        directory: true,
+        title: None,
+        heading: None,
+        excerpt: None,
+        page_count: None,
+    })
+}
+
+/// The number a row shows closed, and whether its folder is known to be empty. `nested`: the
+/// pages listed under the row itself; `own`: those its folder adds to them, once it is read;
+/// `listed`: what the page lists above the folder's contents.
 pub(super) fn subfolder_count_and_empty(
-    resolved_sub: Option<&ResolvedSub>,
+    nested: usize,
+    own: Option<usize>,
     sub_is_stale: bool,
     child: Option<&FolderChild>,
+    listed: &HashSet<String>,
 ) -> (usize, bool) {
-    if let Some(res) = resolved_sub {
-        let count = count_resolved_sub(res);
-        (count, count == 0 && !sub_is_stale)
-    } else if let Some(count) = child.and_then(|c| c.page_count) {
-        (count, false)
-    } else {
-        (0, false)
-    }
+    let folder = child.map(|c| path_lower(&c.path)).unwrap_or_default();
+    let count = indexrow::closed_count(nested, own, child.and_then(|c| c.page_count), &folder, listed);
+    (count, own == Some(0) && !sub_is_stale)
 }
 
 pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut Context<Editor>) {
@@ -196,8 +240,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
     let mut status_requests: Vec<(String, PathBuf, bool)> = Vec::new();
     let mut excerpt_requests: Vec<ExcerptRequest> = Vec::new();
     let mut seeded_excerpts: Vec<(String, PathBuf, String, String)> = Vec::new();
-    let settings = crate::settings::current();
-    let excerpt_mode = settings.index_excerpt;
+    let layout = this_ed.index_layout();
 
     // Snapshot subfolder live texts if open in tabs.
     let mut sub_live_texts: HashMap<PathBuf, String> = HashMap::new();
@@ -258,6 +301,8 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             out: Vec<IndexSlot>,
         }
 
+        /// `listed`: what the page lists above this index already; `above`: also what the rows
+        /// above this one in the index lead to, which the folders under them leave out.
         #[allow(clippy::too_many_arguments)]
         fn emit_scan_entry(
             ctx: &mut BuildCtx<'_>,
@@ -265,13 +310,15 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             i: usize,
             block_ix: Option<usize>,
             run_idx: Option<usize>,
-            level_base: usize,
+            level: usize,
             scope: &str,
             nested: bool,
             owner_folder: &Path,
             sub_info: Option<&SubfolderInfo>,
             first_top_in_run: bool,
             ancestors_paths: &HashSet<String>,
+            listed: &HashSet<String>,
+            above: &HashSet<String>,
         ) {
             let entry = &sub_scan.entries[i];
             let raw_target = index_list::link_target(&entry.href);
@@ -345,7 +392,8 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                             .is_some_and(|c| c.directory)
                     }
                 }));
-            let level = level_base + entry.depth;
+            let deeper = deep_folder_name.and_then(|_| deeper_folder(owner_folder, entry));
+            let child = child.or(deeper.as_ref());
             let ix_id = if nested {
                 let sc = if scope.is_empty() { "sub" } else { scope };
                 format!("{sc}:L{}", entry.line)
@@ -365,16 +413,27 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             } else {
                 None
             };
-            let resolved_sub = raw_sub.and_then(|s| {
+            let target = |k: usize| entry_target(owner_folder, &sub_scan.entries[k]);
+            let children = |k: usize| sub_scan.entries[k].children.clone();
+            let own_children = indexrow::rows_not_listed(&entry.children, listed, &target, &children);
+            let own_count = indexrow::count_not_listed(&own_children, listed, &target, &children);
+            let above = indexrow::also_listed(above, &own_children, &target, &children);
+            let mut resolved_sub = raw_sub.and_then(|s| {
                 resolve_subfolder(s, ctx.sub_live_texts.get(&s.folder_path).cloned())
             });
-            let (sub_count, sub_empty) = subfolder_count_and_empty(
-                resolved_sub.as_ref(),
+            let sub_count = match (&mut resolved_sub, child) {
+                (Some(res), Some(c)) => Some(res.leave_out(&c.path, &above)),
+                _ => (!can_follow_sub).then_some(0),
+            };
+            let (total_count, sub_empty) = subfolder_count_and_empty(
+                own_count,
+                sub_count,
                 raw_sub.is_some_and(|s| s.stale),
                 child,
+                &above,
             );
             let sub_err = raw_sub.is_some_and(|s| s.status == LoadStatus::Error);
-            let has_own_children = !entry.children.is_empty();
+            let has_own_children = !own_children.is_empty();
             let expandable = has_own_children || (can_follow_sub && !sub_empty && !sub_err);
 
             let own_folder = !nested;
@@ -410,9 +469,6 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             } else {
                 false
             };
-
-            let own_count = index_list::pages_under(sub_scan, i);
-            let total_count = own_count + sub_count;
 
             let excerpt_key = if !is_folder {
                 child.map(|c| {
@@ -516,66 +572,40 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             }
 
             if expandable && !closed {
-                for &k in &entry.children {
+                for k in own_children {
                     emit_scan_entry(
                         ctx,
                         sub_scan,
                         k,
                         block_ix,
                         run_idx,
-                        level_base,
+                        level + 1,
                         scope,
                         nested,
                         owner_folder,
                         sub_info,
                         false,
                         ancestors_paths,
+                        listed,
+                        &above,
                     );
                 }
                 if let (Some(c), Some(res)) = (child, &resolved_sub) {
-                    if sub_count > 0 {
-                        let mut next_anc = ancestors_paths.clone();
-                        next_anc.insert(path_lower(&c.path));
-                        let next_scope = if scope.is_empty() {
-                            c.name.to_lowercase()
-                        } else {
-                            format!("{scope}/{}", c.name.to_lowercase())
-                        };
-                        if let Some(sub_s) = &res.scan {
-                            let sub_ptr = raw_sub;
-                            for &k in &res.roots {
-                                emit_scan_entry(
-                                    ctx,
-                                    sub_s,
-                                    k,
-                                    block_ix,
-                                    run_idx,
-                                    level + 1,
-                                    &next_scope,
-                                    true,
-                                    &c.path,
-                                    sub_ptr,
-                                    false,
-                                    &next_anc,
-                                );
-                            }
-                        } else if let Some(items) = &res.items {
-                            for sub_child in items {
-                                emit_tree_child(
-                                    ctx,
-                                    sub_child,
-                                    block_ix,
-                                    run_idx,
-                                    level + 1,
-                                    &next_scope,
-                                    &c.path,
-                                    &next_anc,
-                                    false,
-                                    true,
-                                );
-                            }
-                        }
-                    }
+                    // The same folder may also be listed by its parent, with rows of its own.
+                    let tail = if deeper.is_some() { &entry.href } else { &c.name }.to_lowercase();
+                    let next_scope = if scope.is_empty() { tail } else { format!("{scope}/{tail}") };
+                    emit_sub_rows(
+                        ctx,
+                        res,
+                        block_ix,
+                        run_idx,
+                        level + 1,
+                        &next_scope,
+                        &c.path,
+                        raw_sub,
+                        ancestors_paths,
+                        &above,
+                    );
                 }
             }
             if ctx.new_page_parent == Some(ix_id.as_str()) {
@@ -599,6 +629,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             ancestors_paths: &HashSet<String>,
             first_top_in_run: bool,
             nested: bool,
+            listed: &HashSet<String>,
         ) {
             let is_folder = child.directory;
             let title = if is_folder {
@@ -626,13 +657,19 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             } else {
                 None
             };
-            let resolved_sub = raw_sub.and_then(|s| {
+            let mut resolved_sub = raw_sub.and_then(|s| {
                 resolve_subfolder(s, ctx.sub_live_texts.get(&s.folder_path).cloned())
             });
-            let (sub_count, sub_empty) = subfolder_count_and_empty(
-                resolved_sub.as_ref(),
+            let sub_count = match &mut resolved_sub {
+                Some(res) => Some(res.leave_out(&child.path, listed)),
+                None => (!can_follow).then_some(0),
+            };
+            let (total_count, sub_empty) = subfolder_count_and_empty(
+                0,
+                sub_count,
                 raw_sub.is_some_and(|s| s.stale),
                 Some(child),
+                listed,
             );
             let sub_err = raw_sub.is_some_and(|s| s.status == LoadStatus::Error);
             let expandable = can_follow && !sub_empty && !sub_err;
@@ -689,7 +726,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 closed,
                 default_closed,
                 fold_key: f_key,
-                total_count: sub_count,
+                total_count,
                 own_folder: false,
                 child_path: Some(child.path.clone()),
                 child_name: Some(child.name.clone()),
@@ -705,43 +742,50 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             }
             if expandable && !closed {
                 if let Some(res) = &resolved_sub {
-                    if sub_count > 0 {
-                        let mut next_anc = ancestors_paths.clone();
-                        next_anc.insert(path_lower(&child.path));
-                        if let Some(sub_s) = &res.scan {
-                            for &k in &res.roots {
-                                emit_scan_entry(
-                                    ctx,
-                                    sub_s,
-                                    k,
-                                    block_ix,
-                                    run_idx,
-                                    level + 1,
-                                    &next_scope,
-                                    true,
-                                    &child.path,
-                                    raw_sub,
-                                    false,
-                                    &next_anc,
-                                );
-                            }
-                        } else if let Some(items) = &res.items {
-                            for sub_child in items {
-                                emit_tree_child(
-                                    ctx,
-                                    sub_child,
-                                    block_ix,
-                                    run_idx,
-                                    level + 1,
-                                    &next_scope,
-                                    &child.path,
-                                    &next_anc,
-                                    false,
-                                    true,
-                                );
-                            }
-                        }
-                    }
+                    emit_sub_rows(
+                        ctx,
+                        res,
+                        block_ix,
+                        run_idx,
+                        level + 1,
+                        &next_scope,
+                        &child.path,
+                        raw_sub,
+                        ancestors_paths,
+                        listed,
+                    );
+                }
+            }
+        }
+
+        /// The rows of an open folder's own contents.
+        #[allow(clippy::too_many_arguments)]
+        fn emit_sub_rows(
+            ctx: &mut BuildCtx<'_>,
+            res: &ResolvedSub,
+            block_ix: Option<usize>,
+            run_idx: Option<usize>,
+            level: usize,
+            scope: &str,
+            folder: &Path,
+            info: Option<&SubfolderInfo>,
+            ancestors_paths: &HashSet<String>,
+            listed: &HashSet<String>,
+        ) {
+            let mut ancestors = ancestors_paths.clone();
+            ancestors.insert(path_lower(folder));
+            if let Some(scan) = &res.scan {
+                for &k in &res.roots {
+                    emit_scan_entry(
+                        ctx, scan, k, block_ix, run_idx, level, scope, true, folder, info, false, &ancestors, listed,
+                        listed,
+                    );
+                }
+            } else if let Some(items) = &res.items {
+                for child in items {
+                    emit_tree_child(
+                        ctx, child, block_ix, run_idx, level, scope, folder, &ancestors, false, true, listed,
+                    );
                 }
             }
         }
@@ -850,6 +894,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             s.insert(path_lower(&owner_root));
             s
         };
+        let nothing_listed = HashSet::new();
         let sections_map = this_ed.cached_sections();
         let mut r_idx = 0usize;
         let mut emitted_loading = false;
@@ -925,6 +970,8 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                             None,
                             ord == 0,
                             &anc,
+                            &nothing_listed,
+                            &nothing_listed,
                         );
                     }
                     let mut run_expandable = false;
@@ -1014,6 +1061,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                                 &anc,
                                 ord == 0,
                                 false,
+                                &nothing_listed,
                             );
                         }
                     }
@@ -1116,24 +1164,18 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
     retarget_section_folds(this_ed, owner, &block_to_first_item);
 
     let fold_rev = load::modes_fold_rev(this_ed);
-    let font_px = f32::from(this_ed.style.size);
-    let col_w = settings.column_width_px(font_px);
-    let layout_sig = (
-        excerpt_mode as u8,
-        f32::from(this_ed.style.size).to_bits(),
-        col_w.to_bits(),
-    );
-
-    let zoom = render::index_zoom(this_ed);
     let line_height = this_ed.style.line_height;
     let next_h_rows = project_index_rows(&new_slots);
-    let (mut hierarchy, can_splice, restored_top) = {
+    let (mut hierarchy, can_splice, resized, restored_top) = {
         let ix = this_ed.index_view.as_mut().unwrap();
         let next_count = new_slots.len();
         let was_loading = ix.slots.iter().any(|s| matches!(s, IndexSlot::Loading));
+        // A list with another number of items was reset for a replaced
+        // document and no longer holds the previous rows.
         let same_sig = ix.list_initialized
-            && was_loading == pending_cold_load
-            && ix.last_list_layout_sig == layout_sig;
+            && this_ed.list.item_count() == ix.slots.len()
+            && was_loading == pending_cold_load;
+        let resized = ix.list_layout.replace(layout).is_some_and(|before| before != layout);
         let restored_top = (!same_sig).then(|| {
             let top = this_ed.list.logical_scroll_top();
             if was_loading && !pending_cold_load {
@@ -1167,7 +1209,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             }
         }
         ix.list_rev = ix.slots_rev;
-        (std::mem::take(&mut ix.hierarchy), same_sig, restored_top)
+        (std::mem::take(&mut ix.hierarchy), same_sig, resized, restored_top)
     };
 
     let rebuilt = {
@@ -1182,15 +1224,16 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 estimate_slot_heights(
                     &ix_ref.slots,
                     Some(doc_ref),
-                    font_px,
+                    layout.note_px,
                     line_height,
-                    zoom,
-                    col_w,
-                    excerpt_mode,
+                    layout.zoom,
+                    layout.col_w,
+                    layout.excerpt_mode,
                     excerpts,
                 )
             },
             can_splice,
+            resized,
             restored_top,
             &fold_started_anchors,
         )
@@ -1200,14 +1243,15 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             this_ed.list.clone(),
             cx.weak_entity(),
         ));
+    } else if resized {
+        this_ed.smooth_scroll.cancel();
     }
     if let Some(ix) = &mut this_ed.index_view {
         ix.hierarchy = hierarchy;
-        if rebuilt {
+        if rebuilt || resized {
             ix.list_gen = ix.list_gen.wrapping_add(1);
-            ix.list_initialized = true;
-            ix.last_list_layout_sig = layout_sig;
         }
+        ix.list_initialized |= rebuilt;
     }
 
     for sub_dir in to_load_subfolders {
@@ -1744,7 +1788,7 @@ pub(super) fn handle_index_activate(
                 }
                 (IndexSlot::Entry(row), IxRowAction::RelocateMissing) => {
                     let (Some(ei), Some(ln)) = (row.entry_index, row.line) else { return };
-                    let bounds = ix.row_bounds.borrow().get(&row.ix_id).map(|b| b.bounds);
+                    let bounds = ix.painted_row(&row.ix_id, this_ed.doc_rev());
                     Activate::MissingRelocate(
                         ClickedRowTarget {
                             ix_id: row.ix_id.clone(),
@@ -2092,30 +2136,16 @@ pub(super) fn estimate_slot_heights(
                         .map(String::as_str)
                         .filter(|ex| !ex.is_empty())
                 };
-                let h = if excerpt_mode == IndexExcerptMode::Below
-                    && let Some(ex_text) = excerpt_text
-                {
-                    let line1_h = if row.level == 1 {
-                        ix_css::L1_LH * zoom
-                    } else {
-                        ix_css::L2_LH * zoom
-                    };
-                    let indent = crate::indexrow::left_indent_px(row.level, zoom);
+                let below = excerpt_mode == IndexExcerptMode::Below;
+                let ex_lines = excerpt_text.filter(|_| below).map_or(0.0, |ex_text| {
+                    let indent = indexrow::indent_px(row.level.saturating_sub(1), zoom);
                     let overhead =
-                        (ix_css::TWISTY_W + ix_css::ROW_GAP + ix_css::ROW_PAD_R) * zoom + 2.0;
+                        (ix_css::TWISTY_W + ix_css::ROW_GAP + ix_css::ROW_PAD_R) * zoom + ix_css::ROW_BORDER * 2.0;
                     let ex_fs = (ix_css::EXCERPT_BELOW_SIZE * zoom).max(1.0);
                     let avail_w = (col_w - indent - overhead).max(ex_fs * 4.0);
-                    let ex_lines = estimate_excerpt_lines(ex_text, avail_w, ex_fs);
-                    (line1_h
-                        + (ix_css::EXCERPT_BELOW_MT
-                            + ix_css::EXCERPT_BELOW_LH * ex_lines
-                            + ix_css::ROW_PAD_Y_BELOW * 2.0)
-                            * zoom)
-                        .max(ix_css::ROW_MIN_H * zoom)
-                } else {
-                    ix_css::ROW_MIN_H * zoom
-                };
-                px(top + h)
+                    estimate_excerpt_lines(ex_text, avail_w, ex_fs)
+                });
+                px(top + indexrow::row_height(ex_lines, below, zoom))
             }
             IndexSlot::Prose { block_ix, space_above } => {
                 let body = doc
@@ -2130,8 +2160,8 @@ pub(super) fn estimate_slot_heights(
             }
             IndexSlot::NewPageRow { .. } => px(ix_css::ROW_MIN_H * zoom),
             IndexSlot::RunFooter { .. } => px((space::S2 + space::S3 + 1.0) * zoom),
-            IndexSlot::UnlistedHeader { .. } => px((ix_css::UNLISTED_TOGGLE_H + space::S2) * zoom),
-            IndexSlot::UnlistedItem { .. } => px(ix_css::UNLISTED_ROW_H * zoom),
+            IndexSlot::UnlistedHeader { .. } => px((ix_css::ROW_MIN_H + space::S2) * zoom),
+            IndexSlot::UnlistedItem { .. } => px(ix_css::ROW_MIN_H * zoom),
         })
         .collect()
 }

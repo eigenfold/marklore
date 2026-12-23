@@ -235,7 +235,7 @@ pub(crate) mod layout {
     pub const DIALOG_W: f32 = 440.0;
     pub const SPLIT_DIVIDER_W: f32 = 5.0;
 
-    /// Backlink badge geometry (`backlinks.rs`, `editor.rs`, `DESIGN.md` §5 & §7).
+    /// Backlink badge geometry (`backlinks.rs`, `editor/render.rs`, `DESIGN.md` §5 & §7).
     /// When the editor's right margin holds `BACKLINK_BADGE_MARGIN_MIN` (8 px gap
     /// + badge + 12 px scrollbar lane), badges hang in the right margin outside
     /// the text column. Narrower viewports pre-reserve `BACKLINK_BADGE_SLOT_W` on
@@ -333,9 +333,6 @@ pub(crate) mod focus {
         /// Buttons, icon buttons, chips, swatches, switches: a `1 px` ring
         /// `2 px` outside the control.
         Button,
-        /// Text inputs and selects: a `1 px` accent edge over the control's
-        /// own `1 px` border, no glow.
-        Input,
         /// Menu and list rows: a `2 px` inset box on the hover fill.
         Row,
         /// Tabs, and the title bar of a large surface (a preview card): a
@@ -357,7 +354,6 @@ pub(crate) mod focus {
     pub const fn geometry(radius: f32, kind: Kind) -> (f32, f32, f32) {
         match kind {
             Kind::Button => (OUTSET, radius + OUTSET, RING_W),
-            Kind::Input => (0.0, radius, RING_W),
             Kind::Row => (0.0, radius, LINE_W),
             Kind::Line => (0.0, 0.0, LINE_W),
         }
@@ -371,7 +367,7 @@ pub(crate) mod focus {
         match kind {
             Kind::Line => div().absolute().left_0().right_0().bottom_0().h(px(stroke)).bg(accent),
             Kind::Row => div().absolute().inset_0().rounded(px(r)).border_2().border_color(accent),
-            Kind::Button | Kind::Input => div()
+            Kind::Button => div()
                 .absolute()
                 .inset(px(-out))
                 .rounded(px(r))
@@ -785,7 +781,6 @@ pub(super) mod breadcrumb {
     pub const SEP_BTN_W: f32 = 20.;
     pub const MENU_MAX_W: f32 = 300.;
     pub const MENU_MAX_H: f32 = 360.;
-    pub const RING: f32 = super::space::INSET_HAIR;
     pub const CLOSE_GRACE_MS: u64 = super::motion::SLOW_MS;
     #[allow(dead_code)]
     pub const MENU_ICON: f32 = 13.;
@@ -905,10 +900,11 @@ pub(crate) mod tab_preview {
 pub(crate) mod index_page {
     use super::{layout, space};
 
-    pub const L1_SIZE: f32 = 15.0;
-    pub const L1_LH: f32 = 22.0;
-    pub const L2_SIZE: f32 = 14.0;
-    pub const L2_LH: f32 = 20.0;
+    // Sizes at a body of 18 px; `indexrow::reading_scale` makes them follow the reading size.
+    pub const FOLDER_SIZE: f32 = 16.0;
+    pub const FOLDER_LH: f32 = 24.0;
+    pub const NOTE_SIZE: f32 = 16.0;
+    pub const NOTE_LH: f32 = 24.0;
     pub const ROW_MIN_H: f32 = layout::CONTROL_H;
     pub const TWISTY_W: f32 = 22.0;
     pub const TWISTY_H: f32 = 22.0;
@@ -920,17 +916,16 @@ pub(crate) mod index_page {
     pub const ROW_PAD_R: f32 = space::S1;
     pub const ROW_PAD_Y: f32 = space::INSET_HAIR;
     pub const ROW_PAD_Y_BELOW: f32 = 5.0;
-    pub const FOLDER_ICON: f32 = 14.0;
+    pub const ROW_BORDER: f32 = 1.0;
+    pub const FOLDER_ICON: f32 = 16.0;
     pub const TAG_PAD_X: f32 = 6.0;
     pub const COUNT_PAD_R: f32 = 6.0;
-    pub const EXCERPT_HOVER_SIZE: f32 = 13.0;
+    pub const EXCERPT_HOVER_SIZE: f32 = 14.0;
     pub const EXCERPT_HOVER_LH: f32 = 20.0;
     pub const EXCERPT_HOVER_GAP: f32 = space::S3;
-    pub const EXCERPT_BELOW_SIZE: f32 = 12.5;
-    pub const EXCERPT_BELOW_LH: f32 = 19.0;
+    pub const EXCERPT_BELOW_SIZE: f32 = 14.0;
+    pub const EXCERPT_BELOW_LH: f32 = 21.0;
     pub const EXCERPT_BELOW_MT: f32 = 1.0;
-    pub const UNLISTED_TOGGLE_H: f32 = layout::ROW_H;
-    pub const UNLISTED_ROW_H: f32 = layout::ROW_H;
     pub const UNLISTED_LABEL_TRACKING_EM: f32 = 0.04;
     pub const POPOVER_W: f32 = 320.0;
     pub const POPOVER_MAX_H: f32 = 240.0;
@@ -1013,8 +1008,6 @@ mod tests {
         use focus::{Kind, geometry};
         // Buttons: 1 px, 2 px out, the radius grows by the outset.
         assert_eq!(geometry(radius::SM, Kind::Button), (2.0, 6.0, 1.0));
-        // Inputs: 1 px on the control's own edge.
-        assert_eq!(geometry(radius::SM, Kind::Input), (0.0, 4.0, 1.0));
         // Rows keep their inset 2 px box; tabs and title bars a 2 px line.
         assert_eq!(geometry(radius::SM, Kind::Row), (0.0, 4.0, 2.0));
         assert_eq!(geometry(radius::SM, Kind::Line).2, 2.0);

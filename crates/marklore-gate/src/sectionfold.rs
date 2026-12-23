@@ -519,19 +519,19 @@ impl Editor {
     /// The note's sections, built again when the note changed.
     pub(crate) fn sections(&mut self) -> Rc<Sections> {
         if let Some((rev, map)) = &self.modes.folds.map {
-            if *rev == self.doc_rev {
+            if *rev == self.doc_rev() {
                 return map.clone();
             }
         }
         let mut map = build_sections(&self.doc);
-        if self.footnotes_rev != self.doc_rev {
+        if self.footnotes_rev != self.doc_rev() {
             // Asked for between an edit and the next frame, which then has no index to build.
             self.footnotes = Arc::new(FootnoteIndex::build(&self.doc));
-            self.footnotes_rev = self.doc_rev;
+            self.footnotes_rev = self.doc_rev();
         }
         map.join_breaks(&self.doc, &self.footnotes, false);
         let map = Rc::new(map);
-        self.modes.folds.map = Some((self.doc_rev, map.clone()));
+        self.modes.folds.map = Some((self.doc_rev(), map.clone()));
         map
     }
 
@@ -540,7 +540,7 @@ impl Editor {
         let map = self.sections();
         let rev = self.modes.folds.rev;
         if let Some((d, f, v)) = &self.modes.folds.hidden {
-            if *d == self.doc_rev && *f == rev {
+            if *d == self.doc_rev() && *f == rev {
                 return v.clone();
             }
         }
@@ -558,7 +558,7 @@ impl Editor {
             effective.extend(animating);
             Rc::new((0..self.doc.blocks.len()).map(|b| map.hidden(b, &effective)).collect::<Vec<_>>())
         };
-        self.modes.folds.hidden = Some((self.doc_rev, rev, v.clone()));
+        self.modes.folds.hidden = Some((self.doc_rev(), rev, v.clone()));
         v
     }
 
@@ -598,7 +598,7 @@ impl Editor {
         };
         let step = motion::fold_step(
             owner,
-            self.doc_rev,
+            self.doc_rev(),
             self.modes.mode as u8,
             scroll_top_ix,
             window,
@@ -659,12 +659,13 @@ impl Editor {
         }
         let map = self.sections();
         self.hidden_blocks();
+        let rev = self.doc_rev();
         let folds = &mut self.modes.folds;
         let outline = match folds.outline {
-            Some((doc_rev, outline)) if doc_rev == self.doc_rev => outline,
+            Some((doc_rev, outline)) if doc_rev == rev => outline,
             _ => {
                 let outline = map.outline_fold_state(&folds.folded);
-                folds.outline = Some((self.doc_rev, outline));
+                folds.outline = Some((rev, outline));
                 outline
             }
         };
@@ -892,7 +893,7 @@ impl Editor {
         };
         let animating = motion::fold_start(
             owner,
-            self.doc_rev,
+            self.doc_rev(),
             self.modes.mode as u8,
             motion::FoldKey::Section(key.clone()),
             target_expanded,
@@ -1003,7 +1004,7 @@ impl Editor {
                 max_end = max_end.max(end_for_remeasure);
                 let animating = motion::fold_start(
                     owner,
-                    self.doc_rev,
+                    self.doc_rev(),
                     mode_tag,
                     motion::FoldKey::Section(sec.key.clone()),
                     target_expanded,
@@ -1041,13 +1042,13 @@ impl Editor {
         true
     }
 
-    /// Returns the cached `Sections` map when it matches `self.doc_rev`.
+    /// Returns the cached `Sections` map when it matches `self.doc_rev()`.
     pub(crate) fn cached_sections(&self) -> Option<Rc<Sections>> {
         self.modes
             .folds
             .map
             .as_ref()
-            .filter(|(rev, _)| *rev == self.doc_rev)
+            .filter(|(rev, _)| *rev == self.doc_rev())
             .map(|(_, m)| m.clone())
     }
 
@@ -1058,7 +1059,7 @@ impl Editor {
             return false;
         }
         match &self.modes.folds.hidden {
-            Some((d, f, v)) if *d == self.doc_rev && *f == self.modes.folds.rev => v.get(ix).copied().unwrap_or(false),
+            Some((d, f, v)) if *d == self.doc_rev() && *f == self.modes.folds.rev => v.get(ix).copied().unwrap_or(false),
             _ => false,
         }
     }
@@ -1128,7 +1129,7 @@ impl Editor {
         let folded = &self.modes.folds.folded;
         let overlay = motion::current_hover_overlay(window);
         let mut out = Vec::new();
-        let paint_rev = self.doc_rev;
+        let paint_rev = self.doc_rev();
         let fold_rev = self.modes.folds.rev;
         let is_first_item = if self.is_index_view() {
             self.index_view
@@ -1265,11 +1266,11 @@ impl Editor {
             return guard_only();
         }
         let Some((map_rev, map)) = self.modes.folds.map.as_ref() else { return guard_only() };
-        if *map_rev != self.doc_rev || map.list.is_empty() {
+        if *map_rev != self.doc_rev() || map.list.is_empty() {
             return guard_only();
         }
         let Some((hd, hf, hidden)) = self.modes.folds.hidden.as_ref() else { return guard_only() };
-        if *hd != self.doc_rev || *hf != self.modes.folds.rev {
+        if *hd != self.doc_rev() || *hf != self.modes.folds.rev {
             return guard_only();
         }
         let body_px = f32::from(self.style.size);
@@ -1277,7 +1278,7 @@ impl Editor {
         let settings_rev = crate::settings::revision();
         let places = {
             let mut slot = self.modes.folds.rails.places_rc.borrow_mut();
-            let key = (self.doc_rev, self.places.len(), size_bits, settings_rev);
+            let key = (self.doc_rev(), self.places.len(), size_bits, settings_rev);
             if let Some((r, l, sb, sr, rc)) = slot.as_ref()
                 && (*r, *l, *sb, *sr) == key
             {
@@ -1323,7 +1324,7 @@ impl Editor {
             block_slots,
             footnotes: Arc::clone(&self.footnotes),
             rails: self.modes.folds.rails.clone(),
-            doc_rev: self.doc_rev,
+            doc_rev: self.doc_rev(),
             fold_rev: self.modes.folds.rev,
             settings_rev,
             col_w,
@@ -2301,7 +2302,8 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
             };
             let head_place = ed.places.get(self.head).copied().unwrap_or_default();
             let size = f32::from(ed.style.size);
-            let col_w = px(crate::settings::current().column_width_px(size));
+            let layout = ed.index_layout();
+            let col_w = px(layout.col_w);
             let win_w = px(f32::from(window.viewport_size().width) - crate::shell_style::space::S6 * 2.0);
             let eff_col_w = if win_w > px(120.0) { col_w.min(win_w) } else { col_w };
             let vp_h = ed.viewport_h.max(motion::FOLD_SHORT_PX);
@@ -2392,7 +2394,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                         }
                         other => {
                             col = col.child(ed.render_section_clip_slot(&self.ed, other, eff_col_w, window, cx));
-                            est_h += crate::shell_style::index_page::ROW_MIN_H;
+                            est_h += layout.row_height();
                             built += 1;
                         }
                     }
@@ -2464,7 +2466,7 @@ fn summary_canvas(ed: Entity<Editor>, s: usize, head: usize, count: usize, lit: 
             let (bounds, lay, paint_rev) = {
                 let e = ed.read(cx);
                 let Some((bounds, lay)) = e.painted.get(&TextPath::top(head)).cloned() else { return };
-                (bounds, lay, e.doc_rev)
+                (bounds, lay, e.doc_rev())
             };
             let p = crate::theme::palette();
             let font = crate::shell_style::ui_font(cx);
@@ -2628,7 +2630,7 @@ pub(crate) fn script_fold(ed: &mut Editor, fold: bool, arg: &str, cx: &mut Conte
                 max_end = max_end.max(end_for_remeasure);
                 motion::fold_start(
                     owner,
-                    ed.doc_rev,
+                    ed.doc_rev(),
                     mode_tag,
                     motion::FoldKey::Section(sec.key.clone()),
                     target_expanded,
@@ -2701,7 +2703,7 @@ fn electron_visible_geoms(ed: &mut Editor) -> (Bounds<Pixels>, Pixels, Pixels, s
         .head0_offset
         .get()
         .filter(|&(r, sr, ib, bc, _)| {
-            r == ed.doc_rev && sr == settings_rev && ib == inset_bits && bc == has_bc_bar
+            r == ed.doc_rev() && sr == settings_rev && ib == inset_bits && bc == has_bc_bar
         })
         .map_or(fallback_head0, |(_, _, _, _, off)| off);
     let show_footnotes = !ed.footnotes.is_empty() && last_visible.is_some();
@@ -2714,7 +2716,7 @@ fn electron_visible_geoms(ed: &mut Editor) -> (Bounds<Pixels>, Pixels, Pixels, s
                     .last_block_h
                     .get()
                     .filter(|&(r, f, i, b, _)| {
-                        r == ed.doc_rev && f == ed.modes.folds.rev && i == lv && b == body_bits
+                        r == ed.doc_rev() && f == ed.modes.folds.rev && i == lv && b == body_bits
                     })
                     .map(|(_, _, _, _, h)| h)
             })
@@ -3238,7 +3240,7 @@ mod tests {
                 ed.apply_document_text(NESTED_BREAK.replace("## Next", "[^a]: note\n\n## Next"), true, cx);
                 assert_eq!(joined(ed).as_deref(), Some("top"));
                 // The index it was found with is the one the next frame uses.
-                assert_eq!(ed.footnotes_rev, ed.doc_rev);
+                assert_eq!(ed.footnotes_rev, ed.doc_rev());
                 assert!(ed.footnotes.is_def_block(7));
             });
         });

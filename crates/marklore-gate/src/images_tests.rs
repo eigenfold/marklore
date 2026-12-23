@@ -704,13 +704,13 @@ mod suite {
     #[test]
     fn parse_gif_repeat_handles_infinite_finite_and_absent() {
         let inf = make_test_gif(2, 2, &[(10, 0)], Some(0));
-        assert_eq!(crate::images::imgdecode::parse_gif_repeat(&inf), gpui::ImageRepeat::Infinite);
+        assert_eq!(crate::imgdecode::parse_gif_repeat(&inf), gpui::ImageRepeat::Infinite);
 
         let finite = make_test_gif(2, 2, &[(10, 0)], Some(3));
-        assert_eq!(crate::images::imgdecode::parse_gif_repeat(&finite), gpui::ImageRepeat::Finite(4));
+        assert_eq!(crate::imgdecode::parse_gif_repeat(&finite), gpui::ImageRepeat::Finite(4));
 
         let once = make_test_gif(2, 2, &[(10, 0)], None);
-        assert_eq!(crate::images::imgdecode::parse_gif_repeat(&once), gpui::ImageRepeat::Finite(1));
+        assert_eq!(crate::imgdecode::parse_gif_repeat(&once), gpui::ImageRepeat::Finite(1));
     }
 
     #[test]

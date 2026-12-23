@@ -959,7 +959,7 @@ impl Editor {
         let click_path = path.clone();
         let ed_done = this.clone();
         let hits = self.prop_card.hits.clone();
-        let paint_rev = self.doc_rev;
+        let paint_rev = self.doc_rev();
 
         let done_btn = div()
             .id("fm-source-done")
@@ -1684,7 +1684,7 @@ fn render_prop_card(
             }
         } else if let PropCardMode::Editor { ed, this, block_ix, focused } = &mode {
             let block_ix = *block_ix;
-            let paint_rev = ed.doc_rev;
+            let paint_rev = ed.doc_rev();
             let hits_t = ed.prop_card.hits.clone();
             if ed.editable {
                 let ed_c = (*this).clone();
@@ -1816,7 +1816,7 @@ fn render_prop_card(
     let summary_el = match &mode {
         PropCardMode::Editor { ed, this, block_ix, focused } => {
             let block_ix = *block_ix;
-            let paint_rev = ed.doc_rev;
+            let paint_rev = ed.doc_rev();
             let ed_toggle = (*this).clone();
             let hits_sum = ed.prop_card.hits.clone();
             let is_focused = *focused == Some(&PropFocusTarget::Summary);
@@ -1936,7 +1936,7 @@ fn render_prop_card(
                 }));
 
             let block_ix = *block_ix;
-            let paint_rev = ed.doc_rev;
+            let paint_rev = ed.doc_rev();
             let hits = ed.prop_card.hits.clone();
             let is_editing_val = matches!(
                 &ed.prop_card.editing,
@@ -2092,7 +2092,7 @@ fn render_prop_card(
                 let more_el = match &mode {
                     PropCardMode::Editor { ed, this, block_ix, focused } => {
                         let block_ix = *block_ix;
-                        let paint_rev = ed.doc_rev;
+                        let paint_rev = ed.doc_rev();
                         let ed_more = (*this).clone();
                         let hits_more = ed.prop_card.hits.clone();
                         let is_focused = *focused == Some(&PropFocusTarget::More);
@@ -2150,7 +2150,7 @@ fn render_prop_card(
         if let PropCardMode::Editor { ed, this, block_ix, focused } = &mode {
             if ed.editable {
                 let block_ix = *block_ix;
-                let paint_rev = ed.doc_rev;
+                let paint_rev = ed.doc_rev();
                 let hits = &ed.prop_card.hits;
                 let add_focused = *focused == Some(&PropFocusTarget::Add);
                 let src_focused = *focused == Some(&PropFocusTarget::Source);

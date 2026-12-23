@@ -1217,7 +1217,6 @@ mod tests {
         let target = dir.join("SUMMARY.md");
         std::fs::write(&target, "# Index\n").unwrap();
         let file_rule = TargetRule::IndexLink { library_root: None, file_only: true };
-        let any_rule = TargetRule::IndexLink { library_root: None, file_only: false };
         let mut known = HashMap::new();
         let wanted_file = BTreeMap::from([((target.clone(), file_rule.clone()), TargetExpect::from_obs(true, 1))]);
         assert!(target_changes(&mut known, &wanted_file, sample_target).is_empty());
@@ -1236,6 +1235,7 @@ mod tests {
         // Non-file-only link replaced from dir -> symlink also triggers.
         #[cfg(unix)]
         {
+            let any_rule = TargetRule::IndexLink { library_root: None, file_only: false };
             let mut any_known = HashMap::new();
             let wanted_any = BTreeMap::from([((target.clone(), any_rule), TargetExpect::from_obs(true, 1))]);
             assert!(target_changes(&mut any_known, &wanted_any, sample_target).is_empty());

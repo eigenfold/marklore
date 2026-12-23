@@ -842,6 +842,28 @@ pub fn folder_page_count(folder: &Path) -> Option<usize> {
     folder_meta(folder, true).0
 }
 
+/// Leading `#` heading of a file, reading only the start (`META_READ_BYTES`).
+/// Returns `None` for non-files, links, unreadable files, or files without a leading heading.
+pub fn file_leading_heading(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if link(&meta) || !meta.is_file() {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(META_READ_BYTES).read_to_end(&mut buf).ok()?;
+    heading(&String::from_utf8_lossy(&buf))
+}
+
+/// [`file_leading_heading`] of a file in the library `root` (`None`: of no
+/// library), found as opening it would: a folder above it that has become a
+/// link is not followed.
+pub fn leading_heading_in(root: Option<&Path>, path: &Path) -> Option<String> {
+    let Some(root) = root else { return file_leading_heading(path) };
+    let relative = relative_to_root(root, path).ok()?;
+    file_leading_heading(&resolve(root, &relative).ok()?)
+}
+
 /// A folder's display name: the leading `#` heading of its own index file,
 /// if it has one (else it shows its name on disk). Reads only the start of
 /// the index file.
@@ -990,20 +1012,17 @@ pub fn folder_meta(folder: &Path, count: bool) -> (Option<usize>, Option<String>
         return (None, None);
     }
     // `find_index_file` gives only a real file, never a link.
-    if let Some(index_path) = crate::treeops::find_index_file(folder)
-        && let Ok(mut file) = File::open(&index_path)
-    {
+    if let Some(index_path) = crate::treeops::find_index_file(folder) {
         if count {
-            let mut text = String::new();
-            if file.read_to_string(&mut text).is_ok() {
-                let pages = crate::index_list::scan_index(&text).entries.len();
-                return (Some(pages), heading(&text));
+            if let Ok(mut file) = File::open(&index_path) {
+                let mut text = String::new();
+                if file.read_to_string(&mut text).is_ok() {
+                    let pages = crate::index_list::scan_index(&text).entries.len();
+                    return (Some(pages), heading(&text));
+                }
             }
         } else {
-            let mut buf = Vec::new();
-            if file.take(META_READ_BYTES).read_to_end(&mut buf).is_ok() {
-                return (None, heading(&String::from_utf8_lossy(&buf)));
-            }
+            return (None, file_leading_heading(&index_path));
         }
     }
     if !count {
@@ -2467,6 +2486,44 @@ mod tests {
         list_ms.sort_by(|a, b| a.total_cmp(b));
         let l = list_ms[list_ms.len() / 2];
         println!("listing_cost: {FOLDERS} folders ({large} with 3000-entry indexes): list with badges {l:.1} ms");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_leading_heading_reads_the_requested_index_directly() {
+        let dir = std::env::temp_dir().join(format!("marklore-file-heading-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dir_idx = dir.join("_目录.md");
+        let summary = dir.join("SUMMARY.md");
+        let empty = dir.join("empty.md");
+        fs::write(&dir_idx, "# Dir Heading\n\n- [A](a.md)\n").unwrap();
+        fs::write(&summary, "---\ntitle: Meta\n---\n\n# Summary Heading\n\n- [A](a.md)\n").unwrap();
+        fs::write(&empty, "- [A](a.md)\n").unwrap();
+
+        assert_eq!(file_leading_heading(&summary).as_deref(), Some("Summary Heading"));
+        assert_eq!(file_leading_heading(&dir_idx).as_deref(), Some("Dir Heading"));
+        assert_eq!(file_leading_heading(&empty), None);
+        assert_eq!(file_leading_heading(&dir.join("missing.md")), None);
+        assert_eq!(file_leading_heading(&dir), None);
+        assert_eq!(leading_heading_in(Some(&dir), &summary).as_deref(), Some("Summary Heading"));
+        assert_eq!(leading_heading_in(None, &summary).as_deref(), Some("Summary Heading"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leading_heading_in_does_not_follow_a_folder_replaced_by_a_link() {
+        let dir = std::env::temp_dir().join(format!("marklore-linked-heading-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (lib, outside) = (dir.join("lib"), dir.join("outside"));
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("SUMMARY.md"), "# Outside\n").unwrap();
+        std::os::unix::fs::symlink(&outside, lib.join("folder")).unwrap();
+        let note = lib.join("folder").join("SUMMARY.md");
+        assert_eq!(file_leading_heading(&note).as_deref(), Some("Outside"));
+        assert_eq!(leading_heading_in(Some(&lib), &note), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

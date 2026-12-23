@@ -446,7 +446,8 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     let is_edit = (this_ed.modes.mode == crate::modes::Mode::Edit || this_ed.modes.banner_suppressed)
         && !this_ed.is_diff()
         && !is_generated;
-    let doc_rev = this_ed.doc_rev;
+    let layout = IndexLayout::read(f32::from(this_ed.style.size));
+    let doc_rev = this_ed.doc_rev();
     let cur_blocks = this_ed.doc.blocks.len();
     let cur_runs_sig = index_runs_sig(&this_ed.doc);
     let fold_rev = load::modes_fold_rev(this_ed);
@@ -468,16 +469,18 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
             ix.title_edit = None;
             ix.new_page = None;
             ix.drag = None;
-            ix.suppress_next_click = false;
         }
         if scan_changed {
             ix.title_edit = None;
             ix.new_page = None;
             ix.close_relocate();
-            ix.row_bounds.borrow_mut().clear();
-            *ix.focused_row_bounds.borrow_mut() = None;
+            ix.row_bounds.invalidate();
+            ix.focused_row_bounds.invalidate();
         } else if rev_changed {
             ix.doc_rev = doc_rev;
+        }
+        if ix.layout.replace(layout).is_some_and(|before| before.zoom != layout.zoom) {
+            actions::size_name_inputs(ix, layout.zoom, cx);
         }
         let fold_changed = ix.last_fold_rev != fold_rev;
         (scan_changed, scan_changed, mode_changed, fold_changed)
@@ -689,7 +692,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
                     .await;
                 let _ = this.update(cx, |ed, cx| {
                     let cur_fold_rev = load::modes_fold_rev(ed);
-                    let cur_doc_rev = ed.doc_rev;
+                    let cur_doc_rev = ed.doc_rev();
                     let matches_req = ed.index_view.as_ref().is_some_and(|ix| {
                         let cur_folder = ix
                             .folder
@@ -890,14 +893,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
             (f.status == LoadStatus::Idle || (f.stale && f.status != LoadStatus::Loading))
                 && ix.folder_task.is_none()
         });
-        let layout_changed = {
-            let excerpt_mode = crate::settings::current().index_excerpt as u8;
-            let font_bits = f32::from(this_ed.style.size).to_bits();
-            let col_w = crate::settings::current()
-                .column_width_px(f32::from(this_ed.style.size))
-                .to_bits();
-            ix.last_list_layout_sig != (excerpt_mode, font_bits, col_w)
-        };
+        let layout_changed = ix.list_layout != Some(layout);
         let need_rebuild = scan_changed
             || mode_changed
             || fold_changed
@@ -2137,7 +2133,7 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
 
 pub(super) fn read_open_note_full(this_ed: &Editor, path: &Path, cx: &App) -> Option<(String, bool)> {
     if marklore_core::backlinks::same_path(path, &this_ed.file) {
-        return (!this_ed.is_diff()).then(|| (this_ed.note_text(), this_ed.dirty));
+        return (!this_ed.is_diff()).then(|| (this_ed.note_text(), this_ed.is_dirty()));
     }
     this_ed.on_read_open_note.as_ref().and_then(|cb| cb(path, cx))
 }

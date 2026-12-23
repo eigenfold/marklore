@@ -1603,17 +1603,17 @@ impl Editor {
             Lookup::Ready(Outcome::Failed(message)) => Err(Some(message)),
             Lookup::Ready(Outcome::Drawn(compiled)) => {
                 let fit = fit_inputs.fit(compiled.width, compiled.height);
-                Ok(diagram_card(this, self.doc_rev, path.clone(), compiled, fit, inner_w, &self.style, self.editable))
+                Ok(diagram_card(this, self.doc_rev(), path.clone(), compiled, fit, inner_w, &self.style, self.editable))
             }
             Lookup::Pending { key, text, known_size } => {
                 let (editor, block) = (this.downgrade(), path.block);
-                let target = Some((this.entity_id(), self.doc_rev, path.clone()));
+                let target = Some((this.entity_id(), self.doc_rev(), path.clone()));
                 let copy_source = Some(text.clone());
                 let waiter = move |_: &Window| Waiter::row(&editor, block);
                 let frame = pending_frame(key, source.into(), text, known_size, fit_inputs, waiter, target);
                 let id = SharedString::from(format!("diagram-{}", zoom::path_key(path)));
                 let card_id: gpui::ElementId = SharedString::from(format!("diagram-host-pending-{}", zoom::path_key(path))).into();
-                Ok(host_card(card_id, Some(this.clone()), Some(path.clone()), Some(self.doc_rev), copy_source, None, None, frame.id(id), None, &self.style))
+                Ok(host_card(card_id, Some(this.clone()), Some(path.clone()), Some(self.doc_rev()), copy_source, None, None, frame.id(id), None, &self.style))
             }
         }
     }
@@ -1641,7 +1641,7 @@ impl Editor {
             return;
         }
         #[cfg(any(feature = "shot", test))]
-        invalidate_paint_path(cx.entity_id(), self.doc_rev, path);
+        invalidate_paint_path(cx.entity_id(), self.doc_rev(), path);
         let at = self.doc.flat(path).map_or(0, |f| f.text.len());
         window.focus(&self.focus, cx);
         self.set_diagram_open(Some(path.clone()));
@@ -2378,7 +2378,7 @@ mod tests {
         let mid_z = zoom.unwrap();
         assert!(mid_z > 1.0 && mid_z < 1.5);
         // Drag interruption drops animation while keeping mid-flight zoom & pan.
-        anim = None;
+        drop(anim.take());
         assert_eq!(zoom, Some(mid_z));
         // Reset completion clears zoom back to None (fit) and pan to (0, 0).
         anim = Some(ZoomAnim {

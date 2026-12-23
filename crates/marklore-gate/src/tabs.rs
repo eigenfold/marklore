@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Ely GPUI Component contributors. MIT, see THIRD_PARTY.md.
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use gpui::prelude::*;
@@ -120,6 +120,11 @@ pub(super) struct Tab {
     pub body: TabBody,
     pub dirty: bool,
     pub untitled: bool,
+    /// The heading of an index page, which names the tab instead of the file
+    /// (`tab_display_name`); none for any other tab.
+    pub index_heading: Option<String>,
+    /// The `doc_rev` of the open editor from which `index_heading` was last read.
+    pub(crate) index_heading_rev: Option<u64>,
     pub group_id: Option<String>,
     pub focus: FocusHandle,
     pub _observer: Option<Subscription>,
@@ -162,6 +167,51 @@ impl Tab {
             TabBody::Lazy(st) => st.generated,
             TabBody::Start => false,
         }
+    }
+
+    /// Whether the tab shows the index page a folder has as a file.
+    pub(crate) fn is_index_page(&self) -> bool {
+        self.is_note_tab() && !self.untitled && crate::indexview::is_index_file(&self.path)
+    }
+
+    pub(crate) fn invalidate_index_heading(&mut self) {
+        self.index_heading_rev = None;
+    }
+
+    /// Keeps `index_heading` as the page now has it, skipping re-extraction
+    /// when `doc_rev` has not changed; returns whether the heading changed.
+    pub(crate) fn sync_index_heading(&mut self, cx: &App) -> bool {
+        let (heading, rev) = match self.editor() {
+            Some(ed) if self.is_index_page() => {
+                let e = ed.read(cx);
+                let rev = e.doc_rev();
+                if self.index_heading_rev == Some(rev) {
+                    return false;
+                }
+                (marklore_core::breadcrumb::leading_h1_title(&e.doc), Some(rev))
+            }
+            _ => (None, None),
+        };
+        self.index_heading_rev = rev;
+        let changed = self.index_heading != heading;
+        self.index_heading = heading;
+        changed
+    }
+
+    /// Keeps `index_heading` for a lazy tab directly from its own draft or
+    /// file, a file in the library `root` if it is in one.
+    pub(crate) fn sync_lazy_index_heading(&mut self, root: Option<&Path>) -> bool {
+        self.index_heading_rev = None;
+        let heading = match self.lazy_state() {
+            Some(st) if self.is_index_page() => match &st.file_draft {
+                Some(draft) => marklore_core::treeops::leading_heading(&draft.text).map(|h| h.title),
+                None => marklore_core::library::leading_heading_in(root, &self.path),
+            },
+            _ => None,
+        };
+        let changed = self.index_heading != heading;
+        self.index_heading = heading;
+        changed
     }
 
     pub(crate) fn has_changes(&self, cx: &App) -> bool {
@@ -237,6 +287,56 @@ impl Shell {
         entries
             .iter()
             .position(|e| matches!(e, StripEntry::GroupHeader(ix) if *ix == g_ix))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TabIndicator {
+    None,
+    Dirty,
+    DraftOverCap,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TabFaceSpec {
+    pub(super) icon: Option<Icon>,
+    pub(super) indicator: TabIndicator,
+    pub(super) text: Option<String>,
+}
+
+pub(super) fn tab_face_spec(
+    tab_icon: Option<Icon>,
+    name: &str,
+    dirty: bool,
+    draft_over_cap: bool,
+    width: f32,
+) -> TabFaceSpec {
+    let initial = width <= css::INITIAL_ONLY;
+    if let Some(ic) = tab_icon
+        && initial
+    {
+        let indicator = if draft_over_cap {
+            TabIndicator::DraftOverCap
+        } else if dirty {
+            TabIndicator::Dirty
+        } else {
+            TabIndicator::None
+        };
+        return TabFaceSpec {
+            icon: Some(ic),
+            indicator,
+            text: None,
+        };
+    }
+    let indicator = if draft_over_cap {
+        TabIndicator::DraftOverCap
+    } else {
+        TabIndicator::None
+    };
+    TabFaceSpec {
+        icon: tab_icon,
+        indicator,
+        text: Some(title(name, dirty && !draft_over_cap, width)),
     }
 }
 
@@ -682,7 +782,7 @@ fn tab_element(
         let is_folder = tab.is_generated_folder(cx);
         let tab_icon = if is_start {
             Some(Icon::Home)
-        } else if is_folder {
+        } else if is_folder || tab.is_index_page() {
             Some(Icon::Folder)
         } else {
             None
@@ -747,21 +847,35 @@ fn tab_element(
                 .pl(px(if narrow { css::NARROW_LEFT } else { css::LABEL_LEFT }))
                 .pr(px(if narrow { css::NARROW_RIGHT } else { css::LABEL_RIGHT }));
         }
-        if let Some(ic) = tab_icon && initial {
-            label = label.child(icons::icon(ic, icons::COMPACT_GLYPH, icon_color).flex_none());
+        let face = tab_face_spec(tab_icon, &name, dirty, draft_over_cap, width);
+        let indicator_el = match face.indicator {
+            TabIndicator::DraftOverCap => Some(
+                div()
+                    .flex_none()
+                    .text_color(p.danger)
+                    .child(if initial { "⚠" } else { "⚠ " }),
+            ),
+            TabIndicator::Dirty => Some(div().flex_none().child("●")),
+            TabIndicator::None => None,
+        };
+        let icon_el = face.icon.map(|ic| {
+            let el = icons::icon(ic, icons::COMPACT_GLYPH, icon_color).flex_none();
+            if initial { el } else { el.mr(px(space::S1)) }
+        });
+        if initial {
+            label = label.children(indicator_el).children(icon_el);
         } else {
-            if let Some(ic) = tab_icon {
-                label = label.child(
-                    icons::icon(ic, icons::COMPACT_GLYPH, icon_color)
-                        .flex_none()
-                        .mr(px(space::S1)),
-                );
-            }
-            if draft_over_cap {
-                label = label.child(div().flex_none().text_color(p.danger).child(if initial { "⚠" } else { "⚠ " }));
-            }
-            label = label.child(div().min_w_0().whitespace_nowrap().overflow_hidden()
-                .when(!narrow, |d| d.text_ellipsis()).child(title(&name, dirty && !draft_over_cap, width)));
+            label = label.children(icon_el).children(indicator_el);
+        }
+        if let Some(text) = face.text {
+            label = label.child(
+                div()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .when(!narrow, |d| d.text_ellipsis())
+                    .child(text),
+            );
         }
         if narrow && !initial {
             let normal = if bright { p.tab_active } else if focused { p.tab_inactive_hover } else { p.tab_inactive };
@@ -1819,8 +1933,42 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
 
 #[cfg(test)]
 mod tests {
-    use super::{tab_entry_visible, title};
+    use super::{TabFaceSpec, TabIndicator, tab_entry_visible, tab_face_spec, title};
+    use crate::icons::Icon;
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn narrow_icon_tabs_keep_dirty_and_draft_over_cap_indicators() {
+        let folder = Some(Icon::Folder);
+        assert_eq!(
+            tab_face_spec(folder, "Guide", false, false, 32.),
+            TabFaceSpec { icon: folder, indicator: TabIndicator::None, text: None }
+        );
+        assert_eq!(
+            tab_face_spec(folder, "Guide", true, false, 32.),
+            TabFaceSpec { icon: folder, indicator: TabIndicator::Dirty, text: None }
+        );
+        assert_eq!(
+            tab_face_spec(folder, "Guide", true, true, 32.),
+            TabFaceSpec { icon: folder, indicator: TabIndicator::DraftOverCap, text: None }
+        );
+        assert_eq!(
+            tab_face_spec(folder, "Guide", true, false, 120.),
+            TabFaceSpec { icon: folder, indicator: TabIndicator::None, text: Some("● Guide".into()) }
+        );
+        assert_eq!(
+            tab_face_spec(folder, "Guide", true, true, 120.),
+            TabFaceSpec { icon: folder, indicator: TabIndicator::DraftOverCap, text: Some("Guide".into()) }
+        );
+        assert_eq!(
+            tab_face_spec(None, "note.md", true, false, 32.),
+            TabFaceSpec { icon: None, indicator: TabIndicator::None, text: Some("●n".into()) }
+        );
+        assert_eq!(
+            tab_face_spec(None, "note.md", true, true, 32.),
+            TabFaceSpec { icon: None, indicator: TabIndicator::DraftOverCap, text: Some("n".into()) }
+        );
+    }
 
     #[test]
     fn labels_follow_electrons_content_box_thresholds() {

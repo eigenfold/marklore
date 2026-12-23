@@ -1888,28 +1888,10 @@ impl HoverOverlayHandle {
         }
     }
 
-    pub(crate) fn remove(&self, key: &OverlayKey) {
-        self.store.borrow_mut().items.remove(key);
-    }
-
     pub(crate) fn record_hitbox(&self, key: &OverlayKey, hitbox_id: HitboxId) {
         let mut store = self.store.borrow_mut();
         if let Some(entry) = store.items.get_mut(key) {
             entry.bounds_hitbox = Some(hitbox_id);
-            entry.trigger_hitbox = Some(hitbox_id);
-        }
-    }
-
-    pub(crate) fn record_bounds_hitbox(&self, key: &OverlayKey, hitbox_id: HitboxId) {
-        let mut store = self.store.borrow_mut();
-        if let Some(entry) = store.items.get_mut(key) {
-            entry.bounds_hitbox = Some(hitbox_id);
-        }
-    }
-
-    pub(crate) fn record_trigger_hitbox(&self, key: &OverlayKey, hitbox_id: HitboxId) {
-        let mut store = self.store.borrow_mut();
-        if let Some(entry) = store.items.get_mut(key) {
             entry.trigger_hitbox = Some(hitbox_id);
         }
     }

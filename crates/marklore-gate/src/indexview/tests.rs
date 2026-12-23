@@ -221,37 +221,36 @@ mod suite {
     fn hit_test_index_drop_requires_both_axes_in_viewport_and_row() {
         let scan = index_list::scan_index("- [A](A.md)\n  - [A1](A1.md)\n- [B](B.md)\n");
         let viewport = Bounds::new(point(px(240.0), px(100.0)), gpui::size(px(800.0), px(400.0)));
-        let mut row_bounds = HashMap::new();
-        row_bounds.insert(
+        let row_bounds = HitMap::<HashMap<String, PaintedRowBound>>::default();
+        let mut rows = row_bounds.begin(1);
+        rows.insert(
             "own:0".to_string(),
             PaintedRowBound {
                 entry_index: 0,
                 line: 0,
                 href: "A.md".into(),
-                doc_rev: 1,
                 bounds: Bounds::new(point(px(260.0), px(120.0)), gpui::size(px(760.0), px(28.0))),
             },
         );
-        row_bounds.insert(
+        rows.insert(
             "own:1".to_string(),
             PaintedRowBound {
                 entry_index: 1,
                 line: 1,
                 href: "A1.md".into(),
-                doc_rev: 1,
                 bounds: Bounds::new(point(px(260.0), px(148.0)), gpui::size(px(760.0), px(28.0))),
             },
         );
-        row_bounds.insert(
+        rows.insert(
             "own:2".to_string(),
             PaintedRowBound {
                 entry_index: 2,
                 line: 2,
                 href: "B.md".into(),
-                doc_rev: 1,
                 bounds: Bounds::new(point(px(260.0), px(176.0)), gpui::size(px(760.0), px(28.0))),
             },
         );
+        drop(rows);
         let src = IxDragSource::Entry {
             ix_id: "own:0".into(),
             entry_index: 0,
@@ -350,6 +349,26 @@ mod suite {
         assert!(should_show_row_excerpt(IndexExcerptMode::Below, true, true));
         assert!(!should_show_row_excerpt(IndexExcerptMode::Hover, true, true));
         assert!(should_show_row_excerpt(IndexExcerptMode::Hover, true, false));
+    }
+
+    #[test]
+    fn painted_row_takes_the_focused_row_first_and_only_at_the_painted_revision() {
+        let at = |y: f32| Bounds::new(point(px(0.0), px(y)), gpui::size(px(100.0), px(20.0)));
+        let ix = IndexViewState::new();
+        assert_eq!(ix.painted_row("own:0", 0), None, "nothing before the first paint");
+        let row = PaintedRowBound { entry_index: 0, line: 1, href: "A.md".into(), bounds: at(10.0) };
+        ix.row_bounds.begin(3).insert("own:0".into(), row);
+        ix.focused_row_bounds.begin(3);
+        assert_eq!(ix.painted_row("own:0", 3), Some(at(10.0)));
+        ix.focused_row_bounds.record(3, |row| *row = Some(("unlisted:header".into(), at(50.0))));
+        assert_eq!(ix.painted_row("own:0", 3), Some(at(10.0)), "another row has the focus");
+        assert_eq!(ix.painted_row("unlisted:header", 3), Some(at(50.0)));
+        for id in ["own:0", "unlisted:header"] {
+            assert_eq!(ix.painted_row(id, 4), None, "{id}: changed since the paint");
+        }
+        ix.row_bounds.invalidate();
+        ix.focused_row_bounds.invalidate();
+        assert_eq!(ix.painted_row("own:0", 3), None);
     }
 
     #[test]
@@ -969,20 +988,16 @@ mod suite {
             excerpt: None,
             page_count: Some(3),
         };
-        assert_eq!(subfolder_count_and_empty(None, false, Some(&dir_with_pages)), (3, false));
+        let none = HashSet::new();
+        assert_eq!(subfolder_count_and_empty(0, None, false, Some(&dir_with_pages), &none), (3, false));
 
         let empty_dir = FolderChild {
             page_count: Some(0),
             ..dir_with_pages
         };
-        assert_eq!(subfolder_count_and_empty(None, false, Some(&empty_dir)), (0, false));
-        let empty_res = ResolvedSub {
-            items: Some(Vec::new()),
-            scan: None,
-            roots: Vec::new(),
-        };
-        assert_eq!(subfolder_count_and_empty(Some(&empty_res), false, Some(&empty_dir)), (0, true));
-        assert_eq!(subfolder_count_and_empty(Some(&empty_res), true, Some(&empty_dir)), (0, false));
+        assert_eq!(subfolder_count_and_empty(0, None, false, Some(&empty_dir), &none), (0, false));
+        assert_eq!(subfolder_count_and_empty(0, Some(0), false, Some(&empty_dir), &none), (0, true));
+        assert_eq!(subfolder_count_and_empty(0, Some(0), true, Some(&empty_dir), &none), (0, false));
 
         assert_eq!(row_modality_flags(true, false, false), (true, false));
         assert_eq!(row_modality_flags(false, false, false), (false, true));
@@ -1519,20 +1534,20 @@ mod suite {
     #[test]
     fn index_zoom_scales_row_look_and_slot_heights() {
         let p = crate::theme::palette();
-        let l1_base = row_look(1, false, 1.0, p);
-        assert_eq!(l1_base.size, crate::shell_style::index_page::L1_SIZE);
-        assert_eq!(l1_base.line_height, crate::shell_style::index_page::L1_LH);
-        let l2_base = row_look(2, false, 1.0, p);
-        assert_eq!(l2_base.size, crate::shell_style::index_page::L2_SIZE);
-        assert_eq!(l2_base.line_height, crate::shell_style::index_page::L2_LH);
+        let folder_base = crate::indexrow::row_look(crate::indexrow::RowKind::Folder, false, 1.0, p);
+        assert_eq!(folder_base.size, crate::shell_style::index_page::FOLDER_SIZE);
+        assert_eq!(folder_base.line_height, crate::shell_style::index_page::FOLDER_LH);
+        let note_base = crate::indexrow::row_look(crate::indexrow::RowKind::Note, false, 1.0, p);
+        assert_eq!(note_base.size, crate::shell_style::index_page::NOTE_SIZE);
+        assert_eq!(note_base.line_height, crate::shell_style::index_page::NOTE_LH);
 
-        let l1_zoomed = row_look(1, false, 1.5, p);
-        assert!((l1_zoomed.size - l1_base.size * 1.5).abs() < 1e-4);
-        assert!((l1_zoomed.line_height - l1_base.line_height * 1.5).abs() < 1e-4);
+        let folder_zoomed = crate::indexrow::row_look(crate::indexrow::RowKind::Folder, false, 1.5, p);
+        assert!((folder_zoomed.size - folder_base.size * 1.5).abs() < 1e-4);
+        assert!((folder_zoomed.line_height - folder_base.line_height * 1.5).abs() < 1e-4);
 
-        let l2_small = row_look(2, false, 0.8, p);
-        assert!((l2_small.size - l2_base.size * 0.8).abs() < 1e-4);
-        assert!((l2_small.line_height - l2_base.line_height * 0.8).abs() < 1e-4);
+        let note_small = crate::indexrow::row_look(crate::indexrow::RowKind::Note, false, 0.8, p);
+        assert!((note_small.size - note_base.size * 0.8).abs() < 1e-4);
+        assert!((note_small.line_height - note_base.line_height * 0.8).abs() < 1e-4);
 
         let slots = vec![
             IndexSlot::Loading,
@@ -1982,12 +1997,18 @@ mod suite {
 
     #[test]
     fn line_byte_range_maps_entry_lines_with_lf_and_crlf() {
-        let lf = "# Title\n\n- [Alpha](alpha.md)\n- [Beta](beta.md)\n";
-        assert_eq!(line_byte_range(lf, 3), lf.find("- [Alpha]").map(|s| s..s + "- [Alpha](alpha.md)".len()));
-        assert_eq!(line_byte_range(lf, 4), lf.find("- [Beta]").map(|s| s..s + "- [Beta](beta.md)".len()));
-        let crlf = "# Title\r\n\r\n- [Alpha](alpha.md)\r\n";
-        assert_eq!(line_byte_range(crlf, 3), crlf.find("- [Alpha]").map(|s| s..s + "- [Alpha](alpha.md)".len()));
-        assert_eq!(line_byte_range(crlf, 0), None);
+        for (text, rows) in [
+            ("# Title\n\n- [Alpha](alpha.md)\n- [Beta](beta.md)\n", 2),
+            ("# Title\r\n\r\n- [Alpha](alpha.md)\r\n- [Beta](beta.md)", 2),
+            ("- [Alpha](alpha.md)\n", 1),
+        ] {
+            let entries = marklore_core::index_list::scan_index(text).entries;
+            assert_eq!(entries.len(), rows);
+            for (entry, own) in entries.iter().zip(["- [Alpha](alpha.md)", "- [Beta](beta.md)"]) {
+                assert_eq!(line_byte_range(text, entry.line).map(|r| &text[r]), Some(own));
+            }
+            assert_eq!(line_byte_range(text, 9), None);
+        }
     }
 
     #[test]
@@ -2355,6 +2376,39 @@ mod suite {
     }
 
     #[test]
+    fn a_row_is_estimated_from_the_parts_it_is_drawn_from() {
+        let note = |rest: &str| make_entry_slot("a", 2, false, false, rest, None);
+        let folder = make_entry_slot("sub", 2, true, false, "", None);
+        let slots = [note(""), folder, note("short")];
+        let heights = |zoom: f32, mode: IndexExcerptMode| -> Vec<f32> {
+            estimate_slot_heights(&slots, None, 16.0 * zoom, 1.7, zoom, 680.0 * zoom, mode, None)
+                .into_iter()
+                .map(f32::from)
+                .collect()
+        };
+        assert_eq!(heights(1.0, IndexExcerptMode::Hover), [32.0, 32.0, 32.0]);
+        assert_eq!(heights(1.5, IndexExcerptMode::Hover), [48.0, 48.0, 48.0]);
+        // A row without an excerpt has the padding of the rows with one.
+        assert_eq!(heights(1.0, IndexExcerptMode::Below), [36.0, 36.0, 58.0]);
+        assert_eq!(heights(1.5, IndexExcerptMode::Below), [53.0, 53.0, 86.0]);
+    }
+
+    #[test]
+    fn a_link_to_a_folder_or_its_index_is_the_folder() {
+        let scan = marklore_core::index_list::scan_index(
+            "- [A](Sub/_目录.md)\n- [B](Sub/)\n- [C](Sub/Deep/_目录.md)\n- [D](Sub/Page.md)\n- [E](https://example.com/)\n",
+        );
+        let owner = Path::new("/kb");
+        let target = |i: usize| entry_target(owner, &scan.entries[i]);
+        let at = |rel: &str| Some(path_lower(&owner.join(rel)));
+        assert_eq!(target(0), at("Sub"));
+        assert_eq!(target(1), at("Sub"));
+        assert_eq!(target(2), at("Sub/Deep"));
+        assert_eq!(target(3), at("Sub/Page.md"));
+        assert_eq!(target(4), None);
+    }
+
+    #[test]
     fn estimate_slot_heights_wraps_excerpts_and_prose_by_column_width() {
         let doc = Document::open_index(
             "# 标题\n\n\
@@ -2475,8 +2529,8 @@ mod suite {
         st.sync_geometry_sig((1, 0, 5), |_| None);
         st.record_slot_origin(3, point(px(0.0), px(90.0)));
         st.record_slot_origin(4, point(px(0.0), px(120.0)));
-        st.record_excerpt(3, "ix-g1".into(), bounds, "EXCERPT".into(), 1.0);
-        st.record_excerpt(4, "ix-g2".into(), bounds, "EXCERPT 2".into(), 1.0);
+        st.record_excerpt(3, "ix-g1".into(), bounds, "EXCERPT".into(), 1.0, gpui::Font::default());
+        st.record_excerpt(4, "ix-g2".into(), bounds, "EXCERPT 2".into(), 1.0, gpui::Font::default());
         st.hover_row_ix_id = Some("ix-g1".into());
         st.hover_excerpt_ix_id = Some("ix-g1".into());
 
@@ -2490,7 +2544,7 @@ mod suite {
         st.sync_geometry_sig((1, 2, 3), |_| None);
         assert_eq!(st.excerpt_slot("ix-g1"), None);
         st.record_slot_origin(2, point(px(0.0), px(90.0)));
-        st.record_excerpt(2, "ix-g1".into(), bounds, "EXCERPT".into(), 1.0);
+        st.record_excerpt(2, "ix-g1".into(), bounds, "EXCERPT".into(), 1.0, gpui::Font::default());
         st.clear_row_hover_quiet();
         st.sync_geometry_sig((1, 3, 3), |_| Some(2));
         assert_eq!(st.excerpt_slot("ix-g1"), None);
@@ -2842,11 +2896,12 @@ mod suite {
                         _ => None,
                     }))
                     .expect("entry row");
+                let doc_rev = e.doc_rev();
                 let ix = e.index_view.as_mut().unwrap();
                 ix.focused_ix_id = Some(first_id);
                 ix.relocate = Some(RelocateMenu {
                     entry_line: 0,
-                    doc_rev: e.doc_rev,
+                    doc_rev,
                     orig_href: "missing.md".into(),
                     choices: (0..4)
                         .map(|i| RelocateChoice {
@@ -3389,5 +3444,85 @@ mod suite {
             vcx.debug_bounds("ix-hover-excerpt").is_some(),
             "hover excerpt overlay must paint on first hover without clicking"
         );
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_replaced_index_document_keeps_its_rows_and_the_place_read() {
+        use gpui::{Context, Entity, IntoElement, ListOffset, ParentElement as _, Styled as _, Window, px, size};
+        use crate::editor::Editor;
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct Host(Entity<Editor>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui::div().size_full().child(self.0.clone())
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!("marklore-ix-replaced-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let folder = dir.0.join("LibraryRoot");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut text = String::from("# LibraryRoot\n\n");
+        for n in 0..60 {
+            text.push_str(&format!("- [Note{n:02}](n{n:02}.md)\n"));
+            std::fs::write(folder.join(format!("n{n:02}.md")), "text\n").unwrap();
+        }
+        let index_path = folder.join("_目录.md");
+        std::fs::write(&index_path, &text).unwrap();
+        let next = text.replace("[Note41]", "[Renamed]");
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (host, vcx) = cx.add_window_view(move |_, cx| {
+            let ed = crate::editor::state_tests::test_editor(index_path, &text, cx);
+            ed.update(cx, |e, cx| {
+                e.index_view = Some(IndexViewState::new());
+                sync_index_view(e, cx);
+            });
+            cx.observe(&ed, |_, _, cx| cx.notify()).detach();
+            Host(ed)
+        });
+        vcx.simulate_resize(size(px(900.0), px(400.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| host.read(cx).0.clone());
+
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.list.scroll_to(ListOffset { item_ix: 40, offset_in_item: px(0.0) });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                assert_eq!(e.list.logical_scroll_top().item_ix, 40);
+                let anchor = e.nav_anchor(None);
+                e.apply_document_text(next, false, cx);
+                e.restore_nav_anchor_preserving_folds(&anchor, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let ix = e.index_view.as_ref().unwrap();
+            assert_eq!(e.list.item_count(), ix.slots.len());
+            assert_eq!(e.list.logical_scroll_top().item_ix, 40);
+            let renamed = ix
+                .slots
+                .iter()
+                .find_map(|s| match s {
+                    IndexSlot::Entry(r) if r.title == "Renamed" => Some(r.ix_id.clone()),
+                    _ => None,
+                })
+                .expect("a row for the renamed entry");
+            assert!(ix.shot_bounds.borrow().rows.contains_key(&renamed), "the row is drawn");
+        });
     }
 }

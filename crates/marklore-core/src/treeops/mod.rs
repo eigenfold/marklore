@@ -29,7 +29,7 @@ pub(crate) use fs_io::{
     create_file_atomic_no_replace_with_id_locked, file_identity_from_file, lock_tree_writes,
 };
 pub use index_text::{
-    DropPlace, IndexEdit, IndexEntry, ParsedIndex, SubtreeItem, child_name, find_index_file,
+    DropPlace, IndexEdit, IndexEntry, NewIndexChild, ParsedIndex, SubtreeItem, child_name, find_index_file,
     find_index_name, href_for, insert_entry, is_index_name, new_index_text, parse_index,
     percent_decode, remove_entries_to, remove_entry, rename_in_index, retitle_entry_line,
     starter_index_name_for, subtree_of, title_for,
@@ -89,7 +89,6 @@ use move_undo::{
     relocate_batch_or_rollback, restore_previous_last_move, upsert_prepared_disk_write,
     write_prepared_disk_chunks,
 };
-use naming::strip_frontmatter_lines;
 use rename::{compute_affected_notes, relocate_path_checked};
 use undo_io::undo_escape;
 use unify_repair::resolve_index_link_target;

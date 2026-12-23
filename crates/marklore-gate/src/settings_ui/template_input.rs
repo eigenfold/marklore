@@ -1,8 +1,11 @@
 use gpui::prelude::*;
-use gpui::{App, AvailableSpace, Bounds, Context, CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, WeakEntity, Window, WrappedLine, canvas, div, fill, point, px, relative, size};
+use gpui::{App, AvailableSpace, Bounds, Context, CursorStyle, Element, ElementId, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, WeakEntity, Window, WrappedLine, div, fill, point, px, relative, size};
+use crate::editor::hitmap::HitMap;
 use crate::shell::Shell;
 use crate::shell_style::ui_font;
-use crate::source::{SourceView, from16, to16};
+use crate::source::{from16, to16};
+use crate::find::input_drag::{self, Drag, DragInput, Field};
+use crate::source::wrapgeom::{self, PaintedLine, painted_index_at, row_edge_offset, vertical_target};
 use crate::sourcebuf::{Buffer, Kind, Splice};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -49,10 +52,11 @@ pub struct TemplateInput {
     font: Font,
     size: Pixels,
     line_h: Pixels,
-    painted: Rc<RefCell<Vec<Option<(Bounds<Pixels>, Rc<WrappedLine>)>>>>,
+    painted: HitMap<Vec<PaintedLine>>,
     rev: u64,
-    painted_rev: Rc<Cell<u64>>,
-    dragging: bool,
+    drag: Drag,
+    scroll_x: Cell<Pixels>,
+    scroll: gpui::ScrollHandle,
 }
 
 impl Focusable for TemplateInput {
@@ -78,17 +82,18 @@ impl TemplateInput {
             font,
             size: px(sm.size),
             line_h: px(sm.line_height),
-            painted: Rc::new(RefCell::new(Vec::new())),
+            painted: HitMap::default(),
             rev: 0,
-            painted_rev: Rc::new(Cell::new(u64::MAX)),
-            dragging: false,
+            drag: Drag::default(),
+            scroll_x: Cell::default(),
+            scroll: gpui::ScrollHandle::new(),
         }
     }
 
     fn invalidate_painted(&mut self) {
+        self.drag.stop();
         self.rev = self.rev.wrapping_add(1);
-        self.painted.borrow_mut().clear();
-        self.painted_rev.set(u64::MAX);
+        self.painted.invalidate();
     }
 
     pub(crate) fn for_mark(
@@ -390,15 +395,8 @@ impl TemplateInput {
 
     fn vertical(&mut self, down: bool, select: bool, cx: &mut Context<Self>) {
         let committed = Self::commit_ime_composition(&mut self.buf, &mut self.marked, &mut self.compose);
-        let painted = self.painted.borrow();
-        let Some((at, x)) = vertical_target(
-            &self.buf,
-            self.goal_x,
-            &painted,
-            self.painted_rev.get(),
-            self.rev,
-            down,
-        ) else {
+        let painted = self.painted.get(self.rev);
+        let Some((at, x)) = vertical_target(&self.buf, self.goal_x, painted.as_deref().map(Vec::as_slice), down) else {
             if committed {
                 cx.notify();
             }
@@ -413,26 +411,20 @@ impl TemplateInput {
     fn row_edge(&mut self, end: bool, select: bool, cx: &mut Context<Self>) {
         Self::commit_ime_composition(&mut self.buf, &mut self.marked, &mut self.compose);
         let at = {
-            let painted = self.painted.borrow();
-            row_edge_offset(&self.buf, &painted, self.painted_rev.get(), self.rev, end)
+            let painted = self.painted.get(self.rev);
+            row_edge_offset(&self.buf, painted.as_deref().map(Vec::as_slice), end)
         };
         self.go(at, select, cx);
     }
 
     fn index_at(&self, pos: Point<Pixels>) -> Option<usize> {
-        let painted = self.painted.borrow();
-        painted_index_at(
-            &self.buf,
-            self.line_h,
-            &painted,
-            self.painted_rev.get(),
-            self.rev,
-            pos,
-        )
+        let painted = self.painted.get(self.rev)?;
+        painted_index_at(&self.buf, self.line_h, &painted, pos)
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
+        self.drag.stop();
         window.focus(&self.focus, cx);
         let committed = Self::commit_ime_composition(&mut self.buf, &mut self.marked, &mut self.compose);
         let Some(at) = self.index_at(ev.position) else {
@@ -450,24 +442,10 @@ impl TemplateInput {
             ev.modifiers.shift,
         );
         if start_drag {
-            self.dragging = true;
+            self.drag.start(&self.focus, window, cx);
         }
         self.goal_x = None;
         cx.notify();
-    }
-
-    fn mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
-        if !self.dragging || ev.pressed_button != Some(MouseButton::Left) {
-            self.dragging = false;
-            return;
-        }
-        let committed = Self::commit_ime_composition(&mut self.buf, &mut self.marked, &mut self.compose);
-        if let Some(at) = self.index_at(ev.position).filter(|&at| at != self.buf.head) {
-            self.buf.move_to(at, true);
-            cx.notify();
-        } else if committed {
-            cx.notify();
-        }
     }
 
     fn copy(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -709,9 +687,10 @@ impl TemplateInput {
                 .collect(),
             None => vec![run(line.len(), false)],
         };
+        let wrap = (!matches!(self.kind, InputKind::ProposalReason(_))).then_some(width);
         let shaped = window
             .text_system()
-            .shape_text(shown, self.size, &runs, Some(width), None)
+            .shape_text(shown, self.size, &runs, wrap, None)
             .ok()
             .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
             .unwrap_or_default();
@@ -848,12 +827,10 @@ impl EntityInputHandler for TemplateInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        if crate::editor::is_preview_paint_stale(false, self.painted_rev.get(), self.rev) {
-            return None;
-        }
+        let painted = self.painted.get(self.rev)?;
         let r = self.abs(&r16);
         let line = self.buf.line_of(r.start);
-        let (b, w) = self.painted.borrow().get(line).cloned().flatten()?;
+        let (b, w) = painted.get(line)?.as_ref()?;
         let p = w.position_for_index(r.start - self.buf.starts[line], self.line_h)?;
         Some(Bounds {
             origin: b.origin + p,
@@ -873,12 +850,27 @@ impl EntityInputHandler for TemplateInput {
     }
 }
 
+impl DragInput for TemplateInput {
+    fn drag(&mut self) -> &mut Drag {
+        &mut self.drag
+    }
+
+    fn extend(&mut self, pos: Point<Pixels>, seconds: f32, cx: &mut Context<Self>) -> bool {
+        let Some(painted) = self.painted.get(self.rev) else { return false };
+        let field = if matches!(self.kind, InputKind::ProposalReason(_)) {
+            Field::Single(self.scroll_x.get())
+        } else {
+            Field::Wrapped(Some(&self.scroll))
+        };
+        self.drag.buffer(&mut self.buf, &painted, self.line_h, field, pos, seconds, cx)
+    }
+}
+
 impl Render for TemplateInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = crate::theme::palette();
         let focused = self.focus.is_focused(window);
         let this = cx.entity();
-        let post = this.clone();
         let lines = self.buf.lines();
         let single = matches!(self.kind, InputKind::ProposalReason(_));
         let hint: Option<SharedString> = match self.kind {
@@ -894,12 +886,7 @@ impl Render for TemplateInput {
             InputKind::Mark(_) => "ai-mark-request",
             InputKind::ProposalReason(_) => "proposal-reason-input",
         };
-        {
-            let mut painted = self.painted.borrow_mut();
-            painted.clear();
-            painted.resize(lines, None);
-        }
-        self.painted_rev.set(self.rev);
+        self.painted.begin(self.rev).resize(lines, None);
         let box_div = div()
             .id(el_id)
             .track_focus(&self.focus)
@@ -916,15 +903,14 @@ impl Render for TemplateInput {
             .bg(p.bg)
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, cx.listener(|v, ev: &MouseDownEvent, w, cx| v.mouse_down(ev, w, cx)))
-            .on_mouse_move(cx.listener(|v, ev: &MouseMoveEvent, _, cx| v.mouse_move(ev, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, _| v.dragging = false))
             .on_key_down(cx.listener(|v, ev: &KeyDownEvent, w, cx| v.on_key_down(ev, w, cx)))
             .child(
                 div()
                     .relative()
                     .w_full()
                     .min_h(px(if single { 20.0 } else { 64.0 }))
+                    // Scrolled text ends at the padding, as in the find box.
+                    .when(single, |d| d.overflow_hidden())
                     .flex()
                     .flex_col()
                     .children((0..lines).map(|ix| TemplateLine {
@@ -934,28 +920,15 @@ impl Render for TemplateInput {
                     }))
                     .children(hint.map(|hint| div().absolute().top_0().left_0()
                         .text_size(self.size).line_height(self.line_h).text_color(p.muted).child(hint)))
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, cx| {
-                                let focus = post.read(cx).focus.clone();
-                                if focus.is_focused(window) {
-                                    window.handle_input(&focus, ElementInputHandler::new(bounds, post.clone()), cx);
-                                }
-                            },
-                        )
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full(),
-                    ),
+                    .child(Drag::handlers(this.clone())),
             );
-        let inner = if single {
+        if single {
             box_div.into_any_element()
         } else {
-            crate::smooth_scroll::smooth_div(format!("{el_id}-smooth"), box_div).into_any_element()
-        };
-        inner
+            box_div.track_scroll(&self.scroll)
+                .child(crate::smooth_scroll::wheel_for_handle(format!("{el_id}-smooth"), self.scroll.clone(), None))
+                .into_any_element()
+        }
     }
 }
 
@@ -1030,13 +1003,19 @@ impl Element for TemplateLine {
     ) {
         let Some(w) = state.clone() else { return };
         let p = crate::theme::palette();
-        let (r, sel, head, caret_here, line_h, size_px, painted, painted_rev, rev) = {
+        let (bounds, r, sel, head, caret_here, line_h, size_px, painted, rev) = {
             let v = self.input.read(cx);
             if self.ix >= v.buf.lines() {
                 return;
             }
             let head = v.buf.head;
+            let bounds = if matches!(v.kind, InputKind::ProposalReason(_)) {
+                input_drag::reveal(bounds, &w.unwrapped_layout, head, &v.scroll_x)
+            } else {
+                bounds
+            };
             (
+                bounds,
                 v.buf.line_range(self.ix),
                 v.buf.sel(),
                 head,
@@ -1044,11 +1023,10 @@ impl Element for TemplateLine {
                 v.line_h,
                 v.size,
                 v.painted.clone(),
-                v.painted_rev.clone(),
                 v.rev,
             )
         };
-        let rows = SourceView::rows(&w);
+        let rows = wrapgeom::rows(&w);
         if sel.start < sel.end && sel.start <= r.end && sel.end >= r.start {
             let a = sel.start.max(r.start) - r.start;
             let b = sel.end.min(r.end) - r.start;
@@ -1059,11 +1037,11 @@ impl Element for TemplateLine {
                 if b < rs || a > re || (a == re && !last_row) {
                     continue;
                 }
-                let x0 = SourceView::x_in_row(&w, &rows, row, a.max(rs));
+                let x0 = wrapgeom::x_in_row(&w, &rows, row, a.max(rs));
                 let x1 = if last_row && runs_on {
                     bounds.size.width
                 } else {
-                    SourceView::x_in_row(&w, &rows, row, b.min(re))
+                    wrapgeom::x_in_row(&w, &rows, row, b.min(re))
                 };
                 if x1 > x0 {
                     let top = bounds.top() + line_h * row as f32;
@@ -1080,8 +1058,8 @@ impl Element for TemplateLine {
         let _ = w.paint(bounds.origin, line_h, TextAlign::Left, None, window, cx);
         if caret_here {
             let rel = head - r.start;
-            let row = SourceView::row_of(&rows, rel);
-            let x = SourceView::x_in_row(&w, &rows, row, rel);
+            let row = wrapgeom::row_of(&rows, rel);
+            let x = wrapgeom::x_in_row(&w, &rows, row, rel);
             let caret_h = (size_px * 1.2).min(line_h);
             let y = bounds.top() + line_h * row as f32 + (line_h - caret_h) / 2.0;
             window.paint_quad(fill(
@@ -1092,150 +1070,19 @@ impl Element for TemplateLine {
                 p.accent,
             ));
         }
-        if painted_rev.get() == rev {
-            if let Some(slot) = painted.borrow_mut().get_mut(self.ix) {
+        painted.record(rev, |lines| {
+            if let Some(slot) = lines.get_mut(self.ix) {
                 *slot = Some((bounds, w));
             }
-        }
-    }
-}
-
-fn painted_layout(
-    painted: &[Option<(Bounds<Pixels>, Rc<WrappedLine>)>],
-    painted_rev: u64,
-    rev: u64,
-    line: usize,
-) -> Option<Rc<WrappedLine>> {
-    if crate::editor::is_preview_paint_stale(false, painted_rev, rev) {
-        return None;
-    }
-    painted.get(line).cloned().flatten().map(|(_, w)| w)
-}
-
-fn painted_index_at(
-    buf: &Buffer,
-    line_h: Pixels,
-    painted: &[Option<(Bounds<Pixels>, Rc<WrappedLine>)>],
-    painted_rev: u64,
-    rev: u64,
-    pos: Point<Pixels>,
-) -> Option<usize> {
-    if crate::editor::is_preview_paint_stale(false, painted_rev, rev) {
-        return None;
-    }
-    let (ix, bounds, w) = painted
-        .iter()
-        .enumerate()
-        .filter_map(|(ix, p)| p.as_ref().map(|(b, w)| (ix, *b, w.clone())))
-        .min_by(|(_, a, _), (_, b, _)| {
-            let d = |r: &Bounds<Pixels>| {
-                if pos.y < r.top() {
-                    r.top() - pos.y
-                } else if pos.y > r.bottom() {
-                    pos.y - r.bottom()
-                } else {
-                    px(0.0)
-                }
-            };
-            d(a).partial_cmp(&d(b)).unwrap_or(std::cmp::Ordering::Equal)
-        })?;
-    let local = point(
-        (pos.x - bounds.left()).max(px(0.0)),
-        (pos.y - bounds.top()).clamp(px(0.0), (bounds.size.height - px(1.0)).max(px(0.0))),
-    );
-    let rows = SourceView::rows(&w);
-    let row = ((local.y / line_h) as usize).min(rows.len() - 2);
-    let i = SourceView::index_in_row(&w, &rows, row, local.x);
-    crate::source::resolve_painted_source_index(
-        painted_rev,
-        rev,
-        ix,
-        &buf.starts,
-        |l| buf.line_range(l).len(),
-        i,
-    )
-}
-
-fn vertical_target(
-    buf: &Buffer,
-    goal_x: Option<Pixels>,
-    painted: &[Option<(Bounds<Pixels>, Rc<WrappedLine>)>],
-    painted_rev: u64,
-    rev: u64,
-    down: bool,
-) -> Option<(usize, Pixels)> {
-    let line = buf.line_of(buf.head);
-    let rel = buf.head - buf.starts[line];
-    let w = painted_layout(painted, painted_rev, rev, line)?;
-    let rows = SourceView::rows(&w);
-    let row = SourceView::row_of(&rows, rel);
-    let x = goal_x.unwrap_or_else(|| SourceView::x_in_row(&w, &rows, row, rel));
-    let target = if down {
-        if row + 2 < rows.len() {
-            Some((line, row + 1))
-        } else if line + 1 < buf.lines() {
-            Some((line + 1, 0))
-        } else {
-            None
-        }
-    } else if row > 0 {
-        Some((line, row - 1))
-    } else if line > 0 {
-        Some((
-            line - 1,
-            painted_layout(painted, painted_rev, rev, line - 1)
-                .map(|w| SourceView::rows(&w).len() - 2)
-                .unwrap_or(0),
-        ))
-    } else {
-        None
-    };
-    let at = match target {
-        Some((l, r)) => {
-            let s = buf.starts[l];
-            match painted_layout(painted, painted_rev, rev, l) {
-                Some(w) => s + SourceView::index_in_row(&w, &SourceView::rows(&w), r, x),
-                None => s,
-            }
-        }
-        None if down => buf.text.len(),
-        None => 0,
-    };
-    Some((at, x))
-}
-
-fn row_edge_offset(
-    buf: &Buffer,
-    painted: &[Option<(Bounds<Pixels>, Rc<WrappedLine>)>],
-    painted_rev: u64,
-    rev: u64,
-    end: bool,
-) -> usize {
-    let line = buf.line_of(buf.head);
-    let r = buf.line_range(line);
-    let rel = buf.head - r.start;
-    match painted_layout(painted, painted_rev, rev, line) {
-        Some(w) => {
-            let rows = SourceView::rows(&w);
-            let row = SourceView::row_of(&rows, rel);
-            if end {
-                r.start + SourceView::row_end(&w, &rows, row)
-            } else {
-                r.start + rows[row]
-            }
-        }
-        None if end => r.end,
-        None => r.start,
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{TemplateInput, painted_index_at, row_edge_offset, vertical_target};
+    use super::TemplateInput;
     use crate::sourcebuf::Buffer;
-    use gpui::{Bounds, WrappedLine, point, px, size};
     use std::ops::Range;
-    use std::rc::Rc;
 
     fn begin_compose(
         buf: &mut Buffer,
@@ -1318,47 +1165,107 @@ mod tests {
         assert_eq!(buf.head, 2);
     }
 
-    #[test]
-    fn stale_painted_rows_after_shortening_do_not_panic() {
-        let mut buf = Buffer::new("line0\nline1\nline2\nline3".into());
-        let line_h = px(20.0);
-        let painted: Vec<Option<(Bounds<gpui::Pixels>, Rc<WrappedLine>)>> = (0..4)
-            .map(|i| {
-                Some((
-                    Bounds::new(point(px(0.0), px(i as f32 * 20.0)), size(px(120.0), line_h)),
-                    Rc::new(WrappedLine::default()),
-                ))
-            })
-            .collect();
-        // Fresh paint hits row 3 ("line3" starts at byte 18).
-        assert_eq!(
-            painted_index_at(&buf, line_h, &painted, 0, 0, point(px(4.0), px(70.0))),
-            Some(18)
-        );
+    #[cfg(feature = "shot")]
+    mod shot {
+        use super::TemplateInput;
+        use gpui::{EntityInputHandler, TestAppContext, WeakEntity, font, point, px, size};
 
-        // Shorten buffer to 1 line and advance rev before next paint.
-        buf = Buffer::new("short".into());
-        buf.move_to(2, false);
-        assert_eq!(
-            painted_index_at(&buf, line_h, &painted, 0, 1, point(px(4.0), px(70.0))),
-            None
-        );
-        assert_eq!(
-            painted_index_at(&buf, line_h, &painted, 0, 1, point(px(4.0), px(10.0))),
-            None
-        );
-        assert_eq!(vertical_target(&buf, None, &painted, 0, 1, true), None);
-        assert_eq!(row_edge_offset(&buf, &painted, 0, 1, false), 0);
-        assert_eq!(row_edge_offset(&buf, &painted, 0, 1, true), 5);
+        #[test]
+        fn wrapped_cjk_row_ends_before_the_next_row_and_shortening_invalidates_both() {
+            let mut app = TestAppContext::single();
+            let text = format!("ab{}", "中".repeat(50));
+            let (input, vcx) = app.add_window_view(|_, cx| {
+                TemplateInput::new(WeakEntity::new_invalid(), text, font("sans"), cx)
+            });
+            vcx.simulate_resize(size(px(180.0), px(240.0)));
+            vcx.run_until_parked();
+            vcx.update(|window, cx| input.update(cx, |v, cx| {
+                let (bounds, w) = v.painted.get(v.rev).unwrap()[0].clone().unwrap();
+                let boundary = w.wrap_boundaries().first().expect("the narrow input wraps");
+                let next = w.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index;
+                let second = point(bounds.left(), bounds.top() + v.line_h * 1.5);
+                assert_eq!(v.index_at(second), Some(next));
+                v.go(0, false, cx);
+                v.vertical(true, false, cx);
+                assert_eq!(v.buf.head, next);
+                v.vertical(false, false, cx);
+                assert_eq!(v.buf.head, 0);
+                v.row_edge(true, false, cx);
+                assert_eq!(v.buf.head, next - '中'.len_utf8());
+                v.go(next, false, cx);
+                v.row_edge(false, false, cx);
+                assert_eq!(v.buf.head, next);
+                v.go(v.buf.text.len(), false, cx);
+                v.row_edge(true, false, cx);
+                assert_eq!(v.buf.head, v.buf.text.len());
 
-        // After repainting the 1-line buffer at rev 1, hit-testing succeeds.
-        let repainted = vec![Some((
-            Bounds::new(point(px(0.0), px(0.0)), size(px(120.0), line_h)),
-            Rc::new(WrappedLine::default()),
-        ))];
-        assert_eq!(
-            painted_index_at(&buf, line_h, &repainted, 1, 1, point(px(4.0), px(10.0))),
-            Some(0)
-        );
+                v.set_text("a中b".into(), cx);
+                assert_eq!(v.index_at(bounds.origin), None);
+                assert_eq!(v.index_at(second), None);
+                assert!(v.bounds_for_range(0..0, bounds, window, cx).is_none());
+                v.go(1, false, cx);
+                v.vertical(true, false, cx);
+                assert_eq!(v.buf.head, 1);
+                v.row_edge(true, false, cx);
+                assert_eq!(v.buf.head, "a中b".len());
+                v.row_edge(false, false, cx);
+                assert_eq!(v.buf.head, 0);
+            }));
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let v = input.read(cx);
+                let (bounds, _) = v.painted.get(v.rev).unwrap()[0].clone().unwrap();
+                assert_eq!(v.index_at(bounds.origin), Some(0));
+            });
+        }
+
+        #[test]
+        fn cancelling_composition_rejects_the_painted_preedit() {
+            let mut app = TestAppContext::single();
+            let (input, vcx) = app.add_window_view(|_, cx| {
+                TemplateInput::new(WeakEntity::new_invalid(), "a中b".into(), font("sans"), cx)
+            });
+            vcx.update(|window, cx| input.update(cx, |v, cx| {
+                v.go(1, false, cx);
+                v.go(4, true, cx);
+                v.replace_and_mark_text_in_range(None, "zhong", None, window, cx);
+                assert_eq!(v.buf.text, "azhongb");
+            }));
+            vcx.run_until_parked();
+            vcx.update(|window, cx| input.update(cx, |v, cx| {
+                let (bounds, w) = v.painted.get(v.rev).unwrap()[0].clone().unwrap();
+                let end = point(bounds.left() + w.width(), bounds.top());
+                assert_eq!(v.character_index_for_point(end, window, cx), Some(7));
+                assert!(v.bounds_for_range(1..1, bounds, window, cx).is_some());
+                assert!(v.cancel_composition(window, cx));
+                assert_eq!(v.buf.text, "a中b");
+                assert_eq!(v.buf.sel(), 1..4);
+                assert!(!v.buf.can_undo());
+                assert_eq!(v.character_index_for_point(end, window, cx), None);
+                assert!(v.bounds_for_range(1..1, bounds, window, cx).is_none());
+            }));
+        }
+
+        #[test]
+        fn repeated_down_and_up_keep_x_across_an_empty_line() {
+            let mut app = TestAppContext::single();
+            let (input, vcx) = app.add_window_view(|_, cx| {
+                TemplateInput::new(WeakEntity::new_invalid(), "a中bc\n\na中bc".into(), font("sans"), cx)
+            });
+            vcx.update(|_, cx| input.update(cx, |v, cx| {
+                let col = "a中b".len();
+                let middle = v.buf.starts[1];
+                let last = v.buf.starts[2] + col;
+                let (_, w) = v.painted.get(v.rev).unwrap()[0].clone().unwrap();
+                let x = w.unwrapped_layout.x_for_index(col);
+                assert!(x > px(0.0));
+                v.go(col, false, cx);
+                for (down, expected) in [(true, middle), (true, last), (false, middle), (false, col)] {
+                    v.vertical(down, false, cx);
+                    assert_eq!(v.buf.head, expected);
+                    assert_eq!(v.goal_x, Some(x));
+                }
+            }));
+        }
     }
 }

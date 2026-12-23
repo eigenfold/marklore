@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::edit::{Caret, Flat, Step, TextPath};
+use crate::edit::{Caret, Step, TextPath};
 use crate::{Block, Document, Entry, ListItem, RawKind};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

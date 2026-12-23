@@ -893,16 +893,6 @@ impl Shell {
         self.capture_session_inner(cx, MAX_SESSION_BYTES).0
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn capture_session_with_cap(
-        &self,
-        cx: &App,
-        max_bytes: usize,
-    ) -> (Option<Session>, HashSet<EntityId>) {
-        let (session, over_cap, _) = self.capture_session_inner(cx, max_bytes);
-        (session, over_cap)
-    }
-
     fn capture_session_inner(
         &self,
         cx: &App,
@@ -1330,16 +1320,21 @@ impl Shell {
         let dirty = state.has_unsaved_draft();
         let untitled = state.draft.is_some();
         let group_id = state.group_id.clone();
-        crate::tabs::Tab {
+        let mut tab = crate::tabs::Tab {
             id: crate::tabs::TabId::next(),
             path,
             body: crate::tabs::TabBody::Lazy(Box::new(state)),
             dirty,
             untitled,
+            index_heading: None,
+            index_heading_rev: None,
             group_id,
             focus: cx.focus_handle(),
             _observer: None,
-        }
+        };
+        let root = self.library_root_for(&tab.path);
+        tab.sync_lazy_index_heading(root);
+        tab
     }
 
     pub(crate) fn observe_editor(
@@ -1360,13 +1355,12 @@ impl Shell {
             if due {
                 editor.update(cx, |e, cx| e.sync_rich_to_source(cx));
             }
-            if let Some(tab) = shell
-                .tabs
-                .iter_mut()
-                .find(|t| t.editor() == Some(&editor) && t.dirty != dirty)
-            {
-                tab.dirty = dirty;
-                cx.notify();
+            if let Some(tab) = shell.tabs.iter_mut().find(|t| t.editor() == Some(&editor)) {
+                let renamed = tab.sync_index_heading(cx);
+                if renamed || tab.dirty != dirty {
+                    tab.dirty = dirty;
+                    cx.notify();
+                }
             }
             shell.schedule_session_save(cx);
         })
@@ -1386,6 +1380,8 @@ impl Shell {
         tab.untitled = untitled;
         tab.body = crate::tabs::TabBody::Editor(editor);
         tab._observer = Some(observer);
+        tab.invalidate_index_heading();
+        tab.sync_index_heading(cx);
     }
 
     pub(crate) fn hydrate_tab(
@@ -2227,6 +2223,344 @@ mod tests {
                 assert_eq!(s.active_tab().unwrap().id, own);
             });
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_index_page_tab_goes_by_its_folder_before_and_after_it_loads() {
+        let dir = std::env::temp_dir().join(format!("marklore-index-tab-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths: Vec<PathBuf> = ["titled/_目录.md", "untitled/SUMMARY.md", "titled/a.md"].iter().map(|n| dir.join(n)).collect();
+        for (p, text) in paths.iter().zip(["# Own heading\n\n- [A](a.md)\n", "- [A](a.md)\n", "# A title\n"]) {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let mut cx = gpui::TestAppContext::single();
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+        });
+        let names = |vcx: &mut gpui::VisualTestContext| -> Vec<String> {
+            vcx.update(|_, cx| shell.read(cx).tabs.iter().take(3).map(crate::tabbar_ext::tab_display_name).collect())
+        };
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.new_note(window, cx);
+                let tab = |p: &PathBuf| TabState { path: p.clone(), folds: vec![], ..sample().tabs.remove(0) };
+                let tabs = paths.iter().map(tab).map(|t| TabState { group_id: None, caret: None, block: 0, ..t }).collect();
+                s.disk.kept_session = Some(Session { active_ix: Some(2), tabs, ..Session::default() });
+                s.keep_window(window, cx);
+            });
+        });
+        vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(s.tabs[..2].iter().all(|t| t.is_lazy()));
+            assert_eq!(s.tabs[..3].iter().map(|t| t.is_index_page()).collect::<Vec<_>>(), [true, true, false]);
+        });
+        assert_eq!(names(vcx), ["Own heading", "untitled", "a.md"]);
+
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                for ix in 0..3 {
+                    s.hydrate_tab(ix, window, cx).unwrap();
+                }
+            });
+        });
+        assert_eq!(names(vcx), ["Own heading", "untitled", "a.md"]);
+
+        // The name follows the heading while the page is edited.
+        for (text, name) in [("# Renamed\n\n- [A](a.md)\n", "Renamed"), ("- [A](a.md)\n", "titled")] {
+            vcx.update(|_, cx| {
+                let ed = shell.read(cx).tabs[0].editor().unwrap().clone();
+                ed.update(cx, |e, cx| {
+                    e.replace_text_in_memory(text.to_string(), cx);
+                    cx.notify();
+                });
+            });
+            vcx.run_until_parked();
+            assert_eq!(names(vcx)[0], name);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn lazy_summary_reads_its_own_heading_even_when_dir_index_exists() {
+        let dir = std::env::temp_dir().join(format!("marklore-summary-coexist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("both");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("_目录.md"), "# Dir Heading\n\n- [A](a.md)\n").unwrap();
+        let summary = folder.join("SUMMARY.md");
+        std::fs::write(&summary, "# Summary Heading\n\n- [A](a.md)\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+        });
+        let ix = vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                let clean = TabState {
+                    path: summary.clone(),
+                    folds: vec![],
+                    group_id: None,
+                    caret: None,
+                    block: 0,
+                    file_draft: None,
+                    ..sample().tabs.remove(0)
+                };
+                let drafted = TabState {
+                    file_draft: Some(FileDraftState {
+                        text: "# Draft Heading\n".into(),
+                        base: "# Summary Heading\n".into(),
+                    }),
+                    ..clean.clone()
+                };
+                let tab = s.make_lazy_tab(summary.clone(), drafted, cx);
+                assert_eq!(crate::tabbar_ext::tab_display_name(&tab), "Draft Heading");
+                let tab = s.make_lazy_tab(summary.clone(), clean, cx);
+                assert_eq!(crate::tabbar_ext::tab_display_name(&tab), "Summary Heading");
+                s.tabs.push(tab);
+                s.tabs.len() - 1
+            })
+        });
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                assert!(s.tabs[ix].is_lazy());
+                s.hydrate_tab(ix, window, cx).unwrap();
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "Summary Heading");
+            });
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn lazy_index_tabs_follow_the_disk_and_a_shared_name_shows_the_path() {
+        use crate::watch::{Action, Batch, Change};
+        let dir = std::env::temp_dir().join(format!("marklore-lazy-index-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("both");
+        std::fs::create_dir_all(&folder).unwrap();
+        let paths = [folder.join("_目录.md"), folder.join("SUMMARY.md")];
+        std::fs::write(&paths[0], "# Dir\n").unwrap();
+        std::fs::write(&paths[1], "# Summary\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+        });
+        let first = vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                let first = s.tabs.len();
+                for path in &paths {
+                    let state = TabState {
+                        path: path.clone(),
+                        folds: vec![],
+                        group_id: None,
+                        caret: None,
+                        block: 0,
+                        file_draft: None,
+                        ..sample().tabs.remove(0)
+                    };
+                    let tab = s.make_lazy_tab(path.clone(), state, cx);
+                    s.tabs.push(tab);
+                }
+                first
+            })
+        });
+        let prompts = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| [0, 1].map(|i| shell.read(cx).close_prompt_message(first + i)))
+        };
+        assert_eq!(prompts(vcx), ["Dir", "Summary"]);
+
+        // One page changes on disk, then both lose their headings.
+        let change = |path: &PathBuf| Change { path: path.clone(), action: Action::Modified };
+        std::fs::write(&paths[1], "# Changed\n").unwrap();
+        let batch = Batch { changes: vec![change(&paths[1])], ..Batch::default() };
+        vcx.update(|window, cx| shell.update(cx, |s, cx| s.on_disk_batch(batch, window, cx)));
+        vcx.run_until_parked();
+        assert_eq!(prompts(vcx), ["Dir", "Changed"]);
+        for path in &paths {
+            std::fs::write(path, "- [A](a.md)\n").unwrap();
+        }
+        let batch = Batch { rescan: true, ..Batch::default() };
+        vcx.update(|window, cx| shell.update(cx, |s, cx| s.on_disk_batch(batch, window, cx)));
+        vcx.run_until_parked();
+        assert_eq!(prompts(vcx), paths.each_ref().map(|p| format!("both\n{}", crate::ai_settings::plain(p))));
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, _| {
+                assert!(s.tabs[first..].iter().all(|t| t.is_lazy()));
+            });
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn index_tab_updates_window_title_close_prompt_heading_cache_and_renames() {
+        let dir = std::env::temp_dir().join(format!("marklore-index-tab-ops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let titled = dir.join("titled");
+        let other = dir.join("other");
+        let old_dir = dir.join("old-dir");
+        std::fs::create_dir_all(&titled).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let note_path = titled.join("note.md");
+        let idx_path = titled.join("_目录.md");
+        let other_idx = other.join("_目录.md");
+        let old_idx = old_dir.join("_目录.md");
+        std::fs::write(&note_path, "# Guide\n").unwrap();
+        std::fs::write(&other_idx, "# Own heading\n\n- [A](a.md)\n").unwrap();
+        std::fs::write(&old_idx, "- [A](a.md)\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+        });
+        let base_tab = |p: &PathBuf| TabState {
+            path: p.clone(),
+            folds: vec![],
+            group_id: None,
+            caret: None,
+            block: 0,
+            file_draft: None,
+            ..sample().tabs.remove(0)
+        };
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.new_note(window, cx);
+                s.disk.kept_session = Some(Session {
+                    active_ix: Some(0),
+                    tabs: vec![base_tab(&note_path), base_tab(&other_idx), base_tab(&old_idx)],
+                    ..Session::default()
+                });
+                s.keep_window(window, cx);
+
+                // Lazy renames: note -> index, index -> note, and headingless folder rename.
+                let plain_path = other.join("plain.md");
+                let new_dir = dir.join("new-dir");
+                let new_dir_idx = new_dir.join("_目录.md");
+                std::fs::rename(&note_path, &idx_path).unwrap();
+                std::fs::rename(&other_idx, &plain_path).unwrap();
+                std::fs::rename(&old_dir, &new_dir).unwrap();
+                let moves = vec![
+                    (note_path.to_string_lossy().into_owned(), idx_path.to_string_lossy().into_owned()),
+                    (other_idx.to_string_lossy().into_owned(), plain_path.to_string_lossy().into_owned()),
+                    (old_dir.to_string_lossy().into_owned(), new_dir.to_string_lossy().into_owned()),
+                ];
+                crate::treedialogs::remap_tabs_for_moves(s, &moves, &Default::default(), &Default::default(), cx);
+                assert_eq!(s.tabs[0].path, idx_path);
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[0]), "Guide");
+                assert_eq!(s.tabs[1].path, plain_path);
+                assert!(s.tabs[1].index_heading.is_none());
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[1]), "plain.md");
+                assert_eq!(s.tabs[2].path, new_dir_idx);
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[2]), "new-dir");
+            });
+        });
+
+        // Hydrate tab 0 (now titled/_目录.md with "# Guide") and activate it.
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.hydrate_tab(0, window, cx).unwrap();
+                s.activate(0, window, cx);
+                s.sync_window_title(window);
+                assert_eq!(s.win_chrome.last_title, "Guide — Marklore");
+                assert_eq!(s.close_prompt_message(0), "Guide");
+
+                // Heading cache skips re-extraction when doc_rev is unchanged.
+                let ed = s.tabs[0].editor().unwrap().clone();
+                let rev = ed.read(cx).doc_rev();
+                assert_eq!(s.tabs[0].index_heading_rev, Some(rev));
+                s.tabs[0].index_heading = Some("cached".into());
+                assert!(!s.tabs[0].sync_index_heading(cx));
+                assert_eq!(s.tabs[0].index_heading.as_deref(), Some("cached"));
+                // Explicit invalidation refreshes at the same doc_rev.
+                s.tabs[0].invalidate_index_heading();
+                assert!(s.tabs[0].sync_index_heading(cx));
+                assert_eq!(s.tabs[0].index_heading.as_deref(), Some("Guide"));
+                assert_eq!(s.tabs[0].index_heading_rev, Some(rev));
+            });
+        });
+
+        // Editor notify without changing doc_rev keeps the cached heading.
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.tabs[0].index_heading = Some("cached".into());
+                let ed = s.tabs[0].editor().unwrap().clone();
+                ed.update(cx, |_, cx| cx.notify());
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(shell.read(cx).tabs[0].index_heading.as_deref(), Some("cached"));
+        });
+
+        // Editing the document bumps doc_rev and updates heading, window title, and close prompt.
+        for (text, expected_name, expected_title) in [
+            ("# Renamed\n\n- [A](a.md)\n", "Renamed", "● Renamed — Marklore"),
+            ("- [A](a.md)\n", "titled", "● titled — Marklore"),
+        ] {
+            vcx.update(|_, cx| {
+                let ed = shell.read(cx).tabs[0].editor().unwrap().clone();
+                ed.update(cx, |e, cx| {
+                    e.replace_text_in_memory(text.to_string(), cx);
+                    cx.notify();
+                });
+            });
+            vcx.run_until_parked();
+            vcx.update(|window, cx| {
+                shell.update(cx, |s, _| {
+                    s.sync_window_title(window);
+                    assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[0]), expected_name);
+                    assert_eq!(s.win_chrome.last_title, expected_title);
+                    assert_eq!(s.close_prompt_message(0), expected_name);
+                });
+            });
+        }
+
+        // Hydrated renames: index -> note, note -> index, and folder rename.
+        vcx.update(|_, cx| {
+            let ed = shell.read(cx).tabs[0].editor().unwrap().clone();
+            ed.update(cx, |e, cx| {
+                e.replace_text_in_memory("# Live Guide\n".into(), cx);
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                let moved = titled.join("moved.md");
+                let to_plain = vec![(idx_path.to_string_lossy().into_owned(), moved.to_string_lossy().into_owned())];
+                crate::treedialogs::remap_tabs_for_moves(s, &to_plain, &Default::default(), &Default::default(), cx);
+                assert!(s.tabs[0].index_heading.is_none());
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[0]), "moved.md");
+
+                let to_idx = vec![(moved.to_string_lossy().into_owned(), idx_path.to_string_lossy().into_owned())];
+                crate::treedialogs::remap_tabs_for_moves(s, &to_idx, &Default::default(), &Default::default(), cx);
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[0]), "Live Guide");
+
+                // Rename folder containing a headingless hydrated index page.
+                let ed = s.tabs[0].editor().unwrap().clone();
+                ed.update(cx, |e, cx| e.replace_text_in_memory("- [A](a.md)\n".into(), cx));
+                let final_dir = dir.join("final-dir");
+                let rename_dir = vec![(titled.to_string_lossy().into_owned(), final_dir.to_string_lossy().into_owned())];
+                crate::treedialogs::remap_tabs_for_moves(s, &rename_dir, &Default::default(), &Default::default(), cx);
+                assert_eq!(s.tabs[0].path, final_dir.join("_目录.md"));
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[0]), "final-dir");
+            });
+        });
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

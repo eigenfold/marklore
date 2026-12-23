@@ -16,6 +16,7 @@ unsafe extern "system" {
     fn ImmNotifyIME(himc: isize, action: u32, index: u32, value: u32) -> i32;
 }
 
+#[cfg_attr(all(test, feature = "shot"), derive(Default))]
 #[derive(PartialEq)]
 pub(crate) struct Composition {
     hwnd: isize,

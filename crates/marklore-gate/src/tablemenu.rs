@@ -259,7 +259,7 @@ impl Editor {
         let Some((trial, caret)) = self.table_paste_trial(text) else {
             return TablePastePreflight::NotHandled;
         };
-        let doc_rev = self.doc_rev;
+        let doc_rev = self.doc_rev();
         if let Some((doc, caret)) = trial.prepare_table_paste(&self.doc, &caret, text) {
             return TablePastePreflight::Prepared(PreparedTablePaste { doc, caret, doc_rev });
         }
@@ -270,7 +270,7 @@ impl Editor {
     /// Commit a preflighted table paste if it was built from the live document
     /// revision, keeping `open_raw_block` aligned with `self.raw_block_open`.
     pub(crate) fn commit_prepared_table_paste(&mut self, prepared: &mut Option<PreparedTablePaste>) -> bool {
-        let Some(ready) = prepared.take().filter(|p| p.doc_rev == self.doc_rev) else {
+        let Some(ready) = prepared.take().filter(|p| p.doc_rev == self.doc_rev()) else {
             return false;
         };
         self.doc = ready.doc;

@@ -2735,7 +2735,7 @@ impl Element for TextBlock {
         let (paint_rev, active, focus, caret_at, selected, same_block_sel, any_sel, dragging, has_pin, read_only, is_read, upstream, reveal, zoom_pin, list, smooth_scroll, find_hits, bar_bounds, ctx_bounds, link_box_bounds, bubble_bounds, color_picker_bounds, has_dialog, has_marks, mark_popup, whole_note, has_img_frame, picked_formula) = {
             let ed = self.editor.read(cx);
             (
-                ed.doc_rev,
+                ed.doc_rev(),
                 ed.caret.path == self.path,
                 ed.focus.clone(),
                 ed.caret.at,

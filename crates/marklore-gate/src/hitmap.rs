@@ -32,18 +32,6 @@ impl PaintRev {
     }
 }
 
-/// `PaintRev::is_stale` for callers that keep the stamp as a bare `u64`
-/// (ctxmenu.rs, modes.rs, settings_ui/template_input.rs).
-pub(crate) fn is_preview_paint_stale(source_pending: bool, painted_doc_rev: u64, doc_rev: u64) -> bool {
-    PaintRev::at(painted_doc_rev).is_stale(source_pending, doc_rev)
-}
-
-/// `PaintRev::hit_is_stale` for callers that keep the stamp as a bare `u64`.
-#[cfg(test)]
-pub(crate) fn is_preview_hit_stale(source_pending: bool, painted_doc_rev: u64, doc_rev: u64, paint_rev: u64) -> bool {
-    PaintRev::at(painted_doc_rev).hit_is_stale(source_pending, doc_rev, paint_rev)
-}
-
 /// What a `HitMap` holds; emptied when a paint begins.
 pub(crate) trait HitItems {
     fn clear_items(&mut self);
@@ -58,6 +46,12 @@ impl<T> HitItems for Vec<T> {
 impl<K, V, S> HitItems for HashMap<K, V, S> {
     fn clear_items(&mut self) {
         self.clear();
+    }
+}
+
+impl<T> HitItems for Option<T> {
+    fn clear_items(&mut self) {
+        *self = None;
     }
 }
 

@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{Bounds, Context, Focusable, FontWeight, Pixels, Point, Window, point, px};
+use gpui::{Bounds, Context, Entity, Focusable, FontWeight, Pixels, Point, Window, point, px};
 use marklore_core::index_list::{self, IndexScan, Place as IndexPlace};
 use marklore_core::treeops;
 
 use crate::editor::Editor;
 use crate::find::{FindInput, FindInputEvent};
+use crate::indexrow::RowKind;
 use crate::shell_style::{space, ui_font};
 use crate::theme;
 use super::*;
@@ -34,7 +35,7 @@ pub(super) fn apply_index_edit_with_change(this_ed: &mut Editor,
     if this_ed.is_diff() || this_ed.is_generated_index() || next_text == before_text {
         return false;
     }
-    let before_rev = this_ed.doc_rev;
+    let before_rev = this_ed.doc_rev();
     let diff = explicit_change.or_else(|| index_list::difference(&before_text, &next_text));
     let mut snap = this_ed.snapshot();
     snap.index_line = this_ed.index_focused_entry_line();
@@ -42,8 +43,9 @@ pub(super) fn apply_index_edit_with_change(this_ed: &mut Editor,
     this_ed.push_undo(snap);
 
     actions::apply_index_text_direct(this_ed, next_text, focus_line, cx);
+    let after_rev = this_ed.doc_rev();
     if let Some(ix) = &mut this_ed.index_view {
-        ix.last_edit_delta = diff.map(|d| (before_rev, this_ed.doc_rev, d));
+        ix.last_edit_delta = diff.map(|d| (before_rev, after_rev, d));
         ix.pending_rename = None;
         ix.just_undid_rename = None;
     }
@@ -63,10 +65,10 @@ pub(super) fn apply_index_text_direct(this_ed: &mut Editor,
     let lo = lo.min(before_len).min(new_len);
     let old_hi = old_hi.clamp(lo, before_len);
     if let Some(new_hi) = (old_hi + new_len).checked_sub(before_len).filter(|&nh| nh >= lo && nh <= new_len) {
-        this_ed.undo.sync_span(&this_ed.doc, lo, old_hi, new_hi, this_ed.doc_rev);
+        this_ed.undo.sync_span(&this_ed.doc, lo, old_hi, new_hi, this_ed.doc_rev());
         this_ed.note_outline_touch(lo, old_hi, new_hi);
     } else {
-        this_ed.undo.init_shadow(&this_ed.doc, false, this_ed.doc_rev);
+        this_ed.undo.init_shadow(&this_ed.doc, false, this_ed.doc_rev());
         this_ed.note_outline_touch(0, before_len, new_len);
     }
     this_ed.refresh_dirty(&next_text);
@@ -107,7 +109,7 @@ pub(super) fn try_undo_index_rename(this_ed: &mut Editor,
         let s = shell.read(cx);
         is_pending_rename_eligible(
             &pending,
-            this_ed.doc_rev,
+            this_ed.doc_rev(),
             &cur_text,
             s.last_move_token(),
         )
@@ -133,7 +135,7 @@ pub(super) fn try_redo_index_rename_guard(this_ed: &mut Editor, cx: &mut Context
     else {
         return false;
     };
-    if this_ed.doc_rev == snap.doc_rev && this_ed.note_text() == snap.text {
+    if this_ed.doc_rev() == snap.doc_rev && this_ed.note_text() == snap.text {
         this_ed.show_toast(marklore_core::i18n::t("改名无法重做"), cx);
         return true;
     }
@@ -171,7 +173,7 @@ pub(super) fn collect_unlisted_clip_slots(slots: &[IndexSlot]) -> Option<(usize,
 fn fold_ctx(this_ed: &Editor, owner: gpui::EntityId, animate: bool) -> crate::indexrow::FoldMotionCtx {
     crate::indexrow::FoldMotionCtx {
         owner,
-        rev: this_ed.doc_rev,
+        rev: this_ed.doc_rev(),
         mode: this_ed.modes.mode as u8,
         viewport_h: this_ed
             .viewport_h
@@ -741,7 +743,7 @@ pub(super) fn open_relocate_menu(this_ed: &mut Editor,
         return;
     }
     let entry_line = target.line;
-    let doc_rev = this_ed.doc_rev;
+    let doc_rev = this_ed.doc_rev();
     let orig_href = target.href.clone();
     let (folder_path, folder_children, listed, req_id) = {
         let Some(ix) = &mut this_ed.index_view else { return };
@@ -840,7 +842,7 @@ pub(super) fn open_relocate_menu(this_ed: &mut Editor,
             })
             .await;
         let _ = this.update(cx, |ed, cx| {
-            let cur_rev = ed.doc_rev;
+            let cur_rev = ed.doc_rev();
             let Some(ix) = &mut ed.index_view else { return };
             ix.relocate_task = None;
             if !should_publish_relocate(
@@ -885,7 +887,7 @@ pub(super) fn apply_relocate_choice(this_ed: &mut Editor, choice_ix: usize, cx: 
     }) else {
         return false;
     };
-    if this_ed.doc_rev != menu.doc_rev {
+    if this_ed.doc_rev() != menu.doc_rev {
         cx.notify();
         return false;
     }
@@ -916,20 +918,20 @@ pub(super) fn resolve_row_action_target(this_ed: &mut Editor,
     cx: &mut Context<Editor>,
 ) -> Option<EntryRowData> {
     this_ed.commit_pending_source(cx);
-    let pre_text = (this_ed.doc_rev == target.doc_rev).then(|| this_ed.doc.save());
+    let pre_text = (this_ed.doc_rev() == target.doc_rev).then(|| this_ed.doc.save());
     let committed_now = match window {
         Some(w) => actions::commit_active_inline_edits(this_ed, w, cx),
         None => false,
     };
-    if this_ed.doc_rev != target.doc_rev
+    if this_ed.doc_rev() != target.doc_rev
         || this_ed
             .index_view
             .as_ref()
-            .is_some_and(|ix| ix.doc_rev != this_ed.doc_rev)
+            .is_some_and(|ix| ix.doc_rev != this_ed.doc_rev())
     {
         load::sync_index_view(this_ed, cx);
     }
-    let cur_rev = this_ed.doc_rev;
+    let cur_rev = this_ed.doc_rev();
     let resolved = this_ed.index_view.as_ref().and_then(|ix| {
         resolve_clicked_row_after_edit(
             ix,
@@ -1053,14 +1055,14 @@ pub(super) fn cancel_index_inline_edits(this_ed: &mut Editor,
 }
 
 pub(super) fn commit_active_inline_edits(this_ed: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) -> bool {
-    let before_rev = this_ed.doc_rev;
+    let before_rev = this_ed.doc_rev();
     if this_ed.index_view.as_ref().is_some_and(|ix| ix.title_edit.is_some()) {
         actions::commit_index_title_edit(this_ed, false, window, cx);
     }
     if this_ed.index_view.as_ref().is_some_and(|ix| ix.new_page.is_some()) {
         actions::cancel_index_new_page(this_ed, false, window, cx);
     }
-    this_ed.doc_rev != before_rev
+    this_ed.doc_rev() != before_rev
 }
 
 pub(super) fn index_edit_focused(this_ed: &mut Editor, op: IndexOp, cx: &mut Context<Editor>) {
@@ -1118,31 +1120,38 @@ pub(super) fn start_focused_title_edit(this_ed: &mut Editor, window: &mut Window
     let (Some(ei), Some(ln)) = (row.entry_index, row.line) else {
         return;
     };
-    let p = theme::palette();
-    let z = render::index_zoom(this_ed);
-    let look = row_look(row.level, row.missing, z, p);
+    let kind = render::entry_row_kind(&row);
     let target = ClickedRowTarget {
         ix_id: row.ix_id,
         entry_index: ei,
         line: ln,
         line_start: row.line_start,
         href: row.href,
-        doc_rev: this_ed.doc_rev,
+        doc_rev: this_ed.doc_rev(),
     };
-    actions::start_index_title_edit(this_ed, 
-        target,
-        look.size,
-        look.weight,
-        window,
-        cx,
-    );
+    actions::start_index_title_edit(this_ed, target, kind, window, cx);
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Gives a name being typed the size and weight its row draws names in.
+pub(super) fn size_name_input(input: &Entity<FindInput>, kind: RowKind, zoom: f32, cx: &mut Context<Editor>) {
+    let look = crate::indexrow::row_look(kind, false, zoom, theme::palette());
+    let bold = look.weight >= FontWeight::SEMIBOLD;
+    input.update(cx, |inp, cx| inp.set_text_style(Some(look.size), bold, cx));
+}
+
+pub(super) fn size_name_inputs(ix: &IndexViewState, zoom: f32, cx: &mut Context<Editor>) {
+    if let Some(te) = &ix.title_edit {
+        actions::size_name_input(&te.input, te.kind, zoom, cx);
+    }
+    if let Some(np) = &ix.new_page {
+        actions::size_name_input(&np.input, np.kind.row_kind(), zoom, cx);
+    }
+}
+
+/// `kind`: the row the title is in.
 pub(super) fn start_index_title_edit(this_ed: &mut Editor,
     mut target: ClickedRowTarget,
-    title_px: f32,
-    weight: FontWeight,
+    kind: RowKind,
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) {
@@ -1205,11 +1214,10 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
             cx,
         )
     });
-    let bold = weight >= FontWeight::SEMIBOLD;
+    actions::size_name_input(&input, kind, render::index_zoom(this_ed), cx);
     input.update(cx, |inp, cx| {
         inp.set_text(&start_text, cx);
         inp.select_all_text(cx);
-        inp.set_text_style(Some(title_px), bold, cx);
     });
     let fh = input.read(cx).focus_handle(cx);
     window.focus(&fh, cx);
@@ -1224,6 +1232,7 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
             line,
             orig_title: start_text.clone(),
             draft: start_text,
+            kind,
             input,
             _blur_sub: blur_sub,
         });
@@ -1458,7 +1467,7 @@ pub(super) fn index_drag_move(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut
     let next_drop = hit_test_index_drop(
         pos,
         viewport,
-        &ix.row_bounds.borrow(),
+        &ix.row_bounds,
         &drag.source,
         &ix.scan,
         ix.doc_rev,
@@ -1480,12 +1489,12 @@ pub(super) fn index_drag_end(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut 
     if this_ed
         .index_view
         .as_ref()
-        .is_some_and(|ix| ix.doc_rev != this_ed.doc_rev)
+        .is_some_and(|ix| ix.doc_rev != this_ed.doc_rev())
     {
         load::sync_index_view(this_ed, cx);
     }
     let viewport = this_ed.list.viewport_bounds();
-    let cur_rev = this_ed.doc_rev;
+    let cur_rev = this_ed.doc_rev();
     let (source, drop) = {
         let Some(ix) = &mut this_ed.index_view else {
             return;
@@ -1496,7 +1505,6 @@ pub(super) fn index_drag_end(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut 
         if !drag.active {
             return;
         }
-        ix.suppress_next_click = true;
         let drag_rev = match &drag.source {
             IxDragSource::Entry { doc_rev, .. } | IxDragSource::Unlisted { doc_rev, .. } => {
                 *doc_rev
@@ -1526,7 +1534,7 @@ pub(super) fn index_drag_end(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut 
         let drop = hit_test_index_drop(
             pos,
             viewport,
-            &ix.row_bounds.borrow(),
+            &ix.row_bounds,
             &drag.source,
             &ix.scan,
             cur_rev,
@@ -1864,7 +1872,7 @@ pub(super) fn resolve_folder_index_target(
 pub(super) fn hit_test_index_drop(
     pos: Point<Pixels>,
     viewport: Bounds<Pixels>,
-    row_bounds: &HashMap<String, PaintedRowBound>,
+    row_bounds: &HitMap<HashMap<String, PaintedRowBound>>,
     source: &IxDragSource,
     scan: &IndexScan,
     cur_doc_rev: u64,
@@ -1884,10 +1892,8 @@ pub(super) fn hit_test_index_drop(
     if src_rev != cur_doc_rev {
         return None;
     }
-    for (target_ix_id, rb) in row_bounds {
-        if rb.doc_rev != cur_doc_rev {
-            continue;
-        }
+    let rows = row_bounds.get(cur_doc_rev)?;
+    for (target_ix_id, rb) in rows.iter() {
         let b = rb.bounds;
         if pos.x < b.left() || pos.x > b.right() || pos.y < b.top() || pos.y > b.bottom() {
             continue;
@@ -2362,16 +2368,11 @@ pub(super) fn open_index_ctx_menu_by_keyboard(
     {
         return false;
     }
+    let rev = this_ed.doc_rev();
     let Some((focused_id, focused_bounds, slot_ix)) = this_ed.index_view.as_ref().and_then(|ix| {
         let id = ix.focused_ix_id.clone()?;
         let slot_ix = slots::live_hierarchy(ix).index_of_id(&id);
-        let fb = ix
-            .focused_row_bounds
-            .borrow()
-            .as_ref()
-            .filter(|(k, _)| k == &id)
-            .map(|(_, b)| *b)
-            .or_else(|| ix.row_bounds.borrow().get(&id).map(|rb| rb.bounds));
+        let fb = ix.painted_row(&id, rev);
         Some((id, fb, slot_ix))
     }) else {
         return false;

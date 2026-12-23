@@ -1285,8 +1285,15 @@ mod render_io {
             move |_, cx| {
                 let ed = crate::editor::state_tests::test_editor(hub, "# Hub\n\nBody.\n", cx);
                 let style = ed.read(cx).style.clone();
+                let tab = ed.downgrade();
+                let tab_path = ed.read(cx).file.clone();
                 let peek_host = NotePeekHost {
-                    on_open_tab_doc: Rc::new(|_, _, _| None),
+                    on_open_tab_doc: Rc::new(move |path, need_source, cx| {
+                        if !marklore_core::backlinks::same_path(path, &tab_path) {
+                            return None;
+                        }
+                        Some(crate::linkpreview::LivePreviewDoc::of(tab.upgrade()?.read(cx), need_source))
+                    }),
                     on_open_note: Rc::new(|_, _, _, _| {}),
                     on_open_link: Rc::new(|_, _, _, _| {}),
                     on_open_diagram: Rc::new(|_, _, _| {}),
@@ -1398,6 +1405,97 @@ mod render_io {
         assert!(vcx.update(|_, cx| ed.read(cx).backlinks.card.is_none()));
         assert!(vcx.update(|w, cx| ed.read(cx).focus.is_focused(w)));
 
+        // A card entry naming this very tab must not read the tab from
+        // inside its own update. The index normally filters self links.
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.backlinks.targets[0].groups[0].1[0].source = hub.clone();
+            e.open_backlinks_card(0, true, anchor_top, cx).unwrap();
+            e.peek_backlink_entry(0, true, w, cx);
+        }));
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| peek.read(cx).is_backlink_active()));
+        assert_eq!(vcx.update(|_, cx| peek.read(cx).active_path().map(PathBuf::from)), Some(hub));
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.close_backlinks_card(cx)));
+
+        let lib = vcx.update(|_, cx| cx.new(|cx| crate::backlinks::LibraryIndex::new(vec![dir.clone()], vec![], cx)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| ed.update(cx, |e, cx| {
+            e.open_backlinks_card(0, true, anchor_top, cx).unwrap();
+        }));
+        vcx.run_until_parked();
+        let waiting = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| ed.read(cx).backlinks.card.as_ref().unwrap().peek.is_waiting())
+        };
+        let hover_first = |vcx: &mut gpui::VisualTestContext| {
+            let pos = vcx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                ed.read(cx).backlinks.card.as_ref().unwrap().row_bounds.borrow()[&0].center()
+            });
+            vcx.simulate_mouse_move(pos, None, gpui::Modifiers { control: true, ..Default::default() });
+            assert!(waiting(vcx));
+            pos
+        };
+        let stays_closed = |vcx: &mut gpui::VisualTestContext| {
+            vcx.executor().advance_clock(crate::shell_style::motion::LINK_PREVIEW_CTRL * 2);
+            vcx.run_until_parked();
+            assert!(!waiting(vcx));
+            assert!(!vcx.update(|_, cx| peek.read(cx).is_backlink_active()));
+        };
+
+        // Two incoming links before and after, but a different first entry.
+        hover_first(vcx);
+        vcx.update(|_, cx| ed.update(cx, |e, cx| {
+            e.attach_library_index(lib, cx);
+            assert_eq!(e.backlinks.targets[0].own_count, 2);
+            assert_eq!(e.backlinks.targets[0].groups[0].1[0].name, "alpha.md");
+        }));
+        assert!(!waiting(vcx));
+        stays_closed(vcx);
+
+        hover_first(vcx);
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.set_shell_modal_open(true, cx)));
+        stays_closed(vcx);
+        vcx.update(|_, cx| ed.update(cx, |e, cx| {
+            e.set_shell_modal_open(false, cx);
+            let target = &mut e.backlinks.targets[0];
+            let entries = &mut target.groups[0].1;
+            let entry = entries[0].clone();
+            entries.resize(24, entry);
+            target.count = entries.len();
+            target.own_count = target.count;
+            cx.notify();
+        }));
+        vcx.run_until_parked();
+
+        // A layout scroll can move the row without a wheel or pointer event.
+        let pos = hover_first(vcx);
+        vcx.update(|_, cx| ed.update(cx, |e, cx| {
+            e.backlinks.card.as_ref().unwrap().scroll.scroll_to_item(20);
+            cx.notify();
+        }));
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| {
+            let open = ed.read(cx).backlinks.card.as_ref().unwrap();
+            !open.row_bounds.borrow().get(&0).is_some_and(|b| b.contains(&pos))
+        }));
+        stays_closed(vcx);
+        vcx.update(|_, cx| ed.update(cx, |e, cx| {
+            e.backlinks.card.as_ref().unwrap().scroll.scroll_to_item(0);
+            cx.notify();
+        }));
+        vcx.run_until_parked();
+
+        // A wheel event inside the card cancels even before layout changes.
+        let position = hover_first(vcx);
+        vcx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Lines(point(0.0, -2.0)),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: Default::default(),
+        });
+        assert!(!waiting(vcx));
+        stays_closed(vcx);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

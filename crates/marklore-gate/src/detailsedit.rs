@@ -229,7 +229,7 @@ impl Editor {
         let ed = this.clone();
         let fold_path = path.clone();
         let marker_path = path.clone();
-        let paint_rev = self.doc_rev;
+        let paint_rev = self.doc_rev();
         let fold_hits = self.fold_hits.clone();
         let chrome_key = format!("details:{}:{path:?}", this.entity_id());
         let marker_id: ElementId = SharedString::from(format!("{chrome_key}:btn")).into();
@@ -367,7 +367,7 @@ impl Editor {
             Some(crate::motion::FoldClip::new(owner_id, fold_key, frame, inner.into_any_element()).into_any_element())
         } else if !fold.folded {
             let record_key = fold_key;
-            let record_rev = self.doc_rev;
+            let record_rev = self.doc_rev();
             let body_col = div()
                 .relative()
                 .w_full()
@@ -520,7 +520,7 @@ impl Editor {
             crate::motion::fold_set_anchor(owner, fold_path.block);
             crate::motion::fold_start(
                 owner,
-                self.doc_rev,
+                self.doc_rev(),
                 self.modes.mode as u8,
                 crate::motion::FoldKey::Details(fold_path.clone()),
                 !actual_folded,
@@ -721,7 +721,7 @@ impl Editor {
         self.active = None;
         self.bump_rev();
         self.footnotes = std::sync::Arc::new(marklore_core::footnotes::FootnoteIndex::build(&self.doc));
-        self.footnotes_rev = self.doc_rev;
+        self.footnotes_rev = self.doc_rev();
         self.invalidate_places_cache();
         self.refresh_dirty(&self.doc.save());
         true
@@ -805,7 +805,7 @@ impl Editor {
         let p = crate::theme::palette();
         let ed = this.clone();
         let click_path = path.clone();
-        let paint_rev = self.doc_rev;
+        let paint_rev = self.doc_rev();
         let size = s.size * 0.85;
         let mut col = div()
             .w_full()
@@ -865,7 +865,7 @@ impl Editor {
         Some(crate::rawdraw::html::HtmlSelectCtx {
             editor: this.clone(),
             raw_path: path.clone(),
-            paint_rev: self.doc_rev,
+            paint_rev: self.doc_rev(),
             slots,
             open_overrides: Rc::new(self.doc.html_details_overrides(path)),
             active_details: Rc::new(active_details),
@@ -902,7 +902,7 @@ impl Editor {
             return el;
         }
         let has_slots = self.doc.raw_html_has_text_slots(path);
-        let (ed, click_path, paint_rev) = (this.clone(), path.clone(), self.doc_rev);
+        let (ed, click_path, paint_rev) = (this.clone(), path.clone(), self.doc_rev());
         div()
             .w_full()
             .when(self.editable && !has_slots, |d| d.cursor(gpui::CursorStyle::PointingHand))

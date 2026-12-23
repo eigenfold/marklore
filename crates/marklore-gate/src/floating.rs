@@ -303,7 +303,28 @@ impl FloatSlot {
     }
 }
 
-type BoundsCell = Rc<Cell<Option<Bounds<Pixels>>>>;
+pub(crate) type BoundsCell = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+/// A child that stores where its parent was painted in `cell`, border
+/// excluded. It is pinned to the parent's corner: without an inset it would
+/// start inside the parent's padding, or below its last child. `probe` names
+/// the surface to the shot build's font check.
+pub(crate) fn record_bounds(cell: BoundsCell, probe: Option<&'static str>) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |painted, _, window, _| {
+            cell.set(Some(painted));
+            #[cfg(feature = "shot")]
+            if let Some(name) = probe {
+                crate::chromefont::record(name, window.text_style().font_family.as_ref(), false);
+            }
+            #[cfg(not(feature = "shot"))]
+            let _ = (window, probe);
+        },
+    )
+    .absolute()
+    .inset_0()
+}
 
 /// The host of an anchored popup: places `body` by `spec` (`spec.size` is
 /// the estimate until the popup is measured), gives it its `Popup::surface`,
@@ -366,7 +387,8 @@ impl<'a> AnchoredOverlay<'a> {
     }
 }
 
-fn mount_with_margin(origin: Point<Pixels>, margin: f32, z: usize, child: impl IntoElement) -> AnyElement {
+/// Mounts a floating surface in window coordinates, kept `margin` inside the window.
+pub(crate) fn mount_with_margin(origin: Point<Pixels>, margin: f32, z: usize, child: impl IntoElement) -> AnyElement {
     deferred(
         anchored()
             .position_mode(AnchoredPositionMode::Window)

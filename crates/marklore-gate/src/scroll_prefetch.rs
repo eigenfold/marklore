@@ -99,7 +99,7 @@ impl ScrollPrefetch {
         let broken = ed.broken_link_dests();
         let (scale_factor, subpixel_override) = preraster;
         let sig: PrefetchSig = (
-            ed.doc_rev,
+            ed.doc_rev(),
             settings_revision(),
             theme.is_dark(),
             f32::from(ed.style.size).to_bits(),

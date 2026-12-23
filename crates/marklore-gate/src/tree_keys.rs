@@ -4,7 +4,7 @@ use std::path::Path;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, KeyBinding, Keystroke, MouseButton, Pixels, Point,
-    ScrollStrategy, Window, actions, div, point, px,
+    Window, actions, div, point, px,
 };
 
 use super::Tree;
@@ -276,7 +276,7 @@ pub(super) fn open_tree_menu_by_keyboard(
         let top = tree.focused_folder.is_none() && row.entry.directory && row.depth == 0;
         let row_bounds = tree.row_bounds.borrow().get(&path).copied();
         if row_bounds.is_none() {
-            tree.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+            tree.hierarchy.reveal_index(ix);
         }
         let list_bounds = tree.scroll.0.borrow().base_handle.bounds();
         let pos = tree_row_menu_anchor(row_bounds, list_bounds);
@@ -285,7 +285,7 @@ pub(super) fn open_tree_menu_by_keyboard(
         return;
     };
 
-    shell.dismiss_sidebar_preview(cx);
+    shell.dismiss_list_peek(cx);
     if let Some(tree) = shell.tree.as_mut() {
         tree.kb_tip = false;
         tree.focus_index_btn = false;
