@@ -512,7 +512,7 @@ impl Document {
     fn gap_after(
         &self, i: usize, cur: &Resolved<'_>, next: Option<&Resolved<'_>>, default_gap: &'static str,
     ) -> &str {
-        let Some((_, next_slot, next_same, next_kept)) = next else {
+        let Some((next_text, next_slot, next_same, next_kept)) = next else {
             return self.slots.last().map_or("\n", |s| s.gap.as_str());
         };
         let (text, Some(k), same, kept) = cur else { return default_gap };
@@ -528,7 +528,7 @@ impl Document {
             && ((*same && *next_same && (*kept || !text.starts_with('<')))
                 || is_index_run(block)
                 || is_index_run(after))
-            && ((*kept && *next_kept) || !matches!(block, Block::Paragraph(_)) || !joins_text_above(after, false));
+            && ((*kept && *next_kept) || !matches!(block, Block::Paragraph(_)) || !joins_text_above(after, next_text));
         if tight { gap } else { default_gap }
     }
 

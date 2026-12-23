@@ -6,7 +6,7 @@
 
 use crate::doc::{Document, Entry};
 use crate::edit::{Caret, Step, TextPath, block_at_mut, sibling_before};
-use crate::merge::splices_apart;
+use crate::merge::splices_apart_paired;
 use crate::model::{Block, RawKind};
 use crate::read::{parse_blocks, parse_blocks_depth, split};
 use crate::write::{write_inlines, write_paragraph_inlines, write_with};
@@ -286,6 +286,15 @@ pub fn write_quote(children: &[Block]) -> String {
 /// `origin_source` when that reads back as the same parsed tree, preserving
 /// lazy continuation lines, `>no-space`, and untouched inner blocks.
 pub fn merge_quote(origin_source: &str, origin_children: &[Block], node_children: &[Block]) -> String {
+    merge_quote_paired(origin_source, origin_children, node_children, None)
+}
+
+pub(crate) fn merge_quote_paired(
+    origin_source: &str,
+    origin_children: &[Block],
+    node_children: &[Block],
+    pairing: Option<&crate::merge::ListPairing<'_>>,
+) -> String {
     if origin_children == node_children {
         return origin_source.to_string();
     }
@@ -300,7 +309,7 @@ pub fn merge_quote(origin_source: &str, origin_children: &[Block], node_children
 
     if let Some(spaced) = crate::merge::spaced_as(origin_children, node_children) {
         let (before, after) = (serialize_quote(origin_children, false), serialize_quote(&spaced, false));
-        for cand in splices_apart(origin_source, &before, &after) {
+        for cand in splices_apart_paired(origin_source, &before, &after, pairing) {
             let blocks = parse_blocks(&cand);
             if let [Block::Quote(children)] = blocks.as_slice()
                 && crate::write::same_blocks(target_parsed, children)
@@ -310,10 +319,11 @@ pub fn merge_quote(origin_source: &str, origin_children: &[Block], node_children
             }
         }
     }
-    for cand in splices_apart(
+    for cand in splices_apart_paired(
         origin_source,
         &serialize_quote(origin_children, false),
         &serialize_quote(node_children, false),
+        pairing,
     ) {
         if reads_as_quote(&cand, target_parsed) {
             return cand;
@@ -321,7 +331,7 @@ pub fn merge_quote(origin_source: &str, origin_children: &[Block], node_children
     }
     let after = write_quote(node_children);
     let before = write_quote(origin_children);
-    for cand in splices_apart(origin_source, &before, &after) {
+    for cand in splices_apart_paired(origin_source, &before, &after, pairing) {
         if reads_as_quote(&cand, target_parsed) {
             return cand;
         }

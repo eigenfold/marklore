@@ -1324,6 +1324,7 @@ fn prepare_export_source(src: &str) -> PreparedExport {
 
 fn try_columns_parse(
     parse_src: &str,
+    orig_src: &str,
     events: &[(Event<'_>, std::ops::Range<usize>)],
     scope_end: usize,
     i: usize,
@@ -1337,7 +1338,7 @@ fn try_columns_parse(
     let len = columns.containers.len_at(start)?;
     let end_off = start + len;
     let next_i = columns.closing_sibling(parse_src, events, scope_end, i, start, end_off)?;
-    let mut cols = columns.containers.parse_at(start)?;
+    let mut cols = columns.containers.parse_at(start, orig_src)?;
     for col in &mut cols {
         col.body = unmask(&col.body, marker);
     }
@@ -1353,9 +1354,15 @@ fn try_columns_block(
     if ctx.footnotes.column_depth >= crate::columns::MAX_COL_DEPTH {
         return Ok(None);
     }
-    let Some((cols, next_i)) =
-        try_columns_parse(buf.parse_src, events, events.len(), i, buf.marker, buf.columns)
-    else {
+    let Some((cols, next_i)) = try_columns_parse(
+        buf.parse_src,
+        buf.orig_src,
+        events,
+        events.len(),
+        i,
+        buf.marker,
+        buf.columns,
+    ) else {
         return Ok(None);
     };
     Ok(Some((render_columns(&cols, ctx)?, next_i)))
@@ -1414,8 +1421,15 @@ fn collect_footnote_defs(
             }
             Event::Start(Tag::HtmlBlock) => {
                 if ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH
-                    && let Some((cols, next_i)) =
-                        try_columns_parse(&prep.parse_src, events, events.len(), i, prep.marker, columns)
+                    && let Some((cols, next_i)) = try_columns_parse(
+                        &prep.parse_src,
+                        &prep.orig_src,
+                        events,
+                        events.len(),
+                        i,
+                        prep.marker,
+                        columns,
+                    )
                 {
                     for col in cols {
                         let cprep = prepare_export_source(&col.body);
@@ -1448,19 +1462,37 @@ fn collect_footnote_defs(
 fn parse_nested_events<'a>(
     src: &'a str,
     ref_defs: &crate::refdefs::RefDefs,
+    marker: Option<char>,
 ) -> Vec<(Event<'a>, std::ops::Range<usize>)> {
     if ref_defs.is_empty() {
-        Parser::new_ext(src, read_options()).into_offset_iter().collect()
-    } else {
-        let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
-            ref_defs
-                .get(&broken.reference)
-                .map(|(dest, title)| (dest.to_string().into(), title.to_string().into()))
-        };
+        return Parser::new_ext(src, read_options()).into_offset_iter().collect();
+    }
+    let mut cb = |broken: pulldown_cmark::BrokenLink<'_>| {
+        let key = unmask(&broken.reference, marker);
+        ref_defs
+            .get(&key)
+            .map(|(dest, title)| (dest.to_string().into(), title.to_string().into()))
+    };
+    let mut events: Vec<_> =
         Parser::new_with_broken_link_callback(src, read_options(), Some(&mut cb))
             .into_offset_iter()
-            .collect()
+            .collect();
+    // Whole-note definitions take precedence over any local definition seen in a reparsed fragment.
+    for (event, _) in &mut events {
+        if let Event::Start(
+            Tag::Link { link_type, dest_url, title, id }
+            | Tag::Image { link_type, dest_url, title, id },
+        ) = event
+            && matches!(link_type, LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut)
+        {
+            let label = unmask(id, marker);
+            if let Some((dest, t)) = ref_defs.get(&label) {
+                *dest_url = dest.to_string().into();
+                *title = t.to_string().into();
+            }
+        }
     }
+    events
 }
 
 /// Whether a summary label can be rendered as Markdown (`is_summary_label`).
@@ -1477,7 +1509,8 @@ fn validate_inline_markdown(src: &str, markdown_label: bool, ref_defs: &crate::r
     }
     let wrapped = format!("x {src}");
     let prep = prepare_export_source(&wrapped);
-    let events = parse_nested_events(&prep.parse_src, ref_defs);
+    let _cjk_guard = CjkMapGuard(EXPORT_CJK_MAP.with(|c| c.replace(prep.cjk_map.clone())));
+    let events = parse_nested_events(&prep.parse_src, ref_defs, prep.marker);
     matches!(events.first().map(|(e, _)| e), Some(Event::Start(Tag::Paragraph)))
         && events.len() >= 2
         && skip_event(&events, 0) == events.len()
@@ -1496,7 +1529,7 @@ fn render_inline_markdown(
     let prep = prepare_export_source(&wrapped);
     let prev_cjk = EXPORT_CJK_MAP.with(|c| c.replace(prep.cjk_map.clone()));
     let _cjk_guard = CjkMapGuard(prev_cjk);
-    let events = parse_nested_events(&prep.parse_src, &ctx.footnotes.ref_defs);
+    let events = parse_nested_events(&prep.parse_src, &ctx.footnotes.ref_defs, prep.marker);
     let columns = ColumnEvents::new(&prep.parse_src);
     let buf = ParseBuf {
         in_table_cell: false,
@@ -1521,7 +1554,7 @@ fn render_nested_markdown(src: &str, ctx: &mut ExportContext<'_>) -> Result<Stri
     let prep = prepare_export_source(src);
     let prev_cjk = EXPORT_CJK_MAP.with(|c| c.replace(prep.cjk_map.clone()));
     let _cjk_guard = CjkMapGuard(prev_cjk);
-    let events = parse_nested_events(&prep.parse_src, &ctx.footnotes.ref_defs);
+    let events = parse_nested_events(&prep.parse_src, &ctx.footnotes.ref_defs, prep.marker);
     let columns = ColumnEvents::new(&prep.parse_src);
     let labels = markdown_labels(&prep, &events, &columns, &ctx.footnotes);
     let buf = ParseBuf {
@@ -1805,7 +1838,15 @@ fn html_block_state(
             }
             i = end;
         } else if split_columns
-            && let Some((_, next)) = try_columns_parse(buf.parse_src, events, events.len(), i, buf.marker, buf.columns)
+            && let Some((_, next)) = try_columns_parse(
+                buf.parse_src,
+                buf.orig_src,
+                events,
+                events.len(),
+                i,
+                buf.marker,
+                buf.columns,
+            )
         {
             i = next;
         } else {
@@ -1849,6 +1890,7 @@ fn render_split_inlines(
     buf: &ParseBuf<'_>,
     inner_ev: &[(Event<'_>, std::ops::Range<usize>)],
     wrap_p: bool,
+    mut outer_html: Option<&mut HtmlBlockState>,
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
     let splits: Vec<(usize, String)> = inner_ev
@@ -1860,14 +1902,15 @@ fn render_split_inlines(
         if let Some(img_para) = try_render_image_paragraph(buf, inner_ev, ctx, wrap_p)? {
             return Ok(img_para);
         }
+        let mut html_state = HtmlBlockState::default();
         if wrap_p {
-            let html = render_inlines(buf, inner_ev, ctx)?;
+            let html = render_inlines_with(buf, inner_ev, ctx, &mut html_state, outer_html)?;
             if is_anchor_only_inline(&html) {
                 return Ok(format!("<p class=\"anchor-only\">{html}</p>\n"));
             }
             return Ok(format!("<p>{html}</p>\n"));
         }
-        return render_inlines(buf, inner_ev, ctx);
+        return render_inlines_with(buf, inner_ev, ctx, &mut html_state, outer_html);
     }
 
     let mut out = String::new();
@@ -1876,7 +1919,8 @@ fn render_split_inlines(
     let flush_seg = |slice: &[(Event<'_>, std::ops::Range<usize>)],
                      out: &mut String,
                      ctx: &mut ExportContext<'_>,
-                     html_state: &mut HtmlBlockState|
+                     html_state: &mut HtmlBlockState,
+                     outer_html: &mut Option<&mut HtmlBlockState>|
      -> Result<(), ExportError> {
         let mut a = 0usize;
         let mut b = slice.len();
@@ -1893,14 +1937,14 @@ fn render_split_inlines(
                 return Ok(());
             }
             if wrap_p {
-                let html = render_inlines_with(buf, sub, ctx, html_state)?;
+                let html = render_inlines_with(buf, sub, ctx, html_state, outer_html.as_deref_mut())?;
                 if is_anchor_only_inline(&html) {
                     out.push_str(&format!("<p class=\"anchor-only\">{html}</p>\n"));
                 } else {
                     out.push_str(&format!("<p>{html}</p>\n"));
                 }
             } else {
-                out.push_str(&render_inlines_with(buf, sub, ctx, html_state)?);
+                out.push_str(&render_inlines_with(buf, sub, ctx, html_state, outer_html.as_deref_mut())?);
                 out.push('\n');
             }
         }
@@ -1908,7 +1952,7 @@ fn render_split_inlines(
     };
 
     for (k, tex) in splits {
-        flush_seg(&inner_ev[seg_start..k], &mut out, ctx, &mut html_state)?;
+        flush_seg(&inner_ev[seg_start..k], &mut out, ctx, &mut html_state, &mut outer_html)?;
         let f = ctx.formulas.render(tex.trim(), true);
         if let Some(w) = f.warning {
             ctx.push_warning(w);
@@ -1916,7 +1960,7 @@ fn render_split_inlines(
         out.push_str(&format!("<div class=\"math-block\">{}</div>\n", f.html));
         seg_start = k + 1;
     }
-    flush_seg(&inner_ev[seg_start..], &mut out, ctx, &mut html_state)?;
+    flush_seg(&inner_ev[seg_start..], &mut out, ctx, &mut html_state, &mut outer_html)?;
     Ok(out)
 }
 
@@ -2000,7 +2044,7 @@ fn render_single_block(
     match &events[0].0 {
         Event::Start(Tag::Paragraph) => {
             let inner_ev = &events[1..events.len() - 1];
-            render_split_inlines(buf, inner_ev, true, ctx)
+            render_split_inlines(buf, inner_ev, true, Some(html_state), ctx)
         }
         Event::Start(Tag::Heading { level, .. }) => {
             let lvl = (*level as u8).saturating_add(ctx.heading_shift).min(6);
@@ -2319,7 +2363,7 @@ fn render_inlines_for_heading(
     ctx: &mut ExportContext<'_>,
 ) -> Result<(String, String, String), ExportError> {
     let mut html_state = HtmlBlockState::in_heading();
-    let html = render_inlines_with(buf, events, ctx, &mut html_state)?;
+    let html = render_inlines_with(buf, events, ctx, &mut html_state, None)?;
     let plain = heading_plain_text(events, buf.marker, buf.math_tokens);
     let toc_label = strip_links_and_ids(&html);
     Ok((html, plain, toc_label))
@@ -2388,7 +2432,7 @@ fn render_inlines(
     ctx: &mut ExportContext<'_>,
 ) -> Result<String, ExportError> {
     let mut html_state = HtmlBlockState::default();
-    render_inlines_with(buf, events, ctx, &mut html_state)
+    render_inlines_with(buf, events, ctx, &mut html_state, None)
 }
 
 fn render_inlines_with(
@@ -2396,6 +2440,7 @@ fn render_inlines_with(
     events: &[(Event<'_>, std::ops::Range<usize>)],
     ctx: &mut ExportContext<'_>,
     html_state: &mut HtmlBlockState,
+    mut outer_html: Option<&mut HtmlBlockState>,
 ) -> Result<String, ExportError> {
     let closed_folds = closed_inline_folds(events);
     let marker = buf.marker;
@@ -2557,6 +2602,7 @@ fn render_inlines_with(
                         link_depth > 0,
                         &mut out,
                         true,
+                        outer_html.as_deref_mut(),
                         ctx,
                     );
                 }

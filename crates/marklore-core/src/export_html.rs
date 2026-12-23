@@ -816,7 +816,7 @@ pub(super) fn render_html_block(
             continue;
         }
         i += 1;
-        state.emit_tag(part, at, never_closed, false, &mut out, false, ctx);
+        state.emit_tag(part, at, never_closed, false, &mut out, false, None, ctx);
     }
     out.push_str(&escape_html(&decode_entities(&trimmed[text_start..])));
     if out.trim().is_empty() {
@@ -1414,7 +1414,7 @@ fn flush_item_inlines(
     html_state: &mut HtmlBlockState, out: &mut String, ctx: &mut ExportContext<'_>,
 ) -> Result<(), ExportError> {
     let outer = std::mem::take(&mut ctx.left_out_closers);
-    let res = super::render_split_inlines(buf, slice, wrap_p, ctx);
+    let res = super::render_split_inlines(buf, slice, wrap_p, Some(html_state), ctx);
     let closers = std::mem::replace(&mut ctx.left_out_closers, outer);
     let mut html = res?;
     super::close_after_text(closers, html_state, &mut html);
@@ -1444,7 +1444,7 @@ pub(super) fn try_reparsed_quote(
         .any(|(ev, r)| matches!(ev, Event::Start(Tag::HtmlBlock)) && buf.markdown_labels.contains(&r.start));
     let prep = super::prepare_export_source(&inner);
     let _cjk_guard = super::CjkMapGuard(super::EXPORT_CJK_MAP.with(|c| c.replace(prep.cjk_map.clone())));
-    let inner_events = super::parse_nested_events(&prep.parse_src, &ctx.footnotes.ref_defs);
+    let inner_events = super::parse_nested_events(&prep.parse_src, &ctx.footnotes.ref_defs, prep.marker);
     let columns = ColumnEvents::new(&prep.parse_src);
     let (prev_qdepth, prev_rdepth) = (ctx.footnotes.quote_depth, ctx.footnotes.quote_reparse_depth);
     ctx.footnotes.quote_depth = prev_qdepth.saturating_add(layers);
@@ -1907,7 +1907,7 @@ impl HtmlBlockState {
         for token in HtmlTokens::whole_block(raw).collect() {
             let Some(tag) = token.tag else { continue };
             let name = tag.name.to_ascii_lowercase();
-            self.step_tag(tag.closing, name, tag.self_close, (block, token.start), false, &mut closed, None);
+            self.step_tag(tag.closing, name, tag.self_close, (block, token.start), false, &mut closed, None, None);
             if markdown_label {
                 break; // The rest of the block is its label.
             }
@@ -1939,7 +1939,14 @@ impl HtmlBlockState {
                     if parse_export_img_tag(&raw).is_some() {
                         true
                     } else {
-                        text.track_inline(&raw, (0, i), link_depth > 0, &mut out, &mut left_out);
+                        text.track_inline(
+                            &raw,
+                            (0, i),
+                            link_depth > 0,
+                            &mut out,
+                            &mut left_out,
+                            (!in_heading).then_some(self),
+                        );
                         is_visible_void_html(&raw)
                     }
                 }
@@ -1984,6 +1991,7 @@ impl HtmlBlockState {
         self.open.iter().any(|(name, _, live)| *live && name == target)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_tag(
         &mut self,
         closing: bool,
@@ -1993,6 +2001,7 @@ impl HtmlBlockState {
         in_link: bool,
         out: &mut String,
         mut left_out: Option<&mut Vec<String>>,
+        outer: Option<&mut HtmlBlockState>,
     ) -> bool {
         if !ALLOWED_HTML_TAGS.contains(&name.as_str()) {
             return !closing && name == "input";
@@ -2001,7 +2010,10 @@ impl HtmlBlockState {
             if closing {
                 return false;
             }
-            if name == "col" && !self.has_live("table") {
+            if name == "col"
+                && !self.has_live("table")
+                && (self.has_open_table() || !outer.as_deref().is_some_and(|o| o.has_live("table")))
+            {
                 return false;
             }
             return true;
@@ -2010,6 +2022,15 @@ impl HtmlBlockState {
             return match self.close_tracked(&name, out) {
                 Some(live) => live,
                 None => {
+                    if is_table_part(&name)
+                        && !self.has_open_table()
+                        && let Some(outer) = outer
+                        && outer.has_open_table()
+                        && outer.counts.get(&name).copied().unwrap_or_default() > 0
+                    {
+                        self.close_inline_open(out);
+                        return outer.close_tracked(&name, out) == Some(true);
+                    }
                     if let Some(lo) = left_out.as_deref_mut() {
                         lo.push(name);
                     }
@@ -2028,14 +2049,23 @@ impl HtmlBlockState {
             return live;
         }
         if is_table_part(&name) {
-            if !self.has_open_table() {
-                return false;
+            if self.has_open_table() {
+                let live = self.has_live("table");
+                if !self_close {
+                    self.open_with(name, at, live);
+                }
+                return live;
             }
-            let live = self.has_live("table");
-            if !self_close {
-                self.open_with(name, at, live);
+            if let Some(outer) = outer
+                && outer.has_open_table()
+            {
+                let live = outer.has_live("table");
+                if !self_close {
+                    outer.open_with(name, at, live);
+                }
+                return live;
             }
-            return live;
+            return false;
         }
         if (self.in_heading && is_heading_tag(&name)) || (in_link && name == "a") {
             if !self_close {
@@ -2049,11 +2079,26 @@ impl HtmlBlockState {
         true
     }
 
+    fn close_inline_open(&mut self, out: &mut String) {
+        while let Some((inner, _, live)) = self.open.pop() {
+            *self.counts.get_mut(&inner).unwrap() -= 1;
+            if live {
+                out.push_str(&format!("</{inner}>"));
+            }
+        }
+    }
+
     fn track_inline(
-        &mut self, raw: &str, at: TagAt, in_link: bool, out: &mut String, left_out: &mut Vec<String>,
+        &mut self,
+        raw: &str,
+        at: TagAt,
+        in_link: bool,
+        out: &mut String,
+        left_out: &mut Vec<String>,
+        outer: Option<&mut HtmlBlockState>,
     ) {
         if let Some((closing, name, _, self_close)) = tag_name_and_rest(raw.trim()) {
-            self.step_tag(closing, name, self_close, at, in_link, out, Some(left_out));
+            self.step_tag(closing, name, self_close, at, in_link, out, Some(left_out), outer);
         }
     }
 
@@ -2068,6 +2113,7 @@ impl HtmlBlockState {
         in_link: bool,
         out: &mut String,
         note_left_out: bool,
+        outer: Option<&mut HtmlBlockState>,
         ctx: &mut ExportContext<'_>,
     ) {
         let trimmed = raw.trim();
@@ -2079,7 +2125,7 @@ impl HtmlBlockState {
             return;
         };
         let left_out = note_left_out.then_some(&mut ctx.left_out_closers);
-        if !self.step_tag(closing, name.clone(), self_close, at, in_link, out, left_out) {
+        if !self.step_tag(closing, name.clone(), self_close, at, in_link, out, left_out, outer) {
             return;
         }
         let sanitized = sanitize_html_tag(raw, ctx, force_open);
@@ -3041,6 +3087,128 @@ mod tests {
         let crlf = lf.replace('\n', "\r\n");
         assert_eq!(article_of(lf), expected);
         assert_eq!(article_of(&crlf), expected);
+    }
+
+    #[test]
+    fn columns_inside_list_preserve_formulas_footnotes_pipes_and_cjk() {
+        let quoted = concat!(
+            "- intro\n\n",
+            "  <div class=\"columns\">\n",
+            "  <div class=\"column\">\n\n",
+            "  See \\(x\\) and ^[note].\n\n",
+            "  </div>\n",
+            "  </div>\n",
+        );
+        assert_eq!(
+            article_of(quoted),
+            concat!(
+                "<article><ul>\n<li><p>intro</p>\n",
+                "<div class=\"columns\">\n<div class=\"column\">\n",
+                "<p>See <span class=\"formula\"><span class=\"katex\">x</span></span> and ",
+                "<sup class=\"footnote-ref\"><a href=\"#fn1\" id=\"fnref1\">[1]</a></sup>.</p>\n",
+                "</div>\n</div>\n</li>\n</ul>\n",
+                "<hr class=\"footnotes-sep\">\n<section class=\"footnotes\">\n<ol class=\"footnotes-list\">\n",
+                "<li id=\"fn1\" class=\"footnote-item\"><p>note <a href=\"#fnref1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
+                "</ol>\n</section>\n",
+            ),
+        );
+
+        let rich_line = "  See \\(x\\), \\(|a|\\), ^[脚注 \\(|b|\\)], [^1], [^2], 中文，**定义：**foo.";
+        let rich_fn = "[^1]: 注释 \\(|c|\\)\n";
+        let rich_list = format!(
+            "- intro\n\n  <div class=\"columns\">\n  <div class=\"column\">\n\n{rich_line}\n\n  [^2]: 栏内 \\(|d|\\)\n\n  </div>\n  </div>\n\n{rich_fn}",
+        );
+        let rich_inner_html = concat!(
+            "<div class=\"columns\">\n<div class=\"column\">\n",
+            "<p>See <span class=\"formula\"><span class=\"katex\">x</span></span>, ",
+            "<span class=\"formula\"><span class=\"katex\">|a|</span></span>, ",
+            "<sup class=\"footnote-ref\"><a href=\"#fn1\" id=\"fnref1\">[1]</a></sup>, ",
+            "<sup class=\"footnote-ref\"><a href=\"#fn2\" id=\"fnref2\">[2]</a></sup>, ",
+            "<sup class=\"footnote-ref\"><a href=\"#fn3\" id=\"fnref3\">[3]</a></sup>, ",
+            "中文，<strong>定义：</strong>foo.</p>\n",
+            "</div>\n</div>\n",
+        );
+        let rich_footnotes = concat!(
+            "<hr class=\"footnotes-sep\">\n<section class=\"footnotes\">\n<ol class=\"footnotes-list\">\n",
+            "<li id=\"fn1\" class=\"footnote-item\"><p>脚注 <span class=\"formula\"><span class=\"katex\">|b|</span></span> <a href=\"#fnref1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
+            "<li id=\"fn2\" class=\"footnote-item\"><p>注释 <span class=\"formula\"><span class=\"katex\">|c|</span></span> <a href=\"#fnref2\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
+            "<li id=\"fn3\" class=\"footnote-item\"><p>栏内 <span class=\"formula\"><span class=\"katex\">|d|</span></span> <a href=\"#fnref3\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
+            "</ol>\n</section>\n",
+        );
+        assert_eq!(
+            article_of(&rich_list),
+            format!("<article><ul>\n<li><p>intro</p>\n{rich_inner_html}</li>\n</ul>\n{rich_footnotes}"),
+        );
+
+        let quote_line = "  See \\(x\\), \\(|a|\\), ^[脚注 \\(|b|\\)], [^1], 中文，**定义：**foo.";
+        let rich_quote_list = format!(
+            "> - intro\n>\n>   <div class=\"columns\">\n>   <div class=\"column\">\n>\n>{quote_line}\n>\n>   </div>\n>   </div>\n\n{rich_fn}",
+        );
+        let quote_inner_html = concat!(
+            "<div class=\"columns\">\n<div class=\"column\">\n",
+            "<p>See <span class=\"formula\"><span class=\"katex\">x</span></span>, ",
+            "<span class=\"formula\"><span class=\"katex\">|a|</span></span>, ",
+            "<sup class=\"footnote-ref\"><a href=\"#fn1\" id=\"fnref1\">[1]</a></sup>, ",
+            "<sup class=\"footnote-ref\"><a href=\"#fn2\" id=\"fnref2\">[2]</a></sup>, ",
+            "中文，<strong>定义：</strong>foo.</p>\n",
+            "</div>\n</div>\n",
+        );
+        let quote_footnotes = concat!(
+            "<hr class=\"footnotes-sep\">\n<section class=\"footnotes\">\n<ol class=\"footnotes-list\">\n",
+            "<li id=\"fn1\" class=\"footnote-item\"><p>脚注 <span class=\"formula\"><span class=\"katex\">|b|</span></span> <a href=\"#fnref1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
+            "<li id=\"fn2\" class=\"footnote-item\"><p>注释 <span class=\"formula\"><span class=\"katex\">|c|</span></span> <a href=\"#fnref2\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
+            "</ol>\n</section>\n",
+        );
+        assert_eq!(
+            article_of(&rich_quote_list),
+            format!("<article><blockquote>\n<ul>\n<li><p>intro</p>\n{quote_inner_html}</li>\n</ul>\n</blockquote>\n{quote_footnotes}"),
+        );
+    }
+
+    #[test]
+    fn reparsed_quote_keeps_whole_note_link_def_precedence() {
+        let with_outer = concat!(
+            "[r]: /first\n\n",
+            "> [go][r]\n>\n> [r]: /second\n>\n> Hello <span\n> title=\"a\">world</span>\n",
+        );
+        assert_eq!(
+            article_of(with_outer),
+            "<article><blockquote>\n<p><a href=\"/first\" rel=\"noreferrer\">go</a></p>\n<p>Hello <span title=\"a\">world</span></p>\n</blockquote>\n",
+        );
+
+        let only_inner = concat!(
+            "> [go][r]\n>\n> [r]: /second\n>\n> Hello <span\n> title=\"a\">world</span>\n",
+        );
+        assert_eq!(
+            article_of(only_inner),
+            "<article><blockquote>\n<p><a href=\"/second\" rel=\"noreferrer\">go</a></p>\n<p>Hello <span title=\"a\">world</span></p>\n</blockquote>\n",
+        );
+    }
+
+    #[test]
+    fn raw_html_table_spanning_paragraphs_keeps_cell_boundary() {
+        let raw_tbl = "<table><tr><td>\n\nA</td><td>B\n\n</td></tr></table>\n";
+        assert_eq!(
+            article_of(raw_tbl),
+            "<article><table><tr><td>\n<p>A</td><td>B</p>\n</td></tr></table>\n",
+        );
+
+        // Export-generated Markdown tables stay isolated from raw cell tags.
+        let tbl_label = super::escape_html(crate::i18n::t("表格，可横向滚动"));
+        let md_tbl = "| H |\n| --- |\n| A</td><td>B |\n";
+        assert_eq!(
+            article_of(md_tbl),
+            format!(
+                "<article><div class=\"table-scroll folio-table-soft\" role=\"region\" aria-label=\"{tbl_label}\"><table>\n<thead>\n<tr>\n<th>H</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>A&lt;/td&gt;&lt;td&gt;B</td>\n</tr>\n</tbody>\n</table>\n</div>\n",
+            ),
+        );
+        let after_md_tbl = "| H |\n| --- |\n| x |\n\nA</td><td>B\n";
+        assert_eq!(
+            article_of(after_md_tbl),
+            format!(
+                "<article><div class=\"table-scroll folio-table-soft\" role=\"region\" aria-label=\"{tbl_label}\"><table>\n<thead>\n<tr>\n<th>H</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>x</td>\n</tr>\n</tbody>\n</table>\n</div>\n<p>AB</p>\n",
+            ),
+        );
     }
 
     #[test]
