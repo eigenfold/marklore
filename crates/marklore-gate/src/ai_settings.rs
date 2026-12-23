@@ -493,7 +493,7 @@ mod tests {
         use std::ffi::OsStr;
 
         let exe = Path::new(r"\\?\D:\Marklore\marklore-gate.exe");
-        let appdata_dir = r"C:\Users\me\AppData\Roaming\Marklore";
+        let appdata_dir = r"D:\AppData\Roaming\Marklore";
         let appdata_info = DataDirInfo {
             path: appdata_dir.into(),
             source: DataSource::AppData,

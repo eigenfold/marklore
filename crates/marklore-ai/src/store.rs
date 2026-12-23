@@ -12,6 +12,7 @@ use std::{
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use marklore_core::{
+    data_dir::{self, DataPaths},
     excluded::is_absolute_path,
     paths::strip_verbatim_prefix,
     treeops::{FileIdentity, is_under, moved_path_of, path_identity},
@@ -380,16 +381,25 @@ fn merge_marks_into(there: &mut Value, old: &Value, next: &str) {
 }
 
 #[derive(Clone, Debug)]
+enum RootGuard {
+    Unbound,
+    Bound {
+        id: Option<FileIdentity>,
+        paths: Option<DataPaths>,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub struct Store {
     folder: PathBuf,
-    root_id: Option<FileIdentity>,
+    guard: RootGuard,
 }
 
 impl Store {
     pub fn new(folder: impl Into<PathBuf>) -> Self {
         Self {
             folder: folder.into(),
-            root_id: None,
+            guard: RootGuard::Unbound,
         }
     }
 
@@ -402,13 +412,51 @@ impl Store {
     }
 
     pub(crate) fn bind_root(mut self) -> Self {
-        self.root_id = path_identity(self.data_root());
+        if matches!(self.guard, RootGuard::Unbound) {
+            self.guard = RootGuard::Bound {
+                id: path_identity(self.data_root()),
+                paths: None,
+            };
+        }
+        self
+    }
+
+    pub(crate) fn bind_paths(mut self, paths: DataPaths) -> Self {
+        self.guard = RootGuard::Bound {
+            id: path_identity(self.data_root()),
+            paths: Some(paths),
+        };
         self
     }
 
     pub(crate) fn root_available(&self) -> bool {
         let root = self.data_root();
-        root.is_dir() && self.root_id.as_ref().is_none_or(|id| path_identity(root).as_ref() == Some(id))
+        if !root.is_dir() {
+            return false;
+        }
+        match &self.guard {
+            RootGuard::Unbound => true,
+            RootGuard::Bound { id, paths } => {
+                if !matches!(
+                    fs::symlink_metadata(root.join(data_dir::DISABLED_MARK)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound
+                ) {
+                    return false;
+                }
+                let Some(expected_id) = id.as_ref() else {
+                    return false;
+                };
+                path_identity(root).as_ref() == Some(expected_id)
+                    && paths.as_ref().is_none_or(DataPaths::is_still_active)
+            }
+        }
+    }
+
+    fn require_bound_root(&self) -> io::Result<()> {
+        if matches!(self.guard, RootGuard::Bound { .. }) && !self.root_available() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(())
     }
 
     /// Create only descendants. Even if the app retires the root during a
@@ -442,6 +490,7 @@ impl Store {
     }
 
     pub fn access(&self) -> Result<Value> {
+        self.require_bound_root()?;
         let value = read_json(&self.folder.join("access.json"))?.unwrap_or_default();
         Ok(json!({
             "libraries": value["libraries"].as_array().map(Vec::as_slice).unwrap_or_default(),
@@ -454,6 +503,7 @@ impl Store {
     }
 
     pub fn read_context(&self) -> Result<Option<Value>> {
+        self.require_bound_root()?;
         read_json(&self.folder.join("context.json"))
     }
 
@@ -476,11 +526,13 @@ impl Store {
     }
 
     pub fn marks_of(&self, file: &Path) -> Result<Value> {
+        self.require_bound_root()?;
         Ok(read_json(&self.marks_file(file)?)?
             .unwrap_or_else(|| json!({"file": file, "marks": []})))
     }
 
     pub fn all_marks(&self) -> Result<Vec<Value>> {
+        self.require_bound_root()?;
         Ok(records(&self.folder.join("marks"), |name| {
             name.len() == 16 && hex(name)
         })?
@@ -574,6 +626,7 @@ impl Store {
         if moves.is_empty() {
             return Ok(());
         }
+        self.require_bound_root()?;
         let moves_s = normalize_moves(moves);
         let mut first_err = None;
         let mut candidates = Vec::new();
@@ -735,6 +788,7 @@ impl Store {
         if paths.is_empty() {
             return Ok(());
         }
+        self.require_bound_root()?;
         let paths_s: Vec<String> = paths.iter().map(|p| plain_str(p)).collect();
         let gone = |file: &str| {
             let p = strip_verbatim_prefix(file);
@@ -805,10 +859,12 @@ impl Store {
     }
 
     pub fn get_proposal(&self, id: &str) -> Result<Option<Value>> {
+        self.require_bound_root()?;
         read_json(&named(&self.proposals_folder(), "proposal", id)?)
     }
 
     pub fn list_proposals(&self, now: i64) -> Result<Vec<Value>> {
+        self.require_bound_root()?;
         let mut proposals = Vec::new();
         for (path, value) in records(&self.proposals_folder(), valid_id)? {
             let done = date(&value["decided"]).or_else(|| date(&value["created"]));
@@ -871,6 +927,7 @@ impl Store {
     }
 
     pub fn get_run(&self, id: &str) -> Result<Option<Value>> {
+        self.require_bound_root()?;
         read_json(&self.run_file(id)?)
     }
 
@@ -889,6 +946,7 @@ impl Store {
     }
 
     pub fn list_runs(&self, now: i64) -> Result<Vec<Value>> {
+        self.require_bound_root()?;
         let mut runs = Vec::new();
         for (path, value) in records(&self.runs_folder(), valid_id)? {
             if date(&value["finished"]).is_some_and(|done| now - done > KEEP) {
@@ -910,10 +968,12 @@ impl Store {
     }
 
     pub fn remove_session(&self, id: &str) -> Result<()> {
+        self.require_bound_root()?;
         Ok(remove(&self.session_file(id)?)?)
     }
 
     pub fn live_sessions(&self, now: i64, alive: impl Fn(&Value) -> bool) -> Result<Vec<Value>> {
+        self.require_bound_root()?;
         let mut sessions = Vec::new();
         for (path, value) in records(&self.folder.join("sessions"), valid_id)? {
             let age = date(&value["alive"])

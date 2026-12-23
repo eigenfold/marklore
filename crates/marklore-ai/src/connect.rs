@@ -106,10 +106,17 @@ pub struct Connections {
     default_dir: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EntryDataDir {
+    Unset,
+    Absolute(PathBuf),
+    Relative,
+}
+
 struct Entry {
     command: Option<String>,
     args: Vec<String>,
-    data_dir: Option<PathBuf>,
+    data_dir: EntryDataDir,
 }
 
 impl Connections {
@@ -225,8 +232,12 @@ impl Connections {
                     .find(|(key, _)| key == DATA_DIR_ENV)
                     .map(|(_, value)| Path::new(value))
                     .or(self.default_dir.as_deref());
-                let target = entry.data_dir.as_deref().or(self.default_dir.as_deref());
-                if ours && same_dir(current, target) {
+                let dir_matches = match &entry.data_dir {
+                    EntryDataDir::Unset => same_dir(current, self.default_dir.as_deref()),
+                    EntryDataDir::Absolute(dir) => same_dir(current, Some(dir.as_path())),
+                    EntryDataDir::Relative => false,
+                };
+                if ours && dir_matches {
                     State::Ok
                 } else {
                     let command = entry.command.unwrap_or_default();
@@ -288,9 +299,20 @@ impl Connections {
     }
 }
 
-fn entry_dir<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Option<PathBuf> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    data_dir::resolve_mcp_env_dir(get(DATA_DIR_ENV).map(Into::into), get(LEGACY_DATA_DIR_ENV).map(Into::into), &cwd)
+fn non_blank(val: Option<&str>) -> Option<&str> {
+    val.filter(|s| !s.trim().is_empty())
+}
+
+fn entry_dir<'a>(get: impl Fn(&str) -> Option<&'a str>) -> EntryDataDir {
+    let Some(raw) = non_blank(get(DATA_DIR_ENV)).or_else(|| non_blank(get(LEGACY_DATA_DIR_ENV))) else {
+        return EntryDataDir::Unset;
+    };
+    let path = PathBuf::from(raw);
+    if data_dir::is_abs_env_path(&path) {
+        EntryDataDir::Absolute(path)
+    } else {
+        EntryDataDir::Relative
+    }
 }
 
 fn same_dir(a: Option<&Path>, b: Option<&Path>) -> bool {
@@ -495,6 +517,7 @@ mod tests {
         for kind in Kind::ALL {
             assert_eq!(c.connect(kind).unwrap().state, State::Ok);
             let original = fs::read_to_string(c.file(kind)).unwrap();
+            // The default folder is not written down: the entry follows a switch to portable mode.
             assert!(!original.contains(DATA_DIR_ENV));
             assert!(matches!(pinned.status(kind).state, State::Other { .. }));
             assert_eq!(fs::read_to_string(c.file(kind)).unwrap(), original);
@@ -507,6 +530,95 @@ mod tests {
             assert_eq!(pinned.connect(kind).unwrap().state, State::Ok);
             assert!(matches!(c.status(kind).state, State::Other { .. }));
             assert!(matches!(same.status(kind).state, State::Other { .. }));
+        }
+    }
+
+    #[test]
+    fn relative_data_dir_needs_reconnect_in_json_and_toml() {
+        let (_tmp, mut c) = fixture();
+        let cwd = std::env::current_dir().unwrap();
+        let abs_cwd = strip_verbatim_prefix(&cwd.to_string_lossy());
+        c.default_dir = Some(cwd);
+
+        let write_env = |kind: Kind, pairs: &[(&str, &str)]| {
+            let text = match kind {
+                Kind::Claude => {
+                    let env: Map<String, Value> = pairs
+                        .iter()
+                        .map(|(k, v)| ((*k).into(), Value::String((*v).into())))
+                        .collect();
+                    serde_json::to_string_pretty(&json!({
+                        "mcpServers": { NAME: { "type": "stdio", "command": c.setup.command, "args": c.setup.args, "env": env } }
+                    }))
+                    .unwrap()
+                }
+                Kind::Codex => {
+                    let env = pairs
+                        .iter()
+                        .map(|(k, v)| format!("{k} = {}", toml(v)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "[mcp_servers.{NAME}]\ncommand = {}\nargs = [\"--mcp\"]\nenv = {{ {env} }}\n",
+                        toml(&c.setup.command)
+                    )
+                }
+            };
+            fs::write(c.file(kind), &text).unwrap();
+            text
+        };
+
+        for kind in Kind::ALL {
+            if let Some(parent) = c.file(kind).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            for env in [
+                &[(DATA_DIR_ENV, ".")][..],
+                &[(DATA_DIR_ENV, "relative/data")][..],
+                &[(LEGACY_DATA_DIR_ENV, ".")][..],
+                &[(DATA_DIR_ENV, "  "), (LEGACY_DATA_DIR_ENV, ".")][..],
+                &[(DATA_DIR_ENV, "."), (LEGACY_DATA_DIR_ENV, abs_cwd.as_str())][..],
+            ] {
+                let raw = write_env(kind, env);
+                assert!(
+                    matches!(c.status(kind).state, State::Other { .. }),
+                    "expected Other for {kind:?} env {env:?}"
+                );
+                assert_eq!(fs::read_to_string(c.file(kind)).unwrap(), raw);
+            }
+
+            // Absolute MARKLORE_DATA_DIR overrides a relative legacy FOLIO_DATA_DIR.
+            write_env(kind, &[(DATA_DIR_ENV, abs_cwd.as_str()), (LEGACY_DATA_DIR_ENV, ".")]);
+            assert_eq!(c.status(kind).state, State::Ok);
+
+            // Reconnecting takes the relative entry out.
+            write_env(kind, &[(DATA_DIR_ENV, ".")]);
+            assert!(matches!(c.status(kind).state, State::Other { .. }));
+            assert_eq!(c.connect(kind).unwrap().state, State::Ok);
+            assert!(!fs::read_to_string(c.file(kind)).unwrap().contains(DATA_DIR_ENV));
+        }
+    }
+
+    #[test]
+    fn a_default_entry_follows_portable_mode_and_a_moved_app_reconnects() {
+        let (tmp, mut c) = fixture();
+        let default_dir = tmp.path().join("appdata");
+        let portable_dir = tmp.path().join("portable");
+        fs::create_dir(&default_dir).unwrap();
+        fs::create_dir(&portable_dir).unwrap();
+        c.default_dir = Some(default_dir);
+        // Portable mode switched on and the app started again: another default folder.
+        let mut portable = c.clone();
+        portable.default_dir = Some(portable_dir);
+        let mut moved = portable.clone();
+        moved.setup.command = tmp.path().join("moved").join("marklore-mcp.exe").to_string_lossy().into_owned();
+
+        for kind in Kind::ALL {
+            assert_eq!(c.connect(kind).unwrap().state, State::Ok);
+            assert_eq!(portable.status(kind).state, State::Ok);
+            assert!(matches!(moved.status(kind).state, State::Other { .. }));
+            assert_eq!(moved.connect(kind).unwrap().state, State::Ok);
+            assert!(matches!(portable.status(kind).state, State::Other { .. }));
         }
     }
 
