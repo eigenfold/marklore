@@ -2827,18 +2827,17 @@ mod tests {
         ];
         let table_closers = ["</table>", "</thead>", "</tbody>", "</tfoot>", "</tr>", "</th>", "</td>", "</caption>", "</colgroup>"];
         for close in stray_closers {
-            let empty_blk = if close == "</a>" { "<p></p>\n" } else { "" };
-            assert_eq!(article_of(&format!("{close}\n\nAfter\n")), format!("<article>{empty_blk}<p>After</p>\n"), "block {close}");
+            assert_eq!(article_of(&format!("{close}\n\nAfter\n")), "<article><p>After</p>\n", "block {close}");
             assert_eq!(article_of(&format!("a {close} b\n")), "<article><p>a  b</p>\n", "para {close}");
             assert_eq!(article_of(&format!("- a {close} b\n- c\n")), "<article><ul>\n<li>a  b</li>\n<li>c</li>\n</ul>\n", "tight list {close}");
             assert_eq!(
                 article_of(&format!("- {close}\n\n  after\n- next\n")),
-                format!("<article><ul>\n<li>{empty_blk}<p>after</p>\n</li>\n<li><p>next</p>\n</li>\n</ul>\n"),
+                "<article><ul>\n<li><p>after</p>\n</li>\n<li><p>next</p>\n</li>\n</ul>\n",
                 "list block {close}",
             );
             assert_eq!(
                 article_of(&format!("> {close}\n>\n> after\n")),
-                format!("<article><blockquote>\n{empty_blk}<p>after</p>\n</blockquote>\n"),
+                "<article><blockquote>\n<p>after</p>\n</blockquote>\n",
                 "quote block {close}",
             );
             assert_eq!(article_of(&format!("> a {close} b\n")), "<article><blockquote>\n<p>a  b</p>\n</blockquote>\n", "quote para {close}");
@@ -2850,7 +2849,7 @@ mod tests {
             );
             assert_eq!(
                 article_of(&format!("<div class=\"columns\">\n<div class=\"column\">\n\n{close}\n\nafter\n\n</div>\n</div>\n")),
-                format!("<article><div class=\"columns\">\n<div class=\"column\">\n{empty_blk}<p>after</p>\n</div>\n</div>\n"),
+                "<article><div class=\"columns\">\n<div class=\"column\">\n<p>after</p>\n</div>\n</div>\n",
                 "column {close}",
             );
         }
@@ -2871,9 +2870,7 @@ mod tests {
                 format!("<article><p>a {emitted}b{close}\n</p>\n<p>After</p>\n"),
                 "para unclosed {open}",
             );
-            let is_a = open == "<a href=\"https://example.com\">";
-            let blk = if is_a { format!("<p>{emitted}{close}\n</p>\n") } else { format!("{emitted}\n") };
-            let blk_end = if is_a { String::new() } else { format!("{close}\n") };
+            let (blk, blk_end) = (format!("{emitted}\n"), format!("{close}\n"));
             assert_eq!(article_of(&format!("{open}\n\nAfter\n")), format!("<article>{blk}<p>After</p>\n{blk_end}"), "block unclosed {open}");
             assert_eq!(
                 article_of(&format!("- {open}\n\n  after\n- next\n")),
