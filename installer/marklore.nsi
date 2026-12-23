@@ -169,7 +169,10 @@ Section "$(SEC_MAIN_NAME)" SecMain
   StrCpy $R6 ""
   StrCpy $R7 ""
   !insertmacro markloreSaveFile "$INSTDIR\Marklore.exe" $R2 stage_failed
-  StrCpy $R8 "$R2" ; empty: there was no app here
+  StrCpy $R8 "$R2" ; empty: there was neither an app nor an uninstaller here
+  ${If} ${FileExists} "$INSTDIR\${UNINST_EXE}"
+    StrCpy $R8 "installed"
+  ${EndIf}
   ; Write every file in full before any live name changes.
   !insertmacro markloreStageFile "Marklore.exe" $R3 stage_failed
   !insertmacro markloreStageFile "marklore-mcp.exe" $R4 stage_failed
@@ -212,6 +215,9 @@ Section "$(SEC_MAIN_NAME)" SecMain
   text_failed:
   ${If} $R8 == ""
     ; A first setup that stops leaves nothing that has no uninstall entry.
+    ; A scanner may hold a new file for a moment.
+    StrCpy $R1 20
+    remove_first:
     Delete "$INSTDIR\Marklore.exe"
     Delete "$INSTDIR\marklore-mcp.exe"
     ${If} $R5 == ""
@@ -219,6 +225,15 @@ Section "$(SEC_MAIN_NAME)" SecMain
     ${EndIf}
     ${If} $R6 == ""
       Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\Marklore.exe"
+    ${OrIf} ${FileExists} "$INSTDIR\marklore-mcp.exe"
+      IntOp $R1 $R1 - 1
+      ${If} $R1 > 0
+        Sleep 250
+        Goto remove_first
+      ${EndIf}
+      DetailPrint "$INSTDIR"
     ${EndIf}
   ${EndIf}
   Goto stage_failed

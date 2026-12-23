@@ -328,6 +328,7 @@ try {
             if ($try -gt 1) { Set-PreviousPrograms }
             Remove-Item -LiteralPath $uninstExe -Force -ErrorAction SilentlyContinue
             if ($copy -eq 'installed') { [IO.File]::WriteAllText($uninstExe, 'previous file') }
+            foreach ($path in $texts) { [IO.File]::WriteAllText($path, 'previous file') }
             $prevAppId = Get-FileId $installedExe
             $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru
             $null = $setup.Handle
@@ -347,12 +348,38 @@ try {
         Check "setup of a $copy copy reports that marklore-mcp.exe could not be replaced" $stopped "code $($setup.ExitCode) after $($try - 1) tries"
         Check "stopped setup of a $copy copy had replaced the app and puts it back" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash -and (Get-FileId $installedExe) -ne $prevAppId)
         Check "stopped setup of a $copy copy leaves marklore-mcp.exe intact" ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $prevMcpHash)
-        Check "stopped setup of a $copy copy leaves the license texts intact" ((@($texts | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash }) -join '|') -eq ($textHashes -join '|'))
+        Check "stopped setup of a $copy copy leaves the license texts intact" (@($texts | Where-Object { [IO.File]::ReadAllText($_) -ne 'previous file' }).Count -eq 0)
         $afterStop = @(Get-ChildItem -LiteralPath $instDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
         $wantFiles = @($expectedFiles | Where-Object { $copy -eq 'installed' -or $_ -ne $uninstName })
         Check "stopped setup of a $copy copy leaves no temporary files" (($afterStop -join '|') -eq ($wantFiles -join '|')) ($afterStop -join ', ')
     }
     Check "stopped setup of an installed copy had written the new uninstaller" ((Get-FileHash -LiteralPath $uninstExe).Hash -eq $uninstHash)
+
+    # A folder in the place of LICENSE, made after the probes, stops setup once
+    # both programs are there. They go again where nothing could uninstall them.
+    foreach ($copy in 'new', 'installed') {
+        $otherDir = Join-Path $WorkDir "stopped-$copy"
+        $stopped = $false
+        for ($try = 1; $try -le 5 -and -not $stopped; $try++) {
+            if (Test-Path -LiteralPath $otherDir) { Remove-Item -LiteralPath $otherDir -Recurse -Force }
+            [void][IO.Directory]::CreateDirectory($otherDir)
+            if ($copy -eq 'installed') { [IO.File]::WriteAllText((Join-Path $otherDir $uninstName), 'previous file') }
+            $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$otherDir" -PassThru
+            $null = $setup.Handle
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $setup.HasExited -and $clock.Elapsed.TotalSeconds -lt 120 -and [IO.Directory]::GetFiles($otherDir, '*.tmp').Count -eq 0) { Start-Sleep -Milliseconds 1 }
+            try { [void][IO.Directory]::CreateDirectory((Join-Path $otherDir 'LICENSE')) } catch {}
+            if (-not $setup.WaitForExit(120000)) {
+                $setup.Kill()
+                throw "setup with a folder named LICENSE did not end"
+            }
+            $stopped = $setup.ExitCode -ne 0
+        }
+        Check "setup of a $copy copy reports that LICENSE could not be written" $stopped "code $($setup.ExitCode) after $($try - 1) tries"
+        $left = @(Get-ChildItem -LiteralPath $otherDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
+        $wantLeft = @(if ($copy -eq 'installed') { @('LICENSE', 'Marklore.exe', 'marklore-mcp.exe', $uninstName) | Sort-Object } else { 'LICENSE' })
+        Check "setup of a $copy copy stopped at LICENSE leaves the right files" (($left -join '|') -eq ($wantLeft -join '|')) ($left -join ', ')
+    }
 
     foreach ($path in @($uninstExe) + $texts) {
         (Get-Item -LiteralPath $path).IsReadOnly = $false
