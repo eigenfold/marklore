@@ -113,8 +113,9 @@ gpui-fast crates goes with them.
   count like a present, so neither can wake the worker faster than the display.
 - `src/window.rs` (marklore, tests only): the sample path of the file drop test is
   not one below `Users`, which our commit guard refuses.
-- `src/fast/page_wheel.rs`, `src/events.rs` (marklore): `WM_MOUSEWHEEL` deltas that are not a multiple
-  of `WHEEL_DELTA` (precision touchpads) are reported as
+- `src/fast/page_wheel.rs`, `src/events.rs` (marklore): `WM_MOUSEWHEEL`
+  deltas that are not a multiple of `WHEEL_DELTA` (precision touchpads) are
+  reported as
   `ScrollDelta::Pixels` (100/3 px a line, as Chromium), whole notches still
   as `Lines`, so the gate smooths touchpad input as Electron does.
 - `src/window.rs`, `src/events.rs` (marklore): wires `window_theme` initial
