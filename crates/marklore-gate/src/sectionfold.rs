@@ -2495,7 +2495,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
             let head_place = ed.places.get(self.head).copied().unwrap_or_default();
             let size = f32::from(ed.style.size);
             let col_w = px(crate::settings::current().column_width_px(size));
-            let win_w = px(f32::from(window.viewport_size().width) - crate::shell_style::space::S6 * 2.0);
+            let win_w = px(ed.live_list_width(Some(window)) - crate::shell_style::space::S6 * 2.0);
             let eff_col_w = if win_w > px(120.0) { col_w.min(win_w) } else { col_w };
             let vp_h = ed.viewport_h.max(motion::FOLD_SHORT_PX);
             let budget_h = if self.frame.need_measure {

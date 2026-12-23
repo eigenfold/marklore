@@ -309,11 +309,7 @@ impl Editor {
         let place = self.places.get(ix).copied().unwrap_or_default();
         let bottom_pad = self.last_visible_bottom_pad(ix);
         let col_w = px(crate::settings::current().column_width_px(f32::from(self.style.size)));
-        let list_w = if self.last_list_w > 1.0 {
-            self.last_list_w
-        } else {
-            f32::from(window.viewport_size().width)
-        };
+        let list_w = self.live_list_width(Some(window));
         let pane_w = px(list_w - crate::shell_style::space::S6 * 2.0);
         let eff_col_w = if pane_w > px(120.0) { col_w.min(pane_w) } else { col_w };
         let badge_slot = crate::backlinks::badge_slot(list_w, f32::from(eff_col_w), &self.doc, ix);
@@ -442,6 +438,22 @@ impl Editor {
                     .when(show_footnotes, |d| d.child(self.render_footnotes_section(this, ix, eff_col_w, window))),
             )
             .into_any_element()
+    }
+
+    pub(crate) fn live_list_width(&self, window: Option<&Window>) -> f32 {
+        let preview_w = self.chrome_insets.get().preview_w;
+        if preview_w > 1.0 {
+            preview_w
+        } else if self.last_list_w > 1.0 {
+            self.last_list_w
+        } else {
+            let measured = f32::from(self.list.viewport_bounds().size.width);
+            if measured > 1.0 {
+                measured
+            } else {
+                window.map_or(0.0, |w| f32::from(w.viewport_size().width))
+            }
+        }
     }
 
     fn needs_post_paint_core(&self, window: &Window) -> bool {
@@ -627,7 +639,7 @@ impl Render for Editor {
             window.refresh();
         }
         let this = cx.entity();
-        crate::motion::register_note_hover_owner(this.entity_id(), self.list.clone());
+        crate::motion::register_note_hover_owner(this.entity_id(), self.list.clone(), self.toolbar_cover());
         let name = self.file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let zoom_badge = if self.zoom_pct != 100 { format!("{}% · ", self.zoom_pct) } else { String::new() };
         let header = format!(

@@ -4,7 +4,7 @@ use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}, rc::Rc, sync::
 use gpui::{Animation, AnimationExt, AnyElement, App, Bounds, ContentMask,
     Corners, DispatchPhase, Div, Edges, Element, ElementId, Entity, EntityId, GlobalElementId,
     HitboxBehavior, HitboxId, Hsla, InspectorElementId, IntoElement, LayoutId, ListState,
-    MouseButton, MouseExitEvent, MouseMoveEvent, Pixels, RenderOnce, Rgba, SharedString,
+    MouseButton, MouseExitEvent, MouseMoveEvent, Pixels, Point, RenderOnce, Rgba, SharedString,
     Stateful, Window, WindowId, canvas, div, fill, point, prelude::*, px, relative, size};
 use marklore_core::edit::TextPath;
 
@@ -1791,8 +1791,40 @@ struct OverlayEntry<Id = HitboxId> {
     last_amount: f32,
 }
 
+pub(crate) fn uncovered_viewport(viewport: Bounds<Pixels>, toolbar_cover: Pixels) -> Bounds<Pixels> {
+    let top = (viewport.top() + toolbar_cover.max(px(0.0))).min(viewport.bottom());
+    Bounds::new(
+        point(viewport.left(), top),
+        size(viewport.size.width, (viewport.bottom() - top).max(px(0.0))),
+    )
+}
+
+pub(crate) fn pointer_under_toolbar_cover(
+    pos: Point<Pixels>,
+    viewport: Bounds<Pixels>,
+    toolbar_cover: Pixels,
+) -> bool {
+    pointer_y_under_toolbar_cover(Some(pos.y), viewport, toolbar_cover)
+}
+
+fn pointer_y_under_toolbar_cover(
+    pos_y: Option<Pixels>,
+    viewport: Bounds<Pixels>,
+    toolbar_cover: Pixels,
+) -> bool {
+    let Some(y) = pos_y else {
+        return false;
+    };
+    if toolbar_cover <= px(0.0) || viewport.size.height <= px(0.0) {
+        return false;
+    }
+    y < (viewport.top() + toolbar_cover).min(viewport.bottom())
+}
+
 struct OverlayStore<Id = HitboxId> {
     list: Option<ListState>,
+    toolbar_cover: Pixels,
+    last_mouse_y: Option<Pixels>,
     items: HashMap<OverlayKey, OverlayEntry<Id>>,
     hitbox_index: HashMap<Id, (Bounds<Pixels>, Bounds<Pixels>)>,
     #[cfg(feature = "shot")]
@@ -1805,6 +1837,8 @@ impl<Id> Default for OverlayStore<Id> {
     fn default() -> Self {
         Self {
             list: None,
+            toolbar_cover: px(0.0),
+            last_mouse_y: None,
             items: HashMap::new(),
             hitbox_index: HashMap::new(),
             #[cfg(feature = "shot")]
@@ -1944,10 +1978,12 @@ impl Drop for NoteHoverOverlay {
     }
 }
 
-pub(crate) fn register_note_hover_owner(owner: EntityId, list: ListState) {
+pub(crate) fn register_note_hover_owner(owner: EntityId, list: ListState, toolbar_cover: Pixels) {
     ACTIVE_OVERLAYS.with(|map| {
         if let Some(handle) = map.borrow().get(&owner) {
-            handle.store.borrow_mut().list = Some(list);
+            let mut s = handle.store.borrow_mut();
+            s.list = Some(list);
+            s.toolbar_cover = toolbar_cover;
         }
     });
 }
@@ -2127,9 +2163,13 @@ pub(crate) fn note_hover_overlay_layer<V: 'static>(
 }
 
 #[cfg(feature = "shot")]
+pub(crate) fn note_hover_overlay_clip(owner: EntityId) -> Option<Bounds<Pixels>> {
+    ACTIVE_OVERLAYS.with(|map| map.borrow().get(&owner)?.store.borrow().last_viewport)
+}
+
+#[cfg(feature = "shot")]
 pub(crate) fn hover_overlay_snapshot(owner: EntityId, window: &Window, cx: &App) -> String {
     let pos = window.mouse_position();
-    let hovered_ids = active_hover_ids(window, cx);
     ACTIVE_OVERLAYS.with(|map| {
         let map = map.borrow();
         let Some(handle) = map.get(&owner) else {
@@ -2140,6 +2180,7 @@ pub(crate) fn hover_overlay_snapshot(owner: EntityId, window: &Window, cx: &App)
             );
         };
         let s = handle.store.borrow();
+        let hovered_ids = overlay_hover_ids(&s, s.last_mouse_y.or(Some(pos.y)), window, cx);
         let mut hovered = Vec::new();
         let mut lit = Vec::new();
         let mut under = Vec::new();
@@ -2225,7 +2266,9 @@ pub(crate) fn preview_hover_overlay_snapshot(owner: EntityId) -> PreviewHoverSna
                 .filter(|e| e.last_amount > 0.0)
                 .map(|e| format!("{}={:.2}", e.label, e.last_amount))
                 .collect::<Vec<_>>();
-            let clip = s.last_viewport.or_else(|| s.list.as_ref().map(|l| l.viewport_bounds()));
+            let clip = s
+                .last_viewport
+                .or_else(|| s.list.as_ref().map(|l| uncovered_viewport(l.viewport_bounds(), s.toolbar_cover)));
             (s.items.len(), hovered, lit, clip, s.last_painted.clone())
         });
     preview_hovered.sort();
@@ -2248,9 +2291,23 @@ fn active_hover_ids<'a>(window: &'a Window, cx: &App) -> &'a [HitboxId] {
     }
 }
 
+fn overlay_hover_ids<'a>(
+    store: &OverlayStore,
+    pos_y: Option<Pixels>,
+    window: &'a Window,
+    cx: &App,
+) -> &'a [HitboxId] {
+    if let Some(list) = &store.list
+        && pointer_y_under_toolbar_cover(pos_y, list.viewport_bounds(), store.toolbar_cover)
+    {
+        return &[];
+    }
+    active_hover_ids(window, cx)
+}
+
 fn overlay_hover_changed(store: &Rc<RefCell<OverlayStore>>, window: &Window, cx: &App) -> bool {
-    let hovered_ids = active_hover_ids(window, cx);
     let s = store.borrow();
+    let hovered_ids = overlay_hover_ids(&s, s.last_mouse_y, window, cx);
     s.items
         .values()
         .any(|e| e.trigger_hitbox.is_some_and(|id| hovered_ids.contains(&id)) != e.hovered)
@@ -2338,30 +2395,44 @@ impl gpui::Render for NoteHoverOverlay {
             },
             move |_, _, window, cx| {
                 let store_move = store.clone();
-                window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble && overlay_hover_changed(&store_move, window, cx) {
-                        cx.notify(view_id);
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        store_move.borrow_mut().last_mouse_y = Some(ev.position.y);
+                        if overlay_hover_changed(&store_move, window, cx) {
+                            cx.notify(view_id);
+                        }
                     }
                 });
                 let store_exit = store.clone();
                 window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Bubble && overlay_hover_changed(&store_exit, window, cx) {
-                        cx.notify(view_id);
+                    if phase == DispatchPhase::Bubble {
+                        store_exit.borrow_mut().last_mouse_y = None;
+                        if overlay_hover_changed(&store_exit, window, cx) {
+                            cx.notify(view_id);
+                        }
                     }
                 });
 
-                let list = store.borrow().list.clone();
+                let (list, toolbar_cover, last_mouse_y, empty) = {
+                    let s = store.borrow();
+                    (s.list.clone(), s.toolbar_cover, s.last_mouse_y, s.items.is_empty())
+                };
                 let Some(list) = list else { return };
-                if store.borrow().items.is_empty() {
+                if empty {
                     return;
                 }
 
-                let viewport = list.viewport_bounds();
+                let raw_viewport = list.viewport_bounds();
+                let viewport = uncovered_viewport(raw_viewport, toolbar_cover);
                 let sf = window.scale_factor();
                 let animate = enabled(cx);
                 let mut any_running = false;
                 let (tick, mut s) = {
-                    let hovered_ids = active_hover_ids(window, cx);
+                    let hovered_ids: &[HitboxId] = if pointer_y_under_toolbar_cover(last_mouse_y, raw_viewport, toolbar_cover) {
+                        &[]
+                    } else {
+                        active_hover_ids(window, cx)
+                    };
                     let hitboxes = window.current_frame_hitboxes();
                     let mut s = store.borrow_mut();
                     s.resolve_ids(
@@ -2420,12 +2491,12 @@ impl gpui::Render for NoteHoverOverlay {
                                 raw_bounds
                             };
                             let clip = entry.clip_to_mask.then_some(mask_bounds);
-                            #[cfg(feature = "shot")]
-                            {
-                                let effective = clip.map_or(viewport, |m| viewport.intersect(&m));
+                            let effective = clip.map_or(viewport, |m| viewport.intersect(&m));
+                            if effective.size.width > px(0.0) && effective.size.height > px(0.0) {
+                                #[cfg(feature = "shot")]
                                 painted_log.push((entry.label.clone(), effective));
+                                paint_overlay_entry(entry, bounds, clip, amount, window);
                             }
-                            paint_overlay_entry(entry, bounds, clip, amount, window);
                         }
                     }
                 });
@@ -2835,5 +2906,167 @@ mod tests {
         assert!(!TintFace::snap_for_idle_change(false, false, off, off));
         assert!(!TintFace::snap_for_idle_change(true, false, off, on));
         assert!(!TintFace::snap_for_idle_change(false, true, off, on));
+    }
+
+    #[test]
+    fn toolbar_cover_shrinks_hover_viewport_and_blocks_pointer_above_it() {
+        let vp = Bounds::new(point(px(100.0), px(40.0)), size(px(800.0), px(500.0)));
+        assert_eq!(uncovered_viewport(vp, px(0.0)), vp);
+        assert_eq!(uncovered_viewport(vp, px(-8.0)), vp);
+
+        let clipped = uncovered_viewport(vp, px(44.0));
+        assert_eq!(clipped.top(), px(84.0));
+        assert_eq!(clipped.bottom(), px(540.0));
+        assert_eq!(clipped.left(), px(100.0));
+        assert_eq!(clipped.size.width, px(800.0));
+
+        let full = uncovered_viewport(vp, px(600.0));
+        assert_eq!(full.top(), px(540.0));
+        assert_eq!(full.size.height, px(0.0));
+
+        assert!(!pointer_under_toolbar_cover(point(px(120.0), px(50.0)), vp, px(0.0)));
+        assert!(pointer_under_toolbar_cover(point(px(120.0), px(83.5)), vp, px(44.0)));
+        assert!(!pointer_under_toolbar_cover(point(px(120.0), px(84.0)), vp, px(44.0)));
+        assert!(!pointer_under_toolbar_cover(point(px(120.0), px(120.0)), vp, px(44.0)));
+
+        let empty = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(0.0)));
+        assert!(!pointer_under_toolbar_cover(point(px(10.0), px(-1.0)), empty, px(44.0)));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn note_hover_overlay_excludes_toolbar_cover_for_half_covered_table_row() {
+        use gpui::Modifiers;
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "marklore-note-hover-cover-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let note_path = dir.0.join("table.md");
+        let mut md = String::from("# Table Note\n\n| Col A | Col B |\n|---|---|\n");
+        for i in 0..20 {
+            md.push_str(&format!("| row {i} alpha | row {i} beta |\n"));
+        }
+        std::fs::write(&note_path, &md).unwrap();
+        let settings_path = dir.0.join("settings.cfg");
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1100.0);
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            let mut s = crate::shell::Shell::new(
+                Some(note_path),
+                Default::default(),
+                style,
+                "test-hover-cover",
+                100,
+                settings_path,
+                window,
+                cx,
+            );
+            s.sidebar_visible = false;
+            s.outline_visible = false;
+            s
+        });
+        vcx.simulate_resize(size(px(1100.0), px(500.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().expect("editor"));
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx));
+        });
+        vcx.run_until_parked();
+
+        // Scroll so a table row straddles the bottom edge of toolbar_cover().
+        let (raw_vp, cover, table_bounds) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let cover = e.toolbar_cover();
+            assert!(cover > px(0.0), "edit mode toolbar_cover must be positive");
+            let tb = e
+                .painted
+                .iter()
+                .find(|(p, _)| p.block == 1 && p.cell == Some((3, 0)))
+                .map(|(_, (b, _))| *b)
+                .expect("table cell (3,0) painted");
+            (e.list.viewport_bounds(), cover, tb)
+        });
+        let uncovered_top = raw_vp.top() + cover;
+        let shift = table_bounds.center().y - uncovered_top;
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.list.scroll_by(shift);
+                cx.notify();
+            });
+            w.refresh();
+        });
+        vcx.run_until_parked();
+
+        let (row_rect, raw_vp, cover) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let b0 = e
+                .painted
+                .iter()
+                .find(|(p, _)| p.block == 1 && p.cell == Some((3, 0)))
+                .map(|(_, (b, _))| *b)
+                .expect("table cell (3,0) after scroll");
+            let b1 = e
+                .painted
+                .iter()
+                .find(|(p, _)| p.block == 1 && p.cell == Some((3, 1)))
+                .map(|(_, (b, _))| *b)
+                .expect("table cell (3,1) after scroll");
+            (b0.union(&b1), e.list.viewport_bounds(), e.toolbar_cover())
+        });
+        let uncovered_top = raw_vp.top() + cover;
+        assert!(
+            row_rect.top() < uncovered_top && row_rect.bottom() > uncovered_top,
+            "expected row straddling toolbar cover: row={row_rect:?} uncovered_top={uncovered_top:?}"
+        );
+
+        // Pointer in the covered top half (near the left edge, outside the centered toolbar pill).
+        let covered_pt = point(row_rect.left() + px(4.0), (row_rect.top() + uncovered_top) * 0.5);
+        vcx.simulate_mouse_move(covered_pt, None, Modifiers::default());
+        vcx.run_until_parked();
+        let snap_covered = vcx.update(|w, cx| hover_overlay_snapshot(ed.entity_id(), w, cx));
+        assert!(
+            snap_covered.contains("hovered=[]") && snap_covered.contains("lit=[]"),
+            "covered half must not hover or light: {snap_covered}"
+        );
+
+        // Pointer in the visible bottom half below the toolbar cover.
+        let visible_pt = point(row_rect.left() + px(4.0), (uncovered_top + row_rect.bottom()) * 0.5);
+        vcx.simulate_mouse_move(visible_pt, None, Modifiers::default());
+        vcx.run_until_parked();
+        let snap_visible = vcx.update(|w, cx| hover_overlay_snapshot(ed.entity_id(), w, cx));
+        assert!(
+            !snap_visible.contains("hovered=[]") && !snap_visible.contains("lit=[]"),
+            "visible half must still hover and light: {snap_visible}"
+        );
+        let clip = note_hover_overlay_clip(ed.entity_id()).expect("overlay clip recorded");
+        assert!(
+            f32::from(clip.top() - uncovered_top).abs() <= 0.5,
+            "overlay clip top must match toolbar cover: clip={clip:?} uncovered_top={uncovered_top:?}"
+        );
+
+        // Moving back up into the covered top half clears hover and light.
+        vcx.simulate_mouse_move(covered_pt, None, Modifiers::default());
+        vcx.run_until_parked();
+        let snap_back = vcx.update(|w, cx| hover_overlay_snapshot(ed.entity_id(), w, cx));
+        assert!(
+            snap_back.contains("hovered=[]") && snap_back.contains("lit=[]"),
+            "moving back under toolbar cover must clear hover and light: {snap_back}"
+        );
     }
 }

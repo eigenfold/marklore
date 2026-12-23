@@ -1555,7 +1555,7 @@ pub(super) fn record_host_width(editor_id: EntityId, path: &TextPath, body_w: f3
 
 impl Editor {
     pub(super) fn live_column_width(&self, max_width: Pixels) -> Pixels {
-        clamp_column_width(max_width, self.list.viewport_bounds().size.width, self.modes.is_read())
+        clamp_column_width(max_width, px(self.live_list_width(None)), self.modes.is_read())
     }
 
     pub(crate) fn diagram_viewer_sig(&self, window: &Window) -> u64 {
