@@ -42,7 +42,7 @@ use super::review_doc::{
 };
 use crate::ctxmenu::{ListEdge, ListStep, MenuRow, step_list_cursor};
 use crate::editor::Editor;
-use crate::floating::{Align, FloatSpec, Side, mount_in_window, place_floating, record_bounds};
+use crate::floating::{Align, FloatSpec, Side, mount_in_window, place_floating, record_bounds, record_scroll_bounds};
 use crate::history::NavAnchor;
 use crate::icons::{self, Icon};
 use crate::linkpreview::{
@@ -282,6 +282,9 @@ fn step_reject_menu(current: usize, delta: isize) -> usize {
 pub(crate) struct Proposals {
     store: Store,
     list: Vec<Proposal>,
+    /// The notes of `list` that were not on the disk at the last refresh; a
+    /// proposed new note is one of them.
+    missing: HashSet<PathBuf>,
     /// The ids already reported, to name newly arrived ones once.
     seen: Option<HashSet<String>>,
     refresh_task: Option<Task<()>>,
@@ -313,6 +316,7 @@ impl Proposals {
         Self {
             store,
             list: Vec::new(),
+            missing: HashSet::new(),
             seen: None,
             refresh_task: None,
             shell,
@@ -345,6 +349,11 @@ impl Proposals {
 
     pub(crate) fn is_menu_open(&self) -> bool {
         self.menu_open
+    }
+
+    /// Whether a popup is up. The menu of an empty list is not drawn.
+    pub(crate) fn has_popup(&self) -> bool {
+        (self.menu_open && !self.list.is_empty()) || self.reject_menu.is_some() || self.reason_popup.is_some()
     }
 
     pub(crate) fn menu_focus_handle(&self) -> FocusHandle {
@@ -1082,13 +1091,22 @@ impl Proposals {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    store
-                        .list_proposals(now())
-                        .map(|records| proposals::waiting(&records, now()))
+                    store.list_proposals(now()).map(|records| {
+                        let list = proposals::waiting(&records, now());
+                        let missing = super::missing_notes(list.iter().map(|p| &p.file));
+                        (list, missing)
+                    })
                 })
                 .await;
             let _ = this.update(cx, |p, cx| match result {
-                Ok(list) => p.take(list, cx),
+                Ok((list, missing)) => {
+                    if p.missing != missing {
+                        p.missing = missing;
+                        p.close_note_peek(cx);
+                        cx.notify();
+                    }
+                    p.take(list, cx);
+                }
                 Err(error) => crate::log(&format!("AI proposals: {error}")),
             });
         }));
@@ -1145,11 +1163,20 @@ impl Proposals {
             } else {
                 self.menu_index = self.menu_index.min(self.list.len() - 1);
             }
+            self.close_note_peek(cx);
             cx.notify();
         }
         if let Some(message) = report {
             self.toast(message, cx);
         }
+    }
+
+    /// The rows changed: closes the note preview opened from one of them.
+    fn close_note_peek(&self, cx: &mut Context<Self>) {
+        let shell = self.shell.clone();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |s, cx| s.close_marks_peek(cx));
+        });
     }
 
     fn toast(&self, message: String, cx: &mut Context<Self>) {
@@ -1223,9 +1250,9 @@ impl Proposals {
         Some(button.into_any_element())
     }
 
-    pub(crate) fn render_overlay(&self, window: &Window, cx: &App) -> Option<AnyElement> {
+    pub(crate) fn render_overlay(&self, shell: &Shell, window: &Window, cx: &App) -> Option<AnyElement> {
         if self.menu_open {
-            return self.render_menu_popover(window, cx);
+            return self.render_menu_popover(shell, window, cx);
         }
         if self.reason_popup.is_some() {
             return self.render_reason_popup(window, cx);
@@ -1242,7 +1269,7 @@ impl Proposals {
         id: &'static str,
         anchor: Bounds<Pixels>,
         trigger_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
-        bounds_cell: Rc<Cell<Option<Bounds<Pixels>>>>,
+        bounds: impl IntoElement,
         max_w: f32,
         pad: (f32, f32),
         window: &Window,
@@ -1280,10 +1307,14 @@ impl Proposals {
         )
         .on_mouse_down_out(move |ev: &gpui::MouseDownEvent, w, cx| {
             if trigger_cell.get().is_none_or(|b| !b.contains(&ev.position)) {
-                let _ = weak.update(cx, |s, cx| on_dismiss(s, w, cx));
+                let _ = weak.update(cx, |s, cx| {
+                    if !s.is_over_marks_peek(ev.position, cx) {
+                        on_dismiss(s, w, cx);
+                    }
+                });
             }
         })
-        .child(record_bounds(bounds_cell, None));
+        .child(bounds);
         mount_in_window(origin, elevation::z::FLOAT_MENU, popup)
     }
 
@@ -1314,7 +1345,7 @@ impl Proposals {
             "proposal-reject-menu",
             trigger,
             trigger_cell,
-            self.reject_menu_bounds.clone(),
+            record_bounds(self.reject_menu_bounds.clone(), None),
             REJECT_MENU_W,
             (0.0, space::S1),
             window,
@@ -1360,7 +1391,7 @@ impl Proposals {
             "proposal-reason-popup",
             popup_state.anchor,
             trigger_cell,
-            popup_state.bounds.clone(),
+            record_bounds(popup_state.bounds.clone(), None),
             MENU_W,
             (space::S3, space::S3),
             window,
@@ -1389,7 +1420,7 @@ impl Proposals {
         ))
     }
 
-    pub(crate) fn render_menu_popover(&self, window: &Window, cx: &App) -> Option<AnyElement> {
+    pub(crate) fn render_menu_popover(&self, shell: &Shell, window: &Window, cx: &App) -> Option<AnyElement> {
         if !self.menu_open || self.list.is_empty() {
             return None;
         }
@@ -1403,10 +1434,18 @@ impl Proposals {
             let pid = prop.id.clone();
             let sub = tf!("{}：{}", prop.author(), prop.summary);
             let focused = ix == self.menu_index;
+            let key = format!("proposal-menu-item:{pid}");
+            let (peek, peek_open) = (!self.missing.contains(&prop.file))
+                .then(|| shell.marks_note_peek(&key, &prop.file, &self.menu_bounds, cx))
+                .flatten()
+                .map_or((None, false), |(row, open)| (Some(row), open));
             rows.push(
                 div()
-                    .id(SharedString::from(format!("proposal-menu-item:{pid}")))
+                    .debug_selector(|| key.clone())
+                    .id(SharedString::from(key))
                     .relative()
+                    .when(peek_open, |d| d.bg(p.hover))
+                    .when_some(peek, |d, row| row.follow(d))
                     .flex_none()
                     .px(px(space::S2))
                     .py(px(space::S2))
@@ -1447,7 +1486,7 @@ impl Proposals {
             "proposals-menu",
             trigger,
             self.button_bounds.clone(),
-            self.menu_bounds.clone(),
+            record_scroll_bounds(self.menu_bounds.clone(), self.menu_scroll.clone()),
             MENU_W,
             (space::S2, space::S2),
             window,
@@ -3254,5 +3293,135 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A proposed change previews the note it is for; a proposed new note has
+    /// no file to show yet.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn menu_rows_preview_the_note_of_an_edit_but_not_a_new_note() {
+        use crate::linkpreview::ContentsSurface;
+        use crate::shell_style::motion;
+        use gpui::{Modifiers, VisualTestContext};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(
+            marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposals-peek-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let lib = dir.0.join("Notes");
+        std::fs::create_dir_all(&lib).unwrap();
+        let open = lib.join("Open.md");
+        let note = lib.join("Note.md");
+        std::fs::write(&open, "# Open\n\nOpen text.\n").unwrap();
+        std::fs::write(&note, "# Title\n\nAlpha line.\n").unwrap();
+
+        let store = Store::new(dir.0.join("ai"));
+        store.write_access(&serde_json::json!({"libraries": [{"path": lib}]})).unwrap();
+        // The name a proposal's row is painted under.
+        let propose = |proposal: serde_json::Value| -> &'static str {
+            let made = store.create_proposal(proposal, now()).unwrap();
+            Box::leak(format!("proposal-menu-item:{}", made["id"].as_str().unwrap()).into_boxed_str())
+        };
+        let edit_row = propose(serde_json::json!({
+            "kind": "edit",
+            "client": "claude-code",
+            "summary": "one edit",
+            "file": note,
+            "note": "Notes/Note.md",
+            "edits": [{"old_text": "Alpha line.", "new_text": "Alpha revised."}],
+        }));
+        let new_row = propose(serde_json::json!({
+            "kind": "note",
+            "client": "claude-code",
+            "summary": "a new note",
+            "file": lib.join("New.md"),
+            "note": "Notes/New.md",
+            "text": "# New\n",
+        }));
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            crate::aimarks::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = dir.0.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            Shell::new(Some(open), Default::default(), style, "test-proposals-peek", 100, settings_path, window, cx)
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.ai_marks.watcher = None;
+                s.ai_marks.store = store.clone();
+                s.ai_marks.proposals.update(cx, |p, cx| p.set_store(store.clone(), cx));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.toggle_proposals_menu(w, cx)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+
+        let hover = |vcx: &mut VisualTestContext, at| {
+            vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+            vcx.simulate_mouse_move(at, None, Modifiers { control: true, ..Default::default() });
+            vcx.executor().advance_clock(motion::LINK_PREVIEW_CTRL);
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+        };
+        // Whether a card is open, and whether the menu is.
+        let state = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| {
+                let s = shell.read(cx);
+                (s.note_peek().read(cx).is_visible(), s.ai_marks.proposals.read(cx).is_menu_open())
+            })
+        };
+        let on_edit = vcx.debug_bounds(edit_row).expect("the row of the edit").center();
+        let on_new = vcx.debug_bounds(new_row).expect("the row of the new note").center();
+        let menu_b = vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(s.is_peek_blocked(cx));
+            assert!(!s.allows_contents_peek(ContentsSurface::Page, on_edit, cx));
+            assert!(s.allows_contents_peek(ContentsSurface::AiMarks, on_edit, cx));
+            s.ai_marks.proposals.read(cx).menu_bounds.get().expect("the menu was painted")
+        });
+
+        hover(vcx, on_new);
+        assert_eq!(state(vcx), (false, true));
+
+        hover(vcx, on_edit);
+        assert_eq!(state(vcx), (true, true));
+        let card_b = vcx.update(|_, cx| {
+            let pk = shell.read(cx).note_peek().read(cx);
+            assert!(pk.is_surface_active(ContentsSurface::AiMarks));
+            assert_eq!(pk.active_path(), Some(note.as_path()));
+            pk.card_bounds().expect("the card was painted")
+        });
+        assert!(card_b.right() <= menu_b.left() || card_b.left() >= menu_b.right());
+
+        // Escape closes the card first and keeps the menu.
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert_eq!(state(vcx), (false, true));
+
+        // Closing the menu closes the card opened from it.
+        hover(vcx, on_edit);
+        assert_eq!(state(vcx), (true, true));
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.toggle_proposals_menu(w, cx)));
+        vcx.run_until_parked();
+        assert_eq!(state(vcx), (false, false));
     }
 }

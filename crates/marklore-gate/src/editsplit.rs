@@ -1909,6 +1909,20 @@ pub(crate) fn set_split_drag_lists_fast(ed: &Entity<Editor>, fast: bool, cx: &Ap
 #[cfg(not(feature = "fast"))]
 pub(crate) fn set_split_drag_lists_fast(_ed: &Entity<Editor>, _fast: bool, _cx: &App) {}
 
+fn resolve_split_panes_width(
+    live_editor_w: f32,
+    measured_panes_w: Option<f32>,
+    viewport_w: f32,
+) -> f32 {
+    if live_editor_w > 0.0 {
+        live_editor_w
+    } else {
+        measured_panes_w
+            .filter(|&w| w > 0.0)
+            .unwrap_or(viewport_w)
+    }
+}
+
 impl Shell {
     fn capture_split_anchor(
         &self,
@@ -2067,21 +2081,14 @@ impl Shell {
             .split_drag
             .live_split
             .unwrap_or_else(|| crate::settings::current().split as f32);
-        let fallback_w = {
-            let cw = ed.read(cx).chrome_insets.get().editor_w;
-            if cw > 0.0 {
-                cw
-            } else {
-                f32::from(window.viewport_size().width)
-            }
-        };
-        let panes_w = self
-            .split_drag
-            .panes_bounds
-            .get()
-            .map(|b| f32::from(b.size.width))
-            .filter(|&w| w > 0.0)
-            .unwrap_or(fallback_w);
+        let panes_w = resolve_split_panes_width(
+            ed.read(cx).chrome_insets.get().editor_w,
+            self.split_drag
+                .panes_bounds
+                .get()
+                .map(|b| f32::from(b.size.width)),
+            f32::from(window.viewport_size().width),
+        );
         let left_w = ((panes_w * (split_pct / 100.0))
             .min((panes_w - layout::SPLIT_DIVIDER_W).max(0.0)))
         .max(0.0);

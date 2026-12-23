@@ -1752,7 +1752,7 @@ impl SourceView {
                         );
                         if shift != px(0.0) {
                             self.list.scroll_by(shift);
-                            window.refresh();
+                            window.request_animation_frame();
                         }
                     }
                 }

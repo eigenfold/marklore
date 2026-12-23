@@ -309,11 +309,7 @@ impl Editor {
         let place = self.places.get(ix).copied().unwrap_or_default();
         let bottom_pad = self.last_visible_bottom_pad(ix);
         let col_w = px(crate::settings::current().column_width_px(f32::from(self.style.size)));
-        let list_w = if self.last_list_w > 1.0 {
-            self.last_list_w
-        } else {
-            f32::from(window.viewport_size().width)
-        };
+        let list_w = self.live_list_width(Some(window));
         let pane_w = px(list_w - crate::shell_style::space::S6 * 2.0);
         let eff_col_w = if pane_w > px(120.0) { col_w.min(pane_w) } else { col_w };
         let badge_slot = crate::backlinks::badge_slot(list_w, f32::from(eff_col_w), &self.doc, ix);
@@ -444,6 +440,23 @@ impl Editor {
             .into_any_element()
     }
 
+    /// The width the note's list is drawn at. Code that runs while the list
+    /// lays out its rows passes the window: the list's own state is borrowed then.
+    pub(crate) fn live_list_width(&self, window: Option<&Window>) -> f32 {
+        // Measured in the same frame, before the rows; the shell's width can
+        // be one layout ahead of it or behind it.
+        let preview_w = self.chrome_insets.get().preview_w;
+        if self.last_list_w > 1.0 {
+            self.last_list_w
+        } else if preview_w > 1.0 {
+            preview_w
+        } else if let Some(window) = window {
+            f32::from(window.viewport_size().width)
+        } else {
+            f32::from(self.list.viewport_bounds().size.width)
+        }
+    }
+
     fn needs_post_paint_core(&self, window: &Window) -> bool {
         if !self.paint_shows_doc()
             || !self.drag.fresh_blocks.borrow().is_empty()
@@ -455,12 +468,8 @@ impl Editor {
         {
             return true;
         }
-        let list_w = f32::from(self.list.viewport_bounds().size.width);
         let dpr = window.scale_factor();
-        (!self.modes.window_live_resize.get()
-            && list_w > 1.0
-            && (list_w - self.last_list_w).abs() > 0.5)
-            || (dpr > 0.0 && (dpr - self.drag.last_scale_factor).abs() > 0.001)
+        (dpr > 0.0 && (dpr - self.drag.last_scale_factor).abs() > 0.001)
             || self.drag.row_ys_stale(&self.list, self.doc.blocks.len(), dpr)
     }
 }
@@ -584,12 +593,14 @@ impl Render for Editor {
             }
         }
         self.viewport_h = f32::from(self.list.viewport_bounds().size.height);
+        let previous_w = self.last_list_w;
+        let live = self.modes.window_live_resize.get();
+        let correcting = std::mem::take(&mut self.modes.width_follow_up);
         let preview_w = self.chrome_insets.get().preview_w;
-        if preview_w > 1.0 && (preview_w - self.last_list_w).abs() > 0.5 {
+        // Seed the first frame and keep tracking the shell during live resize.
+        // Otherwise keep the measured width until the pane has been laid out.
+        if (live || previous_w <= 1.0) && preview_w > 1.0 && (preview_w - previous_w).abs() > 0.5 {
             self.last_list_w = preview_w;
-            if !self.modes.window_live_resize.get() {
-                self.list.remeasure();
-            }
         }
         self.sync_viewport_style(window.scale_factor(), f32::from(window.viewport_size().width));
         let inset = px(self.toolbar_note_top(window).max(Self::breadcrumb_bar_height()));
@@ -627,7 +638,7 @@ impl Render for Editor {
             window.refresh();
         }
         let this = cx.entity();
-        crate::motion::register_note_hover_owner(this.entity_id(), self.list.clone());
+        crate::motion::register_note_hover_owner(this.entity_id(), self.list.clone(), self.toolbar_cover());
         let name = self.file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let zoom_badge = if self.zoom_pct != 100 { format!("{}% · ", self.zoom_pct) } else { String::new() };
         let header = format!(
@@ -1116,9 +1127,22 @@ impl Render for Editor {
                             .min_h_0()
                             .child({
                                 let (list_h, pre) = (self.list_layout_h.clone(), this.clone());
+                                // This sibling fills the same pane just before the list measures
+                                // its rows. Use the actual width even if it changed again on
+                                // the follow-up frame. Invalidate before measuring, not after.
                                 canvas(
                                     move |bounds, window, cx| {
                                         list_h.set(f32::from(bounds.size.height));
+                                        let width = f32::from(bounds.size.width);
+                                        if !live && width > 1.0 && (width - pre.read(cx).last_list_w).abs() > 0.5 {
+                                            pre.update(cx, |e, _| {
+                                                e.last_list_w = width;
+                                                if previous_w > 1.0 {
+                                                    e.list.remeasure();
+                                                }
+                                                e.begin_hit_frame(width);
+                                            });
+                                        }
                                         let ed = pre.read(cx);
                                         ed.note_list_layout_bounds(bounds);
                                         ed.begin_media_paint_frame(window, cx);
@@ -1129,12 +1153,17 @@ impl Render for Editor {
                                 .size_full()
                             })
                             .child(
-                                list(self.list.clone(), move |ix, window, cx| {
-                                    let t_rb = crate::trace::begin();
-                                    let el = items.read(cx).render_list_item(&items, ix, window, cx);
-                                    crate::trace::end(t_rb, "render_blocks", "");
-                                    el
-                                })
+                                {
+                                    let rows = list(self.list.clone(), move |ix, window, cx| {
+                                        let t_rb = crate::trace::begin();
+                                        let el = items.read(cx).render_list_item(&items, ix, window, cx);
+                                        crate::trace::end(t_rb, "render_blocks", "");
+                                        el
+                                    });
+                                    #[cfg(feature = "fast")]
+                                    let rows = rows.when(correcting, |list| list.pause_idle_on_width_change());
+                                    rows
+                                }
                                 .size_full()
                                 // Keep text inset inside the list clip in both Read and Edit so
                                 // margin fold/section controls can paint and receive input.
@@ -1178,8 +1207,7 @@ impl Render for Editor {
             .children(self.render_repair_dialog(window, cx))
             .children(self.render_diagram_viewer(window, cx))
             .children(self.render_toolbar_form(window, cx))
-            // Runs after `list` paints: only request another animation frame when
-            // the active block was not painted (still off-screen).
+            // Runs after the list paints. A redraw requested here must survive paint.
             .child({
                 let post = this.clone();
                 canvas(
@@ -1211,17 +1239,19 @@ impl Render for Editor {
                                 cx,
                             );
                         }
-                        if post.read(cx).needs_post_paint_core(window) {
+                        let e = post.read(cx);
+                        let list_w = f32::from(area.size.width);
+                        let width_changed = !correcting
+                            && !live
+                            && list_w > 1.0
+                            && previous_w > 1.0
+                            && (list_w - previous_w).abs() > 0.5;
+                        if width_changed || e.needs_post_paint_core(window) {
                             post.update(cx, |e, ecx| {
                                 e.finish_paint();
-                                let list_w = f32::from(e.list.viewport_bounds().size.width);
-                                let width_remeasured = !e.modes.window_live_resize.get()
-                                    && list_w > 1.0
-                                    && (list_w - e.last_list_w).abs() > 0.5;
-                                if width_remeasured {
-                                    e.last_list_w = list_w;
-                                    e.list.remeasure();
-                                    ecx.notify();
+                                if width_changed {
+                                    e.modes.width_follow_up = true;
+                                    window.request_animation_frame();
                                 }
                                 e.sync_hit_geometry(window.scale_factor(), true);
                                 e.sync_math_pop_anchor(window, ecx);
@@ -1229,7 +1259,7 @@ impl Render for Editor {
                                 e.last_post_img_state = (e.image_editing(), crate::settings::revision());
                                 #[cfg(all(test, feature = "shot"))]
                                 crate::modes::note_painted_frame(post.entity_id(), e);
-                                e.flush_post_paint_drag_and_pin(width_remeasured, window, ecx);
+                                e.flush_post_paint_drag_and_pin(width_changed, window, ecx);
                             });
                         } else {
                             #[cfg(all(test, feature = "shot"))]

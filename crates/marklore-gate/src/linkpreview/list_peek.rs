@@ -73,6 +73,8 @@ pub(crate) enum ContentsSurface {
     LinkPicker,
     RepairDialog,
     BreadcrumbMenu,
+    /// The panel of AI marks or the menu of AI proposals.
+    AiMarks,
 }
 
 /// Check the window before borrowing the card or editor. The shell reads both.

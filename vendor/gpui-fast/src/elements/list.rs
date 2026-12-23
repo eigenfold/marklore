@@ -31,6 +31,7 @@ pub fn list(
         render_item: crate::fast::layers::lists::spanned_render_item(render_item),
         style: StyleRefinement::default(),
         sizing_behavior: ListSizingBehavior::default(),
+        pause_idle_on_width_change: false,
     }
 }
 
@@ -40,12 +41,20 @@ pub struct List {
     render_item: Box<RenderItemFn>,
     style: StyleRefinement,
     sizing_behavior: ListSizingBehavior,
+    pause_idle_on_width_change: bool,
 }
 
 impl List {
     /// Set the sizing behavior for the list.
     pub fn with_sizing_behavior(mut self, behavior: ListSizingBehavior) -> Self {
         self.sizing_behavior = behavior;
+        self
+    }
+
+    /// If the width changes again on this pass, measure the visible rows
+    /// without scheduling another idle pass at a potentially different width.
+    pub fn pause_idle_on_width_change(mut self) -> Self {
+        self.pause_idle_on_width_change = true;
         self
     }
 }
@@ -2029,6 +2038,10 @@ impl Element for List {
             }
         }
 
+        let idle_paused = state.fast_measure.idle_paused;
+        if self.pause_idle_on_width_change && width_changed {
+            state.fast_measure.idle_paused = true;
+        }
         crate::fast::layers::trace::begin_list(state, bounds);
         crate::fast::layers::lists::begin_list(window, cx, state, bounds);
         let mut autoscroll = true;
@@ -2079,6 +2092,7 @@ impl Element for List {
         };
         crate::fast::layers::trace::end_list(state, &layout.scroll_top);
         crate::fast::list_measure::end_prepaint(state, self.state.clone(), window);
+        state.fast_measure.idle_paused = idle_paused;
         ListPrepaintState { hitbox, layout }
     }
 

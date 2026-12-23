@@ -598,7 +598,7 @@ fn is_indexed_win_prefix_at(src: &str, toks: &[Tok], q_idx: usize) -> bool {
     let q_guard = is_neg_q && q_div;
     if is_neg_q && !q_div && !((qc_lo >= 2 && adj2(toks, qc_lo - 2, b'|', b'|')) || adj2(toks, qc_hi, b'|', b'|')) { return false; }
     let mut guard_mask = 0u8;
-    let mut pos_hits: Vec<(u8, usize, usize)> = Vec::new();
+    let mut pos_hits: Vec<(u64, usize, usize)> = Vec::new();
     for k in blk_lo..blk_hi {
         let Some((_, idx @ (0 | 1 | 3), after_k)) = indexed_slice_at(src, toks, k).filter(|&(r, _, _)| same_recv(r, recv)) else { continue; };
         let (c_lo, c_hi) = clause(k, after_k, k.saturating_sub(16).max(blk_lo), (after_k + 16).min(blk_hi));
