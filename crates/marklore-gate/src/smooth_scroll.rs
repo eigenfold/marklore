@@ -1346,9 +1346,10 @@ impl RenderOnce for SmoothWheel {
                 });
             },
         )
+        // Without an inset it lies in the padding box's content area: every child
+        // counts as content to scroll, and one pinned to the corner would let a box
+        // that shows everything scroll by its padding.
         .absolute()
-        .top_0()
-        .left_0()
         .size_0()
     }
 }

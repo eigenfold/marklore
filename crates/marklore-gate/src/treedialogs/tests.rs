@@ -2526,7 +2526,7 @@ mod suite {
         let to = dir.join("Moved");
         let mut cx = gpui::TestAppContext::single();
         let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
-        shell.update(&mut cx, |s, _, cx| {
+        shell.update(&mut cx, |s, window, cx| {
             let tabs = [
                 (from.join("A.md"), to.join("A.md")),
                 (dir.join("folder/B.md"), dir.join("folder/B.md")),
@@ -2536,12 +2536,15 @@ mod suite {
                 s.insert_tab(path, ed.clone(), false, cx);
                 (ed, expected)
             });
+            let recent = |path: PathBuf| crate::appshell::plain_path(&path);
+            s.recent.entries = vec![recent(from.join("A.md")), recent(dir.join("Restored.md"))];
             show_batch_error(s, treeops::BatchError::Incomplete {
                 message: "rollback".into(),
                 undo: None,
-                moves: vec![(from, to)],
+                moves: vec![(from, to.clone())],
                 case_twins: treeops::CaseTwins::default().with(&dir, "folder"),
-            }, cx);
+            }, window, cx);
+            assert_eq!(s.recent.entries, [recent(to.join("A.md")), recent(dir.join("Restored.md"))]);
             for (ed, expected) in tabs {
                 assert_eq!(s.tabs[s.index_of(ed.entity_id()).unwrap()].path, expected);
                 assert_eq!(ed.read(cx).file, expected);

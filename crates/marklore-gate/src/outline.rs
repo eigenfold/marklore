@@ -1598,9 +1598,8 @@ mod tests {
 
         // Shift+Enter on #outline-collapse dispatches FoldAll: all 22 headings remain in OutlineView,
         // fold state flips to can_expand=true, can_collapse=false, and focus hands off to #outline-expand.
+        // The second draw this needs is asked for while the first one is drawn.
         vcx.simulate_keystrokes("shift-enter");
-        vcx.run_until_parked();
-        vcx.update(|w, _| w.refresh());
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             let s = shell.read(cx);

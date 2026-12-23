@@ -51,7 +51,9 @@ baselines_shrink_only() {
     local bad=0
     for f in scripts/*-baseline.txt; do
         git cat-file -e "$mb:$f" 2>/dev/null || { echo "ERROR baselines: $f is new since $base_ref"; bad=1; continue; }
-        git show "$mb:$f" | tr -d '\r' > "$old_bl" || { echo "ERROR baselines: failed to read $mb:$f"; bad=1; continue; }
+        # Not in one pipe: that would hide a failing git show.
+        git show "$mb:$f" > "$logs/old.raw" || { echo "ERROR baselines: failed to read $mb:$f"; bad=1; continue; }
+        tr -d '\r' < "$logs/old.raw" > "$old_bl"
         tr -d '\r' < "$f" > "$cur_bl" || { echo "ERROR baselines: failed to read $f"; bad=1; continue; }
         if ! awk -v file="$f" '
             /^[[:space:]]*(#|$)/ { next }
@@ -60,7 +62,7 @@ baselines_shrink_only() {
                 bad = 1
                 next
             }
-            NR == FNR {
+            FILENAME == ARGV[1] {
                 if ($1 in old) {
                     printf "ERROR baselines: %s:%d: duplicate key '\''%s'\'' in base\n", file, FNR, $1
                     bad = 1

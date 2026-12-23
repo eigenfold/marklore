@@ -570,7 +570,9 @@ impl Render for Editor {
             self.emit_event(EditorEvent::OutlineItems(self.outline_items.clone()), cx);
         }
         if self.prepare_folds(window, cx) {
-            window.refresh();
+            // The outline's buttons may be drawn already, and a refresh asked for
+            // while drawing is dropped: ask once this frame is done.
+            window.defer(cx, |window, _| window.refresh());
         }
         if let Some(src) = self.modes.source.as_ref().filter(|_| self.modes.is_source())
             && let Some(list) = self.modes.source_list.as_ref()
@@ -1271,6 +1273,10 @@ impl Render for Editor {
                         }
                         if post.read(cx).needs_post_paint(window) {
                             post.update(cx, |e, ecx| {
+                                let scroll_top = |e: &Editor| {
+                                    e.list.scroll_delta_from_untracked(gpui::ListOffset::default(), u64::MAX).1
+                                };
+                                let top = scroll_top(e);
                                 e.sync_bubble_after_paint(window, ecx);
                                 e.step_pending_heading(window, ecx);
                                 e.step_outline_target(window, ecx);
@@ -1317,6 +1323,11 @@ impl Render for Editor {
                                             _ => {}
                                         }
                                     }
+                                }
+                                // The rows are painted already, and a refresh asked for
+                                // while drawing is dropped: draw the new place next.
+                                if scroll_top(e) != top {
+                                    window.request_animation_frame();
                                 }
                             });
                         }

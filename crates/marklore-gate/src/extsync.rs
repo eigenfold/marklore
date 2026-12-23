@@ -1172,14 +1172,17 @@ impl Shell {
         let read = cx.background_executor().spawn(async move {
             let ai_err = ai_store
                 .and_then(|s| crate::treedialogs::sync_ai_moves(&s, &moved_pairs, &roots));
-            let disks = check.into_iter().map(|(id, p)| (id, read_disk(&p))).collect::<Vec<_>>();
+            let disks = check.into_iter().map(|(id, p)| (id, read_disk(&p), p)).collect::<Vec<_>>();
             (ai_err, disks)
         });
         cx.spawn_in(window, async move |this, cx| {
             let (ai_err, results) = read.await;
             let _ = this.update_in(cx, |shell, window, cx| {
-                for (id, disk) in results {
-                    shell.apply_disk(id, disk, window, cx);
+                for (id, disk, path) in results {
+                    // Saved under another name since: this is not its file any more.
+                    if shell.index_of(id).is_some_and(|ix| same_path(&shell.tabs[ix].path, &path)) {
+                        shell.apply_disk(id, disk, window, cx);
+                    }
                 }
                 if let Some(err) = ai_err {
                     shell.show_toast(err, false, cx);
@@ -2821,6 +2824,46 @@ mod tests {
             .unwrap();
         assert_eq!(follow_flagged, follow_before + 1);
         assert_eq!(checks_flagged, checks_after_edit);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_disk_read_that_ends_after_save_as_leaves_the_tab_alone() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-save-as", &SEQ);
+        let base = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("note.md");
+        std::fs::write(&note, "# Note\n\nv1\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            true,
+        );
+        shell.update(&mut cx, |s, w, cx| s.open_paths(vec![note.clone()], w, cx)).unwrap();
+        cx.run_until_parked();
+
+        std::fs::write(&note, "# Note\n\nv2\n").unwrap();
+        let checks_before = shell
+            .update(&mut cx, |s, w, cx| {
+                let changed = vec![Change { path: note.clone(), action: Action::Modified }];
+                s.on_disk_batch(batch(changed), w, cx);
+                // The tab is saved elsewhere before the read of the old file ends.
+                let ix = s.index_of(s.editor().unwrap().entity_id()).unwrap();
+                s.tabs[ix].path = lib.join("copy.md");
+                s.disk.disk_checks
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (checks_after, text) = shell
+            .update(&mut cx, |s, _, cx| (s.disk.disk_checks, s.editor().unwrap().read(cx).file_text()))
+            .unwrap();
+        assert_eq!(checks_after, checks_before);
+        assert_eq!(text, "# Note\n\nv1\n");
     }
 
     #[cfg(feature = "shot")]

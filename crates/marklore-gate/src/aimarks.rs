@@ -1197,8 +1197,6 @@ impl Shell {
             }));
         let bounds = self.ai_marks.bounds.clone();
         let overlay = if panel {
-            // Beside the panel, not in it: every child counts as content to scroll,
-            // and a panel that shows all its marks would still move by its padding.
             div()
                 .child(popup)
                 .child(record_scroll_bounds(bounds, self.ai_marks.panel_scroll.clone()))
@@ -1209,7 +1207,12 @@ impl Shell {
                 ))
                 .into_any_element()
         } else {
-            crate::smooth_scroll::smooth_div("ai-marks-smooth", popup.child(record_bounds(bounds, None)))
+            // Beside the card, not in it: it would count as content to scroll, and a
+            // card that shows everything would still move by its padding.
+            div()
+                .relative()
+                .child(crate::smooth_scroll::smooth_div("ai-marks-smooth", popup))
+                .child(record_bounds(bounds, None))
                 .into_any_element()
         };
         Some(deferred(anchored()
