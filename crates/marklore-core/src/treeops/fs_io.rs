@@ -795,7 +795,7 @@ pub(super) struct WinFileTime {
 #[repr(C)]
 #[allow(non_snake_case)]
 pub(super) struct WinByHandleFileInfo {
-    dwFileAttributes: u32,
+    pub(super) dwFileAttributes: u32,
     ftCreationTime: WinFileTime,
     ftLastAccessTime: WinFileTime,
     ftLastWriteTime: WinFileTime,
@@ -889,7 +889,7 @@ pub fn path_identity(path: &Path) -> Option<FileIdentity> {
 }
 
 impl FileIdentity {
-    fn for_tree_ops(self) -> Self {
+    pub(super) fn for_tree_ops(self) -> Self {
         #[cfg(not(unix))]
         {
             Self { born: None, ..self }
@@ -968,7 +968,6 @@ fn move_handle_no_replace_once(
     to: &Path,
     expected_id: Option<&FileIdentity>,
 ) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     const DELETE: u32 = 0x0001_0000;
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_RENAME_INFO_CLASS: u32 = 3;
@@ -1003,12 +1002,7 @@ fn move_handle_no_replace_once(
         ));
     }
 
-    let dst_abs = if to.is_absolute() {
-        to.to_path_buf()
-    } else {
-        std::path::absolute(to)?
-    };
-    let dst_wide: Vec<u16> = dst_abs.as_os_str().encode_wide().collect();
+    let dst_wide = crate::paths::win_extended_wide(to)?;
     if dst_wide.is_empty() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, t("无效路径")));
     }
@@ -1043,7 +1037,7 @@ fn move_handle_no_replace_once(
     } == 0
     {
         let err = std::io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(80 | 183)) {
+        if super::dir_io::win_rename_error_is_target_exists(&err, to, &actual_id) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, err));
         }
         return Err(err);

@@ -11,6 +11,10 @@ use crate::backups::sha256_hex;
 use crate::font_catalog::{JsonValue, parse_json};
 use crate::i18n::{Lang, t, tf};
 use crate::library::link;
+use crate::treeops::{
+    FileIdentity, RemoveDirCheckedError, RenameCheckedError, mark_hidden, path_identity,
+    remove_dir_all_matching_identity, rename_no_replace_matching_identity,
+};
 
 include!(concat!(env!("OUT_DIR"), "/showcase_assets.rs"));
 
@@ -115,6 +119,11 @@ pub enum ShowcaseError {
     ReadOnly(PathBuf),
     DiskFull(PathBuf),
     Io { path: PathBuf, message: String },
+    WithLeftover {
+        cause: Box<ShowcaseError>,
+        leftover: PathBuf,
+        cleanup_error: Option<String>,
+    },
 }
 
 impl ShowcaseError {
@@ -126,6 +135,23 @@ impl ShowcaseError {
             Self::ReadOnly(_) => t("无法创建示例笔记库：目标文件夹为只读或没有写入权限。").into(),
             Self::DiskFull(_) => t("无法创建示例笔记库：磁盘空间不足。").into(),
             Self::Io { message, .. } => tf!("无法创建示例笔记库：{message}", message => message),
+            Self::WithLeftover { cause, leftover, cleanup_error } => {
+                let cause = cause.user_message();
+                let path = crate::paths::display_path(leftover);
+                match cleanup_error {
+                    Some(err) => tf!(
+                        "{cause} 临时文件夹未能清理（{err}），已保留在：{path}",
+                        cause => cause,
+                        err => err,
+                        path => path
+                    ),
+                    None => tf!(
+                        "{cause} 临时文件夹未能确认身份，已保留在：{path}",
+                        cause => cause,
+                        path => path
+                    ),
+                }
+            }
         }
     }
 }
@@ -363,10 +389,25 @@ pub fn inspect_showcase_dir(
 }
 
 pub fn next_available_copy_path(parent: &Path, base_name: &str) -> PathBuf {
-    for n in 2usize.. {
+    next_available_copy_path_from(parent, base_name, 2).0
+}
+
+fn next_available_copy_path_from(parent: &Path, base_name: &str, start: usize) -> (PathBuf, usize) {
+    next_available_copy_path_from_with(parent, base_name, start, |candidate| {
+        fs::symlink_metadata(candidate).is_ok()
+    })
+}
+
+fn next_available_copy_path_from_with(
+    parent: &Path,
+    base_name: &str,
+    start: usize,
+    mut exists: impl FnMut(&Path) -> bool,
+) -> (PathBuf, usize) {
+    for n in start.max(2).. {
         let candidate = parent.join(format!("{base_name} {n}"));
-        if fs::symlink_metadata(&candidate).is_err() {
-            return candidate;
+        if !exists(&candidate) {
+            return (candidate, n);
         }
     }
     unreachable!("unbounded copy counter")
@@ -424,30 +465,29 @@ pub fn classify_io_error(path: &Path, err: &io::Error) -> ShowcaseError {
     }
 }
 
-#[cfg(windows)]
-fn mark_hidden(path: &Path) {
-    use std::os::windows::ffi::OsStrExt;
-    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
-    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileAttributesW(lp_file_name: *const u16) -> u32;
-        fn SetFileAttributesW(lp_file_name: *const u16, dw_file_attributes: u32) -> i32;
-    }
-
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    // SAFETY: NUL-terminated UTF-16 path passed to Win32 file attribute APIs.
-    unsafe {
-        let attrs = GetFileAttributesW(wide.as_ptr());
-        if attrs != INVALID_FILE_ATTRIBUTES {
-            let _ = SetFileAttributesW(wide.as_ptr(), attrs | FILE_ATTRIBUTE_HIDDEN);
-        }
-    }
+struct StagedShowcase {
+    path: PathBuf,
+    id: FileIdentity,
 }
 
-#[cfg(not(windows))]
-fn mark_hidden(_path: &Path) {}
+fn attach_leftover(
+    cause: ShowcaseError,
+    cleanup: Result<(), RemoveDirCheckedError>,
+) -> ShowcaseError {
+    match cleanup {
+        Ok(()) => cause,
+        Err(RemoveDirCheckedError::Unrecognised(leftover)) => ShowcaseError::WithLeftover {
+            cause: Box::new(cause),
+            leftover,
+            cleanup_error: None,
+        },
+        Err(RemoveDirCheckedError::Failed { path, error }) => ShowcaseError::WithLeftover {
+            cause: Box::new(cause),
+            leftover: path,
+            cleanup_error: Some(error.to_string()),
+        },
+    }
+}
 
 pub fn extract_showcase_to(
     target: &Path,
@@ -455,17 +495,25 @@ pub fn extract_showcase_to(
     lang: &str,
     assets: &[(&str, &[u8])],
 ) -> Result<(), ShowcaseError> {
-    extract_showcase_to_hooked(target, version, lang, assets, &mut |_| {})
+    extract_showcase_to_with_hooks(
+        target,
+        version,
+        lang,
+        assets,
+        &mut |_, _| {},
+        &mut remove_dir_all_matching_identity,
+    )
 }
 
 /// `before_publish` runs between the last existence check and the publish,
-/// so tests can make the target appear there.
-fn extract_showcase_to_hooked(
+/// so tests can make the target appear or swap the staging folder there.
+fn extract_showcase_to_with_hooks(
     target: &Path,
     version: &str,
     lang: &str,
     assets: &[(&str, &[u8])],
-    before_publish: &mut dyn FnMut(&Path),
+    before_publish: &mut dyn FnMut(&Path, &Path),
+    cleanup: &mut dyn FnMut(&Path, &FileIdentity) -> Result<(), RemoveDirCheckedError>,
 ) -> Result<(), ShowcaseError> {
     if fs::symlink_metadata(target).is_ok() {
         return Err(ShowcaseError::AlreadyExists(target.to_path_buf()));
@@ -475,12 +523,12 @@ fn extract_showcase_to_hooked(
         message: t("无效的目标路径").into(),
     })?;
     let staging = stage_showcase(parent, target, version, lang, assets)?;
-    before_publish(target);
-    match publish_staging(&staging, target) {
+    before_publish(&staging.path, target);
+    match rename_no_replace_matching_identity(&staging.path, target, &staging.id) {
         Ok(()) => Ok(()),
         Err(err) => {
-            let _ = fs::remove_dir_all(&staging);
-            Err(publish_error(target, &err))
+            let res = cleanup(&staging.path, &staging.id);
+            Err(attach_leftover(publish_error(target, err), res))
         }
     }
 }
@@ -493,7 +541,7 @@ fn stage_showcase(
     version: &str,
     lang: &str,
     assets: &[(&str, &[u8])],
-) -> Result<PathBuf, ShowcaseError> {
+) -> Result<StagedShowcase, ShowcaseError> {
     match fs::symlink_metadata(parent) {
         Ok(m) if !link(&m) && m.is_dir() => {}
         Ok(_) => {
@@ -511,6 +559,16 @@ fn stage_showcase(
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let staging = parent.join(format!(".marklore-showcase-tmp-{}-{seq}", std::process::id(),));
     fs::create_dir(&staging).map_err(|e| classify_io_error(parent, &e))?;
+    let Some(staging_id) = path_identity(&staging) else {
+        return Err(ShowcaseError::WithLeftover {
+            cause: Box::new(ShowcaseError::Io {
+                path: target.to_path_buf(),
+                message: t("无法确认临时文件夹身份，已保留原样").into(),
+            }),
+            leftover: staging,
+            cleanup_error: None,
+        });
+    };
 
     let write_res = (|| -> io::Result<()> {
         for &(rel, bytes) in assets {
@@ -533,34 +591,29 @@ fn stage_showcase(
             .open(&manifest_path)?;
         mfile.write_all(encode_manifest(&manifest).as_bytes())?;
         mfile.sync_all()?;
-        mark_hidden(&manifest_path);
+        drop(mfile);
+        let _ = mark_hidden(&manifest_path);
         Ok(())
     })();
 
     if let Err(err) = write_res {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(classify_io_error(target, &err));
+        let cleanup = remove_dir_all_matching_identity(&staging, &staging_id);
+        return Err(attach_leftover(classify_io_error(target, &err), cleanup));
     }
-    Ok(staging)
+    Ok(StagedShowcase {
+        path: staging,
+        id: staging_id,
+    })
 }
 
-/// Moves the staged library to `target` in one step that fails, rather than
-/// replacing anything, when `target` already exists (even an empty folder).
-fn publish_staging(staging: &Path, target: &Path) -> io::Result<()> {
-    crate::treeops::rename_no_replace(staging, target)
-}
-
-/// Whether a failed publish failed because `target` exists (some systems
-/// report a folder in the way as access denied).
-fn target_taken(target: &Path, err: &io::Error) -> bool {
-    err.kind() == ErrorKind::AlreadyExists || fs::symlink_metadata(target).is_ok()
-}
-
-fn publish_error(target: &Path, err: &io::Error) -> ShowcaseError {
-    if target_taken(target, err) {
-        ShowcaseError::AlreadyExists(target.to_path_buf())
-    } else {
-        classify_io_error(target, err)
+fn publish_error(target: &Path, err: RenameCheckedError) -> ShowcaseError {
+    match err {
+        RenameCheckedError::TargetExists => ShowcaseError::AlreadyExists(target.to_path_buf()),
+        RenameCheckedError::SourceChanged => ShowcaseError::Io {
+            path: target.to_path_buf(),
+            message: t("临时文件夹已被修改或替换，请重试").into(),
+        },
+        RenameCheckedError::Io(e) => classify_io_error(target, &e),
     }
 }
 
@@ -619,38 +672,52 @@ pub fn extract_new_copy_with(
     lang: &str,
     assets: &[(&str, &[u8])],
 ) -> Result<PathBuf, ShowcaseError> {
-    extract_new_copy_hooked(parent, folder_name, version, lang, assets, &mut |_| {})
+    extract_new_copy_with_hooks(
+        parent,
+        folder_name,
+        version,
+        lang,
+        assets,
+        &mut |_, _| {},
+        &mut remove_dir_all_matching_identity,
+    )
 }
 
 /// How many numbered names "New copy" tries when each one appears on disk
 /// between its check and the publish.
 const NEW_COPY_ATTEMPTS: usize = 32;
 
-fn extract_new_copy_hooked(
+fn extract_new_copy_with_hooks(
     parent: &Path,
     folder_name: &str,
     version: &str,
     lang: &str,
     assets: &[(&str, &[u8])],
-    before_publish: &mut dyn FnMut(&Path),
+    before_publish: &mut dyn FnMut(&Path, &Path),
+    cleanup: &mut dyn FnMut(&Path, &FileIdentity) -> Result<(), RemoveDirCheckedError>,
 ) -> Result<PathBuf, ShowcaseError> {
-    let mut target = next_available_copy_path(parent, folder_name);
+    let (mut target, mut copy_num) = next_available_copy_path_from(parent, folder_name, 2);
     let staging = stage_showcase(parent, &target, version, lang, assets)?;
-    for _ in 0..NEW_COPY_ATTEMPTS {
-        before_publish(&target);
-        match publish_staging(&staging, &target) {
+    for attempt in 0..NEW_COPY_ATTEMPTS {
+        before_publish(&staging.path, &target);
+        match rename_no_replace_matching_identity(&staging.path, &target, &staging.id) {
             Ok(()) => return Ok(target),
-            Err(err) if target_taken(&target, &err) => {
-                target = next_available_copy_path(parent, folder_name);
+            Err(RenameCheckedError::TargetExists) => {
+                if attempt + 1 < NEW_COPY_ATTEMPTS {
+                    let Some(next_start) = copy_num.checked_add(1) else {
+                        break;
+                    };
+                    (target, copy_num) = next_available_copy_path_from(parent, folder_name, next_start);
+                }
             }
             Err(err) => {
-                let _ = fs::remove_dir_all(&staging);
-                return Err(publish_error(&target, &err));
+                let res = cleanup(&staging.path, &staging.id);
+                return Err(attach_leftover(publish_error(&target, err), res));
             }
         }
     }
-    let _ = fs::remove_dir_all(&staging);
-    Err(ShowcaseError::AlreadyExists(target))
+    let res = cleanup(&staging.path, &staging.id);
+    Err(attach_leftover(ShowcaseError::AlreadyExists(target), res))
 }
 
 pub fn extract_new_copy(lang: ShowcaseLang, parent: &Path) -> Result<PathBuf, ShowcaseError> {
@@ -921,12 +988,20 @@ mod tests {
 
         // Another program creates the chosen name (empty) after the check.
         let mut raced = Vec::new();
-        let copy = extract_new_copy_hooked(&docs, SHOWCASE_FOLDER_NAME, "1.0.0", "en", SAMPLE_ASSETS, &mut |target| {
-            if raced.is_empty() {
-                fs::create_dir(target).unwrap();
-                raced.push(target.to_path_buf());
-            }
-        })
+        let copy = extract_new_copy_with_hooks(
+            &docs,
+            SHOWCASE_FOLDER_NAME,
+            "1.0.0",
+            "en",
+            SAMPLE_ASSETS,
+            &mut |_, target| {
+                if raced.is_empty() {
+                    fs::create_dir(target).unwrap();
+                    raced.push(target.to_path_buf());
+                }
+            },
+            &mut remove_dir_all_matching_identity,
+        )
         .unwrap();
 
         let raced = &raced[0];
@@ -940,9 +1015,16 @@ mod tests {
 
         // Opening into a fixed name fails cleanly instead.
         let target = docs.join("fixed");
-        let err = extract_showcase_to_hooked(&target, "1.0.0", "en", SAMPLE_ASSETS, &mut |t| {
-            fs::create_dir(t).unwrap();
-        })
+        let err = extract_showcase_to_with_hooks(
+            &target,
+            "1.0.0",
+            "en",
+            SAMPLE_ASSETS,
+            &mut |_, t| {
+                fs::create_dir(t).unwrap();
+            },
+            &mut remove_dir_all_matching_identity,
+        )
         .unwrap_err();
         assert_eq!(err, ShowcaseError::AlreadyExists(target.clone()));
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
@@ -954,15 +1036,274 @@ mod tests {
         let tmp = TempDir::new("copy-race-all");
         let docs = tmp.0.join("docs");
         fs::create_dir_all(&docs).unwrap();
-        let err = extract_new_copy_hooked(&docs, SHOWCASE_FOLDER_NAME, "1.0.0", "zh", SAMPLE_ASSETS, &mut |t| {
-            fs::create_dir(t).unwrap();
-        })
+        let err = extract_new_copy_with_hooks(
+            &docs,
+            SHOWCASE_FOLDER_NAME,
+            "1.0.0",
+            "zh",
+            SAMPLE_ASSETS,
+            &mut |_, t| {
+                fs::create_dir(t).unwrap();
+            },
+            &mut remove_dir_all_matching_identity,
+        )
         .unwrap_err();
         assert!(matches!(err, ShowcaseError::AlreadyExists(_)), "{err:?}");
         assert!(staging_leftovers(&docs).is_empty());
         for entry in fs::read_dir(&docs).unwrap() {
             assert_eq!(fs::read_dir(entry.unwrap().path()).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn foreign_folder_in_staging_place_survives_and_reports_path() {
+        let tmp = TempDir::new("foreign-staging");
+        let docs = tmp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+
+        // Fixed target: swap a foreign folder into staging before publish.
+        let target = docs.join("fixed");
+        let saved_orig = tmp.0.join("saved-orig-fixed");
+        let mut swapped = None;
+        let err = extract_showcase_to_with_hooks(
+            &target,
+            "1.0.0",
+            "zh",
+            SAMPLE_ASSETS,
+            &mut |staging, _| {
+                fs::rename(staging, &saved_orig).unwrap();
+                fs::create_dir(staging).unwrap();
+                fs::write(staging.join("foreign.txt"), b"foreign").unwrap();
+                swapped = Some(staging.to_path_buf());
+            },
+            &mut remove_dir_all_matching_identity,
+        )
+        .unwrap_err();
+        let swapped = swapped.unwrap();
+        match &err {
+            ShowcaseError::WithLeftover { leftover, cleanup_error, .. } => {
+                assert_eq!(leftover, &swapped);
+                assert_eq!(cleanup_error, &None);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(err.user_message().contains(&crate::paths::display_path(&swapped)));
+        assert_eq!(fs::read(swapped.join("foreign.txt")).unwrap(), b"foreign");
+        assert!(!target.exists());
+
+        // New copy: collide on attempt 1, swap a foreign folder into staging before attempt 2.
+        let copy_docs = tmp.0.join("copy-docs");
+        fs::create_dir_all(&copy_docs).unwrap();
+        let saved_copy = tmp.0.join("saved-orig-copy");
+        let mut attempts = 0usize;
+        let mut swapped_copy = None;
+        let err = extract_new_copy_with_hooks(
+            &copy_docs,
+            SHOWCASE_FOLDER_NAME,
+            "1.0.0",
+            "zh",
+            SAMPLE_ASSETS,
+            &mut |staging, target| {
+                attempts += 1;
+                if attempts == 1 {
+                    fs::create_dir(target).unwrap();
+                } else if attempts == 2 {
+                    fs::rename(staging, &saved_copy).unwrap();
+                    fs::create_dir(staging).unwrap();
+                    fs::write(staging.join("keep.txt"), b"keep").unwrap();
+                    swapped_copy = Some(staging.to_path_buf());
+                }
+            },
+            &mut remove_dir_all_matching_identity,
+        )
+        .unwrap_err();
+        let swapped_copy = swapped_copy.unwrap();
+        assert_eq!(attempts, 2);
+        match &err {
+            ShowcaseError::WithLeftover { leftover, cleanup_error, .. } => {
+                assert_eq!(leftover, &swapped_copy);
+                assert_eq!(cleanup_error, &None);
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(err.user_message().contains(&crate::paths::display_path(&swapped_copy)));
+        assert_eq!(fs::read(swapped_copy.join("keep.txt")).unwrap(), b"keep");
+        assert!(!copy_docs.join("Marklore 示例 3").exists());
+    }
+
+    #[test]
+    fn cleanup_error_is_reported_with_leftover_path() {
+        let tmp = TempDir::new("cleanup-err");
+        let docs = tmp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let target = docs.join("fixed");
+        let mut seen_staging = None;
+        let err = extract_showcase_to_with_hooks(
+            &target,
+            "1.0.0",
+            "zh",
+            SAMPLE_ASSETS,
+            &mut |staging, t| {
+                seen_staging = Some(staging.to_path_buf());
+                fs::create_dir(t).unwrap();
+            },
+            &mut |staging, _| {
+                Err(RemoveDirCheckedError::Failed {
+                    path: staging.to_path_buf(),
+                    error: io::Error::new(ErrorKind::PermissionDenied, "locked"),
+                })
+            },
+        )
+        .unwrap_err();
+        let seen_staging = seen_staging.unwrap();
+        match &err {
+            ShowcaseError::WithLeftover { cause, leftover, cleanup_error } => {
+                assert!(matches!(cause.as_ref(), ShowcaseError::AlreadyExists(p) if p == &target));
+                assert_eq!(leftover, &seen_staging);
+                assert!(cleanup_error.as_deref().is_some_and(|m| m.contains("locked")));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let msg = err.user_message();
+        assert!(msg.contains("locked"), "{msg}");
+        assert!(msg.contains(&crate::paths::display_path(&seen_staging)), "{msg}");
+
+        // New copy path reports cleanup error too.
+        let copy_docs = tmp.0.join("copy-docs");
+        fs::create_dir_all(&copy_docs).unwrap();
+        let mut copy_staging = None;
+        let err = extract_new_copy_with_hooks(
+            &copy_docs,
+            SHOWCASE_FOLDER_NAME,
+            "1.0.0",
+            "zh",
+            SAMPLE_ASSETS,
+            &mut |staging, t| {
+                copy_staging = Some(staging.to_path_buf());
+                fs::create_dir(t).unwrap();
+            },
+            &mut |staging, _| {
+                Err(RemoveDirCheckedError::Failed {
+                    path: staging.to_path_buf(),
+                    error: io::Error::new(ErrorKind::PermissionDenied, "locked"),
+                })
+            },
+        )
+        .unwrap_err();
+        let copy_staging = copy_staging.unwrap();
+        match &err {
+            ShowcaseError::WithLeftover { cause, leftover, cleanup_error } => {
+                assert!(matches!(cause.as_ref(), ShowcaseError::AlreadyExists(_)));
+                assert_eq!(leftover, &copy_staging);
+                assert!(cleanup_error.as_deref().is_some_and(|m| m.contains("locked")));
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        let msg = err.user_message();
+        assert!(msg.contains("locked"), "{msg}");
+        assert!(msg.contains(&crate::paths::display_path(&copy_staging)), "{msg}");
+    }
+
+    #[test]
+    fn unopenable_staging_source_reports_its_own_error_even_when_target_exists() {
+        let tmp = TempDir::new("missing-staging");
+        let docs = tmp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let target = docs.join("fixed");
+        let err = extract_showcase_to_with_hooks(
+            &target,
+            "1.0.0",
+            "zh",
+            SAMPLE_ASSETS,
+            &mut |staging, t| {
+                fs::create_dir(t).unwrap();
+                fs::remove_dir_all(staging).unwrap();
+            },
+            &mut remove_dir_all_matching_identity,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ShowcaseError::Io { .. }), "{err:?}");
+
+        let copy_docs = tmp.0.join("copy-docs");
+        fs::create_dir_all(&copy_docs).unwrap();
+        let mut attempts = 0usize;
+        let err = extract_new_copy_with_hooks(
+            &copy_docs,
+            SHOWCASE_FOLDER_NAME,
+            "1.0.0",
+            "zh",
+            SAMPLE_ASSETS,
+            &mut |staging, t| {
+                attempts += 1;
+                fs::create_dir(t).unwrap();
+                fs::remove_dir_all(staging).unwrap();
+            },
+            &mut remove_dir_all_matching_identity,
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert!(matches!(err, ShowcaseError::Io { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn copy_numbering_continues_past_collided_number_with_one_look_per_number() {
+        let tmp = TempDir::new("copy-continue");
+        let docs = tmp.0.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir(docs.join("Marklore 示例 2")).unwrap();
+
+        let mut attempts = 0usize;
+        let copy = extract_new_copy_with_hooks(
+            &docs,
+            SHOWCASE_FOLDER_NAME,
+            "1.0.0",
+            "zh",
+            SAMPLE_ASSETS,
+            &mut |_, target| {
+                attempts += 1;
+                if attempts == 1 {
+                    assert_eq!(target, docs.join("Marklore 示例 3"));
+                    fs::remove_dir(docs.join("Marklore 示例 2")).unwrap();
+                    fs::create_dir(target).unwrap();
+                }
+            },
+            &mut remove_dir_all_matching_identity,
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(copy, docs.join("Marklore 示例 4"));
+        assert!(!docs.join("Marklore 示例 2").exists());
+
+        // With 2,500 existing copies and 3 collisions, each number is probed once.
+        let parent = Path::new("parent");
+        let taken: std::cell::RefCell<BTreeSet<PathBuf>> = std::cell::RefCell::new(
+            (2..=2501usize)
+                .map(|n| parent.join(format!("{SHOWCASE_FOLDER_NAME} {n}")))
+                .collect(),
+        );
+        let probes = std::cell::Cell::new(0usize);
+        let mut seen = BTreeSet::new();
+        let mut probe = |p: &Path| {
+            probes.set(probes.get() + 1);
+            assert!(seen.insert(p.to_path_buf()), "probed twice: {p:?}");
+            taken.borrow().contains(p)
+        };
+        let (cand1, num1) = next_available_copy_path_from_with(parent, SHOWCASE_FOLDER_NAME, 2, &mut probe);
+        assert_eq!(num1, 2502);
+        assert_eq!(cand1, parent.join("Marklore 示例 2502"));
+        let before_retries = probes.get();
+        assert_eq!(before_retries, 2501);
+
+        let mut num = num1;
+        for expected in [2503usize, 2504, 2505] {
+            taken.borrow_mut().insert(parent.join(format!("{SHOWCASE_FOLDER_NAME} {num}")));
+            let (next_cand, next_num) =
+                next_available_copy_path_from_with(parent, SHOWCASE_FOLDER_NAME, num + 1, &mut probe);
+            assert_eq!(next_num, expected);
+            assert_eq!(next_cand, parent.join(format!("{SHOWCASE_FOLDER_NAME} {expected}")));
+            num = next_num;
+        }
+        assert_eq!(probes.get(), before_retries + 3);
     }
 
     #[test]

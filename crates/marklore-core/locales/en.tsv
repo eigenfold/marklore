@@ -68,6 +68,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 {alt_title}（远程图片默认禁用）	{alt_title} (remote images are disabled by default)
 {author} 提议修改《{name}》	{author} proposes changes to {name}
 {author} 提议新建《{name}》	{author} proposes a new note: {name}
+{cause} 临时文件夹未能清理（{err}），已保留在：{path}	{cause} Could not clean up the temporary folder ({err}); kept at: {path}
+{cause} 临时文件夹未能确认身份，已保留在：{path}	{cause} Could not verify the temporary folder's identity; kept at: {path}
 {client}（后台）	{client} (background)
 {cols} 列 × {rows} 行	{cols} columns × {rows} rows
 {count} 个文件未能更新：{names}	{count} file(s) not updated: {names}
@@ -183,6 +185,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 中性灰	Neutral gray
 中文旁的粗体与斜体	Bold and italic beside CJK text
 临时导出条目类型不受支持	Unsupported temporary export entry type
+临时文件夹已被修改或替换，请重试	The temporary folder was modified or replaced; please try again
 临时窗口	Temporary window
 临时窗口：关闭后不保留这里的标签页	Temporary window: its tabs are not kept when you close it
 为“{folder_name}”建立目录？	Start an index for “{folder_name}”?
@@ -848,6 +851,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 无法生成唯一的图片文件名	Could not generate a unique image file name
 无法确认“{}”的文件对象身份，已保留在原位置	Could not verify the file identity of “{}”; left in place
 无法确认“{}”的文件对象身份，未改写	Could not verify the file identity of “{}”; not rewritten
+无法确认临时文件夹身份，已保留原样	Could not verify the temporary folder's identity; left in place
 无法确认已保存文件的身份，未自动改名	Could not verify the saved file's identity; not renamed automatically
 无法移到回收站 (code={rc})	Could not move to the Recycle Bin (code={rc})
 无法移到废纸篓（{err}）	Could not move to the Trash ({err})
