@@ -3419,10 +3419,27 @@ mod tests {
             assert!(art.contains("<strong>L</strong>") && art.contains("<strong>R</strong>"), "{md:?}\n{art}");
         }
         // An unclosed wrapper in the first column does not leak into the second column inside a list item.
-        let iso = "- intro\n\n  <div class=\"columns\">\n  <div class=\"column\">\n\n  <div>\n\n  Left\n\n  </div>\n  <div class=\"column\">\n\n  <details>\n  <summary>Fold</summary>\n\n  Body\n\n  </details>\n\n  </div>\n  </div>\n";
-        let art = article_of(iso);
-        assert!(art.contains("<div class=\"column\">\n<div>\n<p>Left</p>\n</div>\n</div>\n<div class=\"column\">"), "{art}");
-        assert!(art.contains("<details data-export-fold=\"\">"), "{art}");
+        for (opener, expected) in [
+            ("  <section>\n\n  Left\n", "<div class=\"column\">\n<section>\n<p>Left</p>\n</section>\n</div>\n<div class=\"column\">"),
+            ("  <div>Left\n", "<div class=\"column\">\n<div>Left\n</div>\n</div>\n<div class=\"column\">"),
+        ] {
+            let iso = format!(
+                "- intro\n\n  <div class=\"columns\">\n  <div class=\"column\">\n\n{opener}\n  </div>\n  <div class=\"column\">\n\n  <details>\n  <summary>Fold</summary>\n\n  Body\n\n  </details>\n\n  </div>\n  </div>\n"
+            );
+            let parsed = crate::read::parse_blocks(&iso);
+            let [crate::model::Block::List { items, .. }] = parsed.as_slice() else { panic!("{iso:?} -> {parsed:?}") };
+            assert!(
+                items[0].blocks.iter().any(|b| matches!(b, crate::model::Block::Columns(_))),
+                "reader did not parse Columns whole: {iso:?} -> {parsed:?}"
+            );
+            let art = article_of(&iso);
+            assert!(art.contains(expected), "{iso:?}\n{art}");
+            assert!(art.contains("<details data-export-fold=\"\">"), "{iso:?}\n{art}");
+            for name in ["div", "section", "details", "summary", "ul", "li", "p"] {
+                let opened = art.matches(&format!("<{name}>")).count() + art.matches(&format!("<{name} ")).count();
+                assert_eq!(opened, art.matches(&format!("</{name}>")).count(), "{name}\n{iso:?}\n{art}");
+            }
+        }
     }
 
     #[test]

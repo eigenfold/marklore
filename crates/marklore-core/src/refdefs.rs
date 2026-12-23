@@ -168,9 +168,12 @@ pub(crate) fn keep_missing(source: &str, origin: &Block, written: &mut String) {
 }
 
 /// Whether prepending definitions before `base` leaves every block of `base`
-/// with the same relative span and raw kind.
+/// with the same relative span and raw kind, without displacing front matter.
 fn keeps_tail_blocks(base: &str, candidate: &str, offset: usize) -> bool {
     let base_spans = crate::read::split(base);
+    if base_spans.iter().any(|s| s.raw == Some(RawKind::FrontMatter)) {
+        return false;
+    }
     let cand_spans = crate::read::split(candidate);
     let tail_start = cand_spans.partition_point(|s| s.from < offset);
     if !cand_spans[..tail_start].iter().all(|s| {

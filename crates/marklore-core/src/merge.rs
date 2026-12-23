@@ -95,6 +95,86 @@ fn before_gap<T: PartialEq>(runs: &[(usize, usize, usize)], a: &[T], from: usize
     if i - start >= len && a[i - len..i] == a[i..next] { to - len } else { to }
 }
 
+fn map_span(
+    runs: &[(usize, usize, usize)],
+    bef: &[char],
+    src: &[char],
+    b_from: usize,
+    b_to: usize,
+) -> Option<(usize, usize)> {
+    let (mut from, mut to) = (map_offset(runs, b_from, true)?, map_offset(runs, b_to, false)?);
+    if b_to > b_from {
+        to = before_gap(runs, bef, b_from, b_to, to);
+        if from <= to && to > 0 && src[to - 1] == '\r' && src.get(to) == Some(&'\n') {
+            to -= 1;
+            from = from.min(to);
+        }
+    }
+    // Never split an existing `\r\n` pair when aligning LF writings onto CRLF source.
+    if from < to {
+        if from > 0 && src[from - 1] == '\r' && src[from] == '\n' {
+            from -= 1;
+        }
+    } else if from > 0 && src[from - 1] == '\r' && src.get(from) == Some(&'\n') {
+        // Text put in at a line's end: it goes before the whole pair.
+        from -= 1;
+        to = to.min(from);
+    }
+    Some((from, to))
+}
+
+fn multi_splice(
+    source: &str,
+    runs: &[(usize, usize, usize)],
+    src: &[char],
+    bef: &[char],
+    aft: &[char],
+    p: usize,
+    s: usize,
+) -> Option<String> {
+    let bef_end = bef.len() - s;
+    let aft_end = aft.len() - s;
+    if bef_end <= p || aft_end <= p {
+        return None;
+    }
+    let inner = alignment(&bef[p..bef_end], &aft[p..aft_end], 1500)?;
+    if inner.is_empty() {
+        return None;
+    }
+    let mut hunks = Vec::new();
+    let (mut bp, mut ap) = (p, p);
+    for (bf, bt, af) in inner {
+        let (nb, na) = (p + bf, p + af);
+        if nb > bp || na > ap {
+            hunks.push((bp, nb, ap, na));
+        }
+        bp = p + bt;
+        ap = na + (bt - bf);
+    }
+    if bp < bef_end || ap < aft_end {
+        hunks.push((bp, bef_end, ap, aft_end));
+    }
+    if hunks.len() < 2 {
+        return None;
+    }
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for (b_from, b_to, a_from, a_to) in hunks {
+        let (s_from, s_to) = map_span(runs, bef, src, b_from, b_to)?;
+        if s_from > s_to || s_from < cursor {
+            return None;
+        }
+        out.extend(src[cursor..s_from].iter().copied());
+        if a_to > a_from {
+            let chunk: String = aft[a_from..a_to].iter().collect();
+            out.push_str(&crate::match_crlf(source, &chunk));
+        }
+        cursor = s_to;
+    }
+    out.extend(src[cursor..].iter().copied());
+    Some(out)
+}
+
 /// The source with the change from `before` to `after` carried over where
 /// they line up: the ways it can be done (none where they do not).
 pub fn splices(source: &str, before: &str, after: &str) -> Vec<String> {
@@ -127,29 +207,19 @@ pub fn splices(source: &str, before: &str, after: &str) -> Vec<String> {
         vec![]
     };
     let Some(runs) = alignment(&bef, &src, 1500) else { return edge };
-    let (Some(mut from), Some(mut to)) = (map_offset(&runs, p, true), map_offset(&runs, bef.len() - s, false)) else {
+    let Some((from, to)) = map_span(&runs, &bef, &src, p, bef.len() - s) else {
         return edge;
     };
-    if bef.len() - s > p {
-        to = before_gap(&runs, &bef, p, bef.len() - s, to);
-        if from <= to && to > 0 && src[to - 1] == '\r' && src.get(to) == Some(&'\n') {
-            to -= 1;
-            from = from.min(to);
-        }
-    }
-    // Never split an existing `\r\n` pair when aligning LF writings onto CRLF source.
-    if from < to {
-        if from > 0 && src[from - 1] == '\r' && src[from] == '\n' {
-            from -= 1;
-        }
-    } else if from > 0 && src[from - 1] == '\r' && src.get(from) == Some(&'\n') {
-        // Text put in at a line's end: it goes before the whole pair.
-        from -= 1;
-        to = to.min(from);
-    }
     let at = |a: usize, b: usize| format!("{}{}{}", text(&src[..a]), put, text(&src[b..]));
     if from <= to {
-        let mut out = vec![at(from, to)];
+        let single = at(from, to);
+        let mut out = Vec::new();
+        if let Some(multi) = multi_splice(source, &runs, &src, &bef, &aft, p, s)
+            && multi != single
+        {
+            out.push(multi);
+        }
+        out.push(single);
         // When `before` has a separator line right before `p`'s line that `source`
         // lacked (e.g. a nested quote right after a tight list in a quote), an edit
         // on that line may need that separator restored so it does not join the list.
@@ -1527,7 +1597,28 @@ mod tests {
 
             // Adding an item before an untouched item still lets spaced_as loosen a surviving later item's sublist.
             let src = "- keep\n- target\n  - ![A](a.png)\n\n  - sub\n  - _b_".replace('\n', eol);
-            let want = "- added\n- keep\n- target\n  - \n  - sub\n  - _b_".replace('\n', eol);
+            let orig = block(&src);
+            let mut next = orig.clone();
+            if let Block::List { items, .. } = &mut next {
+                {
+                    let Some(Block::List { tight, items: sub, .. }) = items[1].blocks.get_mut(1) else {
+                        panic!("expected sublist in {items:?}");
+                    };
+                    sub[0].blocks = vec![Block::empty_paragraph()];
+                    *tight = true;
+                }
+                items.insert(0, crate::model::ListItem::new(None, vec![block("added")]));
+            }
+            let Some(spaced) = spaced_as(std::slice::from_ref(&orig), std::slice::from_ref(&next)) else {
+                panic!("expected spaced_as to loosen surviving sublist in {next:?}");
+            };
+            let Block::List { items, .. } = &spaced[0] else { panic!("{spaced:?}") };
+            let Some(Block::List { tight, .. }) = items[2].blocks.get(1) else { panic!("{spaced:?}") };
+            assert!(!*tight, "{spaced:?}");
+
+            // Same when the surviving item's first sublist item keeps text after image removal.
+            let src = "- keep\n- target\n  - ![A](a.png)\n\n    first\n  - sub\n  - _b_".replace('\n', eol);
+            let want = "- added\n- keep\n- target\n  - first\n  - sub\n  - _b_".replace('\n', eol);
             let (orig, next) = (block(&src), block(&want));
             let Some(spaced) = spaced_as(std::slice::from_ref(&orig), std::slice::from_ref(&next)) else {
                 panic!("expected spaced_as to loosen surviving sublist in {want:?}");

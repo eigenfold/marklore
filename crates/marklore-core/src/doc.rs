@@ -494,9 +494,9 @@ impl Document {
                 let slot = &self.slots[k];
                 let source = slot.text.as_deref().unwrap();
                 let merged = merge(source, &slot.node, &e.block);
-                // A one-line slot has no line ending of its own for a recovered definition.
-                if !source.contains('\n') && source.contains("]:") && merged.contains('\n') {
-                    let gap = if slot.gap.is_empty() { self.default_blank_gap() } else { &slot.gap };
+                // A one-line slot has no line ending of its own, so match the note's.
+                if !source.contains('\n') && merged.contains('\n') {
+                    let gap = if slot.gap.contains('\n') { slot.gap.as_str() } else { self.default_blank_gap() };
                     crate::match_crlf(gap, &merged)
                 } else {
                     merged
