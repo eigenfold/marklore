@@ -104,7 +104,7 @@ pub(super) fn run_header_line_h(zoom: f32) -> f32 {
 }
 
 pub(super) fn index_zoom(this_ed: &Editor) -> f32 {
-    indexrow::zoom_factor(this_ed.zoom_pct)
+    indexrow::reading_scale(f32::from(this_ed.style.size))
 }
 
 pub(super) use indexrow::RowLook;
@@ -677,12 +677,8 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let z = render::index_zoom(this_ed);
     let kind = entry_row_kind(row);
     let look = indexrow::row_look(kind, z, p);
-    let row_font = indexrow::row_font(
-        indexrow::RowSurface::Index,
-        kind,
-        Some(&this_ed.style.font),
-        cx,
-    );
+    // The excerpt is the note's own text, so it takes the reading font; the names around it stay chrome.
+    let excerpt_font = &this_ed.style.font;
     let excerpt_mode = crate::settings::current().index_excerpt;
     let is_below_mode = excerpt_mode == IndexExcerptMode::Below;
     let focused = ix.focused_ix_id.as_deref() == Some(row.ix_id.as_str());
@@ -830,17 +826,17 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 allow_link_hover,
                 (!peek_open).then_some(tip_text),
                 p,
-                row_font.clone(),
+                cx,
             )
         } else {
             indexrow::render_title(
                 SharedString::from(format!("ix-title:{}", row.ix_id)),
                 row.title.clone(),
-                row_font.clone(),
                 &look,
                 allow_link_hover,
                 (!peek_open).then_some(tip_text),
                 p,
+                cx,
             )
         }
     };
@@ -1215,7 +1211,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 div()
                     .min_w_0()
                     .mt(px(ix_css::EXCERPT_BELOW_MT * z))
-                    .font(row_font.clone())
+                    .font(excerpt_font.clone())
                     .text_size(px(ix_css::EXCERPT_BELOW_SIZE * z))
                     .line_height(px(ix_css::EXCERPT_BELOW_LH * z))
                     .font_weight(FontWeight::NORMAL)
@@ -1241,7 +1237,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .font(row_font.clone())
+                .font(excerpt_font.clone())
                 .text_size(px(ix_css::EXCERPT_HOVER_SIZE * z))
                 .line_height(px(ix_css::EXCERPT_HOVER_LH * z))
                 .font_weight(FontWeight::NORMAL)
@@ -1254,7 +1250,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                     let hover_ex = ix.hover.clone();
                     let ix_id_ex = row.ix_id.clone();
                     let ex_text_rec = excerpt_text;
-                    let ex_font_rec = row_font;
+                    let ex_font_rec = excerpt_font.clone();
                     ex_el
                         .opacity(0.0)
                         .relative()
@@ -1790,12 +1786,6 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
     let p = theme::palette();
     let z = render::index_zoom(this_ed);
     let look = indexrow::row_look(indexrow::RowKind::Unlisted, z, p);
-    let row_font = indexrow::row_font(
-        indexrow::RowSurface::Index,
-        indexrow::RowKind::Unlisted,
-        Some(&this_ed.style.font),
-        cx,
-    );
     let tip = if let Some(t) = &child.title {
         format!("{t}\n{}", child.name)
     } else {
@@ -1815,11 +1805,11 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
     let title_el = indexrow::render_title(
         SharedString::from(format!("ix-unlisted-link:{}", child.name)),
         display.to_string(),
-        row_font,
         &look,
         allow_link_hover,
         (!peek_open).then_some(tip),
         p,
+        cx,
     );
 
     let row_focused = ix.focused_ix_id.as_deref() == Some(uid.as_str());
@@ -2119,7 +2109,7 @@ fn render_entry_title_highlighted(
     allow_link_hover: bool,
     tip: Option<String>,
     p: &Palette,
-    font: gpui::Font,
+    cx: &App,
 ) -> AnyElement {
     let mut ranges: Vec<(usize, usize, bool)> = Vec::new();
     for (spans, is_cur) in hits {
@@ -2138,11 +2128,11 @@ fn render_entry_title_highlighted(
         return indexrow::render_title(
             id,
             title.to_string(),
-            font,
             look,
             allow_link_hover,
             tip,
             p,
+            cx,
         );
     }
     ranges.sort_by_key(|&(s, e, c)| (s, std::cmp::Reverse(c), e));
@@ -2156,7 +2146,7 @@ fn render_entry_title_highlighted(
         .whitespace_nowrap()
         .flex()
         .flex_row()
-        .font(font)
+        .font(ui_font(cx))
         .text_size(px(look.size))
         .line_height(px(look.line_height))
         .font_weight(look.weight)

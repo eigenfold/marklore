@@ -508,7 +508,7 @@ pub(crate) struct StartContents {
     pending_expand_key: Option<String>,
     fold_rev: u64,
     last_had_library: Option<bool>,
-    last_zoom: u16,
+    scale: f32,
     cached_vp_h: f32,
     #[cfg(feature = "shot")]
     shot_bounds: Rc<RefCell<StartShotBounds>>,
@@ -652,7 +652,7 @@ impl StartContents {
             pending_expand_key: None,
             fold_rev: 0,
             last_had_library: None,
-            last_zoom: crate::settings::current().zoom,
+            scale: 1.0,
             cached_vp_h: crate::motion::FOLD_SHORT_PX,
             #[cfg(feature = "shot")]
             shot_bounds: Rc::new(RefCell::new(StartShotBounds::default())),
@@ -931,7 +931,7 @@ impl StartContents {
     }
 
     fn measure_descendants_h(&self, desc: &[FlatRow], row_start_ix: usize) -> f32 {
-        let z = indexrow::zoom_factor(crate::settings::current().zoom);
+        let z = self.scale;
         desc.iter()
             .enumerate()
             .map(|(i, row)| {
@@ -1114,7 +1114,7 @@ impl StartContents {
         let animate = crate::motion::enabled(cx);
         self.fold_clips
             .retain(|k, _| crate::motion::fold_state(owner, k).is_some());
-        let z = indexrow::zoom_factor(crate::settings::current().zoom);
+        let z = self.scale;
         let mut fold_started_anchor = None;
         if let Some(pend) = self.pending_expand_key.clone() {
             if !animate {
@@ -1223,7 +1223,7 @@ impl StartContents {
 
     fn render_flat_row(&self, this: &WeakEntity<Self>, row: &FlatRow, cx: &App) -> AnyElement {
         let p = crate::theme::palette();
-        let z = indexrow::zoom_factor(crate::settings::current().zoom);
+        let z = self.scale;
         let is_group = row.kind == Kind::Group;
         let is_missing = row.kind == Kind::Missing;
         let is_folder = matches!(row.kind, Kind::Folder(_));
@@ -1239,17 +1239,6 @@ impl StartContents {
             indexrow::RowKind::Note
         };
         let look = indexrow::row_look(kind, z, p);
-        let reading_font = self
-            .shell_weak
-            .as_ref()
-            .and_then(|sh| sh.upgrade())
-            .map(|sh| sh.read(cx).style.font.clone());
-        let row_font = indexrow::row_font(
-            indexrow::RowSurface::Start,
-            kind,
-            reading_font.as_ref(),
-            cx,
-        );
         let id_base = format!("start-ix:{}", row.id_path);
         let lit = self.hover.as_deref() == Some(row.fold_key.as_str());
         let focused = matches!(&self.kb_focus, Some(StartFocus::Row(fk)) if fk == &row.fold_key);
@@ -1314,11 +1303,11 @@ impl StartContents {
         let title_el = indexrow::render_title(
             SharedString::from(format!("{id_base}:title")),
             display_title,
-            row_font,
             &look,
             clickable,
             tip,
             p,
+            cx,
         );
         let missing_tag_el = is_missing.then(|| indexrow::render_missing_tag(z, p, cx));
         let count_el = (!is_missing && row.expandable && row.closed && row.count > 0)
@@ -1486,12 +1475,6 @@ impl StartContents {
     }
 
     #[cfg(feature = "shot")]
-    pub(crate) fn remeasure_and_notify(&mut self, cx: &mut Context<Self>) {
-        self.list.remeasure();
-        cx.notify();
-    }
-
-    #[cfg(feature = "shot")]
     pub(crate) fn script_state(&self) -> String {
         let (offset, content, view) = crate::scrollbar::estimated_metrics(&self.list);
         let thumb = self.scrollbar.snapshot().map_or_else(
@@ -1624,13 +1607,14 @@ impl Render for StartContents {
                 self.rows_dirty = true;
             }
         }
-        let cur_zoom = crate::settings::current().zoom;
-        if self.last_zoom != cur_zoom {
-            self.last_zoom = cur_zoom;
+        let cfg = crate::settings::current();
+        let vp_w = f32::from(window.viewport_size().width);
+        let z = indexrow::reading_scale(crate::settings::note_size_px(cfg.typeface, cfg.zoom, vp_w));
+        if self.scale != z {
+            self.scale = z;
             self.rows_dirty = true;
             self.list.remeasure();
         }
-        let z = indexrow::zoom_factor(cur_zoom);
         if self.rows_dirty || self.stale || !self.list_initialized {
             self.sync_list(cx);
         }

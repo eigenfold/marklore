@@ -261,27 +261,6 @@ pub(super) fn try_step(
             let top = ed.list.logical_scroll_top();
             Ok(format!("{}:{:.1}", top.item_ix, f32::from(top.offset_in_item)))
         },
-        "list-font" => {
-            let variant = crate::indexrow::RowFontVariant::parse(arg)?;
-            crate::indexrow::set_row_font_variant(variant);
-            handle
-                .0
-                .update(cx, |s, w, cx| {
-                    s.start_contents.update(cx, |sc, cx| sc.remeasure_and_notify(cx));
-                    for tab in &s.tabs {
-                        if let Some(ed) = tab.editor() {
-                            ed.update(cx, |e, cx| {
-                                e.list.remeasure();
-                                cx.notify();
-                            });
-                        }
-                    }
-                    cx.notify();
-                    w.refresh();
-                })
-                .map_err(|e| e.to_string())?;
-            Ok(format!("list-font={}", variant.as_str()))
-        },
         "start-toggle" => {
             let closed = handle
                 .0

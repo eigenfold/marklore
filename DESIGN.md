@@ -63,6 +63,8 @@ All chrome reads from one Rust token module (`theme.rs`); raw hex literals outsi
 
 ## 4. Typography Scale (Chrome Only)
 
+- **Which font** (owner 2026-12-22): a preview of a note's text (the excerpt under a name on an index page, the note in a hover preview) uses the reading font; everything else, names, counts, labels, controls, search hits and backlink lines, uses the UI font, on every page.
+- **Size of note lists** (start page and index pages, one row code): names `16 px`, excerpts `14 px` beside a body of `18 px`, folders set apart by weight only. Both scale with the reading size and the window width as the body does; there is no size setting of their own. The sidebar tree and the outline keep their own setting.
 - **UI family**: the system stack, `"Segoe UI"` for Latin with `"Microsoft YaHei"` for Chinese (`"PingFang SC"` on macOS), returned by one `ui_font()` helper. Both are hinted for 11–13 px on Windows. Electron's bundled Inter + Noto Sans SC is not adopted (Noto Sans SC alone is over 10 MB and unhinted at these sizes); revisit only if side-by-side screenshots after the polish pass show the letterforms still stand out.
 - **Mono family**: `"Consolas"` via one `mono_font()` helper — used only for hex inputs, paths in tooltips, and the `Aa` toggle.
 - **Numeric alignment**: `tabular-nums` mandatory on zoom `%`, find match counts (`3/12`), backlink badges, and link counts.
@@ -194,7 +196,7 @@ All chrome reads from one Rust token module (`theme.rs`); raw hex literals outsi
 5. **Never** add subtitles, taglines, or explanatory headers that repeat an adjacent navigation label or layout role, or a description line under a settings label (use an info icon, §11).
 6. **Never** paint a sidebar/outline toggle button with a different background color than the panel it sits on.
 7. **Never** render raw Unicode symbols (`×`, `✓`, `↑`, `↓`, `↕`, `↗`), CSS-div fake shapes, custom `PathBuilder` icons, or plain text letters (`B`/`I`/`S`) where an SVG icon belongs.
-8. **Never** hardcode `"Microsoft YaHei"`, `"Consolas"`, or the note-body font in chrome components; always use `ui_font()` or `mono_font()`.
+8. **Never** hardcode `"Microsoft YaHei"`, `"Consolas"`, or the note-body font in chrome components; always use `ui_font()` or `mono_font()`. Only the preview of a note's text uses the reading font (§4).
 9. **Never** expose developer telemetry, byte-identical debug strings, or raw `D:\...` absolute filesystem paths in user chrome.
 10. **Never** leave secondary controls (`table sort ↕`, `outline fold/expand`, `inactive tab close`, `folder index open`) permanently visible when not hovered, focused, or active.
 11. **Never** invert dark-mode toasts to bright white/cream (`p.ink`), and never allow a toast to render behind or overlap an open modal dialog.

@@ -8,14 +8,12 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 #[cfg(feature = "shot")]
 use std::rc::Rc;
-#[cfg(feature = "shot")]
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui::prelude::*;
 #[cfg(feature = "shot")]
 use gpui::{Bounds, canvas};
 use gpui::{
-    AnyElement, App, Div, EntityId, Font, FontWeight, Hsla, ListAlignment, ListOffset, ListState,
+    AnyElement, App, Div, EntityId, FontWeight, Hsla, ListAlignment, ListOffset, ListState,
     MouseButton, Pixels, ScrollHandle, ScrollStrategy, SharedString, Stateful,
     UniformListScrollHandle, Window, div, point, px, uniform_list,
 };
@@ -635,8 +633,11 @@ pub(crate) fn render_fold_clip(
     Some(FoldClip::new(owner, key, frame, content).into_any_element())
 }
 
-pub(crate) fn zoom_factor(zoom_pct: u16) -> f32 {
-    (zoom_pct as f32 / 100.0).max(0.5)
+/// How far the body text is scaled from its base size, by the reading size and the window width.
+/// The lists of notes on the start page and on index pages scale by the same factor.
+pub(crate) fn reading_scale(note_px: f32) -> f32 {
+    let base = crate::settings::base_note_px(crate::settings::with_current(|s| s.typeface));
+    (note_px / base).max(0.5)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -646,87 +647,6 @@ pub(crate) enum RowKind {
     Missing,
     UnlistedGroup,
     Unlisted,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RowSurface {
-    Start,
-    Index,
-}
-
-#[cfg(feature = "shot")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum RowFontVariant {
-    IndexReading = 0,
-    BothUi = 1,
-    BothReading = 2,
-}
-
-#[cfg(feature = "shot")]
-static ROW_FONT_VARIANT: AtomicU8 = AtomicU8::new(RowFontVariant::BothUi as u8);
-
-#[cfg(feature = "shot")]
-impl RowFontVariant {
-    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "a" | "index-reading" => Ok(Self::IndexReading),
-            "b" | "both-ui" => Ok(Self::BothUi),
-            "c" | "both-reading" => Ok(Self::BothReading),
-            other => Err(format!("unknown list-font variant {other:?} (expected a|b|c)")),
-        }
-    }
-
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::IndexReading => "a",
-            Self::BothUi => "b",
-            Self::BothReading => "c",
-        }
-    }
-
-    pub(crate) const fn uses_reading_font(self, surface: RowSurface) -> bool {
-        matches!(
-            (self, surface),
-            (Self::IndexReading, RowSurface::Index) | (Self::BothReading, _)
-        )
-    }
-}
-
-#[cfg(feature = "shot")]
-pub(crate) fn set_row_font_variant(variant: RowFontVariant) {
-    ROW_FONT_VARIANT.store(variant as u8, Ordering::Release);
-}
-
-#[cfg(feature = "shot")]
-pub(crate) fn row_font_variant() -> RowFontVariant {
-    match ROW_FONT_VARIANT.load(Ordering::Acquire) {
-        0 => RowFontVariant::IndexReading,
-        2 => RowFontVariant::BothReading,
-        _ => RowFontVariant::BothUi,
-    }
-}
-
-pub(crate) fn row_font(
-    surface: RowSurface,
-    kind: RowKind,
-    reading_font: Option<&Font>,
-    cx: &App,
-) -> Font {
-    if kind == RowKind::UnlistedGroup {
-        return ui_font(cx);
-    }
-    #[cfg(feature = "shot")]
-    {
-        if row_font_variant().uses_reading_font(surface)
-            && let Some(rf) = reading_font
-        {
-            return rf.clone();
-        }
-    }
-    #[cfg(not(feature = "shot"))]
-    let _ = (surface, reading_font);
-    ui_font(cx)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -846,11 +766,11 @@ pub(crate) fn render_folder_icon(line_height: f32, zoom: f32, p: &Palette) -> An
 pub(crate) fn render_title(
     id: SharedString,
     title: String,
-    font: Font,
     look: &RowLook,
     allow_link_hover: bool,
     tip: Option<String>,
     p: &Palette,
+    cx: &App,
 ) -> AnyElement {
     let accent = p.accent;
     div()
@@ -860,7 +780,7 @@ pub(crate) fn render_title(
         .overflow_hidden()
         .whitespace_nowrap()
         .text_ellipsis()
-        .font(font)
+        .font(ui_font(cx))
         .text_size(px(look.size))
         .line_height(px(look.line_height))
         .font_weight(look.weight)
@@ -1055,19 +975,19 @@ mod tests {
         let folder = row_look(RowKind::Folder, 1.0, &p);
         assert_eq!(
             (folder.size, folder.line_height, folder.weight, folder.ink),
-            (15.0, 22.0, FontWeight::SEMIBOLD, p.ink)
+            (16.0, 24.0, FontWeight::SEMIBOLD, p.ink)
         );
 
         let note = row_look(RowKind::Note, 1.0, &p);
         assert_eq!(
             (note.size, note.line_height, note.weight, note.ink),
-            (14.0, 20.0, FontWeight::NORMAL, p.ink)
+            (16.0, 24.0, FontWeight::NORMAL, p.ink)
         );
 
         let miss = row_look(RowKind::Missing, 1.0, &p);
         assert_eq!(
             (miss.size, miss.line_height, miss.weight, miss.ink),
-            (14.0, 20.0, FontWeight::NORMAL, p.danger)
+            (16.0, 24.0, FontWeight::NORMAL, p.danger)
         );
 
         let grp = row_look(RowKind::UnlistedGroup, 1.0, &p);
@@ -1079,30 +999,22 @@ mod tests {
         let unlisted = row_look(RowKind::Unlisted, 1.0, &p);
         assert_eq!(
             (unlisted.size, unlisted.line_height, unlisted.weight, unlisted.ink),
-            (14.0, 20.0, FontWeight::NORMAL, p.muted)
+            (16.0, 24.0, FontWeight::NORMAL, p.muted)
         );
 
         let folder_z = row_look(RowKind::Folder, 1.5, &p);
-        assert_eq!((folder_z.size, folder_z.line_height), (22.5, 33.0));
+        assert_eq!((folder_z.size, folder_z.line_height), (24.0, 36.0));
         let note_z = row_look(RowKind::Note, 1.5, &p);
-        assert_eq!((note_z.size, note_z.line_height), (21.0, 30.0));
+        assert_eq!((note_z.size, note_z.line_height), (24.0, 36.0));
     }
 
-    #[cfg(feature = "shot")]
     #[test]
-    fn row_font_variant_switches_start_and_index_pages() {
-        let a = RowFontVariant::parse("a").unwrap();
-        let b = RowFontVariant::parse("both-ui").unwrap();
-        let c = RowFontVariant::parse("C").unwrap();
-        assert_eq!((a.as_str(), b.as_str(), c.as_str()), ("a", "b", "c"));
-        assert!(RowFontVariant::parse("z").is_err());
-
-        assert!(a.uses_reading_font(RowSurface::Index));
-        assert!(!a.uses_reading_font(RowSurface::Start));
-        assert!(!b.uses_reading_font(RowSurface::Index));
-        assert!(!b.uses_reading_font(RowSurface::Start));
-        assert!(c.uses_reading_font(RowSurface::Index));
-        assert!(c.uses_reading_font(RowSurface::Start));
+    fn rows_scale_with_the_body_text() {
+        use crate::settings::{current, note_size_px};
+        let typeface = current().typeface;
+        assert_eq!(reading_scale(note_size_px(typeface, 100, 1280.0)), 1.0);
+        assert!((reading_scale(note_size_px(typeface, 150, 1280.0)) - 1.5).abs() < 1e-4);
+        assert!((reading_scale(note_size_px(typeface, 100, 1920.0)) - 1.09).abs() < 1e-4);
     }
 
     #[test]
