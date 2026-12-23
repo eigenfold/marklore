@@ -2682,11 +2682,12 @@ mod tests {
                 let src = src.replace('\n', eol);
                 let mut doc = crate::Document::open(&src);
                 let at = |item, child| TextPath { steps: vec![Step::List(item, child)], ..TextPath::top(0) };
-                for item in [0, 2] {
-                    doc.insert_text(&Caret { path: at(item, 0), at: 1 }, "!");
-                }
+                // One edit and the table beside it are one splice, which the check before an
+                // insertion lets through; the edit past the link comes after it.
+                doc.insert_text(&Caret { path: at(0, 0), at: 1 }, "!");
                 let table = Block::Raw { source: "| H |\n| --- |".into(), kind: RawKind::Table };
                 doc.place_block_after(&at(0, after), table).unwrap();
+                doc.insert_text(&Caret { path: at(2, 0), at: 1 }, "!");
                 assert_eq!(doc.save(), want.replace('\n', eol));
             }
         }
