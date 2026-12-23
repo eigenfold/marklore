@@ -3440,4 +3440,135 @@ mod suite {
             "hover excerpt overlay must paint on first hover without clicking"
         );
     }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn other_mouse_buttons_end_index_row_drag_without_dropping() {
+        use gpui::prelude::*;
+        use gpui::{Modifiers, MouseButton, size};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct Host(Entity<Editor>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui::div().size_full().child(self.0.clone())
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "marklore-ix-drag-cancel-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let folder = dir.0.join("LibraryRoot");
+        std::fs::create_dir_all(&folder).unwrap();
+        let text = "# LibraryRoot\n\n- [Alpha](Alpha.md)\n- [Beta](Beta.md)\n";
+        std::fs::write(folder.join("Alpha.md"), "# Alpha\n").unwrap();
+        std::fs::write(folder.join("Beta.md"), "# Beta\n").unwrap();
+        let index_path = folder.join("_目录.md");
+        std::fs::write(&index_path, text).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            super::super::bind_keys(cx);
+        });
+        let (host, vcx) = cx.add_window_view(move |w, cx| {
+            let ed = crate::editor::state_tests::test_editor(index_path, text, cx);
+            ed.update(cx, |e, cx| {
+                e.index_view = Some(IndexViewState::new());
+                e.set_mode(crate::modes::Mode::Edit, w, cx);
+                sync_index_view(e, cx);
+            });
+            cx.observe(&ed, |_, _, cx| cx.notify()).detach();
+            Host(ed)
+        });
+        vcx.simulate_resize(size(px(900.0), px(400.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| host.read(cx).0.clone());
+
+        let row_bounds = |vcx: &mut gpui::VisualTestContext, title: &str| {
+            vcx.update(|_, cx| {
+                let ix = ed.read(cx).index_view.as_ref().expect("index view");
+                let id = ix
+                    .slots
+                    .iter()
+                    .find_map(|s| match s {
+                        IndexSlot::Entry(r) if r.title == title => Some(r.ix_id.clone()),
+                        _ => None,
+                    })
+                    .expect("row slot");
+                ix.shot_bounds
+                    .borrow()
+                    .rows
+                    .get(&id)
+                    .copied()
+                    .expect("row painted")
+            })
+        };
+        let alpha_center = row_bounds(vcx, "Alpha").center();
+        let beta_bounds = row_bounds(vcx, "Beta");
+        let beta_drop = point(beta_bounds.center().x, beta_bounds.bottom() - px(2.0));
+
+        // 1. Right click during a left drag ends the drag, opens the menu, and a left release drops nothing.
+        vcx.simulate_mouse_down(alpha_center, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(beta_drop, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.is_moving_index_row());
+            assert!(e.index_view.as_ref().and_then(|ix| ix.drag.as_ref()).and_then(|d| d.drop.as_ref()).is_some());
+        });
+        vcx.simulate_mouse_down(beta_drop, MouseButton::Right, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.index_view.as_ref().is_some_and(|ix| ix.drag.is_none()));
+            assert!(e.ctx_menu.is_some());
+            assert_eq!(e.file_text(), text);
+        });
+        vcx.simulate_mouse_up(beta_drop, MouseButton::Right, Modifiers::default());
+        vcx.simulate_mouse_up(beta_drop, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                assert_eq!(e.file_text(), text);
+                e.close_ctx_menu(false, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        // 2. Middle click during a left drag ends the drag without opening a menu or dropping.
+        vcx.simulate_mouse_down(alpha_center, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(beta_drop, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert!(ed.read(cx).is_moving_index_row()));
+        vcx.simulate_mouse_down(beta_drop, MouseButton::Middle, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.index_view.as_ref().is_some_and(|ix| ix.drag.is_none()));
+            assert!(e.ctx_menu.is_none());
+            assert_eq!(e.file_text(), text);
+        });
+        vcx.simulate_mouse_up(beta_drop, MouseButton::Middle, Modifiers::default());
+        vcx.simulate_mouse_up(beta_drop, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert_eq!(ed.read(cx).file_text(), text));
+
+        // 3. Control: an uninterrupted left drag drops Alpha after Beta.
+        vcx.simulate_mouse_down(alpha_center, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(beta_drop, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_up(beta_drop, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_ne!(ed.read(cx).file_text(), text);
+        });
+    }
 }
