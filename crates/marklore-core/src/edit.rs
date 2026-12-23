@@ -1922,8 +1922,8 @@ impl Document {
         if own && len == 0 && !keep_own {
             // The empty block goes; the caret goes to the near edge of the
             // text beside it, if it holds any, or the block is selected.
-            self.remove_text_block(p);
-            let block = if forward { p.clone() } else { next };
+            let cut = self.remove_preserving_defs(p);
+            let block = if forward { cut } else { next };
             return Some((self.land_on_remaining(block, forward), true));
         }
         if !atom {
