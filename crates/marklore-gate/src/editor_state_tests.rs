@@ -86,6 +86,129 @@ fn swap_generated_index_document_retitles_a_generated_folder_index() {
     });
 }
 
+mod list_width {
+    use super::*;
+    use crate::modes::{begin_frame_probe, take_frame_probe};
+    use gpui::{Context, IntoElement, ParentElement, Render, Styled, VisualTestContext, Window, div, px};
+    use marklore_core::edit::TextPath;
+
+    struct Pane {
+        editor: Entity<Editor>,
+        width: f32,
+        alternate: bool,
+    }
+
+    impl Render for Pane {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let last = self.editor.read(cx).list.viewport_bounds().size.width;
+            let width = if self.alternate && last == px(self.width) { 600.0 } else { self.width };
+            div().size_full().child(div().w(px(width)).h_full().child(self.editor.clone()))
+        }
+    }
+
+    // Test windows have no platform frame loop. Deliver only callbacks the
+    // window requested, with a bound so a redraw loop fails the test.
+    fn settle(vcx: &mut VisualTestContext) {
+        for _ in 0..8 {
+            vcx.run_until_parked();
+            if vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+                return;
+            }
+        }
+        panic!("the pane kept asking for frames");
+    }
+
+    fn measured(editor: &Entity<Editor>, width: f32, vcx: &VisualTestContext) {
+        editor.read_with(vcx, |e, _| {
+            assert_eq!(e.last_list_w, width);
+            assert_eq!(e.list.viewport_bounds().size.width, px(width));
+            for ix in 0..2 {
+                let row = e.list.bounds_for_item(ix).expect("visible row measured");
+                assert_eq!(row.size.width, px(width - 2.0 * crate::shell_style::space::S6));
+                assert!(row.size.height > px(0.0));
+            }
+        });
+    }
+
+    fn in_pane(test: impl FnOnce(Entity<Pane>, Entity<Editor>, &mut VisualTestContext)) {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let mut first = None;
+        let (pane, vcx) = cx.add_window_view(|_, cx| {
+            let editor = test_editor("Pane.md".into(), "First paragraph.\n\nSecond paragraph.\n", cx);
+            // Count only width requests on open, independently of background measurement.
+            editor.read(cx).list.pause_idle_measure(true);
+            first = Some(begin_frame_probe(editor.entity_id(), TextPath::top(0), None));
+            cx.observe(&editor, |_, _, cx| cx.notify()).detach();
+            Pane { editor, width: 600.0, alternate: false }
+        });
+        let editor = pane.read_with(vcx, |pane, _| pane.editor.clone());
+        measured(&editor, 600.0, vcx);
+        settle(vcx);
+        assert_eq!(take_frame_probe().len(), 1, "first layout already knows the pane width");
+        drop(first);
+        editor.read_with(vcx, |e, _| e.list.pause_idle_measure(false));
+        test(pane, editor, vcx);
+    }
+
+    #[test]
+    fn a_pane_width_change_draws_one_more_frame_and_then_stops() {
+        // During a tab drag idle measurement cannot supply a frame for us.
+        for paused in [false, true] {
+            in_pane(|pane, editor, vcx| {
+                editor.read_with(vcx, |e, _| e.list.pause_idle_measure(paused));
+                let _probe = begin_frame_probe(editor.entity_id(), TextPath::top(0), None);
+                pane.update(vcx, |pane, cx| {
+                    pane.width = 420.0;
+                    cx.notify();
+                });
+                settle(vcx);
+                assert_eq!(take_frame_probe().len(), 2, "resize and follow-up");
+                measured(&editor, 420.0, vcx);
+
+                let _probe = begin_frame_probe(editor.entity_id(), TextPath::top(0), None);
+                editor.update(vcx, |_, cx| cx.notify());
+                settle(vcx);
+                assert_eq!(take_frame_probe().len(), 1, "unchanged width");
+                measured(&editor, 420.0, vcx);
+            });
+        }
+    }
+
+    #[test]
+    fn a_width_that_reverses_on_the_follow_up_frame_stops_there() {
+        in_pane(|pane, editor, vcx| {
+            let _probe = begin_frame_probe(editor.entity_id(), TextPath::top(0), None);
+            pane.update(vcx, |pane, cx| {
+                pane.width = 420.0;
+                pane.alternate = true;
+                cx.notify();
+            });
+            measured(&editor, 420.0, vcx);
+            settle(vcx);
+            assert_eq!(take_frame_probe().len(), 2);
+            measured(&editor, 600.0, vcx);
+        });
+    }
+
+    #[test]
+    fn ending_live_resize_takes_the_final_width_without_another_event() {
+        in_pane(|pane, editor, vcx| {
+            editor.read_with(vcx, |e, cx| e.set_window_live_resize(true, cx));
+            let _probe = begin_frame_probe(editor.entity_id(), TextPath::top(0), None);
+            pane.update(vcx, |pane, cx| {
+                pane.width = 420.0;
+                cx.notify();
+            });
+            settle(vcx);
+            assert_eq!(take_frame_probe().len(), 1);
+            editor.update(vcx, |e, cx| e.settle_window_resize(true, cx));
+            settle(vcx);
+            measured(&editor, 420.0, vcx);
+        });
+    }
+}
+
 mod drag {
     use super::*;
     use crate::modes::Mode;

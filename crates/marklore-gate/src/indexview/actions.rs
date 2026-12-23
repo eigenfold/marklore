@@ -2195,7 +2195,7 @@ pub(super) fn step_index_outline_target(
                 this_ed.list.scroll_to(next);
             }
             cx.notify();
-            window.refresh();
+            window.request_animation_frame();
         }
         crate::editor::OutlineStep::Repaint => {
             target.tries -= 1;
@@ -2203,7 +2203,7 @@ pub(super) fn step_index_outline_target(
             target.last_adjust_top = None;
             this_ed.outline_target = Some(target);
             cx.notify();
-            window.refresh();
+            window.request_animation_frame();
         }
         crate::editor::OutlineStep::ScrollToBlock => {
             target.tries -= 1;
@@ -2216,7 +2216,7 @@ pub(super) fn step_index_outline_target(
                 offset_in_item: offset,
             });
             cx.notify();
-            window.refresh();
+            window.request_animation_frame();
         }
     }
 }
