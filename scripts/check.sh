@@ -33,7 +33,8 @@ step() {
     if ! "$@" > "$logs/$name.log" 2>&1; then
         fail=$((fail + 1))
         # A panic's message is on the lines after it, a compiler error's place on the next line.
-        awk '/^error\[/ { print; n = 1; next } /^error|^ERROR|FAILED|^FAIL|^assertion|^ +(left|right):/ { print; next } /panicked/ { print; n = 2; next } n > 0 { print; n-- }' "$logs/$name.log" | head -30
+        # The panic names the test, so the runner's own "... FAILED" lines would only use up the space.
+        awk '/^test .* FAILED$|--- FAILED$/ { next } /^error\[/ { print; n = 1; next } /^error|^ERROR|FAILED|^FAIL|^assertion|^ +(left|right):/ { print; next } /panicked/ { print; n = 2; next } n > 0 { print; n-- }' "$logs/$name.log" | head -30
         grep -qE "^error|^ERROR|FAILED|panicked|^FAIL" "$logs/$name.log" || tail -5 "$logs/$name.log"
     fi
 }

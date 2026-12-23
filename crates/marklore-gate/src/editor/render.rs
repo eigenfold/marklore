@@ -440,19 +440,18 @@ impl Editor {
             .into_any_element()
     }
 
+    /// The width the note's list is drawn at. Code that runs while the list
+    /// lays out its rows passes the window: the list's own state is borrowed then.
     pub(crate) fn live_list_width(&self, window: Option<&Window>) -> f32 {
         let preview_w = self.chrome_insets.get().preview_w;
         if preview_w > 1.0 {
             preview_w
         } else if self.last_list_w > 1.0 {
             self.last_list_w
+        } else if let Some(window) = window {
+            f32::from(window.viewport_size().width)
         } else {
-            let measured = f32::from(self.list.viewport_bounds().size.width);
-            if measured > 1.0 {
-                measured
-            } else {
-                window.map_or(0.0, |w| f32::from(w.viewport_size().width))
-            }
+            f32::from(self.list.viewport_bounds().size.width)
         }
     }
 
