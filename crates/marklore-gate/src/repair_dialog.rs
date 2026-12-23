@@ -435,31 +435,34 @@ mod tests {
         vcx.run_until_parked();
 
         let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().expect("editor open"));
-        let cand_for_dlg = cand_path.clone();
-        vcx.update(|w, cx| {
-            ed.update(cx, |e, cx| {
-                e.open_repair_dialog("gone.md".into(), w, cx);
-                if let Some(dlg) = &mut e.backlinks.repair_dialog {
-                    dlg.opts = RepairOptions {
-                        target: folder.join("gone.md"),
-                        name: "gone.md".into(),
-                        rel: "gone.md".into(),
-                        missing: true,
-                        candidates: vec![RepairCandidate {
-                            path: cand_for_dlg,
-                            rel: "moved/gone.md".into(),
-                            reason: CandidateReason::SameName,
-                        }],
-                        creatable: true,
-                    };
-                    dlg.selected = Some(0);
-                    dlg.kb_focus = RepairDialogFocus::initial(true, true);
-                }
-                cx.notify();
+        let open_repair = |vcx: &mut VisualTestContext| {
+            let cand_for_dlg = cand_path.clone();
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.open_repair_dialog("gone.md".into(), w, cx);
+                    if let Some(dlg) = &mut e.backlinks.repair_dialog {
+                        dlg.opts = RepairOptions {
+                            target: folder.join("gone.md"),
+                            name: "gone.md".into(),
+                            rel: "gone.md".into(),
+                            missing: true,
+                            candidates: vec![RepairCandidate {
+                                path: cand_for_dlg,
+                                rel: "moved/gone.md".into(),
+                                reason: CandidateReason::SameName,
+                            }],
+                            creatable: true,
+                        };
+                        dlg.selected = Some(0);
+                        dlg.kb_focus = RepairDialogFocus::initial(true, true);
+                    }
+                    cx.notify();
+                });
             });
-        });
-        vcx.run_until_parked();
-        vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+        };
+        open_repair(vcx);
 
         let overlaps = |a: Bounds<Pixels>, b: Bounds<Pixels>| {
             a.left() < b.right() && a.right() > b.left() && a.top() < b.bottom() && a.bottom() > b.top()
@@ -523,5 +526,29 @@ mod tests {
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_repair_dialog(w, cx)));
         vcx.run_until_parked();
         assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()));
+
+        // Pinning keeps the card, but a later dialog owns the keys.
+        vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+        open_repair(vcx);
+        vcx.simulate_mouse_move(row0.center(), None, ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        vcx.simulate_modifiers_change(Modifiers::default());
+        let peek = vcx.update(|_, cx| shell.read(cx).note_peek().clone());
+        vcx.update(|w, cx| {
+            assert!(peek.update(cx, |pk, cx| pk.toggle_pin(Some(w), cx)));
+            assert!(peek.read(cx).is_above_modal());
+            ed.update(cx, |e, cx| {
+                e.close_repair_dialog(w, cx);
+                e.confirm_external_link("https://example.com/".into(), w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.simulate_keystrokes("f2");
+        vcx.update(|w, cx| {
+            let pk = peek.read(cx);
+            assert!(pk.is_visible() && pk.is_pinned());
+            assert!(!pk.is_above_modal());
+            assert!(ed.read(cx).dialog_focus.handle.is_focused(w));
+        });
     }
 }

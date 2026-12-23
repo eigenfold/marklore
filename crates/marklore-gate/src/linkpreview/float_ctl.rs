@@ -527,16 +527,16 @@ impl NotePeek {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         if self.source_deleted {
-            return false;
+            return;
         }
         let Some(target) = self.active_path.clone() else {
-            return false;
+            return;
         };
         let (active_note, can_insert, _) = (self.host.active_note_info)(cx);
         if !can_insert {
-            return false;
+            return;
         }
         let href = float_win::relative_markdown_href(
             active_note.as_deref(),
@@ -545,7 +545,10 @@ impl NotePeek {
         );
         let label = self.title.clone();
         self.close_ctx_menu(cx);
-        (self.host.on_insert_link)(label, href, window, cx)
+        let cb = self.host.on_insert_link.clone();
+        window.defer(cx, move |w, cx| {
+            cb(label, href, w, cx);
+        });
     }
 
     pub(crate) fn on_paths_moved(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {

@@ -1117,6 +1117,31 @@ mod tests {
             assert!(ed.read(cx).link_picker.open);
         });
 
+        // After visiting the card the same input receives the next character.
+        vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+        vcx.simulate_keystrokes("a");
+        let first = vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let e = ed.read(cx);
+            assert_eq!(e.link_input.read(cx).text, "a");
+            e.link_picker.row_bounds.borrow()[0].expect("filtered row painted")
+        });
+        vcx.simulate_mouse_move(first.center(), None, ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_keystrokes("f2");
+        assert!(vcx.update(|w, cx| shell.read(cx).note_peek().read(cx).is_card_focused(w)));
+        vcx.simulate_keystrokes("escape");
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            assert!(!shell.read(cx).note_peek().read(cx).is_visible());
+            assert!(ed.read(cx).link_input.read(cx).is_focused(w));
+        });
+        vcx.simulate_keystrokes(".");
+        assert_eq!(vcx.update(|_, cx| ed.read(cx).link_input.read(cx).text.clone()), "a.");
+        vcx.simulate_keystrokes("ctrl-a backspace");
+        vcx.run_until_parked();
+
         // Closing the picker also closes an open card from its rows.
         vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
         vcx.simulate_mouse_move(row0.center(), None, ctrl);
