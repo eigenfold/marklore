@@ -3681,7 +3681,7 @@ mod suite {
                 s.tabs.swap(0, 1);
                 assert!(s.tabs[0].is_start() && s.tabs.len() == 2);
                 s.close_trashed_tabs(&folder, w, cx);
-                assert!(s.tabs.is_empty());
+                assert!(s.tabs.is_empty() && s.active.is_none());
             })
             .unwrap();
 
