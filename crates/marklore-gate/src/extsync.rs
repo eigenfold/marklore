@@ -103,6 +103,10 @@ pub struct DiskState {
     reread_seq: u64,
     /// Completed manual disk refreshes (for scripts).
     pub(crate) manual_refreshes: u64,
+    #[cfg(test)]
+    pub(crate) follow_disk_calls: u64,
+    #[cfg(test)]
+    pub(crate) disk_checks: u64,
 }
 
 impl DiskState {
@@ -516,27 +520,38 @@ fn watch_key(path: &Path) -> String {
 }
 
 /// Whether a target path key is covered by a watched folder in `watched`:
-/// recursive watches skip hidden/ignored segments and paths traversing a
-/// symlinked directory (`via_link`); non-recursive watches cover direct
-/// non-hidden children only (#T358, #T368).
-fn target_covered(watched: &[(String, bool)], key: &str, via_link: bool) -> bool {
+/// recursive watches skip paths traversing a symlinked directory (`via_link`),
+/// and when a folder is compared with its last look instead of reported by the
+/// system (`!reports_hidden`, `Watcher::reports_hidden`) hidden/ignored segments;
+/// non-recursive watches cover direct children only (and non-hidden ones when
+/// `!reports_hidden`) (#T358, #T368).
+fn target_covered(
+    watched: &[(String, bool)],
+    key: &str,
+    via_link: bool,
+    reports_hidden: bool,
+) -> bool {
     watched.iter().any(|(w, recursive)| {
-        let Some(rest) = key.strip_prefix(w.as_str()).and_then(|r| r.strip_prefix('/')) else { return false };
+        let Some(rest) = key.strip_prefix(w.as_str()).and_then(|r| r.strip_prefix('/')) else {
+            return false;
+        };
         if *recursive {
-            !via_link && !rest.split('/').any(skipped_name)
+            !via_link && (reports_hidden || !rest.split('/').any(skipped_name))
         } else {
-            !rest.contains('/') && !skipped_name(rest)
+            !rest.contains('/') && (reports_hidden || !skipped_name(rest))
         }
     })
 }
 
 /// Whether a library watch covers a directory listed by the tree, which does
-/// not follow links when listing directories.
+/// not follow links when listing directories. Keeps polling-based hidden-folder
+/// exclusions so a cached skipped folder retains a direct watch if the library
+/// root falls back to polling.
 pub(crate) fn library_watch_coverage(roots: &[PathBuf]) -> impl Fn(&Path) -> bool {
     let watched: Vec<_> = roots.iter().map(|root| (watch_key(root), true)).collect();
     move |folder| {
         let key = watch_key(folder);
-        watched.iter().any(|(root, _)| root == &key) || target_covered(&watched, &key, false)
+        watched.iter().any(|(root, _)| root == &key) || target_covered(&watched, &key, false, false)
     }
 }
 
@@ -545,13 +560,14 @@ pub(crate) fn library_watch_coverage(roots: &[PathBuf]) -> impl Fn(&Path) -> boo
 /// so disagreeing or fresher checks are never overwritten (#T358, #T368).
 pub fn uncovered_targets<'a>(
     want: &BTreeSet<(PathBuf, bool)>,
+    reports_hidden: bool,
     targets: impl Iterator<Item = (&'a Path, TargetRule, bool, u64, bool)>,
 ) -> BTreeMap<(PathBuf, TargetRule), TargetExpect> {
     let watched: Vec<(String, bool)> = want.iter().map(|(w, recursive)| (watch_key(w), *recursive)).collect();
     let mut out: BTreeMap<(PathBuf, TargetRule), TargetExpect> = BTreeMap::new();
     for (path, rule, exists, obs_gen, via_link) in targets {
         let k = watch_key(path);
-        if !target_covered(&watched, &k, via_link) {
+        if !target_covered(&watched, &k, via_link, reports_hidden) {
             out.entry((path.to_path_buf(), rule)).or_default().observe(exists, obs_gen);
         }
     }
@@ -683,7 +699,9 @@ impl Shell {
     /// The folders listed and the entries counted may have changed: what is
     /// watched and polled follows them (#T356, #T358).
     pub(crate) fn recheck_badges(&mut self, again: crate::tree::Rechecks, cx: &mut Context<Self>) {
-        self.follow_disk(cx);
+        if again.follow_disk {
+            self.follow_disk(cx);
+        }
         if again.is_empty() {
             return;
         }
@@ -825,6 +843,10 @@ impl Shell {
         if self.disk.watcher.is_none() {
             return;
         }
+        #[cfg(test)]
+        {
+            self.disk.follow_disk_calls += 1;
+        }
         let roots = self.roots();
         let tabs: Vec<(PathBuf, bool, Vec<PathBuf>)> = self
             .tabs
@@ -845,7 +867,7 @@ impl Shell {
             })
             .collect();
         let mut want = desired_disk_watches(&roots, &tabs);
-        let index_targets: Vec<(PathBuf, TargetRule, bool, u64)> = self
+        let index_targets: Vec<(PathBuf, TargetRule, bool, u64, bool)> = self
             .tabs
             .iter()
             .filter_map(|t| t.editor())
@@ -866,7 +888,7 @@ impl Shell {
         }
         let all_targets: Vec<(&Path, TargetRule, bool, u64, bool)> = index_targets
             .iter()
-            .map(|(p, rule, was, obs_gen)| (p.as_path(), rule.clone(), *was, *obs_gen, false))
+            .map(|(p, rule, was, obs_gen, via)| (p.as_path(), rule.clone(), *was, *obs_gen, *via))
             .chain(
                 self.tree
                     .iter()
@@ -874,10 +896,12 @@ impl Shell {
                     .map(|(p, was, via, obs_gen)| (p, TargetRule::Badge, was, obs_gen, via)),
             )
             .collect();
+        let mut reports_hidden = false;
         let dropped = if let Some(w) = self.disk.watcher.as_mut() {
             w.follow(&want);
+            reports_hidden = w.reports_hidden();
             let (covered, pending) = w.poll_coverage();
-            let polled = uncovered_targets(&covered, all_targets.iter().map(|(p, r, w, g, v)| (*p, r.clone(), *w, *g, *v)));
+            let polled = uncovered_targets(&covered, reports_hidden, all_targets.iter().map(|(p, r, w, g, v)| (*p, r.clone(), *w, *g, *v)));
             if !pending.is_empty() && !polled.is_empty() && self.disk.handoff.is_none() {
                 let wait = cx.background_executor().spawn(async move {
                     for start in pending {
@@ -906,7 +930,7 @@ impl Shell {
         let watched: Vec<(String, bool)> = want.iter().map(|(w, rec)| (watch_key(w), *rec)).collect();
         let still_covered: HashSet<String> = all_targets
             .iter()
-            .filter(|(p, _, _, _, via)| target_covered(&watched, &watch_key(p), *via))
+            .filter(|(p, _, _, _, via)| target_covered(&watched, &watch_key(p), *via, reports_hidden))
             .map(|(p, _, _, _, _)| watch_key(p))
             .collect();
         let handoff: Vec<PathBuf> = dropped.into_iter().filter(|p| still_covered.contains(&watch_key(p))).collect();
@@ -962,6 +986,9 @@ impl Shell {
             }
             self.follow_active_tree(cx);
             self.recent_moved(&moved_pairs);
+            self.follow_disk(cx);
+        } else if batch.rescan {
+            // A folder may now be watched another way than before.
             self.follow_disk(cx);
         }
         let mut extra_folders = BTreeSet::new();
@@ -1215,6 +1242,10 @@ impl Shell {
     }
 
     fn apply_disk_inner(&mut self, id: EntityId, disk: Disk, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.disk.disk_checks += 1;
+        }
         let Some(ix) = self.index_of(id) else { return };
         let Some(ed) = self.tabs[ix].editor().cloned() else { return };
         let active = self.active == Some(ix);
@@ -2005,22 +2036,33 @@ mod tests {
             ("/library/m.md", true),
             ("/elsewhere/m.md", false),
         ];
-        let polled = uncovered_targets(
-            &want,
-            targets.iter().map(|(p, was)| (Path::new(*p), TargetRule::Badge, *was, 1, false)),
-        );
-        let expect: BTreeMap<(PathBuf, TargetRule), TargetExpect> = [
-            ("/lib/.drafts/n.md", false),
-            ("/lib/a/node_modules", false),
-            ("/out/.m.md", false),
-            ("/out/sub/m.md", false),
-            ("/library/m.md", true),
-            ("/elsewhere/m.md", false),
-        ]
-        .into_iter()
-        .map(|(p, was)| ((PathBuf::from(p), TargetRule::Badge), TargetExpect::from_obs(was, 1)))
-        .collect();
-        assert_eq!(polled, expect);
+        for reports_hidden in [true, false] {
+            let polled = uncovered_targets(
+                &want, reports_hidden,
+                targets.iter().map(|(p, was)| (Path::new(*p), TargetRule::Badge, *was, 1, false)),
+            );
+            let expected: &[(&str, bool)] = if reports_hidden {
+                &[
+                    ("/out/sub/m.md", false),
+                    ("/library/m.md", true),
+                    ("/elsewhere/m.md", false),
+                ]
+            } else {
+                &[
+                    ("/lib/.drafts/n.md", false),
+                    ("/lib/a/node_modules", false),
+                    ("/out/.m.md", false),
+                    ("/out/sub/m.md", false),
+                    ("/library/m.md", true),
+                    ("/elsewhere/m.md", false),
+                ]
+            };
+            let expect: BTreeMap<(PathBuf, TargetRule), TargetExpect> = expected
+                .iter()
+                .map(|(p, was)| ((PathBuf::from(p), TargetRule::Badge), TargetExpect::from_obs(*was, 1)))
+                .collect();
+            assert_eq!(polled, expect);
+        }
     }
 
     #[test]
@@ -2188,7 +2230,7 @@ mod tests {
         let want = BTreeSet::new();
         let p = PathBuf::from("/outside/x.md");
         let polled = uncovered_targets(
-            &want,
+            &want, true,
             [
                 (p.as_path(), TargetRule::Badge, false, 1, false),
                 (p.as_path(), TargetRule::Badge, true, 2, false),
@@ -2201,7 +2243,7 @@ mod tests {
             vec![crate::watch::Change { path: p.clone(), action: Action::Added }]
         );
         let polled_rev = uncovered_targets(
-            &want,
+            &want, true,
             [
                 (p.as_path(), TargetRule::Badge, true, 1, false),
                 (p.as_path(), TargetRule::Badge, false, 2, false),
@@ -2549,5 +2591,220 @@ mod tests {
             .unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hidden_folder_is_covered_only_when_the_system_reports_it() {
+        let watched = vec![("/lib".to_string(), true), ("/out".to_string(), false)];
+        assert!(target_covered(&watched, "/lib/.drafts/n.md", false, true));
+        assert!(!target_covered(&watched, "/lib/.drafts/n.md", false, false));
+        assert!(!target_covered(&watched, "/lib/.drafts/n.md", true, true));
+        assert!(target_covered(&watched, "/lib/a/node_modules/x.md", false, true));
+        assert!(!target_covered(&watched, "/lib/a/node_modules/x.md", false, false));
+        assert!(target_covered(&watched, "/out/.m.md", false, true));
+        assert!(!target_covered(&watched, "/out/.m.md", false, false));
+        assert!(!target_covered(&watched, "/out/sub/m.md", false, true));
+        assert!(!target_covered(&watched, "/elsewhere/m.md", false, true));
+    }
+
+    #[test]
+    fn index_link_target_via_link_stays_polled_under_recursive_watch() {
+        let want = BTreeSet::from([(PathBuf::from("/lib"), true)]);
+        let rule = TargetRule::IndexLink { library_root: None, file_only: false };
+        let via = PathBuf::from("/lib/shared/n.md");
+        let normal = PathBuf::from("/lib/normal/m.md");
+        let polled = uncovered_targets(
+            &want, true,
+            [
+                (via.as_path(), rule.clone(), true, 1, true),
+                (normal.as_path(), rule.clone(), true, 1, false),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            polled,
+            BTreeMap::from([((via, rule), TargetExpect::from_obs(true, 1))])
+        );
+    }
+
+    #[cfg(feature = "shot")]
+    fn try_link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                return true;
+            }
+            let target_plain = marklore_core::paths::strip_verbatim_path(target);
+            let link_plain = marklore_core::paths::strip_verbatim_path(link);
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link_plain.as_ref())
+                .arg(target_plain.as_ref())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn recheck_badges_skips_unchanged_watch_sync_while_in_place_edit_reloads_tab() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-recheck", &SEQ);
+        let base = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
+        let lib = base.join("lib");
+        let plain = lib.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let note = lib.join("note.md");
+        std::fs::write(&note, "# Note\n\nv1\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            true,
+        );
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![note.clone()], w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let (follow_before, checks_before) = shell
+            .update(&mut cx, |s, _, _| (s.disk.follow_disk_calls, s.disk.disk_checks))
+            .unwrap();
+        shell
+            .update(&mut cx, |s, _, cx| {
+                s.recheck_badges(crate::tree::Rechecks::default(), cx);
+                s.tree.as_mut().unwrap().relist(Some(vec![plain.clone()]), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (follow_unchanged, checks_unchanged) = shell
+            .update(&mut cx, |s, _, _| (s.disk.follow_disk_calls, s.disk.disk_checks))
+            .unwrap();
+        assert_eq!(follow_unchanged, follow_before);
+        assert_eq!(checks_unchanged, checks_before);
+
+        std::fs::write(&note, "# Note\n\nv2\n").unwrap();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.on_disk_batch(
+                    batch(vec![Change { path: note.clone(), action: Action::Modified }]),
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (follow_after_edit, checks_after_edit, text_after_edit) = shell
+            .update(&mut cx, |s, _, cx| {
+                let text = s.editor().unwrap().read(cx).file_text();
+                (s.disk.follow_disk_calls, s.disk.disk_checks, text)
+            })
+            .unwrap();
+        assert_eq!(follow_after_edit, follow_before);
+        assert_eq!(checks_after_edit, checks_before + 1);
+        assert_eq!(text_after_edit, "# Note\n\nv2\n");
+
+        shell
+            .update(&mut cx, |s, _, cx| {
+                s.recheck_badges(
+                    crate::tree::Rechecks { follow_disk: true, ..Default::default() },
+                    cx,
+                );
+            })
+            .unwrap();
+        let (follow_flagged, checks_flagged) = shell
+            .update(&mut cx, |s, _, _| (s.disk.follow_disk_calls, s.disk.disk_checks))
+            .unwrap();
+        assert_eq!(follow_flagged, follow_before + 1);
+        assert_eq!(checks_flagged, checks_after_edit);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn index_target_through_linked_dir_is_detected_and_polled() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-ix-link", &SEQ);
+        let base = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
+        let lib = base.join("lib");
+        let normal = lib.join("normal");
+        let outside = base.join("outside");
+        let standalone = base.join("standalone");
+        let shared = lib.join("shared");
+        std::fs::create_dir_all(&normal).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&standalone).unwrap();
+        if !try_link_dir(&outside, &shared) {
+            return;
+        }
+        let linked_note = shared.join("n.md");
+        let normal_note = normal.join("m.md");
+        std::fs::write(outside.join("n.md"), "# Linked\n").unwrap();
+        std::fs::write(&normal_note, "# Normal\n").unwrap();
+        let idx_path = standalone.join("SUMMARY.md");
+        std::fs::write(
+            &idx_path,
+            "# Standalone\n\n- [Linked](../lib/shared/n.md)\n- [Normal](../lib/normal/m.md)\n",
+        )
+        .unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            true,
+        );
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![idx_path.clone()], w, cx);
+                if let Some(ed) = s.editor().cloned() {
+                    ed.update(cx, |e, cx| {
+                        let _ = e.prepare_index_view_render(w, cx);
+                    });
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        shell
+            .update(&mut cx, |s, _, cx| {
+                let targets = s.editor().unwrap().read(cx).index_link_targets();
+                let linked_entry = targets.iter().find(|(p, ..)| same_path(p, &linked_note));
+                let normal_entry = targets.iter().find(|(p, ..)| same_path(p, &normal_note));
+                assert_eq!(linked_entry.map(|t| t.4), Some(true), "targets={targets:?}");
+                assert_eq!(normal_entry.map(|t| t.4), Some(false), "targets={targets:?}");
+                let want = BTreeSet::from([(lib.clone(), true)]);
+                let only_ix = uncovered_targets(
+                    &want, true,
+                    targets
+                        .iter()
+                        .map(|(p, r, was, g, via)| (p.as_path(), r.clone(), *was, *g, *via)),
+                );
+                assert!(only_ix.keys().any(|(p, _)| same_path(p, &linked_note)));
+                assert!(!only_ix.keys().any(|(p, _)| same_path(p, &normal_note)));
+                let polled = s.disk.watcher.as_ref().unwrap().polled_targets();
+                assert!(
+                    polled.iter().any(|p| same_path(p, &linked_note)),
+                    "index target through linked dir should stay polled: {polled:?}"
+                );
+                assert!(
+                    !polled.iter().any(|p| same_path(p, &normal_note)),
+                    "normal index target under recursive root should not be polled: {polled:?}"
+                );
+            })
+            .unwrap();
+        drop(cx);
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&shared);
+        #[cfg(not(windows))]
+        let _ = std::fs::remove_file(&shared);
     }
 }

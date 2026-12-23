@@ -1060,6 +1060,7 @@ mod suite {
         let scan_root = index_list::scan_index(&fs::read_to_string(lib.join("_目录.md")).unwrap());
         let snap = prepare_index_snapshot_bg(PreparedIndexInput {
             library_root: Some(lib.clone()),
+            watch_roots: vec![lib.clone()],
             folder_path: lib.clone(),
             is_generated: false,
             scan_root,
@@ -1147,6 +1148,7 @@ mod suite {
         cached_subs.insert(path_lower(&sub_dir), (cached_sub_children, 42, true));
         let snap = prepare_index_snapshot_bg(PreparedIndexInput {
             library_root: Some(base.clone()),
+            watch_roots: vec![base.clone()],
             folder_path: base.clone(),
             is_generated: false,
             scan_root,
@@ -1257,6 +1259,7 @@ mod suite {
             index_list::scan_index(&fs::read_to_string(sibling_cjk.join("_目录.md")).unwrap());
         let snap = prepare_index_snapshot_bg(PreparedIndexInput {
             library_root: Some(sibling_cjk.clone()),
+            watch_roots: vec![sibling_cjk.clone()],
             folder_path: sibling_cjk.clone(),
             is_generated: false,
             scan_root: scan_cjk,
@@ -1342,6 +1345,7 @@ mod suite {
         let scan = index_list::scan_index(&idx);
         let snap = prepare_index_snapshot_bg(PreparedIndexInput {
             library_root: Some(base.clone()),
+            watch_roots: vec![base.clone()],
             folder_path: base.clone(),
             is_generated: false,
             scan_root: scan,
@@ -1636,6 +1640,7 @@ mod suite {
 
         let snap = prepare_index_snapshot_bg(PreparedIndexInput {
             library_root: Some(base.clone()),
+            watch_roots: vec![base.clone()],
             folder_path: plain.clone(),
             is_generated: true,
             scan_root: index_list::scan_index(""),

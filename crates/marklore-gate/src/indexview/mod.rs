@@ -187,8 +187,9 @@ pub(crate) struct FolderInfo {
     pub(crate) folder_names: HashMap<String, String>,
     /// The path each status key checks, lowercased: a change there, inside
     /// the folder or not, checks it again (#T349); the path itself, `file_only`,
-    /// and the monotonic observation generation for target polling (#T358, #T368).
-    pub(crate) status_targets: HashMap<String, (String, PathBuf, bool, u64)>,
+    /// the monotonic observation generation for target polling (#T358, #T368),
+    /// and whether a directory ancestor under a library root is a link.
+    pub(crate) status_targets: HashMap<String, (String, PathBuf, bool, u64, bool)>,
     pub(crate) version: u64,
 }
 
@@ -1076,7 +1077,7 @@ const PREP_CHANGES_MAX: usize = 1024;
 fn stale_status_keys(info: &FolderInfo, changed: Option<&[String]>) -> Vec<String> {
     info.status_targets
         .iter()
-        .filter(|(_, (t, _, _, _))| changed.is_none_or(|c| c.iter().any(|c| is_same_or_under(t, c))))
+        .filter(|(_, (t, _, _, _, _))| changed.is_none_or(|c| c.iter().any(|c| is_same_or_under(t, c))))
         .map(|(k, _)| k.clone())
         .collect()
 }
@@ -2246,14 +2247,15 @@ impl Editor {
     }
 
     /// The paths this index page's link marks checked, with their rule,
-    /// observed status, and observation generation (#T358, #T368).
-    pub(crate) fn index_link_targets(&self) -> Vec<(PathBuf, crate::watch::TargetRule, bool, u64)> {
+    /// observed status, observation generation, and whether a directory
+    /// ancestor under a library root is a link (#T358, #T368).
+    pub(crate) fn index_link_targets(&self) -> Vec<(PathBuf, crate::watch::TargetRule, bool, u64, bool)> {
         let Some(f) = self.index_view.as_ref().filter(|_| self.is_index_view()).and_then(|ix| ix.folder.as_ref()) else {
             return Vec::new();
         };
         f.status_targets
             .iter()
-            .filter_map(|(key, (_, path, file_only, obs_gen))| {
+            .filter_map(|(key, (_, path, file_only, obs_gen, via_link))| {
                 f.statuses.get(key).map(|&was| {
                     (
                         path.clone(),
@@ -2263,6 +2265,7 @@ impl Editor {
                         },
                         was,
                         *obs_gen,
+                        *via_link,
                     )
                 })
             })
