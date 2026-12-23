@@ -10,18 +10,23 @@
 
 pub(crate) mod app_borrow;
 pub(crate) mod backdrop;
+pub(crate) mod caption_buttons;
 pub(crate) mod class_names;
 pub(crate) mod composition;
-pub(crate) mod custom_fallback;
 pub(crate) mod device_recovery;
 pub(crate) mod device_wake;
 pub(crate) mod drop_target_helper;
 pub(crate) mod font_fallback;
 pub(crate) mod frame_schedule;
 pub(crate) mod initial_placement;
+pub(crate) mod minimize_restore;
 #[cfg(test)]
 pub(crate) mod native_tests;
+pub(crate) mod page_wheel;
 pub(crate) mod pointer_exit;
 pub(crate) mod popup_host;
+pub(crate) mod resize_background;
 pub(crate) mod synthetic_italic;
 pub(crate) mod teardown;
+pub(crate) mod text_format_cache;
+pub(crate) mod winrt_factory;

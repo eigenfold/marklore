@@ -1087,8 +1087,15 @@ fn main() {
         startup::mark("app running");
         ai_runs::recover(cx);
         scroll_trace::start(cx);
+        // Notes hold rows that are costly to render, so lists keep fewer of
+        // them ready past the viewport than GPUI does, within a time budget.
+        #[cfg(feature = "fast")]
+        cx.set_list_overscan(gpui::ListOverscan {
+            viewports: 1.0,
+            frame_budget: Some(std::time::Duration::from_micros(1500)),
+        });
         let guard = single_guard.take();
-        let backend = if cfg!(feature = "fast") { "gpui-fast 0.1.22" } else { "gpui-pre 0.3.16" };
+        let backend = if cfg!(feature = "fast") { "gpui-fast 0.1.24" } else { "gpui-pre 0.3.16" };
         cx.set_global(AppHost {
             active_window: None,
             opening_window: true,
@@ -1362,11 +1369,7 @@ fn initial_text_style(cfg: &settings::Settings, layout_w: f32) -> TextStyle {
     body.weight = FontWeight::NORMAL;
     body.style = FontStyle::Normal;
     let mut mono = gpui::font("Consolas");
-    mono.features = gpui::FontFeatures(std::sync::Arc::new(vec![
-        ("kern".to_string(), 0),
-        ("liga".to_string(), 0),
-        ("calt".to_string(), 0),
-    ]));
+    mono.features = shell_style::font_features(&[(*b"kern", 0), (*b"liga", 0), (*b"calt", 0)]);
     let p = theme::palette_for(cfg.theme);
     TextStyle {
         font: body,

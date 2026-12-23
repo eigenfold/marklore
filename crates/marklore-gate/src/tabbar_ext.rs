@@ -450,15 +450,16 @@ pub(crate) enum TabWheelAction {
 /// Classifies a wheel/touchpad event over the tab strip like Electron's
 /// `tab-bar.js` wheel listener: vertical dominates -> sideways scroll (notches
 /// or |dy| >= 40 px glide, small touchpad deltas move directly); horizontal
-/// stops any active glide and moves directly.
-pub(crate) fn classify_tab_wheel(delta: ScrollDelta) -> Option<TabWheelAction> {
-    let pd = delta.pixel_delta(px(TAB_GLIDE_LINE_PX));
+/// stops any active glide and moves directly. A notch of a whole screen moves
+/// by `strip_w`.
+pub(crate) fn classify_tab_wheel(delta: ScrollDelta, strip_w: Pixels) -> Option<TabWheelAction> {
+    let pd = crate::smooth_scroll::wheel_px(delta, px(TAB_GLIDE_LINE_PX), gpui::size(strip_w, strip_w));
     let (dx, dy) = (f32::from(pd.x), f32::from(pd.y));
     if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
         return None;
     }
     if dy.abs() > dx.abs() {
-        let smooth = matches!(delta, ScrollDelta::Lines(_)) || dy.abs() >= TAB_GLIDE_NOTCH_PX;
+        let smooth = !delta.precise() || dy.abs() >= TAB_GLIDE_NOTCH_PX;
         Some(TabWheelAction::Browse { delta: -dy, smooth })
     } else {
         Some(TabWheelAction::HorizontalDirect { delta: -dx })
@@ -2315,36 +2316,36 @@ mod tests {
         use gpui::{ScrollDelta, point, px};
 
         assert_eq!(
-            classify_tab_wheel(ScrollDelta::Lines(point(0.0, 0.0))),
+            classify_tab_wheel(ScrollDelta::Lines(point(0.0, 0.0)), px(500.0)),
             None
         );
         assert_eq!(
-            classify_tab_wheel(ScrollDelta::Pixels(point(px(0.0), px(0.0)))),
+            classify_tab_wheel(ScrollDelta::Pixels(point(px(0.0), px(0.0))), px(500.0)),
             None
         );
         assert_eq!(
-            classify_tab_wheel(ScrollDelta::Lines(point(0.0, -3.0))),
+            classify_tab_wheel(ScrollDelta::Lines(point(0.0, -3.0)), px(500.0)),
             Some(TabWheelAction::Browse {
                 delta: 100.0,
                 smooth: true,
             })
         );
         assert_eq!(
-            classify_tab_wheel(ScrollDelta::Pixels(point(px(0.0), px(-45.0)))),
+            classify_tab_wheel(ScrollDelta::Pixels(point(px(0.0), px(-45.0))), px(500.0)),
             Some(TabWheelAction::Browse {
                 delta: 45.0,
                 smooth: true,
             })
         );
         assert_eq!(
-            classify_tab_wheel(ScrollDelta::Pixels(point(px(0.0), px(-8.0)))),
+            classify_tab_wheel(ScrollDelta::Pixels(point(px(0.0), px(-8.0))), px(500.0)),
             Some(TabWheelAction::Browse {
                 delta: 8.0,
                 smooth: false,
             })
         );
         assert_eq!(
-            classify_tab_wheel(ScrollDelta::Pixels(point(px(-20.0), px(-4.0)))),
+            classify_tab_wheel(ScrollDelta::Pixels(point(px(-20.0), px(-4.0))), px(500.0)),
             Some(TabWheelAction::HorizontalDirect { delta: 20.0 })
         );
     }

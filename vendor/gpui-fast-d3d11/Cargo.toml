@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "gpui-fast-d3d11"
-version = "0.1.22"
+version = "0.1.24"
 authors = ["Longbridge"]
 build = "build.rs"
 include = [
@@ -30,38 +30,45 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "gpui_d3d11: GPUI with gpui-fast rendering and layout optimizations"
-documentation = "https://docs.rs/gpui-fast-d3d11/0.1.22/gpui_d3d11/"
+description = "gpui_renderer_d3d11: GPUI with gpui-fast rendering and layout optimizations"
+documentation = "https://docs.rs/gpui-fast-d3d11/0.1.24/gpui_renderer_d3d11/"
 readme = "README.md"
 license = "Apache-2.0"
 repository = "https://github.com/longbridge/gpui-fast"
 resolver = "2"
 
 [features]
+bench-support = [
+    "gpui/bench-support",
+    "headless-renderer",
+]
+headless-renderer = [
+    "gpui/headless-renderer",
+    "dep:image",
+]
 test-support = [
     "gpui/test-support",
-    "dep:image",
+    "headless-renderer",
 ]
 
 [lib]
-name = "gpui_d3d11"
-path = "src/gpui_d3d11.rs"
+name = "gpui_renderer_d3d11"
+path = "src/gpui_renderer_d3d11.rs"
 doctest = false
 
 [target.'cfg(target_os = "windows")'.dependencies.anyhow]
 version = "1.0.86"
 
 [target.'cfg(target_os = "windows")'.dependencies.etagere]
-version = "0.2"
+version = "0.3"
 
 [target.'cfg(target_os = "windows")'.dependencies.gpui]
-version = "^0.1.22"
+version = "^0.1.24"
 default-features = false
 package = "gpui-fast"
 
 [target.'cfg(target_os = "windows")'.dependencies.gpui_util]
-version = "=0.3.16"
-package = "gpui-pre-util"
+version = "=0.3.0"
 
 [target.'cfg(target_os = "windows")'.dependencies.image]
 version = "0.25.1"

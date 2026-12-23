@@ -1057,14 +1057,14 @@ impl Render for Editor {
                                     zoomer.update(cx, |e, cx| e.zoom_by(step, window, cx));
                                 }
                             } else {
-                                let over = zoomer.read(cx).list.viewport_bounds().contains(&ev.position);
-                                if !over {
+                                let view = zoomer.read(cx).list.viewport_bounds();
+                                if !view.contains(&ev.position) {
                                     return;
                                 }
                                 // Wheel notches glide on the spring; touchpad
                                 // input is smoothed to an even pace per frame
                                 // (Electron's setting 触控板、滚轮与滚动条).
-                                if let Some((delta, motion)) = crate::smooth_scroll::wheel_dy(ev.delta) {
+                                if let Some((delta, motion)) = crate::smooth_scroll::wheel_dy(ev.delta, view.size) {
                                     cx.stop_propagation();
                                     let smooth = zoomer.read(cx).smooth_scroll.clone();
                                     zoomer.update(cx, |e, cx| e.note_manual_scroll(cx));

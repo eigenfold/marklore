@@ -40,7 +40,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, DispatchPhase, Div, ElementId, EntityId, ListState, Pixels, ScrollHandle,
-    Stateful, WeakEntity, Window, point, px,
+    Size, Stateful, WeakEntity, Window, point, px,
 };
 
 use crate::editor::Editor;
@@ -999,18 +999,28 @@ fn apply_scroll_step(list: &ListState, step_px: f32) {
     }
 }
 
-/// The vertical part of a wheel or touchpad event in pixels (`> 0`: down) and
-/// how to follow it, if vertical dominates: `ScrollDelta::Lines` are wheel
-/// notches (the gate's Windows platform reports a precision touchpad's
-/// deltas, which are not whole notches, as `Pixels`, as Electron's `isNotch`
-/// tells them apart).
-pub(crate) fn wheel_dy(delta: gpui::ScrollDelta) -> Option<(f32, Motion)> {
-    let motion = match delta {
-        gpui::ScrollDelta::Lines(_) => Motion::Wheel,
-        gpui::ScrollDelta::Pixels(_) => Motion::Touchpad,
-    };
+/// A wheel or touchpad event in pixels, `line` px a line. With "one screen at
+/// a time" chosen in the Windows mouse settings a notch is one `page`.
+#[cfg(feature = "fast")]
+pub(crate) fn wheel_px(delta: gpui::ScrollDelta, line: Pixels, page: Size<Pixels>) -> gpui::Point<Pixels> {
+    delta.pixel_delta_for_viewport(line, page)
+}
+
+/// A wheel or touchpad event in pixels, `line` px a line.
+#[cfg(not(feature = "fast"))]
+pub(crate) fn wheel_px(delta: gpui::ScrollDelta, line: Pixels, _page: Size<Pixels>) -> gpui::Point<Pixels> {
+    delta.pixel_delta(line)
+}
+
+/// The vertical part of a wheel or touchpad event over a view of size `page`
+/// in pixels (`> 0`: down) and how to follow it, if vertical dominates:
+/// lines and pages are wheel notches (the gate's Windows platform reports a
+/// precision touchpad's deltas, which are not whole notches, as `Pixels`, as
+/// Electron's `isNotch` tells them apart).
+pub(crate) fn wheel_dy(delta: gpui::ScrollDelta, page: Size<Pixels>) -> Option<(f32, Motion)> {
+    let motion = if delta.precise() { Motion::Touchpad } else { Motion::Wheel };
     // Chromium scrolls 100 px a notch (3 lines) on Windows.
-    let pd = delta.pixel_delta(px(100.0 / 3.0));
+    let pd = wheel_px(delta, px(100.0 / 3.0), page);
     let (dx, dy) = (f32::from(pd.x), f32::from(pd.y));
     (dy != 0.0 && dy.abs() >= dx.abs()).then_some((-dy, motion))
 }
@@ -1020,10 +1030,8 @@ pub(crate) fn wheel_dy(delta: gpui::ScrollDelta) -> Option<(f32, Motion)> {
 /// fingers moving while Ctrl is held) zooms nothing, as Electron's page, whose
 /// pinch zoom is off.
 pub(crate) fn ctrl_wheel_zoom(delta: gpui::ScrollDelta) -> Option<i16> {
-    match delta {
-        gpui::ScrollDelta::Lines(l) if l.y != 0.0 => Some(if l.y > 0.0 { 10 } else { -10 }),
-        _ => None,
-    }
+    let dy = f32::from(delta.pixel_delta(px(1.0)).y);
+    (!delta.precise() && dy != 0.0).then_some(if dy > 0.0 { 10 } else { -10 })
 }
 
 /// Phase-aware handler helper so `DispatchPhase::Capture` filters cleanly.
@@ -1120,7 +1128,7 @@ impl PanelScroller {
         if crate::keys::primary_or_ctrl(&ev.modifiers) {
             return false;
         }
-        let Some((delta, motion)) = wheel_dy(ev.delta) else {
+        let Some((delta, motion)) = wheel_dy(ev.delta, target.viewport_bounds().size) else {
             return false;
         };
         if !delta.is_finite() || delta == 0.0 {
@@ -1423,7 +1431,7 @@ mod tests {
         FrameInputs, FrameReason, FrameRecord, InputKind, InputTag, Motion, State,
         bring_into_view_shift, ctrl_wheel_zoom, format_frame_record, wheel_dy,
     };
-    use gpui::{ScrollDelta, point, px};
+    use gpui::{ScrollDelta, point, px, size};
 
     #[test]
     fn ctrl_wheel_zooms_on_notches_only() {
@@ -1869,11 +1877,18 @@ mod tests {
 
     #[test]
     fn wheel_notches_spring_and_touchpad_pixels_smooth() {
-        let (notch, m) = wheel_dy(ScrollDelta::Lines(point(0.0, -3.0))).unwrap();
+        let page = size(px(400.0), px(600.0));
+        let (notch, m) = wheel_dy(ScrollDelta::Lines(point(0.0, -3.0)), page).unwrap();
         assert!((notch - 100.0).abs() < 0.01, "{notch}");
         assert_eq!(m, Motion::Wheel);
-        assert_eq!(wheel_dy(ScrollDelta::Lines(point(5.0, -1.0))), None);
-        assert_eq!(wheel_dy(ScrollDelta::Pixels(point(px(0.0), px(-6.0)))), Some((6.0, Motion::Touchpad)));
+        assert_eq!(wheel_dy(ScrollDelta::Lines(point(5.0, -1.0)), page), None);
+        assert_eq!(wheel_dy(ScrollDelta::Pixels(point(px(0.0), px(-6.0))), page), Some((6.0, Motion::Touchpad)));
+        #[cfg(feature = "fast")]
+        {
+            let notch = ScrollDelta::Pages(point(0.0, -1.0));
+            assert_eq!(wheel_dy(notch, page), Some((600.0, Motion::Wheel)), "a screen a notch");
+            assert_eq!(ctrl_wheel_zoom(notch), Some(-10));
+        }
     }
 
     #[test]

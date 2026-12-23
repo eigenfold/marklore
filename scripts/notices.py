@@ -486,14 +486,18 @@ def render_notices_document(root: str, data: dict) -> str:
         "Adapted upstream code snippets and design attributions are additionally listed in THIRD_PARTY.md."
     )
     lines.append("")
-    for rel_lic, title in [
-        ("vendor/gpui-fast/LICENSE", "vendor/gpui-fast (gpui-fast 0.1.19, Apache-2.0)"),
-        ("vendor/gpui-fast-windows/LICENSE", "vendor/gpui-fast-windows (gpui-fast-windows 0.1.19, Apache-2.0)"),
-        ("vendor/ondine-compiler/LICENSE", "vendor/ondine-compiler (ondine-compiler 0.0.3, MIT)"),
+    for name, spdx in [
+        ("gpui-fast", "Apache-2.0"),
+        ("gpui-fast-windows", "Apache-2.0"),
+        ("gpui-fast-d3d11", "Apache-2.0"),
+        ("ondine-compiler", "MIT"),
     ]:
-        lines.append(title)
+        crate = os.path.join(root, "vendor", name)
+        with open(os.path.join(crate, "Cargo.toml"), encoding="utf-8") as manifest:
+            version = re.search(r'^version = "([^"]+)"', manifest.read(), re.MULTILINE).group(1)
+        lines.append(f"vendor/{name} ({name} {version}, {spdx})")
         lines.append(subsep)
-        lines.append(read_normalized(os.path.join(root, rel_lic)))
+        lines.append(read_normalized(os.path.join(crate, "LICENSE")))
         lines.append("")
 
     lines.append("Modification notes (vendor/PATCHES.md, per Apache-2.0 section 4(b)):")

@@ -42,7 +42,7 @@
 
 use std::time::Duration;
 
-use scheduler::Instant;
+use gpui_scheduler::Instant;
 use sum_tree::{Bias, SumTree};
 
 use crate::geometry::Along as _;
@@ -296,8 +296,8 @@ fn lookahead_candidates(state: &StateInner, bounds: Bounds<Pixels>) -> Vec<usize
     below
 }
 
-/// marklore: whether any unmeasured items remain in the `1.0vp` lookahead
-/// window around the viewport and idle lookahead is active.
+/// marklore: whether any unmeasured items remain within
+/// `IDLE_LOOKAHEAD_VIEWPORTS` of the viewport and idle lookahead is active.
 pub(crate) fn has_idle_lookahead(state: &StateInner) -> bool {
     let m = &state.fast_measure;
     if !m.idle_on || m.idle_paused || m.live_resize || m.next.is_some() {
@@ -695,10 +695,13 @@ fn resolve_pending_reveal(
     }
     let scroll_top = state.logical_scroll_top();
     if ix <= scroll_top.item_ix {
-        state.set_scroll_anchor(Some(ListOffset {
-            item_ix: ix,
-            offset_in_item: px(0.),
-        }));
+        state.set_scroll_anchor(
+            Some(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            }),
+            crate::fast::layers::lists::Scroll::Jump,
+        );
         return;
     }
 
@@ -751,7 +754,7 @@ fn resolve_pending_reveal(
     replace_items(state, measured);
 
     if start.item_ix >= scroll_top.item_ix {
-        state.set_scroll_anchor(Some(start));
+        state.set_scroll_anchor(Some(start), crate::fast::layers::lists::Scroll::Jump);
     }
 }
 

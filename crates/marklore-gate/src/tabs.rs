@@ -1425,7 +1425,7 @@ fn tab_strip_wheel(scroll: ScrollHandle, glide: TabStripGlide, shell_id: EntityI
                 if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                     return;
                 }
-                match classify_tab_wheel(ev.delta) {
+                match classify_tab_wheel(ev.delta, scroll.bounds().size.width) {
                     Some(TabWheelAction::Browse { delta, smooth }) => {
                         glide.browse(delta, smooth, &scroll, shell_id, window, cx);
                         cx.stop_propagation();

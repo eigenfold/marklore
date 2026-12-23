@@ -31,7 +31,7 @@ fn shader_object_name(module: &str, file_suffix: &str) -> String {
 ///
 /// On Windows they are compiled with `fxc.exe`. Other hosts (e.g. cross-compiling
 /// with `cargo-xwin`) have no `fxc.exe`, so set `GPUI_SHADERS_DIR` to a directory
-/// containing the `.cso` files from gpui_d3d11's `OUT_DIR` in a Windows build with
+/// containing the `.cso` files from gpui_renderer_d3d11's `OUT_DIR` in a Windows build with
 /// the same HLSL sources.
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(gpui_runtime_shaders)");
@@ -140,7 +140,7 @@ mod shader_compilation {
         process::{self, Command},
     };
 
-    pub fn compile_shaders(out_dir: &Path, debug_assertions: bool) {
+    pub(super) fn compile_shaders(out_dir: &Path, debug_assertions: bool) {
         let shader_path = crate::fast_rounded_clip_shader::generated_path(out_dir);
         let fxc_path = find_fxc_compiler();
 
