@@ -644,7 +644,7 @@ impl Tree {
         }
         let Some(wait) = RETRY_AFTER.get(unread.made).copied() else { return };
         unread.made += 1;
-        // Shares a retry set a moment ago, never one so near that this folder gets less time.
+        // Shares a retry set a moment ago, not one that comes much sooner than this folder's own.
         let latest = cx.background_executor().now() + wait;
         let set = self.unread.values().filter_map(|u| u.waiting).find(|due| *due <= latest && *due + wait / 4 >= latest);
         let due = set.unwrap_or(latest);
