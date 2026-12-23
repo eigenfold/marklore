@@ -176,8 +176,9 @@ impl Coalescer {
 /// to a backup, puts a new file at `a.md` and deletes the backup. The note is
 /// still at `a.md`, so nothing may follow the backup. Judged by the order of
 /// the events alone, so a real rename before or after the save is kept, and a
-/// folder that cannot be reached holds nothing up.
-pub(crate) fn drop_replace_save_renames(batch: &mut Batch) {
+/// folder that cannot be reached holds nothing up. Except that a file which
+/// is one of the `open` notes is no save's new file: it was really renamed.
+pub(crate) fn drop_replace_save_renames(batch: &mut Batch, open: &[PathBuf]) {
     use marklore_core::backlinks::path_key;
     if batch.renames.is_empty() {
         return;
@@ -237,13 +238,29 @@ pub(crate) fn drop_replace_save_renames(batch: &mut Batch) {
                 f.iter().find(|(at, by)| *at > when && !past.iter().any(|(_, own)| Some(*own) == *by))
             });
             let Some(&(_, by)) = fill else { continue };
-            // Notes that changed places are no save: another one went where this one had been.
+            // Notes that changed places are no save: from the one that came here, each to
+            // the one that took a place it left, the way leads back to this one.
             let swapped = by.is_some_and(|by| {
-                moved[by].iter().any(|(left, ix)| {
-                    fills.get(&ends[*ix].0).is_some_and(|f| f.iter().any(|(at, by)| at > left && by.is_some()))
-                })
+                let (mut seen, mut next) = (vec![false; ends.len()], vec![by]);
+                while let Some(file) = next.pop() {
+                    if past.iter().any(|(_, own)| *own == file) {
+                        return true;
+                    }
+                    if std::mem::replace(&mut seen[file], true) {
+                        continue;
+                    }
+                    for (left, ix) in &moved[file] {
+                        let came = fills.get(&ends[*ix].0).into_iter().flatten();
+                        next.extend(came.filter(|(at, _)| at > left).filter_map(|(_, by)| *by));
+                    }
+                }
+                false
             });
-            if swapped {
+            let was_open = by.and_then(|by| moved[by].first()).is_some_and(|(_, first)| {
+                let from = &batch.renames[*first].0;
+                open.iter().any(|p| marklore_core::backlinks::same_path(p, from))
+            });
+            if swapped || was_open {
                 continue;
             }
             for (_, ix) in &past[step..] {
@@ -1561,9 +1578,15 @@ mod tests {
 
     /// The renames left of these steps, spelled the same way.
     fn followed(names: &[&str]) -> Vec<String> {
+        followed_with(names, &["a"])
+    }
+
+    /// The same while these notes are open.
+    fn followed_with(names: &[&str], open: &[&str]) -> Vec<String> {
         let mut batch = steps(names);
         let changes = batch.changes.clone();
-        drop_replace_save_renames(&mut batch);
+        let open: Vec<PathBuf> = open.iter().map(|name| PathBuf::from("/lib").join(name)).collect();
+        drop_replace_save_renames(&mut batch, &open);
         assert_eq!(batch.changes, changes, "the note is still read again");
         let name = |p: &Path| p.strip_prefix("/lib").unwrap().to_string_lossy().replace('\\', "/");
         batch.renames.iter().map(|(f, t)| format!("{}>{}", name(f), name(t))).collect()
@@ -1581,6 +1604,9 @@ mod tests {
         assert_eq!(followed(&["a>bak", "tmp>a", "-bak", "a>bak", "tmp>a", "-bak"]), none);
         assert_eq!(followed(&["a>bak", "tmp>a", "-bak", "a>bak", "tmp>a", "-bak", "+x"]), none);
         assert_eq!(followed(&["a>bak", "+a", "-bak", "a>bak", "+a", "-bak"]), none);
+        // The new file's earlier name is used again, by a file that has nothing to do with it.
+        let staged = ["stage>ready", "a>bak", "ready>a", "-bak", "next>stage"];
+        assert_eq!(followed(&staged), ["stage>ready", "next>stage"]);
     }
 
     #[test]
@@ -1621,6 +1647,15 @@ mod tests {
             let all: Vec<&str> = real.iter().copied().filter(|s| s.contains('>')).collect();
             assert_eq!(followed(real), all, "{real:?}");
         }
+    }
+
+    #[test]
+    fn an_open_note_renamed_over_a_deleted_one_is_no_save() {
+        let real = ["a>old", "b>a", "c>b", "-old"];
+        assert_eq!(followed_with(&real, &["a", "b"]), &real[..3]);
+        let stepwise = ["b>t", "a>old", "t>a", "-old"];
+        assert_eq!(followed_with(&stepwise, &["b"]), &stepwise[..3]);
+        assert_eq!(followed_with(&stepwise, &["a"]), ["b>t"]);
     }
 
     #[test]
