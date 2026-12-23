@@ -473,6 +473,10 @@ pub fn run(root: WindowHandle<Shell>, steps: Vec<String>, cx: &mut App) {
                 indexview::wait_idle(root, any, cx).await;
                 continue;
             }
+            if cmd == "start-wait" {
+                indexview::wait_start_idle(root, any, cx).await;
+                continue;
+            }
             if cmd == "ix-open-trace" {
                 indexview::open_trace(root, &handle, any, arg, cx).await;
                 continue;

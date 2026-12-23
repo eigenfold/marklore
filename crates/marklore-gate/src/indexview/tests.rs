@@ -1538,20 +1538,20 @@ mod suite {
     #[test]
     fn index_zoom_scales_row_look_and_slot_heights() {
         let p = crate::theme::palette();
-        let l1_base = row_look(1, false, 1.0, p);
-        assert_eq!(l1_base.size, crate::shell_style::index_page::L1_SIZE);
-        assert_eq!(l1_base.line_height, crate::shell_style::index_page::L1_LH);
-        let l2_base = row_look(2, false, 1.0, p);
-        assert_eq!(l2_base.size, crate::shell_style::index_page::L2_SIZE);
-        assert_eq!(l2_base.line_height, crate::shell_style::index_page::L2_LH);
+        let folder_base = crate::indexrow::row_look(crate::indexrow::RowKind::Folder, 1.0, p);
+        assert_eq!(folder_base.size, crate::shell_style::index_page::FOLDER_SIZE);
+        assert_eq!(folder_base.line_height, crate::shell_style::index_page::FOLDER_LH);
+        let note_base = crate::indexrow::row_look(crate::indexrow::RowKind::Note, 1.0, p);
+        assert_eq!(note_base.size, crate::shell_style::index_page::NOTE_SIZE);
+        assert_eq!(note_base.line_height, crate::shell_style::index_page::NOTE_LH);
 
-        let l1_zoomed = row_look(1, false, 1.5, p);
-        assert!((l1_zoomed.size - l1_base.size * 1.5).abs() < 1e-4);
-        assert!((l1_zoomed.line_height - l1_base.line_height * 1.5).abs() < 1e-4);
+        let folder_zoomed = crate::indexrow::row_look(crate::indexrow::RowKind::Folder, 1.5, p);
+        assert!((folder_zoomed.size - folder_base.size * 1.5).abs() < 1e-4);
+        assert!((folder_zoomed.line_height - folder_base.line_height * 1.5).abs() < 1e-4);
 
-        let l2_small = row_look(2, false, 0.8, p);
-        assert!((l2_small.size - l2_base.size * 0.8).abs() < 1e-4);
-        assert!((l2_small.line_height - l2_base.line_height * 0.8).abs() < 1e-4);
+        let note_small = crate::indexrow::row_look(crate::indexrow::RowKind::Note, 0.8, p);
+        assert!((note_small.size - note_base.size * 0.8).abs() < 1e-4);
+        assert!((note_small.line_height - note_base.line_height * 0.8).abs() < 1e-4);
 
         let slots = vec![
             IndexSlot::Loading,
@@ -2500,8 +2500,8 @@ mod suite {
         st.sync_geometry_sig((1, 0, 5), |_| None);
         st.record_slot_origin(3, point(px(0.0), px(90.0)));
         st.record_slot_origin(4, point(px(0.0), px(120.0)));
-        st.record_excerpt(3, "ix-g1".into(), bounds, "EXCERPT".into(), 1.0);
-        st.record_excerpt(4, "ix-g2".into(), bounds, "EXCERPT 2".into(), 1.0);
+        st.record_excerpt(3, "ix-g1".into(), bounds, "EXCERPT".into(), 1.0, gpui::Font::default());
+        st.record_excerpt(4, "ix-g2".into(), bounds, "EXCERPT 2".into(), 1.0, gpui::Font::default());
         st.hover_row_ix_id = Some("ix-g1".into());
         st.hover_excerpt_ix_id = Some("ix-g1".into());
 
@@ -2515,7 +2515,7 @@ mod suite {
         st.sync_geometry_sig((1, 2, 3), |_| None);
         assert_eq!(st.excerpt_slot("ix-g1"), None);
         st.record_slot_origin(2, point(px(0.0), px(90.0)));
-        st.record_excerpt(2, "ix-g1".into(), bounds, "EXCERPT".into(), 1.0);
+        st.record_excerpt(2, "ix-g1".into(), bounds, "EXCERPT".into(), 1.0, gpui::Font::default());
         st.clear_row_hover_quiet();
         st.sync_geometry_sig((1, 3, 3), |_| Some(2));
         assert_eq!(st.excerpt_slot("ix-g1"), None);

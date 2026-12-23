@@ -18,7 +18,7 @@ use crate::indexrow;
 use crate::linkpreview::ContentsRow;
 use crate::motion;
 use crate::settings::IndexExcerptMode;
-use crate::shell_style::{elevation, focus, index_page as ix_css, radius, space, typography, ui_font};
+use crate::shell_style::{elevation, focus, index_page as ix_css, layout, radius, space, typography, ui_font};
 use crate::theme::{self, Palette};
 use super::*;
 
@@ -104,13 +104,19 @@ pub(super) fn run_header_line_h(zoom: f32) -> f32 {
 }
 
 pub(super) fn index_zoom(this_ed: &Editor) -> f32 {
-    (this_ed.zoom_pct as f32 / 100.0).max(0.5)
+    indexrow::zoom_factor(this_ed.zoom_pct)
 }
 
 pub(super) use indexrow::RowLook;
 
-pub(super) fn row_look(level: usize, missing: bool, zoom: f32, p: &Palette) -> RowLook {
-    indexrow::row_look(level, missing, false, zoom, p)
+pub(super) fn entry_row_kind(row: &EntryRowData) -> indexrow::RowKind {
+    if row.missing {
+        indexrow::RowKind::Missing
+    } else if row.is_folder {
+        indexrow::RowKind::Folder
+    } else {
+        indexrow::RowKind::Note
+    }
 }
 
 fn render_slot_inner(
@@ -355,8 +361,7 @@ pub(super) fn render_index_slot(this_ed: &Editor,
     let fold_clip = fold_key.and_then(|key| {
         let children = ix.fold_clips.get(&key)?;
         let vp_h = this_ed.viewport_h.max(crate::motion::FOLD_SHORT_PX);
-        let min_step =
-            ix_css::UNLISTED_ROW_H.min(ix_css::ROW_MIN_H) * render::index_zoom(this_ed);
+        let min_step = ix_css::ROW_MIN_H * render::index_zoom(this_ed);
         indexrow::render_fold_clip(
             owner,
             key,
@@ -420,7 +425,7 @@ pub(super) fn render_new_page_input_row(this_ed: &Editor,
     };
     let p = theme::palette();
     let z = render::index_zoom(this_ed);
-    let left_indent = indexrow::left_indent_px(level, z) + (ix_css::TWISTY_W + ix_css::ROW_GAP) * z;
+    let left_indent = indexrow::indent_px(level.saturating_sub(1), z) + (ix_css::TWISTY_W + ix_css::ROW_GAP) * z;
     let mut rails: Vec<AnyElement> = ancestor_rails
         .iter()
         .map(|(anc_depth, _)| {
@@ -670,7 +675,14 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
 ) -> AnyElement {
     let p = theme::palette();
     let z = render::index_zoom(this_ed);
-    let look = row_look(row.level, row.missing, z, p);
+    let kind = entry_row_kind(row);
+    let look = indexrow::row_look(kind, z, p);
+    let row_font = indexrow::row_font(
+        indexrow::RowSurface::Index,
+        kind,
+        Some(&this_ed.style.font),
+        cx,
+    );
     let excerpt_mode = crate::settings::current().index_excerpt;
     let is_below_mode = excerpt_mode == IndexExcerptMode::Below;
     let focused = ix.focused_ix_id.as_deref() == Some(row.ix_id.as_str());
@@ -818,17 +830,17 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 allow_link_hover,
                 (!peek_open).then_some(tip_text),
                 p,
-                cx,
+                row_font.clone(),
             )
         } else {
             indexrow::render_title(
                 SharedString::from(format!("ix-title:{}", row.ix_id)),
                 row.title.clone(),
+                row_font.clone(),
                 &look,
                 allow_link_hover,
                 (!peek_open).then_some(tip_text),
                 p,
-                cx,
             )
         }
     };
@@ -1203,7 +1215,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 div()
                     .min_w_0()
                     .mt(px(ix_css::EXCERPT_BELOW_MT * z))
-                    .font(ui_font(cx))
+                    .font(row_font.clone())
                     .text_size(px(ix_css::EXCERPT_BELOW_SIZE * z))
                     .line_height(px(ix_css::EXCERPT_BELOW_LH * z))
                     .font_weight(FontWeight::NORMAL)
@@ -1229,7 +1241,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .font(ui_font(cx))
+                .font(row_font.clone())
                 .text_size(px(ix_css::EXCERPT_HOVER_SIZE * z))
                 .line_height(px(ix_css::EXCERPT_HOVER_LH * z))
                 .font_weight(FontWeight::NORMAL)
@@ -1242,6 +1254,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                     let hover_ex = ix.hover.clone();
                     let ix_id_ex = row.ix_id.clone();
                     let ex_text_rec = excerpt_text;
+                    let ex_font_rec = row_font;
                     ex_el
                         .opacity(0.0)
                         .relative()
@@ -1255,6 +1268,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
                                         bounds,
                                         ex_text_rec.clone(),
                                         z,
+                                        ex_font_rec.clone(),
                                     );
                                 },
                             )
@@ -1545,7 +1559,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         .child(indexrow::wrap_row_with_rails(
             row_div.into_any_element(),
             rails,
-            row.level,
+            row.level.saturating_sub(1),
             top_pad,
             Some(col_w),
             z,
@@ -1673,7 +1687,7 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
 ) -> AnyElement {
     let p = theme::palette();
     let z = render::index_zoom(this_ed);
-    let sm = typography::CHROME_SM;
+    let look = indexrow::row_look(indexrow::RowKind::UnlistedGroup, z, p);
     let ed_t = this.clone();
     let label = marklore_core::i18n::tf!("未列入目录 · {count}", count => count);
     let focused = ix.focused_ix_id.as_deref() == Some("unlisted:header");
@@ -1683,7 +1697,7 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
         .group("ix-unlisted-hdr-grp")
         .relative()
         .w_full()
-        .min_h(px(ix_css::UNLISTED_TOGGLE_H * z))
+        .min_h(px(ix_css::ROW_MIN_H * z))
         .rounded(px(radius::SM))
         .flex()
         .flex_row()
@@ -1725,9 +1739,9 @@ pub(super) fn render_unlisted_header(this_ed: &Editor,
             div()
                 .flex_none()
                 .font(ui_font(cx))
-                .text_size(px(sm.size * z))
-                .line_height(px(sm.line_height * z))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(look.size))
+                .line_height(px(look.line_height))
+                .font_weight(look.weight)
                 .font_features(crate::shell_style::tabular_nums())
                 .child(label),
         )
@@ -1775,7 +1789,13 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
 ) -> AnyElement {
     let p = theme::palette();
     let z = render::index_zoom(this_ed);
-    let md = typography::CHROME_MD;
+    let look = indexrow::row_look(indexrow::RowKind::Unlisted, z, p);
+    let row_font = indexrow::row_font(
+        indexrow::RowSurface::Index,
+        indexrow::RowKind::Unlisted,
+        Some(&this_ed.style.font),
+        cx,
+    );
     let tip = if let Some(t) = &child.title {
         format!("{t}\n{}", child.name)
     } else {
@@ -1790,38 +1810,16 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
     let (peek, peek_open) =
         if is_dir { (None, false) } else { peek_row(this_ed, this, &uid, &child.path, cx) };
 
-    let mut title_el = div()
-        .id(SharedString::from(format!("ix-unlisted-link:{}", child.name)))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(ix_css::ROW_GAP * z))
-        .min_w_0()
-        .flex_shrink(1.0)
-        .cursor_pointer()
-        .when(!peek_open, |d| d.tooltip(crate::tooltip::Tooltip::text(tip)));
-    if is_dir {
-        title_el = title_el.child(
-            div()
-                .flex_none()
-                .child(icons::icon(Icon::Folder, ix_css::FOLDER_ICON * z, p.muted)),
-        );
-    }
+    let folder_icon_el = is_dir.then(|| indexrow::render_folder_icon(look.line_height, z, p));
     let allow_link_hover = !ix.mode_is_edit;
-    title_el = title_el.child(
-        div()
-            .min_w_0()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .font(ui_font(cx))
-            .text_size(px(md.size * z))
-            .line_height(px(md.line_height * z))
-            .text_color(p.muted)
-            .when(allow_link_hover, |d| {
-                d.hover(move |s| s.text_color(p.accent).underline())
-            })
-            .child(display.to_string()),
+    let title_el = indexrow::render_title(
+        SharedString::from(format!("ix-unlisted-link:{}", child.name)),
+        display.to_string(),
+        row_font,
+        &look,
+        allow_link_hover,
+        (!peek_open).then_some(tip),
+        p,
     );
 
     let row_focused = ix.focused_ix_id.as_deref() == Some(uid.as_str());
@@ -1899,7 +1897,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
         .group(group_name)
         .relative()
         .w_full()
-        .min_h(px(ix_css::UNLISTED_ROW_H * z))
+        .min_h(px(ix_css::ROW_MIN_H * z))
         .pl(px((ix_css::TWISTY_W + ix_css::ROW_GAP) * z))
         .pr(px(ix_css::ROW_PAD_R * z))
         .py(px(ix_css::ROW_PAD_Y * z))
@@ -1957,6 +1955,7 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
                 );
             });
         })
+        .children(folder_icon_el)
         .child(title_el)
         .children(edit_actions);
 
@@ -2030,7 +2029,7 @@ pub(super) fn render_relocate_popover(this_ed: &Editor, this: &Entity<Editor>, c
         list_col = list_col.child(
             div()
                 .w_full()
-                .min_h(px(ix_css::UNLISTED_ROW_H))
+                .min_h(px(layout::ROW_H))
                 .px(px(space::S2))
                 .flex()
                 .items_center()
@@ -2048,7 +2047,7 @@ pub(super) fn render_relocate_popover(this_ed: &Editor, this: &Entity<Editor>, c
                 div()
                     .id(SharedString::from(format!("ix-rel-choice:{ci}")))
                     .w_full()
-                    .min_h(px(ix_css::UNLISTED_ROW_H))
+                    .min_h(px(layout::ROW_H))
                     .px(px(space::S2))
                     .rounded(px(radius::SM))
                     .flex()
@@ -2120,7 +2119,7 @@ fn render_entry_title_highlighted(
     allow_link_hover: bool,
     tip: Option<String>,
     p: &Palette,
-    cx: &App,
+    font: gpui::Font,
 ) -> AnyElement {
     let mut ranges: Vec<(usize, usize, bool)> = Vec::new();
     for (spans, is_cur) in hits {
@@ -2139,11 +2138,11 @@ fn render_entry_title_highlighted(
         return indexrow::render_title(
             id,
             title.to_string(),
+            font,
             look,
             allow_link_hover,
             tip,
             p,
-            cx,
         );
     }
     ranges.sort_by_key(|&(s, e, c)| (s, std::cmp::Reverse(c), e));
@@ -2157,7 +2156,7 @@ fn render_entry_title_highlighted(
         .whitespace_nowrap()
         .flex()
         .flex_row()
-        .font(ui_font(cx))
+        .font(font)
         .text_size(px(look.size))
         .line_height(px(look.line_height))
         .font_weight(look.weight)

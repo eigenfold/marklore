@@ -900,10 +900,10 @@ pub(crate) mod tab_preview {
 pub(crate) mod index_page {
     use super::{layout, space};
 
-    pub const L1_SIZE: f32 = 15.0;
-    pub const L1_LH: f32 = 22.0;
-    pub const L2_SIZE: f32 = 14.0;
-    pub const L2_LH: f32 = 20.0;
+    pub const FOLDER_SIZE: f32 = 15.0;
+    pub const FOLDER_LH: f32 = 22.0;
+    pub const NOTE_SIZE: f32 = 14.0;
+    pub const NOTE_LH: f32 = 20.0;
     pub const ROW_MIN_H: f32 = layout::CONTROL_H;
     pub const TWISTY_W: f32 = 22.0;
     pub const TWISTY_H: f32 = 22.0;
@@ -924,8 +924,6 @@ pub(crate) mod index_page {
     pub const EXCERPT_BELOW_SIZE: f32 = 12.5;
     pub const EXCERPT_BELOW_LH: f32 = 19.0;
     pub const EXCERPT_BELOW_MT: f32 = 1.0;
-    pub const UNLISTED_TOGGLE_H: f32 = layout::ROW_H;
-    pub const UNLISTED_ROW_H: f32 = layout::ROW_H;
     pub const UNLISTED_LABEL_TRACKING_EM: f32 = 0.04;
     pub const POPOVER_W: f32 = 320.0;
     pub const POPOVER_MAX_H: f32 = 240.0;

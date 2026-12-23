@@ -331,6 +331,12 @@ jobs:
           ' *.ttf > verified.json
           cat verified.json
 
+      - name: List trial shots
+        shell: bash
+        run: |
+          export TEMP="$RUNNER_TEMP" TMP="$RUNNER_TEMP"
+          bash tests/e2e/list-trial.sh
+
       - name: Window suites
         shell: bash
         run: |

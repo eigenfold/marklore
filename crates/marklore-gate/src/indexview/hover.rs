@@ -4,7 +4,7 @@ use std::rc::{Rc, Weak};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, EntityId, FontWeight, ListState, Pixels, Point, Render,
+    AnyElement, App, Bounds, Context, EntityId, Font, FontWeight, ListState, Pixels, Point, Render,
     RenderOnce, SharedString, StyleRefinement, Task, Transformation, WeakEntity, Window, canvas,
     div, px, radians,
 };
@@ -12,7 +12,7 @@ use gpui::{
 use crate::icons::{self, Icon};
 use crate::indexrow;
 use crate::motion;
-use crate::shell_style::{index_page as ix_css, motion as motion_style, ui_font};
+use crate::shell_style::{index_page as ix_css, motion as motion_style};
 
 #[derive(Clone, Copy)]
 struct TwistyPaint {
@@ -36,6 +36,7 @@ struct ExcerptPaint {
     bounds: Bounds<Pixels>,
     text: String,
     zoom: f32,
+    font: Font,
 }
 
 pub(crate) fn shift_point(
@@ -171,6 +172,7 @@ impl IndexHoverState {
         bounds: Bounds<Pixels>,
         text: String,
         zoom: f32,
+        font: Font,
     ) {
         self.excerpts.insert(
             ix_id,
@@ -179,6 +181,7 @@ impl IndexHoverState {
                 bounds,
                 text,
                 zoom,
+                font,
             },
         );
     }
@@ -410,6 +413,7 @@ impl Render for IndexHoverOverlayView {
                             bounds: shift_bounds(ex.bounds, po, lo),
                             text: ex.text.clone(),
                             zoom: ex.zoom,
+                            font: ex.font.clone(),
                         },
                     ))
                 });
@@ -476,7 +480,7 @@ impl Render for IndexHoverOverlayView {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .font(ui_font(cx))
+                .font(slot.font)
                 .text_size(px(ix_css::EXCERPT_HOVER_SIZE * slot.zoom))
                 .line_height(px(ix_css::EXCERPT_HOVER_LH * slot.zoom))
                 .font_weight(FontWeight::NORMAL)

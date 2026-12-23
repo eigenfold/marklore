@@ -1121,7 +1121,7 @@ pub(super) fn start_focused_title_edit(this_ed: &mut Editor, window: &mut Window
     };
     let p = theme::palette();
     let z = render::index_zoom(this_ed);
-    let look = row_look(row.level, row.missing, z, p);
+    let look = crate::indexrow::row_look(render::entry_row_kind(&row), z, p);
     let target = ClickedRowTarget {
         ix_id: row.ix_id,
         entry_index: ei,

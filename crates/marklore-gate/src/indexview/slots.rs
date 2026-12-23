@@ -2098,12 +2098,12 @@ pub(super) fn estimate_slot_heights(
                 let h = if excerpt_mode == IndexExcerptMode::Below
                     && let Some(ex_text) = excerpt_text
                 {
-                    let line1_h = if row.level == 1 {
-                        ix_css::L1_LH * zoom
+                    let line1_h = if row.is_folder && !row.missing {
+                        ix_css::FOLDER_LH * zoom
                     } else {
-                        ix_css::L2_LH * zoom
+                        ix_css::NOTE_LH * zoom
                     };
-                    let indent = crate::indexrow::left_indent_px(row.level, zoom);
+                    let indent = crate::indexrow::indent_px(row.level.saturating_sub(1), zoom);
                     let overhead =
                         (ix_css::TWISTY_W + ix_css::ROW_GAP + ix_css::ROW_PAD_R) * zoom + 2.0;
                     let ex_fs = (ix_css::EXCERPT_BELOW_SIZE * zoom).max(1.0);
@@ -2133,8 +2133,8 @@ pub(super) fn estimate_slot_heights(
             }
             IndexSlot::NewPageRow { .. } => px(ix_css::ROW_MIN_H * zoom),
             IndexSlot::RunFooter { .. } => px((space::S2 + space::S3 + 1.0) * zoom),
-            IndexSlot::UnlistedHeader { .. } => px((ix_css::UNLISTED_TOGGLE_H + space::S2) * zoom),
-            IndexSlot::UnlistedItem { .. } => px(ix_css::UNLISTED_ROW_H * zoom),
+            IndexSlot::UnlistedHeader { .. } => px((ix_css::ROW_MIN_H + space::S2) * zoom),
+            IndexSlot::UnlistedItem { .. } => px(ix_css::ROW_MIN_H * zoom),
         })
         .collect()
 }

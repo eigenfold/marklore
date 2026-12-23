@@ -7,7 +7,7 @@ use marklore_core::treeops;
 
 use crate::editor::Editor;
 use crate::find::{FindInput, FindInputEvent};
-use crate::shell_style::{index_page as ix_css, ui_font};
+use crate::shell_style::ui_font;
 use super::*;
 
 use crate::treedialogs::{EditorApply, IndexWritten, MovedSince, TreeOpJob};
@@ -663,7 +663,12 @@ pub(super) fn start_index_new_entry(
     });
     let z = render::index_zoom(this_ed);
     input.update(cx, |inp, cx| {
-        inp.set_text_style(Some(ix_css::L2_SIZE * z), false, cx);
+        let new_kind = match kind {
+            NewEntryKind::Folder => crate::indexrow::RowKind::Folder,
+            NewEntryKind::Page => crate::indexrow::RowKind::Note,
+        };
+        let look = crate::indexrow::row_look(new_kind, z, crate::theme::palette());
+        inp.set_text_style(Some(look.size), look.weight == gpui::FontWeight::SEMIBOLD, cx);
     });
     let fh = input.read(cx).focus_handle(cx);
     window.focus(&fh, cx);

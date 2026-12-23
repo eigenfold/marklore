@@ -50,7 +50,6 @@ pub(crate) use create::{NewPageError, created_dest, new_page_write};
 pub(crate) use actions::{MissingCreated, MissingMake, missing_entry_write};
 use actions::{explicit_folder_index_name, parse_missing_create_target};
 use load::{folder_display_name, folder_entry_row_title, status_check_key};
-use render::row_look;
 use slots::resolve_subfolder;
 pub(crate) const AUTO_COLLAPSE_THRESHOLD: usize = 12;
 pub(super) const READ_BYTES_LIMIT: u64 = 4 * 1024;
@@ -2636,6 +2635,27 @@ impl Editor {
 
     pub(crate) fn pending_index_title_note_text(&self) -> Option<String> {
         actions::pending_index_title_note_text(self)
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn toggle_index_fold_by_title(
+        &mut self,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let found = self.index_view.as_ref().and_then(|ix| {
+            ix.slots.iter().find_map(|s| match s {
+                IndexSlot::Entry(r) if r.title == title && r.expandable => {
+                    Some((r.fold_key.clone(), r.default_closed, r.child_path.clone(), r.closed))
+                }
+                _ => None,
+            })
+        });
+        let Some((fk, def_closed, child_path, was_closed)) = found else {
+            return Err(format!("expandable index row {title:?} not found"));
+        };
+        actions::toggle_index_fold(self, &fk, def_closed, child_path, cx);
+        Ok(format!("closed={}", !was_closed))
     }
 }
 

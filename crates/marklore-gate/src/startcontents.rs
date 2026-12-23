@@ -51,6 +51,7 @@ pub(crate) struct Node {
     pub kind: Kind,
     pub title: String,
     pub children: Vec<Node>,
+    pub page_count: Option<usize>,
 }
 
 impl Node {
@@ -128,10 +129,10 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
         if e.directory {
             // A folder goes by its own index heading (else its disk name),
             // never by the entry text that lists it.
-            Node { kind: Kind::Folder(e.path.clone()), title: e.label.clone(), children: Vec::new() }
+            Node { kind: Kind::Folder(e.path.clone()), title: e.label.clone(), children: Vec::new(), page_count: e.page_count }
         } else {
             let own = if e.label != e.name { e.label.clone() } else { title_for(&e.name) };
-            Node { kind: Kind::Note(e.path.clone()), title: title.unwrap_or(own), children: Vec::new() }
+            Node { kind: Kind::Note(e.path.clone()), title: title.unwrap_or(own), children: Vec::new(), page_count: None }
         }
     };
     let by_name: HashMap<String, usize> = items.iter().enumerate().map(|(i, e)| (e.name.to_lowercase(), i)).collect();
@@ -174,11 +175,12 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
             // A folder deeper than a direct child (`a/b/_目录.md`) goes by its
             // own heading, else its disk name; a missing one keeps the entry text.
             if let Some((dir, name)) = library::linked_folder(folder, &entry.href) {
-                return Node { kind: Kind::Folder(dir), title: name, children: kids };
+                let page_count = library::folder_page_count(&dir);
+                return Node { kind: Kind::Folder(dir), title: name, children: kids, page_count };
             }
             match deeper_path(folder, &entry.href).filter(|p| p.is_file()) {
-                Some(path) => Node { kind: Kind::Note(path), title, children: kids },
-                None => Node { kind: Kind::Missing, title, children: kids },
+                Some(path) => Node { kind: Kind::Note(path), title, children: kids, page_count: None },
+                None => Node { kind: Kind::Missing, title, children: kids, page_count: None },
             }
         }
         for i in roots {
@@ -190,7 +192,7 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
     if text.is_none() {
         rows.extend(rest);
     } else if !rest.is_empty() {
-        rows.push(Node { kind: Kind::Group, title: "未列入目录".into(), children: rest }); // i18n-key
+        rows.push(Node { kind: Kind::Group, title: "未列入目录".into(), children: rest, page_count: None }); // i18n-key
     }
     Ok(FolderData { heading, rows })
 }
@@ -242,6 +244,8 @@ pub(crate) struct FlatRow {
     pub title: String,
     pub expandable: bool,
     pub closed: bool,
+    pub count: usize,
+    pub unlisted: bool,
     pub ancestor_rails: Vec<(usize, String)>,
     pub top_pad: f32,
 }
@@ -504,6 +508,7 @@ pub(crate) struct StartContents {
     pending_expand_key: Option<String>,
     fold_rev: u64,
     last_had_library: Option<bool>,
+    last_zoom: u16,
     cached_vp_h: f32,
     #[cfg(feature = "shot")]
     shot_bounds: Rc<RefCell<StartShotBounds>>,
@@ -524,6 +529,14 @@ fn merge_folder_children(nested: &[Node], loaded: &[Node]) -> Vec<Node> {
     all
 }
 
+fn count_descendants(nodes: &[Node]) -> usize {
+    nodes
+        .iter()
+        .filter(|n| n.kind != Kind::Group)
+        .map(|n| 1 + count_descendants(&n.children))
+        .sum()
+}
+
 fn flatten_subtree(
     node: &Node,
     level: usize,
@@ -531,6 +544,7 @@ fn flatten_subtree(
     id_path: String,
     top_pad: f32,
     _ancestor_rails: &[(usize, String)],
+    unlisted: bool,
     folds: &HashMap<String, bool>,
     get_folder: &mut dyn FnMut(&Path) -> Option<(Option<String>, Rc<Vec<Node>>)>,
     out: &mut Vec<FlatRow>,
@@ -561,6 +575,12 @@ fn flatten_subtree(
     } else {
         !node.children.is_empty()
     };
+    let count = match node.kind {
+        Kind::Group => node.children.len(),
+        Kind::Folder(_) => count_descendants(&node.children) + node.page_count.unwrap_or(0),
+        Kind::Note(_) => count_descendants(&node.children),
+        Kind::Missing => 0,
+    };
     out.push(FlatRow {
         id_path: id_path.clone(),
         fold_key: key.clone(),
@@ -569,14 +589,17 @@ fn flatten_subtree(
         title: heading_override.unwrap_or_else(|| node.title.clone()),
         expandable,
         closed,
+        count,
+        unlisted,
         ancestor_rails: Vec::new(),
         top_pad,
     });
     if expandable && !closed
         && let Some(kids) = children
     {
+        let child_unlisted = unlisted || node.kind == Kind::Group;
         for (i, child) in kids.iter().enumerate() {
-            flatten_subtree(child, level + 1, &key, format!("{id_path}.{i}"), space::S0, &[], folds, get_folder, out);
+            flatten_subtree(child, level + 1, &key, format!("{id_path}.{i}"), space::S0, &[], child_unlisted, folds, get_folder, out);
         }
     }
     if level == 1 {
@@ -629,6 +652,7 @@ impl StartContents {
             pending_expand_key: None,
             fold_rev: 0,
             last_had_library: None,
+            last_zoom: crate::settings::current().zoom,
             cached_vp_h: crate::motion::FOLD_SHORT_PX,
             #[cfg(feature = "shot")]
             shot_bounds: Rc::new(RefCell::new(StartShotBounds::default())),
@@ -907,6 +931,7 @@ impl StartContents {
     }
 
     fn measure_descendants_h(&self, desc: &[FlatRow], row_start_ix: usize) -> f32 {
+        let z = indexrow::zoom_factor(crate::settings::current().zoom);
         desc.iter()
             .enumerate()
             .map(|(i, row)| {
@@ -914,7 +939,7 @@ impl StartContents {
                     .item_span(row_start_ix + 1 + i)
                     .map(|(_, h)| f32::from(h))
                     .filter(|&h| h > 0.5)
-                    .unwrap_or(ix_css::ROW_MIN_H + row.top_pad)
+                    .unwrap_or((ix_css::ROW_MIN_H + row.top_pad) * z)
             })
             .sum()
     }
@@ -1045,10 +1070,15 @@ impl StartContents {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| crate::ai_settings::plain(root));
+            let page_count = match self.loaded.get(root) {
+                Some(Loaded::Ready { rows, .. }) => Some(count_descendants(rows)),
+                _ => None,
+            };
             let node = Node {
                 kind: Kind::Folder(root.clone()),
                 title: name,
                 children: Vec::new(),
+                page_count,
             };
             let top_pad = if i > 0 { space::S2 } else { space::S0 };
             flatten_subtree(
@@ -1058,6 +1088,7 @@ impl StartContents {
                 i.to_string(),
                 top_pad,
                 &[],
+                false,
                 &folds,
                 &mut |folder| self.folder_entry(folder, cx),
                 &mut out,
@@ -1083,6 +1114,7 @@ impl StartContents {
         let animate = crate::motion::enabled(cx);
         self.fold_clips
             .retain(|k, _| crate::motion::fold_state(owner, k).is_some());
+        let z = indexrow::zoom_factor(crate::settings::current().zoom);
         let mut fold_started_anchor = None;
         if let Some(pend) = self.pending_expand_key.clone() {
             if !animate {
@@ -1096,7 +1128,7 @@ impl StartContents {
                 {
                     self.pending_expand_key = None;
                     next_rows.drain(anchor_ix + 1..anchor_ix + 1 + desc.len());
-                    let open_h: f32 = desc.iter().map(|r| ix_css::ROW_MIN_H + r.top_pad).sum();
+                    let open_h: f32 = desc.iter().map(|r| (ix_css::ROW_MIN_H + r.top_pad) * z).sum();
                     let anchor_item = anchor_ix + 1;
                     let fctx = indexrow::FoldMotionCtx {
                         owner,
@@ -1169,7 +1201,7 @@ impl StartContents {
                 let last_ix = flat_rows_ref.len().saturating_sub(1);
                 for (i, row) in flat_rows_ref.iter().enumerate() {
                     let bottom = if i == last_ix { css::SECTION_GAP } else { space::S0 };
-                    hints.push(px(ix_css::ROW_MIN_H + row.top_pad + bottom));
+                    hints.push(px((ix_css::ROW_MIN_H + row.top_pad) * z + bottom));
                 }
                 hints
             },
@@ -1191,10 +1223,33 @@ impl StartContents {
 
     fn render_flat_row(&self, this: &WeakEntity<Self>, row: &FlatRow, cx: &App) -> AnyElement {
         let p = crate::theme::palette();
+        let z = indexrow::zoom_factor(crate::settings::current().zoom);
         let is_group = row.kind == Kind::Group;
         let is_missing = row.kind == Kind::Missing;
         let is_folder = matches!(row.kind, Kind::Folder(_));
-        let look = indexrow::row_look(row.level, is_missing, is_group, 1.0, p);
+        let kind = if is_group {
+            indexrow::RowKind::UnlistedGroup
+        } else if is_missing {
+            indexrow::RowKind::Missing
+        } else if row.unlisted {
+            indexrow::RowKind::Unlisted
+        } else if is_folder {
+            indexrow::RowKind::Folder
+        } else {
+            indexrow::RowKind::Note
+        };
+        let look = indexrow::row_look(kind, z, p);
+        let reading_font = self
+            .shell_weak
+            .as_ref()
+            .and_then(|sh| sh.upgrade())
+            .map(|sh| sh.read(cx).style.font.clone());
+        let row_font = indexrow::row_font(
+            indexrow::RowSurface::Start,
+            kind,
+            reading_font.as_ref(),
+            cx,
+        );
         let id_base = format!("start-ix:{}", row.id_path);
         let lit = self.hover.as_deref() == Some(row.fold_key.as_str());
         let focused = matches!(&self.kb_focus, Some(StartFocus::Row(fk)) if fk == &row.fold_key);
@@ -1221,7 +1276,7 @@ impl StartContents {
             lit,
             look.line_height,
             false,
-            1.0,
+            z,
             p,
             move |on, _, cx| {
                 let _ = tw_hover.update(cx, |s, cx| s.set_hover(&fk_h, on, cx));
@@ -1236,7 +1291,7 @@ impl StartContents {
             twisty_bounds,
         );
 
-        let folder_icon_el = is_folder.then(|| indexrow::render_folder_icon(look.line_height, 1.0, p));
+        let folder_icon_el = is_folder.then(|| indexrow::render_folder_icon(look.line_height, z, p));
 
         let clickable = !matches!(row.kind, Kind::Missing | Kind::Group);
         let (peek, peek_open) = match &row.kind {
@@ -1259,20 +1314,22 @@ impl StartContents {
         let title_el = indexrow::render_title(
             SharedString::from(format!("{id_base}:title")),
             display_title,
+            row_font,
             &look,
             clickable,
             tip,
             p,
-            cx,
         );
-        let missing_tag_el = is_missing.then(|| indexrow::render_missing_tag(1.0, p, cx));
+        let missing_tag_el = is_missing.then(|| indexrow::render_missing_tag(z, p, cx));
+        let count_el = (!is_missing && row.expandable && row.closed && row.count > 0)
+            .then(|| indexrow::render_count(row.count, look.line_height, false, None, z, p, cx));
         let center_line = div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_row()
             .items_baseline()
-            .gap(px(space::S2))
+            .gap(px(space::S2 * z))
             .child(title_el)
             .children(missing_tag_el);
 
@@ -1293,11 +1350,11 @@ impl StartContents {
             SharedString::from(format!("{id_base}:row")),
             SharedString::from(format!("{id_base}:grp")),
             false,
-            ix_css::ROW_PAD_Y,
+            ix_css::ROW_PAD_Y * z,
             gpui::transparent_black(),
             (focused || peek_open).then_some(p.hover),
             clickable || (is_group && expandable),
-            1.0,
+            z,
             p,
         )
         .when_some(peek, |d, row| row.follow(d))
@@ -1339,7 +1396,8 @@ impl StartContents {
         })
         .child(twisty)
         .children(folder_icon_el)
-        .child(center_line);
+        .child(center_line)
+        .children(count_el);
 
         #[cfg(feature = "shot")]
         {
@@ -1371,7 +1429,7 @@ impl StartContents {
             &row.id_path,
             &row.ancestor_rails,
             self.hover.as_deref(),
-            1.0,
+            z,
             p,
             move |fk_h, on, _, cx| {
                 let _ = this_hover.update(cx, |s, cx| s.set_hover(&fk_h, on, cx));
@@ -1386,10 +1444,10 @@ impl StartContents {
         indexrow::wrap_row_with_rails(
             row_div.into_any_element(),
             rails,
-            row.level,
-            row.top_pad,
+            row.level.saturating_sub(1),
+            row.top_pad * z,
             None,
-            1.0,
+            z,
         )
     }
 
@@ -1401,6 +1459,36 @@ impl StartContents {
                 cx.notify();
             }
         }
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn is_idle(&self) -> bool {
+        !self.rows_dirty
+            && self
+                .roots
+                .iter()
+                .all(|r| !matches!(self.loaded.get(r), None | Some(Loaded::Loading)))
+            && !self.loaded.values().any(|v| matches!(v, Loaded::Loading))
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn toggle_by_title(&mut self, title: &str, cx: &mut Context<Self>) -> Result<bool, String> {
+        let Some((fk, closed)) = self
+            .flat_rows
+            .iter()
+            .find(|r| r.title == title && r.expandable)
+            .map(|r| (r.fold_key.clone(), r.closed))
+        else {
+            return Err(format!("expandable start row {title:?} not found"));
+        };
+        self.set_closed(fk, !closed, cx);
+        Ok(!closed)
+    }
+
+    #[cfg(feature = "shot")]
+    pub(crate) fn remeasure_and_notify(&mut self, cx: &mut Context<Self>) {
+        self.list.remeasure();
+        cx.notify();
     }
 
     #[cfg(feature = "shot")]
@@ -1536,6 +1624,13 @@ impl Render for StartContents {
                 self.rows_dirty = true;
             }
         }
+        let cur_zoom = crate::settings::current().zoom;
+        if self.last_zoom != cur_zoom {
+            self.last_zoom = cur_zoom;
+            self.rows_dirty = true;
+            self.list.remeasure();
+        }
+        let z = indexrow::zoom_factor(cur_zoom);
         if self.rows_dirty || self.stale || !self.list_initialized {
             self.sync_list(cx);
         }
@@ -1618,7 +1713,7 @@ impl Render for StartContents {
                             key,
                             children.len(),
                             sc.cached_vp_h,
-                            |i| ix_css::ROW_MIN_H + children[i].top_pad,
+                            |i| (ix_css::ROW_MIN_H + children[i].top_pad) * z,
                             |i| sc.render_flat_row(&weak, &children[i], cx),
                         )
                     });
@@ -1779,6 +1874,7 @@ mod tests {
             kind: Kind::Folder(root_path.clone()),
             title: "fallback".into(),
             children: Vec::new(),
+            page_count: None,
         };
         let root_data = folder_data(&root_path).unwrap();
         let mut loaded_calls = Vec::new();
@@ -1791,6 +1887,7 @@ mod tests {
             "0".into(),
             0.0,
             &[],
+            false,
             &folds,
             &mut |folder| {
                 loaded_calls.push(folder.to_path_buf());
@@ -1826,6 +1923,7 @@ mod tests {
             "0".into(),
             0.0,
             &[],
+            false,
             &open_folds,
             &mut |folder| {
                 if folder == root_path {
@@ -1910,6 +2008,8 @@ mod tests {
             title: title.to_string(),
             expandable,
             closed,
+            count: 0,
+            unlisted: false,
             ancestor_rails: Vec::new(),
             top_pad: 0.0,
         }
@@ -2114,6 +2214,7 @@ mod tests {
             kind: Kind::Folder(root.to_path_buf()),
             title: "fallback".into(),
             children: Vec::new(),
+            page_count: None,
         };
         let run_flatten = |folds: &HashMap<String, bool>| -> Vec<FlatRow> {
             let mut out = Vec::new();
@@ -2124,6 +2225,7 @@ mod tests {
                 "0".into(),
                 0.0,
                 &[],
+                false,
                 folds,
                 &mut |folder| {
                     if folder == root {
@@ -2330,6 +2432,51 @@ mod tests {
         vcx.update(|w, cx| shell.update(cx, |s, cx| s.new_note(w, cx)));
         vcx.run_until_parked();
         assert_eq!(shown(vcx), None);
+    }
+
+    #[test]
+    fn closed_folders_carry_page_counts_and_unlisted_rows_are_tagged() {
+        let dir = fixture("counts-unlisted");
+        let root_path = dir.path().to_path_buf();
+        let root_data = folder_data(&root_path).unwrap();
+        let part2_node = root_data.rows.iter().find(|n| n.title == "Part2").unwrap();
+        assert_eq!(part2_node.page_count, Some(1));
+
+        let root_node = Node {
+            kind: Kind::Folder(root_path.clone()),
+            title: "fallback".into(),
+            children: Vec::new(),
+            page_count: Some(count_descendants(&root_data.rows)),
+        };
+        let mut folds = HashMap::new();
+        let unlisted_key = format!("group:folder:{}", lower(&root_path));
+        folds.insert(unlisted_key, false);
+        let mut flat = Vec::new();
+        flatten_subtree(
+            &root_node,
+            1,
+            "",
+            "0".into(),
+            0.0,
+            &[],
+            false,
+            &folds,
+            &mut |folder| {
+                (folder == root_path)
+                    .then(|| (root_data.heading.clone(), Rc::new(root_data.rows.clone())))
+            },
+            &mut flat,
+        );
+        let part2_row = flat.iter().find(|r| r.title == "Part2").unwrap();
+        assert_eq!(part2_row.count, 1);
+        assert!(!part2_row.unlisted);
+
+        let group_row = flat.iter().find(|r| r.kind == Kind::Group).unwrap();
+        assert_eq!(group_row.count, 1);
+        assert!(!group_row.unlisted);
+
+        let extra_row = flat.iter().find(|r| r.title == "Extra page").unwrap();
+        assert!(extra_row.unlisted);
     }
 
     #[cfg(feature = "shot")]
