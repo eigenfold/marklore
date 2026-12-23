@@ -289,49 +289,6 @@ pub fn merge_quote(origin_source: &str, origin_children: &[Block], node_children
     merge_quote_paired(origin_source, origin_children, node_children, None)
 }
 
-pub(crate) fn spliced_quote_matches(
-    origin_source: &str,
-    origin_children: &[Block],
-    node_children: &[Block],
-) -> bool {
-    if origin_children == node_children {
-        return true;
-    }
-    let escaped = serialize_quote(node_children, true);
-    let target = parse_blocks(&escaped);
-    let target_parsed = match target.as_slice() {
-        [Block::Quote(c)] => c.as_slice(),
-        _ => node_children,
-    };
-    if let Some(spaced) = crate::merge::spaced_as(origin_children, node_children) {
-        let (before, after) = (serialize_quote(origin_children, false), serialize_quote(&spaced, false));
-        if splices_apart_paired(origin_source, &before, &after, None).into_iter().any(|cand| {
-            let blocks = parse_blocks(&cand);
-            matches!(blocks.as_slice(), [Block::Quote(children)]
-                if crate::write::same_blocks(target_parsed, children)
-                    && crate::merge::keeps_tight(node_children, &spaced, children))
-        }) {
-            return true;
-        }
-    }
-    splices_apart_paired(
-        origin_source,
-        &serialize_quote(origin_children, false),
-        &serialize_quote(node_children, false),
-        None,
-    )
-    .into_iter()
-    .any(|cand| reads_as_quote(&cand, target_parsed))
-        || splices_apart_paired(
-            origin_source,
-            &write_quote(origin_children),
-            &write_quote(node_children),
-            None,
-        )
-        .into_iter()
-        .any(|cand| reads_as_quote(&cand, target_parsed))
-}
-
 pub(crate) fn merge_quote_paired(
     origin_source: &str,
     origin_children: &[Block],

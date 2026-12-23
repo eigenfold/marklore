@@ -414,7 +414,6 @@ impl Document {
                         slot_src,
                         &slot.node,
                         &self.blocks[i].block,
-                        &new_source[new_ranges[i].clone()],
                     )
                 })
             {

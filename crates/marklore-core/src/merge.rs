@@ -865,7 +865,7 @@ fn merge_table_after_code(source: &str, origin: &Block, node: &Block) -> Option<
     let mut source = if &before == origin {
         source.to_owned()
     } else {
-        merge_regular(source, origin, &before, None)
+        merge_keeping_lines(source, origin, &before)?
     };
     for (run, tables) in runs.iter().zip(tables.iter().rev()) {
         source = splice_table_run(&source, node, run, tables)?;
@@ -1305,10 +1305,7 @@ fn keep_list_items(source: &str, written: &str, node: &Block, pairing: &ListPair
 /// When a table insertion needs the writer, accept its output only if the
 /// edited tree round-trips and the original lines survive byte for byte.
 /// The slot can end mid-line (its final line ending belongs to the gap).
-fn checked_table_rewrite(source: &str, node: &Block, written: String, inserting_table: bool) -> Option<String> {
-    if !inserting_table {
-        return Some(written);
-    }
+fn checked_table_rewrite(source: &str, node: &Block, written: String) -> Option<String> {
     let parsed = crate::read::parse_blocks(&written);
     let mut lines = written.split_inclusive('\n');
     (matches!(parsed.as_slice(), [back] if same_table_edit(node, back))
@@ -1319,49 +1316,30 @@ fn checked_table_rewrite(source: &str, node: &Block, written: String, inserting_
         .then_some(written)
 }
 
-/// Whether rewriting `origin` (with source `source`) into `node` as `written`
-/// fell back to a lossy whole-block rewrite during a table insertion. Used by
-/// the table-insertion preflight; `merge` itself never returns stale source.
-pub(crate) fn is_lossy_table_rewrite(
-    source: &str,
-    origin: &Block,
-    node: &Block,
-    written: &str,
-) -> bool {
-    if !contains_table(node) || !has_inserted_table(origin, node) {
-        return false;
-    }
-    if merge_table_after_code(source, origin, node).is_some() {
-        return false;
-    }
-    let spliced = match (origin, node) {
-        (Block::Quote(orig), Block::Quote(now)) => {
-            crate::quote::spliced_quote_matches(source, orig, now)
+/// `origin` rewritten into `node` with its other lines intact: spliced into
+/// the source, or written whole when every source line survives. A whole
+/// rewrite can drop what the tree does not hold, such as link definitions.
+fn merge_keeping_lines(source: &str, origin: &Block, node: &Block) -> Option<String> {
+    let written = match (origin, node) {
+        (Block::Quote(_), Block::Quote(_)) | (Block::Columns(_), Block::Columns(_)) => {
+            merge_regular(source, origin, node, None)
         }
-        (Block::Columns(_), Block::Columns(_)) => false,
-        _ => {
-            let mut ok = false;
-            if let Some(spaced) = spaced_as(std::slice::from_ref(origin), std::slice::from_ref(node)) {
-                ok = splices(source, &write_with(origin, false), &write_with(&spaced[0], false))
-                    .into_iter()
-                    .any(|merged| {
-                        let parsed = crate::read::parse_blocks(&merged);
-                        crate::write::same_blocks(std::slice::from_ref(node), &parsed)
-                            && keeps_tight(std::slice::from_ref(node), &spaced, &parsed)
-                    });
-            }
-            ok || splices(source, &write_with(origin, false), &write_with(node, false))
-                .into_iter()
-                .any(|plain| reads_as(&plain, node))
-                || splices(source, &write_block(origin), &write_block(node))
-                    .into_iter()
-                    .any(|merged| reads_as(&merged, node))
-        }
+        _ => match splice_regular(source, origin, node, None) {
+            Some(spliced) => return Some(spliced),
+            None => crate::match_crlf(source, &write_block(node)),
+        },
     };
-    if spliced {
-        return false;
-    }
-    checked_table_rewrite(source, node, written.to_owned(), true).is_none()
+    checked_table_rewrite(source, node, written)
+}
+
+/// Whether inserting a table turns `origin` into `node` only by a rewrite
+/// that can lose source text. The insertion preflight refuses such an edit;
+/// `merge` itself writes it and never returns stale source.
+pub(crate) fn is_lossy_table_rewrite(source: &str, origin: &Block, node: &Block) -> bool {
+    contains_table(node)
+        && has_inserted_table(origin, node)
+        && merge_table_after_code(source, origin, node).is_none()
+        && merge_keeping_lines(source, origin, node).is_none()
 }
 
 /// `node` with the lists loose again that are tight now and were loose in `origin`, `None` when
@@ -1518,28 +1496,38 @@ fn merge_regular(
     if let (Block::Columns(orig), Block::Columns(now)) = (origin, node) {
         return crate::columns::merge_columns(source, orig, now);
     }
+    splice_regular(source, origin, node, pairing)
+        .unwrap_or_else(|| crate::match_crlf(source, &write_block(node)))
+}
+
+/// The source with only the edit carried over, when that reads back as `node`.
+fn splice_regular(
+    source: &str,
+    origin: &Block,
+    node: &Block,
+    pairing: Option<&ListPairing<'_>>,
+) -> Option<String> {
     if let Some(spaced) = spaced_as(std::slice::from_ref(origin), std::slice::from_ref(node)) {
         for merged in splices_paired(source, &write_with(origin, false), &write_with(&spaced[0], false), pairing) {
             let parsed = crate::read::parse_blocks(&merged);
             if crate::write::same_blocks(std::slice::from_ref(node), &parsed)
                 && keeps_tight(std::slice::from_ref(node), &spaced, &parsed)
             {
-                return merged;
+                return Some(merged);
             }
         }
     }
     for plain in splices_paired(source, &write_with(origin, false), &write_with(node, false), pairing) {
         if reads_as(&plain, node) {
-            return plain;
+            return Some(plain);
         }
     }
-    let after = write_block(node);
-    for merged in splices_paired(source, &write_block(origin), &after, pairing) {
+    for merged in splices_paired(source, &write_block(origin), &write_block(node), pairing) {
         if reads_as(&merged, node) {
-            return merged;
+            return Some(merged);
         }
     }
-    crate::match_crlf(source, &after)
+    None
 }
 
 #[cfg(test)]
