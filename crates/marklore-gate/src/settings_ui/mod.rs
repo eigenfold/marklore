@@ -1080,7 +1080,7 @@ pub fn render_modal(
                         }
                         if off != prev_off {
                             scroll_handle.set_offset(off);
-                            window.refresh();
+                            window.request_animation_frame();
                         }
                     }
                 },

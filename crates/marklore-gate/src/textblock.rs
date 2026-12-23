@@ -2776,7 +2776,7 @@ impl Element for TextBlock {
                     let diff = (caret_y - view.origin.y) - target_rel;
                     if f32::from(diff).abs() > 1.0 {
                         list.scroll_by(diff);
-                        window.refresh();
+                        window.request_animation_frame();
                     }
                 }
                 self.editor.update(cx, |e, _| {
@@ -2806,7 +2806,7 @@ impl Element for TextBlock {
                             let jump = f32::from(shift);
                             if cx.reduce_motion() {
                                 list.scroll_by(shift);
-                                window.refresh();
+                                window.request_animation_frame();
                             } else if jump.abs() > f32::from(view.size.height) * 0.75 {
                                 smooth_scroll.scroll_by_reveal(jump, window, cx);
                             } else {
@@ -2817,7 +2817,7 @@ impl Element for TextBlock {
                         }
                     }
                     if self.path.cell.is_some() && crate::rawdraw::hscroll::reveal_table_caret(self.editor.read(cx).table_hits.scope_id(), &self.path, bounds.origin.x, &c, selected.as_ref(), &layout) {
-                        window.refresh();
+                        window.request_animation_frame();
                     }
                     self.editor.update(cx, |e, _| e.reveal = 0);
                 }

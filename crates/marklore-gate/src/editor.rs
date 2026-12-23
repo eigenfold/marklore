@@ -2759,7 +2759,7 @@ impl Editor {
         }
         if self.painted.get(&target.path).is_none() && self.reveal_path_for_navigation(&target.path) {
             cx.notify();
-            window.refresh();
+            window.request_animation_frame();
             return;
         }
         let painted_y = self.painted.get(&target.path).map(|(b, _)| f32::from(b.origin.y));
@@ -2795,7 +2795,7 @@ impl Editor {
                     self.scroll_up_exact(current_top, px(-delta));
                 }
                 cx.notify();
-                window.refresh();
+                window.request_animation_frame();
             }
             OutlineStep::Repaint => {
                 target.tries -= 1;
@@ -2803,7 +2803,7 @@ impl Editor {
                 target.last_adjust_top = None;
                 self.outline_target = Some(target);
                 cx.notify();
-                window.refresh();
+                window.request_animation_frame();
             }
             OutlineStep::ScrollToBlock => {
                 target.tries -= 1;
@@ -2818,7 +2818,7 @@ impl Editor {
                     offset_in_item: offset,
                 });
                 cx.notify();
-                window.refresh();
+                window.request_animation_frame();
             }
         }
     }

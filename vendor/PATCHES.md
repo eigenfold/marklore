@@ -184,6 +184,9 @@
   unknown height (`unknown_count`): `estimated_scroll_metrics` and the average
   height count an item waiting to be measured again once, at its last height,
   where quiet.md 0007 counted it a second time at the average.
+  `List::pause_idle_on_width_change` lets the editor's follow-up frame lay out
+  visible rows without starting another idle pass if the pane changes width
+  again. The previous idle pause is restored before prepaint returns.
 - `src/elements/list.rs`, `src/fast/list_measure.rs` (marklore): adds
   `ListState::with_item_height_hints`, `ListState::set_item_height_hints`,
   `ListState::set_live_resize`, `ListState::retained_item_range`, and

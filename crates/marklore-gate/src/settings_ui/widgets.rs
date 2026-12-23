@@ -449,7 +449,7 @@ pub(super) fn info_icon_button(
                     // if the open row moved (scroll, page switch), draw once more.
                     let moved = anchors.borrow_mut().insert(key, bounds) != Some(bounds);
                     if moved && active {
-                        window.refresh();
+                        window.request_animation_frame();
                     }
                 },
                 |_, _, _, _| {},

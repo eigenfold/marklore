@@ -200,6 +200,8 @@ pub struct ModeState {
     pub(crate) dropped_preview_click: Option<(MouseButton, usize)>,
     pub(crate) last_preview_click_count: usize,
     pub(crate) window_live_resize: Cell<bool>,
+    /// The next preview frame completes a width change and must not request another.
+    pub(crate) width_follow_up: bool,
     pub(crate) pending_fluid_vp_w: Cell<Option<f32>>,
     pub(crate) source_focus: Option<gpui::FocusHandle>,
     pub(crate) source_list: Option<gpui::ListState>,
@@ -258,6 +260,7 @@ impl Default for ModeState {
             dropped_preview_click: None,
             last_preview_click_count: 0,
             window_live_resize: Cell::new(false),
+            width_follow_up: false,
             pending_fluid_vp_w: Cell::new(None),
             source_focus: None,
             source_list: None,
