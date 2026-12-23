@@ -552,6 +552,17 @@ impl FindInput {
         (self.custom_size_px, self.custom_bold)
     }
 
+    /// Puts the caret at the other end of the selection.
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn turn_selection(&mut self) {
+        self.reversed = !self.reversed;
+    }
+
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn caret_at_start(&self) -> bool {
+        self.reversed
+    }
+
     pub fn set_custom_font(&mut self, font: Option<gpui::Font>, cx: &mut Context<Self>) {
         self.custom_font = font;
         cx.notify();

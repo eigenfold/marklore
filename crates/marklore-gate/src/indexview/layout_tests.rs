@@ -1,7 +1,7 @@
 //! The rows of an index page drawn in a window: their size, their place and what they list.
 #[cfg(test)]
 mod suite {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use gpui::{
         Context, Entity, IntoElement, ListOffset, ParentElement as _, Styled as _, TestAppContext, VisualTestContext,
@@ -11,9 +11,12 @@ mod suite {
     use crate::editor::Editor;
     use crate::editor::state_tests::test_editor;
     use crate::modes::Mode;
+    use crate::settings::IndexExcerptMode;
     use crate::shell_style::index_page as ix_css;
 
-    use super::super::{EntryRowData, FolderInfo, IndexSlot, IndexViewState, LAYOUT_READS, LoadStatus, NewEntryKind};
+    use super::super::{
+        EntryRowData, FolderChild, FolderInfo, IndexSlot, IndexViewState, LAYOUT_READS, LoadStatus, NewEntryKind,
+    };
 
     struct Host(Entity<Editor>);
 
@@ -48,6 +51,18 @@ mod suite {
         (ed, vcx)
     }
 
+    /// The index page of `folder`, which is read already.
+    fn view_of(folder: &Path, children: Vec<FolderChild>) -> IndexViewState {
+        let mut info = FolderInfo::new(folder.to_path_buf());
+        info.status = LoadStatus::Ready;
+        info.has_presented = true;
+        info.unlisted_meta_loaded = true;
+        info.set_children(children);
+        let mut view = IndexViewState::new();
+        view.folder = Some(info);
+        view
+    }
+
     /// An index of `count` pages in a folder that is read already.
     fn open_pages(
         cx: &mut TestAppContext,
@@ -55,12 +70,7 @@ mod suite {
         mode: Mode,
     ) -> (Entity<Editor>, &mut VisualTestContext) {
         let folder = PathBuf::from("Folder");
-        let mut info = FolderInfo::new(folder.clone());
-        info.status = LoadStatus::Ready;
-        info.has_presented = true;
-        info.unlisted_meta_loaded = true;
-        let mut view = IndexViewState::new();
-        view.folder = Some(info);
+        let view = view_of(&folder, Vec::new());
         let text: String = (0..count).map(|n| format!("- [Note{n:03}](n{n:03}.md)\n")).collect();
         open_index(cx, folder.join("_目录.md"), text, view, mode)
     }
@@ -115,6 +125,61 @@ mod suite {
     }
 
     #[test]
+    fn a_row_whose_excerpt_takes_fewer_lines_in_a_wider_window_stays_at_the_top() {
+        let mut settings = crate::settings::current();
+        settings.index_excerpt = IndexExcerptMode::Below;
+        crate::settings::set(settings);
+        let folder = PathBuf::from("Folder");
+        let names: Vec<String> = (0..40).map(|n| format!("n{n:03}.md")).collect();
+        let children = names
+            .iter()
+            .map(|name| FolderChild {
+                name: name.clone(),
+                path: folder.join(name),
+                directory: false,
+                title: None,
+                heading: None,
+                excerpt: None,
+                page_count: None,
+            })
+            .collect();
+        // Sixty letters: one line of a wide column, more of a narrow one.
+        let text: String = names.iter().map(|name| format!("- [{name}]({name}) {}\n", "word ".repeat(12))).collect();
+        let view = view_of(&folder, children);
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_index(&mut cx, folder.join("_目录.md"), text, view, Mode::Read);
+        let state = |vcx: &mut VisualTestContext| {
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let list = &ed.read(cx).list;
+                (list.logical_scroll_top(), f32::from(list.item_span(10).expect("a height for every row").1))
+            })
+        };
+        let scroll = |vcx: &mut VisualTestContext, offset: f32| {
+            vcx.update(|_, cx| {
+                ed.update(cx, |e, cx| {
+                    e.list.scroll_to(ListOffset { item_ix: 10, offset_in_item: px(offset) });
+                    cx.notify();
+                });
+            });
+        };
+        vcx.simulate_resize(size(px(420.0), px(400.0)));
+        vcx.run_until_parked();
+        scroll(vcx, 0.0);
+        let (_, narrow) = state(vcx);
+        // Almost past the row.
+        let read = narrow - 4.0;
+        scroll(vcx, read);
+
+        vcx.simulate_resize(size(px(1920.0), px(400.0)));
+        let (top, wide) = state(vcx);
+        assert!(wide < read, "{narrow} to {wide}");
+        assert_eq!(top.item_ix, 10);
+        let offset = f32::from(top.offset_in_item);
+        assert!(offset < wide && (offset - wide * read / narrow).abs() < 0.5, "{offset} of {wide}");
+    }
+
+    #[test]
     fn a_name_being_typed_follows_the_size_of_the_rows() {
         let mut cx = TestAppContext::single();
         let (ed, vcx) = open_pages(&mut cx, 3, Mode::Edit);
@@ -124,23 +189,30 @@ mod suite {
             vcx.update(|_, cx| ed.read(cx).index_layout().zoom)
         };
 
-        vcx.update(|window, cx| {
+        let typed = vcx.update(|window, cx| {
             ed.update(cx, |e, cx| {
                 let id = entry(e, "Note001").ix_id.clone();
                 e.index_view.as_mut().unwrap().focused_ix_id = Some(id);
                 super::super::actions::start_focused_title_edit(e, window, cx);
                 let input = e.index_view.as_ref().unwrap().title_edit.as_ref().expect("a title being typed").input.clone();
-                input.update(cx, |inp, cx| inp.select_range(1..3, cx));
-            });
+                input.update(cx, |inp, cx| {
+                    inp.select_range(1..3, cx);
+                    inp.turn_selection();
+                });
+                input.entity_id()
+            })
         });
         vcx.run_until_parked();
         let zoom = resize(vcx, 1920.0);
         assert!(zoom > 1.0);
-        vcx.update(|window, cx| {
+        let named = vcx.update(|window, cx| {
             ed.update(cx, |e, cx| {
-                let input = e.index_view.as_ref().unwrap().title_edit.as_ref().expect("still being typed").input.read(cx);
+                let input = &e.index_view.as_ref().unwrap().title_edit.as_ref().expect("still being typed").input;
+                assert_eq!(input.entity_id(), typed);
+                let input = input.read(cx);
                 assert_eq!(input.name_style(), (Some(ix_css::NOTE_SIZE * zoom), false));
                 assert_eq!((input.text.as_str(), input.selected_text()), ("Note001", "ot"));
+                assert!(input.caret_at_start());
                 super::super::actions::cancel_index_title_edit(e, true, window, cx);
                 super::super::create::start_index_new_entry(e, NewEntryKind::Folder, 0, None, window, cx);
                 let input = e.index_view.as_ref().unwrap().new_page.as_ref().expect("a folder being named").input.clone();
@@ -148,86 +220,169 @@ mod suite {
                     inp.set_text("Draft", cx);
                     inp.select_range(1..4, cx);
                 });
-            });
+                input.entity_id()
+            })
         });
         vcx.run_until_parked();
         let zoom = resize(vcx, 900.0);
         vcx.update(|_, cx| {
             let e = ed.read(cx);
-            let input = e.index_view.as_ref().unwrap().new_page.as_ref().expect("still being named").input.read(cx);
+            let input = &e.index_view.as_ref().unwrap().new_page.as_ref().expect("still being named").input;
+            assert_eq!(input.entity_id(), named);
+            let input = input.read(cx);
             assert_eq!(input.name_style(), (Some(ix_css::FOLDER_SIZE * zoom), true));
             assert_eq!((input.text.as_str(), input.selected_text()), ("Draft", "raf"));
+            assert!(!input.caret_at_start());
         });
     }
 
     #[test]
-    fn the_settings_are_read_for_a_drawing_and_not_for_its_rows() {
+    fn the_settings_are_read_once_for_a_drawing_and_not_for_its_rows() {
         let mut cx = TestAppContext::single();
         let (ed, vcx) = open_pages(&mut cx, 30, Mode::Read);
         vcx.simulate_resize(size(px(900.0), px(800.0)));
         vcx.run_until_parked();
-        LAYOUT_READS.with(|n| n.set(0));
-        vcx.update(|window, cx| {
-            ed.update(cx, |_, cx| cx.notify());
+        let (reads, drawn) = vcx.update(|window, cx| {
             window.refresh();
+            LAYOUT_READS.with(|n| n.set(0));
+            window.draw(cx).clear(cx);
+            (LAYOUT_READS.with(|n| n.get()), ed.read(cx).list.laid_out_item_range().len())
+        });
+        assert!(drawn > 15, "{drawn} rows");
+        assert_eq!(reads, 1, "for {drawn} rows");
+    }
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A library with these files.
+    fn library(name: &str, files: &[(&str, &str)]) -> TempDir {
+        let dir = TempDir(std::env::temp_dir().join(format!("marklore-ix-{name}-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        for (path, text) in files {
+            let path = dir.0.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        dir
+    }
+
+    /// The library's own index page.
+    fn open_library<'a>(cx: &'a mut TestAppContext, dir: &TempDir) -> (Entity<Editor>, &'a mut VisualTestContext) {
+        let file = dir.0.join("_目录.md");
+        let text = std::fs::read_to_string(&file).unwrap();
+        open_index(cx, file, text, IndexViewState::new(), Mode::Read)
+    }
+
+    fn fold(ed: &Entity<Editor>, vcx: &mut VisualTestContext, title: &str, closed: bool) {
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                let row = entry(e, title);
+                let (key, by_default, path) = (row.fold_key.clone(), row.default_closed, row.child_path.clone());
+                super::super::actions::set_index_fold(e, &key, by_default, closed, path, cx);
+            });
         });
         vcx.run_until_parked();
-        let drawn = vcx.update(|_, cx| ed.read(cx).list.laid_out_item_range().len());
-        let reads = LAYOUT_READS.with(|n| n.get());
-        assert!(drawn > 15, "{drawn} rows");
-        assert!((1..=3).contains(&reads), "{reads} reads for {drawn} rows");
+    }
+
+    /// The title and the level of each row.
+    fn rows(ed: &Entity<Editor>, vcx: &mut VisualTestContext) -> Vec<(String, usize)> {
+        vcx.update(|_, cx| entries(ed.read(cx)).iter().map(|r| (r.title.clone(), r.level)).collect())
+    }
+
+    fn named(rows: &[(&str, usize)]) -> Vec<(String, usize)> {
+        rows.iter().map(|&(title, level)| (title.to_string(), level)).collect()
+    }
+
+    /// The number the closed row `title` shows.
+    fn count(ed: &Entity<Editor>, vcx: &mut VisualTestContext, title: &str) -> usize {
+        vcx.update(|_, cx| {
+            let row = entry(ed.read(cx), title);
+            assert!(row.expandable && row.closed, "{title}");
+            row.total_count
+        })
     }
 
     #[test]
     fn a_page_listed_by_a_folder_and_its_subfolder_is_shown_and_counted_once() {
-        struct TempDir(PathBuf);
-        impl Drop for TempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let dir = TempDir(std::env::temp_dir().join(format!("marklore-ix-twice-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&dir.0);
-        let topic = dir.0.join("Topic");
-        std::fs::create_dir_all(&topic).unwrap();
-        for name in ["Inline", "Under", "Own"] {
-            std::fs::write(topic.join(format!("{name}.md")), format!("# {name}\n")).unwrap();
-        }
-        std::fs::write(
-            topic.join("_目录.md"),
-            "# Topic\n\n- [Inline](Inline.md)\n  - [Under](Under.md)\n- [Own](Own.md)\n",
-        )
-        .unwrap();
-        let text = "- [Topic](Topic/_目录.md)\n  - [Inline](Topic/Inline.md)\n".to_string();
-        let file = dir.0.join("_目录.md");
-        std::fs::write(&file, &text).unwrap();
-
+        let dir = library(
+            "twice",
+            &[
+                ("_目录.md", "- [Topic](Topic/_目录.md)\n  - [Inline](Topic/Inline.md)\n"),
+                (
+                    "Topic/_目录.md",
+                    "# Topic\n\n- [Inline](Inline.md)\n  - [Under](Under.md)\n- [Own](Own.md)\n",
+                ),
+                ("Topic/Inline.md", "# Inline\n"),
+                ("Topic/Under.md", "# Under\n"),
+                ("Topic/Own.md", "# Own\n"),
+            ],
+        );
         let mut cx = TestAppContext::single();
-        let (ed, vcx) = open_index(&mut cx, file, text, IndexViewState::new(), Mode::Read);
-        let fold = |vcx: &mut VisualTestContext, closed: bool| {
-            vcx.update(|_, cx| {
-                ed.update(cx, |e, cx| {
-                    let row = entry(e, "Topic");
-                    let (key, by_default, path) = (row.fold_key.clone(), row.default_closed, row.child_path.clone());
-                    super::super::actions::set_index_fold(e, &key, by_default, closed, path, cx);
-                });
-            });
-            vcx.run_until_parked();
-        };
-        vcx.update(|_, cx| {
-            let row = entry(ed.read(cx), "Topic");
-            // The folder's own three pages may include the one nested here.
-            assert!(row.closed);
-            assert_eq!(row.total_count, 0);
-        });
+        let (ed, vcx) = open_library(&mut cx, &dir);
+        // The folder's own three pages may include the one nested here.
+        assert_eq!(count(&ed, vcx, "Topic"), 0);
 
-        fold(vcx, false);
-        vcx.update(|_, cx| {
-            let rows: Vec<(&str, usize)> = entries(ed.read(cx)).iter().map(|r| (r.title.as_str(), r.level)).collect();
-            assert_eq!(rows, [("Topic", 1), ("Inline", 2), ("Under", 2), ("Own", 2)]);
-        });
+        fold(&ed, vcx, "Topic", false);
+        assert_eq!(rows(&ed, vcx), named(&[("Topic", 1), ("Inline", 2), ("Under", 2), ("Own", 2)]));
 
-        fold(vcx, true);
-        vcx.update(|_, cx| assert_eq!(entry(ed.read(cx), "Topic").total_count, 3));
+        fold(&ed, vcx, "Topic", true);
+        assert_eq!(count(&ed, vcx, "Topic"), 3);
+    }
+
+    #[test]
+    fn a_deeper_folder_listed_in_place_of_its_parents_entry_opens() {
+        let dir = library(
+            "deeper",
+            &[
+                ("_目录.md", "- [A](A/_目录.md)\n  - [B](A/B/_目录.md)\n"),
+                ("A/_目录.md", "- [B](B/_目录.md)\n- [Own](Own.md)\n"),
+                ("A/Own.md", "# Own\n"),
+                ("A/B/_目录.md", "- [Xx](Xx.md)\n- [Yy](Yy.md)\n"),
+                ("A/B/Xx.md", "# Xx\n"),
+                ("A/B/Yy.md", "# Yy\n"),
+            ],
+        );
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_library(&mut cx, &dir);
+        fold(&ed, vcx, "A", false);
+        assert_eq!(rows(&ed, vcx), named(&[("A", 1), ("B", 2), ("Own", 2)]));
+        // Not read yet.
+        assert_eq!(count(&ed, vcx, "B"), 0);
+
+        fold(&ed, vcx, "B", false);
+        assert_eq!(rows(&ed, vcx), named(&[("A", 1), ("B", 2), ("Xx", 3), ("Yy", 3), ("Own", 2)]));
+        fold(&ed, vcx, "B", true);
+        assert_eq!(count(&ed, vcx, "B"), 2);
+    }
+
+    #[test]
+    fn a_page_listed_levels_above_a_folder_is_left_out_and_not_counted() {
+        let dir = library(
+            "above",
+            &[
+                ("_目录.md", "- [A](A/_目录.md)\n  - [Xx](A/B/Xx.md)\n"),
+                ("A/_目录.md", "- [B](B/_目录.md)\n"),
+                ("A/B/_目录.md", "- [Xx](Xx.md)\n- [Yy](Yy.md)\n"),
+                ("A/B/Xx.md", "# Xx\n"),
+                ("A/B/Yy.md", "# Yy\n"),
+            ],
+        );
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_library(&mut cx, &dir);
+        fold(&ed, vcx, "A", false);
+        assert_eq!(rows(&ed, vcx), named(&[("A", 1), ("Xx", 2), ("B", 2)]));
+        // One of the two pages counted in B may be the one listed under A.
+        assert_eq!(count(&ed, vcx, "B"), 0);
+
+        fold(&ed, vcx, "B", false);
+        assert_eq!(rows(&ed, vcx), named(&[("A", 1), ("Xx", 2), ("B", 2), ("Yy", 3)]));
+        fold(&ed, vcx, "B", true);
+        assert_eq!(count(&ed, vcx, "B"), 1);
     }
 }

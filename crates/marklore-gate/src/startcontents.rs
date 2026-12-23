@@ -532,8 +532,8 @@ fn node_children(node: &Node) -> Vec<&Node> {
 }
 
 /// What an open folder lists: the pages `nested` under its entry, then its `own` rows without
-/// the pages nested already.
-fn merge_folder_children(nested: &[Node], own: &[Node]) -> Vec<Node> {
+/// the pages `listed` already.
+fn merge_folder_children(nested: &[Node], own: &[Node], listed: &HashSet<String>) -> Vec<Node> {
     fn left(rows: &[&Node], listed: &HashSet<String>) -> Vec<Node> {
         indexrow::rows_not_listed(rows, listed, &node_target, &node_children)
             .into_iter()
@@ -549,10 +549,9 @@ fn merge_folder_children(nested: &[Node], own: &[Node]) -> Vec<Node> {
             })
             .collect()
     }
-    let above: Vec<&Node> = nested.iter().collect();
     let own: Vec<&Node> = own.iter().collect();
     let mut all = nested.to_vec();
-    all.extend(left(&own, &indexrow::listed_targets(&above, &node_target, &node_children)));
+    all.extend(left(&own, listed));
     all
 }
 
@@ -564,6 +563,7 @@ fn count_descendants(nodes: &[Node]) -> usize {
         .sum()
 }
 
+/// `listed`: what the rows above lead to, which the folders under them leave out.
 /// `get_folder` gives what is known of a folder's contents and is told whether the folder is
 /// open: only an open one is worth reading.
 #[allow(clippy::too_many_arguments)]
@@ -573,7 +573,7 @@ fn flatten_subtree(
     parent_key: &str,
     id_path: String,
     top_pad: f32,
-    _ancestor_rails: &[(usize, String)],
+    listed: &HashSet<String>,
     unlisted: bool,
     folds: &HashMap<String, bool>,
     get_folder: &mut dyn FnMut(&Path, bool) -> Option<(Option<String>, Rc<Vec<Node>>)>,
@@ -587,13 +587,15 @@ fn flatten_subtree(
         Kind::Folder(folder) => get_folder(folder, !closed),
         _ => None,
     };
-    let merged = known.as_ref().map(|(_, rows)| merge_folder_children(&node.children, rows));
+    let own_pages = if node.kind == Kind::Group { Vec::new() } else { node_children(node) };
+    let listed = indexrow::also_listed(listed, &own_pages, &node_target, &node_children);
+    let merged = known.as_ref().map(|(_, rows)| merge_folder_children(&node.children, rows, &listed));
     let nested = count_descendants(&node.children);
     let count = match node.kind {
         Kind::Group => node.children.len(),
         Kind::Folder(_) => {
             let own = merged.as_ref().map(|rows| count_descendants(rows) - nested);
-            indexrow::closed_count(nested, own, node.page_count)
+            indexrow::closed_count(nested, own, node.page_count, &listed)
         }
         Kind::Note(_) => nested,
         Kind::Missing => 0,
@@ -630,7 +632,18 @@ fn flatten_subtree(
         // What a folder lists is listed, whether or not the folder itself is.
         let child_unlisted = node.kind == Kind::Group || (unlisted && !lazy);
         for (i, child) in kids.iter().enumerate() {
-            flatten_subtree(child, level + 1, &key, format!("{id_path}.{i}"), space::S0, &[], child_unlisted, folds, get_folder, out);
+            flatten_subtree(
+                child,
+                level + 1,
+                &key,
+                format!("{id_path}.{i}"),
+                space::S0,
+                &listed,
+                child_unlisted,
+                folds,
+                get_folder,
+                out,
+            );
         }
     }
     if level == 1 {
@@ -1119,7 +1132,7 @@ impl StartContents {
                 "",
                 i.to_string(),
                 top_pad,
-                &[],
+                &HashSet::new(),
                 false,
                 &folds,
                 &mut |folder, open| self.folder_entry(folder, open, cx),
@@ -1192,14 +1205,13 @@ impl StartContents {
         });
         self.flat_rows = next_rows;
         let total = 1 + self.flat_rows.len();
-        let restored_top = self.list_initialized.then(|| {
-            let top = self.list.logical_scroll_top();
-            // The header above the rows keeps its size.
-            if top.item_ix > 0 { indexrow::scaled_place(top, z / self.list_scale) } else { top }
-        });
+        let restored_top = self.list_initialized.then(|| self.list.logical_scroll_top());
         let next_h_rows = project_start_rows(&self.flat_rows, true);
-        let can_splice =
-            self.list_initialized && self.last_had_library == Some(library) && self.list_scale == z;
+        let can_splice = self.list_initialized && self.last_had_library == Some(library);
+        let resized = self.list_scale != z;
+        if resized {
+            self.smooth.cancel();
+        }
         let anchors: Vec<usize> = fold_started_anchor.into_iter().collect();
         let recent_len = self.recent_shown.len();
         let flat_rows_ref = &self.flat_rows;
@@ -1243,6 +1255,7 @@ impl StartContents {
                 hints
             },
             can_splice,
+            resized,
             restored_top,
             &anchors,
         );
@@ -1881,7 +1894,7 @@ mod tests {
             "",
             "0".into(),
             0.0,
-            &[],
+            &HashSet::new(),
             false,
             &folds,
             &mut |folder, open| {
@@ -1919,7 +1932,7 @@ mod tests {
             "",
             "0".into(),
             0.0,
-            &[],
+            &HashSet::new(),
             false,
             &open_folds,
             &mut |folder, open| {
@@ -2221,7 +2234,7 @@ mod tests {
                 "",
                 "0".into(),
                 0.0,
-                &[],
+                &HashSet::new(),
                 false,
                 folds,
                 &mut |folder, _| {
@@ -2455,7 +2468,7 @@ mod tests {
             "",
             "0".into(),
             0.0,
-            &[],
+            &HashSet::new(),
             false,
             &folds,
             &mut |folder, _| {
@@ -2498,7 +2511,7 @@ mod tests {
             "",
             "0".into(),
             0.0,
-            &[],
+            &HashSet::new(),
             false,
             folds,
             &mut |folder, _| read.get(folder).cloned(),
@@ -2556,6 +2569,43 @@ mod tests {
         let listed: Vec<&str> =
             rows.iter().filter(|r| r.level == 3 && r.kind != Kind::Group).map(|r| r.title.as_str()).collect();
         assert_eq!(listed, ["Inline", "Under", "Own"]);
+    }
+
+    #[test]
+    fn a_page_listed_levels_above_a_folder_is_left_out_and_not_counted() {
+        let dir = fixture("listed-above");
+        let root = dir.path();
+        let (a, b) = (root.join("A"), root.join("A").join("B"));
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(root.join("_目录.md"), "- [A](A/_目录.md)\n  - [Xx](A/B/Xx.md)\n").unwrap();
+        std::fs::write(a.join("_目录.md"), "- [B](B/_目录.md)\n").unwrap();
+        std::fs::write(b.join("_目录.md"), "- [Xx](Xx.md)\n- [Yy](Yy.md)\n").unwrap();
+        for name in ["Xx", "Yy"] {
+            std::fs::write(b.join(format!("{name}.md")), format!("# {name}\n")).unwrap();
+        }
+        let key = |folder: &Path| format!("folder:{}", lower(folder));
+        let count = |rows: &[FlatRow]| {
+            let row = rows.iter().find(|r| matches!(&r.kind, Kind::Folder(p) if *p == b)).unwrap();
+            assert!(row.closed);
+            row.count
+        };
+        let mut folds = HashMap::from([(key(&a), false)]);
+        let mut read = Read::new();
+        read_folder(&mut read, root);
+        read_folder(&mut read, &a);
+        // One of the two pages counted in B may be the one listed under A.
+        assert_eq!(count(&library_rows(root, &folds, &read)), 0);
+        read_folder(&mut read, &b);
+        assert_eq!(count(&library_rows(root, &folds, &read)), 1);
+
+        folds.insert(key(&b), false);
+        let rows = library_rows(root, &folds, &read);
+        let listed: Vec<(&str, usize)> = rows
+            .iter()
+            .filter(|r| r.level > 1 && r.kind != Kind::Group)
+            .map(|r| (r.title.as_str(), r.level))
+            .collect();
+        assert_eq!(listed, [("A", 2), ("Xx", 3), ("B", 3), ("Yy", 4)]);
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! (`export_dialog/`), document heading outline (`outline.rs`), and library
 //! search results (`libsearch.rs`), and the library sidebar (`tree.rs`).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 #[cfg(feature = "shot")]
@@ -389,6 +390,7 @@ impl HierarchyList {
         }
     }
 
+    /// `resized`: every row was given another size since the list was last synced.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync_variable_list(
         &mut self,
@@ -397,12 +399,19 @@ impl HierarchyList {
         next_rows: Vec<HierarchyRow>,
         make_hints: impl FnOnce() -> Vec<Pixels>,
         can_splice: bool,
+        resized: bool,
         restored_top: Option<ListOffset>,
         fold_anchors: &[usize],
     ) -> bool {
         let prev = std::mem::replace(&mut self.rows, Self::from_rows(next_rows).rows);
         let total = self.rows.len();
         let rebuilt = if can_splice {
+            if resized {
+                if let Some(sb) = scrollbar {
+                    sb.cancel(list);
+                }
+                forget_heights(list);
+            }
             let mut lo = 0;
             while lo < prev.len() && lo < total && prev[lo].splice_key == self.rows[lo].splice_key {
                 lo += 1;
@@ -412,19 +421,25 @@ impl HierarchyList {
                 old_hi -= 1;
                 new_hi -= 1;
             }
-            if lo < old_hi || lo < new_hi {
+            let changed = lo < old_hi || lo < new_hi;
+            if changed {
                 if let Some(sb) = scrollbar {
                     sb.cancel(list);
                 }
                 list.splice(lo..old_hi, new_hi - lo);
+            }
+            if changed || resized {
                 scrollbar::set_item_height_hints(list, make_hints());
+            }
+            // A resized list measures every row again as it is.
+            if !resized {
                 let (rm_lo, rm_hi) = (lo.saturating_sub(1), new_hi.max(lo).min(total));
-                if rm_lo < rm_hi {
+                if changed && rm_lo < rm_hi {
                     list.remeasure_items(rm_lo..rm_hi);
                 }
-            }
-            for &a in fold_anchors.iter().filter(|&&a| a < total) {
-                list.remeasure_items(a..(a + 1));
+                for &a in fold_anchors.iter().filter(|&&a| a < total) {
+                    list.remeasure_items(a..(a + 1));
+                }
             }
             false
         } else {
@@ -656,9 +671,17 @@ pub(crate) fn row_height(excerpt_lines: f32, below: bool, zoom: f32) -> f32 {
     (content + (row_pad_y(below, zoom) + ix_css::ROW_BORDER) * 2.0).max(ix_css::ROW_MIN_H * zoom)
 }
 
-/// The place read, once everything below the item's top is `factor` times as high.
-pub(crate) fn scaled_place(place: ListOffset, factor: f32) -> ListOffset {
-    ListOffset { offset_in_item: place.offset_in_item * factor, ..place }
+/// Drops the heights of a list whose rows all get another size, estimates included. The row at
+/// the top is measured before anything is drawn and stays scrolled by the same share of its height.
+fn forget_heights(list: &ListState) {
+    list.remeasure();
+    let count = list.item_count();
+    let above = list.logical_scroll_top().item_ix.min(count);
+    // Replaced around the top row: a list keeps the estimates of the rows it remeasures.
+    list.splice(0..above, above);
+    if above + 1 < count {
+        list.splice(above + 1..count, count - above - 1);
+    }
 }
 
 /// What `rows` list, at every depth.
@@ -674,6 +697,21 @@ pub(crate) fn listed_targets<T: Copy>(
         todo.extend(children(row));
     }
     out
+}
+
+/// What is listed `above` and what `rows` add to it, at every depth.
+pub(crate) fn also_listed<'a, T: Copy>(
+    above: &'a HashSet<String>,
+    rows: &[T],
+    target: &impl Fn(T) -> Option<String>,
+    children: &impl Fn(T) -> Vec<T>,
+) -> Cow<'a, HashSet<String>> {
+    if rows.is_empty() {
+        return Cow::Borrowed(above);
+    }
+    let mut all = listed_targets(rows, target, children);
+    all.extend(above.iter().cloned());
+    Cow::Owned(all)
 }
 
 /// `rows` without those `listed` has already. What such a row holds takes its place.
@@ -708,13 +746,18 @@ pub(crate) fn count_not_listed<T: Copy>(
 }
 
 /// The number a closed folder shows: the `nested` pages listed under it and its `own`, once they
-/// are read. Before that the `counted` ones stand in, unless some of them may be nested as well.
-/// Zero: no number is known.
-pub(crate) fn closed_count(nested: usize, own: Option<usize>, counted: Option<usize>) -> usize {
+/// are read. Before that the `counted` ones stand in, unless some of them may be `listed` above
+/// the folder's contents as well. Zero: no number is known.
+pub(crate) fn closed_count(
+    nested: usize,
+    own: Option<usize>,
+    counted: Option<usize>,
+    listed: &HashSet<String>,
+) -> usize {
     match (own, counted) {
         (Some(own), _) => nested + own,
         (None, Some(0)) => nested,
-        (None, Some(n)) if nested == 0 => n,
+        (None, Some(n)) if nested == 0 && listed.is_empty() => n,
         _ => 0,
     }
 }
@@ -1127,6 +1170,12 @@ mod tests {
         );
         assert_eq!(listed, HashSet::from(["a".to_string(), "b".to_string()]));
 
+        // A level that adds nothing passes on what it was given; the next one adds its own.
+        let (no_rows, no_children) = (Vec::<usize>::new(), |_: usize| Vec::<usize>::new());
+        assert_eq!(*also_listed(&listed, &no_rows, &|_: usize| None, &no_children), listed);
+        let deeper = also_listed(&listed, &[0], &|_: usize| Some("e".to_string()), &no_children);
+        assert_eq!(*deeper, HashSet::from(["a".to_string(), "b".to_string(), "e".to_string()]));
+
         // `a` goes, the page under it stays; `b` goes from under `d`; a row that leads nowhere stays.
         let own: [Row; 5] =
             [(Some("a"), None), (Some("c"), Some(0)), (Some("d"), None), (Some("b"), Some(2)), (None, None)];
@@ -1136,13 +1185,16 @@ mod tests {
 
     #[test]
     fn a_closed_folder_counts_what_was_read_before_what_was_counted() {
-        assert_eq!(closed_count(1, Some(2), Some(9)), 3);
-        assert_eq!(closed_count(0, Some(0), Some(9)), 0);
-        assert_eq!(closed_count(0, None, Some(4)), 4);
-        // Some of the four may be the nested one: no number.
-        assert_eq!(closed_count(1, None, Some(4)), 0);
-        assert_eq!(closed_count(1, None, None), 0);
-        assert_eq!(closed_count(1, None, Some(0)), 1);
+        let none = HashSet::new();
+        let above = HashSet::from(["a".to_string()]);
+        assert_eq!(closed_count(1, Some(2), Some(9), &above), 3);
+        assert_eq!(closed_count(0, Some(0), Some(9), &none), 0);
+        assert_eq!(closed_count(0, None, Some(4), &none), 4);
+        // Some of the four may be nested here, or listed further up: no number.
+        assert_eq!(closed_count(1, None, Some(4), &above), 0);
+        assert_eq!(closed_count(0, None, Some(4), &above), 0);
+        assert_eq!(closed_count(1, None, None, &above), 0);
+        assert_eq!(closed_count(1, None, Some(0), &above), 1);
     }
 
     #[test]

@@ -988,15 +988,16 @@ mod suite {
             excerpt: None,
             page_count: Some(3),
         };
-        assert_eq!(subfolder_count_and_empty(0, None, false, Some(&dir_with_pages)), (3, false));
+        let none = HashSet::new();
+        assert_eq!(subfolder_count_and_empty(0, None, false, Some(&dir_with_pages), &none), (3, false));
 
         let empty_dir = FolderChild {
             page_count: Some(0),
             ..dir_with_pages
         };
-        assert_eq!(subfolder_count_and_empty(0, None, false, Some(&empty_dir)), (0, false));
-        assert_eq!(subfolder_count_and_empty(0, Some(0), false, Some(&empty_dir)), (0, true));
-        assert_eq!(subfolder_count_and_empty(0, Some(0), true, Some(&empty_dir)), (0, false));
+        assert_eq!(subfolder_count_and_empty(0, None, false, Some(&empty_dir), &none), (0, false));
+        assert_eq!(subfolder_count_and_empty(0, Some(0), false, Some(&empty_dir), &none), (0, true));
+        assert_eq!(subfolder_count_and_empty(0, Some(0), true, Some(&empty_dir), &none), (0, false));
 
         assert_eq!(row_modality_flags(true, false, false), (true, false));
         assert_eq!(row_modality_flags(false, false, false), (false, true));
