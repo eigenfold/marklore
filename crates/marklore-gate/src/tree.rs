@@ -1066,6 +1066,8 @@ impl Tree {
                 if other_formats != crate::settings::current().other_formats { tree.loading.remove(&path); return; }
                 tree.loading.remove(&path);
                 let Some((result, has_case_temps, start)) = listed else {
+                    if tree.asked_again(&path, fetch_gen) { return shell.reconcile_tree_editing(cx); }
+                    tree.applied_cache_gen.insert(path.clone(), fetch_gen);
                     tree.children.retain(|k, _| !marklore_core::backlinks::same_path(k, &path));
                     tree.expanded.retain(|k| !marklore_core::backlinks::same_path(k, &path));
                     if tree
@@ -1632,12 +1634,15 @@ impl Shell {
         let (mut recovery_folders, mut cache_updates, mut again) = (Vec::new(), Vec::with_capacity(results.len()), Rechecks::default());
         for (folder, result, has_case_temps) in results {
             if matches!(result, Some(Err(_))) { tree.retry_listing(&folder, relist_gen, cx); }
+            if result.is_none() && tree.asked_again(&folder, relist_gen) { continue; }
             if let Some((folder, gen_opt, _)) = apply_folder_listing(&mut tree.children, &mut tree.applied_cache_gen, &mut tree.focused_folder, folder, relist_gen, result) {
                 tree.listing_landed(&folder, relist_gen, &mut again);
                 if has_case_temps && gen_opt.is_some() { recovery_folders.push(folder.clone()); }
                 cache_updates.push((folder, gen_opt));
             }
         }
+        let showing_gone = tree.showing_gone(&cache_updates);
+        if !showing_gone.is_empty() { tree.relist(Some(showing_gone), cx); }
         if !cache_updates.is_empty() {
             tree.show_edited_row();
             tree.rebuild();
