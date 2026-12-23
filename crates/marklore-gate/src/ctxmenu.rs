@@ -3031,7 +3031,7 @@ mod tests {
 
     #[cfg(feature = "shot")]
     #[test]
-    fn refusing_a_replacement_table_paste_keeps_the_prior_deletion() {
+    fn a_table_pasted_after_a_deleted_one_keeps_the_rest_and_undo() {
         use crate::tablemenu::{TableAction, TableSpot};
         use marklore_core::edit::Step;
 
@@ -3046,17 +3046,22 @@ mod tests {
             assert!(e.doc.is_code(&child(1)));
             assert_eq!(e.doc.flat(&child(2)).unwrap().text, "After");
             e.caret = Caret { path: child(2), at: 0 };
-            let caret = e.caret.clone();
             let edited = e.doc.save();
-            let live = e.doc.blocks[0].block.clone();
-            let past = e.undo.past.len();
 
             e.paste_text_with_mode("| Replacement |\n| --- |", true, cx);
 
-            assert_eq!(e.caret, caret);
-            assert_eq!(e.doc.blocks[0].block, live);
+            assert_eq!(e.caret, Caret { path: child(3), at: 0 });
+            assert!(e.doc.table_at(&child(2)).is_some());
+            assert_eq!(e.doc.flat(&child(3)).unwrap().text, "After");
+            let lines = |text: &str| -> Vec<String> {
+                text.lines().filter(|line| !line.trim().is_empty()).map(str::to_owned).collect()
+            };
+            let wanted = source
+                .replace("     | Existing |\n     | --- |\n", "")
+                .replace("     After\n", "     | Replacement |\n     | --- |\n     After\n");
+            assert_eq!(lines(&e.doc.save()), lines(&wanted));
+            e.undo(&crate::editor::Undo, window, cx);
             assert_eq!(e.doc.save(), edited);
-            assert_eq!(e.undo.past.len(), past);
             e.undo(&crate::editor::Undo, window, cx);
             assert_eq!(e.doc.save(), source);
         }));
