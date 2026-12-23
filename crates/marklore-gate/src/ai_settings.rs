@@ -98,11 +98,7 @@ pub(crate) fn sibling_mcp_exe(exe: &Path) -> Option<PathBuf> {
 pub(crate) fn setup_with(exe: &Path, env_data_dir: Option<&Path>) -> Setup {
     let mut env = Vec::new();
     if let Some(dir) = env_data_dir {
-        let abs = if dir.is_absolute() || !marklore_core::data_dir::is_abs_env_path(dir) {
-            std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())
-        } else {
-            dir.to_path_buf()
-        };
+        let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
         env.push((crate::desktop::DATA_DIR_ENV.into(), plain(&abs)));
     }
     let (command, args) = match sibling_mcp_exe(exe) {
@@ -112,15 +108,27 @@ pub(crate) fn setup_with(exe: &Path, env_data_dir: Option<&Path>) -> Setup {
     Setup { command, args, env }
 }
 
-pub(crate) fn setup_for_info(exe: &Path, info: &crate::desktop::DataDirInfo) -> Setup {
-    let env_dir = (!info.path.is_empty()).then(|| PathBuf::from(&info.path));
+pub(crate) fn setup_for_info(
+    exe: &Path,
+    info: &crate::desktop::DataDirInfo,
+    legacy_env: Option<&std::ffi::OsStr>,
+) -> Setup {
+    let legacy_set = legacy_env
+        .is_some_and(|v| !v.is_empty() && v.to_str().is_none_or(|s| !s.trim().is_empty()));
+    let env_dir = ((info.source == crate::desktop::DataSource::Env || legacy_set)
+        && !info.path.is_empty())
+    .then(|| PathBuf::from(&info.path));
     setup_with(exe, env_dir.as_deref())
 }
 
 pub(crate) fn setup() -> Option<Setup> {
     let exe = std::env::current_exe().ok()?;
     let info = crate::desktop::data_dir_info();
-    Some(setup_for_info(&exe, &info))
+    Some(setup_for_info(
+        &exe,
+        &info,
+        std::env::var_os(crate::desktop::LEGACY_DATA_DIR_ENV).as_deref(),
+    ))
 }
 
 fn with_legacy_alias(conns: Connections, exe: &Path) -> Connections {
@@ -480,46 +488,64 @@ mod tests {
     }
 
     #[test]
-    fn setup_for_info_always_pins_absolute_marklore_data_dir() {
+    fn setup_for_info_pins_marklore_data_dir_when_folio_data_dir_is_set() {
         use crate::desktop::{DataDirInfo, DataSource, resolve_mcp_env_dir};
         use std::ffi::OsStr;
 
         let exe = Path::new(r"\\?\D:\Marklore\marklore-gate.exe");
-        let legacy = OsStr::new(r"D:\legacy-folio");
-        for (source, path) in [
-            (DataSource::AppData, r"D:\AppData\Roaming\Marklore"),
-            (DataSource::Portable, r"D:\Marklore\data"),
-            (DataSource::ExeDir, r"D:\Marklore"),
-            (DataSource::Env, r"D:\custom-data"),
-        ] {
-            let info = DataDirInfo {
-                path: path.into(),
-                source,
-                foreign_appdata_notice: None,
-            };
-            let pinned = setup_for_info(exe, &info);
-            assert_eq!(pinned.env, vec![("MARKLORE_DATA_DIR".into(), path.to_owned())]);
-            assert_eq!(
-                resolve_mcp_env_dir(
-                    Some(std::ffi::OsString::from(&pinned.env[0].1)),
-                    Some(legacy.to_os_string()),
-                    Path::new(r"D:\work"),
-                ),
-                Some(PathBuf::from(path))
-            );
-        }
-
-        let empty = DataDirInfo {
-            path: String::new(),
+        let appdata_dir = r"D:\AppData\Roaming\Marklore";
+        let appdata_info = DataDirInfo {
+            path: appdata_dir.into(),
             source: DataSource::AppData,
             foreign_appdata_notice: None,
         };
-        assert!(setup_for_info(exe, &empty).env.is_empty());
+
+        // Without FOLIO_DATA_DIR (or with whitespace-only), non-Env data dir omits MARKLORE_DATA_DIR.
+        assert!(setup_for_info(exe, &appdata_info, None).env.is_empty());
+        assert!(setup_for_info(exe, &appdata_info, Some(OsStr::new("  \t "))).env.is_empty());
+
+        // When FOLIO_DATA_DIR is set, setup pins MARKLORE_DATA_DIR to the GUI's active folder so --mcp matches.
+        let legacy = OsStr::new(r"D:\legacy-folio");
+        let pinned = setup_for_info(exe, &appdata_info, Some(legacy));
+        assert_eq!(
+            pinned.env,
+            vec![("MARKLORE_DATA_DIR".into(), plain(&std::path::absolute(appdata_dir).unwrap()))]
+        );
+        assert_eq!(
+            resolve_mcp_env_dir(
+                Some(std::ffi::OsString::from(&pinned.env[0].1)),
+                Some(legacy.to_os_string()),
+                Path::new(r"D:\work"),
+            ),
+            Some(PathBuf::from(&pinned.env[0].1))
+        );
+
+        // Portable and Env data dirs also stay aligned when FOLIO_DATA_DIR is present.
+        let portable_info = DataDirInfo {
+            path: r"D:\Marklore\data".into(),
+            source: DataSource::Portable,
+            foreign_appdata_notice: None,
+        };
+        assert_eq!(
+            setup_for_info(exe, &portable_info, Some(legacy)).env,
+            vec![("MARKLORE_DATA_DIR".into(), plain(&std::path::absolute(r"D:\Marklore\data").unwrap()))]
+        );
+
+        let env_info = DataDirInfo {
+            path: r"D:\custom-data".into(),
+            source: DataSource::Env,
+            foreign_appdata_notice: None,
+        };
+        assert_eq!(
+            setup_for_info(exe, &env_info, None).env,
+            vec![("MARKLORE_DATA_DIR".into(), plain(&std::path::absolute(r"D:\custom-data").unwrap()))]
+        );
     }
 
     #[test]
     fn setup_uses_sibling_marklore_mcp_exe_without_args_when_present() {
         use crate::desktop::{DataDirInfo, DataSource};
+        use std::ffi::OsStr;
 
         let dir = std::env::temp_dir().join(format!("marklore-ai-setup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -541,20 +567,31 @@ mod tests {
         assert!(sibling.args.is_empty());
         assert!(sibling.env.is_empty());
 
-        for (source, path) in [
-            (DataSource::AppData, r"D:\data"),
-            (DataSource::Env, r"D:\env-data"),
-        ] {
-            let info = DataDirInfo {
-                path: path.into(),
-                source,
-                foreign_appdata_notice: None,
-            };
-            let pinned = setup_for_info(&exe, &info);
-            assert_eq!(pinned.command, plain(&mcp));
-            assert!(pinned.args.is_empty());
-            assert_eq!(pinned.env, vec![("MARKLORE_DATA_DIR".into(), path.to_owned())]);
-        }
+        let info_appdata = DataDirInfo {
+            path: r"D:\data".into(),
+            source: DataSource::AppData,
+            foreign_appdata_notice: None,
+        };
+        let pinned = setup_for_info(&exe, &info_appdata, Some(OsStr::new(r"D:\legacy")));
+        assert_eq!(pinned.command, plain(&mcp));
+        assert!(pinned.args.is_empty());
+        assert_eq!(
+            pinned.env,
+            vec![("MARKLORE_DATA_DIR".into(), plain(&std::path::absolute(r"D:\data").unwrap()))]
+        );
+
+        let info_env = DataDirInfo {
+            path: r"D:\env-data".into(),
+            source: DataSource::Env,
+            foreign_appdata_notice: None,
+        };
+        let env_setup = setup_for_info(&exe, &info_env, None);
+        assert_eq!(env_setup.command, plain(&mcp));
+        assert!(env_setup.args.is_empty());
+        assert_eq!(
+            env_setup.env,
+            vec![("MARKLORE_DATA_DIR".into(), plain(&std::path::absolute(r"D:\env-data").unwrap()))]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
