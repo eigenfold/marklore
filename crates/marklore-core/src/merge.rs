@@ -2668,9 +2668,9 @@ mod tests {
         use crate::edit::{Caret, TextPath};
         for (src, after, want) in [
             (
-                "- A\n  ```\n  x\n  ```\n- see [](/u) here\n- C\n",
+                "- A\n\n  ```\n  x\n  ```\n\n- see [](/u) here\n\n- C\n",
                 1,
-                "- A!\n  ```\n  x\n  ```\n  | H |\n  | --- |\n- see [](/u) here\n- C!\n",
+                "- A!\n\n  ```\n  x\n  ```\n  | H |\n  | --- |\n\n- see [](/u) here\n\n- C!\n",
             ),
             (
                 "- A\n\n  B\n\n- see [](/u) here\n\n- C\n",
