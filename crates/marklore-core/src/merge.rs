@@ -1394,14 +1394,15 @@ fn keep_list_items(source: &str, written: &str, node: &Block, pairing: &ListPair
         let own_only = old[i] != new[j];
         let was = source.get(item_body_range(source, before, i, old[i].1, own_only)?)?;
         let now = written.get(item_body_range(written, &after, j, new[j].1, own_only)?)?;
-        if was == now {
+        let moved = marker_info(source, before[i].start, was, old[i].0, old[i].1)
+            .zip(marker_info(written, range.start, now, new[j].0, new[j].1))
+            .filter(|((prev, _, left), (next, _, right))| prev != next || left != right);
+        // The same text behind a wider number still needs its lines moved.
+        if was == now && moved.is_none() {
             continue;
         }
         result.push_str(&written[cursor..range.start]);
-        if let Some((prev, a, left)) = marker_info(source, before[i].start, was, old[i].0, old[i].1)
-            && let Some((next, b, right)) = marker_info(written, range.start, now, new[j].0, new[j].1)
-            && (prev != next || left != right)
-        {
+        if let Some(((_, a, left), (_, b, right))) = moved {
             result.push_str(&now[..b]);
             let mut lines = was[a..].split('\n');
             result.push_str(lines.next()?);
