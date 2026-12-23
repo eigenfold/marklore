@@ -3,7 +3,9 @@
 //! `desktop/settings-schema.mjs` and `src/typography.js`.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+#[cfg(not(test))]
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use gpui::{App, FontFallbacks, FontStyle, FontWeight, SharedString, font, px};
@@ -22,15 +24,28 @@ pub const TAB_SIZE_MIN: u16 = 10;
 pub const TAB_SIZE_MAX: u16 = 13;
 pub const PROPERTY_TEMPLATE_MAX_UTF16: usize = 2000;
 
+#[cfg(not(test))]
 static WIDE_COLUMN_BITS: AtomicU32 = AtomicU32::new(0);
+// In tests, of the thread's own window, like `CURRENT`.
+#[cfg(test)]
+thread_local! {
+    static WIDE_COLUMN_PX: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
 
 pub(crate) fn set_wide_column_px(px: f32) {
     let clamped = if px.is_finite() && px > 0.0 { px } else { 0.0 };
+    #[cfg(not(test))]
     WIDE_COLUMN_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    #[cfg(test)]
+    WIDE_COLUMN_PX.set(clamped);
 }
 
 pub(crate) fn wide_column_px() -> f32 {
-    f32::from_bits(WIDE_COLUMN_BITS.load(Ordering::Relaxed))
+    #[cfg(not(test))]
+    let px = f32::from_bits(WIDE_COLUMN_BITS.load(Ordering::Relaxed));
+    #[cfg(test)]
+    let px = WIDE_COLUMN_PX.get();
+    px
 }
 
 pub fn clamp_preview_zoom(val: f64) -> u16 {
