@@ -305,10 +305,42 @@ try {
     Check "blocked setup and uninstall preserve both programs" (((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash) -and ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $prevMcpHash))
     Check "blocked setup and uninstall keep the uninstall entry" ((Test-Path -LiteralPath $uninstExe) -and ((Get-ItemProperty -LiteralPath $uninstKey).QuietUninstallString -eq $reg.QuietUninstallString))
 
-    (Get-Item -LiteralPath $installedMcp).IsReadOnly = $true
+    # A mapped view without an open handle passes the probes, then stops the
+    # replacement of marklore-mcp.exe, which comes after that of the app.
+    $stream = [IO.File]::Open($installedMcp, 'Open', 'Read', 'Read')
+    $map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateFromFile($stream, $null, 0, 'Read', 'None', $true)
+    $view = $map.CreateViewAccessor(0, 0, 'Read')
+    $stream.Dispose()
+    try {
+        $blocked = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
+    }
+    finally {
+        $view.Dispose()
+        $map.Dispose()
+    }
+    Check "setup reports that marklore-mcp.exe could not be replaced" ($blocked.ExitCode -ne 0)
+    Check "stopped setup puts the app back" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash)
+    Check "stopped setup leaves marklore-mcp.exe intact" ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $prevMcpHash)
+    $afterStop = @(Get-ChildItem -LiteralPath $instDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
+    Check "stopped setup leaves no temporary files" (($afterStop -join '|') -eq ($expectedFiles -join '|')) ($afterStop -join ', ')
+
+    $uninstHash = (Get-FileHash -LiteralPath $uninstallCopy).Hash
+    $texts = @('LICENSE', 'THIRD-PARTY-NOTICES.txt') | ForEach-Object { Join-Path $instDir $_ }
+    $textHashes = @($texts | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash })
+    foreach ($path in @($uninstExe) + $texts) {
+        (Get-Item -LiteralPath $path).IsReadOnly = $false
+        [IO.File]::WriteAllText($path, 'previous file')
+    }
+    foreach ($path in @($installedExe, $installedMcp, $uninstExe) + $texts) {
+        (Get-Item -LiteralPath $path).IsReadOnly = $true
+    }
     $reinstall = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
     Check "reinstall replaces read-only programs and uninstaller" ($reinstall.ExitCode -eq 0 -and -not (Get-Item -LiteralPath $installedExe).IsReadOnly -and -not (Get-Item -LiteralPath $installedMcp).IsReadOnly -and -not (Get-Item -LiteralPath $uninstExe).IsReadOnly)
     Test-InstalledHashes "read-only reinstall"
+    Check "read-only reinstall writes a new uninstaller" ((Get-FileHash -LiteralPath $uninstExe).Hash -eq $uninstHash)
+    Check "read-only reinstall writes new license texts" ((@($texts | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash }) -join '|') -eq ($textHashes -join '|'))
+    $afterReinstall = @(Get-ChildItem -LiteralPath $instDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
+    Check "reinstall leaves no temporary files" (($afterReinstall -join '|') -eq ($expectedFiles -join '|')) ($afterReinstall -join ', ')
 
     # 2c. Reinstall silently while marklore-mcp.exe is running with open stdin.
     if (Test-Path -LiteralPath $installedMcp) {
@@ -376,8 +408,9 @@ try {
             $renamedBackup = Join-Path $updateDir "previous-mcp-$($renamedProc.Id).exe"
             [IO.File]::Move($installedMcp, $renamedBackup)
             Copy-Item -LiteralPath $portMcp -Destination $installedMcp
-            (Get-Item -LiteralPath $installedExe).IsReadOnly = $true
-            (Get-Item -LiteralPath $installedMcp).IsReadOnly = $true
+            foreach ($path in @($installedExe, $installedMcp, $uninstExe) + $texts) {
+                (Get-Item -LiteralPath $path).IsReadOnly = $true
+            }
             Check "renamed MCP still running before uninstall" (-not $renamedProc.HasExited -and (Test-Path -LiteralPath $renamedBackup))
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $un = Start-Process -FilePath $quiet.Groups[1].Value -ArgumentList "/S" -PassThru -Wait

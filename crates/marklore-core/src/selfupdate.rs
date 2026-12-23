@@ -528,16 +528,20 @@ fn app_name(exe: &Path) -> io::Result<&str> {
         .ok_or_else(|| io::ErrorKind::InvalidInput.into())
 }
 
-fn same_app_name(recorded: &str, current: &str) -> bool {
-    if cfg!(windows) {
-        recorded.eq_ignore_ascii_case(current)
-    } else {
-        recorded == current
-    }
+// The same name, or on Windows another spelling of it. A folder there can
+// tell case apart and hold both, so the spellings must name one file.
+fn same_app(recorded: &str, exe: &Path) -> io::Result<bool> {
+    use crate::treeops::path_identity;
+
+    let current = app_name(exe)?;
+    Ok(recorded == current
+        || (cfg!(windows)
+            && recorded.eq_ignore_ascii_case(current)
+            && path_identity(&exe.with_file_name(recorded)) == path_identity(exe)))
 }
 
-// The staging directory fixes the parent. Compare the leaf only, never
-// construct a path from the record. Older records have no sixth line.
+// The staging directory fixes the parent. Compare the leaf only. Older
+// records have no sixth line.
 fn pending_for(dir: &Path, exe: &Path) -> io::Result<Option<String>> {
     if dir.parent() != exe.parent() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -548,7 +552,7 @@ fn pending_for(dir: &Path, exe: &Path) -> io::Result<Option<String>> {
     }
     let text = fs::read_to_string(path)?;
     if let Some(name) = text.lines().nth(5)
-        && !same_app_name(name, app_name(exe)?)
+        && !same_app(name, exe)?
     {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -826,16 +830,24 @@ fn settle_with(
             {
                 restore(&staged, &mcp, &rename).ok()?;
             }
-        } else if mcp_backup == Some("added") {
-            // Never remove an unrelated replacement at the same path.
-            if !app_ok && matches_sum(&mcp, expected).ok()? {
-                remove_plain(&mcp).ok()?;
+        } else {
+            // This update's companion, or the one it found: an earlier update that was not
+            // undone left that one when the backup is the earlier update's. Any other program
+            // at this path was put there since then and stays.
+            let ours = !app_ok && (matches_sum(&mcp, expected).ok()?
+                || match old_mcp_sum {
+                    Some(found) => matches_sum(&mcp, found).ok()?,
+                    None => false,
+                });
+            if mcp_backup == Some("added") {
+                if ours {
+                    remove_plain(&mcp).ok()?;
+                }
+            } else if (!present || ours)
+                && let Some(old) = backup_for(dir, mcp_backup, MCP_PREFIX).ok()?
+            {
+                restore(&old, &mcp, &rename).ok()?;
             }
-        } else if (!present || (!app_ok && matches_sum(&mcp, expected).ok()?))
-            // A program that an installer put there since then stays.
-            && let Some(old) = backup_for(dir, mcp_backup, MCP_PREFIX).ok()?
-        {
-            restore(&old, &mcp, &rename).ok()?;
         }
         mcp_ok = matches_sum(&mcp, expected).ok()?;
     }
@@ -1270,6 +1282,30 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_tells_case_apart_keeps_two_apps_apart() {
+        let f = Fixture::new();
+        let dir = f.0.join("cased");
+        fs::create_dir(&dir).unwrap();
+        let set = std::process::Command::new("fsutil")
+            .args(["file", "setCaseSensitiveInfo"]).arg(&dir).arg("enable").output();
+        let (lower, upper) = (dir.join("app.exe"), dir.join("APP.exe"));
+        fs::write(&lower, b"old program").unwrap();
+        fs::write(&upper, b"another program").unwrap();
+        if fs::read(&lower).unwrap() == b"another program" {
+            eprintln!("skipped: no case-sensitive folders here ({set:?})");
+            return;
+        }
+        let update = dir.join("app-update");
+        install(&update, &lower, b"new program", None, "1.2.3").unwrap();
+        assert!(check_update_target(&update, &upper).is_err());
+        assert_eq!(settle(&update, &upper), None);
+        assert!(update.join(PENDING).exists());
+        assert!(settle(&update, &lower).unwrap().updated);
+        assert_eq!(fs::read(&upper).unwrap(), b"another program");
+    }
+
     #[test]
     fn settle_clears_leftover_app_backup_without_companion() {
         let f = Fixture::new();
@@ -1295,7 +1331,8 @@ mod tests {
 
     #[test]
     fn replacing_a_blocked_rollback_keeps_the_original_companion_backup() {
-        for existed in [true, false] {
+        // The second update ends before its first, second or third rename.
+        for (existed, renames) in [(true, 0), (true, 1), (true, 2), (false, 0), (false, 1), (false, 2)] {
             let f = Fixture::new();
             if existed {
                 fs::write(f.mcp(), b"old mcp").unwrap();
@@ -1304,17 +1341,17 @@ mod tests {
             let stopped = std::panic::catch_unwind(|| {
                 let calls = std::cell::Cell::new(0);
                 install_with(&f.dir(), &f.exe(), b"next app", Some(b"next mcp"), "1.2.4", |from, to| {
-                    fs::rename(from, to)?;
-                    calls.set(calls.get() + 1);
-                    if calls.get() == 2 {
+                    if calls.get() == renames {
                         panic!("process exit");
                     }
-                    Ok(())
+                    calls.set(calls.get() + 1);
+                    fs::rename(from, to)
                 })
             });
-            assert!(stopped.is_err(), "did not reach rename 2");
+            assert!(stopped.is_err(), "ended before rename {renames}");
             assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
-            assert_eq!(fs::read(f.mcp()).unwrap(), b"next mcp");
+            let left = [Some(b"new mcp".to_vec()), None, Some(b"next mcp".to_vec())];
+            assert_eq!(fs::read(f.mcp()).ok(), left[renames]);
             assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.4".into(), updated: false }));
             assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
             if existed {

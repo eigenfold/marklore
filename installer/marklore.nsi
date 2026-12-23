@@ -77,6 +77,9 @@ LangString MSG_STILL_RUNNING ${LANG_SIMPCHINESE} "${APP_NAME} 仍在此文件夹
 LangString MSG_CANNOT_CHANGE ${LANG_ENGLISH} "Cannot change the program files. Close Marklore and the AI connection, check folder permissions and try again."
 LangString MSG_CANNOT_CHANGE ${LANG_SIMPCHINESE} "无法更改程序文件。请关闭 Marklore 和 AI 连接，检查文件夹权限后重试。"
 
+LangString MSG_NOT_RESTORED ${LANG_ENGLISH} "The previous ${APP_NAME} could not be put back. To use it, rename this file to Marklore.exe:"
+LangString MSG_NOT_RESTORED ${LANG_SIMPCHINESE} "无法放回原来的 ${APP_NAME}。要继续使用，请把这个文件改名为 Marklore.exe："
+
 LangString SEC_MAIN_NAME ${LANG_ENGLISH} "${APP_NAME}"
 LangString SEC_MAIN_NAME ${LANG_SIMPCHINESE} "${APP_NAME}"
 
@@ -102,8 +105,6 @@ FunctionEnd
 Function un.onInit
   SetShellVarContext current
 FunctionEnd
-
-Var McpBackup
 
 ; Keep a copy on the same volume until the last operation succeeds.
 ; An assistant can reopen a file at any time after the probes.
@@ -132,10 +133,21 @@ Var McpBackup
       !insertmacro markloreRestoreAttrs "${BACKUP}" ${ATTR}
       DetailPrint "${BACKUP}"
     ${EndIf}
-  ${Else}
-    ClearErrors
-    Delete "${TARGET}"
   ${EndIf}
+!macroend
+
+; Copy an extracted file beside its live name.
+!macro markloreStageFile NAME DST FAIL
+  ClearErrors
+  GetTempFileName ${DST} "$INSTDIR"
+  IfErrors ${FAIL}
+  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\${NAME}", w "${DST}", i 0) i .r0'
+  StrCmp $0 0 ${FAIL}
+!macroend
+
+!macro marklorePublishFile SRC NAME FAIL
+  System::Call 'kernel32::MoveFileExW(w "${SRC}", w "$INSTDIR\${NAME}", i 1) i .r0'
+  StrCmp $0 0 ${FAIL}
 !macroend
 
 Section "$(SEC_MAIN_NAME)" SecMain
@@ -154,68 +166,70 @@ Section "$(SEC_MAIN_NAME)" SecMain
   SetOutPath "$INSTDIR"
   !insertmacro markloreEnsureNotRunning "inst"
   StrCpy $R2 ""
-  StrCpy $McpBackup ""
   StrCpy $R3 ""
   StrCpy $R4 ""
+  StrCpy $R5 ""
+  StrCpy $R6 ""
+  StrCpy $R7 ""
   !insertmacro markloreSaveFile "$INSTDIR\Marklore.exe" $R2 stage_failed
-  !insertmacro markloreSaveFile "$INSTDIR\marklore-mcp.exe" $McpBackup stage_failed
+  ; Write every file in full before any live name changes.
+  !insertmacro markloreStageFile "Marklore.exe" $R3 stage_failed
+  !insertmacro markloreStageFile "marklore-mcp.exe" $R4 stage_failed
+  !insertmacro markloreStageFile "LICENSE" $R5 stage_failed
+  !insertmacro markloreStageFile "THIRD-PARTY-NOTICES.txt" $R6 stage_failed
   ClearErrors
-  GetTempFileName $R3 "$INSTDIR"
+  GetTempFileName $R7 "$INSTDIR"
   IfErrors stage_failed
-  GetTempFileName $R4 "$INSTDIR"
+  WriteUninstaller "$R7"
   IfErrors stage_failed
-  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\Marklore.exe", w "$R3", i 0) i .r0'
-  StrCmp $0 0 stage_failed
-  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\marklore-mcp.exe", w "$R4", i 0) i .r0'
-  StrCmp $0 0 stage_failed
   ; Allow rename but prevent the new app from starting before the pair is ready.
   System::Call 'kernel32::CreateFileW(w "$R3", i 0x40000000, i 4, p 0, i 3, i 0, p 0) p .r5'
   StrCmp $5 -1 stage_failed
-  System::Call 'kernel32::MoveFileExW(w "$R3", w "$INSTDIR\Marklore.exe", i 1) i .r0'
-  ${If} $0 == 0
-    System::Call 'kernel32::CloseHandle(p r5)'
-    Goto stage_failed
-  ${EndIf}
-  System::Call 'kernel32::MoveFileExW(w "$R4", w "$INSTDIR\marklore-mcp.exe", i 1) i .r0'
+  ; These serve the old programs as well, so they go first: nothing can fail
+  ; once both programs are in place, and the companion never has to go back.
+  !insertmacro marklorePublishFile "$R5" "LICENSE" publish_failed
+  !insertmacro marklorePublishFile "$R6" "THIRD-PARTY-NOTICES.txt" publish_failed
+  !insertmacro marklorePublishFile "$R7" "${UNINST_EXE}" publish_failed
+  !insertmacro marklorePublishFile "$R3" "Marklore.exe" publish_failed
+  !insertmacro marklorePublishFile "$R4" "marklore-mcp.exe" mcp_failed
   System::Call 'kernel32::CloseHandle(p r5)'
-  ${If} $0 == 0
-    Delete "$R4"
-    ${If} $McpBackup != ""
-      Delete "$McpBackup"
-    ${EndIf}
-    !insertmacro markloreRestoreFile $R2 "$INSTDIR\Marklore.exe" $AppAttrs
-    Goto denied_inst
-  ${EndIf}
-  ; Copied, not extracted here: a failed File can end setup without the rollback.
-  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\LICENSE", w "$INSTDIR\LICENSE", i 0) i .r0'
-  StrCmp $0 0 aux_failed
-  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\THIRD-PARTY-NOTICES.txt", w "$INSTDIR\THIRD-PARTY-NOTICES.txt", i 0) i .r0'
-  StrCmp $0 0 aux_failed
-  ClearErrors
-  WriteUninstaller "$INSTDIR\${UNINST_EXE}"
-  IfErrors aux_failed
   ${If} $R2 != ""
     Delete "$R2"
   ${EndIf}
-  ${If} $McpBackup != ""
-    Delete "$McpBackup"
-  ${EndIf}
   Goto installed
 
-  aux_failed:
-  !insertmacro markloreRestoreFile $R2 "$INSTDIR\Marklore.exe" $AppAttrs
-  !insertmacro markloreRestoreFile $McpBackup "$INSTDIR\marklore-mcp.exe" $McpAttrs
-  Goto denied_inst
+  mcp_failed:
+  ; The old companion is still there. Move the new app, which cannot start
+  ; yet, out of the way and put the old one back.
+  System::Call 'kernel32::MoveFileExW(w "$INSTDIR\Marklore.exe", w "$R3", i 1) i .r0'
+  ${If} $R2 != ""
+    System::Call 'kernel32::MoveFileExW(w "$R2", w "$INSTDIR\Marklore.exe", i 1) i .r0'
+    ${If} $0 == 0
+      ; Keep the copy for recovery.
+      DetailPrint "$R2"
+      MessageBox MB_OK|MB_ICONSTOP "$(MSG_NOT_RESTORED)$\r$\n$R2" /SD IDOK
+    ${EndIf}
+    StrCpy $R2 ""
+  ${EndIf}
+
+  publish_failed:
+  System::Call 'kernel32::CloseHandle(p r5)'
 
   stage_failed:
+  ${If} $R7 != ""
+    Delete "$R7"
+  ${EndIf}
+  ${If} $R6 != ""
+    Delete "$R6"
+  ${EndIf}
+  ${If} $R5 != ""
+    Delete "$R5"
+  ${EndIf}
   ${If} $R4 != ""
     Delete "$R4"
   ${EndIf}
   ${If} $R3 != ""
     Delete "$R3"
-  ${EndIf}
-  ${If} $McpBackup != ""
-    Delete "$McpBackup"
   ${EndIf}
   ${If} $R2 != ""
     Delete "$R2"

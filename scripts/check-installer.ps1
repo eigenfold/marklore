@@ -56,7 +56,7 @@ if ($hasLog) {
         Check "Installer packs $installedFile" ($logText -match ('->"' + [regex]::Escape($installedFile) + '"'))
         Check "Uninstaller deletes $installedFile" ($logText -match [regex]::Escape("Delete: `"`$INSTDIR\$installedFile`""))
     }
-    Check "Uninstaller executable written and deleted" (($logText -match [regex]::Escape('WriteUninstaller: "$INSTDIR\Uninstall Marklore.exe"')) -and ($logText -match [regex]::Escape('Delete: "$INSTDIR\Uninstall Marklore.exe"')))
+    Check "Uninstaller executable written and deleted" (($logText -match [regex]::Escape('WriteUninstaller: "$R7"')) -and ($logText -match [regex]::Escape('Delete: "$INSTDIR\Uninstall Marklore.exe"')))
     Check "Start menu shortcut created and deleted" (($logText -match [regex]::Escape('CreateShortcut: "$SMPROGRAMS\Marklore Preview.lnk"')) -and ($logText -match [regex]::Escape('Delete: "$SMPROGRAMS\Marklore Preview.lnk"')))
     Check "Uninstaller removes only empty INSTDIR" ($logText -match '(?m)^RMDir:\s+"\$INSTDIR"\r?$')
     Check "Marklore.Other uninstall removes .diff/.patch Capabilities" (($logText -match [regex]::Escape('DeleteRegValue: HKCU\Software\Marklore\Capabilities\FileAssociations\.diff')) -and ($logText -match [regex]::Escape('DeleteRegValue: HKCU\Software\Marklore\Capabilities\FileAssociations\.patch')))
