@@ -29,7 +29,7 @@ use tree_index::*;
 
 #[path = "tree_badges.rs"]
 mod tree_badges;
-pub(crate) use tree_badges::{BadgeCheck, BadgeWork, Rechecks};
+pub(crate) use tree_badges::{BadgeCheck, BadgeWork, Rechecks, path_via_link};
 use tree_badges::{BadgeDeps, FoldedProbes, FolderLinks};
 
 #[path = "tree_keys.rs"]

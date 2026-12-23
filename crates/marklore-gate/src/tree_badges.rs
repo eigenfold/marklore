@@ -60,6 +60,16 @@ fn has_link_ancestor_under(root: &Path, target: &Path, cache: &mut HashMap<PathB
     is_link
 }
 
+/// Whether any directory ancestor of `target` strictly below any root in
+/// `roots` is a symlink or reparse point, which recursive watches skip (#T368).
+pub(crate) fn path_via_link(
+    roots: &[PathBuf],
+    target: &Path,
+    cache: &mut HashMap<PathBuf, bool>,
+) -> bool {
+    roots.iter().any(|r| has_link_ancestor_under(r, target, cache))
+}
+
 fn collect_via_links_from<'a>(
     roots: &[PathBuf],
     links: impl Iterator<Item = &'a IndexLink>,
@@ -70,7 +80,7 @@ fn collect_via_links_from<'a>(
     let mut cache = HashMap::new();
     let mut out = HashSet::new();
     for link in links {
-        if roots.iter().any(|r| has_link_ancestor_under(r, &link.target, &mut cache)) {
+        if path_via_link(roots, &link.target, &mut cache) {
             out.insert(link.key.trim_end_matches('/').to_string());
         }
     }
@@ -227,8 +237,9 @@ impl BadgeDeps {
         folder: &Path,
         links: Vec<(Option<&Path>, &IndexLink)>,
         via_links: Option<&HashSet<String>>,
-    ) {
-        self.remove(&holder);
+    ) -> bool {
+        let had_links = self.remove(&holder);
+        let has_links = !links.is_empty();
         let mut keys = Vec::with_capacity(links.len() + 1);
         let mut push = |by_key: &mut BTreeMap<String, Vec<Dep>>, key: String, dep: Dep| {
             by_key.entry(key.clone()).or_default().push(dep);
@@ -260,22 +271,33 @@ impl BadgeDeps {
         keys.sort_unstable();
         keys.dedup();
         self.keys_of.insert(holder, keys);
+        had_links || has_links
     }
 
-    fn remove(&mut self, holder: &Holder) {
-        let Some(keys) = self.keys_of.remove(holder) else { return };
+    fn remove(&mut self, holder: &Holder) -> bool {
+        let Some(keys) = self.keys_of.remove(holder) else { return false };
+        let mut had_links = false;
         for key in keys {
             if let Some(deps) = self.by_key.get_mut(&key) {
-                deps.retain(|d| d.holder != *holder);
+                deps.retain(|d| {
+                    if d.holder == *holder {
+                        had_links |= d.link.is_some();
+                        false
+                    } else {
+                        true
+                    }
+                });
                 if deps.is_empty() {
                     self.by_key.remove(&key);
                 }
             }
         }
+        had_links
     }
 
     /// Files a listed folder's badges (None: it is no longer listed).
-    pub(super) fn listed(&mut self, folder: &Path, links: Option<&FolderLinks>) {
+    /// Returns whether any badge link target was added, updated, or removed.
+    pub(super) fn listed(&mut self, folder: &Path, links: Option<&FolderLinks>) -> bool {
         let holder = Holder::Listed(folder.to_path_buf());
         match links {
             Some(links) => {
@@ -285,15 +307,16 @@ impl BadgeDeps {
                     .map(|l| (None, l))
                     .chain(links.children.iter().flat_map(|(c, ls)| ls.iter().map(move |l| (Some(c.as_path()), l))))
                     .collect();
-                self.add(holder, folder, all, Some(&links.via_links));
+                self.add(holder, folder, all, Some(&links.via_links))
             }
             None => self.remove(&holder),
         }
     }
 
     /// Files a folded top folder's probed badge.
-    fn folded(&mut self, folder: &Path, links: &[IndexLink], via_links: Option<&HashSet<String>>) {
-        self.add(Holder::Folded(key_of(folder)), folder, links.iter().map(|l| (None, l)).collect(), via_links);
+    /// Returns whether any badge link target was added, updated, or removed.
+    fn folded(&mut self, folder: &Path, links: &[IndexLink], via_links: Option<&HashSet<String>>) -> bool {
+        self.add(Holder::Folded(key_of(folder)), folder, links.iter().map(|l| (None, l)).collect(), via_links)
     }
 
     /// What is filed at or under `key`.
@@ -463,6 +486,8 @@ fn probe(folder: PathBuf, roots: &[PathBuf]) -> Probe {
 pub(crate) struct Rechecks {
     pub relist: Vec<PathBuf>,
     pub looks: Vec<BadgeCheck>,
+    /// Whether the landed listing or probe may change watched folders or polled targets.
+    pub follow_disk: bool,
 }
 
 impl Rechecks {
@@ -568,10 +593,12 @@ impl Tree {
     pub(super) fn listing_landed(&mut self, folder: &Path, generation: u64, out: &mut Rechecks) {
         // Gone: its parent's listing shows that.
         let Some(rows) = self.children.get(folder) else {
-            self.badges.listed(folder, None);
+            let links_changed = self.badges.listed(folder, None);
+            out.follow_disk |= links_changed || self.outside.as_deref().is_some_and(|o| is_within(o, folder));
             return;
         };
-        self.badges.listed(folder, Some(&rows.links));
+        let links_changed = self.badges.listed(folder, Some(&rows.links));
+        out.follow_disk |= links_changed || self.outside.as_deref().is_some_and(|o| is_within(o, folder));
         let children = &self.children;
         let links = rows.links.own.iter().chain(
             rows.links
@@ -626,7 +653,8 @@ impl Tree {
     fn probe_landed(&mut self, folder: &Path, generation: u64, out: &mut Rechecks) {
         let links = self.folded.links_of(folder);
         let via = self.folded.via_links_of(folder);
-        self.badges.folded(folder, links, via);
+        let links_changed = self.badges.folded(folder, links, via);
+        out.follow_disk |= links_changed;
         out.push(folder, self.badges.recheck(generation, folder, links.iter()));
     }
 }

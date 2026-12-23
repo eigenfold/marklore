@@ -654,13 +654,16 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
             if had_subfolders {
                 this_ed.notify_shell_follow_disk(cx);
             }
-            let cached_subfolders = this_ed
+            let (cached_subfolders, watch_roots) = this_ed
                 .ai_marks
                 .shell
                 .as_ref()
                 .and_then(|sh| sh.upgrade())
-                .map(|sh| sh.read(cx).cached_subfolders_under(&folder_path))
-                .unwrap_or_default();
+                .map(|sh| {
+                    let s = sh.read(cx);
+                    (s.cached_subfolders_under(&folder_path), s.roots())
+                })
+                .unwrap_or_else(|| (HashMap::new(), this_ed.library_root.iter().cloned().collect()));
             let (open_note_prefixes, open_index_texts) = load::snapshot_open_notes_for_prep(this_ed, 
                 &folder_path,
                 &scan_root,
@@ -671,6 +674,7 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
             );
             let prep_input = PreparedIndexInput {
                 library_root: this_ed.library_root.clone(),
+                watch_roots,
                 folder_path: folder_path.clone(),
                 is_generated,
                 scan_root: (*scan_root).clone(),
@@ -1449,6 +1453,7 @@ pub(super) fn is_direct_index_child(folder_path: &Path, tab_path: &Path) -> bool
 
 pub(super) struct PreparedIndexInput {
     pub(super) library_root: Option<PathBuf>,
+    pub(super) watch_roots: Vec<PathBuf>,
     pub(super) folder_path: PathBuf,
     pub(super) is_generated: bool,
     pub(super) scan_root: IndexScan,
@@ -1598,7 +1603,12 @@ pub(super) fn prepare_index_snapshot_bg(input: PreparedIndexInput) -> PreparedIn
     let mut subfolders: HashMap<PathBuf, SubfolderInfo> = HashMap::new();
     if info.status == LoadStatus::Ready {
         if !input.is_generated {
-            seed_visible_status_checks_sync(library_root, &input.scan_root, &mut info);
+            seed_visible_status_checks_with_roots(
+                library_root,
+                &input.watch_roots,
+                &input.scan_root,
+                &mut info,
+            );
         }
         prepare_open_subfolders_bg(
             library_root,
@@ -2043,7 +2053,7 @@ pub(super) fn start_status_checks(this_ed: &mut Editor,
         }
         for (key, path, file_only) in requests {
             if info.checking.insert(key.clone()) {
-                info.status_targets.insert(key.clone(), (path_lower(&path), path.clone(), file_only, 0));
+                info.status_targets.insert(key.clone(), (path_lower(&path), path.clone(), file_only, 0, false));
                 ix.status_queue.push_back((key, path, file_only));
             }
         }
@@ -2056,6 +2066,7 @@ pub(super) fn start_status_checks(this_ed: &mut Editor,
 
 pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) {
     let library_root = this_ed.library_root.clone();
+    let shell_weak = this_ed.ai_marks.shell.clone();
     let (batch, folder_path, gen_id) = {
         let Some(ix) = &mut this_ed.index_view else { return };
         if ix.status_task.is_some() || ix.status_queue.is_empty() {
@@ -2069,19 +2080,26 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
         (batch, info.folder_path.clone(), ix.status_gen)
     };
     let task = cx.spawn(async move |this, cx| {
+        let watch_roots = shell_weak
+            .as_ref()
+            .and_then(|sh| sh.read_with(cx, |s, _| s.roots()).ok())
+            .unwrap_or_else(|| library_root.iter().cloned().collect());
         let results = cx
             .background_executor()
             .spawn(async move {
+                let mut link_cache = HashMap::new();
                 batch
                     .into_iter()
                     .map(|(key, path, is_file_only)| {
                         let (valid, exists, _) =
                             probe_index_link_target(library_root.as_deref(), &path, is_file_only);
+                        let via_link =
+                            crate::tree::path_via_link(&watch_roots, &path, &mut link_cache);
                         let name = valid
                             .as_deref()
                             .filter(|_| exists)
                             .and_then(|valid| checked_folder_name(valid, is_file_only));
-                        (key, exists, name)
+                        (key, exists, via_link, name)
                     })
                     .collect::<Vec<_>>()
             })
@@ -2099,16 +2117,23 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
             // A new or changed mark: its target may need polling (#T358).
             let mut retarget = false;
             let batch_obs_gen = (!results.is_empty()).then(crate::watch::next_obs_gen);
-            for (key, exists, name) in results {
+            for (key, exists, via_link, name) in results {
                 let named = match name {
                     Some(name) => info.folder_names.insert(key.clone(), name.clone()).as_ref() != Some(&name),
                     None => info.folder_names.remove(&key).is_some(),
                 };
-                if let (Some(obs_gen), Some(target)) = (batch_obs_gen, info.status_targets.get_mut(&key)) {
-                    target.3 = obs_gen;
+                let mut via_changed = false;
+                if let Some(target) = info.status_targets.get_mut(&key) {
+                    if let Some(obs_gen) = batch_obs_gen {
+                        target.3 = obs_gen;
+                    }
+                    if target.4 != via_link {
+                        target.4 = via_link;
+                        via_changed = true;
+                    }
                 }
                 let prev = info.statuses.insert(key, exists);
-                retarget |= prev != Some(exists) || batch_obs_gen.is_some();
+                retarget |= prev != Some(exists) || batch_obs_gen.is_some() || via_changed;
                 if !exists || prev == Some(false) || named {
                     any_changed = true;
                 }
@@ -2297,13 +2322,25 @@ pub(super) fn pump_excerpt_queue(this_ed: &mut Editor, cx: &mut Context<Editor>)
     }
 }
 
+#[cfg(test)]
 pub(super) fn seed_visible_status_checks_sync(
     library_root: Option<&Path>,
     scan: &IndexScan,
     info: &mut FolderInfo,
 ) {
+    let roots: Vec<PathBuf> = library_root.iter().map(|r| r.to_path_buf()).collect();
+    seed_visible_status_checks_with_roots(library_root, &roots, scan, info);
+}
+
+pub(super) fn seed_visible_status_checks_with_roots(
+    library_root: Option<&Path>,
+    watch_roots: &[PathBuf],
+    scan: &IndexScan,
+    info: &mut FolderInfo,
+) {
     const MAX_SYNC_STATUS_CHECKS: usize = 64;
     let folder_path = info.folder_path.clone();
+    let mut link_cache = HashMap::new();
     let mut checked = 0usize;
     for entry in &scan.entries {
         if checked >= MAX_SYNC_STATUS_CHECKS {
@@ -2332,6 +2369,7 @@ pub(super) fn seed_visible_status_checks_sync(
             continue;
         }
         let (valid, exists, _) = probe_index_link_target(library_root, &resolved, explicit_idx.is_some());
+        let via_link = crate::tree::path_via_link(watch_roots, &resolved, &mut link_cache);
         match valid
             .as_deref()
             .filter(|_| exists)
@@ -2343,7 +2381,13 @@ pub(super) fn seed_visible_status_checks_sync(
         info.checking.insert(s_key.clone());
         info.status_targets.insert(
             s_key.clone(),
-            (path_lower(&resolved), resolved.clone(), explicit_idx.is_some(), crate::watch::next_obs_gen()),
+            (
+                path_lower(&resolved),
+                resolved.clone(),
+                explicit_idx.is_some(),
+                crate::watch::next_obs_gen(),
+                via_link,
+            ),
         );
         info.statuses.insert(s_key, exists);
         checked += 1;
