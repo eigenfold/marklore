@@ -697,6 +697,10 @@ pub(crate) struct FootnoteState {
     column_depth: usize,
     quote_depth: usize,
     quote_reparse_depth: usize,
+    /// The labels the note itself defines, known before the definitions are collected.
+    note_labels: HashSet<String>,
+    /// Inside a column of a list, or one nested in it (see `list_column_events`).
+    in_list_column: bool,
 }
 
 impl FootnoteState {
@@ -1261,7 +1265,10 @@ fn render_columns(
             ctx.footnotes.quote_depth = 0;
         }
         ctx.footnotes.column_depth += 1;
-        let body = render_nested_markdown(&col.body, in_list, ctx);
+        let prev_list = ctx.footnotes.in_list_column;
+        ctx.footnotes.in_list_column |= in_list;
+        let body = render_nested_markdown(&col.body, ctx.footnotes.in_list_column, ctx);
+        ctx.footnotes.in_list_column = prev_list;
         ctx.footnotes.column_depth -= 1;
         ctx.footnotes.quote_depth = prev_quote;
         out.push_str(&body?);
@@ -1438,14 +1445,17 @@ fn collect_footnote_defs(
                         columns,
                     )
                 {
+                    let prev_list = ctx.footnotes.in_list_column;
+                    ctx.footnotes.in_list_column |= columns.list_columns.contains_key(&events[i].1.start);
                     for col in cols {
                         let cprep = prepare_export_source(&col.body);
                         let prev = EXPORT_CJK_MAP.with(|c| c.replace(cprep.cjk_map.clone()));
                         let _g = CjkMapGuard(prev);
-                        let cevents: Vec<(Event<'_>, std::ops::Range<usize>)> =
-                            Parser::new_ext(&cprep.parse_src, read_options())
-                                .into_offset_iter()
-                                .collect();
+                        let cevents: Vec<(Event<'_>, std::ops::Range<usize>)> = if ctx.footnotes.in_list_column {
+                            list_column_events(&cprep, &ctx.footnotes)
+                        } else {
+                            Parser::new_ext(&cprep.parse_src, read_options()).into_offset_iter().collect()
+                        };
                         let ccolumns = ColumnEvents::new(&cprep.parse_src, &cprep.orig_src, &cevents);
                         ctx.footnotes.column_depth += 1;
                         let clabels = if cevents.iter().any(|(e, _)| matches!(e, Event::Start(Tag::FootnoteDefinition(_)))) {
@@ -1456,6 +1466,7 @@ fn collect_footnote_defs(
                         collect_footnote_defs(&cprep, &cevents, &ccolumns, &clabels, ctx);
                         ctx.footnotes.column_depth -= 1;
                     }
+                    ctx.footnotes.in_list_column = prev_list;
                     i = next_i;
                 } else {
                     i += 1;
@@ -1576,7 +1587,7 @@ fn list_column_events<'a>(
         let Some(at) = part.rfind("[^") else { continue };
         let Some(label) = crate::footnotes::parse_footnote_ref(&part[at..]) else { continue };
         let key = unmask(label, prep.marker);
-        if footnotes.defs.contains_key(&key) && known.insert(key) {
+        if (footnotes.defs.contains_key(&key) || footnotes.note_labels.contains(&key)) && known.insert(key) {
             input.push_str(&part[at..]);
             input.push_str(": x\n\n");
         }
@@ -1643,6 +1654,13 @@ pub(crate) fn render_markdown_body(src: &str, ctx: &mut ExportContext<'_>) -> Re
     let prev_cjk = EXPORT_CJK_MAP.with(|c| c.replace(prep.cjk_map.clone()));
     let _cjk_guard = CjkMapGuard(prev_cjk);
     let labels = markdown_labels(&prep, &events, &columns, &ctx.footnotes);
+    ctx.footnotes.note_labels = events
+        .iter()
+        .filter_map(|(event, _)| match event {
+            Event::Start(Tag::FootnoteDefinition(label)) => Some(unmask(label, prep.marker)),
+            _ => None,
+        })
+        .collect();
     collect_footnote_defs(&prep, &events, &columns, &labels, ctx);
     let buf = ParseBuf {
         in_table_cell: false,

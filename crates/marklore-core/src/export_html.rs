@@ -3444,6 +3444,25 @@ mod tests {
     }
 
     #[test]
+    fn footnotes_of_the_note_reach_notes_and_columns_inside_list_columns() {
+        let column = |body: &str| {
+            format!("- intro\n\n  <div class=\"columns\">\n  <div class=\"column\">\n\n{body}\n  </div>\n  </div>\n\n[^1]: outside\n")
+        };
+        let number = |n: usize| format!("<sup class=\"footnote-ref\"><a href=\"#fn{n}\" id=\"fnref{n}\">[{n}]</a></sup>");
+
+        let html = article_of(&column("  Text[^2]\n\n  [^2]: inside[^1]\n"));
+        assert!(html.contains(&format!("Text{}", number(1))), "{html}");
+        assert!(html.contains(&format!("inside{}", number(2))), "{html}");
+        assert!(html.contains("<p>outside "), "{html}");
+
+        let nested = "  <div class=\"columns\">\n  <div class=\"column\">\n\n  Deep[^1]\n\n  </div>\n  </div>\n";
+        let html = article_of(&column(nested));
+        assert_eq!(html.matches("<div class=\"columns\">").count(), 2, "{html}");
+        assert!(html.contains(&format!("Deep{}", number(1))), "{html}");
+        assert!(html.contains("<p>outside "), "{html}");
+    }
+
+    #[test]
     fn list_columns_keep_only_the_body_indent_and_close_their_own_tags() {
         for (intro, indent) in [("- intro", "  "), ("- outer\n  - intro", "    "), ("10. intro", "    ")] {
             let md = format!(

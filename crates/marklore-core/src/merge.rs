@@ -1452,11 +1452,15 @@ pub(crate) fn merge_with_defs(source: &str, origin: &Block, node: &Block, keep_d
     if let (Block::MathDisplay { .. }, Block::MathDisplay { tex }) = (origin, node) {
         return crate::mathblock::merge_math(source, tex);
     }
+    let container = matches!(origin, Block::List { .. } | Block::Quote(_) | Block::Details { .. } | Block::Columns(_));
     let inserting_table = contains_table(node) && has_inserted_table(origin, node);
-    if inserting_table && let Some(merged) = merge_table_after_code(source, origin, node) {
+    if inserting_table && let Some(mut merged) = merge_table_after_code(source, origin, node) {
+        // Edits made before the table went in can have taken definitions with them.
+        if container && keep_defs {
+            crate::refdefs::keep_missing_with(source, origin, &mut merged, None, false);
+        }
         return merged;
     }
-    let container = matches!(origin, Block::List { .. } | Block::Quote(_) | Block::Details { .. } | Block::Columns(_));
     let same_kind = std::mem::discriminant(origin) == std::mem::discriminant(node);
     if container && !same_kind {
         let mut written = crate::match_crlf(source, &write_block(node));
@@ -1657,6 +1661,26 @@ mod tests {
                 assert_eq!(back.ref_defs(), doc.ref_defs());
                 assert_eq!(back.blocks[0].block, doc.blocks[0].block);
                 assert_eq!(back.flat(&crate::edit::TextPath::top(1)).unwrap().link_ranges()[0].1.dest, "/url");
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_after_a_fence_keeps_definitions_between_earlier_edits() {
+        for eol in ["\n", "\r\n"] {
+            let src = "- First\n- [//]: # (comment)\n  Middle\n- ```\n  code\n  ```\n- Last\n".replace('\n', eol);
+            let origin = crate::read::parse_blocks(&src).remove(0);
+            let mut node = origin.clone();
+            let Block::List { items, .. } = &mut node else { panic!("{node:?}") };
+            for (item, text) in [(0, "- First!"), (3, "- Last!")] {
+                let Block::List { items: edited, .. } = crate::read::parse_blocks(text).remove(0) else { panic!() };
+                items[item].blocks = edited[0].blocks.clone();
+            }
+            items[2].blocks.push(Block::Raw { source: "| H |\n| --- |".into(), kind: RawKind::Table });
+            let merged = merge(&src, &origin, &node);
+            assert!(merged.contains("[//]: # (comment)"), "{merged:?}");
+            for text in ["First!", "Middle", "Last!", "| H |"] {
+                assert!(merged.contains(text), "{merged:?}");
             }
         }
     }
