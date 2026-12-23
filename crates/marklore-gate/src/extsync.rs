@@ -776,9 +776,18 @@ impl Shell {
         let (watcher, inbox): (Watcher, Inbox) = Watcher::new();
         self.disk.watcher = Some(watcher);
         self.follow_disk(cx);
+        let bg = cx.background_executor().clone();
         self.disk._task = Some(cx.spawn_in(window, async move |this, cx| {
-            while let Some(batch) = inbox.next().await {
-                if this.update_in(cx, |shell, window, cx| shell.on_disk_batch(batch, window, cx)).is_err() {
+            while let Some(mut batch) = inbox.next().await {
+                if crate::watch::has_replace_save_candidates(&batch) {
+                    batch = bg
+                        .spawn(async move {
+                            crate::watch::drop_replace_save_renames(&mut batch);
+                            batch
+                        })
+                        .await;
+                }
+                if this.update_in(cx, |shell, window, cx| shell.apply_disk_batch(batch, window, cx)).is_err() {
                     break;
                 }
             }
@@ -943,7 +952,25 @@ impl Shell {
         }
     }
 
-    pub(crate) fn on_disk_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_disk_batch(&mut self, mut batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::watch::has_replace_save_candidates(&batch) {
+            let check = cx.background_executor().spawn(async move {
+                crate::watch::drop_replace_save_renames(&mut batch);
+                batch
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let batch = check.await;
+                let _ = this.update_in(cx, |shell, window, cx| {
+                    shell.apply_disk_batch(batch, window, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+        self.apply_disk_batch(batch, window, cx);
+    }
+
+    fn apply_disk_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
         let roots = self.roots();
         let paths: Vec<PathBuf> = self
             .tabs
@@ -1018,12 +1045,10 @@ impl Shell {
         let mut parent_rows = Vec::new();
         let mut moved_tree_dirs = Vec::new();
         if !batch.renames.is_empty() {
-            let moves_str: Vec<(String, String)> = batch
-                .renames
-                .iter()
-                .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
-                .collect();
-            crate::tree::remap_name_prompt(&mut self.tree_dialog, &moves_str);
+            for (f, t) in &batch.renames {
+                let step = [(f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned())];
+                crate::tree::remap_name_prompt(&mut self.tree_dialog, &step);
+            }
             if let Some(tree) = self.tree.as_mut() {
                 moved_tree_dirs = tree.follow_moves(&batch.renames);
             }
@@ -2990,6 +3015,118 @@ mod tests {
                 let _ = s.ensure_tab_hydrated_for_activate(gc_ix, w, cx);
                 assert!(s.tabs.iter().all(|t| t.id != gc_id));
                 assert!(s.toast.is_some());
+            })
+            .unwrap();
+        drop(cx);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn external_replace_save_keeps_lazy_and_loaded_tabs_on_original_path() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-replace-save", &SEQ);
+        let base = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let a = lib.join("a.md");
+        let a_bak = lib.join("a.md~");
+        let a_tmp = lib.join("a.md.tmp");
+        let b = lib.join("b.md");
+        let b_bak = lib.join("b.md~");
+        let b_tmp = lib.join("b.md.tmp");
+        std::fs::write(&a, "# Old A\n").unwrap();
+        std::fs::write(&b, "# Old B\n").unwrap();
+
+        let make_state = |path: PathBuf| crate::session::TabState {
+            path,
+            mode: crate::modes::Mode::Read,
+            block: 0,
+            offset_y: 0.0,
+            caret: None,
+            source_top: None,
+            folds: Vec::new(),
+            details: None,
+            generated: false,
+            group_id: None,
+            draft: None,
+            file_draft: None,
+        };
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let (a_id, b_id) = shell
+            .update(&mut cx, |s, w, cx| {
+                let lazy = s.make_lazy_tab(a.clone(), make_state(a.clone()), cx);
+                let a_id = lazy.id;
+                s.tabs.push(lazy);
+                s.open_paths(vec![b.clone()], w, cx);
+                let b_id = s.tabs.last().unwrap().id;
+                (a_id, b_id)
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        std::fs::rename(&a, &a_bak).unwrap();
+        std::fs::write(&a_tmp, "# New A\n").unwrap();
+        std::fs::rename(&a_tmp, &a).unwrap();
+        std::fs::remove_file(&a_bak).unwrap();
+        std::fs::rename(&b, &b_bak).unwrap();
+        std::fs::write(&b_tmp, "# New B\n").unwrap();
+        std::fs::rename(&b_tmp, &b).unwrap();
+        std::fs::remove_file(&b_bak).unwrap();
+
+        let mut pending = None;
+        let (cs, rs) = crate::watch::pair_watcher_renames(
+            vec![
+                Change { path: a.clone(), action: Action::RenamedFrom },
+                Change { path: a_bak.clone(), action: Action::RenamedTo },
+                Change { path: a_tmp.clone(), action: Action::Added },
+                Change { path: a_tmp.clone(), action: Action::Modified },
+                Change { path: a_tmp.clone(), action: Action::RenamedFrom },
+                Change { path: a.clone(), action: Action::RenamedTo },
+                Change { path: a_bak.clone(), action: Action::Removed },
+                Change { path: b.clone(), action: Action::RenamedFrom },
+                Change { path: b_bak.clone(), action: Action::RenamedTo },
+                Change { path: b_tmp.clone(), action: Action::Added },
+                Change { path: b_tmp.clone(), action: Action::Modified },
+                Change { path: b_tmp.clone(), action: Action::RenamedFrom },
+                Change { path: b.clone(), action: Action::RenamedTo },
+                Change { path: b_bak.clone(), action: Action::Removed },
+            ],
+            &mut pending,
+        );
+        let mut co = crate::watch::Coalescer::new(crate::watch::QUIET, crate::watch::MAX_WAIT);
+        co.push_events(cs, rs, std::time::Instant::now());
+        let batch = co.take().unwrap();
+
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.on_disk_batch(batch, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        shell
+            .update(&mut cx, |s, w, cx| {
+                let a_ix = s.tabs.iter().position(|t| t.id == a_id).unwrap();
+                let b_ix = s.tabs.iter().position(|t| t.id == b_id).unwrap();
+                assert!(s.tabs[a_ix].is_lazy());
+                assert_eq!(s.tabs[a_ix].path, a);
+                assert_eq!(s.tabs[a_ix].lazy_state().unwrap().path, a);
+                assert_eq!(s.tabs[b_ix].path, b);
+                assert_eq!(s.tabs[b_ix].editor().unwrap().read(cx).file, b);
+                assert_eq!(s.tabs[b_ix].editor().unwrap().read(cx).file_text(), "# New B\n");
+                let sess = s.capture_session(cx).unwrap();
+                let saved_paths: Vec<_> = sess.tabs.iter().map(|t| t.path.clone()).collect();
+                assert!(saved_paths.contains(&a) && saved_paths.contains(&b), "{saved_paths:?}");
+                assert!(!saved_paths.contains(&a_bak) && !saved_paths.contains(&b_bak), "{saved_paths:?}");
+                let a_ed = s.hydrate_tab(a_ix, w, cx).unwrap();
+                assert_eq!(a_ed.read(cx).file_text(), "# New A\n");
             })
             .unwrap();
         drop(cx);

@@ -3652,6 +3652,8 @@ mod tests {
 
         let second_head = 17;
         let second_body = 18;
+        let gate = crate::indexview::TestLoadGate::new();
+        let gate_for_ed = gate.clone();
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| cx.set_reduce_motion(true));
         let win = cx.add_window(|w, cx| {
@@ -3665,37 +3667,36 @@ mod tests {
                 Default::default(),
                 cx,
             );
-            ed.index_view = Some(IndexViewState::new());
+            let mut ix = IndexViewState::new();
+            ix.test_prep_gate = Some(gate_for_ed);
+            ed.index_view = Some(ix);
             ed.set_mode(Mode::Read, w, cx);
             ed
         });
         let ed = win.root(&mut cx).unwrap();
         let mut vcx = gpui::VisualTestContext::from_window(win.into(), &cx);
         vcx.simulate_resize(size(px(900.0), px(300.0)));
-        // The folder is read in the background; its unlisted note comes with it.
+        // Hold the background folder read so the loading list paints first.
+        vcx.executor().allow_parking();
         vcx.run_until_parked();
-        let (loaded_gen, slot_count) = vcx.update(|_, cx| {
+        vcx.executor().forbid_parking();
+        let slot_count = vcx.update(|_, cx| {
             let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert_eq!(ix.list_gen, 1);
+            assert!(matches!(ix.slots.last(), Some(IndexSlot::Loading)));
+            ix.slots.len()
+        });
+        // Releasing the load rebuilds the list automatically with the unlisted note.
+        gate.release();
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert_eq!(ix.list_gen, 2);
+            assert_eq!(ix.slots.len(), slot_count);
             assert!(matches!(
                 ix.slots.last(),
                 Some(IndexSlot::UnlistedHeader { count: 1, open: false })
             ));
-            (ix.list_gen, ix.slots.len())
-        });
-        // A new list of the same rows: the painted rails must not keep the
-        // scroller of the old one.
-        vcx.update(|_, cx| {
-            ed.update(cx, |e, cx| {
-                let ix = e.index_view.as_mut().expect("index view");
-                ix.list_initialized = false;
-                ix.mark_dirty();
-                cx.notify();
-            });
-        });
-        vcx.run_until_parked();
-        vcx.update(|_, cx| {
-            let ix = ed.read(cx).index_view.as_ref().expect("index view");
-            assert_eq!((ix.list_gen, ix.slots.len()), (loaded_gen + 1, slot_count));
         });
 
         vcx.update(|_, cx| {

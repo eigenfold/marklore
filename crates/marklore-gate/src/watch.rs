@@ -172,6 +172,109 @@ impl Coalescer {
     }
 }
 
+fn replaced_path_keys(batch: &Batch) -> HashSet<String> {
+    use marklore_core::backlinks::path_key;
+    let mut keys: HashSet<String> =
+        batch.renames.iter().map(|(_, to)| path_key(to)).collect();
+    for c in &batch.changes {
+        if matches!(c.action, Action::Added | Action::RenamedTo) {
+            keys.insert(path_key(&c.path));
+        }
+    }
+    keys
+}
+
+/// Whether `batch` contains a rename whose source path was also replaced in
+/// the same batch (so a background disk check is needed to distinguish a
+/// replace-save from a real rename or swap).
+pub(crate) fn has_replace_save_candidates(batch: &Batch) -> bool {
+    use marklore_core::backlinks::path_key;
+    if batch.renames.is_empty() {
+        return false;
+    }
+    let replaced = replaced_path_keys(batch);
+    batch.renames.iter().any(|(from, to)| {
+        let fk = path_key(from);
+        fk != path_key(to) && replaced.contains(&fk)
+    })
+}
+
+fn final_rename_dest<'a>(
+    start: &'a Path,
+    renames: &'a [(PathBuf, PathBuf)],
+    start_ix: usize,
+) -> &'a Path {
+    use marklore_core::backlinks::path_key;
+    let mut cur = start;
+    let mut seen = HashSet::from([path_key(cur)]);
+    for (from, to) in &renames[start_ix..] {
+        if path_key(from) == path_key(cur) {
+            let tk = path_key(to);
+            if seen.insert(tk) {
+                cur = to;
+            } else {
+                break;
+            }
+        }
+    }
+    cur
+}
+
+fn path_confirmed_absent(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Drops rename pairs that belong to an external replace-save (moving `a.md`
+/// to a backup, moving a new temp file to `a.md`, then deleting the backup),
+/// judged from the on-disk state after the batch settles. Intended to run off
+/// the UI thread; inconclusive disk errors leave renames untouched.
+pub(crate) fn drop_replace_save_renames(batch: &mut Batch) {
+    use marklore_core::backlinks::path_key;
+    if !has_replace_save_candidates(batch) {
+        return;
+    }
+    let replaced = replaced_path_keys(batch);
+    let mut drop_ix = vec![false; batch.renames.len()];
+    let mut kept_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for (i, (from, to)) in batch.renames.iter().enumerate() {
+        let fk = path_key(from);
+        if fk == path_key(to) || !replaced.contains(&fk) {
+            continue;
+        }
+        let dest = final_rename_dest(to, &batch.renames, i + 1);
+        if path_key(dest) == fk {
+            continue;
+        }
+        if std::fs::metadata(from).is_ok_and(|m| m.is_file()) && path_confirmed_absent(dest) {
+            drop_ix[i] = true;
+            kept_files.entry(fk).or_insert_with(|| from.clone());
+        }
+    }
+    if kept_files.is_empty() {
+        return;
+    }
+    for (i, (from, to)) in batch.renames.iter().enumerate() {
+        if !drop_ix[i] {
+            let tk = path_key(to);
+            if kept_files.contains_key(&tk) && path_confirmed_absent(from) {
+                drop_ix[i] = true;
+            }
+        }
+    }
+    let mut idx = 0;
+    batch.renames.retain(|_| {
+        let keep = !drop_ix[idx];
+        idx += 1;
+        keep
+    });
+    let existing: HashSet<String> = batch.changes.iter().map(|c| path_key(&c.path)).collect();
+    for (k, path) in kept_files {
+        if !existing.contains(&k) {
+            batch.changes.push(Change { path, action: Action::Modified });
+        }
+    }
+}
+
 #[derive(Default)]
 struct InboxState {
     queue: VecDeque<Batch>,
@@ -1451,5 +1554,102 @@ mod tests {
         assert_eq!(seen_first_pass.len(), total);
         assert_eq!(last_change_round, Some(4));
         assert_eq!(seen_second_pass.len(), total);
+    }
+
+    #[test]
+    fn replace_save_drops_backup_and_temp_renames_while_keeping_changes() {
+        let dir = std::env::temp_dir().join(format!("marklore-watch-replace-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.md");
+        let bak = dir.join("a.md~");
+        let tmp = dir.join("a.md.tmp");
+        std::fs::write(&a, "old").unwrap();
+        std::fs::rename(&a, &bak).unwrap();
+        std::fs::write(&tmp, "new").unwrap();
+        std::fs::rename(&tmp, &a).unwrap();
+        std::fs::remove_file(&bak).unwrap();
+
+        let make_batch = |renames: Vec<(PathBuf, PathBuf)>| Batch {
+            changes: vec![
+                Change { path: a.clone(), action: Action::RenamedFrom },
+                Change { path: bak.clone(), action: Action::RenamedTo },
+                Change { path: tmp.clone(), action: Action::RenamedFrom },
+                Change { path: a.clone(), action: Action::RenamedTo },
+                Change { path: bak.clone(), action: Action::Removed },
+            ],
+            renames,
+            rescan: false,
+        };
+
+        let mut normal = make_batch(vec![(a.clone(), bak.clone()), (tmp.clone(), a.clone())]);
+        assert!(has_replace_save_candidates(&normal));
+        drop_replace_save_renames(&mut normal);
+        assert!(normal.renames.is_empty(), "{normal:?}");
+        assert!(normal.changes.iter().any(|c| c.path == a));
+
+        let mut reversed = make_batch(vec![(tmp.clone(), a.clone()), (a.clone(), bak.clone())]);
+        assert!(has_replace_save_candidates(&reversed));
+        drop_replace_save_renames(&mut reversed);
+        assert!(reversed.renames.is_empty(), "{reversed:?}");
+        assert!(reversed.changes.iter().any(|c| c.path == a));
+
+        // If `changes` lacked an entry for `a.md`, a Modified change is inserted.
+        let mut no_changes = Batch {
+            changes: Vec::new(),
+            renames: vec![(a.clone(), bak.clone()), (tmp.clone(), a.clone())],
+            rescan: false,
+        };
+        drop_replace_save_renames(&mut no_changes);
+        assert!(no_changes.renames.is_empty());
+        assert_eq!(no_changes.changes, vec![Change { path: a.clone(), action: Action::Modified }]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_renames_swaps_and_case_only_renames_are_preserved() {
+        let dir = std::env::temp_dir().join(format!("marklore-watch-keep-renames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.md");
+        let b = dir.join("b.md");
+        let c = dir.join("c.md");
+        let tmp = dir.join("swap.tmp");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+
+        // Swap: a -> tmp, b -> a, tmp -> b (both a and b exist, tmp absent).
+        let swap_renames = vec![
+            (a.clone(), tmp.clone()),
+            (b.clone(), a.clone()),
+            (tmp.clone(), b.clone()),
+        ];
+        let mut swap = Batch { changes: Vec::new(), renames: swap_renames.clone(), rescan: false };
+        drop_replace_save_renames(&mut swap);
+        assert_eq!(swap.renames, swap_renames);
+
+        // Real rename + replace: a -> b, c -> a (both a and b exist).
+        let rr_renames = vec![(a.clone(), b.clone()), (c.clone(), a.clone())];
+        let mut rr = Batch { changes: Vec::new(), renames: rr_renames.clone(), rescan: false };
+        drop_replace_save_renames(&mut rr);
+        assert_eq!(rr.renames, rr_renames);
+
+        // Case-only rename on case-insensitive path_key (Windows) is not a candidate.
+        if marklore_core::backlinks::path_key(&dir.join("a.md"))
+            == marklore_core::backlinks::path_key(&dir.join("A.md"))
+        {
+            let case_batch = Batch {
+                changes: vec![
+                    Change { path: dir.join("a.md"), action: Action::RenamedFrom },
+                    Change { path: dir.join("A.md"), action: Action::RenamedTo },
+                ],
+                renames: vec![(dir.join("a.md"), dir.join("A.md"))],
+                rescan: false,
+            };
+            assert!(!has_replace_save_candidates(&case_batch));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

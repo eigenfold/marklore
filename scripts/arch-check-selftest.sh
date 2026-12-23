@@ -8,11 +8,34 @@
 #   bash scripts/arch-check-selftest.sh path/to/arch-check.sh  test another version
 set -uo pipefail
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="$(CDPATH= cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 1
 SCRIPT="${1:-$HERE/arch-check.sh}"
-# As a POSIX path: a TMPDIR like C:/x would put a colon into PATH below.
-work="$(cd "$(mktemp -d)" && pwd)"
-trap 'rm -rf "$work"' EXIT
+make_work_dir() {
+  local raw resolved
+  raw="$(mktemp -d)" || { echo "arch-check-selftest: failed to create temp directory" >&2; return 1; }
+  if [[ -z "$raw" || ! -d "$raw" ]]; then
+    echo "arch-check-selftest: temp directory does not exist: $raw" >&2
+    return 1
+  fi
+  # As a POSIX path: a TMPDIR like C:/x would put a colon into PATH below.
+  resolved="$(CDPATH= cd -- "$raw" && pwd)" || {
+    rm -rf -- "$raw"
+    echo "arch-check-selftest: failed to resolve temp directory: $raw" >&2
+    return 1
+  }
+  if [[ -z "$resolved" || ! -d "$resolved" || "$resolved" == *$'\n'* ]]; then
+    rm -rf -- "$raw"
+    echo "arch-check-selftest: invalid resolved temp directory: $resolved" >&2
+    return 1
+  fi
+  printf '%s\n' "$resolved"
+}
+work="$(make_work_dir)" || exit 1
+if [[ -z "$work" || ! -d "$work" ]]; then
+  echo "arch-check-selftest: invalid work directory: $work" >&2
+  exit 1
+fi
+trap 'rm -rf -- "$work"' EXIT
 
 bad=0
 for dir in "$HERE"/arch-fixtures/*/; do
@@ -325,6 +348,35 @@ EOF
   else
     echo "FAIL merge-fixup-tmpdir-backslash"
     sed 's/^/  /' "$work/mf.out"
+    bad=1
+  fi
+
+  # Missing/unwritable TMPDIR must fail before running tests.
+  bad_tmp_out="$(TMPDIR="$work/no-such-tmpdir" bash "$HERE/arch-check-selftest.sh" 2>&1)"
+  bad_tmp_rc=$?
+  if (( bad_tmp_rc != 0 )) && [[ "$bad_tmp_out" != *"ok   "* ]]; then
+    echo "ok   selftest-bad-tmpdir"
+  else
+    echo "FAIL selftest-bad-tmpdir"
+    echo "  rc=$bad_tmp_rc out=$bad_tmp_out"
+    bad=1
+  fi
+
+  # Relative TMPDIR with non-empty CDPATH must return a single valid directory path.
+  mkdir -p "$work/reltmp"
+  rel_cd_out="$(cd "$work" && CDPATH=. TMPDIR=reltmp bash -c '
+    set -uo pipefail
+    eval "$(sed -n "/^make_work_dir()/,/^}/p" "'"$HERE"'/arch-check-selftest.sh")"
+    make_work_dir
+  ' 2>&1)"
+  rel_cd_rc=$?
+  if (( rel_cd_rc == 0 )) && [[ -n "$rel_cd_out" && "$rel_cd_out" != *$'\n'* && -d "$rel_cd_out" ]]; then
+    rm -rf -- "$rel_cd_out"
+    echo "ok   selftest-relative-tmpdir-cdpath"
+  else
+    echo "FAIL selftest-relative-tmpdir-cdpath"
+    echo "  rc=$rel_cd_rc out=$rel_cd_out"
+    [[ -n "$rel_cd_out" && "$rel_cd_out" != *$'\n'* && -d "$rel_cd_out" ]] && rm -rf -- "$rel_cd_out"
     bad=1
   fi
 fi

@@ -1093,7 +1093,9 @@ impl Proposals {
                 .spawn(async move {
                     store.list_proposals(now()).map(|records| {
                         let list = proposals::waiting(&records, now());
-                        let missing = super::missing_notes(list.iter().map(|p| &p.file));
+                        let missing = super::missing_notes(
+                            list.iter().filter(|p| p.kind == ProposalKind::Edit).map(|p| &p.file),
+                        );
                         (list, missing)
                     })
                 })
@@ -1435,7 +1437,7 @@ impl Proposals {
             let sub = tf!("{}：{}", prop.author(), prop.summary);
             let focused = ix == self.menu_index;
             let key = format!("proposal-menu-item:{pid}");
-            let (peek, peek_open) = (!self.missing.contains(&prop.file))
+            let (peek, peek_open) = (prop.kind == ProposalKind::Edit && !self.missing.contains(&prop.file))
                 .then(|| shell.marks_note_peek(&key, &prop.file, &self.menu_bounds, cx))
                 .flatten()
                 .map_or((None, false), |(row, open)| (Some(row), open));
@@ -3398,6 +3400,19 @@ mod tests {
             s.ai_marks.proposals.read(cx).menu_bounds.get().expect("the menu was painted")
         });
 
+        hover(vcx, on_new);
+        assert_eq!(state(vcx), (false, true));
+
+        // A user-created file at the new-note proposal's target path must not be previewed.
+        std::fs::write(lib.join("New.md"), "# User file\n\nExisting text.\n").unwrap();
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                s.ai_marks.proposals.update(cx, |p, cx| p.refresh(cx));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let on_new = vcx.debug_bounds(new_row).expect("the row of the new note").center();
         hover(vcx, on_new);
         assert_eq!(state(vcx), (false, true));
 
