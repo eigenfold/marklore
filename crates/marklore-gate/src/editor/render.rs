@@ -571,8 +571,8 @@ impl Render for Editor {
         }
         if self.prepare_folds(window, cx) {
             // The outline's buttons may be drawn already, and a refresh asked for
-            // while drawing is dropped: ask once this frame is done.
-            window.defer(cx, |window, _| window.refresh());
+            // while drawing is dropped: draw all again in the next one.
+            window.on_next_frame(|window, _| window.refresh());
         }
         if let Some(src) = self.modes.source.as_ref().filter(|_| self.modes.is_source())
             && let Some(list) = self.modes.source_list.as_ref()
