@@ -282,12 +282,19 @@ impl Document {
     /// for a path in one of its cells), in that block's own container,
     /// replacing nothing. Refuses missing paths and insertions that cannot
     /// round-trip or that would change a fenced code body.
-    pub fn place_block_after(&mut self, path: &TextPath, block: Block) -> Option<TextPath> {
+    pub fn place_block_after(&mut self, path: &TextPath, mut block: Block) -> Option<TextPath> {
         let path = TextPath { cell: None, ..path.clone() };
         if matches!(self.node(&path)?, Block::Raw { source, kind: RawKind::Code }
             if crate::codeblock::fence_markup(source).is_some())
         {
             return self.place_after_fence(&path, block);
+        }
+        // A table inside a container reads back with the note's line ends.
+        if !path.steps.is_empty()
+            && let Block::Raw { source, kind: RawKind::Table } = &mut block
+            && let Some(slot) = self.blocks[path.block].origin.and_then(|origin| self.slots().get(origin))
+        {
+            *source = crate::match_crlf(slot.text.as_deref().unwrap_or_default(), source);
         }
         let original = matches!(block, Block::Raw { kind: RawKind::Table, .. }).then(|| self.clone());
         let placed = self.insert_blocks_at(&path, false, vec![block]);
