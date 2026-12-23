@@ -21,6 +21,7 @@ use crate::export_multi::export_zip::{
 const NEW: &str = "new.exe";
 const NEW_MCP: &str = "new-mcp.exe";
 const PENDING: &str = "pending";
+const NEXT_PENDING: &str = "pending.next";
 
 /// Executable entry inside the portable Windows release archive.
 pub const PROGRAM_ENTRY: &str = "Marklore.exe";
@@ -458,12 +459,23 @@ fn restore(
     rename(backup, target)
 }
 
+// Publish a complete record, including the owner, before the first rename.
+// If staging a replacement fails the previous record still owns its backups.
+fn publish_pending(dir: &Path, record: &str) -> io::Result<()> {
+    let next = dir.join(NEXT_PENDING);
+    remove_plain(&next)?;
+    write_staged(&next, record.as_bytes())?;
+    let pending = dir.join(PENDING);
+    plain_file(&pending)?;
+    fs::rename(next, pending)
+}
+
 fn clear_staging(dir: &Path, app: bool, mcp: bool) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if matches!(name, NEW | NEW_MCP)
+            if matches!(name, NEW | NEW_MCP | NEXT_PENDING)
                 || (app && backup_name(name, APP_PREFIX))
                 || (mcp && backup_name(name, MCP_PREFIX))
             {
@@ -471,7 +483,80 @@ fn clear_staging(dir: &Path, app: bool, mcp: bool) {
             }
         }
     }
-    let _ = fs::remove_dir(dir);
+}
+
+// The lock lives in the shared staging directory, independent of the data
+// directory and the app name. A waiter may have opened a retiring lock file,
+// so check the name again after taking the lock.
+struct UpdateLock {
+    file: Option<fs::File>,
+    path: PathBuf,
+}
+
+impl UpdateLock {
+    fn acquire(dir: &Path) -> io::Result<Self> {
+        use crate::treeops::{file_identity_from_file, path_identity, try_lock_exclusive};
+
+        let meta = dir.symlink_metadata()?;
+        if !meta.is_dir() || is_reparse_or_symlink(&meta) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let path = dir.join("update.lock");
+        plain_file(&path)?;
+        let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+        if !try_lock_exclusive(&file)
+            || !file_identity_from_file(&file).is_some_and(|id| path_identity(&path) == Some(id))
+        {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(Self { file: Some(file), path })
+    }
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        // Unlink while still locked. No staging operations after this point.
+        let _ = fs::remove_file(&self.path);
+        drop(self.file.take());
+        let _ = fs::remove_dir(self.path.parent().unwrap());
+    }
+}
+
+fn app_name(exe: &Path) -> io::Result<&str> {
+    exe.file_name().and_then(|name| name.to_str())
+        .filter(|name| !name.contains(['\r', '\n']))
+        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
+// The staging directory fixes the parent. Compare the leaf only, never
+// construct a path from the record. Older records have no sixth line.
+fn pending_for(dir: &Path, exe: &Path) -> io::Result<Option<String>> {
+    if dir.parent() != exe.parent() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let path = dir.join(PENDING);
+    if !plain_file(&path)? {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(path)?;
+    if let Some(name) = text.lines().nth(5)
+        && name != app_name(exe)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            crate::tf!("此文件夹有未完成的更新，请先启动 {name} 或安装到其他文件夹", name => name),
+        ));
+    }
+    Ok(Some(text))
+}
+
+/// Check before downloading. Installation checks again under the lock.
+pub fn check_update_target(dir: &Path, exe: &Path) -> io::Result<()> {
+    if dir.try_exists()? {
+        let _lock = UpdateLock::acquire(dir)?;
+        let _ = pending_for(dir, exe)?;
+    }
+    Ok(())
 }
 
 /// Puts `program` (and optional `mcp` companion executable for release
@@ -496,35 +581,57 @@ fn install_with(
     version: &str,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    let name = app_name(exe)?;
     let mcp_exe = exe.with_file_name(MCP_EXE_NAME);
+    fs::create_dir_all(dir)?;
+    let _lock = UpdateLock::acquire(dir)?;
     let mcp_existed = plain_file(&mcp_exe)?;
     if !plain_file(exe)? {
         return Err(io::ErrorKind::NotFound.into());
     }
-    fs::create_dir_all(dir)?;
-    if is_reparse_or_symlink(&dir.symlink_metadata()?) || plain_file(&dir.join(PENDING))? {
-        // A failed repair must keep its record for the next start.
-        return Err(io::ErrorKind::AlreadyExists.into());
-    }
+    // Old installers leave an uninstaller that removes only the main app.
+    // Only full setup may introduce a companion in an installed copy.
+    let mcp = if !mcp_existed && plain_file(&exe.with_file_name(crate::data_dir::UNINSTALLER))? {
+        None
+    } else {
+        mcp
+    };
+    let previous = pending_for(dir, exe)?;
     let new = dir.join(NEW);
     let mcp_new = dir.join(NEW_MCP);
+    if let Some(record) = &previous {
+        // Only a replacement pair can supersede a blocked companion rollback.
+        // Leave unnamed records to the legacy startup repair.
+        if record.lines().nth(5).is_none()
+            || (mcp.is_none() && record.lines().nth(2).is_some_and(|sum| !sum.is_empty()))
+        {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        remove_plain(&new)?;
+        remove_plain(&mcp_new)?;
+    }
     let old = previous_path(dir, APP_PREFIX)?;
     let mcp_old = if mcp.is_some() && mcp_existed {
         Some(previous_path(dir, MCP_PREFIX)?)
     } else {
         None
     };
-    // Keep the first three lines readable by older versions. The last two
-    // identify this swap even if an earlier program is still running in dir.
+    // Keep the original fields in order for older versions.
     let mcp_backup = match &mcp_old {
         Some(path) => path.file_name().unwrap().to_string_lossy(),
         None if mcp.is_some() => "added".into(),
         None => "unchanged".into(),
     };
+    let app_sum = sha256_hex(program);
+    let mcp_sum = mcp.map(sha256_hex).unwrap_or_default();
+    // A retry may replace the original companion, never a different install.
+    let old_mcp_sum = if mcp_old.is_some() {
+        sha256_hex(&fs::read(&mcp_exe)?)
+    } else {
+        String::new()
+    };
     let pending = format!(
-        "{version}\n{}\n{}\n{}\n{mcp_backup}\n",
-        sha256_hex(program),
-        mcp.map(sha256_hex).unwrap_or_default(),
+        "{version}\n{app_sum}\n{mcp_sum}\n{}\n{mcp_backup}\n{name}\n{old_mcp_sum}\n",
         old.file_name().unwrap().to_string_lossy(),
     );
     write_staged(&new, program)?;
@@ -536,7 +643,7 @@ fn install_with(
         if let Some(bytes) = mcp {
             write_staged(&mcp_new, bytes)?;
         }
-        write_staged(&dir.join(PENDING), pending.as_bytes())?;
+        publish_pending(dir, &pending)?;
         recorded = true;
         // Recheck after the potentially long writes, before moving either file.
         if plain_file(&mcp_exe)? != mcp_existed || plain_file(&old)? {
@@ -562,6 +669,17 @@ fn install_with(
     })();
     let Err(error) = result else { return Ok(()) };
 
+    // Two releases can have the same app bytes. Keep a verified companion
+    // in place, or leave its staged file for startup if it was busy.
+    if recorded && mcp.is_some() && matches_sum(exe, &app_sum)? {
+        if matches_sum(&mcp_exe, &mcp_sum)? {
+            return Ok(());
+        }
+        if matches_sum(&mcp_new, &mcp_sum)? {
+            return Err(error);
+        }
+    }
+
     // Put the app back first. Attempt both repairs even if the first fails.
     let mut notes = Vec::new();
     if app_moved && let Err(back) = restore(&old, exe, &rename) {
@@ -579,7 +697,11 @@ fn install_with(
         return Err(io::Error::new(error.kind(), format!("{error}; {}", notes.join("; "))));
     }
     if recorded {
-        let _ = remove_plain(&dir.join(PENDING));
+        if let Some(record) = previous {
+            publish_pending(dir, &record)?;
+        } else {
+            remove_plain(&dir.join(PENDING))?;
+        }
     }
     clear_staging(dir, false, false);
     Err(error)
@@ -622,18 +744,14 @@ fn settle_with(
     exe: &Path,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> Option<Settled> {
-    let meta = dir.symlink_metadata().ok()?;
-    if !meta.is_dir() || is_reparse_or_symlink(&meta) {
-        return None;
-    }
+    let _lock = UpdateLock::acquire(dir).ok()?;
     let mcp = exe.with_file_name(MCP_EXE_NAME);
     let pending = dir.join(PENDING);
-    if !plain_file(&pending).ok()? {
+    let Some(text) = pending_for(dir, exe).ok()? else {
         let both = plain_file(exe).ok()? && plain_file(&mcp).ok()?;
         clear_staging(dir, both, both);
         return None;
-    }
-    let text = fs::read_to_string(&pending).ok()?;
+    };
     let mut lines = text.lines();
     let (Some(version), Some(sum)) = (lines.next(), lines.next()) else {
         // Cut off while the record was written, so before the first rename.
@@ -645,6 +763,8 @@ fn settle_with(
     let mcp_sum = lines.next().filter(|line| !line.is_empty());
     let app_backup = lines.next();
     let mcp_backup = lines.next();
+    let named = lines.next().is_some();
+    let old_mcp_sum = lines.next().filter(|sum| !sum.is_empty());
     if !plain_file(exe).ok()? {
         let old = backup_for(dir, app_backup, APP_PREFIX).ok()??;
         restore(&old, exe, &rename).ok()?;
@@ -653,7 +773,15 @@ fn settle_with(
     let mut mcp_ok = true;
     if let Some(expected) = mcp_sum {
         let present = plain_file(&mcp).ok()?;
-        if mcp_backup == Some("added") {
+        let staged = dir.join(NEW_MCP);
+        if named && app_ok && matches_sum(&staged, expected).ok()? {
+            // Only finish over the old companion, never a later replacement.
+            if !present || (old_mcp_sum != Some(expected)
+                && matches_sum(&mcp, old_mcp_sum.unwrap_or_default()).ok()?)
+            {
+                restore(&staged, &mcp, &rename).ok()?;
+            }
+        } else if mcp_backup == Some("added") {
             // Never remove an unrelated replacement at the same path.
             if !app_ok && matches_sum(&mcp, expected).ok()? {
                 remove_plain(&mcp).ok()?;
@@ -788,6 +916,22 @@ mod tests {
         assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.6".into(), updated: false }));
         assert_eq!(fs::read(f.mcp()).unwrap(), b"stale mcp");
         assert!(!f.dir().exists());
+    }
+
+    #[test]
+    fn only_full_setup_can_add_the_companion_beside_an_uninstaller() {
+        let f = Fixture::new();
+        fs::write(f.0.join(crate::data_dir::UNINSTALLER), b"uninstaller").unwrap();
+        for version in ["1.2.3", "1.2.4"] {
+            install(&f.dir(), &f.exe(), version.as_bytes(), Some(b"new mcp"), version).unwrap();
+            assert!(settle(&f.dir(), &f.exe()).unwrap().updated);
+            assert_eq!(fs::read(f.exe()).unwrap(), version.as_bytes());
+            assert!(!f.mcp().exists());
+        }
+        fs::write(f.mcp(), b"installed mcp").unwrap();
+        install(&f.dir(), &f.exe(), b"next", Some(b"next mcp"), "1.2.5").unwrap();
+        assert!(settle(&f.dir(), &f.exe()).unwrap().updated);
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"next mcp");
     }
 
     #[test]
@@ -960,6 +1104,114 @@ mod tests {
                 assert!(!f.dir().exists());
             }
         }
+    }
+
+    #[test]
+    fn unnamed_five_line_record_still_selects_its_own_backup() {
+        let f = Fixture::new();
+        fs::create_dir(f.dir()).unwrap();
+        fs::write(f.mcp(), b"new mcp").unwrap();
+        fs::write(f.dir().join("previous-mcp-1.exe"), b"earlier").unwrap();
+        fs::write(f.dir().join("previous-mcp-2.exe"), b"old mcp").unwrap();
+        fs::write(f.dir().join(PENDING), format!(
+            "1.2.3\n{}\n{}\nprevious-2.exe\nprevious-mcp-2.exe\n",
+            sha256_hex(b"new program"), sha256_hex(b"new mcp")
+        )).unwrap();
+        assert!(!settle(&f.dir(), &f.exe()).unwrap().updated);
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"old mcp");
+        assert!(!f.dir().exists());
+    }
+
+    #[test]
+    fn a_matching_app_finishes_the_verified_companion_on_retry() {
+        let f = Fixture::new();
+        fs::write(f.mcp(), b"old mcp").unwrap();
+        stop_after(&f, 1);
+        fs::rename(f.dir().join(NEW), f.exe()).unwrap();
+        assert_eq!(settle_with(&f.dir(), &f.exe(), |_, _| Err(io::Error::other("busy"))), None);
+        assert!(f.dir().join(PENDING).exists());
+        assert!(settle(&f.dir(), &f.exe()).unwrap().updated);
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"new mcp");
+        assert!(!f.dir().exists());
+    }
+
+    #[test]
+    fn a_busy_original_companion_is_retried_only_while_it_is_still_ours() {
+        for replaced in [false, true] {
+            let f = Fixture::new();
+            fs::write(f.mcp(), b"old mcp").unwrap();
+            let busy = |_: &Path, _: &Path| Err(io::Error::other("busy"));
+            assert!(install_with(&f.dir(), &f.exe(), b"old program", Some(b"new mcp"), "1.2.3", busy).is_err());
+            assert_eq!(settle_with(&f.dir(), &f.exe(), busy), None);
+            assert!(f.dir().join(PENDING).exists());
+            if replaced {
+                fs::write(f.mcp(), b"other install").unwrap();
+            }
+            assert_eq!(settle(&f.dir(), &f.exe()).unwrap().updated, !replaced);
+            let expected: &[u8] = if replaced { b"other install" } else { b"new mcp" };
+            assert_eq!(fs::read(f.mcp()).unwrap(), expected);
+            assert!(!f.dir().exists());
+        }
+    }
+
+    #[test]
+    fn another_pair_can_replace_a_blocked_rollback() {
+        let f = Fixture::new();
+        fs::write(f.mcp(), b"old mcp").unwrap();
+        stop_after(&f, 2);
+        let busy = |_: &Path, _: &Path| Err(io::Error::other("busy"));
+        assert_eq!(settle_with(&f.dir(), &f.exe(), busy), None);
+        let record = fs::read(f.dir().join(PENDING)).unwrap();
+        assert!(install_with(&f.dir(), &f.exe(), b"next", Some(b"next mcp"), "1.2.4", busy).is_err());
+        assert_eq!(fs::read(f.dir().join(PENDING)).unwrap(), record);
+        install(&f.dir(), &f.exe(), b"next", Some(b"next mcp"), "1.2.4").unwrap();
+        assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.4".into(), updated: true }));
+        assert_eq!(fs::read(f.exe()).unwrap(), b"next");
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"next mcp");
+        assert!(!f.dir().exists());
+    }
+
+    #[test]
+    fn only_the_named_app_can_settle_or_replace_its_update() {
+        for existed in [false, true] {
+            let f = Fixture::new();
+            let other = f.0.join("other.exe");
+            fs::write(&other, b"other").unwrap();
+            if existed {
+                fs::write(f.mcp(), b"old mcp").unwrap();
+            }
+            install(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3").unwrap();
+            let snapshot = || {
+                fs::read_dir(f.dir()).unwrap().map(|entry| {
+                    let entry = entry.unwrap();
+                    (entry.file_name(), fs::read(entry.path()).unwrap())
+                }).collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let before = snapshot();
+            let elsewhere = Fixture::new();
+            assert_eq!(settle(&f.dir(), &elsewhere.exe()), None);
+            assert!(check_update_target(&f.dir(), &other).is_err());
+            assert_eq!(settle(&f.dir(), &other), None);
+            assert!(install(&f.dir(), &other, b"next", Some(b"next mcp"), "1.2.4").is_err());
+            assert_eq!(snapshot(), before);
+            assert_eq!(fs::read(f.mcp()).unwrap(), b"new mcp");
+            assert_eq!(fs::read(&other).unwrap(), b"other");
+            assert!(settle(&f.dir(), &f.exe()).unwrap().updated);
+        }
+    }
+
+    #[test]
+    fn install_and_recovery_take_the_same_lock() {
+        let f = Fixture::new();
+        fs::create_dir(f.dir()).unwrap();
+        let lock = UpdateLock::acquire(&f.dir()).unwrap();
+        assert!(install(&f.dir(), &f.exe(), b"new", None, "1.2.3").is_err());
+        fs::write(f.dir().join(NEW), b"writing").unwrap();
+        assert_eq!(settle(&f.dir(), &f.exe()), None);
+        assert_eq!(fs::read(f.dir().join(NEW)).unwrap(), b"writing");
+        drop(lock);
+        assert_eq!(settle(&f.dir(), &f.exe()), None);
+        assert!(!f.dir().exists());
     }
 
     #[test]

@@ -574,6 +574,8 @@ fn prepare_with_limits(
     if !can_replace_in_place(exe) {
         return Err(PrepareError::ReadOnlyDir(t(READ_ONLY_DIR_ERROR).into()));
     }
+    marklore_core::selfupdate::check_update_target(&staging(exe), exe)
+        .map_err(|e| PrepareError::Other(e.to_string()))?;
     let mut sums_resp = http::get(&sums.url).map_err(PrepareError::Other)?;
     let mut sums_bytes = Vec::new();
     sums_resp

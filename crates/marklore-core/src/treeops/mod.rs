@@ -55,6 +55,7 @@ pub use naming::{
     set_note_name, validate_single_child_name,
 };
 pub(crate) use naming::unescape_md_punct;
+pub(crate) use rename::try_lock_exclusive;
 pub use rename::{
     CaseRecoveryReport, CommitRenameOutcome, PlannedLinkCheck, PreparedDiskWrite, RenamePlan,
     execute_library_rename, execute_saved_heading_rename, folder_has_case_rename_temps,

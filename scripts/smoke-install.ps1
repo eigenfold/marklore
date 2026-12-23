@@ -131,6 +131,7 @@ function Start-McpProcess([string]$exe, [string]$dataDir) {
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
     $psi.RedirectStandardError = $true
     $psi.EnvironmentVariables['MARKLORE_DATA_DIR'] = $dataDir
     $psi.EnvironmentVariables.Remove('FOLIO_DATA_DIR')
@@ -142,23 +143,42 @@ function Start-McpProcess([string]$exe, [string]$dataDir) {
 }
 
 function Send-McpInitialize([Diagnostics.Process]$proc, [string]$label) {
-    $req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"codex","version":"1.0"}}}'
+    $req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"smoke-test","version":"1.0"}}}'
     $proc.StandardInput.WriteLine($req)
     $proc.StandardInput.Flush()
     $readTask = $proc.StandardOutput.ReadLineAsync()
     $got = $readTask.Wait(15000)
     Check "$label marklore-mcp answers initialize" ($got -and -not [string]::IsNullOrEmpty($readTask.Result))
-    if ($got -and $readTask.Result) {
-        $resp = $readTask.Result | ConvertFrom-Json
-        Check "$label marklore-mcp serverInfo matches app" ($resp.result.serverInfo.name -eq 'marklore' -and $resp.result.serverInfo.version -eq $version) ($readTask.Result)
-    }
+    if (-not $got -or -not $readTask.Result) { throw "$label initialize failed" }
+    $resp = $readTask.Result | ConvertFrom-Json
+    Check "$label marklore-mcp serverInfo matches app" ($resp.result.serverInfo.name -eq 'marklore' -and $resp.result.serverInfo.version -eq $version) ($readTask.Result)
 }
 
 function Test-McpInitialize([string]$label, [string]$exe) {
     $data = Join-Path $WorkDir "mcp-$label"
+    $libraryName = "Notes-$label"
+    $library = Join-Path $WorkDir $libraryName
+    $store = Join-Path $data 'marklore-gate.ai'
+    New-Item -ItemType Directory -Force -Path $store, $library | Out-Null
+    [IO.File]::WriteAllText((Join-Path $library 'Test.md'), '# Test')
+    $access = @{ libraries = @(@{ path = $library }); excluded = @() } | ConvertTo-Json -Depth 4
+    [IO.File]::WriteAllText((Join-Path $store 'access.json'), $access)
     $proc = Start-McpProcess $exe $data
     try {
         Send-McpInitialize $proc $label
+        $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+        $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_libraries","arguments":{}}}')
+        $proc.StandardInput.Flush()
+        $reply = $proc.StandardOutput.ReadLineAsync()
+        if (-not $reply.Wait(15000) -or -not $reply.Result) { throw "$label list_libraries failed" }
+        $response = $reply.Result | ConvertFrom-Json
+        if ($response.id -ne 2 -or $response.error -or $response.result.isError -or
+            $response.result.content[0].type -ne 'text') {
+            throw "$label list_libraries returned an error"
+        }
+        $libraries = $response.result.content[0].text | ConvertFrom-Json
+        Check "$label list_libraries returns only the authorized folder" (@($libraries).Count -eq 1 -and
+            $libraries[0].library -ceq $libraryName -and $libraries[0].folder -ieq $library)
         $proc.StandardInput.Close()
         $exited = $proc.WaitForExit(10000)
         Check "$label marklore-mcp exits after stdin closes" $exited
@@ -181,7 +201,29 @@ function Test-McpInitialize([string]$label, [string]$exe) {
     }
 }
 
+function Test-InstalledHashes([string]$label) {
+    Check "$label Marklore.exe matches the package" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $appHash)
+    Check "$label marklore-mcp.exe matches the package" ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $mcpHash)
+}
+
+function Set-PreviousPrograms {
+    # A byte after the PE image changes its hash while keeping the MCP runnable.
+    foreach ($path in @($installedExe, $installedMcp)) {
+        $stream = [IO.File]::Open($path, 'Append', 'Write', 'None')
+        try { $stream.WriteByte(1) } finally { $stream.Dispose() }
+    }
+    Check "previous app differs from the package" ((Get-FileHash -LiteralPath $installedExe).Hash -ne $appHash)
+    Check "previous MCP differs from the package" ((Get-FileHash -LiteralPath $installedMcp).Hash -ne $mcpHash)
+}
+
 try {
+    $portDir = Join-Path $WorkDir "portable"
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $portDir
+    $portExe = Join-Path $portDir 'Marklore.exe'
+    $portMcp = Join-Path $portDir 'marklore-mcp.exe'
+    $appHash = (Get-FileHash -LiteralPath $portExe).Hash
+    $mcpHash = (Get-FileHash -LiteralPath $portMcp).Hash
+
     # 1. Silent install into the per-run folder (/D= must come last and is not quoted).
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
@@ -238,8 +280,8 @@ try {
     Check "installed app wrote nothing into the install folder" (($afterRun -join '|') -eq ($expectedFiles -join '|')) ($afterRun -join ', ')
 
     # 2b. Both targets must be replaceable before setup changes either one.
-    $appHash = (Get-FileHash -LiteralPath $installedExe).Hash
-    $mcpHash = (Get-FileHash -LiteralPath $installedMcp).Hash
+    Test-InstalledHashes "first install"
+    (Get-Item -LiteralPath $installedExe).IsReadOnly = $true
     # Run a copy with _?= so the exit code belongs to the actual uninstaller.
     $uninstallCopy = Join-Path $WorkDir $uninstName
     Copy-Item -LiteralPath $uninstExe -Destination $uninstallCopy
@@ -248,21 +290,26 @@ try {
         $blocked = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
         Check "setup stops when marklore-mcp.exe stays locked" ($blocked.ExitCode -ne 0)
         Check "blocked setup leaves the app intact" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $appHash)
+        Check "blocked setup restores the read-only app" (Get-Item -LiteralPath $installedExe).IsReadOnly
         $blocked = Start-Process -FilePath $uninstallCopy -ArgumentList "/S", "_?=$instDir" -PassThru -Wait
         Check "uninstall stops when marklore-mcp.exe stays locked" ($blocked.ExitCode -ne 0)
+        Check "blocked uninstall restores the read-only app" (Get-Item -LiteralPath $installedExe).IsReadOnly
     }
     finally { $locked.Dispose() }
     Check "blocked setup and uninstall preserve both programs" (((Get-FileHash -LiteralPath $installedExe).Hash -eq $appHash) -and ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $mcpHash))
     Check "blocked setup and uninstall keep the uninstall entry" ((Test-Path -LiteralPath $uninstExe) -and ((Get-ItemProperty -LiteralPath $uninstKey).QuietUninstallString -eq $reg.QuietUninstallString))
 
+    (Get-Item -LiteralPath $installedExe).IsReadOnly = $false
+    Set-PreviousPrograms
     (Get-Item -LiteralPath $installedExe).IsReadOnly = $true
     (Get-Item -LiteralPath $installedMcp).IsReadOnly = $true
     $reinstall = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
     Check "reinstall replaces read-only programs" ($reinstall.ExitCode -eq 0 -and -not (Get-Item -LiteralPath $installedExe).IsReadOnly -and -not (Get-Item -LiteralPath $installedMcp).IsReadOnly)
-    Check "both programs match the release after read-only reinstall" (((Get-FileHash -LiteralPath $installedExe).Hash -eq $appHash) -and ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $mcpHash))
+    Test-InstalledHashes "read-only reinstall"
 
     # 2c. Reinstall silently while marklore-mcp.exe is running with open stdin.
     if (Test-Path -LiteralPath $installedMcp) {
+        Set-PreviousPrograms
         $busyProc = Start-McpProcess $installedMcp (Join-Path $WorkDir "mcp-reinstall")
         try {
             Send-McpInitialize $busyProc "reinstall"
@@ -271,6 +318,7 @@ try {
             $closed = $busyProc.WaitForExit(15000)
             Check "reinstall stopped running marklore-mcp.exe" $closed
             Check "marklore-mcp.exe intact after reinstall" ((Test-Path -LiteralPath $installedMcp) -and (Get-Item -LiteralPath $installedMcp).Length -gt 0)
+            Test-InstalledHashes "running MCP reinstall"
         }
         finally {
             if (-not $busyProc.HasExited) {
@@ -281,11 +329,7 @@ try {
         }
     }
 
-    # 3. Unzip the portable zip and launch both executables the same way.
-    $portDir = Join-Path $WorkDir "portable"
-    Expand-Archive -LiteralPath $zipPath -DestinationPath $portDir
-    $portExe = Join-Path $portDir 'Marklore.exe'
-    $portMcp = Join-Path $portDir 'marklore-mcp.exe'
+    # 3. Launch both unpacked portable executables the same way.
     $portFiles = @(Get-ChildItem -LiteralPath $portDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
     Check "portable zip unpacks Marklore.exe and marklore-mcp.exe" ((Test-Path -LiteralPath $portExe) -and (Test-Path -LiteralPath $portMcp)) ($portFiles -join ', ')
     if (Test-Path -LiteralPath $portExe) { Test-Launch "portable" $portExe }
@@ -302,17 +346,48 @@ try {
         $backup = Join-Path $updateDir 'previous-mcp-123-1.exe'
         Copy-Item -LiteralPath $installedMcp -Destination $backup
         [IO.File]::WriteAllText((Join-Path $updateDir 'previous-123.exe'), "old program")
-        (Get-Item -LiteralPath $installedExe).IsReadOnly = $true
-        (Get-Item -LiteralPath $installedMcp).IsReadOnly = $true
+        $pending = Join-Path $updateDir 'pending'
+        [IO.File]::WriteAllText($pending, "pending update")
+        foreach ($file in @('new.exe', 'new-mcp.exe', 'pending.next', 'update.lock')) {
+            [IO.File]::WriteAllText((Join-Path $updateDir $file), "staged file")
+        }
+        (Get-Item -LiteralPath $backup).IsReadOnly = $true
+        $locked = [IO.File]::Open($pending, 'Open', 'Read', 'None')
+        try {
+            $blocked = Start-Process -FilePath $uninstallCopy -ArgumentList "/S", "_?=$instDir" -PassThru -Wait
+            Check "locked record stops uninstall" ($blocked.ExitCode -ne 0)
+            Check "blocked uninstall keeps the backup read-only" (Get-Item -LiteralPath $backup).IsReadOnly
+            Check "blocked uninstall keeps registration" ((Test-Path -LiteralPath $uninstKey) -and (Test-Path -LiteralPath $uninstExe))
+            Test-InstalledHashes "blocked uninstall"
+        }
+        finally { $locked.Dispose() }
+        (Get-Item -LiteralPath $backup).IsReadOnly = $false
+        $renamedProc = $null
         $oldProc = Start-McpProcess $backup (Join-Path $WorkDir "mcp-backup")
         try {
             Send-McpInitialize $oldProc "update backup"
+            $renamedProc = Start-McpProcess $installedMcp (Join-Path $WorkDir "mcp-renamed")
+            Send-McpInitialize $renamedProc "before rename"
+            $renamedBackup = Join-Path $updateDir "previous-mcp-$($renamedProc.Id).exe"
+            [IO.File]::Move($installedMcp, $renamedBackup)
+            Copy-Item -LiteralPath $portMcp -Destination $installedMcp
+            (Get-Item -LiteralPath $installedExe).IsReadOnly = $true
+            (Get-Item -LiteralPath $installedMcp).IsReadOnly = $true
+            Check "renamed MCP still running before uninstall" (-not $renamedProc.HasExited -and (Test-Path -LiteralPath $renamedBackup))
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $un = Start-Process -FilePath $quiet.Groups[1].Value -ArgumentList "/S" -PassThru -Wait
             Check "uninstaller /S exit code 0" ($un.ExitCode -eq 0) "code $($un.ExitCode)"
             Check "uninstall stops the running update backup" ($oldProc.WaitForExit(15000))
+            Check "uninstall stops MCP renamed after launch" ($renamedProc.WaitForExit(15000))
         }
         finally {
+            if ($renamedProc) {
+                if (-not $renamedProc.HasExited) {
+                    try { $renamedProc.Kill() } catch {}
+                    [void]$renamedProc.WaitForExit(5000)
+                }
+                $renamedProc.Dispose()
+            }
             if (-not $oldProc.HasExited) {
                 try { $oldProc.Kill() } catch {}
                 [void]$oldProc.WaitForExit(5000)

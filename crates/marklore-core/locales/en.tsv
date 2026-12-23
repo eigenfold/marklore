@@ -1003,6 +1003,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 正文浓度	Text weight
 正文编辑	Prose editing
 此文件夹为空	This folder is empty
+此文件夹有未完成的更新，请先启动 {name} 或安装到其他文件夹	An update is pending in this folder. Start {name} first or install in a different folder.
 此文件类型暂不直接启动，请在文件夹中打开。	This file type can't be opened directly yet. Open it from its folder.
 段落	Paragraph
 段落样式	Paragraph style

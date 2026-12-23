@@ -178,6 +178,16 @@ if (Test-Path -LiteralPath $zipPath) {
             if (Test-Path -LiteralPath $rawPath) {
                 Check "Portable Marklore.exe matches raw release exe" ((Get-FileHash -LiteralPath $zipAppPath).Hash -eq (Get-FileHash -LiteralPath $rawPath).Hash)
             }
+            # Read the compiled NSIS payload without launching setup.
+            $setupDir = Join-Path $tempDir 'setup'
+            $sevenZip = (Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue).Source
+            if (-not $sevenZip) { $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe' }
+            if (-not (Test-Path -LiteralPath $sevenZip)) { throw "7-Zip is required to inspect the NSIS installer" }
+            & $sevenZip x -tNsis -y -bd "-o$setupDir" $setupPath | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Cannot extract NSIS setup (7-Zip exit code $LASTEXITCODE)" }
+            $packedMcp = @(Get-ChildItem -LiteralPath $setupDir -File -Recurse -Force -Filter 'marklore-mcp.exe')
+            Check "Setup contains exactly one marklore-mcp.exe matching the portable zip" ($packedMcp.Count -eq 1 -and
+                (Get-FileHash -LiteralPath $packedMcp[0].FullName).Hash -eq (Get-FileHash -LiteralPath $zipMcpPath).Hash)
             $appVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($zipAppPath)
             $mcpVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($zipMcpPath)
             Check "marklore-mcp.exe ProductVersion matches workspace version" ($mcpVer.ProductVersion -eq $version) "got '$($mcpVer.ProductVersion)', want '$version'"

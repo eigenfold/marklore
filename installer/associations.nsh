@@ -45,7 +45,30 @@
 ; PATH_NOT_FOUND mean there is nothing to replace.
 !define UPDATE_DIR "$INSTDIR\marklore-gate-update"
 
-!macro markloreProbeLocked FILE
+Var AppAttrs
+Var McpAttrs
+Var UpdateAttrs
+Var UpdatePath
+
+!macro markloreRestoreAttrs FILE ATTR
+  ${If} ${ATTR} != ""
+    StrCpy $0 ${ATTR}
+    System::Call 'kernel32::SetFileAttributesW(w "${FILE}", i r0) i .r1'
+    ${If} $1 == 0
+      StrCpy $R0 "denied"
+    ${Else}
+      StrCpy ${ATTR} ""
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro markloreRestorePrograms
+  !insertmacro markloreRestoreAttrs "$INSTDIR\Marklore.exe" $AppAttrs
+  !insertmacro markloreRestoreAttrs "$INSTDIR\marklore-mcp.exe" $McpAttrs
+!macroend
+
+!macro markloreProbeLocked FILE ATTR
+  StrCpy ${ATTR} ""
   System::Call 'kernel32::GetFileAttributesW(w "${FILE}") i .r0 ?e'
   Pop $1
   ${If} $0 == -1
@@ -60,9 +83,11 @@
     ${Else}
       IntOp $1 $0 & 1
       ${If} $1 != 0
+        StrCpy ${ATTR} $0
         IntOp $0 $0 & 0xFFFFFFFE
         System::Call 'kernel32::SetFileAttributesW(w "${FILE}", i r0) i .r1'
         ${If} $1 == 0
+          StrCpy ${ATTR} ""
           StrCpy $R0 "denied"
         ${EndIf}
       ${EndIf}
@@ -82,6 +107,36 @@
         StrCpy $R0 "denied"
       ${EndIf}
     ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro markloreRequireGone FILE FAIL
+  System::Call 'kernel32::GetFileAttributesW(w "${FILE}") i .r0 ?e'
+  Pop $1
+  ${If} $0 != -1
+    Goto ${FAIL}
+  ${ElseIf} $1 != 2
+  ${AndIf} $1 != 3
+    Goto ${FAIL}
+  ${EndIf}
+!macroend
+
+!macro markloreDeleteChecked FILE FAIL
+  ClearErrors
+  Delete "${FILE}"
+  IfErrors ${FAIL}
+  !insertmacro markloreRequireGone "${FILE}" ${FAIL}
+!macroend
+
+!macro markloreUpdateFile FILE
+  StrCpy $UpdatePath "${FILE}"
+  !insertmacro markloreProbeLocked "$UpdatePath" $UpdateAttrs
+  ${If} $R1 == "delete"
+  ${AndIf} $R0 == "ready"
+    !insertmacro markloreDeleteChecked "${FILE}" delete_failed
+    StrCpy $UpdateAttrs ""
+  ${Else}
+    !insertmacro markloreRestoreAttrs "$UpdatePath" $UpdateAttrs
   ${EndIf}
 !macroend
 
@@ -137,31 +192,39 @@ Function un.UpdateFiles
       StrCpy $5 $5 "" 1
     ${EndWhile}
     ${If} $7 != 0
-      !insertmacro markloreProbeLocked "${UPDATE_DIR}\$4"
-      ${If} $R1 == "delete"
-      ${AndIf} $R0 == "ready"
-        ClearErrors
-        Delete "${UPDATE_DIR}\$4"
-        ${If} ${Errors}
-          StrCpy $R0 "denied"
-        ${EndIf}
-      ${EndIf}
+      !insertmacro markloreUpdateFile "${UPDATE_DIR}\$4"
     ${EndIf}
     FindNext $3 $4
   ${EndWhile}
   FindClose $3
+  StrCpy $3 ""
+  !insertmacro markloreUpdateFile "${UPDATE_DIR}\new.exe"
+  !insertmacro markloreUpdateFile "${UPDATE_DIR}\new-mcp.exe"
+  !insertmacro markloreUpdateFile "${UPDATE_DIR}\update.lock"
+  !insertmacro markloreUpdateFile "${UPDATE_DIR}\pending.next"
+  !insertmacro markloreUpdateFile "${UPDATE_DIR}\pending"
+  Return
+
+  delete_failed:
+  !insertmacro markloreRestoreAttrs "$UpdatePath" $UpdateAttrs
+  ${If} $3 != ""
+    FindClose $3
+  ${EndIf}
+  StrCpy $R0 "denied"
 FunctionEnd
 
 !macro markloreProbePrograms TAG
   StrCpy $R0 "ready"
-  !insertmacro markloreProbeLocked "$INSTDIR\Marklore.exe"
-  !insertmacro markloreProbeLocked "$INSTDIR\marklore-mcp.exe"
+  !insertmacro markloreProbeLocked "$INSTDIR\Marklore.exe" $AppAttrs
+  !insertmacro markloreProbeLocked "$INSTDIR\marklore-mcp.exe" $McpAttrs
   !if "${TAG}" == "un"
     StrCpy $R1 "probe"
     Call un.UpdateFiles
   !endif
-  StrCmp $R0 "denied" denied_${TAG}
   StrCmp $R0 "ready" done_${TAG}
+  ; A prompt, retry or cancellation must see the original attributes.
+  !insertmacro markloreRestorePrograms
+  StrCmp $R0 "denied" denied_${TAG}
 !macroend
 
 !macro markloreEnsureNotRunning TAG
@@ -177,7 +240,7 @@ FunctionEnd
   System::Call 'kernel32::SetEnvironmentVariableW(w "MARKLORE_INSTALL_EXE", w "$INSTDIR\Marklore.exe")'
   System::Call 'kernel32::SetEnvironmentVariableW(w "MARKLORE_INSTALL_MCP_EXE", w "$INSTDIR\marklore-mcp.exe")'
   System::Call 'kernel32::SetEnvironmentVariableW(w "MARKLORE_UPDATE_DIR", w "${UPDATE_DIR}")'
-  nsExec::ExecToStack "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command $\"$$t=$$env:MARKLORE_INSTALL_EXE;$$u=$$env:MARKLORE_INSTALL_MCP_EXE;$$b='^'+[regex]::Escape($$env:MARKLORE_UPDATE_DIR+'\')+'previous-(mcp-)?\d+(-\d+)?\.exe$$';$$q={Get-CimInstance Win32_Process|?{$$_.ExecutablePath -in $$t,$$u -or $$_.ExecutablePath -match $$b}};$$s={param($$p)$$p.ExecutablePath -eq $$u -or $$p.Name -like 'previous-mcp-*' -or $$p.CommandLine -match '(^|\s)\x22?--mcp\x22?(\s|$$)'};if(&$$q|?{!(&$$s $$_)}){try{Start-Process $$t '--quit' -WindowStyle Hidden -Wait}catch{};for($$i=0;$$i -lt 6 -and (&$$q|?{!(&$$s $$_)});$$i++){Start-Sleep -m 250}};foreach($$p in &$$q){$$a=@('/PID',$$p.ProcessId,'/T');if(&$$s $$p){$$a+='/F'};Start-Process taskkill.exe $$a -WindowStyle Hidden -Wait};for($$i=0;$$i -lt 10 -and (&$$q);$$i++){Start-Sleep -m 500}$\""
+  nsExec::ExecToStack "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command $\"$$t=$$env:MARKLORE_INSTALL_EXE;$$u=$$env:MARKLORE_INSTALL_MCP_EXE;$$b='^'+[regex]::Escape($$env:MARKLORE_UPDATE_DIR+'\')+'previous-(mcp-)?\d+(-\d+)?\.exe$$';$$q={Get-CimInstance Win32_Process|?{$$_.ExecutablePath -in $$t,$$u -or $$_.ExecutablePath -match $$b}};$$s={param($$p)$$p.ExecutablePath -eq $$u -or $$p.ExecutablePath -match '\\previous-mcp-[\d-]+\.exe$$' -or $$p.CommandLine -match '(^|\s)\x22?--mcp\x22?(\s|$$)'};if(&$$q|?{!(&$$s $$_)}){try{Start-Process $$t '--quit' -WindowStyle Hidden -Wait}catch{};for($$i=0;$$i -lt 6 -and (&$$q|?{!(&$$s $$_)});$$i++){Start-Sleep -m 250}};foreach($$p in &$$q){$$a=@('/PID',$$p.ProcessId,'/T');if(&$$s $$p){$$a+='/F'};Start-Process taskkill.exe $$a -WindowStyle Hidden -Wait};for($$i=0;$$i -lt 10 -and (&$$q);$$i++){Start-Sleep -m 500}$\""
   Pop $2
   Pop $3
   System::Call 'kernel32::SetEnvironmentVariableW(w "MARKLORE_INSTALL_EXE", p 0)'
@@ -193,6 +256,7 @@ FunctionEnd
   Abort
 
   denied_${TAG}:
+  !insertmacro markloreRestorePrograms
   SetErrorLevel 2
   MessageBox MB_OK|MB_ICONSTOP "$(MSG_CANNOT_CHANGE)" /SD IDOK
   Abort
