@@ -23,8 +23,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    Anchor, AnchoredPositionMode, AnyElement, App, Bounds, CursorStyle, ElementId, MouseButton, Pixels, Point, Size,
-    anchored, canvas, deferred, div, point, px,
+    Anchor, AnchoredPositionMode, AnyElement, App, Bounds, CursorStyle, ElementId, MouseButton, Pixels, Point,
+    ScrollHandle, Size, anchored, canvas, deferred, div, point, px,
 };
 
 use crate::shell_style::elevation::{self, Elevation, z};
@@ -324,6 +324,12 @@ pub(crate) fn record_bounds(cell: BoundsCell, probe: Option<&'static str>) -> im
     )
     .absolute()
     .inset_0()
+}
+
+/// [`record_bounds`] for a popup that scrolls itself with `scroll`: a plain
+/// child moves with the content, the place of the popup does not.
+pub(crate) fn record_scroll_bounds(cell: BoundsCell, scroll: ScrollHandle) -> impl IntoElement {
+    canvas(|_, _, _| (), move |_, _, _, _| cell.set(Some(scroll.bounds()))).absolute().inset_0()
 }
 
 /// The host of an anchored popup: places `body` by `spec` (`spec.size` is
