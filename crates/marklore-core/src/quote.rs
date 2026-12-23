@@ -6,7 +6,7 @@
 
 use crate::doc::{Document, Entry};
 use crate::edit::{Caret, Step, TextPath, block_at_mut, sibling_before};
-use crate::merge::splices;
+use crate::merge::splices_apart;
 use crate::model::{Block, RawKind};
 use crate::read::{parse_blocks, parse_blocks_depth, split};
 use crate::write::{write_inlines, write_paragraph_inlines, write_with};
@@ -300,7 +300,7 @@ pub fn merge_quote(origin_source: &str, origin_children: &[Block], node_children
 
     if let Some(spaced) = crate::merge::spaced_as(origin_children, node_children) {
         let (before, after) = (serialize_quote(origin_children, false), serialize_quote(&spaced, false));
-        for cand in splices(origin_source, &before, &after) {
+        for cand in splices_apart(origin_source, &before, &after) {
             let blocks = parse_blocks(&cand);
             if let [Block::Quote(children)] = blocks.as_slice()
                 && crate::write::same_blocks(target_parsed, children)
@@ -310,7 +310,7 @@ pub fn merge_quote(origin_source: &str, origin_children: &[Block], node_children
             }
         }
     }
-    for cand in splices(
+    for cand in splices_apart(
         origin_source,
         &serialize_quote(origin_children, false),
         &serialize_quote(node_children, false),
@@ -321,7 +321,7 @@ pub fn merge_quote(origin_source: &str, origin_children: &[Block], node_children
     }
     let after = write_quote(node_children);
     let before = write_quote(origin_children);
-    for cand in splices(origin_source, &before, &after) {
+    for cand in splices_apart(origin_source, &before, &after) {
         if reads_as_quote(&cand, target_parsed) {
             return cand;
         }

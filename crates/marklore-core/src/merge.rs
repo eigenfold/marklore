@@ -178,6 +178,17 @@ fn multi_splice(
 /// The source with the change from `before` to `after` carried over where
 /// they line up: the ways it can be done (none where they do not).
 pub fn splices(source: &str, before: &str, after: &str) -> Vec<String> {
+    carried_over(source, before, after, false)
+}
+
+/// [`splices`], trying first to carry separate changes over one by one, so
+/// that the source between them stays. Only for a quote: in a list or a table
+/// text of the old item or row that recurs in the new one would be kept too.
+pub(crate) fn splices_apart(source: &str, before: &str, after: &str) -> Vec<String> {
+    carried_over(source, before, after, true)
+}
+
+fn carried_over(source: &str, before: &str, after: &str, apart: bool) -> Vec<String> {
     if before == after {
         return vec![source.to_string()];
     }
@@ -214,7 +225,8 @@ pub fn splices(source: &str, before: &str, after: &str) -> Vec<String> {
     if from <= to {
         let single = at(from, to);
         let mut out = Vec::new();
-        if let Some(multi) = multi_splice(source, &runs, &src, &bef, &aft, p, s)
+        if apart
+            && let Some(multi) = multi_splice(source, &runs, &src, &bef, &aft, p, s)
             && multi != single
         {
             out.push(multi);
