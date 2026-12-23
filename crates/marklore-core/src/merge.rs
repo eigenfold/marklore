@@ -1831,7 +1831,8 @@ mod tests {
         let path = TextPath { steps: vec![Step::Quote(1)], ..TextPath::top(0) };
         let c = Caret { path, at: 0 };
         doc.toggle_structure(&c, &c, Structure::Quote).unwrap();
-        assert_saved_link(&doc, "> X\n\nMid\n\n> [r]: /two\n> X\n\n[go][r]", "/two");
+        // Both paragraphs read the same, so the definition is put back on its own.
+        assert_saved_link(&doc, "> X\n\nMid\n\n> [r]: /two\n>\n> X\n\n[go][r]", "/two");
     }
 
     #[test]
