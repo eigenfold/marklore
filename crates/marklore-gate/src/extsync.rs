@@ -771,23 +771,21 @@ impl Shell {
         })
         .detach();
     }
+    /// Leaves a test's batches as the only news from the disk.
+    #[cfg(test)]
+    pub(crate) fn stop_disk_watch(&mut self) {
+        self.disk.watcher = None;
+        self.disk._task = None;
+    }
+
     /// Starts following the library and the open notes' folders.
     pub(crate) fn start_disk_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (watcher, inbox): (Watcher, Inbox) = Watcher::new();
         self.disk.watcher = Some(watcher);
         self.follow_disk(cx);
-        let bg = cx.background_executor().clone();
         self.disk._task = Some(cx.spawn_in(window, async move |this, cx| {
-            while let Some(mut batch) = inbox.next().await {
-                if crate::watch::has_replace_save_candidates(&batch) {
-                    batch = bg
-                        .spawn(async move {
-                            crate::watch::drop_replace_save_renames(&mut batch);
-                            batch
-                        })
-                        .await;
-                }
-                if this.update_in(cx, |shell, window, cx| shell.apply_disk_batch(batch, window, cx)).is_err() {
+            while let Some(batch) = inbox.next().await {
+                if this.update_in(cx, |shell, window, cx| shell.on_disk_batch(batch, window, cx)).is_err() {
                     break;
                 }
             }
@@ -953,24 +951,7 @@ impl Shell {
     }
 
     pub(crate) fn on_disk_batch(&mut self, mut batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
-        if crate::watch::has_replace_save_candidates(&batch) {
-            let check = cx.background_executor().spawn(async move {
-                crate::watch::drop_replace_save_renames(&mut batch);
-                batch
-            });
-            cx.spawn_in(window, async move |this, cx| {
-                let batch = check.await;
-                let _ = this.update_in(cx, |shell, window, cx| {
-                    shell.apply_disk_batch(batch, window, cx);
-                });
-            })
-            .detach();
-            return;
-        }
-        self.apply_disk_batch(batch, window, cx);
-    }
-
-    fn apply_disk_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+        crate::watch::drop_replace_save_renames(&mut batch);
         let roots = self.roots();
         let paths: Vec<PathBuf> = self
             .tabs
@@ -3066,6 +3047,7 @@ mod tests {
                 s.tabs.push(lazy);
                 s.open_paths(vec![b.clone()], w, cx);
                 let b_id = s.tabs.last().unwrap().id;
+                s.stop_disk_watch();
                 (a_id, b_id)
             })
             .unwrap();

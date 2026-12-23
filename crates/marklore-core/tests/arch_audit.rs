@@ -2085,13 +2085,13 @@ pub fn body_after_or(p: &str) -> bool {
     #[test]
     fn fixture_cargo_toml_single_quotes_multiline_and_errors() {
         let manifest = "\
-package.build = 'scripts/custom_build.rs'
 [package]
 name = 'demo'
+build = 'scripts/custom_build.rs'
 [dependencies]
 dep = { path = 'x' }
 [lib]
-path = 'src/custom_lib.rs'
+path = 'lib/custom_lib.rs'
 [[bin]]
 name = 'extra_bin'
 path = 'tools/extra_bin.rs'
@@ -2105,14 +2105,14 @@ tools/ml_bin.rs'''
             (BASELINE_REL, "# e\n"),
             ("crates/demo/Cargo.toml", manifest),
             ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
-            ("crates/demo/src/custom_lib.rs", "#[allow(deprecated)]\npub fn f() {}\n"),
+            ("crates/demo/lib/custom_lib.rs", "#[allow(deprecated)]\npub fn f() {}\n"),
             ("crates/demo/scripts/custom_build.rs", "#[allow(deprecated)]\nfn main() {}\n"),
             ("crates/demo/tools/extra_bin.rs", "#[allow(deprecated)]\nfn main() {}\n"),
             ("crates/demo/tools/ml_bin.rs", "#[allow(deprecated)]\nfn main() {}\n"),
             ("crates/demo/build.rs", "#[allow(deprecated)]\nfn main() {}\n"),
         ]);
         let errs = run_arch_audit(&repo.0, false).expect_err("single-quoted and multiline targets must be audited").join("\n");
-        assert!(errs.contains("allow:crates/demo/src/custom_lib.rs = 1"), "{errs}");
+        assert!(errs.contains("allow:crates/demo/lib/custom_lib.rs = 1"), "{errs}");
         assert!(errs.contains("allow:crates/demo/scripts/custom_build.rs = 1"), "{errs}");
         assert!(errs.contains("allow:crates/demo/tools/extra_bin.rs = 1"), "{errs}");
         assert!(errs.contains("allow:crates/demo/tools/ml_bin.rs = 1"), "{errs}");

@@ -343,6 +343,8 @@ pub(super) struct Tree {
     folded_pages: HashSet<PathBuf>,
     unlisted_open: HashSet<PathBuf>,
     loading: HashSet<PathBuf>,
+    /// Listed folders the last read of which failed, and the retries made.
+    unread: HashMap<PathBuf, usize>,
     rows: Vec<Row>,
     hierarchy: HierarchyList,
     scroll: UniformListScrollHandle,
@@ -521,6 +523,7 @@ impl Tree {
             folded: FoldedProbes::default(),
             badges: BadgeDeps::default(),
             loading: HashSet::new(),
+            unread: HashMap::new(),
             rows: Vec::new(),
             hierarchy: HierarchyList::default(),
             scroll: Default::default(),
@@ -725,6 +728,7 @@ impl Tree {
             let step = [(f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned())];
             self.remap_paths(&step);
         }
+        self.show_edited_row();
         self.rebuild();
         let mut relist = Vec::new();
         for (from, to) in moves {
@@ -818,6 +822,7 @@ impl Tree {
         self.folded = FoldedProbes::default();
         self.badges = BadgeDeps::default();
         self.loading.clear();
+        self.unread.clear();
         self.focus_index_btn = false;
         let mut folders: Vec<PathBuf> = Vec::new();
         for p in self
@@ -1100,6 +1105,7 @@ impl Tree {
                                 recover_folder = Some(folder.clone());
                             }
                             cache_updates.push((folder, gen_opt));
+                            tree.show_edited_row();
                             tree.rebuild();
                             if let Some(p) = tree.editing_target().or_else(|| tree.keep_relisted_focus()).or(selected) {
                                 tree.follow(&p);
@@ -1388,7 +1394,7 @@ impl Tree {
         } else {
             self.roots.toggle(path);
         }
-        if !self.top_folded(path) { self.fetch(path.to_owned(), cx); }
+        if !self.top_folded(path) { self.fetch_opened(path.to_owned(), cx); }
         self.rebuild();
         self.notify_rows(cx);
     }
@@ -1396,7 +1402,7 @@ impl Tree {
     fn toggle_child(&mut self, folder: PathBuf, cx: &mut Context<Shell>) {
         if !self.expanded.remove(&folder) {
             self.expanded.insert(folder.clone());
-            self.fetch(folder, cx);
+            self.fetch_opened(folder, cx);
         }
         self.rebuild();
         self.notify_rows(cx);
@@ -1623,6 +1629,7 @@ impl Shell {
         if other_formats != crate::settings::current().other_formats { return; }
         let (mut recovery_folders, mut cache_updates, mut again) = (Vec::new(), Vec::with_capacity(results.len()), Rechecks::default());
         for (folder, result, has_case_temps) in results {
+            if matches!(result, Some(Err(_))) { tree.retry_listing(&folder, cx); }
             if let Some((folder, gen_opt, _)) = apply_folder_listing(&mut tree.children, &mut tree.applied_cache_gen, &mut tree.focused_folder, folder, relist_gen, result) {
                 tree.listing_landed(&folder, relist_gen, &mut again);
                 if has_case_temps && gen_opt.is_some() { recovery_folders.push(folder.clone()); }
@@ -1630,6 +1637,7 @@ impl Shell {
             }
         }
         if !cache_updates.is_empty() {
+            tree.show_edited_row();
             tree.rebuild();
             if let Some(path) = tree.editing_target().or_else(|| tree.keep_relisted_focus()) { tree.follow(&path); }
             self.notify_index_views_tree_cache_updated(&cache_updates, cx);

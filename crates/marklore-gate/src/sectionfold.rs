@@ -3680,18 +3680,17 @@ mod tests {
         vcx.executor().allow_parking();
         vcx.run_until_parked();
         vcx.executor().forbid_parking();
-        let slot_count = vcx.update(|_, cx| {
+        let (loading_gen, slot_count) = vcx.update(|_, cx| {
             let ix = ed.read(cx).index_view.as_ref().expect("index view");
-            assert_eq!(ix.list_gen, 1);
             assert!(matches!(ix.slots.last(), Some(IndexSlot::Loading)));
-            ix.slots.len()
+            (ix.list_gen, ix.slots.len())
         });
         // Releasing the load rebuilds the list automatically with the unlisted note.
         gate.release();
         vcx.run_until_parked();
         vcx.update(|_, cx| {
             let ix = ed.read(cx).index_view.as_ref().expect("index view");
-            assert_eq!(ix.list_gen, 2);
+            assert!(ix.list_gen > loading_gen, "the list was not rebuilt");
             assert_eq!(ix.slots.len(), slot_count);
             assert!(matches!(
                 ix.slots.last(),

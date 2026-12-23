@@ -36,6 +36,8 @@ if [[ -z "$work" || ! -d "$work" ]]; then
   exit 1
 fi
 trap 'rm -rf -- "$work"' EXIT
+# The scripts run below change folder: a relative TMPDIR would point nowhere there.
+export TMPDIR="$work"
 
 bad=0
 for dir in "$HERE"/arch-fixtures/*/; do
@@ -325,7 +327,7 @@ EOF
   printf '# b\nfoo 2\nfoo 1\n' > "$ck_repo/scripts/sample-baseline.txt"
   ck_out="$(cd "$ck_repo" && bash -c '
     set -u
-    logs="$(mktemp -d)"
+    logs="$(mktemp -d)" || exit 9
     trap "rm -rf \"$logs\"" EXIT
     base_ref=HEAD
     eval "$(sed -n "/^baselines_shrink_only()/,/^}/p" scripts/check.sh)"

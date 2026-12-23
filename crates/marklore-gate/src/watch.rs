@@ -172,107 +172,86 @@ impl Coalescer {
     }
 }
 
-fn replaced_path_keys(batch: &Batch) -> HashSet<String> {
-    use marklore_core::backlinks::path_key;
-    let mut keys: HashSet<String> =
-        batch.renames.iter().map(|(_, to)| path_key(to)).collect();
-    for c in &batch.changes {
-        if matches!(c.action, Action::Added | Action::RenamedTo) {
-            keys.insert(path_key(&c.path));
-        }
-    }
-    keys
-}
-
-/// Whether `batch` contains a rename whose source path was also replaced in
-/// the same batch (so a background disk check is needed to distinguish a
-/// replace-save from a real rename or swap).
-pub(crate) fn has_replace_save_candidates(batch: &Batch) -> bool {
-    use marklore_core::backlinks::path_key;
-    if batch.renames.is_empty() {
-        return false;
-    }
-    let replaced = replaced_path_keys(batch);
-    batch.renames.iter().any(|(from, to)| {
-        let fk = path_key(from);
-        fk != path_key(to) && replaced.contains(&fk)
-    })
-}
-
-fn final_rename_dest<'a>(
-    start: &'a Path,
-    renames: &'a [(PathBuf, PathBuf)],
-    start_ix: usize,
-) -> &'a Path {
-    use marklore_core::backlinks::path_key;
-    let mut cur = start;
-    let mut seen = HashSet::from([path_key(cur)]);
-    for (from, to) in &renames[start_ix..] {
-        if path_key(from) == path_key(cur) {
-            let tk = path_key(to);
-            if seen.insert(tk) {
-                cur = to;
-            } else {
-                break;
-            }
-        }
-    }
-    cur
-}
-
-fn path_confirmed_absent(path: &Path) -> bool {
-    matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-}
-
-/// Drops rename pairs that belong to an external replace-save (moving `a.md`
-/// to a backup, moving a new temp file to `a.md`, then deleting the backup),
-/// judged from the on-disk state after the batch settles. Intended to run off
-/// the UI thread; inconclusive disk errors leave renames untouched.
+/// Drops the renames with which another program saves a note: it moves `a.md`
+/// to a backup, puts a new file at `a.md` and deletes the backup. The note is
+/// still at `a.md`, so nothing may follow the backup. Judged by the order of
+/// the events alone, so a real rename before or after the save is kept, and a
+/// folder that cannot be reached holds nothing up.
 pub(crate) fn drop_replace_save_renames(batch: &mut Batch) {
     use marklore_core::backlinks::path_key;
-    if !has_replace_save_candidates(batch) {
+    if batch.renames.is_empty() {
         return;
     }
-    let replaced = replaced_path_keys(batch);
-    let mut drop_ix = vec![false; batch.renames.len()];
-    let mut kept_files: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for (i, (from, to)) in batch.renames.iter().enumerate() {
-        let fk = path_key(from);
-        if fk == path_key(to) || !replaced.contains(&fk) {
-            continue;
-        }
-        let dest = final_rename_dest(to, &batch.renames, i + 1);
-        if path_key(dest) == fk {
-            continue;
-        }
-        if std::fs::metadata(from).is_ok_and(|m| m.is_file()) && path_confirmed_absent(dest) {
-            drop_ix[i] = true;
-            kept_files.entry(fk).or_insert_with(|| from.clone());
-        }
+    let ends: Vec<(String, String)> = batch.renames.iter().map(|(f, t)| (path_key(f), path_key(t))).collect();
+    let mut arriving: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (ix, (_, to)) in ends.iter().enumerate() {
+        arriving.entry(to).or_default().push_back(ix);
     }
-    if kept_files.is_empty() {
-        return;
-    }
-    for (i, (from, to)) in batch.renames.iter().enumerate() {
-        if !drop_ix[i] {
-            let tk = path_key(to);
-            if kept_files.contains_key(&tk) && path_confirmed_absent(from) {
-                drop_ix[i] = true;
+    // The renames, with their times, that brought what is now at a path (more
+    // than one row of them where a file was written over another).
+    type Past = Vec<(usize, usize)>;
+    let mut at: HashMap<String, Vec<Past>> = HashMap::new();
+    // When something new came to a path, and by which rename.
+    let mut fills: HashMap<String, Vec<(usize, Option<usize>)>> = HashMap::new();
+    let mut gone: Vec<Past> = Vec::new();
+    for (when, c) in batch.changes.iter().enumerate() {
+        let key = path_key(&c.path);
+        match c.action {
+            Action::Modified | Action::RenamedFrom => {}
+            Action::Added => fills.entry(key).or_default().push((when, None)),
+            Action::Removed => {
+                // A file moved over another is reported as this one's removal first.
+                let replaced = batch.changes[when + 1..]
+                    .iter()
+                    .find(|n| !matches!(n.action, Action::Modified | Action::RenamedFrom))
+                    .is_some_and(|n| n.action != Action::Removed && path_key(&n.path) == key);
+                if !replaced {
+                    gone.extend(at.remove(&key).into_iter().flatten());
+                }
+            }
+            Action::RenamedTo => {
+                let ix = arriving.get_mut(key.as_str()).and_then(VecDeque::pop_front);
+                if let Some(ix) = ix {
+                    let from = &ends[ix].0;
+                    if *from == key {
+                        continue;
+                    }
+                    let mut pasts = at.remove(from).unwrap_or_else(|| vec![Past::new()]);
+                    for past in &mut pasts {
+                        past.push((when, ix));
+                    }
+                    at.entry(key.clone()).or_default().extend(pasts);
+                }
+                fills.entry(key).or_default().push((when, ix));
             }
         }
     }
-    let mut idx = 0;
-    batch.renames.retain(|_| {
-        let keep = !drop_ix[idx];
-        idx += 1;
-        keep
-    });
-    let existing: HashSet<String> = batch.changes.iter().map(|c| path_key(&c.path)).collect();
-    for (k, path) in kept_files {
-        if !existing.contains(&k) {
-            batch.changes.push(Change { path, action: Action::Modified });
+    let mut dropped = vec![false; ends.len()];
+    for past in &gone {
+        // The last place it was moved from that got a new file since is where the note is.
+        for (step, &(when, ix)) in past.iter().enumerate().rev() {
+            let fill = fills.get(&ends[ix].0).and_then(|f| {
+                f.iter().find(|(at, by)| *at > when && !past.iter().any(|(_, own)| Some(*own) == *by))
+            });
+            let Some(&(filled, by)) = fill else { continue };
+            // Two notes that changed places are no save.
+            let swapped = by
+                .and_then(|by| fills.get(&ends[by].0))
+                .is_some_and(|f| f.iter().any(|(at, by)| *at > filled && by.is_some()));
+            if swapped {
+                continue;
+            }
+            for (_, ix) in &past[step..] {
+                dropped[*ix] = true;
+            }
+            if let Some(by) = by {
+                dropped[by] = true;
+            }
+            break;
         }
     }
+    let mut dropped = dropped.into_iter();
+    batch.renames.retain(|_| !dropped.next().unwrap_or(false));
 }
 
 #[derive(Default)]
@@ -1556,100 +1535,93 @@ mod tests {
         assert_eq!(seen_second_pass.len(), total);
     }
 
-    #[test]
-    fn replace_save_drops_backup_and_temp_renames_while_keeping_changes() {
-        let dir = std::env::temp_dir().join(format!("marklore-watch-replace-save-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let a = dir.join("a.md");
-        let bak = dir.join("a.md~");
-        let tmp = dir.join("a.md.tmp");
-        std::fs::write(&a, "old").unwrap();
-        std::fs::rename(&a, &bak).unwrap();
-        std::fs::write(&tmp, "new").unwrap();
-        std::fs::rename(&tmp, &a).unwrap();
-        std::fs::remove_file(&bak).unwrap();
+    /// The events of one watcher for these steps: `a>b` renames, `+a` adds, `-a` removes.
+    fn steps(steps: &[&str]) -> Batch {
+        let path = |name: &str| PathBuf::from("/lib").join(name);
+        let mut changes = Vec::new();
+        for step in steps {
+            if let Some((from, to)) = step.split_once('>') {
+                changes.push(Change { path: path(from), action: Action::RenamedFrom });
+                changes.push(Change { path: path(to), action: Action::RenamedTo });
+            } else {
+                let action = if step.starts_with('+') { Action::Added } else { Action::Removed };
+                changes.push(Change { path: path(&step[1..]), action });
+            }
+        }
+        let (changes, renames) = pair_watcher_renames(changes, &mut None);
+        let mut co = Coalescer::new(QUIET, MAX_WAIT);
+        co.push_events(changes, renames, Instant::now());
+        co.take().unwrap()
+    }
 
-        let make_batch = |renames: Vec<(PathBuf, PathBuf)>| Batch {
-            changes: vec![
-                Change { path: a.clone(), action: Action::RenamedFrom },
-                Change { path: bak.clone(), action: Action::RenamedTo },
-                Change { path: tmp.clone(), action: Action::RenamedFrom },
-                Change { path: a.clone(), action: Action::RenamedTo },
-                Change { path: bak.clone(), action: Action::Removed },
-            ],
-            renames,
-            rescan: false,
-        };
-
-        let mut normal = make_batch(vec![(a.clone(), bak.clone()), (tmp.clone(), a.clone())]);
-        assert!(has_replace_save_candidates(&normal));
-        drop_replace_save_renames(&mut normal);
-        assert!(normal.renames.is_empty(), "{normal:?}");
-        assert!(normal.changes.iter().any(|c| c.path == a));
-
-        let mut reversed = make_batch(vec![(tmp.clone(), a.clone()), (a.clone(), bak.clone())]);
-        assert!(has_replace_save_candidates(&reversed));
-        drop_replace_save_renames(&mut reversed);
-        assert!(reversed.renames.is_empty(), "{reversed:?}");
-        assert!(reversed.changes.iter().any(|c| c.path == a));
-
-        // If `changes` lacked an entry for `a.md`, a Modified change is inserted.
-        let mut no_changes = Batch {
-            changes: Vec::new(),
-            renames: vec![(a.clone(), bak.clone()), (tmp.clone(), a.clone())],
-            rescan: false,
-        };
-        drop_replace_save_renames(&mut no_changes);
-        assert!(no_changes.renames.is_empty());
-        assert_eq!(no_changes.changes, vec![Change { path: a.clone(), action: Action::Modified }]);
-
-        let _ = std::fs::remove_dir_all(&dir);
+    /// The renames left of these steps, spelled the same way.
+    fn followed(names: &[&str]) -> Vec<String> {
+        let mut batch = steps(names);
+        let changes = batch.changes.clone();
+        drop_replace_save_renames(&mut batch);
+        assert_eq!(batch.changes, changes, "the note is still read again");
+        let name = |p: &Path| p.strip_prefix("/lib").unwrap().to_string_lossy().replace('\\', "/");
+        batch.renames.iter().map(|(f, t)| format!("{}>{}", name(f), name(t))).collect()
     }
 
     #[test]
-    fn real_renames_swaps_and_case_only_renames_are_preserved() {
-        let dir = std::env::temp_dir().join(format!("marklore-watch-keep-renames-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let a = dir.join("a.md");
-        let b = dir.join("b.md");
-        let c = dir.join("c.md");
-        let tmp = dir.join("swap.tmp");
-        std::fs::write(&a, "a").unwrap();
-        std::fs::write(&b, "b").unwrap();
+    fn a_save_through_a_backup_moves_nothing() {
+        let none: [&str; 0] = [];
+        assert_eq!(followed(&["a>bak", "+tmp", "tmp>a", "-bak"]), none);
+        assert_eq!(followed(&["+tmp", "a>bak", "tmp>a", "-bak"]), none);
+        assert_eq!(followed(&["a>bak", "+a", "-bak"]), none);
+        assert_eq!(followed(&["a>bak", "-bak", "tmp>a"]), none);
+        // Two backups in a row, two saves, and two saves over one backup.
+        assert_eq!(followed(&["a>b1", "b1>b2", "tmp>a", "-b2"]), none);
+        assert_eq!(followed(&["a>bak", "tmp>a", "-bak", "a>bak", "tmp>a", "-bak"]), none);
+        assert_eq!(followed(&["a>bak", "tmp>a", "-bak", "a>bak", "tmp>a", "-bak", "+x"]), none);
+        assert_eq!(followed(&["a>bak", "+a", "-bak", "a>bak", "+a", "-bak"]), none);
+    }
 
-        // Swap: a -> tmp, b -> a, tmp -> b (both a and b exist, tmp absent).
-        let swap_renames = vec![
-            (a.clone(), tmp.clone()),
-            (b.clone(), a.clone()),
-            (tmp.clone(), b.clone()),
-        ];
-        let mut swap = Batch { changes: Vec::new(), renames: swap_renames.clone(), rescan: false };
-        drop_replace_save_renames(&mut swap);
-        assert_eq!(swap.renames, swap_renames);
+    #[test]
+    fn real_renames_around_a_save_are_kept() {
+        let save = |name: &str| [format!("{name}>bak"), "+tmp".into(), format!("tmp>{name}"), "-bak".into()];
+        let with = |before: &[&str], name: &str, after: &[&str]| {
+            let save = save(name);
+            let all: Vec<&str> =
+                before.iter().copied().chain(save.iter().map(String::as_str)).chain(after.iter().copied()).collect();
+            followed(&all)
+        };
+        assert_eq!(with(&["a>b"], "b", &[]), ["a>b"]);
+        assert_eq!(with(&["one/a>two/a"], "two/a", &[]), ["one/a>two/a"]);
+        assert_eq!(with(&[], "a", &["a>b"]), ["a>b"]);
+        let swap = ["a>t", "b>a", "t>b"];
+        assert_eq!(with(&swap, "b", &[]), swap);
+        assert_eq!(with(&swap, "a", &[]), swap);
+        assert_eq!(with(&[], "a", &swap), swap);
+    }
 
-        // Real rename + replace: a -> b, c -> a (both a and b exist).
-        let rr_renames = vec![(a.clone(), b.clone()), (c.clone(), a.clone())];
-        let mut rr = Batch { changes: Vec::new(), renames: rr_renames.clone(), rescan: false };
-        drop_replace_save_renames(&mut rr);
-        assert_eq!(rr.renames, rr_renames);
-
-        // Case-only rename on case-insensitive path_key (Windows) is not a candidate.
-        if marklore_core::backlinks::path_key(&dir.join("a.md"))
-            == marklore_core::backlinks::path_key(&dir.join("A.md"))
-        {
-            let case_batch = Batch {
-                changes: vec![
-                    Change { path: dir.join("a.md"), action: Action::RenamedFrom },
-                    Change { path: dir.join("A.md"), action: Action::RenamedTo },
-                ],
-                renames: vec![(dir.join("a.md"), dir.join("A.md"))],
-                rescan: false,
-            };
-            assert!(!has_replace_save_candidates(&case_batch));
+    #[test]
+    fn renames_that_are_no_save_are_kept() {
+        for real in [
+            &["a>b"][..],
+            &["a>b", "b>c", "d>b"],
+            &["a>t", "b>a", "t>b"],
+            &["a>t", "b>a", "t>b", "-b"],
+            // The old note is still there under its new name.
+            &["a>b", "c>a"],
+            // A backup that is kept, and a note deleted after its rename.
+            &["a>b", "+a"],
+            &["a>b", "-b"],
+            // Marklore's own save of a note that was just renamed.
+            &["b>a", "+b", "+tmp", "-a", "tmp>a"],
+        ] {
+            let all: Vec<&str> = real.iter().copied().filter(|s| s.contains('>')).collect();
+            assert_eq!(followed(real), all, "{real:?}");
         }
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn a_change_of_case_is_no_place_change() {
+        if marklore_core::backlinks::path_key(Path::new("/lib/a")) != marklore_core::backlinks::path_key(Path::new("/lib/A")) {
+            return;
+        }
+        assert_eq!(followed(&["a>A"]), ["a>A"]);
+        assert_eq!(followed(&["a>A", "A>bak", "tmp>A", "-bak"]), ["a>A"]);
     }
 }

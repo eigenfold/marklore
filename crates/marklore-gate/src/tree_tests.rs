@@ -2334,6 +2334,19 @@ mod suite {
     #[cfg(feature = "shot")]
     #[test]
     fn chained_external_renames_keep_tab_tree_and_name_prompt_on_final_folder() {
+        chained_renames("plain", None);
+    }
+
+    /// The library's index still names the old folder, so the new one falls
+    /// into the closed group of entries it does not list.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_name_box_stays_when_its_renamed_folder_is_no_longer_listed() {
+        chained_renames("indexed", Some("- [A](A/)\n- [D](D/)\n"));
+    }
+
+    #[cfg(feature = "shot")]
+    fn chained_renames(tag: &str, index: Option<&str>) {
         use gpui::EntityInputHandler as _;
 
         struct TempDir(PathBuf);
@@ -2345,7 +2358,7 @@ mod suite {
 
         let base = TempDir(
             marklore_core::paths::canonical_temp_dir()
-                .join(format!("marklore-tree-chained-rename-{}", std::process::id())),
+                .join(format!("marklore-tree-chained-rename-{tag}-{}", std::process::id())),
         );
         let _ = std::fs::remove_dir_all(&base.0);
         let lib = base.0.join("lib");
@@ -2358,6 +2371,9 @@ mod suite {
         let note_a = dir_a.join("note.md");
         std::fs::write(&note_a, "# Note A\n").unwrap();
         std::fs::write(dir_d.join("other.md"), "# Other D\n").unwrap();
+        if let Some(index) = index {
+            std::fs::write(lib.join("_目录.md"), index).unwrap();
+        }
 
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| {
@@ -2400,6 +2416,8 @@ mod suite {
                 let inp = s.tree_input.clone();
                 inp.update(cx, |f, cx| f.replace_text_in_range(None, "new-note", w, cx));
                 assert!(s.tree_input.read(cx).is_focused(w));
+                assert!(s.tree.as_ref().unwrap().unlisted_open.is_empty());
+                s.stop_disk_watch();
             });
             w.draw(cx).clear(cx);
         });
@@ -2432,6 +2450,7 @@ mod suite {
             w.draw(cx).clear(cx);
             let s = shell.read(cx);
             assert!(s.tabs.iter().any(|t| t.path == dir_c.join("note.md")));
+            assert_eq!(s.tree.as_ref().unwrap().unlisted_open.contains(&lib), index.is_some());
             assert_eq!(
                 s.tree.as_ref().unwrap().editing,
                 Some(TreeEditing::New { parent: dir_c.clone(), child: false })
@@ -2489,6 +2508,7 @@ mod suite {
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
             let mut s = Shell::new(None, Default::default(), style, "test-tree-timeout", 100, settings_path, window, cx);
+            s.stop_disk_watch();
             s.sidebar_visible = true;
             let mut roots = LibraryRoots::default();
             roots.add(lib_for_view);
@@ -2547,17 +2567,14 @@ mod suite {
             assert!(s.tree_input.read(cx).is_focused(w));
         });
 
-        // Next relist succeeds: cache updates while the typed name stays.
+        // The folder is read again by itself: the rows are new, the typed name stays.
         std::fs::write(sub.join("b.md"), "# B\n").unwrap();
-        vcx.update(|w, cx| {
-            shell.update(cx, |s, cx| {
-                s.tree.as_mut().unwrap().relist(Some(vec![sub.clone()]), cx);
-            });
-            w.draw(cx).clear(cx);
-        });
+        vcx.executor().advance_clock(std::time::Duration::from_secs(2));
         vcx.run_until_parked();
         vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
             let s = shell.read(cx);
+            assert!(s.tree.as_ref().unwrap().unread.is_empty());
             assert!(s.tree.as_ref().unwrap().children[&sub].entries.iter().any(|e| e.name == "b.md"));
             assert_eq!(
                 s.tree.as_ref().unwrap().editing,
