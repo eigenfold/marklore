@@ -726,6 +726,9 @@ impl IndexViewState {
         self.last_edit_delta = None;
         self.pending_rename = None;
         self.just_undid_rename = None;
+        // The rows on hand are the old document's: a scroll position to
+        // restore waits for the new ones.
+        self.mark_dirty();
     }
 
     pub(crate) fn invalidate_folder(&mut self) {

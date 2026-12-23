@@ -1131,7 +1131,10 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
         let ix = this_ed.index_view.as_mut().unwrap();
         let next_count = new_slots.len();
         let was_loading = ix.slots.iter().any(|s| matches!(s, IndexSlot::Loading));
+        // A list with another number of items was reset for a replaced
+        // document and no longer holds the previous rows.
         let same_sig = ix.list_initialized
+            && this_ed.list.item_count() == ix.slots.len()
             && was_loading == pending_cold_load
             && ix.last_list_layout_sig == layout_sig;
         let restored_top = (!same_sig).then(|| {

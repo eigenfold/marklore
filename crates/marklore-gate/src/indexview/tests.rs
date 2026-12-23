@@ -3584,4 +3584,84 @@ mod suite {
             assert_ne!(ed.read(cx).file_text(), text);
         });
     }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_replaced_index_document_keeps_its_rows_and_the_place_read() {
+        use gpui::{Context, Entity, IntoElement, ListOffset, ParentElement as _, Styled as _, Window, px, size};
+        use crate::editor::Editor;
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct Host(Entity<Editor>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui::div().size_full().child(self.0.clone())
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!("marklore-ix-replaced-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let folder = dir.0.join("LibraryRoot");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut text = String::from("# LibraryRoot\n\n");
+        for n in 0..60 {
+            text.push_str(&format!("- [Note{n:02}](n{n:02}.md)\n"));
+            std::fs::write(folder.join(format!("n{n:02}.md")), "text\n").unwrap();
+        }
+        let index_path = folder.join("_目录.md");
+        std::fs::write(&index_path, &text).unwrap();
+        let next = text.replace("[Note41]", "[Renamed]");
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (host, vcx) = cx.add_window_view(move |_, cx| {
+            let ed = crate::editor::state_tests::test_editor(index_path, &text, cx);
+            ed.update(cx, |e, cx| {
+                e.index_view = Some(IndexViewState::new());
+                sync_index_view(e, cx);
+            });
+            cx.observe(&ed, |_, _, cx| cx.notify()).detach();
+            Host(ed)
+        });
+        vcx.simulate_resize(size(px(900.0), px(400.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| host.read(cx).0.clone());
+
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.list.scroll_to(ListOffset { item_ix: 40, offset_in_item: px(0.0) });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            ed.update(cx, |e, cx| {
+                assert_eq!(e.list.logical_scroll_top().item_ix, 40);
+                let anchor = e.nav_anchor(None);
+                e.apply_document_text(next, false, cx);
+                e.restore_nav_anchor_preserving_folds(&anchor, window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let ix = e.index_view.as_ref().unwrap();
+            assert_eq!(e.list.item_count(), ix.slots.len());
+            assert_eq!(e.list.logical_scroll_top().item_ix, 40);
+            let renamed = ix
+                .slots
+                .iter()
+                .find_map(|s| match s {
+                    IndexSlot::Entry(r) if r.title == "Renamed" => Some(r.ix_id.clone()),
+                    _ => None,
+                })
+                .expect("a row for the renamed entry");
+            assert!(ix.shot_bounds.borrow().rows.contains_key(&renamed), "the row is drawn");
+        });
+    }
 }
