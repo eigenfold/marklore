@@ -9,7 +9,7 @@
 
 #[cfg(feature = "shot")]
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +29,7 @@ use marklore_core::treeops;
 use crate::indexrow;
 use crate::linkpreview::{ContentsRow, NotePeek};
 use crate::shell::Shell;
-use crate::shell_style::{index_page as ix_css, radius, space, start as css, typography, ui_font};
+use crate::shell_style::{radius, space, start as css, typography, ui_font};
 
 /// Read again when shown after this long (the library changes on disk).
 const FRESH_SECS: u64 = 2;
@@ -51,6 +51,7 @@ pub(crate) struct Node {
     pub kind: Kind,
     pub title: String,
     pub children: Vec<Node>,
+    pub page_count: Option<usize>,
 }
 
 impl Node {
@@ -128,10 +129,10 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
         if e.directory {
             // A folder goes by its own index heading (else its disk name),
             // never by the entry text that lists it.
-            Node { kind: Kind::Folder(e.path.clone()), title: e.label.clone(), children: Vec::new() }
+            Node { kind: Kind::Folder(e.path.clone()), title: e.label.clone(), children: Vec::new(), page_count: e.page_count }
         } else {
             let own = if e.label != e.name { e.label.clone() } else { title_for(&e.name) };
-            Node { kind: Kind::Note(e.path.clone()), title: title.unwrap_or(own), children: Vec::new() }
+            Node { kind: Kind::Note(e.path.clone()), title: title.unwrap_or(own), children: Vec::new(), page_count: None }
         }
     };
     let by_name: HashMap<String, usize> = items.iter().enumerate().map(|(i, e)| (e.name.to_lowercase(), i)).collect();
@@ -174,11 +175,12 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
             // A folder deeper than a direct child (`a/b/_目录.md`) goes by its
             // own heading, else its disk name; a missing one keeps the entry text.
             if let Some((dir, name)) = library::linked_folder(folder, &entry.href) {
-                return Node { kind: Kind::Folder(dir), title: name, children: kids };
+                let page_count = library::folder_page_count(&dir);
+                return Node { kind: Kind::Folder(dir), title: name, children: kids, page_count };
             }
             match deeper_path(folder, &entry.href).filter(|p| p.is_file()) {
-                Some(path) => Node { kind: Kind::Note(path), title, children: kids },
-                None => Node { kind: Kind::Missing, title, children: kids },
+                Some(path) => Node { kind: Kind::Note(path), title, children: kids, page_count: None },
+                None => Node { kind: Kind::Missing, title, children: kids, page_count: None },
             }
         }
         for i in roots {
@@ -190,7 +192,7 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
     if text.is_none() {
         rows.extend(rest);
     } else if !rest.is_empty() {
-        rows.push(Node { kind: Kind::Group, title: "未列入目录".into(), children: rest }); // i18n-key
+        rows.push(Node { kind: Kind::Group, title: "未列入目录".into(), children: rest, page_count: None }); // i18n-key
     }
     Ok(FolderData { heading, rows })
 }
@@ -242,6 +244,8 @@ pub(crate) struct FlatRow {
     pub title: String,
     pub expandable: bool,
     pub closed: bool,
+    pub count: usize,
+    pub unlisted: bool,
     pub ancestor_rails: Vec<(usize, String)>,
     pub top_pad: f32,
 }
@@ -504,6 +508,9 @@ pub(crate) struct StartContents {
     pending_expand_key: Option<String>,
     fold_rev: u64,
     last_had_library: Option<bool>,
+    scale: f32,
+    /// The scale the list's row heights were made for.
+    list_scale: f32,
     cached_vp_h: f32,
     #[cfg(feature = "shot")]
     shot_bounds: Rc<RefCell<StartShotBounds>>,
@@ -513,44 +520,89 @@ fn folds_path() -> PathBuf {
     crate::desktop::data_path("marklore-gate.start-folds")
 }
 
-fn merge_folder_children(nested: &[Node], loaded: &[Node]) -> Vec<Node> {
+fn node_target(node: &Node) -> Option<String> {
+    match &node.kind {
+        Kind::Folder(p) | Kind::Note(p) => Some(lower(p)),
+        Kind::Missing | Kind::Group => None,
+    }
+}
+
+fn node_children(node: &Node) -> Vec<&Node> {
+    node.children.iter().collect()
+}
+
+/// What an open folder lists: the pages `nested` under its entry, then its `own` rows without
+/// the pages `listed` already.
+fn merge_folder_children(nested: &[Node], own: &[Node], listed: &HashSet<String>) -> Vec<Node> {
+    fn left(rows: &[&Node], listed: &HashSet<String>) -> Vec<Node> {
+        indexrow::rows_not_listed(rows, listed, &node_target, &node_children)
+            .into_iter()
+            .map(|node| Node {
+                kind: node.kind.clone(),
+                title: node.title.clone(),
+                children: if node.kind == Kind::Group {
+                    node.children.clone()
+                } else {
+                    left(&node_children(node), listed)
+                },
+                page_count: node.page_count,
+            })
+            .collect()
+    }
+    let own: Vec<&Node> = own.iter().collect();
     let mut all = nested.to_vec();
-    all.extend(
-        loaded
-            .iter()
-            .filter(|r| !nested.iter().any(|c| c.kind == r.kind))
-            .cloned(),
-    );
+    all.extend(left(&own, listed));
     all
 }
 
+fn count_descendants(nodes: &[Node]) -> usize {
+    nodes
+        .iter()
+        .filter(|n| n.kind != Kind::Group)
+        .map(|n| 1 + count_descendants(&n.children))
+        .sum()
+}
+
+/// `listed`: what the rows above lead to, which the folders under them leave out.
+/// `get_folder` gives what is known of a folder's contents and is told whether the folder is
+/// open: only an open one is worth reading.
+#[allow(clippy::too_many_arguments)]
 fn flatten_subtree(
     node: &Node,
     level: usize,
     parent_key: &str,
     id_path: String,
     top_pad: f32,
-    _ancestor_rails: &[(usize, String)],
+    listed: &HashSet<String>,
+    unlisted: bool,
     folds: &HashMap<String, bool>,
-    get_folder: &mut dyn FnMut(&Path) -> Option<(Option<String>, Rc<Vec<Node>>)>,
+    get_folder: &mut dyn FnMut(&Path, bool) -> Option<(Option<String>, Rc<Vec<Node>>)>,
     out: &mut Vec<FlatRow>,
 ) {
     let start = out.len();
     let key = node.key(parent_key);
     let lazy = matches!(node.kind, Kind::Folder(_));
     let closed = folds.get(&key).copied().unwrap_or(level >= 2);
-    let mut heading_override = None;
-    let children: Option<Vec<Node>> = if lazy && !closed {
-        if let Kind::Folder(folder) = &node.kind
-            && let Some((heading, rows)) = get_folder(folder)
-        {
-            if level == 1 {
-                heading_override = heading;
-            }
-            Some(merge_folder_children(&node.children, &rows))
-        } else {
-            None
+    let known = match &node.kind {
+        Kind::Folder(folder) => get_folder(folder, !closed),
+        _ => None,
+    };
+    let own_pages = if node.kind == Kind::Group { Vec::new() } else { node_children(node) };
+    let listed = indexrow::also_listed(listed, &own_pages, &node_target, &node_children);
+    let merged = known.as_ref().map(|(_, rows)| merge_folder_children(&node.children, rows, &listed));
+    let nested = count_descendants(&node.children);
+    let count = match node.kind {
+        Kind::Group => node.children.len(),
+        Kind::Folder(ref folder) => {
+            let own = merged.as_ref().map(|rows| count_descendants(rows) - nested);
+            indexrow::closed_count(nested, own, node.page_count, &lower(folder), &listed)
         }
+        Kind::Note(_) => nested,
+        Kind::Missing => 0,
+    };
+    let heading_override = known.and_then(|(heading, _)| heading).filter(|_| level == 1 && !closed);
+    let children: Option<Vec<Node>> = if lazy {
+        merged.filter(|_| !closed)
     } else if !node.children.is_empty() {
         Some(node.children.clone())
     } else {
@@ -569,14 +621,29 @@ fn flatten_subtree(
         title: heading_override.unwrap_or_else(|| node.title.clone()),
         expandable,
         closed,
+        count,
+        unlisted,
         ancestor_rails: Vec::new(),
         top_pad,
     });
     if expandable && !closed
         && let Some(kids) = children
     {
+        // What a folder lists is listed, whether or not the folder itself is.
+        let child_unlisted = node.kind == Kind::Group || (unlisted && !lazy);
         for (i, child) in kids.iter().enumerate() {
-            flatten_subtree(child, level + 1, &key, format!("{id_path}.{i}"), space::S0, &[], folds, get_folder, out);
+            flatten_subtree(
+                child,
+                level + 1,
+                &key,
+                format!("{id_path}.{i}"),
+                space::S0,
+                &listed,
+                child_unlisted,
+                folds,
+                get_folder,
+                out,
+            );
         }
     }
     if level == 1 {
@@ -585,6 +652,11 @@ fn flatten_subtree(
             row.ancestor_rails = h.ancestor_rails(i);
         }
     }
+}
+
+/// The height a row of the list takes, before it is measured.
+fn row_step(row: &FlatRow, z: f32) -> f32 {
+    indexrow::row_height(0.0, false, z) + row.top_pad * z
 }
 
 impl StartContents {
@@ -629,6 +701,8 @@ impl StartContents {
             pending_expand_key: None,
             fold_rev: 0,
             last_had_library: None,
+            scale: 1.0,
+            list_scale: 1.0,
             cached_vp_h: crate::motion::FOLD_SHORT_PX,
             #[cfg(feature = "shot")]
             shot_bounds: Rc::new(RefCell::new(StartShotBounds::default())),
@@ -914,7 +988,7 @@ impl StartContents {
                     .item_span(row_start_ix + 1 + i)
                     .map(|(_, h)| f32::from(h))
                     .filter(|&h| h > 0.5)
-                    .unwrap_or(ix_css::ROW_MIN_H + row.top_pad)
+                    .unwrap_or_else(|| row_step(row, self.scale))
             })
             .sum()
     }
@@ -980,9 +1054,9 @@ impl StartContents {
         cx.notify();
     }
 
-    /// The heading and rows of an open folder, read in the background the first
-    /// time (and again once shown after a while).
-    fn folder_entry(&mut self, folder: &Path, cx: &mut Context<Self>) -> Option<(Option<String>, Rc<Vec<Node>>)> {
+    /// The heading and rows of a folder, read in the background the first time it
+    /// is `open` (and again once shown after a while).
+    fn folder_entry(&mut self, folder: &Path, open: bool, cx: &mut Context<Self>) -> Option<(Option<String>, Rc<Vec<Node>>)> {
         let (cached, read) = match self.loaded.get(folder) {
             Some(Loaded::Ready { heading, rows, at }) => (
                 Some((heading.clone(), rows.clone())),
@@ -992,7 +1066,7 @@ impl StartContents {
             Some(Loaded::Failed) => (None, self.stale),
             None => (None, true),
         };
-        if read {
+        if read && (open || cached.is_some()) {
             if cached.is_none() {
                 self.loaded.insert(folder.to_path_buf(), Loaded::Loading);
             }
@@ -1049,6 +1123,7 @@ impl StartContents {
                 kind: Kind::Folder(root.clone()),
                 title: name,
                 children: Vec::new(),
+                page_count: None,
             };
             let top_pad = if i > 0 { space::S2 } else { space::S0 };
             flatten_subtree(
@@ -1057,9 +1132,10 @@ impl StartContents {
                 "",
                 i.to_string(),
                 top_pad,
-                &[],
+                &HashSet::new(),
+                false,
                 &folds,
-                &mut |folder| self.folder_entry(folder, cx),
+                &mut |folder, open| self.folder_entry(folder, open, cx),
                 &mut out,
             );
         }
@@ -1083,6 +1159,7 @@ impl StartContents {
         let animate = crate::motion::enabled(cx);
         self.fold_clips
             .retain(|k, _| crate::motion::fold_state(owner, k).is_some());
+        let z = self.scale;
         let mut fold_started_anchor = None;
         if let Some(pend) = self.pending_expand_key.clone() {
             if !animate {
@@ -1096,7 +1173,7 @@ impl StartContents {
                 {
                     self.pending_expand_key = None;
                     next_rows.drain(anchor_ix + 1..anchor_ix + 1 + desc.len());
-                    let open_h: f32 = desc.iter().map(|r| ix_css::ROW_MIN_H + r.top_pad).sum();
+                    let open_h: f32 = desc.iter().map(|r| row_step(r, z)).sum();
                     let anchor_item = anchor_ix + 1;
                     let fctx = indexrow::FoldMotionCtx {
                         owner,
@@ -1131,6 +1208,10 @@ impl StartContents {
         let restored_top = self.list_initialized.then(|| self.list.logical_scroll_top());
         let next_h_rows = project_start_rows(&self.flat_rows, true);
         let can_splice = self.list_initialized && self.last_had_library == Some(library);
+        let resized = self.list_scale != z;
+        if resized {
+            self.smooth.cancel();
+        }
         let anchors: Vec<usize> = fold_started_anchor.into_iter().collect();
         let recent_len = self.recent_shown.len();
         let flat_rows_ref = &self.flat_rows;
@@ -1169,11 +1250,12 @@ impl StartContents {
                 let last_ix = flat_rows_ref.len().saturating_sub(1);
                 for (i, row) in flat_rows_ref.iter().enumerate() {
                     let bottom = if i == last_ix { css::SECTION_GAP } else { space::S0 };
-                    hints.push(px(ix_css::ROW_MIN_H + row.top_pad + bottom));
+                    hints.push(px(row_step(row, z) + bottom));
                 }
                 hints
             },
             can_splice,
+            resized,
             restored_top,
             &anchors,
         );
@@ -1184,6 +1266,7 @@ impl StartContents {
             ));
         }
         self.last_had_library = Some(library);
+        self.list_scale = z;
         self.list_initialized = true;
         self.rows_dirty = false;
         self.sanitize_kb_focus();
@@ -1191,10 +1274,20 @@ impl StartContents {
 
     fn render_flat_row(&self, this: &WeakEntity<Self>, row: &FlatRow, cx: &App) -> AnyElement {
         let p = crate::theme::palette();
+        let z = self.scale;
         let is_group = row.kind == Kind::Group;
         let is_missing = row.kind == Kind::Missing;
         let is_folder = matches!(row.kind, Kind::Folder(_));
-        let look = indexrow::row_look(row.level, is_missing, is_group, 1.0, p);
+        let kind = if is_group {
+            indexrow::RowKind::UnlistedGroup
+        } else if is_missing {
+            indexrow::RowKind::Missing
+        } else if is_folder {
+            indexrow::RowKind::Folder
+        } else {
+            indexrow::RowKind::Note
+        };
+        let look = indexrow::row_look(kind, row.unlisted, z, p);
         let id_base = format!("start-ix:{}", row.id_path);
         let lit = self.hover.as_deref() == Some(row.fold_key.as_str());
         let focused = matches!(&self.kb_focus, Some(StartFocus::Row(fk)) if fk == &row.fold_key);
@@ -1221,7 +1314,7 @@ impl StartContents {
             lit,
             look.line_height,
             false,
-            1.0,
+            z,
             p,
             move |on, _, cx| {
                 let _ = tw_hover.update(cx, |s, cx| s.set_hover(&fk_h, on, cx));
@@ -1236,7 +1329,7 @@ impl StartContents {
             twisty_bounds,
         );
 
-        let folder_icon_el = is_folder.then(|| indexrow::render_folder_icon(look.line_height, 1.0, p));
+        let folder_icon_el = is_folder.then(|| indexrow::render_folder_icon(look.line_height, z, p));
 
         let clickable = !matches!(row.kind, Kind::Missing | Kind::Group);
         let (peek, peek_open) = match &row.kind {
@@ -1265,14 +1358,16 @@ impl StartContents {
             p,
             cx,
         );
-        let missing_tag_el = is_missing.then(|| indexrow::render_missing_tag(1.0, p, cx));
+        let missing_tag_el = is_missing.then(|| indexrow::render_missing_tag(z, p, cx));
+        let count_el = (!is_missing && row.expandable && row.closed && row.count > 0)
+            .then(|| indexrow::render_count(row.count, look.line_height, false, None, z, p, cx));
         let center_line = div()
             .flex_1()
             .min_w_0()
             .flex()
             .flex_row()
             .items_baseline()
-            .gap(px(space::S2))
+            .gap(px(space::S2 * z))
             .child(title_el)
             .children(missing_tag_el);
 
@@ -1293,11 +1388,10 @@ impl StartContents {
             SharedString::from(format!("{id_base}:row")),
             SharedString::from(format!("{id_base}:grp")),
             false,
-            ix_css::ROW_PAD_Y,
             gpui::transparent_black(),
             (focused || peek_open).then_some(p.hover),
             clickable || (is_group && expandable),
-            1.0,
+            z,
             p,
         )
         .when_some(peek, |d, row| row.follow(d))
@@ -1339,7 +1433,8 @@ impl StartContents {
         })
         .child(twisty)
         .children(folder_icon_el)
-        .child(center_line);
+        .child(center_line)
+        .children(count_el);
 
         #[cfg(feature = "shot")]
         {
@@ -1371,7 +1466,7 @@ impl StartContents {
             &row.id_path,
             &row.ancestor_rails,
             self.hover.as_deref(),
-            1.0,
+            z,
             p,
             move |fk_h, on, _, cx| {
                 let _ = this_hover.update(cx, |s, cx| s.set_hover(&fk_h, on, cx));
@@ -1386,10 +1481,10 @@ impl StartContents {
         indexrow::wrap_row_with_rails(
             row_div.into_any_element(),
             rails,
-            row.level,
-            row.top_pad,
+            row.level.saturating_sub(1),
+            row.top_pad * z,
             None,
-            1.0,
+            z,
         )
     }
 
@@ -1536,6 +1631,14 @@ impl Render for StartContents {
                 self.rows_dirty = true;
             }
         }
+        let vp_w = f32::from(window.viewport_size().width);
+        let z = crate::settings::with_current(|s| {
+            indexrow::reading_scale(s.typeface, crate::settings::note_size_px(s.typeface, s.zoom, vp_w))
+        });
+        if self.scale != z {
+            self.scale = z;
+            self.rows_dirty = true;
+        }
         if self.rows_dirty || self.stale || !self.list_initialized {
             self.sync_list(cx);
         }
@@ -1618,7 +1721,7 @@ impl Render for StartContents {
                             key,
                             children.len(),
                             sc.cached_vp_h,
-                            |i| ix_css::ROW_MIN_H + children[i].top_pad,
+                            |i| row_step(&children[i], z),
                             |i| sc.render_flat_row(&weak, &children[i], cx),
                         )
                     });
@@ -1779,6 +1882,7 @@ mod tests {
             kind: Kind::Folder(root_path.clone()),
             title: "fallback".into(),
             children: Vec::new(),
+            page_count: None,
         };
         let root_data = folder_data(&root_path).unwrap();
         let mut loaded_calls = Vec::new();
@@ -1790,10 +1894,13 @@ mod tests {
             "",
             "0".into(),
             0.0,
-            &[],
+            &HashSet::new(),
+            false,
             &folds,
-            &mut |folder| {
-                loaded_calls.push(folder.to_path_buf());
+            &mut |folder, open| {
+                if open {
+                    loaded_calls.push(folder.to_path_buf());
+                }
                 if folder == root_path {
                     Some((root_data.heading.clone(), Rc::new(root_data.rows.clone())))
                 } else {
@@ -1802,7 +1909,7 @@ mod tests {
             },
             &mut flat,
         );
-        // Only root (level 1) is open by default; Part2 (level 2) stays lazy and is never requested.
+        // Only root (level 1) is open by default; Part2 (level 2) stays lazy and is never asked for as open.
         assert_eq!(loaded_calls, vec![root_path.clone()]);
         assert_eq!(flat[0].title, "Course");
         assert_eq!(flat[0].level, 1);
@@ -1825,13 +1932,14 @@ mod tests {
             "",
             "0".into(),
             0.0,
-            &[],
+            &HashSet::new(),
+            false,
             &open_folds,
-            &mut |folder| {
+            &mut |folder, open| {
                 if folder == root_path {
                     Some((root_data.heading.clone(), Rc::new(root_data.rows.clone())))
                 } else {
-                    assert_ne!(folder, part2_path, "closed subfolder must stay lazy");
+                    assert!(!open || folder != part2_path, "closed subfolder must stay lazy");
                     None
                 }
             },
@@ -1910,6 +2018,8 @@ mod tests {
             title: title.to_string(),
             expandable,
             closed,
+            count: 0,
+            unlisted: false,
             ancestor_rails: Vec::new(),
             top_pad: 0.0,
         }
@@ -2114,6 +2224,7 @@ mod tests {
             kind: Kind::Folder(root.to_path_buf()),
             title: "fallback".into(),
             children: Vec::new(),
+            page_count: None,
         };
         let run_flatten = |folds: &HashMap<String, bool>| -> Vec<FlatRow> {
             let mut out = Vec::new();
@@ -2123,9 +2234,10 @@ mod tests {
                 "",
                 "0".into(),
                 0.0,
-                &[],
+                &HashSet::new(),
+                false,
                 folds,
-                &mut |folder| {
+                &mut |folder, _| {
                     if folder == root {
                         Some((root_data.heading.clone(), Rc::new(root_data.rows.clone())))
                     } else if folder == root.join("Topic") {
@@ -2332,9 +2444,246 @@ mod tests {
         assert_eq!(shown(vcx), None);
     }
 
+    #[test]
+    fn closed_folders_carry_page_counts_and_unlisted_rows_are_tagged() {
+        let dir = fixture("counts-unlisted");
+        let root_path = dir.path().to_path_buf();
+        let root_data = folder_data(&root_path).unwrap();
+        let part2_node = root_data.rows.iter().find(|n| n.title == "Part2").unwrap();
+        assert_eq!(part2_node.page_count, Some(1));
+
+        let root_node = Node {
+            kind: Kind::Folder(root_path.clone()),
+            title: "fallback".into(),
+            children: Vec::new(),
+            page_count: None,
+        };
+        let mut folds = HashMap::new();
+        let unlisted_key = format!("group:folder:{}", lower(&root_path));
+        folds.insert(unlisted_key, false);
+        let mut flat = Vec::new();
+        flatten_subtree(
+            &root_node,
+            1,
+            "",
+            "0".into(),
+            0.0,
+            &HashSet::new(),
+            false,
+            &folds,
+            &mut |folder, _| {
+                (folder == root_path)
+                    .then(|| (root_data.heading.clone(), Rc::new(root_data.rows.clone())))
+            },
+            &mut flat,
+        );
+        let part2_row = flat.iter().find(|r| r.title == "Part2").unwrap();
+        assert_eq!(part2_row.count, 1);
+        assert!(!part2_row.unlisted);
+
+        let group_row = flat.iter().find(|r| r.kind == Kind::Group).unwrap();
+        assert_eq!(group_row.count, 1);
+        assert!(!group_row.unlisted);
+
+        let extra_row = flat.iter().find(|r| r.title == "Extra page").unwrap();
+        assert!(extra_row.unlisted);
+    }
+
+    type Read = HashMap<PathBuf, (Option<String>, Rc<Vec<Node>>)>;
+
+    fn read_folder(read: &mut Read, folder: &Path) {
+        let data = folder_data(folder).unwrap();
+        read.insert(folder.to_path_buf(), (data.heading, Rc::new(data.rows)));
+    }
+
+    /// The rows of the library at `root`, of which the folders in `read` are read.
+    fn library_rows(root: &Path, folds: &HashMap<String, bool>, read: &Read) -> Vec<FlatRow> {
+        let node = Node {
+            kind: Kind::Folder(root.to_path_buf()),
+            title: "Library".into(),
+            children: Vec::new(),
+            page_count: None,
+        };
+        let mut out = Vec::new();
+        flatten_subtree(
+            &node,
+            1,
+            "",
+            "0".into(),
+            0.0,
+            &HashSet::new(),
+            false,
+            folds,
+            &mut |folder, _| read.get(folder).cloned(),
+            &mut out,
+        );
+        out
+    }
+
+    #[test]
+    fn a_closed_folder_counts_the_pages_it_lists_when_open() {
+        let dir = fixture("closed-count");
+        let root = dir.path();
+        let (topic, plain) = (root.join("Topic"), root.join("Plain"));
+        std::fs::create_dir_all(&topic).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(
+            root.join("_目录.md"),
+            "- [Topic](Topic/_目录.md)\n  - [Inline](Topic/Inline.md)\n- [Plain](Plain/)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            topic.join("_目录.md"),
+            "- [Inline](Inline.md)\n  - [Under](Under.md)\n- [Own](Own.md)\n",
+        )
+        .unwrap();
+        for name in ["Inline", "Under", "Own", "Extra"] {
+            std::fs::write(topic.join(format!("{name}.md")), format!("# {name}\n")).unwrap();
+        }
+        std::fs::write(plain.join("a.md"), "# A\n").unwrap();
+        std::fs::write(plain.join("b.md"), "# B\n").unwrap();
+
+        let count = |rows: &[FlatRow], folder: &Path| {
+            let row = rows.iter().find(|r| matches!(&r.kind, Kind::Folder(p) if p == folder)).unwrap();
+            assert!(row.closed);
+            row.count
+        };
+        let mut folds = HashMap::new();
+        let mut read = Read::new();
+        read_folder(&mut read, root);
+        let rows = library_rows(root, &folds, &read);
+        // Topic's own pages may include the one nested under it: no number yet.
+        assert_eq!(count(&rows, &topic), 0);
+        assert_eq!(count(&rows, &plain), 2);
+
+        // What was read comes before what was counted earlier.
+        std::fs::write(plain.join("c.md"), "# C\n").unwrap();
+        read_folder(&mut read, &topic);
+        read_folder(&mut read, &plain);
+        let rows = library_rows(root, &folds, &read);
+        assert_eq!(count(&rows, &topic), 3);
+        assert_eq!(count(&rows, &plain), 3);
+
+        folds.insert(format!("folder:{}", lower(&topic)), false);
+        let rows = library_rows(root, &folds, &read);
+        let listed: Vec<&str> =
+            rows.iter().filter(|r| r.level == 3 && r.kind != Kind::Group).map(|r| r.title.as_str()).collect();
+        assert_eq!(listed, ["Inline", "Under", "Own"]);
+    }
+
+    #[test]
+    fn a_page_listed_levels_above_a_folder_is_left_out_and_not_counted() {
+        let dir = fixture("listed-above");
+        let root = dir.path();
+        let (a, b) = (root.join("A"), root.join("A").join("B"));
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(root.join("_目录.md"), "- [A](A/_目录.md)\n  - [Xx](A/B/Xx.md)\n").unwrap();
+        std::fs::write(a.join("_目录.md"), "- [B](B/_目录.md)\n").unwrap();
+        std::fs::write(b.join("_目录.md"), "- [Xx](Xx.md)\n- [Yy](Yy.md)\n").unwrap();
+        for name in ["Xx", "Yy"] {
+            std::fs::write(b.join(format!("{name}.md")), format!("# {name}\n")).unwrap();
+        }
+        let key = |folder: &Path| format!("folder:{}", lower(folder));
+        let count = |rows: &[FlatRow]| {
+            let row = rows.iter().find(|r| matches!(&r.kind, Kind::Folder(p) if *p == b)).unwrap();
+            assert!(row.closed);
+            row.count
+        };
+        let mut folds = HashMap::from([(key(&a), false)]);
+        let mut read = Read::new();
+        read_folder(&mut read, root);
+        read_folder(&mut read, &a);
+        // One of the two pages counted in B may be the one listed under A.
+        assert_eq!(count(&library_rows(root, &folds, &read)), 0);
+        read_folder(&mut read, &b);
+        assert_eq!(count(&library_rows(root, &folds, &read)), 1);
+
+        folds.insert(key(&b), false);
+        let rows = library_rows(root, &folds, &read);
+        let listed: Vec<(&str, usize)> = rows
+            .iter()
+            .filter(|r| r.level > 1 && r.kind != Kind::Group)
+            .map(|r| (r.title.as_str(), r.level))
+            .collect();
+        assert_eq!(listed, [("A", 2), ("Xx", 3), ("B", 3), ("Yy", 4)]);
+    }
+
+    #[test]
+    fn what_an_unlisted_folder_lists_is_listed() {
+        let dir = fixture("unlisted-folder");
+        let root = dir.path();
+        let zed = root.join("Zed");
+        std::fs::create_dir_all(&zed).unwrap();
+        std::fs::write(zed.join("_目录.md"), "- [One](One.md)\n").unwrap();
+        std::fs::write(zed.join("One.md"), "# One\n").unwrap();
+        std::fs::write(zed.join("Two.md"), "# Two\n").unwrap();
+        let mut read = Read::new();
+        read_folder(&mut read, root);
+        read_folder(&mut read, &zed);
+        let zed_key = format!("folder:{}", lower(&zed));
+        let folds = HashMap::from([
+            (format!("group:folder:{}", lower(root)), false),
+            (format!("group:{zed_key}"), false),
+            (zed_key, false),
+        ]);
+        let rows = library_rows(root, &folds, &read);
+        let folder = rows.iter().find(|r| matches!(&r.kind, Kind::Folder(p) if *p == zed)).unwrap();
+        assert!(folder.unlisted);
+        let unlisted = |title: &str| rows.iter().find(|r| r.title == title).unwrap().unlisted;
+        assert!(!unlisted("One"));
+        assert!(unlisted("Two"));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_wider_window_gives_unmeasured_rows_new_heights_and_keeps_the_place() {
+        use gpui::{ListOffset, size};
+
+        let dir = fixture("rescale");
+        // More rows than the list measures while idle: the far ones keep their estimates.
+        let index: String = (0..300).map(|n| format!("- [Note{n:03}](n{n:03}.md)\n")).collect();
+        std::fs::write(dir.path().join("_目录.md"), index).unwrap();
+        let root = dir.path().to_path_buf();
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (sc, vcx) = cx.add_window_view(move |_, cx| {
+            let mut s = StartContents::new(cx);
+            s.folds.clear();
+            s.roots = vec![root];
+            s
+        });
+        vcx.simulate_resize(size(px(900.0), px(400.0)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            sc.update(cx, |s, cx| {
+                s.list.scroll_to(ListOffset { item_ix: 100, offset_in_item: px(20.0) });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let state = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let s = sc.read(cx);
+                let far = s.list.item_span(290).expect("an estimate for every row").1;
+                (s.scale, s.list.logical_scroll_top(), f32::from(far))
+            })
+        };
+        let (small, _, far) = state(vcx);
+        assert!((far - indexrow::row_height(0.0, false, small)).abs() < 0.1, "{far}");
+
+        vcx.simulate_resize(size(px(1920.0), px(400.0)));
+        vcx.run_until_parked();
+        let (large, top, far) = state(vcx);
+        assert!(large > small);
+        assert!((far - indexrow::row_height(0.0, false, large)).abs() < 0.1, "{far} at {large}");
+        assert_eq!(top.item_ix, 100);
+        assert!((f32::from(top.offset_in_item) - 20.0 * large / small).abs() < 0.5, "{:?}", top.offset_in_item);
+    }
+
     #[cfg(feature = "shot")]
     #[test]
     fn pin_start_live_keys_offscreen_reveal_fold_scroll_anchor_and_depth_indent() {
+        use crate::shell_style::index_page as ix_css;
         use gpui::{ListOffset, size};
 
         let dir = Fixture(
