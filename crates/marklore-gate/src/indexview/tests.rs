@@ -2355,9 +2355,15 @@ mod suite {
         // The listing of the folder above counts the pages, and a large index is not read whole.
         let above = status_check_key(&dir.join("a"), "b/_目录.md");
         assert_eq!(checked_folder(&above, &b_index, true), linked("Own Heading", None));
+        let roundabout = status_check_key(&dir.join("a"), "../a/b/_目录.md");
+        assert_eq!(checked_folder(&roundabout, &b_index, true), linked("Own Heading", Some(1)));
         let large = format!("# Own Heading\n\n{}", "- [P](p.md)\n".repeat(6000));
         fs::write(&b_index, large).unwrap();
         assert_eq!(checked_folder(&key, &b_index, true), linked("Own Heading", None));
+        // A small second index does not get the large first one read.
+        let second = dir.join("a").join("b").join("SUMMARY.md");
+        fs::write(&second, "# Second\n\n- [P](p.md)\n").unwrap();
+        assert_eq!(checked_folder(&key, &second, true), linked("Own Heading", None));
         let mut row = make_entry_slot("alias", 1, true, false, "", None);
         if let IndexSlot::Entry(r) = &mut row {
             r.title = "Alias".into();

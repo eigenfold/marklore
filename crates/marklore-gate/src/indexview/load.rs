@@ -2394,16 +2394,18 @@ pub(super) fn seed_visible_status_checks_with_roots(
 /// The folder a checked local link reaches (#T308), at any depth: the folder
 /// of an explicit index file (`a/b/_目录.md`), or the target itself when it is
 /// a folder. Runs off the paint path, with the status checks. Its pages are not
-/// counted when it stands in the folder of `key` ([`status_check_key`]), whose
-/// listing counts them, or when its index is a large one.
+/// counted when the target in `key` ([`status_check_key`]) names a direct
+/// child, which the listing counts, or when its index is a large one.
 pub(super) fn checked_folder(key: &str, valid: &Path, index_file: bool) -> Option<LinkedFolder> {
     let dir = if index_file { valid.parent()? } else { valid };
     let meta = fs::symlink_metadata(dir).ok()?;
     (meta.is_dir() && !marklore_core::library::link(&meta)).then(|| {
-        let owner = key.split_once('|').map(|(owner, _)| owner.to_string());
-        let count = index_file
-            && dir.parent().map(path_lower) != owner
-            && fs::metadata(valid).is_ok_and(|m| m.len() <= marklore_core::library::LARGE_INDEX_BYTES);
+        let listed = key.split_once('|').is_some_and(|(_, target)| treeops::child_name(target).is_some());
+        // The index that is read, which may be another than the linked one.
+        let small = |index: PathBuf| {
+            fs::metadata(index).is_ok_and(|m| m.len() <= marklore_core::library::LARGE_INDEX_BYTES)
+        };
+        let count = index_file && !listed && treeops::find_index_file(dir).is_some_and(small);
         let (page_count, heading) = marklore_core::library::folder_meta(dir, count);
         LinkedFolder { name: heading.unwrap_or_else(|| marklore_core::library::path_display_name(dir)), page_count }
     })
