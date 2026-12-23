@@ -194,6 +194,8 @@ pub(crate) fn drop_replace_save_renames(batch: &mut Batch) {
     // When something new came to a path, and by which rename.
     let mut fills: HashMap<String, Vec<(usize, Option<usize>)>> = HashMap::new();
     let mut gone: Vec<Past> = Vec::new();
+    // The renames, up to each one, of the file it moved.
+    let mut moved: Vec<Past> = vec![Past::new(); ends.len()];
     for (when, c) in batch.changes.iter().enumerate() {
         let key = path_key(&c.path);
         match c.action {
@@ -220,6 +222,7 @@ pub(crate) fn drop_replace_save_renames(batch: &mut Batch) {
                     for past in &mut pasts {
                         past.push((when, ix));
                     }
+                    moved[ix] = pasts.concat();
                     at.entry(key.clone()).or_default().extend(pasts);
                 }
                 fills.entry(key).or_default().push((when, ix));
@@ -233,11 +236,13 @@ pub(crate) fn drop_replace_save_renames(batch: &mut Batch) {
             let fill = fills.get(&ends[ix].0).and_then(|f| {
                 f.iter().find(|(at, by)| *at > when && !past.iter().any(|(_, own)| Some(*own) == *by))
             });
-            let Some(&(filled, by)) = fill else { continue };
-            // Two notes that changed places are no save.
-            let swapped = by
-                .and_then(|by| fills.get(&ends[by].0))
-                .is_some_and(|f| f.iter().any(|(at, by)| *at > filled && by.is_some()));
+            let Some(&(_, by)) = fill else { continue };
+            // Notes that changed places are no save: another one went where this one had been.
+            let swapped = by.is_some_and(|by| {
+                moved[by].iter().any(|(left, ix)| {
+                    fills.get(&ends[*ix].0).is_some_and(|f| f.iter().any(|(at, by)| at > left && by.is_some()))
+                })
+            });
             if swapped {
                 continue;
             }
@@ -1603,6 +1608,8 @@ mod tests {
             &["a>b", "b>c", "d>b"],
             &["a>t", "b>a", "t>b"],
             &["a>t", "b>a", "t>b", "-b"],
+            &["a>t", "b>a", "t>b", "-a"],
+            &["a>t", "b>a", "c>b", "t>c", "-a"],
             // The old note is still there under its new name.
             &["a>b", "c>a"],
             // A backup that is kept, and a note deleted after its rename.

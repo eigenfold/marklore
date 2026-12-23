@@ -343,8 +343,7 @@ pub(super) struct Tree {
     folded_pages: HashSet<PathBuf>,
     unlisted_open: HashSet<PathBuf>,
     loading: HashSet<PathBuf>,
-    /// Listed folders the last read of which failed, and the retries made.
-    unread: HashMap<PathBuf, usize>,
+    unread: HashMap<PathBuf, tree_badges::Unread>,
     rows: Vec<Row>,
     hierarchy: HierarchyList,
     scroll: UniformListScrollHandle,
@@ -1112,7 +1111,10 @@ impl Tree {
                             }
                         }
                     }
-                    Err(e) => shell.show_toast(format!("{}: {e}", marklore_core::paths::display_path(&path)), false, cx),
+                    Err(e) => {
+                        tree.retry_listing(&path, fetch_gen, cx);
+                        shell.show_toast(format!("{}: {e}", marklore_core::paths::display_path(&path)), false, cx);
+                    }
                 }
                 if !cache_updates.is_empty() {
                     shell.notify_index_views_tree_cache_updated(&cache_updates, cx);
@@ -1629,7 +1631,7 @@ impl Shell {
         if other_formats != crate::settings::current().other_formats { return; }
         let (mut recovery_folders, mut cache_updates, mut again) = (Vec::new(), Vec::with_capacity(results.len()), Rechecks::default());
         for (folder, result, has_case_temps) in results {
-            if matches!(result, Some(Err(_))) { tree.retry_listing(&folder, cx); }
+            if matches!(result, Some(Err(_))) { tree.retry_listing(&folder, relist_gen, cx); }
             if let Some((folder, gen_opt, _)) = apply_folder_listing(&mut tree.children, &mut tree.applied_cache_gen, &mut tree.focused_folder, folder, relist_gen, result) {
                 tree.listing_landed(&folder, relist_gen, &mut again);
                 if has_case_temps && gen_opt.is_some() { recovery_folders.push(folder.clone()); }

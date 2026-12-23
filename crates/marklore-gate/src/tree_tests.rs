@@ -2536,18 +2536,33 @@ mod suite {
             w.draw(cx).clear(cx);
         });
 
+        // The answer to a request for `sub`: what is read now, or a timeout.
+        let answer = |s: &mut Shell, generation: u64, read: bool, cx: &mut Context<Shell>| {
+            let tree = s.tree.as_mut().unwrap();
+            tree.relisting += 1;
+            *tree.relisting_folders.entry(sub.clone()).or_default() += 1;
+            let epoch = tree.listing_epoch;
+            let other_formats = crate::settings::current().other_formats;
+            let result = if read {
+                tree_badges::load_folder_rows(&lib, &sub, other_formats, false, &[])
+            } else {
+                Some(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "network timeout")))
+            };
+            s.apply_relist_results(epoch, generation, other_formats, vec![(sub.clone(), result, false)], cx);
+        };
+        let retries = |s: &Shell| s.tree.as_ref().unwrap().unread.get(&sub).map(|u| u.made);
+
         // First relist fails with a transient timeout: cache and name prompt stay.
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| {
-                let (epoch, relist_gen) = {
-                    let tree = s.tree.as_mut().unwrap();
-                    tree.relisting += 1;
-                    *tree.relisting_folders.entry(sub.clone()).or_default() += 1;
-                    (tree.listing_epoch, tree.next_cache_gen())
-                };
-                let other_formats = crate::settings::current().other_formats;
-                let err = std::io::Error::new(std::io::ErrorKind::TimedOut, "network timeout");
-                s.apply_relist_results(epoch, relist_gen, other_formats, vec![(sub.clone(), Some(Err(err)), false)], cx);
+                let [older, newer, newest] = [(); 3].map(|_| s.tree.as_mut().unwrap().next_cache_gen());
+                answer(s, newer, false, cx);
+                assert_eq!(retries(s), Some(1));
+                // A late older answer does not stand for the one that failed, and a retry is
+                // set once at a time.
+                answer(s, older, true, cx);
+                answer(s, newest, false, cx);
+                assert_eq!(retries(s), Some(1));
             });
             w.draw(cx).clear(cx);
         });
@@ -2584,20 +2599,73 @@ mod suite {
             assert!(s.tree_input.read(cx).is_focused(w));
         });
 
-        // Once the folder is actually gone, relist cancels the name prompt.
-        std::fs::remove_dir_all(&sub).unwrap();
+        // Once the folder is actually gone, the retry cancels the name prompt and takes the
+        // folder's row away.
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| {
-                s.tree.as_mut().unwrap().relist(Some(vec![lib.clone(), sub.clone()]), cx);
+                let generation = s.tree.as_mut().unwrap().next_cache_gen();
+                answer(s, generation, false, cx);
             });
             w.draw(cx).clear(cx);
         });
+        std::fs::remove_dir_all(&sub).unwrap();
+        vcx.executor().advance_clock(std::time::Duration::from_secs(2));
         vcx.run_until_parked();
         vcx.update(|_, cx| {
             let s = shell.read(cx);
             assert!(s.tree.as_ref().unwrap().editing.is_none());
             assert!(s.tree_dialog.is_none());
             assert!(!s.tree.as_ref().unwrap().children.contains_key(&sub));
+            assert!(s.tree.as_ref().unwrap().find_folder_rows(&lib).unwrap().entries.iter().all(|e| e.name != "sub"));
+            assert!(retries(s).is_none());
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_name_box_stays_when_its_note_goes_under_a_folded_page() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = std::env::temp_dir().join("marklore-tree-name-folded").join("settings.cfg");
+        // A tree belongs to a shell, so the shell's own context builds it.
+        cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            let lib = PathBuf::from("vault");
+            let mut roots = LibraryRoots::default();
+            roots.add(lib.clone());
+            let mut tree = Tree::new(roots, cx);
+            let (page, note) = (lib.join("a.md"), lib.join("b.md"));
+            let listing = |depth: usize| FolderRows {
+                entries: vec![mk_entry(&lib, "a.md", "A", false, 0), mk_entry(&lib, "b.md", "B", false, depth)],
+                extra_notes: Vec::new(),
+                listed: None,
+                index_name: None,
+                index_missing: 0,
+                heading: None,
+                child_indexes: HashMap::new(),
+                listed_folders: HashSet::new(),
+                links: FolderLinks::default(),
+                cache_gen: 0,
+            };
+            tree.folded_pages.insert(page.clone());
+            tree.children.insert(lib.clone(), listing(0));
+            tree.editing = Some(TreeEditing::Rename(note));
+            tree.show_edited_row();
+            tree.rebuild();
+            assert!(tree.editing_target_present());
+            assert!(tree.folded_pages.contains(&page));
+
+            tree.children.insert(lib.clone(), listing(1));
+            tree.show_edited_row();
+            tree.rebuild();
+            assert!(tree.editing_target_present());
+            assert!(tree.folded_pages.is_empty());
+            Shell::new(None, Default::default(), style, "test-tree-name-folded", 100, settings_path, window, cx)
         });
     }
 }
