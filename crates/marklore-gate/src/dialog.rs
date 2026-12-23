@@ -1016,7 +1016,7 @@ mod tests {
 
     #[test]
     fn only_keys_that_type_pass_a_surface() {
-        let key = |text: &str, key_char: Option<&str>| {
+        let key = |text: &'static str, key_char: Option<&str>| {
             let mut k = Keystroke::parse(text).unwrap();
             k.key_char = key_char.map(str::to_string);
             types_text(&k)
