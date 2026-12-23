@@ -2208,7 +2208,7 @@ fn is_clipped(text_w: f32, box_w: f32) -> bool {
 
 /// `path` as the library names it: its root folder and the path below it,
 /// never a drive path.
-fn library_path(root: Option<&Path>, path: &Path) -> String {
+pub(crate) fn library_path(root: Option<&Path>, path: &Path) -> String {
     let name = |p: &Path| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned();
     match root.and_then(|r| Some((r, path.strip_prefix(r).ok()?))) {
         Some((r, rel)) if !rel.as_os_str().is_empty() => {

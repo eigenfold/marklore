@@ -125,6 +125,30 @@ mod suite {
         rest(vcx, grace * 2);
         assert_eq!(shown(vcx), None);
 
+        // The rows change places under a resting pointer: Ctrl opens the note
+        // that is there now.
+        vcx.simulate_mouse_move(on_a, None, Modifiers::default());
+        for (text, name) in
+            [("# Vault\n\n- [B](b.md)\n- [A](a.md)\n", "b.md"), ("# Vault\n\n- [A](a.md)\n- [B](b.md)\n", "a.md")]
+        {
+            vcx.update(|_, cx| ed.update(cx, |e, cx| e.replace_text_in_memory(text.into(), cx)));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.simulate_modifiers_change(ctrl);
+            rest(vcx, motion::LINK_PREVIEW_CTRL);
+            assert!(shown(vcx).is_some(), "no card for {name}");
+            let path = vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).active_path().map(|p| p.to_path_buf()));
+            assert_eq!(path.unwrap().file_name().unwrap(), name);
+            vcx.simulate_modifiers_change(Modifiers::default());
+            vcx.update(|_, cx| shell.read(cx).note_peek().clone().update(cx, |p, cx| p.close_contents(None, cx)));
+            vcx.simulate_mouse_move(beside, None, Modifiers::default());
+            rest(vcx, grace * 2);
+            vcx.simulate_mouse_move(on_a, None, Modifiers::default());
+        }
+        vcx.simulate_mouse_move(beside, None, Modifiers::default());
+        rest(vcx, grace * 2);
+        assert_eq!(shown(vcx), None);
+
         // An Edit click selects the row. Ctrl still works without a mouse move.
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
         vcx.run_until_parked();

@@ -1332,7 +1332,8 @@ impl Shell {
             focus: cx.focus_handle(),
             _observer: None,
         };
-        tab.sync_lazy_index_heading();
+        let root = self.library_root_for(&tab.path);
+        tab.sync_lazy_index_heading(root);
         tab
     }
 
@@ -2332,6 +2333,70 @@ mod tests {
                 assert!(s.tabs[ix].is_lazy());
                 s.hydrate_tab(ix, window, cx).unwrap();
                 assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "Summary Heading");
+            });
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn lazy_index_tabs_follow_the_disk_and_a_shared_name_shows_the_path() {
+        use crate::watch::{Action, Batch, Change};
+        let dir = std::env::temp_dir().join(format!("marklore-lazy-index-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("both");
+        std::fs::create_dir_all(&folder).unwrap();
+        let paths = [folder.join("_目录.md"), folder.join("SUMMARY.md")];
+        std::fs::write(&paths[0], "# Dir\n").unwrap();
+        std::fs::write(&paths[1], "# Summary\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+        });
+        let first = vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                let first = s.tabs.len();
+                for path in &paths {
+                    let state = TabState {
+                        path: path.clone(),
+                        folds: vec![],
+                        group_id: None,
+                        caret: None,
+                        block: 0,
+                        file_draft: None,
+                        ..sample().tabs.remove(0)
+                    };
+                    let tab = s.make_lazy_tab(path.clone(), state, cx);
+                    s.tabs.push(tab);
+                }
+                first
+            })
+        });
+        let prompts = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| [0, 1].map(|i| shell.read(cx).close_prompt_message(first + i)))
+        };
+        assert_eq!(prompts(vcx), ["Dir", "Summary"]);
+
+        // One page changes on disk, then both lose their headings.
+        let change = |path: &PathBuf| Change { path: path.clone(), action: Action::Modified };
+        std::fs::write(&paths[1], "# Changed\n").unwrap();
+        let batch = Batch { changes: vec![change(&paths[1])], ..Batch::default() };
+        vcx.update(|window, cx| shell.update(cx, |s, cx| s.on_disk_batch(batch, window, cx)));
+        vcx.run_until_parked();
+        assert_eq!(prompts(vcx), ["Dir", "Changed"]);
+        for path in &paths {
+            std::fs::write(path, "- [A](a.md)\n").unwrap();
+        }
+        let batch = Batch { rescan: true, ..Batch::default() };
+        vcx.update(|window, cx| shell.update(cx, |s, cx| s.on_disk_batch(batch, window, cx)));
+        vcx.run_until_parked();
+        assert_eq!(prompts(vcx), paths.each_ref().map(|p| format!("both\n{}", crate::ai_settings::plain(p))));
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, _| {
+                assert!(s.tabs[first..].iter().all(|t| t.is_lazy()));
             });
         });
         let _ = std::fs::remove_dir_all(&dir);
