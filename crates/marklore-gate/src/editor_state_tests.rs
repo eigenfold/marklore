@@ -35,7 +35,7 @@ pub(crate) fn test_editor_in_window(
     window.root(cx).unwrap()
 }
 
-fn test_style() -> crate::textblock::TextStyle {
+pub(crate) fn test_style() -> crate::textblock::TextStyle {
     let font = gpui::font("sans");
     crate::textblock::TextStyle {
         font: font.clone(),

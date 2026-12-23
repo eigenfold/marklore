@@ -625,6 +625,8 @@ pub(crate) fn render_anchor_dialog_card(
                         .rounded(px(radius::SM))
                         .flex()
                         .items_center()
+                        .relative()
+                        .children(crate::dialog::focus_target(field.read(cx).is_focused(window)))
                         .child(field.clone()),
                 ),
         )

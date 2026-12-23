@@ -649,7 +649,6 @@ pub(crate) struct MultiExportDialog {
     pub(crate) open_dropdown: Option<AdvancedDropdown>,
     pub(crate) dropdown_highlight: usize,
     pub(crate) kb_focus: Option<MultiExportFocus>,
-    reveal_focus: bool,
     pub(super) theme_select_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) paper_select_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(super) active_info: Option<ExportInfoTip>,
@@ -781,7 +780,6 @@ impl MultiExportDialog {
             open_dropdown: None,
             dropdown_highlight: 0,
             kb_focus: None,
-            reveal_focus: false,
             theme_select_bounds: Rc::new(Cell::new(None)),
             paper_select_bounds: Rc::new(Cell::new(None)),
             active_info: None,
@@ -1256,7 +1254,6 @@ impl MultiExportDialog {
         let prev = self.kb_focus;
         let order = self.focus_order();
         self.kb_focus = step_focus_target(&order, self.kb_focus, back);
-        self.reveal_focus = true;
         if self.kb_focus == Some(MultiExportFocus::Checklist) && let Some(ix) = self.list_cursor {
             self.hierarchy.reveal_index(ix);
         }
@@ -1295,7 +1292,6 @@ impl MultiExportDialog {
             return false;
         };
         self.list_cursor = Some(next);
-        self.reveal_focus = true;
         true
     }
 
@@ -1373,7 +1369,6 @@ impl MultiExportDialog {
                 _ => return false,
             }
         }
-        self.reveal_focus = true;
         true
     }
 

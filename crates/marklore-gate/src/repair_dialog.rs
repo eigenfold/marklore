@@ -157,6 +157,7 @@ pub(super) fn render_repair_dialog_card(
             let watch_cb = actions.on_watch_peek.clone();
             let mut row = div()
                 .id(("repair-cand", ix))
+                .children(crate::dialog::focus_target(is_sel))
                 .relative()
                 .px(px(crate::shell_style::space::S2))
                 .py(px(crate::shell_style::space::S1))
