@@ -154,10 +154,18 @@ pub(crate) fn preview_path_label(path: &Path, library_root: Option<&Path>) -> St
     shown
 }
 
-/// The header names the note by its file name (`link-preview.js`: `doc.name`).
+/// The header names the note by its file name (`link-preview.js`: `doc.name`),
+/// or an index page by its heading, else its folder's name.
+pub(super) fn preview_name_with_heading(path: &Path, heading: Option<&str>) -> String {
+    marklore_core::library::index_page_name(path, heading)
+        .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| crate::appshell::UNTITLED.to_string())
+}
+
+/// The name while the note's heading is not known.
 pub(super) fn preview_name(path: &Path) -> String {
-    path.file_name()
-        .map_or_else(|| crate::appshell::UNTITLED.to_string(), |n| n.to_string_lossy().into_owned())
+    preview_name_with_heading(path, None)
 }
 
 pub(super) fn advance_past_anchor_only_path(
@@ -739,7 +747,12 @@ fn finish_prepared_from_bundle(
         }
     }
     let initial_offset = initial_target_offset(&bundle.places, target_path.as_ref());
-    let name = preview_name(&path);
+    let name = if bundle.is_partial {
+        marklore_core::library::index_page_label(&path).unwrap_or_else(|| preview_name(&path))
+    } else {
+        let heading = marklore_core::breadcrumb::leading_h1_title(&bundle.doc);
+        preview_name_with_heading(&path, heading.as_deref())
+    };
     let path_label = preview_path_label(&path, library_root);
     #[cfg(not(feature = "shot"))]
     let _ = timing;

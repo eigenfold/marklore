@@ -1559,6 +1559,87 @@ mod tests {
     }
 
     #[test]
+    fn image_addresses_ending_in_backslash_round_trip_in_markdown_and_html() {
+        for addr in [r"a\", r"dir\sub\", r"a b\", r"a(1)\"] {
+            // Markdown single image.
+            let mut doc = Document::open("![A](a.png)\n");
+            let edit = edit_image_attrs(&doc, place(0, None, 0), addr, "A", "").expect("md edit");
+            edit.apply(&mut doc);
+            let saved = doc.save();
+            let reopened = Document::open(&saved);
+            assert_eq!(reopened.blocks.len(), 1, "{addr:?}: {saved:?}");
+            assert_eq!(
+                document_image_raw_attrs(&reopened, &place(0, None, 0)),
+                Some((addr.to_string(), "A".to_string(), String::new())),
+                "{addr:?}: {saved:?}"
+            );
+
+            // HTML image and aligned HTML image.
+            for (src, html_addr) in [
+                ("<img src=\"a.png\" alt=\"A\" width=\"60%\">\n", addr),
+                ("<p align=\"right\"><img src=\"a.png\" alt=\"A\" width=\"40%\"></p>\n", addr),
+            ] {
+                let mut hdoc = Document::open(src);
+                let hedit = edit_image_attrs(&hdoc, place(0, None, 0), html_addr, "A", "").expect("html edit");
+                hedit.apply(&mut hdoc);
+                let hsaved = hdoc.save();
+                let hreopened = Document::open(&hsaved);
+                assert_eq!(hreopened.blocks.len(), 1, "{html_addr:?}: {hsaved:?}");
+                assert_eq!(
+                    document_image_raw_attrs(&hreopened, &place(0, None, 0)),
+                    Some((html_addr.to_string(), "A".to_string(), String::new())),
+                    "{html_addr:?}: {hsaved:?}"
+                );
+            }
+
+            // Direct write_image round-trip for both Markdown and HTML forms.
+            for width in [None, Some("50%".to_string())] {
+                let written = crate::imglayout::write_image(&LineImage {
+                    src: addr.to_string(),
+                    alt: "A".to_string(),
+                    title: None,
+                    width,
+                    align: None,
+                });
+                let mut blocks = read::parse_blocks(&written);
+                assert_eq!(blocks.len(), 1, "{addr:?}: {written:?}");
+                let line = crate::imglayout::raw_line_of(&blocks.pop().unwrap()).expect("image line");
+                assert_eq!(line.images[0].src, addr, "{written:?}");
+            }
+        }
+
+        // Markdown multi-image line preserves the sibling image.
+        check(
+            "![A](a.png) ![B](b.png)\n",
+            "![A](a\\\\) ![B](b.png)\n",
+            |doc| edit_image_attrs(doc, place(0, None, 0), r"a\", "A", ""),
+        );
+
+        // Markdown image with title keeps both the escaped address and title across a subsequent alt edit.
+        let mut tdoc = Document::open("![A](a.png \"Cap\")\n");
+        edit_image_attrs(&tdoc, place(0, None, 0), r"a\", "A", "Cap").unwrap().apply(&mut tdoc);
+        assert_eq!(tdoc.save(), "![A](a\\\\ \"Cap\")\n");
+        let mut tdoc = Document::open(&tdoc.save());
+        assert_eq!(
+            document_image_raw_attrs(&tdoc, &place(0, None, 0)),
+            Some((r"a\".to_string(), "A".to_string(), "Cap".to_string()))
+        );
+        edit_image_attrs(&tdoc, place(0, None, 0), r"a\", "B", "Cap").unwrap().apply(&mut tdoc);
+        assert_eq!(tdoc.save(), "![B](a\\\\ \"Cap\")\n");
+        assert_eq!(
+            document_image_raw_attrs(&Document::open(&tdoc.save()), &place(0, None, 0)),
+            Some((r"a\".to_string(), "B".to_string(), "Cap".to_string()))
+        );
+
+        // Reference image rewritten inline escapes the trailing backslash.
+        check(
+            "![A][r]\n\n[r]: a.png\n",
+            "![A](a\\\\)\n\n[r]: a.png\n",
+            |doc| edit_image_attrs(doc, place(0, None, 0), r"a\", "A", ""),
+        );
+    }
+
+    #[test]
     fn remove_image_handles_single_multi_row_and_columns() {
         check("![A](a.png)\n", "\n", |doc| remove_image(doc, place(0, None, 0), Document::open));
         check("Keep\n\n![A](a.png)\n\nTail\n", "Keep\n\nTail\n", |doc| {

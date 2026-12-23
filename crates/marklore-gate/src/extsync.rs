@@ -98,8 +98,15 @@ pub struct DiskState {
     conflict_focuses: std::cell::RefCell<Option<[FocusHandle; 3]>>,
     /// Active off-UI `Ctrl+R` / conflict-load disk reads per tab editor.
     manual_refresh_tasks: HashMap<EntityId, Task<()>>,
+    /// Active off-UI rereads after a tree rewrite, one replaceable task per tab.
+    reread_tasks: HashMap<EntityId, (u64, Task<()>)>,
+    reread_seq: u64,
     /// Completed manual disk refreshes (for scripts).
     pub(crate) manual_refreshes: u64,
+    #[cfg(test)]
+    pub(crate) follow_disk_calls: u64,
+    #[cfg(test)]
+    pub(crate) disk_checks: u64,
 }
 
 impl DiskState {
@@ -131,6 +138,64 @@ impl DiskState {
     pub(crate) fn end_focus_check(&mut self) {
         self.focus_check_in_flight = false;
     }
+
+    pub(crate) fn clear_conflict_and_reread(&mut self, id: EntityId) {
+        self.conflicts.remove(&id);
+        self.reread_tasks.remove(&id);
+    }
+
+    pub(crate) fn start_reread(&mut self, id: EntityId, build: impl FnOnce(u64) -> Task<()>) -> u64 {
+        self.reread_seq = self.reread_seq.wrapping_add(1);
+        let seq = self.reread_seq;
+        self.reread_tasks.insert(id, (seq, build(seq)));
+        seq
+    }
+
+    pub(crate) fn finish_reread(&mut self, id: EntityId, seq: u64) -> bool {
+        if self.reread_tasks.get(&id).is_some_and(|(cur, _)| *cur == seq) {
+            self.reread_tasks.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Replaces any in-flight rewrite reread for `id` with `read` so only the
+/// newest read can apply against `expected_text`.
+pub(crate) fn reread_rewritten_editor_from(
+    disk: &mut DiskState,
+    id: EntityId,
+    path: PathBuf,
+    expected_text: String,
+    read: Task<Option<String>>,
+    cx: &mut Context<Shell>,
+) {
+    disk.start_reread(id, |seq| {
+        cx.spawn(async move |shell, cx| {
+            let text = read.await;
+            let _ = shell.update(cx, |shell, cx| {
+                if shell.disk.finish_reread(id, seq)
+                    && let Some(text) = text
+                    && let Some(ix) = shell.index_of(id)
+                    && shell.tabs[ix].path == path
+                    && let Some(ed) = shell.tabs[ix].editor()
+                    && ed.update(cx, |ed, cx| {
+                        crate::treedialogs::reload_clean_editor(
+                            ed,
+                            &path,
+                            Some(&expected_text),
+                            &text,
+                            cx,
+                        )
+                    })
+                {
+                    shell.disk.conflicts.remove(&id);
+                    cx.notify();
+                }
+            });
+        })
+    });
 }
 
 /// The disk's newer version of a note with unsaved edits.
@@ -368,7 +433,7 @@ pub(crate) fn editor_dirty_for_sync(e: &Editor, cx: &App) -> bool {
         e.marked.is_some(),
         e.prop_card.editing.is_some(),
         e.math_pop.is_some(),
-        e.index_view.as_ref().is_some_and(|ix| ix.title_edit.is_some()),
+        e.index_view.as_ref().is_some_and(|ix| ix.has_inline_edit()),
         e.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some()),
         e.modes.source_pending(),
     ) || e.image_box_typed(cx)
@@ -455,27 +520,38 @@ fn watch_key(path: &Path) -> String {
 }
 
 /// Whether a target path key is covered by a watched folder in `watched`:
-/// recursive watches skip hidden/ignored segments and paths traversing a
-/// symlinked directory (`via_link`); non-recursive watches cover direct
-/// non-hidden children only (#T358, #T368).
-fn target_covered(watched: &[(String, bool)], key: &str, via_link: bool) -> bool {
+/// recursive watches skip paths traversing a symlinked directory (`via_link`),
+/// and when a folder is compared with its last look instead of reported by the
+/// system (`!reports_hidden`, `Watcher::reports_hidden`) hidden/ignored segments;
+/// non-recursive watches cover direct children only (and non-hidden ones when
+/// `!reports_hidden`) (#T358, #T368).
+fn target_covered(
+    watched: &[(String, bool)],
+    key: &str,
+    via_link: bool,
+    reports_hidden: bool,
+) -> bool {
     watched.iter().any(|(w, recursive)| {
-        let Some(rest) = key.strip_prefix(w.as_str()).and_then(|r| r.strip_prefix('/')) else { return false };
+        let Some(rest) = key.strip_prefix(w.as_str()).and_then(|r| r.strip_prefix('/')) else {
+            return false;
+        };
         if *recursive {
-            !via_link && !rest.split('/').any(skipped_name)
+            !via_link && (reports_hidden || !rest.split('/').any(skipped_name))
         } else {
-            !rest.contains('/') && !skipped_name(rest)
+            !rest.contains('/') && (reports_hidden || !skipped_name(rest))
         }
     })
 }
 
 /// Whether a library watch covers a directory listed by the tree, which does
-/// not follow links when listing directories.
+/// not follow links when listing directories. Keeps polling-based hidden-folder
+/// exclusions so a cached skipped folder retains a direct watch if the library
+/// root falls back to polling.
 pub(crate) fn library_watch_coverage(roots: &[PathBuf]) -> impl Fn(&Path) -> bool {
     let watched: Vec<_> = roots.iter().map(|root| (watch_key(root), true)).collect();
     move |folder| {
         let key = watch_key(folder);
-        watched.iter().any(|(root, _)| root == &key) || target_covered(&watched, &key, false)
+        watched.iter().any(|(root, _)| root == &key) || target_covered(&watched, &key, false, false)
     }
 }
 
@@ -484,13 +560,14 @@ pub(crate) fn library_watch_coverage(roots: &[PathBuf]) -> impl Fn(&Path) -> boo
 /// so disagreeing or fresher checks are never overwritten (#T358, #T368).
 pub fn uncovered_targets<'a>(
     want: &BTreeSet<(PathBuf, bool)>,
+    reports_hidden: bool,
     targets: impl Iterator<Item = (&'a Path, TargetRule, bool, u64, bool)>,
 ) -> BTreeMap<(PathBuf, TargetRule), TargetExpect> {
     let watched: Vec<(String, bool)> = want.iter().map(|(w, recursive)| (watch_key(w), *recursive)).collect();
     let mut out: BTreeMap<(PathBuf, TargetRule), TargetExpect> = BTreeMap::new();
     for (path, rule, exists, obs_gen, via_link) in targets {
         let k = watch_key(path);
-        if !target_covered(&watched, &k, via_link) {
+        if !target_covered(&watched, &k, via_link, reports_hidden) {
             out.entry((path.to_path_buf(), rule)).or_default().observe(exists, obs_gen);
         }
     }
@@ -622,7 +699,9 @@ impl Shell {
     /// The folders listed and the entries counted may have changed: what is
     /// watched and polled follows them (#T356, #T358).
     pub(crate) fn recheck_badges(&mut self, again: crate::tree::Rechecks, cx: &mut Context<Self>) {
-        self.follow_disk(cx);
+        if again.follow_disk {
+            self.follow_disk(cx);
+        }
         if again.is_empty() {
             return;
         }
@@ -692,6 +771,13 @@ impl Shell {
         })
         .detach();
     }
+    /// Leaves a test's batches as the only news from the disk.
+    #[cfg(test)]
+    pub(crate) fn stop_disk_watch(&mut self) {
+        self.disk.watcher = None;
+        self.disk._task = None;
+    }
+
     /// Starts following the library and the open notes' folders.
     pub(crate) fn start_disk_watch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (watcher, inbox): (Watcher, Inbox) = Watcher::new();
@@ -764,27 +850,35 @@ impl Shell {
         if self.disk.watcher.is_none() {
             return;
         }
+        #[cfg(test)]
+        {
+            self.disk.follow_disk_calls += 1;
+        }
         let roots = self.roots();
         let tabs: Vec<(PathBuf, bool, Vec<PathBuf>)> = self
             .tabs
             .iter()
-            .filter(|t| !t.untitled)
-            .filter_map(|t| {
-                let ed = t.editor()?.read(cx);
-                let watch_path = if ed.is_generated_index() {
-                    t.path.join("_")
+            .filter(|t| !t.untitled && !t.is_start())
+            .map(|t| {
+                if let Some(ed) = t.editor().map(|e| e.read(cx)) {
+                    let watch_path = if ed.is_generated_index() {
+                        t.path.join("_")
+                    } else {
+                        t.path.clone()
+                    };
+                    (watch_path, ed.is_index_view(), ed.loaded_index_subfolders())
                 } else {
-                    t.path.clone()
-                };
-                Some((
-                    watch_path,
-                    ed.is_index_view(),
-                    ed.loaded_index_subfolders(),
-                ))
+                    let watch_path = if t.is_generated_folder(cx) {
+                        t.path.join("_")
+                    } else {
+                        t.path.clone()
+                    };
+                    (watch_path, false, Vec::new())
+                }
             })
             .collect();
         let mut want = desired_disk_watches(&roots, &tabs);
-        let index_targets: Vec<(PathBuf, TargetRule, bool, u64)> = self
+        let index_targets: Vec<(PathBuf, TargetRule, bool, u64, bool)> = self
             .tabs
             .iter()
             .filter_map(|t| t.editor())
@@ -805,7 +899,7 @@ impl Shell {
         }
         let all_targets: Vec<(&Path, TargetRule, bool, u64, bool)> = index_targets
             .iter()
-            .map(|(p, rule, was, obs_gen)| (p.as_path(), rule.clone(), *was, *obs_gen, false))
+            .map(|(p, rule, was, obs_gen, via)| (p.as_path(), rule.clone(), *was, *obs_gen, *via))
             .chain(
                 self.tree
                     .iter()
@@ -813,10 +907,12 @@ impl Shell {
                     .map(|(p, was, via, obs_gen)| (p, TargetRule::Badge, was, obs_gen, via)),
             )
             .collect();
+        let mut reports_hidden = false;
         let dropped = if let Some(w) = self.disk.watcher.as_mut() {
             w.follow(&want);
+            reports_hidden = w.reports_hidden();
             let (covered, pending) = w.poll_coverage();
-            let polled = uncovered_targets(&covered, all_targets.iter().map(|(p, r, w, g, v)| (*p, r.clone(), *w, *g, *v)));
+            let polled = uncovered_targets(&covered, reports_hidden, all_targets.iter().map(|(p, r, w, g, v)| (*p, r.clone(), *w, *g, *v)));
             if !pending.is_empty() && !polled.is_empty() && self.disk.handoff.is_none() {
                 let wait = cx.background_executor().spawn(async move {
                     for start in pending {
@@ -845,7 +941,7 @@ impl Shell {
         let watched: Vec<(String, bool)> = want.iter().map(|(w, rec)| (watch_key(w), *rec)).collect();
         let still_covered: HashSet<String> = all_targets
             .iter()
-            .filter(|(p, _, _, _, via)| target_covered(&watched, &watch_key(p), *via))
+            .filter(|(p, _, _, _, via)| target_covered(&watched, &watch_key(p), *via, reports_hidden))
             .map(|(p, _, _, _, _)| watch_key(p))
             .collect();
         let handoff: Vec<PathBuf> = dropped.into_iter().filter(|p| still_covered.contains(&watch_key(p))).collect();
@@ -854,22 +950,23 @@ impl Shell {
         }
     }
 
-    pub(crate) fn on_disk_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_disk_batch(&mut self, mut batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
         let roots = self.roots();
         let paths: Vec<PathBuf> = self
             .tabs
             .iter()
             .map(|t| {
-                if t.editor().is_some() && !t.is_generated_folder(cx) {
+                if !t.is_start() && !t.untitled && !t.is_generated_folder(cx) {
                     t.path.clone()
                 } else {
                     PathBuf::new()
                 }
             })
             .collect();
+        crate::watch::drop_replace_save_renames(&mut batch, &paths);
         let plan = plan(&batch, &roots, &paths);
-        self.reread_lazy_headings(&batch, cx);
         let mut moved_pairs = Vec::new();
+        let mut moved_lazy_index_ids = Vec::new();
         let mut root_changed = false;
         for (ix, to) in &plan.moved {
             let next_root = self.library_root_for(to).map(Path::to_owned);
@@ -887,8 +984,25 @@ impl Shell {
                 tab.invalidate_index_heading();
                 tab.sync_index_heading(cx);
                 self.attach_missing_library_index(&ed, cx);
+            } else if tab.is_lazy() {
+                let was_index = tab.is_index_page();
+                moved_pairs.push((tab.path.clone(), to.clone()));
+                tab.remap_lazy_path(to.clone());
+                let is_index = tab.is_index_page();
+                if was_index || is_index {
+                    if let Some(fd) = tab.lazy_state().and_then(|st| st.file_draft.as_ref()) {
+                        tab.index_heading = is_index
+                            .then(|| marklore_core::treeops::leading_heading(&fd.text).map(|h| h.title))
+                            .flatten();
+                    } else if !is_index {
+                        tab.index_heading = None;
+                    } else {
+                        moved_lazy_index_ids.push(tab.id);
+                    }
+                }
             }
         }
+        self.reread_lazy_headings(&batch, &moved_lazy_index_ids, cx);
         // One at a time: a second rename may start where the first one ended.
         for (from, to) in &plan.followed {
             let step = [(from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())];
@@ -902,11 +1016,27 @@ impl Shell {
             self.follow_active_tree(cx);
             self.recent_moved(&moved_pairs);
             self.follow_disk(cx);
+            self.schedule_session_save(cx);
+            cx.notify();
+        } else if batch.rescan {
+            // A folder may now be watched another way than before.
+            self.follow_disk(cx);
         }
         let mut extra_folders = BTreeSet::new();
         let mut parent_rows = Vec::new();
+        let mut moved_tree_dirs = Vec::new();
+        if !batch.renames.is_empty() {
+            for (f, t) in &batch.renames {
+                let step = [(f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned())];
+                crate::tree::remap_name_prompt(&mut self.tree_dialog, &step);
+            }
+            if let Some(tree) = self.tree.as_mut() {
+                moved_tree_dirs = tree.follow_moves(&batch.renames);
+            }
+        }
         if !plan.relist_all && let Some(tree) = self.tree.as_ref() {
             extra_folders = plan.relist.clone();
+            extra_folders.extend(moved_tree_dirs);
             if let Some(outside) = &tree.outside {
                 extra_folders.extend(outside_relist(outside, &roots, &batch.changes));
             }
@@ -1020,7 +1150,7 @@ impl Shell {
 
     /// Reads the headings of the index pages `batch` touched again, off the
     /// UI thread, for tabs that have not loaded their page yet.
-    fn reread_lazy_headings(&self, batch: &Batch, cx: &mut Context<Self>) {
+    fn reread_lazy_headings(&self, batch: &Batch, moved_ids: &[crate::tabs::TabId], cx: &mut Context<Self>) {
         let touched = |path: &Path| {
             batch.rescan
                 || batch.changes.iter().any(|c| {
@@ -1031,7 +1161,7 @@ impl Shell {
             .tabs
             .iter()
             .filter(|t| t.is_index_page() && t.lazy_state().is_some_and(|st| st.file_draft.is_none()))
-            .filter(|t| touched(&t.path))
+            .filter(|t| moved_ids.contains(&t.id) || touched(&t.path))
             .map(|t| (t.id, t.path.clone(), self.library_root_for(&t.path).map(Path::to_path_buf)))
             .collect();
         if pages.is_empty() {
@@ -1154,6 +1284,10 @@ impl Shell {
     }
 
     fn apply_disk_inner(&mut self, id: EntityId, disk: Disk, manual: bool, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.disk.disk_checks += 1;
+        }
         let Some(ix) = self.index_of(id) else { return };
         let Some(ed) = self.tabs[ix].editor().cloned() else { return };
         let active = self.active == Some(ix);
@@ -1944,22 +2078,33 @@ mod tests {
             ("/library/m.md", true),
             ("/elsewhere/m.md", false),
         ];
-        let polled = uncovered_targets(
-            &want,
-            targets.iter().map(|(p, was)| (Path::new(*p), TargetRule::Badge, *was, 1, false)),
-        );
-        let expect: BTreeMap<(PathBuf, TargetRule), TargetExpect> = [
-            ("/lib/.drafts/n.md", false),
-            ("/lib/a/node_modules", false),
-            ("/out/.m.md", false),
-            ("/out/sub/m.md", false),
-            ("/library/m.md", true),
-            ("/elsewhere/m.md", false),
-        ]
-        .into_iter()
-        .map(|(p, was)| ((PathBuf::from(p), TargetRule::Badge), TargetExpect::from_obs(was, 1)))
-        .collect();
-        assert_eq!(polled, expect);
+        for reports_hidden in [true, false] {
+            let polled = uncovered_targets(
+                &want, reports_hidden,
+                targets.iter().map(|(p, was)| (Path::new(*p), TargetRule::Badge, *was, 1, false)),
+            );
+            let expected: &[(&str, bool)] = if reports_hidden {
+                &[
+                    ("/out/sub/m.md", false),
+                    ("/library/m.md", true),
+                    ("/elsewhere/m.md", false),
+                ]
+            } else {
+                &[
+                    ("/lib/.drafts/n.md", false),
+                    ("/lib/a/node_modules", false),
+                    ("/out/.m.md", false),
+                    ("/out/sub/m.md", false),
+                    ("/library/m.md", true),
+                    ("/elsewhere/m.md", false),
+                ]
+            };
+            let expect: BTreeMap<(PathBuf, TargetRule), TargetExpect> = expected
+                .iter()
+                .map(|(p, was)| ((PathBuf::from(p), TargetRule::Badge), TargetExpect::from_obs(*was, 1)))
+                .collect();
+            assert_eq!(polled, expect);
+        }
     }
 
     #[test]
@@ -2127,7 +2272,7 @@ mod tests {
         let want = BTreeSet::new();
         let p = PathBuf::from("/outside/x.md");
         let polled = uncovered_targets(
-            &want,
+            &want, true,
             [
                 (p.as_path(), TargetRule::Badge, false, 1, false),
                 (p.as_path(), TargetRule::Badge, true, 2, false),
@@ -2140,7 +2285,7 @@ mod tests {
             vec![crate::watch::Change { path: p.clone(), action: Action::Added }]
         );
         let polled_rev = uncovered_targets(
-            &want,
+            &want, true,
             [
                 (p.as_path(), TargetRule::Badge, true, 1, false),
                 (p.as_path(), TargetRule::Badge, false, 2, false),
@@ -2488,5 +2633,484 @@ mod tests {
             .unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hidden_folder_is_covered_only_when_the_system_reports_it() {
+        let watched = vec![("/lib".to_string(), true), ("/out".to_string(), false)];
+        assert!(target_covered(&watched, "/lib/.drafts/n.md", false, true));
+        assert!(!target_covered(&watched, "/lib/.drafts/n.md", false, false));
+        assert!(!target_covered(&watched, "/lib/.drafts/n.md", true, true));
+        assert!(target_covered(&watched, "/lib/a/node_modules/x.md", false, true));
+        assert!(!target_covered(&watched, "/lib/a/node_modules/x.md", false, false));
+        assert!(target_covered(&watched, "/out/.m.md", false, true));
+        assert!(!target_covered(&watched, "/out/.m.md", false, false));
+        assert!(!target_covered(&watched, "/out/sub/m.md", false, true));
+        assert!(!target_covered(&watched, "/elsewhere/m.md", false, true));
+    }
+
+    #[test]
+    fn index_link_target_via_link_stays_polled_under_recursive_watch() {
+        let want = BTreeSet::from([(PathBuf::from("/lib"), true)]);
+        let rule = TargetRule::IndexLink { library_root: None, file_only: false };
+        let via = PathBuf::from("/lib/shared/n.md");
+        let normal = PathBuf::from("/lib/normal/m.md");
+        let polled = uncovered_targets(
+            &want, true,
+            [
+                (via.as_path(), rule.clone(), true, 1, true),
+                (normal.as_path(), rule.clone(), true, 1, false),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            polled,
+            BTreeMap::from([((via, rule), TargetExpect::from_obs(true, 1))])
+        );
+    }
+
+    #[cfg(feature = "shot")]
+    fn try_link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                return true;
+            }
+            let target_plain = marklore_core::paths::strip_verbatim_path(target);
+            let link_plain = marklore_core::paths::strip_verbatim_path(link);
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link_plain.as_ref())
+                .arg(target_plain.as_ref())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn recheck_badges_skips_unchanged_watch_sync_while_in_place_edit_reloads_tab() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-recheck", &SEQ);
+        let base = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
+        let lib = base.join("lib");
+        let plain = lib.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let note = lib.join("note.md");
+        std::fs::write(&note, "# Note\n\nv1\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            true,
+        );
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![note.clone()], w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let (follow_before, checks_before) = shell
+            .update(&mut cx, |s, _, _| (s.disk.follow_disk_calls, s.disk.disk_checks))
+            .unwrap();
+        shell
+            .update(&mut cx, |s, _, cx| {
+                s.recheck_badges(crate::tree::Rechecks::default(), cx);
+                s.tree.as_mut().unwrap().relist(Some(vec![plain.clone()]), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (follow_unchanged, checks_unchanged) = shell
+            .update(&mut cx, |s, _, _| (s.disk.follow_disk_calls, s.disk.disk_checks))
+            .unwrap();
+        assert_eq!(follow_unchanged, follow_before);
+        assert_eq!(checks_unchanged, checks_before);
+
+        std::fs::write(&note, "# Note\n\nv2\n").unwrap();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.on_disk_batch(
+                    batch(vec![Change { path: note.clone(), action: Action::Modified }]),
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (follow_after_edit, checks_after_edit, text_after_edit) = shell
+            .update(&mut cx, |s, _, cx| {
+                let text = s.editor().unwrap().read(cx).file_text();
+                (s.disk.follow_disk_calls, s.disk.disk_checks, text)
+            })
+            .unwrap();
+        assert_eq!(follow_after_edit, follow_before);
+        assert_eq!(checks_after_edit, checks_before + 1);
+        assert_eq!(text_after_edit, "# Note\n\nv2\n");
+
+        shell
+            .update(&mut cx, |s, _, cx| {
+                s.recheck_badges(
+                    crate::tree::Rechecks { follow_disk: true, ..Default::default() },
+                    cx,
+                );
+            })
+            .unwrap();
+        let (follow_flagged, checks_flagged) = shell
+            .update(&mut cx, |s, _, _| (s.disk.follow_disk_calls, s.disk.disk_checks))
+            .unwrap();
+        assert_eq!(follow_flagged, follow_before + 1);
+        assert_eq!(checks_flagged, checks_after_edit);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn index_target_through_linked_dir_is_detected_and_polled() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-ix-link", &SEQ);
+        let base = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
+        let lib = base.join("lib");
+        let normal = lib.join("normal");
+        let outside = base.join("outside");
+        let standalone = base.join("standalone");
+        let shared = lib.join("shared");
+        std::fs::create_dir_all(&normal).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&standalone).unwrap();
+        if !try_link_dir(&outside, &shared) {
+            return;
+        }
+        let linked_note = shared.join("n.md");
+        let normal_note = normal.join("m.md");
+        std::fs::write(outside.join("n.md"), "# Linked\n").unwrap();
+        std::fs::write(&normal_note, "# Normal\n").unwrap();
+        let idx_path = standalone.join("SUMMARY.md");
+        std::fs::write(
+            &idx_path,
+            "# Standalone\n\n- [Linked](../lib/shared/n.md)\n- [Normal](../lib/normal/m.md)\n",
+        )
+        .unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            true,
+        );
+        let ed = shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![idx_path.clone()], w, cx);
+                s.editor().cloned().expect("the index page is open")
+            })
+            .unwrap();
+        // Preparing the page reads the Shell, so not from within its update.
+        // The first time loads the folder, the second checks the links.
+        let window: gpui::AnyWindowHandle = shell.into();
+        for _ in 0..2 {
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        let _ = e.prepare_index_view_render(w, cx);
+                    });
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+
+        shell
+            .update(&mut cx, |s, _, cx| {
+                let targets = s.editor().unwrap().read(cx).index_link_targets();
+                let linked_entry = targets.iter().find(|(p, ..)| same_path(p, &linked_note));
+                let normal_entry = targets.iter().find(|(p, ..)| same_path(p, &normal_note));
+                assert_eq!(linked_entry.map(|t| t.4), Some(true), "targets={targets:?}");
+                assert_eq!(normal_entry.map(|t| t.4), Some(false), "targets={targets:?}");
+                let want = BTreeSet::from([(lib.clone(), true)]);
+                let only_ix = uncovered_targets(
+                    &want, true,
+                    targets
+                        .iter()
+                        .map(|(p, r, was, g, via)| (p.as_path(), r.clone(), *was, *g, *via)),
+                );
+                assert!(only_ix.keys().any(|(p, _)| same_path(p, &linked_note)));
+                assert!(!only_ix.keys().any(|(p, _)| same_path(p, &normal_note)));
+                let polled = s.disk.watcher.as_ref().unwrap().polled_targets();
+                assert!(
+                    polled.iter().any(|p| same_path(p, &linked_note)),
+                    "index target through linked dir should stay polled: {polled:?}"
+                );
+                assert!(
+                    !polled.iter().any(|p| same_path(p, &normal_note)),
+                    "normal index target under recursive root should not be polled: {polled:?}"
+                );
+            })
+            .unwrap();
+        drop(cx);
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&shared);
+        #[cfg(not(windows))]
+        let _ = std::fs::remove_file(&shared);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn external_folder_rename_moves_loaded_unloaded_and_draft_tabs_and_missing_draft_keeps_text() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-lazy-rename", &SEQ);
+        let base = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
+        let lib = base.join("lib");
+        let old_dir = lib.join("old_dir");
+        let new_dir = lib.join("new_dir");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let loaded = old_dir.join("loaded.md");
+        let clean_lazy = old_dir.join("clean_lazy.md");
+        let draft_lazy = old_dir.join("draft_lazy.md");
+        std::fs::write(&loaded, "# Loaded\n").unwrap();
+        std::fs::write(&clean_lazy, "# Clean\n").unwrap();
+        std::fs::write(&draft_lazy, "# Disk\n").unwrap();
+
+        let make_state = |path: PathBuf, file_draft| crate::session::TabState {
+            path,
+            mode: crate::modes::Mode::Read,
+            block: 0,
+            offset_y: 0.0,
+            caret: None,
+            source_top: None,
+            folds: Vec::new(),
+            details: None,
+            generated: false,
+            group_id: None,
+            draft: None,
+            file_draft,
+        };
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let (loaded_id, clean_id, draft_id) = shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![loaded.clone()], w, cx);
+                let loaded_id = s.tabs.last().unwrap().id;
+                let clean_tab = s.make_lazy_tab(clean_lazy.clone(), make_state(clean_lazy.clone(), None), cx);
+                let clean_id = clean_tab.id;
+                let draft_tab = s.make_lazy_tab(
+                    draft_lazy.clone(),
+                    make_state(
+                        draft_lazy.clone(),
+                        Some(crate::session::FileDraftState {
+                            text: "# Draft\n\nunsaved\n".into(),
+                            base: "# Disk\n".into(),
+                        }),
+                    ),
+                    cx,
+                );
+                let draft_id = draft_tab.id;
+                s.tabs.push(clean_tab);
+                s.tabs.push(draft_tab);
+                (loaded_id, clean_id, draft_id)
+            })
+            .unwrap();
+
+        std::fs::rename(&old_dir, &new_dir).unwrap();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.on_disk_batch(
+                    Batch {
+                        renames: vec![(old_dir.clone(), new_dir.clone())],
+                        ..Batch::default()
+                    },
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        shell
+            .update(&mut cx, |s, w, cx| {
+                let l_ix = s.tabs.iter().position(|t| t.id == loaded_id).unwrap();
+                let c_ix = s.tabs.iter().position(|t| t.id == clean_id).unwrap();
+                let d_ix = s.tabs.iter().position(|t| t.id == draft_id).unwrap();
+                assert_eq!(s.tabs[l_ix].path, new_dir.join("loaded.md"));
+                assert_eq!(s.tabs[l_ix].editor().unwrap().read(cx).file, new_dir.join("loaded.md"));
+                assert!(s.tabs[c_ix].is_lazy());
+                assert_eq!(s.tabs[c_ix].path, new_dir.join("clean_lazy.md"));
+                assert_eq!(s.tabs[c_ix].lazy_state().unwrap().path, new_dir.join("clean_lazy.md"));
+                assert!(s.tabs[d_ix].is_lazy());
+                assert_eq!(s.tabs[d_ix].path, new_dir.join("draft_lazy.md"));
+                assert_eq!(s.tabs[d_ix].lazy_state().unwrap().path, new_dir.join("draft_lazy.md"));
+                assert_eq!(
+                    s.tabs[d_ix].lazy_state().unwrap().file_draft.as_ref().unwrap().text,
+                    "# Draft\n\nunsaved\n"
+                );
+
+                let c_ed = s.hydrate_tab(c_ix, w, cx).unwrap();
+                assert_eq!(c_ed.read(cx).file_text(), "# Clean\n");
+                let d_ed = s.hydrate_tab(d_ix, w, cx).unwrap();
+                assert_eq!(d_ed.read(cx).file_text(), "# Draft\n\nunsaved\n");
+                assert!(s.tabs[d_ix].dirty);
+                assert!(!s.disk.conflicts.contains_key(&d_ed.entity_id()));
+
+                // Missing file: a lazy draft tab keeps its text; a clean lazy tab is removed.
+                let gone_draft = new_dir.join("gone_draft.md");
+                let gone_clean = new_dir.join("gone_clean.md");
+                let gd_tab = s.make_lazy_tab(
+                    gone_draft.clone(),
+                    make_state(
+                        gone_draft,
+                        Some(crate::session::FileDraftState {
+                            text: "# Gone Draft\n\nkeep me\n".into(),
+                            base: "# Disk\n".into(),
+                        }),
+                    ),
+                    cx,
+                );
+                let gd_id = gd_tab.id;
+                let gc_tab = s.make_lazy_tab(gone_clean.clone(), make_state(gone_clean, None), cx);
+                let gc_id = gc_tab.id;
+                let gd_ix = s.tabs.len();
+                s.tabs.push(gd_tab);
+                let gc_ix = s.tabs.len();
+                s.tabs.push(gc_tab);
+
+                assert_eq!(s.ensure_tab_hydrated_for_activate(gd_ix, w, cx), Some(gd_ix));
+                let gd_pos = s.tabs.iter().position(|t| t.id == gd_id).unwrap();
+                assert!(s.tabs[gd_pos].untitled);
+                assert!(s.tabs[gd_pos].dirty);
+                assert_eq!(
+                    s.tabs[gd_pos].editor().unwrap().read(cx).file_text(),
+                    "# Gone Draft\n\nkeep me\n"
+                );
+
+                s.toast = None;
+                let _ = s.ensure_tab_hydrated_for_activate(gc_ix, w, cx);
+                assert!(s.tabs.iter().all(|t| t.id != gc_id));
+                assert!(s.toast.is_some());
+            })
+            .unwrap();
+        drop(cx);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn external_replace_save_keeps_lazy_and_loaded_tabs_on_original_path() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-replace-save", &SEQ);
+        let base = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let a = lib.join("a.md");
+        let a_bak = lib.join("a.md~");
+        let a_tmp = lib.join("a.md.tmp");
+        let b = lib.join("b.md");
+        let b_bak = lib.join("b.md~");
+        let b_tmp = lib.join("b.md.tmp");
+        std::fs::write(&a, "# Old A\n").unwrap();
+        std::fs::write(&b, "# Old B\n").unwrap();
+
+        let make_state = |path: PathBuf| crate::session::TabState {
+            path,
+            mode: crate::modes::Mode::Read,
+            block: 0,
+            offset_y: 0.0,
+            caret: None,
+            source_top: None,
+            folds: Vec::new(),
+            details: None,
+            generated: false,
+            group_id: None,
+            draft: None,
+            file_draft: None,
+        };
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let (a_id, b_id) = shell
+            .update(&mut cx, |s, w, cx| {
+                let lazy = s.make_lazy_tab(a.clone(), make_state(a.clone()), cx);
+                let a_id = lazy.id;
+                s.tabs.push(lazy);
+                s.open_paths(vec![b.clone()], w, cx);
+                let b_id = s.tabs.last().unwrap().id;
+                s.stop_disk_watch();
+                (a_id, b_id)
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        std::fs::rename(&a, &a_bak).unwrap();
+        std::fs::write(&a_tmp, "# New A\n").unwrap();
+        std::fs::rename(&a_tmp, &a).unwrap();
+        std::fs::remove_file(&a_bak).unwrap();
+        std::fs::rename(&b, &b_bak).unwrap();
+        std::fs::write(&b_tmp, "# New B\n").unwrap();
+        std::fs::rename(&b_tmp, &b).unwrap();
+        std::fs::remove_file(&b_bak).unwrap();
+
+        let mut pending = None;
+        let (cs, rs) = crate::watch::pair_watcher_renames(
+            vec![
+                Change { path: a.clone(), action: Action::RenamedFrom },
+                Change { path: a_bak.clone(), action: Action::RenamedTo },
+                Change { path: a_tmp.clone(), action: Action::Added },
+                Change { path: a_tmp.clone(), action: Action::Modified },
+                Change { path: a_tmp.clone(), action: Action::RenamedFrom },
+                Change { path: a.clone(), action: Action::RenamedTo },
+                Change { path: a_bak.clone(), action: Action::Removed },
+                Change { path: b.clone(), action: Action::RenamedFrom },
+                Change { path: b_bak.clone(), action: Action::RenamedTo },
+                Change { path: b_tmp.clone(), action: Action::Added },
+                Change { path: b_tmp.clone(), action: Action::Modified },
+                Change { path: b_tmp.clone(), action: Action::RenamedFrom },
+                Change { path: b.clone(), action: Action::RenamedTo },
+                Change { path: b_bak.clone(), action: Action::Removed },
+            ],
+            &mut pending,
+        );
+        let mut co = crate::watch::Coalescer::new(crate::watch::QUIET, crate::watch::MAX_WAIT);
+        co.push_events(cs, rs, std::time::Instant::now());
+        let batch = co.take().unwrap();
+
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.on_disk_batch(batch, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        shell
+            .update(&mut cx, |s, w, cx| {
+                let a_ix = s.tabs.iter().position(|t| t.id == a_id).unwrap();
+                let b_ix = s.tabs.iter().position(|t| t.id == b_id).unwrap();
+                assert!(s.tabs[a_ix].is_lazy());
+                assert_eq!(s.tabs[a_ix].path, a);
+                assert_eq!(s.tabs[a_ix].lazy_state().unwrap().path, a);
+                assert_eq!(s.tabs[b_ix].path, b);
+                assert_eq!(s.tabs[b_ix].editor().unwrap().read(cx).file, b);
+                assert_eq!(s.tabs[b_ix].editor().unwrap().read(cx).file_text(), "# New B\n");
+                let sess = s.capture_session(cx).unwrap();
+                let saved_paths: Vec<_> = sess.tabs.iter().map(|t| t.path.clone()).collect();
+                assert!(saved_paths.contains(&a) && saved_paths.contains(&b), "{saved_paths:?}");
+                assert!(!saved_paths.contains(&a_bak) && !saved_paths.contains(&b_bak), "{saved_paths:?}");
+                let a_ed = s.hydrate_tab(a_ix, w, cx).unwrap();
+                assert_eq!(a_ed.read(cx).file_text(), "# New A\n");
+            })
+            .unwrap();
+        drop(cx);
     }
 }

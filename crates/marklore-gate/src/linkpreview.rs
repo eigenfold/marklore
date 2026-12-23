@@ -54,7 +54,7 @@ use self::prep::{
     prepare_disk_preview_fast, prepare_live_preview_payload, preview_height_hints, preview_name,
     read_file_stamp, try_cached_disk_preview,
 };
-pub(crate) use self::list_peek::{ContentsRow, ListPeek, contents_events, list_peek_hover_blocked, page_allows_peek, resting_pointer, wait_to_peek};
+pub(crate) use self::list_peek::{ContentsRow, ContentsSurface, ListPeek, contents_events, list_peek_hover_blocked, page_allows_peek, resting_pointer, wait_to_peek};
 pub(crate) use self::prep::{LivePreviewDoc, PeekHitHighlight, footnotes_now, preview_path_label};
 #[cfg(feature = "shot")]
 pub(crate) use self::prep::PreviewTiming;
@@ -224,6 +224,11 @@ pub(crate) enum PeekPlacement {
         pane_bounds: Bounds<Pixels>,
         prefer_right: bool,
     },
+    BesidePopup {
+        row_bounds: Bounds<Pixels>,
+        popup_bounds: Bounds<Pixels>,
+        avoid_bounds: Option<Bounds<Pixels>>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,7 +305,7 @@ pub(crate) struct NotePeekHost {
     pub snap_guides: Rc<dyn Fn(f32, &App) -> float_win::SnapGuides>,
 }
 
-fn place_peek_spec(mut spec: FloatSpec<'_>) -> (f32, f32, f32, f32) {
+pub(super) fn place_peek_spec(mut spec: FloatSpec<'_>) -> (f32, f32, f32, f32) {
     spec.inset = layout::PEEK_WIN_MARGIN;
     let (w, h, vh) = (f32::from(spec.size.width), f32::from(spec.size.height), f32::from(spec.viewport.size.height));
     let origin = place_floating(spec).origin;
@@ -354,6 +359,9 @@ fn place_peek_card(placement: PeekPlacement, viewport: Size<Pixels>) -> (f32, f3
         }
         PeekPlacement::BesidePane { row_bounds, pane_bounds, prefer_right } => {
             place_beside_pane(row_bounds, pane_bounds, prefer_right, viewport)
+        }
+        PeekPlacement::BesidePopup { row_bounds, popup_bounds, avoid_bounds } => {
+            list_peek::place_beside_popup(row_bounds, popup_bounds, avoid_bounds, viewport)
         }
     }
 }
@@ -726,6 +734,10 @@ impl NotePeek {
 
     pub(crate) fn holds_grant_dialog(&self) -> bool {
         preview_grant_dialog_active(self.grant_dialog_open, self.modal_dialog.is_some())
+    }
+
+    pub(crate) fn card_focus_handle(&self) -> &FocusHandle {
+        &self.card_focus
     }
 
     pub(crate) fn is_card_focused(&self, window: &Window) -> bool {
@@ -1168,7 +1180,9 @@ impl NotePeek {
     }
 
     fn image_grant_error(&mut self, message: &str, retry: bool, cx: &mut Context<Self>) {
-        (self.host.on_toast)(message.to_string(), cx);
+        let cb = self.host.on_toast.clone();
+        let message = message.to_string();
+        cx.defer(move |cx| cb(message, cx));
         if retry {
             self.retry_failed_images(cx);
         }
@@ -1400,9 +1414,8 @@ impl NotePeek {
                 self.loaded = None;
                 self.active_path = Some(path.clone());
                 self.path_label = if target_str.is_empty() { marklore_core::i18n::t("当前笔记").to_string() } else { target_str };
-                self.title = path
-                    .file_name()
-                    .map(|n| note_stem(&n.to_string_lossy()))
+                self.title = marklore_core::library::index_page_name(&path, None)
+                    .or_else(|| path.file_name().map(|n| note_stem(&n.to_string_lossy())))
                     .unwrap_or_else(|| marklore_core::i18n::t("链接预览").to_string());
                 self.status = marklore_core::i18n::t("无法预览：链接的笔记不存在").to_string();
                 self.sync_preview_images(cx);
@@ -1998,6 +2011,7 @@ impl NotePeek {
         if let Some(w) = window
             && let Some(fh) = ret
             && (was_card_focused || force_unpin)
+            && fh.is_rendered(w)
         {
             w.focus(&fh, cx);
         }
@@ -2009,6 +2023,11 @@ impl NotePeek {
             return false;
         }
         self.leave_timer = None;
+        if !self.card_focus.is_focused(window)
+            && self.return_focus.as_ref().is_none_or(|fh| !fh.is_rendered(window))
+        {
+            self.return_focus = window.focused(cx);
+        }
         self.card_focused_flag.set(true);
         window.focus(&self.card_focus, cx);
         cx.notify();
@@ -2021,7 +2040,9 @@ impl NotePeek {
         }
         if self.card_focus.is_focused(window) {
             self.card_focused_flag.set(false);
-            if let Some(fh) = &self.return_focus {
+            if let Some(fh) = &self.return_focus
+                && fh.is_rendered(window)
+            {
                 window.focus(fh, cx);
             }
             cx.notify();
@@ -2128,31 +2149,16 @@ impl NotePeek {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pinned && !ctrl {
-            match resolve_link(&note_path, dest) {
-                ResolvedLink::Heading { anchor } => {
-                    self.navigate_pinned_in_place(note_path, PeekLocation::Anchor(anchor), cx);
-                    return;
-                }
-                ResolvedLink::Note { path, anchor, .. } => {
-                    self.navigate_pinned_in_place(
-                        path,
-                        PeekLocation::Anchor(anchor.unwrap_or_default()),
-                        cx,
-                    );
-                    return;
-                }
-                _ => {
-                    (self.host.on_open_link)(note_path, dest.to_string(), window, cx);
-                    return;
-                }
-            }
-        }
-        let keep = self.pinned;
-        if !keep {
+        if !self.pinned {
             self.dismiss(false, None, cx);
         }
         match resolve_link(&note_path, dest) {
+            ResolvedLink::Heading { anchor } if self.pinned && !ctrl => {
+                self.navigate_pinned_in_place(note_path, PeekLocation::Anchor(anchor), cx);
+            }
+            ResolvedLink::Note { path, anchor, .. } if self.pinned && !ctrl => {
+                self.navigate_pinned_in_place(path, PeekLocation::Anchor(anchor.unwrap_or_default()), cx);
+            }
             ResolvedLink::Heading { anchor } => {
                 let cb = self.host.on_open_note.clone();
                 window.defer(cx, move |w, cx| cb(note_path, Some(anchor), w, cx));
@@ -2162,7 +2168,9 @@ impl NotePeek {
                 window.defer(cx, move |w, cx| cb(path, anchor, w, cx));
             }
             _ => {
-                (self.host.on_open_link)(note_path, dest.to_string(), window, cx);
+                let cb = self.host.on_open_link.clone();
+                let dest = dest.to_string();
+                window.defer(cx, move |w, cx| cb(note_path, dest, w, cx));
             }
         }
     }
@@ -2176,7 +2184,8 @@ impl NotePeek {
         if !self.pinned {
             self.dismiss(false, None, cx);
         }
-        (self.host.on_open_diagram)(compiled, window, cx);
+        let cb = self.host.on_open_diagram.clone();
+        window.defer(cx, move |w, cx| cb(compiled, w, cx));
     }
 
     #[cfg(feature = "shot")]
@@ -2196,19 +2205,21 @@ impl NotePeek {
         let on_open = self.on_open.clone();
         let active_path = self.active_path.clone();
         let href = self.href.clone();
+        let anchor = self.current_anchor_str().map(str::to_owned);
         self.dismiss(true, None, cx);
         if let Some(cb) = on_open {
-            cb(window, cx);
+            window.defer(cx, move |w, cx| cb(w, cx));
             return;
         }
         if !href.is_empty() {
             let base = active_path.unwrap_or_default();
-            (self.host.on_open_link)(base, href, window, cx);
+            let cb = self.host.on_open_link.clone();
+            window.defer(cx, move |w, cx| cb(base, href, w, cx));
             return;
         }
         if let Some(path) = active_path {
             let cb = self.host.on_open_note.clone();
-            window.defer(cx, move |w, cx| cb(path, None, w, cx));
+            window.defer(cx, move |w, cx| cb(path, anchor, w, cx));
         }
     }
 
@@ -2404,7 +2415,7 @@ impl Editor {
                 });
             }));
         }
-        self.prose_peek.pending = Some(list_peek::after_rest(delay, true, window, cx, move |this, pointer, window, cx| {
+        self.prose_peek.pending = Some(list_peek::after_rest(delay, Some(ContentsSurface::Page), window, cx, move |this, pointer, window, cx| {
             let _ = this.update(cx, |ed, cx| {
                 if ed.prose_peek.hover_gen != gen_id {
                     return;
@@ -2539,8 +2550,12 @@ impl Editor {
                 _ => None,
             };
             if ed.prose_peek.backlink_src != bl || ed.prose_peek.contents_src != contents {
+                let was_bc = ed.prose_peek.contents_src.as_deref().is_some_and(|k| k.starts_with("breadcrumb:"));
                 ed.prose_peek.backlink_src = bl;
                 ed.prose_peek.contents_src = contents;
+                if was_bc && ed.prose_peek.contents_src.is_none() {
+                    ed.on_breadcrumb_peek_closed(cx);
+                }
                 cx.notify();
             }
         }));

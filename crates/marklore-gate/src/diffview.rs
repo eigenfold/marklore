@@ -34,7 +34,12 @@ pub fn read_library_file(root: &Path, path: &Path) -> Result<String, String> {
         let relative = library::relative_to_root(root, path).map_err(std::io::Error::other)?;
         library::read_text_capped(&library::resolve(root, &relative)?)
     };
-    read().map_err(|e| format!("{}: {e}", path.display()))
+    read().map_err(|e| format!("{}: {e}", marklore_core::paths::display_path(path)))
+}
+
+pub fn read_standalone_file(path: &Path) -> Result<String, String> {
+    library::read_text_capped(path)
+        .map_err(|e| format!("{}: {e}", marklore_core::paths::display_path(path)))
 }
 
 pub struct Offsets(Vec<usize>);
@@ -771,5 +776,18 @@ mod tests {
             let off = source_offset_for_doc_path(&doc, src, &ranges, &item.path);
             assert!(src[off..].starts_with(expected), "off={off} expected={expected}");
         }
+    }
+
+    #[test]
+    fn read_errors_strip_verbatim_prefix() {
+        let root = Path::new(r"\\?\D:\nonexistent-marklore-lib");
+        let note = Path::new(r"\\?\D:\nonexistent-marklore-lib\note.md");
+        let lib_err = read_library_file(root, note).unwrap_err();
+        assert!(lib_err.starts_with(r"D:\nonexistent-marklore-lib\note.md: "), "{lib_err}");
+        assert!(!lib_err.contains(r"\\?\"), "{lib_err}");
+
+        let standalone_err = read_standalone_file(note).unwrap_err();
+        assert!(standalone_err.starts_with(r"D:\nonexistent-marklore-lib\note.md: "), "{standalone_err}");
+        assert!(!standalone_err.contains(r"\\?\"), "{standalone_err}");
     }
 }

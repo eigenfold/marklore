@@ -10,7 +10,7 @@ use gpui::{
 use marklore_core::export_multi::PlanItem;
 use marklore_core::i18n::{t, t_plural, tf};
 
-use crate::dialog::{ButtonTone, Dialog, ModalFrame, ModalPlacement, render_dialog_button};
+use crate::dialog::{self, ButtonTone, Dialog, ModalFrame, ModalPlacement, render_dialog_button};
 use crate::find::SearchField;
 use crate::floating::{FloatSpec, Side, place_floating};
 use crate::icons::{self, Icon};
@@ -53,12 +53,6 @@ pub(super) fn place_export_info_tip(anchor: Bounds<Pixels>, viewport: Size<Pixel
 }
 
 impl MultiExportDialog {
-    fn reveal(&self, focused: bool) -> Option<impl IntoElement + use<>> {
-        (focused && self.reveal_focus).then(|| {
-            canvas(|b, w, _| w.request_autoscroll(b), |_, _, _, _| {}).absolute().inset_0()
-        })
-    }
-
     /// Close a popup when its control leaves the body. A control opened
     /// off screen still needs a frame to scroll into view.
     fn popup_anchor<F: FnOnce(&mut Self) + 'static>(
@@ -129,7 +123,7 @@ impl MultiExportDialog {
                         on_toggle(this, window, cx);
                     }))
             })
-            .relative().children(self.reveal(focused))
+            .relative().children(dialog::focus_target_for(focused, Some(checked)))
             .child(box_el)
             .child(
                 div()
@@ -157,7 +151,7 @@ impl MultiExportDialog {
         div()
             .id(id)
             .relative()
-            .children(self.reveal(focused))
+            .children(dialog::focus_target_for(focused, (self.active_info == Some(tip)).then_some(())))
             .flex_none()
             .size(px(icons::COMPACT_BOX))
             .rounded(px(radius::SM))
@@ -216,7 +210,7 @@ impl MultiExportDialog {
         let select_box = div()
             .id(id)
             .relative()
-            .children(self.reveal(focused))
+            .children(dialog::focus_target_for(focused, active.then_some(())))
             .w(px(layout::SETTINGS_CONTROL_W))
             .h(px(layout::CONTROL_H))
             .px(px(space::S2))
@@ -421,7 +415,7 @@ impl MultiExportDialog {
         let mut group = div()
             .id("export-format-group")
             .relative()
-            .children(self.reveal(focused))
+            .children(dialog::focus_target_for(focused, Some(self.format)))
             .w(px(layout::SETTINGS_CONTROL_W))
             .h(px(layout::CONTROL_H))
             .p(px(space::INSET_HAIR))
@@ -503,7 +497,7 @@ impl MultiExportDialog {
         let header = div()
             .id("export-advanced-toggle")
             .relative()
-            .children(self.reveal(focused))
+            .children(dialog::focus_target_for(focused, Some(self.advanced_open)))
             .h(px(layout::ROW_H))
             .mx(px(-space::S2))
             .px(px(space::S2))
@@ -605,7 +599,6 @@ impl MultiExportDialog {
                 .w_full()
                 .h(px(inner_h + 2.0 * space::S1))
                 .min_h(px(inner_h.min(3.0 * layout::ROW_H) + 2.0 * space::S1))
-                .children(self.reveal(self.kb_focus == Some(MultiExportFocus::Checklist)))
                 .p(px(space::S1))
                 .rounded(px(radius::MD))
                 .bg(p.panel)
@@ -752,6 +745,9 @@ impl MultiExportDialog {
                         .collect()
                 },
             );
+            if list_focused && let Some(cursor) = self.list_cursor {
+                list = list.child(dialog::list_focus_target(cursor, self.scroll.clone(), px(layout::ROW_H)));
+            }
         }
 
         let summary_text = if let Some(plan_st) = &self.planning {
@@ -799,7 +795,7 @@ impl MultiExportDialog {
                 div()
                     .id("multi-export-select-all")
                     .relative()
-                    .children(self.reveal(sel_focused))
+                    .children(dialog::focus_target_for(sel_focused, Some(all_on)))
                     .px(px(space::S2))
                     .py(px(space::INSET_HAIR))
                     .rounded(px(radius::SM))
@@ -830,7 +826,7 @@ impl MultiExportDialog {
                 SearchField::new("multi-export-search-box", search_ent.clone(), search_focused)
                     .control_height()
                     .render(cx)
-                    .children(self.reveal(search_focused))
+                    .children(dialog::focus_target(search_focused))
                     .w_full(),
             );
         }
@@ -1240,7 +1236,6 @@ impl Render for MultiExportDialog {
         if !is_single {
             card = self.render_multi_preview(card, busy, cx);
         }
-        self.reveal_focus = false;
 
         let card = card
             .footer(footer)
@@ -1272,7 +1267,6 @@ impl Render for MultiExportDialog {
                             | MultiExportFocus::FoldsInfo | MultiExportFocus::SingleFileInfo
                             | MultiExportFocus::PagedInfo | MultiExportFocus::SwitchToMulti) => {
                             if this.toggle_focused_control(window, cx) {
-                                this.reveal_focus = true;
                                 cx.notify();
                             }
                         }
@@ -1296,7 +1290,6 @@ impl Render for MultiExportDialog {
                         Some(MultiExportFocus::Export) => this.prompt_and_start(window, cx),
                         Some(_) => {
                             if this.toggle_focused_control(window, cx) {
-                                this.reveal_focus = true;
                                 cx.notify();
                             }
                         }
@@ -1368,7 +1361,7 @@ impl Render for MultiExportDialog {
                     cx.notify();
                 }
             }))
-            .capture_key_down(|_, _, cx| cx.stop_propagation())
+            .capture_key_down(crate::dialog::keep_commands_inside)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::dismiss_popups));
 
         let viewport = window.viewport_size();

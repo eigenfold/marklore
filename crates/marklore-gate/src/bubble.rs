@@ -473,14 +473,14 @@ impl Editor {
         if self.dragging || self.sel().is_none() {
             if self.bubble.anchor.take().is_some() || self.bubble.is_shown() {
                 self.bubble.clear_shown();
-                cx.notify();
+                window.request_animation_frame();
             }
             return;
         }
         let next = self.compute_selection_anchor();
         if next != self.bubble.anchor {
             self.bubble.anchor = next;
-            cx.notify();
+            window.request_animation_frame();
         }
     }
 

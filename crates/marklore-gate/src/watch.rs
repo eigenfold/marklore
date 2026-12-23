@@ -12,9 +12,9 @@
 //! compared every 2.5 s instead, as the backlinks index used to do for the
 //! whole library.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant, SystemTime};
@@ -172,6 +172,110 @@ impl Coalescer {
     }
 }
 
+/// Drops the renames with which another program saves a note: it moves `a.md`
+/// to a backup, puts a new file at `a.md` and deletes the backup. The note is
+/// still at `a.md`, so nothing may follow the backup. Judged by the order of
+/// the events alone, so a real rename before or after the save is kept, and a
+/// folder that cannot be reached holds nothing up. Except that a file which
+/// is one of the `open` notes is no save's new file: it was really renamed.
+pub(crate) fn drop_replace_save_renames(batch: &mut Batch, open: &[PathBuf]) {
+    use marklore_core::backlinks::path_key;
+    if batch.renames.is_empty() {
+        return;
+    }
+    let ends: Vec<(String, String)> = batch.renames.iter().map(|(f, t)| (path_key(f), path_key(t))).collect();
+    let mut arriving: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (ix, (_, to)) in ends.iter().enumerate() {
+        arriving.entry(to).or_default().push_back(ix);
+    }
+    // The renames, with their times, that brought what is now at a path (more
+    // than one row of them where a file was written over another).
+    type Past = Vec<(usize, usize)>;
+    let mut at: HashMap<String, Vec<Past>> = HashMap::new();
+    // When something new came to a path, and by which rename.
+    let mut fills: HashMap<String, Vec<(usize, Option<usize>)>> = HashMap::new();
+    let mut gone: Vec<Past> = Vec::new();
+    // The renames, up to each one, of the file it moved.
+    let mut moved: Vec<Past> = vec![Past::new(); ends.len()];
+    for (when, c) in batch.changes.iter().enumerate() {
+        let key = path_key(&c.path);
+        match c.action {
+            Action::Modified | Action::RenamedFrom => {}
+            Action::Added => fills.entry(key).or_default().push((when, None)),
+            Action::Removed => {
+                // A file moved over another is reported as this one's removal first.
+                let replaced = batch.changes[when + 1..]
+                    .iter()
+                    .find(|n| !matches!(n.action, Action::Modified | Action::RenamedFrom))
+                    .is_some_and(|n| n.action != Action::Removed && path_key(&n.path) == key);
+                if !replaced {
+                    gone.extend(at.remove(&key).into_iter().flatten());
+                }
+            }
+            Action::RenamedTo => {
+                let ix = arriving.get_mut(key.as_str()).and_then(VecDeque::pop_front);
+                if let Some(ix) = ix {
+                    let from = &ends[ix].0;
+                    if *from == key {
+                        continue;
+                    }
+                    let mut pasts = at.remove(from).unwrap_or_else(|| vec![Past::new()]);
+                    for past in &mut pasts {
+                        past.push((when, ix));
+                    }
+                    moved[ix] = pasts.concat();
+                    at.entry(key.clone()).or_default().extend(pasts);
+                }
+                fills.entry(key).or_default().push((when, ix));
+            }
+        }
+    }
+    let mut dropped = vec![false; ends.len()];
+    for past in &gone {
+        // The last place it was moved from that got a new file since is where the note is.
+        for (step, &(when, ix)) in past.iter().enumerate().rev() {
+            let fill = fills.get(&ends[ix].0).and_then(|f| {
+                f.iter().find(|(at, by)| *at > when && !past.iter().any(|(_, own)| Some(*own) == *by))
+            });
+            let Some(&(_, by)) = fill else { continue };
+            // Notes that changed places are no save: from the one that came here, each to
+            // the one that took a place it left, the way leads back to this one.
+            let swapped = by.is_some_and(|by| {
+                let (mut seen, mut next) = (vec![false; ends.len()], vec![by]);
+                while let Some(file) = next.pop() {
+                    if past.iter().any(|(_, own)| *own == file) {
+                        return true;
+                    }
+                    if std::mem::replace(&mut seen[file], true) {
+                        continue;
+                    }
+                    for (left, ix) in &moved[file] {
+                        let came = fills.get(&ends[*ix].0).into_iter().flatten();
+                        next.extend(came.filter(|(at, _)| at > left).filter_map(|(_, by)| *by));
+                    }
+                }
+                false
+            });
+            let was_open = by.and_then(|by| moved[by].first()).is_some_and(|(_, first)| {
+                let from = &batch.renames[*first].0;
+                open.iter().any(|p| marklore_core::backlinks::same_path(p, from))
+            });
+            if swapped || was_open {
+                continue;
+            }
+            for (_, ix) in &past[step..] {
+                dropped[*ix] = true;
+            }
+            if let Some(by) = by {
+                dropped[by] = true;
+            }
+            break;
+        }
+    }
+    let mut dropped = dropped.into_iter();
+    batch.renames.retain(|_| !dropped.next().unwrap_or(false));
+}
+
 #[derive(Default)]
 struct InboxState {
     queue: VecDeque<Batch>,
@@ -230,8 +334,9 @@ pub struct Watcher {
     targets: Option<TargetPoll>,
 }
 
-/// Paths looked at one by one because no watched folder reports them, at
-/// most this many (#T358).
+/// Distinct paths looked at per polling round because no watched folder reports
+/// them (#T358). When more targets are registered, rounds take turns across all
+/// of them without growing the work of one round.
 pub const MAX_TARGETS: usize = 256;
 
 static NEXT_OBS_GEN: AtomicU64 = AtomicU64::new(1);
@@ -294,10 +399,18 @@ impl TargetExpect {
     }
 }
 
+/// Shared target set and keys removed since the worker's last tick so the
+/// poller forgets dropped baselines without cloning the full map each round.
+struct TargetPollState {
+    wanted: BTreeMap<(PathBuf, TargetRule), TargetExpect>,
+    removed: HashSet<(PathBuf, TargetRule)>,
+}
+
 /// The paths no watched folder reports, keyed by `(path, rule)` with their
-/// callers' latest observation generations; a thread looks at them every `POLL`.
+/// callers' latest observation generations; a thread polls up to `MAX_TARGETS`
+/// distinct paths per round every `POLL`, rotating through all of them.
 struct TargetPoll {
-    wanted: Arc<Mutex<BTreeMap<(PathBuf, TargetRule), TargetExpect>>>,
+    state: Arc<Mutex<TargetPollState>>,
     stop: Arc<Stop>,
 }
 
@@ -319,6 +432,8 @@ pub(crate) struct WatchStart {
     ready: Mutex<bool>,
     changed: std::sync::Condvar,
     deadline: Instant,
+    /// The folder is compared with its last look, which skips hidden folders.
+    compared: AtomicBool,
 }
 
 impl WatchStart {
@@ -327,6 +442,7 @@ impl WatchStart {
             ready: Mutex::new(false),
             changed: std::sync::Condvar::new(),
             deadline: Instant::now() + POLL * 2,
+            compared: AtomicBool::new(false),
         }
     }
 
@@ -365,34 +481,29 @@ impl Watcher {
     /// (link targets outside them, or in hidden/symlinked folders a watched
     /// folder skips), using each caller's exact status rule: one that comes,
     /// goes, changes file/folder kind, or disagrees with a fresh check is
-    /// reported (#T358, #T368). At most `MAX_TARGETS` distinct paths.
+    /// reported (#T358, #T368). All registered targets are kept; each round
+    /// polls at most `MAX_TARGETS` distinct paths in rotation.
     /// Returns deduplicated paths that were previously polled and dropped from `wanted`.
-    pub fn poll_targets(&mut self, mut wanted: BTreeMap<(PathBuf, TargetRule), TargetExpect>) -> Vec<PathBuf> {
-        if wanted.len() > MAX_TARGETS {
-            // Keys are ordered by path first, so the cut keeps all rules for each admitted path.
-            let mut previous = None;
-            let cut = wanted
-                .keys()
-                .filter(|&key| previous.replace(&key.0) != Some(&key.0))
-                .nth(MAX_TARGETS)
-                .cloned();
-            if let Some(cut) = cut {
-                wanted.split_off(&cut);
-            }
-        }
+    pub fn poll_targets(&mut self, wanted: BTreeMap<(PathBuf, TargetRule), TargetExpect>) -> Vec<PathBuf> {
         if let Some(poll) = &self.targets {
-            let mut cur = poll.wanted.lock().unwrap();
+            let mut state = poll.state.lock().unwrap();
             let mut dropped = Vec::new();
-            for k in cur.keys() {
-                if !wanted.contains_key(k) && dropped.last() != Some(&k.0) {
-                    dropped.push(k.0.clone());
+            let mut removed = Vec::new();
+            for k in state.wanted.keys() {
+                if !wanted.contains_key(k) {
+                    if dropped.last() != Some(&k.0) {
+                        dropped.push(k.0.clone());
+                    }
+                    removed.push(k.clone());
                 }
             }
             if wanted.is_empty() {
-                drop(cur);
+                drop(state);
                 self.targets = None;
             } else {
-                *cur = wanted;
+                state.removed.retain(|k| !wanted.contains_key(k));
+                state.removed.extend(removed);
+                state.wanted = wanted;
             }
             return dropped;
         }
@@ -400,13 +511,14 @@ impl Watcher {
             return Vec::new();
         }
         let Some(tx) = self.tx.clone() else { return Vec::new() };
-        let (shared, stop) = (Arc::new(Mutex::new(wanted)), Stop::new());
-        let (thread_wanted, thread_stop) = (shared.clone(), stop.clone());
+        let shared = Arc::new(Mutex::new(TargetPollState { wanted, removed: HashSet::new() }));
+        let stop = Stop::new();
+        let (thread_state, thread_stop) = (shared.clone(), stop.clone());
         let spawned = std::thread::Builder::new()
             .name("marklore-watch-targets".into())
-            .spawn(move || poll_targets(&thread_wanted, &tx, &thread_stop));
+            .spawn(move || poll_targets(&thread_state, &tx, &thread_stop));
         if spawned.is_ok() {
-            self.targets = Some(TargetPoll { wanted: shared, stop });
+            self.targets = Some(TargetPoll { state: shared, stop });
         }
         Vec::new()
     }
@@ -415,7 +527,7 @@ impl Watcher {
     pub(crate) fn polled_targets(&self) -> Vec<PathBuf> {
         let Some(t) = self.targets.as_ref() else { return Vec::new() };
         let mut out = Vec::new();
-        for (p, _) in t.wanted.lock().unwrap().keys() {
+        for (p, _) in t.state.lock().unwrap().wanted.keys() {
             if out.last() != Some(p) {
                 out.push(p.clone());
             }
@@ -459,6 +571,13 @@ impl Watcher {
         (covered, pending)
     }
 
+    /// Whether every watched folder also reports what changes in hidden and
+    /// software folders: only the system's own reports do, not a comparison
+    /// with the last look (some shares, a folder that went away).
+    pub(crate) fn reports_hidden(&self) -> bool {
+        cfg!(windows) && !self.dirs.iter().any(|d| d.start.compared.load(Ordering::Relaxed))
+    }
+
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub fn watched(&self) -> Vec<(PathBuf, bool)> {
         self.dirs.iter().map(|d| d.key.clone()).collect()
@@ -473,11 +592,20 @@ impl Drop for Watcher {
     }
 }
 
-fn poll_targets(wanted: &Mutex<BTreeMap<(PathBuf, TargetRule), TargetExpect>>, tx: &mpsc::Sender<Raw>, stop: &Stop) {
+fn poll_targets(shared: &Mutex<TargetPollState>, tx: &mpsc::Sender<Raw>, stop: &Stop) {
     let mut known = HashMap::new();
+    let mut cursor = None;
     while !stop.wait(POLL) {
-        let now = wanted.lock().unwrap().clone();
-        for c in target_changes(&mut known, &now, sample_target) {
+        let (round, removed) = {
+            let mut state = shared.lock().unwrap();
+            let removed = std::mem::take(&mut state.removed);
+            let round = next_target_round(&state.wanted, &mut cursor, MAX_TARGETS);
+            (round, removed)
+        };
+        for key in removed {
+            known.remove(&key);
+        }
+        for c in sample_target_entries(&mut known, round.iter().map(|(k, e)| (k, *e)), sample_target) {
             if tx.send(Raw::Change(c)).is_err() {
                 return;
             }
@@ -485,20 +613,48 @@ fn poll_targets(wanted: &Mutex<BTreeMap<(PathBuf, TargetRule), TargetExpect>>, t
     }
 }
 
-/// What changed among the polled paths: each `(path, rule)` is compared with
-/// its last sampled `(exists, is_dir)` and reconciled against any newer
-/// disagreeing observation generation so a change before the first look, a
-/// file/directory/link replacement, or a fresh check (even with an unchanged
-/// combined expectation) is reported once (#T358, #T368). Entries no longer
-/// wanted are forgotten.
-pub fn target_changes(
-    known: &mut HashMap<(PathBuf, TargetRule), (TargetSample, u64)>,
+/// Selects up to `limit` distinct paths from `wanted` starting strictly after
+/// `cursor` (wrapping around to the start if fewer than `limit` paths remain),
+/// keeping every `TargetRule` attached to each selected path. Advances `cursor`
+/// to the last selected path so repeated calls visit every target in turn.
+pub fn next_target_round(
     wanted: &BTreeMap<(PathBuf, TargetRule), TargetExpect>,
+    cursor: &mut Option<PathBuf>,
+    limit: usize,
+) -> Vec<((PathBuf, TargetRule), TargetExpect)> {
+    if wanted.is_empty() || limit == 0 {
+        if wanted.is_empty() {
+            *cursor = None;
+        }
+        return Vec::new();
+    }
+    let mut out: Vec<((PathBuf, TargetRule), TargetExpect)> = Vec::new();
+    let mut paths_taken = 0usize;
+    let prev = cursor.take();
+    let after = prev.iter().flat_map(|p| {
+        wanted.range((p.clone(), TargetRule::Badge)..).skip_while(move |(k, _)| k.0 == *p)
+    });
+    let from_start = wanted.iter().take_while(|(k, _)| prev.as_ref().is_none_or(|p| k.0 <= *p));
+    for (k, v) in after.chain(from_start) {
+        if out.last().is_none_or(|(last, _)| last.0 != k.0) {
+            if paths_taken == limit {
+                break;
+            }
+            paths_taken += 1;
+        }
+        out.push((k.clone(), *v));
+    }
+    *cursor = out.last().map(|(k, _)| k.0.clone());
+    out
+}
+
+fn sample_target_entries<'a>(
+    known: &mut HashMap<(PathBuf, TargetRule), (TargetSample, u64)>,
+    entries: impl IntoIterator<Item = (&'a (PathBuf, TargetRule), TargetExpect)>,
     sample: impl Fn(&Path, &TargetRule) -> TargetSample,
 ) -> Vec<Change> {
-    known.retain(|k, _| wanted.contains_key(k));
     let mut out: Vec<Change> = Vec::new();
-    for (key, &expect) in wanted {
+    for (key, expect) in entries {
         let now = sample(&key.0, &key.1);
         let stale_gen = if now.0 { expect.false_gen } else { expect.true_gen };
         let changed = match known.get_mut(key) {
@@ -530,6 +686,36 @@ pub fn target_changes(
         }
     }
     out
+}
+
+/// What changed among the polled paths: each `(path, rule)` is compared with
+/// its last sampled `(exists, is_dir)` and reconciled against any newer
+/// disagreeing observation generation so a change before the first look, a
+/// file/directory/link replacement, or a fresh check (even with an unchanged
+/// combined expectation) is reported once (#T358, #T368). Entries no longer
+/// wanted are forgotten.
+#[cfg(test)]
+pub fn target_changes(
+    known: &mut HashMap<(PathBuf, TargetRule), (TargetSample, u64)>,
+    wanted: &BTreeMap<(PathBuf, TargetRule), TargetExpect>,
+    sample: impl Fn(&Path, &TargetRule) -> TargetSample,
+) -> Vec<Change> {
+    known.retain(|k, _| wanted.contains_key(k));
+    sample_target_entries(known, wanted.iter().map(|(k, &e)| (k, e)), sample)
+}
+
+/// Polls one bounded round of up to `limit` distinct paths from `wanted`,
+/// advancing `cursor` so repeated calls visit every target in turn.
+#[cfg(test)]
+pub fn target_changes_round(
+    known: &mut HashMap<(PathBuf, TargetRule), (TargetSample, u64)>,
+    wanted: &BTreeMap<(PathBuf, TargetRule), TargetExpect>,
+    cursor: &mut Option<PathBuf>,
+    limit: usize,
+    sample: impl Fn(&Path, &TargetRule) -> TargetSample,
+) -> Vec<Change> {
+    let round = next_target_round(wanted, cursor, limit);
+    sample_target_entries(known, round.iter().map(|(k, e)| (k, *e)), sample)
 }
 
 fn collect(rx: mpsc::Receiver<Raw>, inbox: Inbox) {
@@ -583,8 +769,11 @@ fn watch_dir(dir: PathBuf, recursive: bool, tx: mpsc::Sender<Raw>, stop: Arc<Sto
 
 /// Every `POLL`, the folder's entries compared with the last look.
 fn poll_dir(dir: &Path, recursive: bool, tx: &mpsc::Sender<Raw>, stop: &Stop, start: &WatchStart) {
+    start.compared.store(true, Ordering::Relaxed);
+    // Watched by the system until now: the window took hidden folders as reported.
+    let took_over = *start.ready.lock().unwrap() && !stop.wait(Duration::ZERO);
     let mut before = snapshot(dir, recursive);
-    if start.signal() {
+    if start.signal() || took_over {
         let _ = tx.send(Raw::Recheck);
     }
     while !stop.wait(POLL) {
@@ -981,14 +1170,14 @@ mod tests {
         let update = |w: &mut Watcher| {
             let (covered, _) = w.poll_coverage();
             w.poll_targets(crate::extsync::uncovered_targets(
-                &covered, std::iter::once((target.as_path(), TargetRule::Badge, false, 1, false)),
+                &covered, true, std::iter::once((target.as_path(), TargetRule::Badge, false, 1, false)),
             ))
         };
         assert!(update(&mut watcher).is_empty());
         watcher.dirs.push(DirWatch { key, stop: Stop::new(), start: start.clone() });
         assert!(update(&mut watcher).is_empty());
         assert_eq!(watcher.polled_targets(), vec![target.clone()]);
-        let wanted = watcher.targets.as_ref().unwrap().wanted.lock().unwrap().clone();
+        let wanted = watcher.targets.as_ref().unwrap().state.lock().unwrap().wanted.clone();
         let changes = target_changes(&mut HashMap::new(), &wanted, |_, _| (true, false));
         assert_eq!(changes, vec![Change { path: target.clone(), action: Action::Added }]);
         start.signal();
@@ -1014,6 +1203,31 @@ mod tests {
         let late = WatchStart { deadline: Instant::now(), ..WatchStart::new() };
         poll_dir(Path::new("no-such-folder"), false, &tx, &stop, &late);
         assert!(matches!(rx.try_recv(), Ok(Raw::Recheck)));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_folder_that_falls_back_to_comparing_no_longer_reports_hidden_entries() {
+        let (mut watcher, _inbox) = Watcher::new();
+        let start = Arc::new(WatchStart::new());
+        let stop = Stop::new();
+        watcher.dirs.push(DirWatch {
+            key: (PathBuf::from("no-such-folder"), true),
+            stop: stop.clone(),
+            start: start.clone(),
+        });
+        assert!(!start.signal());
+        assert_eq!(watcher.reports_hidden(), cfg!(windows));
+        let (tx, rx) = mpsc::channel();
+        let comparing = {
+            let (start, stop) = (start.clone(), stop.clone());
+            std::thread::spawn(move || poll_dir(Path::new("no-such-folder"), true, &tx, &stop, &start))
+        };
+        // The window is asked to work out again what it has to look at itself.
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(10)), Ok(Raw::Recheck)));
+        assert!(!watcher.reports_hidden());
+        stop.signal();
+        comparing.join().unwrap();
     }
 
     #[test]
@@ -1080,7 +1294,10 @@ mod tests {
             .map(|i| ((dir.join(format!("m{i:04}.md")), TargetRule::Badge), TargetExpect::from_obs(false, 1)))
             .collect();
         w.poll_targets(many);
-        assert_eq!(w.polled_targets().len(), MAX_TARGETS);
+        assert_eq!(w.polled_targets().len(), MAX_TARGETS + 10);
+        let mut cursor = None;
+        let round = next_target_round(&w.targets.as_ref().unwrap().state.lock().unwrap().wanted, &mut cursor, MAX_TARGETS);
+        assert_eq!(round.len(), MAX_TARGETS);
         let x = dir.join("x.md");
         w.poll_targets(BTreeMap::from([((x.clone(), TargetRule::Badge), TargetExpect::from_obs(false, 1))]));
         assert_eq!(w.polled_targets(), vec![x.clone()]);
@@ -1122,9 +1339,9 @@ mod tests {
         let (mut w, _inbox) = Watcher::new();
         w.poll_targets(wanted.clone());
         assert_eq!(w.polled_targets().len(), 130);
-        assert_eq!(*w.targets.as_ref().unwrap().wanted.lock().unwrap(), wanted);
+        assert_eq!(w.targets.as_ref().unwrap().state.lock().unwrap().wanted, wanted);
 
-        // Over the cap: admits MAX_TARGETS distinct paths and retains every rule of each.
+        // Over the cap: all distinct paths stay registered, and each round polls MAX_TARGETS distinct paths with every rule of each.
         let mut over_cap = BTreeMap::new();
         for i in 0..MAX_TARGETS + 5 {
             let path = PathBuf::from(format!("over-{i:04}.md"));
@@ -1132,8 +1349,11 @@ mod tests {
             over_cap.insert((path, index_rule.clone()), TargetExpect::from_obs(false, 2));
         }
         w.poll_targets(over_cap);
-        assert_eq!(w.polled_targets().len(), MAX_TARGETS);
-        assert_eq!(w.targets.as_ref().unwrap().wanted.lock().unwrap().len(), MAX_TARGETS * 2);
+        assert_eq!(w.polled_targets().len(), MAX_TARGETS + 5);
+        assert_eq!(w.targets.as_ref().unwrap().state.lock().unwrap().wanted.len(), (MAX_TARGETS + 5) * 2);
+        let mut cursor = None;
+        let round = next_target_round(&w.targets.as_ref().unwrap().state.lock().unwrap().wanted, &mut cursor, MAX_TARGETS);
+        assert_eq!(round.len(), MAX_TARGETS * 2);
     }
 
     #[test]
@@ -1297,5 +1517,153 @@ mod tests {
         stop.signal();
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(true));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn more_than_256_targets_all_polled_in_bounded_rounds() {
+        let total = 1000usize;
+        let wanted: BTreeMap<(PathBuf, TargetRule), TargetExpect> = (0..total)
+            .map(|i| ((PathBuf::from(format!("/out/t{i:04}.md")), TargetRule::Badge), TargetExpect::from_obs(false, 1)))
+            .collect();
+        let last = PathBuf::from(format!("/out/t{:04}.md", total - 1));
+        let mut known = HashMap::new();
+        let mut cursor = None;
+        let mut seen_first_pass = HashSet::new();
+        let mut seen_second_pass = HashSet::new();
+        let mut last_change_round = None;
+
+        for round_ix in 1..=8usize {
+            let sampled = std::cell::RefCell::new(Vec::new());
+            let changes = target_changes_round(&mut known, &wanted, &mut cursor, MAX_TARGETS, |p, _| {
+                sampled.borrow_mut().push(p.to_path_buf());
+                (p == last, false)
+            });
+            let paths = sampled.into_inner();
+            assert!(paths.len() <= MAX_TARGETS, "round {round_ix} exceeded MAX_TARGETS: {}", paths.len());
+            assert_eq!(paths.len(), MAX_TARGETS);
+            let unique: HashSet<_> = paths.iter().cloned().collect();
+            assert_eq!(unique.len(), paths.len(), "round {round_ix} repeated a path");
+            if changes.iter().any(|c| c.path == last && c.action == Action::Added) {
+                last_change_round = Some(round_ix);
+            }
+            if round_ix <= 4 {
+                seen_first_pass.extend(unique);
+            } else {
+                seen_second_pass.extend(unique);
+            }
+        }
+        assert_eq!(seen_first_pass.len(), total);
+        assert_eq!(last_change_round, Some(4));
+        assert_eq!(seen_second_pass.len(), total);
+    }
+
+    /// The events of one watcher for these steps: `a>b` renames, `+a` adds, `-a` removes.
+    fn steps(steps: &[&str]) -> Batch {
+        let path = |name: &str| PathBuf::from("/lib").join(name);
+        let mut changes = Vec::new();
+        for step in steps {
+            if let Some((from, to)) = step.split_once('>') {
+                changes.push(Change { path: path(from), action: Action::RenamedFrom });
+                changes.push(Change { path: path(to), action: Action::RenamedTo });
+            } else {
+                let action = if step.starts_with('+') { Action::Added } else { Action::Removed };
+                changes.push(Change { path: path(&step[1..]), action });
+            }
+        }
+        let (changes, renames) = pair_watcher_renames(changes, &mut None);
+        let mut co = Coalescer::new(QUIET, MAX_WAIT);
+        co.push_events(changes, renames, Instant::now());
+        co.take().unwrap()
+    }
+
+    /// The renames left of these steps, spelled the same way.
+    fn followed(names: &[&str]) -> Vec<String> {
+        followed_with(names, &["a"])
+    }
+
+    /// The same while these notes are open.
+    fn followed_with(names: &[&str], open: &[&str]) -> Vec<String> {
+        let mut batch = steps(names);
+        let changes = batch.changes.clone();
+        let open: Vec<PathBuf> = open.iter().map(|name| PathBuf::from("/lib").join(name)).collect();
+        drop_replace_save_renames(&mut batch, &open);
+        assert_eq!(batch.changes, changes, "the note is still read again");
+        let name = |p: &Path| p.strip_prefix("/lib").unwrap().to_string_lossy().replace('\\', "/");
+        batch.renames.iter().map(|(f, t)| format!("{}>{}", name(f), name(t))).collect()
+    }
+
+    #[test]
+    fn a_save_through_a_backup_moves_nothing() {
+        let none: [&str; 0] = [];
+        assert_eq!(followed(&["a>bak", "+tmp", "tmp>a", "-bak"]), none);
+        assert_eq!(followed(&["+tmp", "a>bak", "tmp>a", "-bak"]), none);
+        assert_eq!(followed(&["a>bak", "+a", "-bak"]), none);
+        assert_eq!(followed(&["a>bak", "-bak", "tmp>a"]), none);
+        // Two backups in a row, two saves, and two saves over one backup.
+        assert_eq!(followed(&["a>b1", "b1>b2", "tmp>a", "-b2"]), none);
+        assert_eq!(followed(&["a>bak", "tmp>a", "-bak", "a>bak", "tmp>a", "-bak"]), none);
+        assert_eq!(followed(&["a>bak", "tmp>a", "-bak", "a>bak", "tmp>a", "-bak", "+x"]), none);
+        assert_eq!(followed(&["a>bak", "+a", "-bak", "a>bak", "+a", "-bak"]), none);
+        // The new file's earlier name is used again, by a file that has nothing to do with it.
+        let staged = ["stage>ready", "a>bak", "ready>a", "-bak", "next>stage"];
+        assert_eq!(followed(&staged), ["stage>ready", "next>stage"]);
+    }
+
+    #[test]
+    fn real_renames_around_a_save_are_kept() {
+        let save = |name: &str| [format!("{name}>bak"), "+tmp".into(), format!("tmp>{name}"), "-bak".into()];
+        let with = |before: &[&str], name: &str, after: &[&str]| {
+            let save = save(name);
+            let all: Vec<&str> =
+                before.iter().copied().chain(save.iter().map(String::as_str)).chain(after.iter().copied()).collect();
+            followed(&all)
+        };
+        assert_eq!(with(&["a>b"], "b", &[]), ["a>b"]);
+        assert_eq!(with(&["one/a>two/a"], "two/a", &[]), ["one/a>two/a"]);
+        assert_eq!(with(&[], "a", &["a>b"]), ["a>b"]);
+        let swap = ["a>t", "b>a", "t>b"];
+        assert_eq!(with(&swap, "b", &[]), swap);
+        assert_eq!(with(&swap, "a", &[]), swap);
+        assert_eq!(with(&[], "a", &swap), swap);
+    }
+
+    #[test]
+    fn renames_that_are_no_save_are_kept() {
+        for real in [
+            &["a>b"][..],
+            &["a>b", "b>c", "d>b"],
+            &["a>t", "b>a", "t>b"],
+            &["a>t", "b>a", "t>b", "-b"],
+            &["a>t", "b>a", "t>b", "-a"],
+            &["a>t", "b>a", "c>b", "t>c", "-a"],
+            // The old note is still there under its new name.
+            &["a>b", "c>a"],
+            // A backup that is kept, and a note deleted after its rename.
+            &["a>b", "+a"],
+            &["a>b", "-b"],
+            // Marklore's own save of a note that was just renamed.
+            &["b>a", "+b", "+tmp", "-a", "tmp>a"],
+        ] {
+            let all: Vec<&str> = real.iter().copied().filter(|s| s.contains('>')).collect();
+            assert_eq!(followed(real), all, "{real:?}");
+        }
+    }
+
+    #[test]
+    fn an_open_note_renamed_over_a_deleted_one_is_no_save() {
+        let real = ["a>old", "b>a", "c>b", "-old"];
+        assert_eq!(followed_with(&real, &["a", "b"]), &real[..3]);
+        let stepwise = ["b>t", "a>old", "t>a", "-old"];
+        assert_eq!(followed_with(&stepwise, &["b"]), &stepwise[..3]);
+        assert_eq!(followed_with(&stepwise, &["a"]), ["b>t"]);
+    }
+
+    #[test]
+    fn a_change_of_case_is_no_place_change() {
+        if marklore_core::backlinks::path_key(Path::new("/lib/a")) != marklore_core::backlinks::path_key(Path::new("/lib/A")) {
+            return;
+        }
+        assert_eq!(followed(&["a>A"]), ["a>A"]);
+        assert_eq!(followed(&["a>A", "A>bak", "tmp>A", "-bak"]), ["a>A"]);
     }
 }

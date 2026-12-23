@@ -618,4 +618,144 @@ mod suite {
         assert_eq!(location_highlight_alpha(LOCATE_HOLD_MS + 100, true), 1.0);
         assert_eq!(location_highlight_alpha(LOCATE_TOTAL_MS, true), 0.0);
     }
+
+    #[test]
+    fn resolve_split_panes_width_prefers_live_editor_w_over_measured_bounds() {
+        assert_eq!(resolve_split_panes_width(800.0, Some(1200.0), 1000.0), 800.0);
+        assert_eq!(resolve_split_panes_width(0.0, Some(1200.0), 1000.0), 1200.0);
+        assert_eq!(resolve_split_panes_width(0.0, Some(0.0), 1000.0), 1000.0);
+        assert_eq!(resolve_split_panes_width(0.0, None, 1000.0), 1000.0);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn split_resize_updates_both_pane_widths_on_the_first_frame() {
+        use gpui::size;
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "marklore-split-resize-first-frame-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let note = dir.0.join("split.md");
+        std::fs::write(&note, "# Split\n\nParagraph text for width check.\n").unwrap();
+        let settings_path = dir.0.join("settings.cfg");
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1200.0);
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            let mut s = Shell::new(
+                Some(note),
+                Default::default(),
+                style,
+                "test-split-resize",
+                100,
+                settings_path,
+                window,
+                cx,
+            );
+            s.sidebar_visible = false;
+            s.outline_visible = false;
+            s.split_drag.live_split = Some(50.0);
+            s
+        });
+        vcx.simulate_resize(size(px(1200.0), px(600.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().expect("editor"));
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.modes.rich_ok = false;
+                e.modes.rich_blocked = true;
+                e.set_mode(Mode::Edit, w, cx);
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(ed.read(cx).is_split_shown(), "split panes must be shown");
+        });
+
+        let divider = layout::SPLIT_DIVIDER_W;
+        let check_widths = |vcx: &mut gpui::VisualTestContext, expected_total: f32, label: &str| {
+            vcx.update(|_, cx| {
+                let s = shell.read(cx);
+                let panes = s.split_drag.panes_bounds.get().expect("panes_bounds");
+                let src = s.split_drag.source_bounds.get().expect("source_bounds");
+                let prev = s.split_drag.preview_bounds.get().expect("preview_bounds");
+                let e = ed.read(cx);
+                let expected_left = (expected_total * 0.5).min((expected_total - divider).max(0.0)).max(0.0);
+                let expected_right = (expected_total - expected_left - divider).max(0.0);
+                assert!(
+                    (f32::from(panes.size.width) - expected_total).abs() <= 1.0,
+                    "{label}: panes={:?} expected={expected_total}",
+                    panes.size.width
+                );
+                assert!(
+                    (f32::from(src.size.width) - expected_left).abs() <= 1.0,
+                    "{label}: source={:?} expected={expected_left}",
+                    src.size.width
+                );
+                assert!(
+                    (f32::from(prev.size.width) - expected_right).abs() <= 1.0,
+                    "{label}: preview={:?} expected={expected_right}",
+                    prev.size.width
+                );
+                assert!(
+                    (e.chrome_insets.get().preview_w - expected_right).abs() <= 1.0,
+                    "{label}: chrome_insets.preview_w={} expected={expected_right}",
+                    e.chrome_insets.get().preview_w
+                );
+                assert!(
+                    (e.live_list_width(None) - expected_right).abs() <= 1.0,
+                    "{label}: live_list_width={} expected={expected_right}",
+                    e.live_list_width(None)
+                );
+            });
+        };
+
+        check_widths(vcx, 1200.0, "initial 1200");
+
+        // Shrink window and inspect the VERY FIRST frame drawn after the resize.
+        vcx.simulate_resize(size(px(800.0), px(600.0)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        check_widths(vcx, 800.0, "first frame after 1200->800");
+
+        // Grow back to 1200 and inspect the very first frame.
+        vcx.simulate_resize(size(px(1200.0), px(600.0)));
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        check_widths(vcx, 1200.0, "first frame after 800->1200");
+
+        // Open the docked right outline (1200 > OVERLAY_MAX_RIGHT 900) and inspect the very first frame.
+        assert_ne!(
+            crate::settings::current().outline_placement,
+            crate::settings::OutlinePlacement::Hidden,
+            "default outline placement must not be Hidden"
+        );
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.outline_visible = true;
+                cx.notify();
+            });
+            w.draw(cx).clear(cx);
+        });
+        let expected_after_dock = vcx.update(|_, cx| ed.read(cx).chrome_insets.get().editor_w);
+        assert!(
+            expected_after_dock < 1100.0,
+            "docked outline should narrow editor_w: {expected_after_dock}"
+        );
+        check_widths(vcx, expected_after_dock, "first frame after opening docked outline");
+    }
 }

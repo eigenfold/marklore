@@ -473,11 +473,36 @@ impl CodeHighlighter for GateCodeHighlighter {
     }
 }
 
+fn is_index_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(marklore_core::treeops::is_index_name)
+}
+
 pub fn export_options_for(note_path: Option<&Path>, settings: &Settings, dpr: f32) -> ExportOptions {
+    export_options_for_index_title(note_path, None, settings, dpr)
+}
+
+pub fn export_options_for_index_title(
+    note_path: Option<&Path>,
+    index_title: Option<&str>,
+    settings: &Settings,
+    dpr: f32,
+) -> ExportOptions {
     let name = note_path
         .filter(|p| !p.as_os_str().is_empty())
-        .and_then(|p| p.file_name())
-        .map(|s| s.to_string_lossy().into_owned())
+        .and_then(|p| {
+            let idx = if is_index_path(p) {
+                index_title
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| marklore_core::library::index_page_label(p))
+            } else {
+                None
+            };
+            idx.or_else(|| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Untitled.md".to_string());
     let typeface = match settings.typeface {

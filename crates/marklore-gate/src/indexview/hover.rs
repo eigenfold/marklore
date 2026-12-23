@@ -4,9 +4,9 @@ use std::rc::{Rc, Weak};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, Context, EntityId, Font, FontWeight, ListState, Pixels, Point, Render,
-    RenderOnce, SharedString, StyleRefinement, Task, Transformation, WeakEntity, Window, canvas,
-    div, px, radians,
+    AnyElement, App, Bounds, Context, DispatchPhase, EntityId, Font, FontWeight, ListState,
+    MouseMoveEvent, Pixels, Point, Render, RenderOnce, SharedString, StyleRefinement, Task,
+    Transformation, WeakEntity, Window, canvas, div, px, radians,
 };
 
 use crate::icons::{self, Icon};
@@ -64,6 +64,7 @@ pub(crate) struct IndexHoverState {
     pub(crate) hover_fold_from_rail: bool,
     pub(crate) fold_moving: bool,
     pub(crate) hover_row_ix_id: Option<String>,
+    pointer_row_ix_id: Option<String>,
     pub(crate) hover_excerpt_ix_id: Option<String>,
     hover_excerpt_timer: Option<Task<()>>,
     overlay_view: Option<WeakEntity<IndexHoverOverlayView>>,
@@ -199,12 +200,14 @@ impl IndexHoverState {
 
     pub(crate) fn clear_row_hover_quiet(&mut self) {
         self.hover_row_ix_id = None;
+        self.pointer_row_ix_id = None;
         self.hover_excerpt_ix_id = None;
         self.hover_excerpt_timer = None;
     }
 
     pub(crate) fn clear_row_hover(&mut self, cx: &mut App) {
         self.hover_row_ix_id = None;
+        self.pointer_row_ix_id = None;
         self.hover_excerpt_timer = None;
         if self.hover_excerpt_ix_id.take().is_some()
             && let Some(id) = self.overlay_id()
@@ -247,6 +250,39 @@ impl IndexHoverState {
         cx: &mut App,
     ) {
         if let Some(id) = state.borrow_mut().apply_fold_hover(fold_key, on, from_rail) {
+            cx.notify(id);
+        }
+    }
+
+    pub(crate) fn set_row_pointer_hover(
+        state: &Rc<RefCell<Self>>,
+        ix_id: &str,
+        on: bool,
+        under_cover: bool,
+        cx: &mut App,
+    ) {
+        {
+            let mut st = state.borrow_mut();
+            if on {
+                st.pointer_row_ix_id = Some(ix_id.to_string());
+            } else if st.pointer_row_ix_id.as_deref() == Some(ix_id) {
+                st.pointer_row_ix_id = None;
+            }
+        }
+        Self::set_row_hover(state, ix_id, on && !under_cover, cx);
+    }
+
+    fn suppress_under_toolbar(state: &Rc<RefCell<Self>>, cx: &mut App) {
+        let notify_id = {
+            let mut st = state.borrow_mut();
+            let had_excerpt = st.hover_excerpt_ix_id.take().is_some();
+            let had_fold = st.hover_fold_key.take().is_some();
+            st.hover_fold_from_rail = false;
+            st.hover_row_ix_id = None;
+            st.hover_excerpt_timer = None;
+            (had_excerpt || had_fold).then(|| st.overlay_id()).flatten()
+        };
+        if let Some(id) = notify_id {
             cx.notify(id);
         }
     }
@@ -323,6 +359,7 @@ struct OverlayProps {
     list_gen: u64,
     theme: crate::theme::Theme,
     fold_moving: bool,
+    toolbar_cover: Pixels,
 }
 
 impl PartialEq for OverlayProps {
@@ -331,6 +368,7 @@ impl PartialEq for OverlayProps {
             && self.list_gen == other.list_gen
             && self.theme == other.theme
             && self.fold_moving == other.fold_moving
+            && self.toolbar_cover == other.toolbar_cover
     }
 }
 
@@ -346,21 +384,52 @@ impl IndexHoverOverlayView {
 
 impl Render for IndexHoverOverlayView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (hover, list, prop_moving) = {
+        let (hover, list, prop_moving, toolbar_cover) = {
             let pr = self.props.borrow();
-            (pr.hover.clone(), pr.list.clone(), pr.fold_moving)
+            (pr.hover.clone(), pr.list.clone(), pr.fold_moving, pr.toolbar_cover)
         };
         let origin_hover = hover.clone();
+        let list_mv = list.clone();
+        let hover_mv = hover.clone();
         let origin_el = canvas(
             |_, _, _| (),
-            move |bounds, _, _, _| {
+            move |bounds, _, window, _| {
                 origin_hover.borrow().overlay_origin.set(bounds.origin);
+                if toolbar_cover <= px(0.0) {
+                    return;
+                }
+                let list_mv = list_mv.clone();
+                let hover_mv = hover_mv.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    if motion::pointer_under_toolbar_cover(
+                        ev.position,
+                        list_mv.viewport_bounds(),
+                        toolbar_cover,
+                    ) {
+                        IndexHoverState::suppress_under_toolbar(&hover_mv, cx);
+                    } else if !window.last_input_was_touch() {
+                        let restore = {
+                            let st = hover_mv.borrow();
+                            if st.hover_row_ix_id.is_none() {
+                                st.pointer_row_ix_id.clone()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(id) = restore {
+                            IndexHoverState::set_row_hover(&hover_mv, &id, true, cx);
+                        }
+                    }
+                });
             },
         )
         .absolute()
         .inset_0();
 
-        let vp = list.viewport_bounds();
+        let vp = motion::uncovered_viewport(list.viewport_bounds(), toolbar_cover);
         let (overlay_origin, rail_hits, twisty_hit, excerpt_hit) = {
             let mut st = hover.borrow_mut();
             st.overlay_view = Some(cx.weak_entity());
@@ -381,6 +450,9 @@ impl Render for IndexHoverOverlayView {
                         .filter_map(|r| {
                             let (po, lo) = live_origin(r.slot_ix)?;
                             let origin = shift_point(gpui::point(r.x, r.y), po, lo);
+                            if origin.y + r.h <= vp.top() || origin.y >= vp.bottom() {
+                                return None;
+                            }
                             Some(RailPaint {
                                 slot_ix: r.slot_ix,
                                 x: origin.x,
@@ -395,10 +467,11 @@ impl Render for IndexHoverOverlayView {
                     fold_key.as_ref().and_then(|fk| {
                         let tw = st.twisties.get(fk).copied()?;
                         let (po, lo) = live_origin(tw.slot_ix)?;
-                        Some(TwistyPaint {
-                            bounds: shift_bounds(tw.bounds, po, lo),
-                            ..tw
-                        })
+                        let bounds = shift_bounds(tw.bounds, po, lo);
+                        if bounds.bottom() <= vp.top() || bounds.top() >= vp.bottom() {
+                            return None;
+                        }
+                        Some(TwistyPaint { bounds, ..tw })
                     })
                 } else {
                     None
@@ -406,11 +479,15 @@ impl Render for IndexHoverOverlayView {
                 let excerpt = st.hover_excerpt_ix_id.as_ref().and_then(|id| {
                     let ex = st.excerpts.get(id)?;
                     let (po, lo) = live_origin(ex.slot_ix)?;
+                    let bounds = shift_bounds(ex.bounds, po, lo);
+                    if bounds.bottom() <= vp.top() || bounds.top() >= vp.bottom() {
+                        return None;
+                    }
                     Some((
                         id.clone(),
                         ExcerptPaint {
                             slot_ix: ex.slot_ix,
-                            bounds: shift_bounds(ex.bounds, po, lo),
+                            bounds,
                             text: ex.text.clone(),
                             zoom: ex.zoom,
                             font: ex.font.clone(),
@@ -431,6 +508,7 @@ impl Render for IndexHoverOverlayView {
         let ox = overlay_origin.x;
         let oy = overlay_origin.y;
         let mut clip = div()
+            .debug_selector(|| "ix-hover-clip".into())
             .absolute()
             .left(vp.origin.x - ox)
             .top(vp.origin.y - oy)
@@ -533,6 +611,7 @@ pub(crate) fn render_hover_overlay(
     list: ListState,
     list_gen: u64,
     fold_moving: bool,
+    toolbar_cover: Pixels,
 ) -> AnyElement {
     HoverOverlayElement {
         props: OverlayProps {
@@ -541,6 +620,7 @@ pub(crate) fn render_hover_overlay(
             list_gen,
             theme: crate::theme::current(),
             fold_moving,
+            toolbar_cover,
         },
     }
     .into_any_element()

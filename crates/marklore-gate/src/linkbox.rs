@@ -236,6 +236,8 @@ impl Editor {
         }
         ensure_keys_bound(cx);
         self.close_ctx_menu(false, window, cx);
+        self.close_breadcrumb_menu(cx);
+        self.dismiss_link_preview(false, cx);
         self.dismiss_link_tooltip(false, cx);
 
         let anchor_rect = self
@@ -557,7 +559,7 @@ impl Editor {
                 e.close_link_box(true, w, cx);
             }))
             .on_action(|_: &LinkBoxSwallow, _, cx| cx.stop_propagation())
-            .on_key_down(|_, _, cx| cx.stop_propagation())
+            .on_key_down(crate::dialog::keep_commands_inside)
             .flex()
             .flex_row()
             .items_center()

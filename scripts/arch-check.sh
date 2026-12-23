@@ -19,8 +19,9 @@ cur="$(mktemp)"
 tb="$(mktemp)"
 awkf="$(mktemp)"
 scan_out="$(mktemp)"
+src_list="$(mktemp)"
 gate_list="$(mktemp)"
-trap 'rm -f "$cur" "$tb" "$awkf" "$scan_out" "$gate_list"' EXIT
+trap 'rm -f "$cur" "$tb" "$awkf" "$scan_out" "$src_list" "$gate_list"' EXIT
 
 say_fail() { echo "ARCH FAIL: $*"; fail=1; }
 
@@ -147,11 +148,21 @@ fi
 
 # ---- Budgets (baseline may only shrink) -------------------------------------
 # File size: non-test lines of every crate source file over the limit.
-while IFS= read -r f; do
-  n=$(body "$f" | wc -l | tr -d ' ')
-  rel="${f#$ROOT/}"
-  if (( n > LINE_LIMIT )); then echo "lines:$rel $n" >> "$cur"; fi
-done < <(find "$ROOT/crates" -name '*.rs' -path '*/src/*')
+if ! find "$ROOT/crates" -name '*.rs' -path '*/src/*' > "$src_list"; then
+  say_fail "source file listing failed"
+else
+  while IFS= read -r f; do
+    if ! body "$f" > "$tb"; then
+      say_fail "body scan failed on ${f#$ROOT/}"
+      continue
+    fi
+    n=$(wc -l < "$tb" | tr -d ' ')
+    rel="${f#$ROOT/}"
+    if (( 10#$n > LINE_LIMIT )); then
+      echo "lines:$rel $n" >> "$cur" || { say_fail "failed to record lines:$rel"; }
+    fi
+  done < "$src_list"
+fi
 
 # God objects: files carrying `impl Editor` / `impl Shell` (also by path, `impl crate::shell::Shell`),
 # and their pub fields.
@@ -831,9 +842,20 @@ else
     say_fail "gate file listing failed"
   else
     while IFS= read -r f; do
-      body "$f" > "$tb"
-      n=$(grep -cE "$WRITE_RE" "$tb")
-      if (( n > 0 )); then echo "disk:${f#$ROOT/} $n" >> "$cur"; fi
+      if ! body "$f" > "$tb"; then
+        say_fail "body scan failed on ${f#$ROOT/}"
+        continue
+      fi
+      n=0
+      grep_rc=0
+      n=$(grep -cE "$WRITE_RE" "$tb") || grep_rc=$?
+      if (( grep_rc > 1 )); then
+        say_fail "disk-write scan failed on ${f#$ROOT/}"
+        continue
+      fi
+      if (( 10#$n > 0 )); then
+        echo "disk:${f#$ROOT/} $n" >> "$cur" || { say_fail "failed to record disk:${f#$ROOT/}"; continue; }
+      fi
       skipcore=0 ed=1 md=1
       [[ "$f" == "$CORE_WRITE_CHANNEL" ]] && skipcore=1
       # Exact owner paths from AGENTS.md#Mechanism Owners (`editor-state`, `mode-state`).
@@ -844,13 +866,56 @@ else
         continue
       fi
       read -r cw fw <<< "$cw_fw"
-      if (( cw > 0 )); then echo "core-write:${f#$ROOT/} $cw" >> "$cur"; fi
-      if (( fw > 0 )); then echo "foreign-write:${f#$ROOT/} $fw" >> "$cur"; fi
+      if (( 10#$cw > 0 )); then
+        echo "core-write:${f#$ROOT/} $cw" >> "$cur" || { say_fail "failed to record core-write:${f#$ROOT/}"; continue; }
+      fi
+      if (( 10#$fw > 0 )); then
+        echo "foreign-write:${f#$ROOT/} $fw" >> "$cur" || { say_fail "failed to record foreign-write:${f#$ROOT/}"; continue; }
+      fi
     done < "$gate_list"
   fi
 fi
 
-sort -o "$cur" "$cur"
+sort -o "$cur" "$cur" || { say_fail "failed to sort scan output"; }
+
+validate_baseline() {
+  local base_file="$1"
+  tr -d '\r' < "$base_file" | awk -v file="$base_file" '
+    /^[[:space:]]*($|#)/ { next }
+    NF != 2 || $2 !~ /^[0-9]+$/ {
+      printf "ARCH FAIL: %s:%d: invalid baseline line (expected KEY COUNT)\n", file, FNR
+      bad = 1
+      next
+    }
+    ($1 in seen) {
+      printf "ARCH FAIL: %s:%d: duplicate baseline key \x27%s\x27\n", file, FNR, $1
+      bad = 1
+      next
+    }
+    { seen[$1] = 1 }
+    END { exit (bad ? 1 : 0) }
+  '
+}
+
+baseline_lookup() {
+  local base_file="$1" key="$2"
+  tr -d '\r' < "$base_file" | awk -v k="$key" '
+    /^[[:space:]]*($|#)/ { next }
+    $1 == k {
+      v = $2
+      sub(/^0+/, "", v)
+      if (v == "") v = "0"
+      print v
+      exit
+    }
+  '
+}
+
+if [[ -f "$BASE" ]]; then
+  if ! validate_baseline "$BASE"; then
+    fail=1
+  fi
+fi
 
 if (( UPDATE )); then
   (( fail )) && { echo "arch-check: FAILED (refusing --update after scan error)"; exit 1; }
@@ -859,13 +924,13 @@ if (( UPDATE )); then
   new="$(mktemp)"
   while read -r k v; do
     if [[ -f "$BASE" ]]; then
-      b=$(awk -v k="$k" '$1==k{print $2}' "$BASE")
+      b=$(baseline_lookup "$BASE" "$k")
       if [[ -z "$b" ]]; then echo "arch-check: $k has no baseline; not added (a new entry needs a maintainer's OK in ARCHITECTURE.md \"Exceptions\")"; continue; fi
-      (( v < b )) || v=$b
+      (( 10#$v < 10#$b )) || v=$b
     fi
-    echo "$k $v" >> "$new"
+    echo "$k $v" >> "$new" || { rm -f "$new"; say_fail "failed to write new baseline"; exit 1; }
   done < "$cur"
-  { echo "# arch-check baseline: may only shrink (scripts/arch-check.sh --update locks in gains)"; cat "$new"; } > "$BASE"
+  { echo "# arch-check baseline: may only shrink (scripts/arch-check.sh --update locks in gains)"; cat "$new"; } > "$BASE" || { rm -f "$new"; say_fail "failed to update baseline"; exit 1; }
   rm -f "$new"
   echo "arch-check: baseline written"
   exit $fail
@@ -886,23 +951,23 @@ hint() {
 
 shrunk=0
 while read -r k v; do
-  b=$(awk -v k="$k" '$1==k{print $2}' "$BASE")
+  b=$(baseline_lookup "$BASE" "$k")
   if [[ -z "$b" ]]; then
     case "$k" in
       lines:*|disk:*|core-write:*|foreign-write:*) say_fail "$k is new ($v). $(hint "$k")" ;;
       *) say_fail "$k has no baseline. $(hint "$k")" ;;
     esac
-  elif [[ "$k" == lines:* ]] && (( v > b && v <= b + LINE_SLACK )); then
+  elif [[ "$k" == lines:* ]] && (( 10#$v > 10#$b && 10#$v <= 10#$b + LINE_SLACK )); then
     echo "arch-check: note: $k $b -> $v (within the $LINE_SLACK-line total slack; report it)"
-  elif (( v > b )); then
+  elif (( 10#$v > 10#$b )); then
     say_fail "$k grew $b -> $v. $(hint "$k")"
-  elif (( v < b )); then
+  elif (( 10#$v < 10#$b )); then
     shrunk=1
   fi
 done < "$cur"
 if (( ! fail )); then
-  awk '!/^#/ && NF==2 {print $1}' "$BASE" | while read -r k; do
-    grep -q "^$k " "$cur" || echo "arch-check: $k is gone from the code (baseline can shrink)"
+  tr -d '\r' < "$BASE" | awk '!/^[[:space:]]*($|#)/ && NF==2 {print $1}' | while read -r k; do
+    awk -v k="$k" '$1 == k { ok = 1; exit } END { exit !ok }' "$cur" || echo "arch-check: $k is gone from the code (baseline can shrink)"
   done
   (( shrunk )) && echo "arch-check: some budgets shrank; run scripts/arch-check.sh --update to lock in the gain"
 fi

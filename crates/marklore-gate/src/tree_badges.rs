@@ -8,6 +8,7 @@
 //! looked at again when they land, against the changes since they started.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use gpui::Context;
 use marklore_core::backlinks::{is_within, path_key, same_path};
@@ -15,6 +16,22 @@ use marklore_core::library::{self, IndexLink};
 
 use super::{FolderRows, Tree, find_folder_rows_in};
 use crate::shell::Shell;
+
+/// When a folder that could not be read is read again.
+const RETRY_AFTER: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(10), Duration::from_secs(60)];
+
+/// A listed folder the last read of which failed.
+#[derive(Default)]
+pub(super) struct Unread {
+    /// The newest request that failed: only the answer to a later one counts.
+    failed: u64,
+    /// The retries made.
+    pub(super) made: usize,
+    /// When its next retry is due: folders due at one time are read together.
+    waiting: Option<Instant>,
+    /// The last retry's request: one before it that fails sets no other.
+    asked: u64,
+}
 
 /// The entries a listed folder's badges checked: its own index's and each
 /// closed child's, target keys whose path traverses a symlinked directory
@@ -60,6 +77,16 @@ fn has_link_ancestor_under(root: &Path, target: &Path, cache: &mut HashMap<PathB
     is_link
 }
 
+/// Whether any directory ancestor of `target` strictly below any root in
+/// `roots` is a symlink or reparse point, which recursive watches skip (#T368).
+pub(crate) fn path_via_link(
+    roots: &[PathBuf],
+    target: &Path,
+    cache: &mut HashMap<PathBuf, bool>,
+) -> bool {
+    roots.iter().any(|r| has_link_ancestor_under(r, target, cache))
+}
+
 fn collect_via_links_from<'a>(
     roots: &[PathBuf],
     links: impl Iterator<Item = &'a IndexLink>,
@@ -70,7 +97,7 @@ fn collect_via_links_from<'a>(
     let mut cache = HashMap::new();
     let mut out = HashSet::new();
     for link in links {
-        if roots.iter().any(|r| has_link_ancestor_under(r, &link.target, &mut cache)) {
+        if path_via_link(roots, &link.target, &mut cache) {
             out.insert(link.key.trim_end_matches('/').to_string());
         }
     }
@@ -227,8 +254,9 @@ impl BadgeDeps {
         folder: &Path,
         links: Vec<(Option<&Path>, &IndexLink)>,
         via_links: Option<&HashSet<String>>,
-    ) {
-        self.remove(&holder);
+    ) -> bool {
+        let had_links = self.remove(&holder);
+        let has_links = !links.is_empty();
         let mut keys = Vec::with_capacity(links.len() + 1);
         let mut push = |by_key: &mut BTreeMap<String, Vec<Dep>>, key: String, dep: Dep| {
             by_key.entry(key.clone()).or_default().push(dep);
@@ -260,22 +288,33 @@ impl BadgeDeps {
         keys.sort_unstable();
         keys.dedup();
         self.keys_of.insert(holder, keys);
+        had_links || has_links
     }
 
-    fn remove(&mut self, holder: &Holder) {
-        let Some(keys) = self.keys_of.remove(holder) else { return };
+    fn remove(&mut self, holder: &Holder) -> bool {
+        let Some(keys) = self.keys_of.remove(holder) else { return false };
+        let mut had_links = false;
         for key in keys {
             if let Some(deps) = self.by_key.get_mut(&key) {
-                deps.retain(|d| d.holder != *holder);
+                deps.retain(|d| {
+                    if d.holder == *holder {
+                        had_links |= d.link.is_some();
+                        false
+                    } else {
+                        true
+                    }
+                });
                 if deps.is_empty() {
                     self.by_key.remove(&key);
                 }
             }
         }
+        had_links
     }
 
     /// Files a listed folder's badges (None: it is no longer listed).
-    pub(super) fn listed(&mut self, folder: &Path, links: Option<&FolderLinks>) {
+    /// Returns whether any badge link target was added, updated, or removed.
+    pub(super) fn listed(&mut self, folder: &Path, links: Option<&FolderLinks>) -> bool {
         let holder = Holder::Listed(folder.to_path_buf());
         match links {
             Some(links) => {
@@ -285,15 +324,16 @@ impl BadgeDeps {
                     .map(|l| (None, l))
                     .chain(links.children.iter().flat_map(|(c, ls)| ls.iter().map(move |l| (Some(c.as_path()), l))))
                     .collect();
-                self.add(holder, folder, all, Some(&links.via_links));
+                self.add(holder, folder, all, Some(&links.via_links))
             }
             None => self.remove(&holder),
         }
     }
 
     /// Files a folded top folder's probed badge.
-    fn folded(&mut self, folder: &Path, links: &[IndexLink], via_links: Option<&HashSet<String>>) {
-        self.add(Holder::Folded(key_of(folder)), folder, links.iter().map(|l| (None, l)).collect(), via_links);
+    /// Returns whether any badge link target was added, updated, or removed.
+    fn folded(&mut self, folder: &Path, links: &[IndexLink], via_links: Option<&HashSet<String>>) -> bool {
+        self.add(Holder::Folded(key_of(folder)), folder, links.iter().map(|l| (None, l)).collect(), via_links)
     }
 
     /// What is filed at or under `key`.
@@ -463,6 +503,8 @@ fn probe(folder: PathBuf, roots: &[PathBuf]) -> Probe {
 pub(crate) struct Rechecks {
     pub relist: Vec<PathBuf>,
     pub looks: Vec<BadgeCheck>,
+    /// Whether the landed listing or probe may change watched folders or polled targets.
+    pub follow_disk: bool,
 }
 
 impl Rechecks {
@@ -566,12 +608,17 @@ impl Tree {
     /// the folder gone): its badges are filed, and a change received since
     /// the request is looked at (#T352).
     pub(super) fn listing_landed(&mut self, folder: &Path, generation: u64, out: &mut Rechecks) {
+        if self.unread.get(folder).is_some_and(|u| u.failed < generation) {
+            self.unread.remove(folder);
+        }
         // Gone: its parent's listing shows that.
         let Some(rows) = self.children.get(folder) else {
-            self.badges.listed(folder, None);
+            let links_changed = self.badges.listed(folder, None);
+            out.follow_disk |= links_changed || self.outside.as_deref().is_some_and(|o| is_within(o, folder));
             return;
         };
-        self.badges.listed(folder, Some(&rows.links));
+        let links_changed = self.badges.listed(folder, Some(&rows.links));
+        out.follow_disk |= links_changed || self.outside.as_deref().is_some_and(|o| is_within(o, folder));
         let children = &self.children;
         let links = rows.links.own.iter().chain(
             rows.links
@@ -581,6 +628,93 @@ impl Tree {
                 .flat_map(|(_, l)| l),
         );
         out.push(folder, self.badges.recheck(generation, folder, links));
+    }
+
+    /// The request `generation` could not read `folder`, which keeps its old
+    /// rows: reads it again after a while, a few times, since nothing may
+    /// report that it is back.
+    pub(super) fn retry_listing(&mut self, folder: &Path, generation: u64, cx: &mut Context<Shell>) {
+        if !self.children.contains_key(folder) || self.applied_cache_gen.get(folder).is_some_and(|&g| g > generation) {
+            return;
+        }
+        let unread = self.unread.entry(folder.to_path_buf()).or_default();
+        unread.failed = unread.failed.max(generation);
+        if unread.waiting.is_some() || generation < unread.asked {
+            return;
+        }
+        let Some(wait) = RETRY_AFTER.get(unread.made).copied() else { return };
+        unread.made += 1;
+        // Shares a retry set a moment ago, not one that comes much sooner than this folder's own.
+        let latest = cx.background_executor().now() + wait;
+        let set = self.unread.values().filter_map(|u| u.waiting).find(|due| *due <= latest && *due + wait / 4 >= latest);
+        let due = set.unwrap_or(latest);
+        if let Some(unread) = self.unread.get_mut(folder) {
+            unread.waiting = Some(due);
+        }
+        if set.is_some() {
+            return;
+        }
+        let epoch = self.listing_epoch;
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = shell.update(cx, |shell, cx| {
+                let Some(tree) = shell.tree.as_mut().filter(|t| t.listing_epoch == epoch) else { return };
+                let waiting = tree.unread.iter().filter(|(_, u)| u.waiting == Some(due));
+                let folders: Vec<PathBuf> = waiting.map(|(p, _)| p.clone()).collect();
+                if folders.is_empty() {
+                    return;
+                }
+                tree.relist(Some(folders.clone()), cx);
+                let asked = tree.cache_gen_seq;
+                for folder in &folders {
+                    if let Some(unread) = tree.unread.get_mut(folder) {
+                        (unread.waiting, unread.asked) = (None, asked);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Whether a newer request for `folder` than `generation` was answered or
+    /// failed: that this one found the folder gone counts no more.
+    pub(super) fn asked_again(&self, folder: &Path, generation: u64) -> bool {
+        self.unread.get(folder).is_some_and(|u| u.failed > generation)
+            || self.applied_cache_gen.get(folder).is_some_and(|&g| g > generation)
+    }
+
+    /// The listed folders that still show one of these folders found gone
+    /// (landed without a generation), or a folder it was in.
+    pub(super) fn showing_gone(&self, landed: &[(PathBuf, Option<u64>)]) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for (gone, _) in landed.iter().filter(|(_, generation)| generation.is_none()) {
+            let above = gone.ancestors().skip(1).find_map(|a| Some((a, self.find_folder_rows(a)?)));
+            if let Some((above, rows)) = above
+                && rows.entries.iter().any(|e| e.directory && is_within(&e.path, gone))
+                && !out.iter().any(|p| same_path(p, above))
+            {
+                out.push(above.to_path_buf());
+            }
+        }
+        out
+    }
+
+    /// Lists a folder the user opens, again if its rows may be out of date.
+    pub(super) fn fetch_opened(&mut self, folder: PathBuf, cx: &mut Context<Shell>) {
+        let again = self.unread.contains_key(&folder);
+        self.fetch_listing(folder, false, again, cx);
+    }
+
+    /// Opens the folded pages and the group of unlisted entries that a new
+    /// listing puts the row being named in, so that the name typed so far stays.
+    pub(super) fn show_edited_row(&mut self) {
+        let Some(path) = self.editing_target() else { return };
+        self.unfold_page_ancestors(&path);
+        for item in path.ancestors() {
+            if let Some(parent) = item.parent() {
+                self.reveal_unlisted_in_folder(parent, item);
+            }
+        }
     }
 
     /// A listing of `folder` was dropped from the cache.
@@ -626,7 +760,8 @@ impl Tree {
     fn probe_landed(&mut self, folder: &Path, generation: u64, out: &mut Rechecks) {
         let links = self.folded.links_of(folder);
         let via = self.folded.via_links_of(folder);
-        self.badges.folded(folder, links, via);
+        let links_changed = self.badges.folded(folder, links, via);
+        out.follow_disk |= links_changed;
         out.push(folder, self.badges.recheck(generation, folder, links.iter()));
     }
 }

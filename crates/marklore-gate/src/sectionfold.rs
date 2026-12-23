@@ -347,15 +347,27 @@ pub fn apply_level(map: &Sections, folded: &mut HashSet<String>, step: Level) ->
     }
 }
 
-/// The sections whose fold state differs between `before` and `after`, with
-/// their new state (`true`: open), in document order.
+/// The outermost sections whose fold state differs between `before` and
+/// `after` and whose heading is visible both before and after, with their new
+/// state (`true`: open), in document order. Descendants inside a changed or
+/// already-folded ancestor ride inside that ancestor's clip rather than
+/// moving on their own.
 pub(crate) fn changed_sections(map: &Sections, before: &HashSet<String>, after: &HashSet<String>) -> Vec<(usize, bool)> {
     map.list
         .iter()
         .enumerate()
-        .filter(|(_, sec)| before.contains(&sec.key) != after.contains(&sec.key))
+        .filter(|&(s, sec)| {
+            before.contains(&sec.key) != after.contains(&sec.key)
+                && map.shown(s, before)
+                && map.shown(s, after)
+        })
         .map(|(s, sec)| (s, !after.contains(&sec.key)))
         .collect()
+}
+
+/// Total sections whose fold state differs between `before` and `after`, inner ones included.
+pub(crate) fn changed_section_count(map: &Sections, before: &HashSet<String>, after: &HashSet<String>) -> usize {
+    map.list.iter().filter(|sec| before.contains(&sec.key) != after.contains(&sec.key)).count()
 }
 
 /// Read-mode heading hover wash, drawn on `NoteHoverOverlay` when motion is enabled.
@@ -476,6 +488,10 @@ pub struct FoldState {
     pub fresh: bool,
     owner_id: Cell<Option<gpui::EntityId>>,
     rails: Rc<RailLayerState>,
+    /// Pre-change folded set for collapsing sections whose descendants changed
+    /// fold state in the same step (e.g. Fold All), so the moving clip keeps
+    /// drawing what was visible inside until the motion ends.
+    clip_folded: HashMap<String, Rc<HashSet<String>>>,
     code_open: HashSet<TextPath>,
 }
 
@@ -565,6 +581,7 @@ impl Editor {
     pub(crate) fn finish_fold_motions(&mut self, save_for_reversal: bool, cx: &mut Context<Self>) {
         let (ranges, had_sections) = motion::fold_finish_all(cx.entity_id(), save_for_reversal);
         if had_sections {
+            self.modes.folds.clip_folded.clear();
             self.modes.folds.hidden = None;
             self.modes.folds.changed();
         }
@@ -604,6 +621,13 @@ impl Editor {
             window,
             cx,
         );
+        if !step.settled.is_empty() && !self.modes.folds.clip_folded.is_empty() {
+            for k in &step.settled {
+                if let motion::FoldKey::Section(key) = k {
+                    self.modes.folds.clip_folded.remove(key);
+                }
+            }
+        }
         if step.sections_settled {
             self.modes.folds.hidden = None;
             self.modes.folds.changed();
@@ -691,6 +715,7 @@ impl Editor {
                 if let Some(o) = owner
                     && motion::fold_cancel(o, &motion::FoldKey::Section(key.clone())).is_some()
                 {
+                    self.modes.folds.clip_folded.remove(key);
                     changed = true;
                 }
             }
@@ -734,6 +759,7 @@ impl Editor {
                 if let Some(o) = owner
                     && motion::fold_cancel(o, &motion::FoldKey::Section(key.clone())).is_some()
                 {
+                    self.modes.folds.clip_folded.remove(key);
                     sections_changed = true;
                 }
             }
@@ -828,10 +854,7 @@ impl Editor {
         let mut sum = 0.0f32;
         for j in (sec.head + 1)..sec.end.min(self.doc.blocks.len()) {
             let hidden = map.hidden_within(j, sec_ix, folded_before);
-            if hidden
-                || (self.modes.is_read() && self.footnotes.is_def_block(j))
-                || self.places.get(j).is_some_and(|p| p.anchor)
-            {
+            if hidden || self.block_has_no_row_height(j) {
                 continue;
             }
             if let Some((_, h)) = self.list.item_span(j) {
@@ -859,11 +882,13 @@ impl Editor {
         } else {
             self.modes.folds.folded.insert(key.clone());
         }
+        self.modes.folds.clip_folded.remove(&key);
         for inner in map.list.iter().skip(s + 1) {
             if inner.head >= sec.end {
                 break;
             }
             motion::fold_cancel(owner, &motion::FoldKey::Section(inner.key.clone()));
+            self.modes.folds.clip_folded.remove(&inner.key);
         }
         let viewport_h = self
             .viewport_h
@@ -946,21 +971,33 @@ impl Editor {
         self.fold_section_level(step, cx)
     }
 
-    /// Fold or unfold one heading-section level (shared by normal notes and Read-mode index pages).
-    pub(crate) fn fold_section_level(&mut self, step: Level, cx: &mut Context<Self>) -> bool {
-        if !self.modes.is_read() {
-            return false;
-        }
-        let in_index = self.is_index_view();
-        let map = self.sections();
-        let before = self.modes.folds.folded.clone();
-        if !apply_level(&map, &mut self.modes.folds.folded, step) {
-            return false;
-        }
-        let changed = changed_sections(&map, &before, &self.modes.folds.folded);
+    /// Starts fold motions for the outermost sections whose fold state changed
+    /// between `before` and `self.modes.folds.folded`. Collapsing parents whose
+    /// descendants also changed keep drawing `before` until they settle.
+    fn animate_section_changes(&mut self, map: &Rc<Sections>, before: &HashSet<String>, cx: &mut Context<Self>) {
+        let changed = changed_sections(map, before, &self.modes.folds.folded);
         let owner = cx.entity_id();
         self.modes.folds.set_owner_id(owner);
-        if !changed.is_empty() && !motion::fold_is_bulk(changed.len()) && motion::enabled(cx) {
+        if changed.is_empty() {
+            if *before != self.modes.folds.folded {
+                let active = motion::fold_animating_sections(owner);
+                if !active.is_empty() {
+                    let before_rc = Rc::new(before.clone());
+                    for k in active {
+                        if self.modes.folds.folded.contains(&k) {
+                            self.modes.folds.clip_folded.entry(k).or_insert_with(|| before_rc.clone());
+                        }
+                    }
+                }
+                self.modes.folds.changed();
+                self.modes.folds.hidden = None;
+                cx.notify();
+            }
+            return;
+        }
+        let in_index = self.is_index_view();
+        let changed_count = changed_section_count(map, before, &self.modes.folds.folded);
+        if !motion::fold_is_bulk(changed_count) && motion::enabled(cx) {
             let viewport_h = self
                 .viewport_h
                 .max(f32::from(self.list.viewport_bounds().size.height))
@@ -980,10 +1017,18 @@ impl Editor {
                 .unwrap_or(map.list[changed[0].0].head);
             motion::fold_set_anchor(owner, item_of(self, anchor_head));
             let mode_tag = self.modes.mode as u8;
+            let before_rc = Rc::new(before.clone());
             let mut min_head = self.list.item_count();
             let mut max_end = 0usize;
             for (s, target_expanded) in changed {
                 let sec = &map.list[s];
+                let mut inner_changed = false;
+                for inner in map.list.iter().skip(s + 1).take_while(|inner| inner.head < sec.end) {
+                    motion::fold_cancel(owner, &motion::FoldKey::Section(inner.key.clone()));
+                    self.modes.folds.clip_folded.remove(&inner.key);
+                    inner_changed |= before.contains(&inner.key) != self.modes.folds.folded.contains(&inner.key);
+                }
+                self.modes.folds.clip_folded.remove(&sec.key);
                 let head_item = item_of(self, sec.head);
                 min_head = min_head.min(head_item);
                 let (clip_slots, open_h) = if target_expanded {
@@ -992,7 +1037,7 @@ impl Editor {
                     let (slots, h) = self.collect_section_clip_slots_for(&sec.key, sec.head, sec.end);
                     (slots, h.map(|v| v.min(viewport_h)))
                 } else {
-                    (Vec::new(), self.section_open_height_hint(&map, s, &before, viewport_h))
+                    (Vec::new(), self.section_open_height_hint(map, s, before, viewport_h))
                 };
                 let (end_for_remeasure, settle_range) = if in_index {
                     (head_item + 1, head_item..(head_item + 1))
@@ -1015,8 +1060,13 @@ impl Editor {
                     viewport_h,
                     true,
                 );
-                if animating && !target_expanded && in_index {
-                    self.insert_section_fold_clip(sec.key.clone(), clip_slots);
+                if animating && !target_expanded {
+                    if in_index {
+                        self.insert_section_fold_clip(sec.key.clone(), clip_slots);
+                    }
+                    if inner_changed {
+                        self.modes.folds.clip_folded.insert(sec.key.clone(), before_rc.clone());
+                    }
                 }
             }
             self.modes.folds.changed();
@@ -1036,9 +1086,23 @@ impl Editor {
             }
         } else {
             motion::fold_finish_all(owner, false);
-            self.folds_changed(&map);
+            self.modes.folds.clip_folded.clear();
+            self.folds_changed(map);
         }
         cx.notify();
+    }
+
+    /// Fold or unfold one heading-section level (shared by normal notes and Read-mode index pages).
+    pub(crate) fn fold_section_level(&mut self, step: Level, cx: &mut Context<Self>) -> bool {
+        if !self.modes.is_read() {
+            return false;
+        }
+        let map = self.sections();
+        let before = self.modes.folds.folded.clone();
+        if !apply_level(&map, &mut self.modes.folds.folded, step) {
+            return false;
+        }
+        self.animate_section_changes(&map, &before, cx);
         true
     }
 
@@ -1317,6 +1381,7 @@ impl Editor {
         let props = SectionRailProps {
             ed: this.clone(),
             list: self.list.clone(),
+            smooth: self.smooth_scroll.clone(),
             sections: map.clone(),
             hidden: hidden.clone(),
             places,
@@ -1460,7 +1525,7 @@ fn collect_rail_geoms(
         if head_slot >= vis.end {
             break;
         }
-        if !sections.shown(s, folded) {
+        if !sections.shown(s, folded) || hidden.get(sec.head).copied().unwrap_or(false) {
             continue;
         }
         let is_folded = folded.contains(&sec.key);
@@ -1591,6 +1656,8 @@ fn collect_rail_geoms(
 struct SectionRailProps {
     ed: Entity<Editor>,
     list: ListState,
+    // Replaced alongside `Editor::list` whenever the list is rebuilt (`ListState` has no `PartialEq`).
+    smooth: Rc<crate::smooth_scroll::SmoothScroller>,
     sections: Rc<Sections>,
     hidden: Rc<Vec<bool>>,
     places: Rc<Vec<crate::sections::Place>>,
@@ -1615,6 +1682,7 @@ struct SectionRailProps {
 impl PartialEq for SectionRailProps {
     fn eq(&self, other: &Self) -> bool {
         self.ed == other.ed
+            && Rc::ptr_eq(&self.smooth, &other.smooth)
             && Rc::ptr_eq(&self.sections, &other.sections)
             && Rc::ptr_eq(&self.hidden, &other.hidden)
             && Rc::ptr_eq(&self.places, &other.places)
@@ -2117,22 +2185,18 @@ impl gpui::Render for SectionRailView {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_section_rail(
-    s: usize,
-    ix: usize,
+fn build_section_rail_line(
     joined: bool,
     bare: bool,
     heading: bool,
     is_folded: bool,
-    place: crate::sections::Place,
+    place_indent: f32,
     top_pad: f32,
     pad_x: f32,
     axis: f32,
     node: f32,
     fill: Hsla,
     style: &crate::textblock::TextStyle,
-    rail_id: &'static str,
-    on_toggle: Rc<dyn Fn(usize, &mut App)>,
     out: &mut Vec<AnyElement>,
 ) -> Option<crate::rawdraw::RuleJoin> {
     let p = crate::theme::palette();
@@ -2155,7 +2219,7 @@ fn build_section_rail(
             let stroke = top_pad + RULE_PAD_EM * size;
             let ink = p.reading_paper.blend(fill);
             join = Some(crate::rawdraw::RuleJoin {
-                reach: (pad_x + place.indent) - axis + half_px,
+                reach: (pad_x + place_indent) - axis + half_px,
                 radius: RAIL_BEND,
                 rise: RAIL_BEND + BEND_OVERLAP,
                 ink,
@@ -2168,6 +2232,42 @@ fn build_section_rail(
         };
         out.push(rail.into_any_element());
     }
+    join
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_section_rail(
+    s: usize,
+    ix: usize,
+    joined: bool,
+    bare: bool,
+    heading: bool,
+    is_folded: bool,
+    place: crate::sections::Place,
+    top_pad: f32,
+    pad_x: f32,
+    axis: f32,
+    node: f32,
+    fill: Hsla,
+    style: &crate::textblock::TextStyle,
+    rail_id: &'static str,
+    on_toggle: Rc<dyn Fn(usize, &mut App)>,
+    out: &mut Vec<AnyElement>,
+) -> Option<crate::rawdraw::RuleJoin> {
+    let join = build_section_rail_line(
+        joined,
+        bare,
+        heading,
+        is_folded,
+        place.indent,
+        top_pad,
+        pad_x,
+        axis,
+        node,
+        fill,
+        style,
+        out,
+    );
     out.push(
         div()
             .id((rail_id, s * 1_000_003 + ix))
@@ -2267,6 +2367,87 @@ pub(crate) fn render_preview_section_decor(
     (out, join, summary_el)
 }
 
+/// Guide lines, closing `<hr>` bends, and static disclosure markers for
+/// sections strictly inside a moving parent clip, sharing the preview's
+/// per-block rail geometry.
+#[allow(clippy::too_many_arguments)]
+fn render_clip_section_decor(
+    sections: &Sections,
+    places: &[crate::sections::Place],
+    clip_folded: &HashSet<String>,
+    clip_sec: usize,
+    ix: usize,
+    head_indent: f32,
+    place: crate::sections::Place,
+    style: &crate::textblock::TextStyle,
+    include_marker: bool,
+) -> (Vec<AnyElement>, Option<crate::rawdraw::RuleJoin>) {
+    let p = crate::theme::palette();
+    let rel_indent = (place.indent - head_indent).max(0.0);
+    let top_pad = place.space_above;
+    let mut out = Vec::new();
+    let mut join = None;
+    for s in sections.chain(ix).into_iter().take_while(|&s| s != clip_sec) {
+        let sec = &sections.list[s];
+        let closing = sec.closing.filter(|c| c.block == ix);
+        if closing.is_some_and(|c| c.rail != BreakRail::Joins) {
+            continue;
+        }
+        let is_folded = clip_folded.contains(&sec.key);
+        let bare = !is_folded && sec.closing.is_some_and(|c| c.rail == BreakRail::Bare);
+        let s_head_indent = places.get(sec.head).map_or(0.0, |p| p.indent);
+        let axis = (s_head_indent - head_indent) - AXIS;
+        let heading = sec.head == ix;
+        let node = if heading {
+            top_pad + NODE_EM * f32::from(style.heading(sec.level).size)
+        } else {
+            0.0
+        };
+        let fill = guide_ink(p, is_folded, false);
+        if let Some(j) = build_section_rail_line(
+            closing.is_some(),
+            bare,
+            heading,
+            is_folded,
+            rel_indent,
+            top_pad,
+            0.0,
+            axis,
+            node,
+            fill,
+            style,
+            &mut out,
+        ) {
+            join = Some(j);
+        }
+        if heading && include_marker {
+            let marker = if is_folded { p.accent } else { p.muted };
+            out.push(
+                div()
+                    .absolute()
+                    .left(px(axis - HALF_HIT))
+                    .top(px(node - HALF_HIT))
+                    .size(px(HIT))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(HALF_HIT - MARK / 2.0))
+                            .top(px(HALF_HIT - MARK / 2.0))
+                            .size(px(MARK))
+                            .child(
+                                svg()
+                                    .data(if is_folded { TRI_RIGHT } else { SECTION_TRI_DOWN })
+                                    .size(px(MARK))
+                                    .text_color(marker),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+    }
+    (out, join)
+}
+
 /// Animated section body rendered under a heading while collapsing/expanding.
 #[derive(gpui::IntoElement)]
 struct SectionFoldMotionElement {
@@ -2300,11 +2481,22 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
             let Some(sec) = map.list.get(self.sec_ix) else {
                 return div().into_any_element();
             };
+            crate::rawdraw::set_active_doc_ctx(
+                Some(std::sync::Arc::clone(ed.doc.ref_defs_arc())),
+                Some(std::sync::Arc::clone(&ed.footnotes)),
+                ed.modes.is_read(),
+            );
+            let clip_folded: &HashSet<String> = ed
+                .modes
+                .folds
+                .clip_folded
+                .get(&self.key)
+                .map_or(&ed.modes.folds.folded, |rc| &**rc);
             let head_place = ed.places.get(self.head).copied().unwrap_or_default();
             let size = f32::from(ed.style.size);
             let layout = ed.index_layout();
             let col_w = px(layout.col_w);
-            let win_w = px(f32::from(window.viewport_size().width) - crate::shell_style::space::S6 * 2.0);
+            let win_w = px(ed.live_list_width(Some(window)) - crate::shell_style::space::S6 * 2.0);
             let eff_col_w = if win_w > px(120.0) { col_w.min(win_w) } else { col_w };
             let vp_h = ed.viewport_h.max(motion::FOLD_SHORT_PX);
             let budget_h = if self.frame.need_measure {
@@ -2323,13 +2515,17 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                 }
                 let rel_indent = (place.indent - head_place.indent).max(0.0);
                 let block_w = (eff_col_w - px(place.indent)).max(px(120.0));
-                let mut rel_place = place;
-                rel_place.indent = rel_indent;
-                let (decor, join) = if ed.section_heading_folded(j).is_some() {
-                    ed.section_decor(&self.ed, j, rel_place, window, cx)
-                } else {
-                    Default::default()
-                };
+                let (decor, join) = render_clip_section_decor(
+                    map,
+                    &ed.places,
+                    clip_folded,
+                    self.sec_ix,
+                    j,
+                    head_place.indent,
+                    place,
+                    &ed.style,
+                    true,
+                );
                 crate::rawdraw::RULE_JOIN.with(|rj| rj.set(join));
                 let mut block_el = if self.frame.need_measure {
                     ed.render_block_node(&self.ed, &entry.block, &TextPath::top(j), block_w, window)
@@ -2340,10 +2536,22 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                     })
                 };
                 crate::rawdraw::RULE_JOIN.with(|rj| rj.set(None));
-                if let Some(folded) = ed.section_heading_folded(j) {
-                    block_el = section_heading(j, block_el, folded);
+                let head_sec = map
+                    .owner
+                    .get(j)
+                    .copied()
+                    .flatten()
+                    .filter(|&s| map.list[s].head == j);
+                if let Some(s) = head_sec {
+                    block_el = section_heading(j, block_el, clip_folded.contains(&map.list[s].key));
                 }
-                let nested_summary = ed.section_summary(&self.ed, j);
+                let nested_summary = head_sec.and_then(|s| {
+                    let sec = &map.list[s];
+                    clip_folded.contains(&sec.key).then(|| {
+                        let heading_px = f32::from(ed.style.heading(sec.level).size);
+                        summary_canvas(self.ed.clone(), s, j, sec.blocks, false, heading_px)
+                    })
+                });
                 let place_break = (closing == Some(j)).then(|| {
                     let rails = rails.clone();
                     canvas(
@@ -2393,7 +2601,30 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                             }
                         }
                         other => {
-                            col = col.child(ed.render_section_clip_slot(&self.ed, other, eff_col_w, window, cx));
+                            let mut el = ed.render_section_clip_slot(&self.ed, other, eff_col_w, window, cx);
+                            if let Some(j) = other.block_ix() {
+                                let place = ed.places.get(j).copied().unwrap_or_default();
+                                let (decor, _) = render_clip_section_decor(
+                                    map,
+                                    &ed.places,
+                                    clip_folded,
+                                    self.sec_ix,
+                                    j,
+                                    head_place.indent,
+                                    place,
+                                    &ed.style,
+                                    false,
+                                );
+                                if !decor.is_empty() {
+                                    el = div()
+                                        .w_full()
+                                        .relative()
+                                        .children(decor)
+                                        .child(el)
+                                        .into_any_element();
+                                }
+                            }
+                            col = col.child(el);
                             est_h += layout.row_height();
                             built += 1;
                         }
@@ -2401,7 +2632,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                 }
             } else {
                 for j in (sec.head + 1)..sec.end.min(ed.doc.blocks.len()) {
-                    if map.hidden_within(j, self.sec_ix, &ed.modes.folds.folded) {
+                    if map.hidden_within(j, self.sec_ix, clip_folded) {
                         continue;
                     }
                     if est_h >= budget_h && built >= 1 {
@@ -2596,65 +2827,7 @@ pub(crate) fn script_fold(ed: &mut Editor, fold: bool, arg: &str, cx: &mut Conte
         } else {
             ed.modes.folds.folded.clear();
         }
-        let changed = changed_sections(&map, &before, &ed.modes.folds.folded);
-        let owner = cx.entity_id();
-        ed.modes.folds.set_owner_id(owner);
-        if !changed.is_empty() && !motion::fold_is_bulk(changed.len()) && motion::enabled(cx) {
-            let viewport_h = ed
-                .viewport_h
-                .max(f32::from(ed.list.viewport_bounds().size.height))
-                .max(motion::FOLD_SHORT_PX);
-            let top_ix = ed.list.logical_scroll_top().item_ix;
-            let anchor = changed
-                .iter()
-                .map(|&(s, _)| map.list[s].head)
-                .find(|&h| h >= top_ix)
-                .unwrap_or_else(|| map.list[changed[0].0].head);
-            motion::fold_set_anchor(owner, anchor);
-            let mode_tag = ed.modes.mode as u8;
-            let mut min_head = ed.doc.blocks.len();
-            let mut max_end = 0usize;
-            for (s, target_expanded) in changed {
-                let sec = &map.list[s];
-                min_head = min_head.min(sec.head);
-                let open_h = if target_expanded {
-                    None
-                } else {
-                    ed.section_open_height_hint(&map, s, &before, viewport_h)
-                };
-                let (end_for_remeasure, settle_range) = if target_expanded {
-                    (sec.head + 1, sec.head..sec.end)
-                } else {
-                    (sec.end, sec.head..(sec.head + 1))
-                };
-                max_end = max_end.max(end_for_remeasure);
-                motion::fold_start(
-                    owner,
-                    ed.doc_rev(),
-                    mode_tag,
-                    motion::FoldKey::Section(sec.key.clone()),
-                    target_expanded,
-                    sec.head,
-                    settle_range,
-                    0.0,
-                    open_h,
-                    viewport_h,
-                    true,
-                );
-            }
-            ed.modes.folds.changed();
-            ed.modes.folds.hidden = None;
-            let count = ed.list.item_count();
-            let hi = max_end.min(count);
-            if min_head < hi {
-                ed.list.remeasure_items(min_head..hi);
-            }
-            cx.notify();
-        } else {
-            motion::fold_finish_all(owner, false);
-            ed.folds_changed(&map);
-            cx.notify();
-        }
+        ed.animate_section_changes(&map, &before, cx);
     } else {
         let n: usize = arg.parse().map_err(|_| format!("bad section number {arg:?}"))?;
         let s = n.wrapping_sub(1);
@@ -2915,6 +3088,61 @@ mod tests {
         assert!(apply_level(&m, &mut f, Level::Collapse));
         assert!(motion::fold_is_bulk(changed_sections(&m, &HashSet::new(), &f).len()));
         assert!(!motion::fold_is_bulk(motion::FOLD_BULK_LIMIT));
+    }
+
+    #[test]
+    fn fold_all_counts_inner_sections_against_the_bulk_limit() {
+        let build = |children: usize| {
+            let mut spec = vec![(0usize, 1u8)];
+            for k in 0..children {
+                spec.push((k + 1, 2));
+            }
+            Sections::build(&heads(&spec), spec.len() + 1, |_| true)
+        };
+
+        let at_limit = build(motion::FOLD_BULK_LIMIT - 1);
+        let before = HashSet::new();
+        let mut f = before.clone();
+        assert!(apply_level(&at_limit, &mut f, Level::CollapseAll));
+        assert_eq!(changed_sections(&at_limit, &before, &f), vec![(0, false)]);
+        let at_limit_count = changed_section_count(&at_limit, &before, &f);
+        assert_eq!(at_limit_count, motion::FOLD_BULK_LIMIT);
+        assert!(!motion::fold_is_bulk(at_limit_count));
+
+        let over_limit = build(motion::FOLD_BULK_LIMIT);
+        let mut f = before.clone();
+        assert!(apply_level(&over_limit, &mut f, Level::CollapseAll));
+        assert_eq!(changed_sections(&over_limit, &before, &f), vec![(0, false)]);
+        let over_limit_count = changed_section_count(&over_limit, &before, &f);
+        assert_eq!(over_limit_count, motion::FOLD_BULK_LIMIT + 1);
+        assert!(motion::fold_is_bulk(over_limit_count));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn fold_all_skips_animation_when_one_parent_has_many_children() {
+        let mut src = String::from("## Top\n\n");
+        for k in 0..motion::FOLD_BULK_LIMIT {
+            src.push_str(&format!("### Child {k}\n\np{k}\n\n"));
+        }
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(false);
+            let ed = crate::editor::state_tests::test_editor("Note.md".into(), &src, cx);
+            ed.update(cx, |ed, cx| {
+                let owner = cx.entity_id();
+                assert_eq!(ed.sections().list.len(), motion::FOLD_BULK_LIMIT + 1);
+                motion::fold_record_open_height(
+                    owner,
+                    ed.doc_rev(),
+                    motion::FoldKey::Section("top".to_string()),
+                    120.0,
+                );
+                assert!(ed.fold_level(Level::CollapseAll, cx));
+                assert!(!motion::fold_has_active(owner));
+                motion::fold_finish_all(owner, false);
+            });
+        });
     }
 
     #[test]
@@ -3392,6 +3620,341 @@ mod tests {
             let painted = vcx.update(|_, cx| ed.read(cx).modes.folds.rails.last_painted_hot.get());
             assert_eq!(painted, Some(section));
         }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn section_rails_follow_a_rebuilt_index_list() {
+        use crate::indexview::{IndexSlot, IndexViewState};
+        use crate::modes::Mode;
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "marklore-rail-rebuild-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let folder = dir.0.join("Vault");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Extra.md"), "# Extra\n").unwrap();
+        let mut text = String::from("# First\n\n");
+        for i in 0..16 {
+            text.push_str(&format!("Paragraph {i}.\n\n"));
+        }
+        text.push_str("# Second\n\nTarget paragraph.\n");
+        let index_path = folder.join("_目录.md");
+        std::fs::write(&index_path, &text).unwrap();
+
+        let second_head = 17;
+        let second_body = 18;
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let win = cx.add_window(|w, cx| {
+            let mut ed = Editor::from_text(
+                index_path,
+                text,
+                None,
+                text_style(),
+                "test",
+                100,
+                Default::default(),
+                cx,
+            );
+            ed.index_view = Some(IndexViewState::new());
+            ed.set_mode(Mode::Read, w, cx);
+            ed
+        });
+        let ed = win.root(&mut cx).unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(win.into(), &cx);
+        vcx.simulate_resize(size(px(900.0), px(300.0)));
+        // The folder is read in the background; its unlisted note comes with it.
+        vcx.run_until_parked();
+        let (loaded_gen, slot_count) = vcx.update(|_, cx| {
+            let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert!(matches!(
+                ix.slots.last(),
+                Some(IndexSlot::UnlistedHeader { count: 1, open: false })
+            ));
+            (ix.list_gen, ix.slots.len())
+        });
+        // A new list of the same rows: the painted rails must not keep the
+        // scroller of the old one.
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                let ix = e.index_view.as_mut().expect("index view");
+                ix.list_initialized = false;
+                ix.mark_dirty();
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert_eq!((ix.list_gen, ix.slots.len()), (loaded_gen + 1, slot_count));
+        });
+
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.list.scroll_to(gpui::ListOffset {
+                    item_ix: second_head,
+                    offset_in_item: px(0.0),
+                });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let at = vcx.update(|_, cx| {
+            ed.read(cx)
+                .painted
+                .get(&TextPath::top(second_body))
+                .expect("second body painted")
+                .0
+                .center()
+        });
+        vcx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| ed.read(cx).modes.folds.rails.last_painted_hot.get()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn clip_decor_draws_child_guide_lines_and_corners_inside_moving_parent() {
+        let src = "## Top\n\np\n\n### Before\n\nb\n\n---\n\n### Sub\n\nq\n\n---\n\n## Next\n\nr\n";
+        let (doc, map) = joined_sections(src, false);
+        let blocks: Vec<&Block> = doc.blocks.iter().map(|e| &e.block).collect();
+        let places = crate::sections::places(&blocks, 16.0);
+        let style = text_style();
+        let decor = |folded: &HashSet<String>, ix: usize| {
+            let (els, join) = render_clip_section_decor(
+                &map,
+                &places,
+                folded,
+                0,
+                ix,
+                places[0].indent,
+                places[ix],
+                &style,
+                true,
+            );
+            (els.len(), join.map(|j| j.reach))
+        };
+        let open = HashSet::new();
+        assert_eq!(decor(&open, 1), (0, None));
+        assert_eq!(decor(&open, 2), (2, None));
+        assert_eq!(decor(&open, 3), (1, None));
+        assert_eq!(decor(&open, 4), (1, Some(AXIS + 0.5)));
+        assert_eq!(decor(&open, 6), (1, None));
+        assert_eq!(decor(&open, 7), (0, None));
+        assert_eq!(decor(&set(&["before"]), 2), (2, None));
+
+        let (outer_rails, _) = rails_of(NESTED_BREAK, &[], Some(("top", 600.0)));
+        assert_eq!(
+            outer_rails.iter().map(|r| r.hit.section).collect::<Vec<_>>(),
+            vec![0, 3]
+        );
+    }
+
+    #[test]
+    fn changed_sections_returns_only_outermost_visible_changes() {
+        let m = sample();
+        assert_eq!(
+            changed_sections(&m, &HashSet::new(), &set(&["h2", "h4", "h7"])),
+            vec![(0, false), (2, false)]
+        );
+        assert_eq!(
+            changed_sections(&m, &set(&["h2", "h4", "h7"]), &HashSet::new()),
+            vec![(0, true), (2, true)]
+        );
+        assert_eq!(
+            changed_sections(&m, &set(&["h2"]), &set(&["h2", "h4", "h7"])),
+            vec![(2, false)]
+        );
+        assert_eq!(
+            changed_sections(&m, &set(&["h4"]), &HashSet::new()),
+            vec![(1, true)]
+        );
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_moving_parent_paints_child_guide_lines_and_corners_in_its_clip() {
+        let src = "## Top\n\np\n\n### Before\n\nb\n\n---\n\n### Sub\n\nq\n\n---\n\n## Next\n\nr\n";
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text("Note.md".into(), src.into(), None, text_style(), "test", 100, Default::default(), cx)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(900.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+        vcx.run_until_parked();
+
+        let (child_axis_x, b_bounds) = vcx.update(|_, cx| {
+            ed.update(cx, |e, _| {
+                let rails = electron_visible_geoms(e).4;
+                let axis = f32::from(rails[1].hit.axis_x);
+                let b = e.painted.get(&TextPath::top(3)).expect("child paragraph is painted").0;
+                (axis, b)
+            })
+        });
+        let probe = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|w, _| {
+                let sf = w.scale_factor();
+                let mut has_child_line = false;
+                let mut has_child_corner = false;
+                for q in w.painted_quads() {
+                    let qx = q.bounds.origin.x.as_f32() / sf;
+                    let qy = q.bounds.origin.y.as_f32() / sf;
+                    let qw = q.bounds.size.width.as_f32() / sf;
+                    let qh = q.bounds.size.height.as_f32() / sf;
+                    if (qx - (child_axis_x - 0.5)).abs() <= 1.0 {
+                        if (qw - 1.0).abs() <= 0.6
+                            && qh > 8.0
+                            && qy < f32::from(b_bounds.bottom())
+                            && qy + qh > f32::from(b_bounds.top())
+                        {
+                            has_child_line = true;
+                        }
+                        if (q.corner_radii.bottom_left.as_f32() / sf - RAIL_BEND).abs() <= 0.6
+                            && q.border_widths.left.as_f32() > 0.0
+                            && q.border_widths.bottom.as_f32() > 0.0
+                        {
+                            has_child_corner = true;
+                        }
+                    }
+                }
+                (has_child_line, has_child_corner)
+            })
+        };
+
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.toggle_section(0, cx)));
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, _| motion::fold_has_active(ed.entity_id())));
+        assert_eq!(probe(vcx), (true, true), "collapsing parent clip draws child rail and corner");
+
+        let mut frames = 0;
+        while vcx.update(|_, _| motion::fold_has_active(ed.entity_id())) {
+            assert!(frames < 400, "the fold did not end");
+            frames += 1;
+            vcx.update(|w, cx| {
+                w.simulate_next_frame(cx);
+                w.refresh();
+            });
+            vcx.run_until_parked();
+        }
+
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.toggle_section(0, cx)));
+        vcx.run_until_parked();
+        let mut saw_line = false;
+        let mut saw_corner = false;
+        frames = 0;
+        while vcx.update(|_, _| motion::fold_has_active(ed.entity_id())) {
+            assert!(frames < 400, "the unfold did not end");
+            frames += 1;
+            let (l, c) = probe(vcx);
+            saw_line |= l;
+            saw_corner |= c;
+            vcx.update(|w, cx| {
+                w.simulate_next_frame(cx);
+                w.refresh();
+            });
+            vcx.run_until_parked();
+        }
+        assert!(saw_line && saw_corner, "unfolding parent clip draws child rail and corner");
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn fold_all_and_unfold_all_move_only_outermost_and_keep_child_open_while_folding() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text("Note.md".into(), NESTED_BREAK.into(), None, text_style(), "test", 100, Default::default(), cx)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(900.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+        vcx.run_until_parked();
+
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.painted.clear();
+                assert!(e.fold_level(Level::CollapseAll, cx));
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_eq!(
+                motion::fold_animating_sections(ed.entity_id()),
+                set(&["top", "next"]),
+                "only outermost sections move on fold all"
+            );
+            ed.update(cx, |e, _| {
+                assert!(e.painted.contains_key(&TextPath::top(3)), "child paragraph b stays visible on frame 1");
+                assert!(e.painted.contains_key(&TextPath::top(5)), "child paragraph q stays visible on frame 1");
+                assert!(
+                    electron_visible_geoms(e).4[0].rule_join.is_some(),
+                    "outer closing corner stays visible on frame 1"
+                );
+            });
+        });
+        let mut frames = 0;
+        while vcx.update(|_, _| motion::fold_has_active(ed.entity_id())) {
+            assert!(frames < 400, "fold all did not end");
+            frames += 1;
+            vcx.update(|w, cx| {
+                w.simulate_next_frame(cx);
+                w.refresh();
+            });
+            vcx.run_until_parked();
+        }
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert_eq!(e.modes.folds.folded, set(&["top", "before", "sub", "next"]));
+            assert!(e.modes.folds.clip_folded.is_empty());
+        });
+
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.painted.clear();
+                script_fold(e, false, "", cx).unwrap();
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, _| motion::fold_animating_sections(ed.entity_id())),
+            set(&["top", "next"]),
+            "only outermost sections move on unfold all"
+        );
+        let mut saw_b = false;
+        let mut saw_q = false;
+        frames = 0;
+        while vcx.update(|_, _| motion::fold_has_active(ed.entity_id())) {
+            assert!(frames < 400, "unfold all did not end");
+            frames += 1;
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                saw_b |= e.painted.contains_key(&TextPath::top(3));
+                saw_q |= e.painted.contains_key(&TextPath::top(5));
+            });
+            vcx.update(|w, cx| {
+                w.simulate_next_frame(cx);
+                w.refresh();
+            });
+            vcx.run_until_parked();
+        }
+        assert!(saw_b && saw_q, "child paragraphs appear while parent unfolds");
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.modes.folds.folded.is_empty());
+            assert!(e.modes.folds.clip_folded.is_empty());
+        });
     }
 
     #[test]

@@ -188,6 +188,8 @@ pub(crate) struct InsertForm {
     /// Where the context menu was opened (`自定义尺寸…` there): the table goes
     /// after that block and no selection is replaced.
     table_spot: Option<marklore_core::edit::TextPath>,
+    bounds: crate::floating::BoundsCell,
+    fields_bounds: crate::floating::BoundsCell,
 }
 
 enum Insert {
@@ -299,6 +301,8 @@ impl Editor {
             header: crate::settings::current().table_insert_header,
             row_header: crate::settings::current().table_insert_row_header,
             table_spot: None,
+            bounds: Default::default(),
+            fields_bounds: Default::default(),
         });
         window.focus(&focus, cx);
         if kind == FormKind::Link {
@@ -336,6 +340,8 @@ impl Editor {
             header: false,
             row_header: false,
             table_spot: None,
+            bounds: Default::default(),
+            fields_bounds: Default::default(),
         });
         window.focus(&focus, cx);
         cx.notify();
@@ -722,9 +728,8 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let form = self.toolbar.form.as_ref()?;
-        let active_ctrl = (form.focus.is_focused(window) && focus::visible(window))
-            .then_some(form.focused_control)
-            .flatten();
+        let focused_ctrl = form.focus.is_focused(window).then_some(form.focused_control).flatten();
+        let active_ctrl = focused_ctrl.filter(|_| focus::visible(window));
         let form_focus = form.focus.clone();
         // The anchor dialog keeps its own button ids and label; the insert
         // forms record their buttons for scripts.
@@ -733,7 +738,7 @@ impl Editor {
             let card = crate::ctxprops::render_anchor_dialog_card(prompt, &form.first, form.error, window, cx);
             (card, "anchor-dlg-cancel", "anchor-dlg-ok", t("加入锚点并复制"), false)
         } else {
-            let card = self.render_insert_form_card(form, active_ctrl, window, cx)?;
+            let card = self.render_insert_form_card(form, focused_ctrl, window, cx)?;
             (card, "toolbar-cancel", "toolbar-insert", t("插入"), true)
         };
         let button = |id: &'static str,
@@ -781,13 +786,15 @@ impl Editor {
     fn render_insert_form_card(
         &self,
         form: &InsertForm,
-        active_ctrl: Option<FormFocus>,
+        focused_ctrl: Option<FormFocus>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<Dialog> {
         let p = crate::theme::palette();
+        let active_ctrl = focused_ctrl.filter(|_| focus::visible(window));
         let input = |label: &'static str, field: &Entity<FindInput>| {
-            let border = if field.read(cx).is_focused(window) {
+            let focused = field.read(cx).is_focused(window);
+            let border = if focused {
                 p.accent
             } else {
                 p.line
@@ -809,16 +816,25 @@ impl Editor {
                         .rounded(px(radius::SM))
                         .flex()
                         .items_center()
+                        .relative()
+                        .debug_selector(|| if field.entity_id() == form.first.entity_id() {
+                            "toolbar-first".into()
+                        } else {
+                            "toolbar-second".into()
+                        })
+                        .children(crate::dialog::focus_target_for(focused, Some(field.entity_id())))
                         .child(field.clone()),
                 )
         };
         let fields = match form.kind {
             FormKind::Link => div()
+                .relative()
                 .flex_col()
                 .gap(px(space::S3))
                 .flex()
                 .child(input(t("显示文字"), &form.first))
-                .child(input(t("链接或文件路径"), form.second.as_ref()?)),
+                .child(input(t("链接或文件路径"), form.second.as_ref()?))
+                .child(crate::floating::record_bounds(form.fields_bounds.clone(), None)),
             FormKind::Table => div()
                 .flex()
                 .gap(px(space::S3))
@@ -829,7 +845,8 @@ impl Editor {
         };
         let mut card = Dialog::new("toolbar-form")
             .title(form.kind.title())
-            .child(fields);
+            .child(fields)
+            .record_bounds(form.bounds.clone());
         if form.kind == FormKind::Table {
             let mut checks = div().flex().flex_col();
             for (which, id, checked, label) in [
@@ -838,6 +855,8 @@ impl Editor {
             ] {
                 checks = checks.child(
                     crate::tablepicker::check_row(id, checked, label, active_ctrl == Some(which))
+                        .debug_selector(|| id.into())
+                        .children(crate::dialog::focus_target(focused_ctrl == Some(which)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |e, _, _, cx| e.toggle_table_form_header(which, cx))),
                 );
@@ -850,7 +869,13 @@ impl Editor {
                     .bg(p.panel)
                     .rounded(px(radius::MD))
                     .p(px(space::S1))
-                    .child(self.render_link_picker_list(128.0, cx)),
+                    .child(self.render_link_picker_list(
+                        128.0,
+                        form.bounds.clone(),
+                        Some(form.fields_bounds.clone()),
+                        true,
+                        cx,
+                    )),
             );
         }
         if form.kind == FormKind::Code {
@@ -868,6 +893,7 @@ impl Editor {
                         .py(px(space::S1))
                         .cursor_pointer()
                         .hover(|s| s.bg(p.hover))
+                        .children(crate::dialog::focus_target(focused_ctrl == Some(FormFocus::Lang(ix))))
                         .when(active_ctrl == Some(FormFocus::Lang(ix)), |d| {
                             d.child(focus::ring(radius::SM, Kind::Button))
                         })
@@ -952,7 +978,7 @@ fn attach_form_keys(card: Dialog, focus: &FocusHandle, cx: &mut Context<Editor>)
             e.close_editing_tools(w, cx);
         }))
         .on_action(|_: &FormSwallow, _, cx| cx.stop_propagation())
-        .on_key_down(|_, _, cx| cx.stop_propagation())
+        .on_key_down(crate::dialog::keep_commands_inside)
 }
 
 #[cfg(test)]

@@ -486,6 +486,8 @@ pub(crate) struct StartContents {
     kb_focus: Option<StartFocus>,
     roots: Vec<PathBuf>,
     recent_shown: Vec<PathBuf>,
+    /// The headings of the index pages among them, which name them.
+    recent_headings: HashMap<PathBuf, String>,
     shell_weak: Option<WeakEntity<Shell>>,
     folds: HashMap<String, bool>,
     fold_writer: Arc<FoldWriter>,
@@ -681,6 +683,7 @@ impl StartContents {
             kb_focus: None,
             roots: Vec::new(),
             recent_shown: Vec::new(),
+            recent_headings: HashMap::new(),
             shell_weak: None,
             folds,
             fold_writer: Arc::default(),
@@ -728,6 +731,7 @@ impl StartContents {
         roots: Vec<PathBuf>,
         recent: Vec<PathBuf>,
         shell: WeakEntity<Shell>,
+        cx: &mut Context<Self>,
     ) {
         if roots != self.roots {
             self.roots = roots;
@@ -737,12 +741,38 @@ impl StartContents {
             self.fold_rev = self.fold_rev.wrapping_add(1);
             self.rows_dirty = true;
         }
-        if recent != self.recent_shown {
+        let changed = recent != self.recent_shown;
+        if changed {
             self.recent_shown = recent;
             self.rows_dirty = true;
         }
+        if changed || self.stale {
+            self.read_recent_headings(cx);
+        }
         self.sanitize_kb_focus();
         self.shell_weak = Some(shell);
+    }
+
+    fn read_recent_headings(&self, cx: &mut Context<Self>) {
+        let is_index = |p: &&PathBuf| p.file_name().and_then(|n| n.to_str()).is_some_and(treeops::is_index_name);
+        let pages: Vec<PathBuf> = self.recent_shown.iter().filter(is_index).cloned().collect();
+        if pages.is_empty() {
+            return;
+        }
+        let shown = self.recent_shown.clone();
+        cx.spawn(async move |this, cx| {
+            let read = async move {
+                pages.into_iter().filter_map(|p| library::file_leading_heading(&p).map(|h| (p, h))).collect()
+            };
+            let headings: HashMap<PathBuf, String> = cx.background_executor().spawn(read).await;
+            let _ = this.update(cx, |s, cx| {
+                if s.recent_shown == shown && s.recent_headings != headings {
+                    s.recent_headings = headings;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Follows the preview card, for the row it is open for.
@@ -1695,6 +1725,7 @@ impl Render for StartContents {
                             Some(sh) => Shell::render_start_header(
                                 sh.clone(),
                                 &recent,
+                                &sc.recent_headings,
                                 library,
                                 sc.kb_focus.as_ref(),
                                 |path| sc.peek_row(owner, &format!("recent:{}", lower(path)), path, cx),
@@ -2353,7 +2384,8 @@ mod tests {
 
         let dir = fixture("peek");
         let lib = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
-        let recent = crate::appshell::Recent { entries: vec![lib.join("Extra.md")] };
+        let index = lib.join("_目录.md");
+        let recent = crate::appshell::Recent { entries: vec![lib.join("Extra.md"), index.clone()] };
 
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| {
@@ -2379,6 +2411,9 @@ mod tests {
         vcx.update(|w, cx| w.draw(cx).clear(cx));
 
         let sc = vcx.update(|_, cx| shell.read(cx).start_contents.clone());
+        let heading = library::file_leading_heading(&index);
+        assert!(heading.is_some());
+        assert_eq!(vcx.update(|_, cx| sc.read(cx).recent_headings.get(&index).cloned()), heading);
         // The row the card is open for, and the one the page keeps lit.
         let shown = |vcx: &mut VisualTestContext| {
             vcx.update(|_, cx| {

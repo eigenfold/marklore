@@ -149,6 +149,195 @@ impl Tab {
         }
     }
 
+    /// The unsaved in-memory text of a file-backed tab, whether loaded or lazy.
+    pub(crate) fn open_draft_text(&self, cx: &App) -> Option<String> {
+        match &self.body {
+            TabBody::Editor(ed) => {
+                let e = ed.read(cx);
+                e.has_changes().then(|| e.file_text())
+            }
+            TabBody::Lazy(st) => (!self.untitled && !st.generated)
+                .then(|| st.file_draft.as_ref().filter(|fd| fd.text != fd.base).map(|fd| fd.text.clone()))
+                .flatten(),
+            TabBody::Start => None,
+        }
+    }
+
+    /// The live in-memory text of a file-backed tab if present without loading from disk.
+    pub(crate) fn in_memory_text(&self, cx: &App) -> Option<String> {
+        match &self.body {
+            TabBody::Editor(ed) => Some(ed.read(cx).file_text()),
+            TabBody::Lazy(st) => (!self.untitled && !st.generated)
+                .then(|| st.file_draft.as_ref().map(|fd| fd.text.clone()))
+                .flatten(),
+            TabBody::Start => None,
+        }
+    }
+
+    pub(crate) fn remap_lazy_path(&mut self, next_path: PathBuf) {
+        self.path = next_path.clone();
+        if let TabBody::Lazy(st) = &mut self.body {
+            st.path = next_path;
+        }
+    }
+
+    pub(crate) fn apply_tree_move(
+        &mut self,
+        next_path: PathBuf,
+        root: Option<&Path>,
+        cx: &mut Context<Shell>,
+    ) {
+        let was_index = self.is_index_page();
+        if let Some(ed) = self.editor().cloned() {
+            self.path = next_path.clone();
+            ed.update(cx, |ed, cx| ed.set_file_path(next_path, cx));
+            self.invalidate_index_heading();
+            self.sync_index_heading(cx);
+        } else {
+            self.remap_lazy_path(next_path);
+            if was_index != self.is_index_page() {
+                self.sync_lazy_index_heading(root);
+            }
+        }
+    }
+
+    pub(crate) fn sync_lazy_index_text(&mut self, text: Option<&(String, String)>) -> bool {
+        if !self.is_index_page() || !self.lazy_state().is_some_and(|st| st.file_draft.is_none()) {
+            return false;
+        }
+        let Some((_, after)) = text else { return false };
+        let heading = marklore_core::treeops::leading_heading(after).map(|h| h.title);
+        if self.index_heading != heading {
+            self.index_heading = heading;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn apply_lazy_draft_patch(
+        &mut self,
+        patch: &marklore_core::treeops::DraftPatch,
+    ) -> Option<(String, marklore_core::treeops::AppliedDraftPatch)> {
+        if self.untitled || crate::diffview::is_diff(&self.path) {
+            return None;
+        }
+        let is_index = self.is_index_page();
+        let (live_before, applied, dirty, heading) = match &mut self.body {
+            TabBody::Lazy(st) if !st.generated => {
+                let fd = st.file_draft.as_mut()?;
+                let live_before = fd.text.clone();
+                let applied = marklore_core::treeops::apply_draft_patch_preserving_edits(&live_before, patch);
+                fd.text = applied.text.clone();
+                let heading = is_index
+                    .then(|| marklore_core::treeops::leading_heading(&fd.text).map(|h| h.title))
+                    .flatten();
+                let dirty = st.has_unsaved_draft();
+                (live_before, applied, dirty, heading)
+            }
+            _ => return None,
+        };
+        self.dirty = dirty;
+        if is_index {
+            self.index_heading = heading;
+        }
+        Some((live_before, applied))
+    }
+
+    pub(crate) fn apply_lazy_disk_rewrite(
+        &mut self,
+        was_patched: bool,
+        rewrite: Option<(&PathBuf, &str, &str)>,
+    ) -> LazyRewriteOutcome {
+        let mut out = LazyRewriteOutcome {
+            changed: false,
+            skipped_conflicts: 0,
+            undo_update: None,
+        };
+        if self.untitled || !self.is_lazy() || crate::diffview::is_diff(&self.path) {
+            return out;
+        }
+        let is_index = self.is_index_page();
+        let (new_dirty, new_heading) = match &mut self.body {
+            TabBody::Lazy(st) if st.generated => return out,
+            TabBody::Lazy(st) if st.file_draft.is_none() => {
+                if is_index && let Some((_, _, after_t)) = rewrite {
+                    let heading = marklore_core::treeops::leading_heading(after_t).map(|h| h.title);
+                    if self.index_heading != heading {
+                        self.index_heading = heading;
+                        out.changed = true;
+                    }
+                }
+                return out;
+            }
+            TabBody::Lazy(st) => {
+                let Some(fd) = st.file_draft.as_mut() else { return out };
+                let has_changes = fd.text != fd.base;
+                let saved_matches = rewrite.is_some_and(|(_, before_t, _)| fd.base == before_t);
+                let mut next_heading = None;
+                match (has_changes, was_patched, saved_matches) {
+                    (false, _, _) => {
+                        if let Some((_, before_t, after_t)) = rewrite {
+                            if fd.base == before_t {
+                                next_heading = is_index.then(|| {
+                                    marklore_core::treeops::leading_heading(after_t).map(|h| h.title)
+                                });
+                                st.file_draft = None;
+                                out.changed = true;
+                            } else if fd.base != after_t {
+                                out.skipped_conflicts = 1;
+                            }
+                        }
+                    }
+                    (true, true, true) => {
+                        if let Some((_, _, after_t)) = rewrite {
+                            fd.base = after_t.to_string();
+                            if !st.has_unsaved_draft() {
+                                st.file_draft = None;
+                            }
+                            out.changed = true;
+                        }
+                    }
+                    (true, false, true) => {
+                        if let Some((p, before_t, after_t)) = rewrite {
+                            let live_before = fd.text.clone();
+                            let patch = marklore_core::treeops::DraftPatch::from_texts(
+                                p.clone(),
+                                before_t.to_string(),
+                                after_t.to_string(),
+                            );
+                            let applied = marklore_core::treeops::apply_draft_patch_preserving_edits(&live_before, &patch);
+                            fd.text = applied.text.clone();
+                            fd.base = after_t.to_string();
+                            next_heading = is_index.then(|| {
+                                marklore_core::treeops::leading_heading(&fd.text).map(|h| h.title)
+                            });
+                            if !st.has_unsaved_draft() {
+                                st.file_draft = None;
+                            }
+                            out.skipped_conflicts = applied.skipped_conflicts;
+                            out.undo_update = (!applied.applied_edits.is_empty())
+                                .then_some((p.clone(), live_before, applied));
+                            out.changed = true;
+                        }
+                    }
+                    _ => {
+                        let after = rewrite.map(|(_, _, after)| after);
+                        out.skipped_conflicts = usize::from(!was_patched && after != Some(fd.base.as_str()));
+                    }
+                }
+                (st.has_unsaved_draft(), next_heading)
+            }
+            _ => return out,
+        };
+        if out.changed {
+            self.dirty = new_dirty;
+            if let Some(heading) = new_heading {
+                self.index_heading = heading;
+            }
+        }
+        out
+    }
+
     pub(crate) fn is_note_tab(&self) -> bool {
         !self.is_start()
     }
@@ -248,12 +437,143 @@ impl crate::tabgroups::GroupedTab for Tab {
     }
 }
 
+pub(crate) struct LazyRewriteOutcome {
+    pub changed: bool,
+    pub skipped_conflicts: usize,
+    pub undo_update: Option<(PathBuf, String, marklore_core::treeops::AppliedDraftPatch)>,
+}
+
 pub(crate) enum StripEntry {
     GroupHeader(usize),
     Tab(usize),
 }
 
 impl Shell {
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn apply_outcome_draft_patches(
+        &mut self,
+        patches: &[marklore_core::treeops::DraftPatch],
+        has_undo: bool,
+        cx: &mut Context<Self>,
+    ) -> (
+        usize,
+        usize,
+        usize,
+        HashSet<String>,
+        Vec<crate::treedialogs::PendingDraftUndoUpdate>,
+        HashSet<String>,
+        bool,
+    ) {
+        let mut patched_count = 0usize;
+        let mut patched_links = 0usize;
+        let mut skipped_conflicts = 0usize;
+        let mut pending_updates: Vec<crate::treedialogs::PendingDraftUndoUpdate> = Vec::new();
+        let mut updated_keys = HashSet::new();
+        let mut patched_keys = HashSet::with_capacity(patches.len());
+        let mut lazy_changed = false;
+        for patch in patches {
+            let key = marklore_core::treeops::path_key(&patch.path.to_string_lossy());
+            patched_keys.insert(key.clone());
+            let mut live_before_and_applied: Option<(String, marklore_core::treeops::AppliedDraftPatch)> = None;
+            for tab in &mut self.tabs {
+                if marklore_core::treeops::path_key(&tab.path.to_string_lossy()) != key {
+                    continue;
+                }
+                let applied_pair = if let Some(ed_ent) = tab.editor().cloned() {
+                    let live_before = ed_ent.read(cx).file_text();
+                    let applied = ed_ent.update(cx, |ed, cx| ed.apply_draft_patch(patch, cx));
+                    skipped_conflicts += applied.skipped_conflicts;
+                    Some((live_before, applied))
+                } else if let Some((live_before, applied)) = tab.apply_lazy_draft_patch(patch) {
+                    skipped_conflicts += applied.skipped_conflicts;
+                    lazy_changed |= !applied.applied_edits.is_empty();
+                    Some((live_before, applied))
+                } else {
+                    None
+                };
+                if let Some((live_before, applied)) = applied_pair
+                    && live_before_and_applied.as_ref().is_none_or(|(_, kept)| kept.applied_edits.is_empty())
+                {
+                    live_before_and_applied = Some((live_before, applied));
+                }
+            }
+            // A draft closed while the operation ran took nothing: there is nothing to undo in it.
+            let (live_before, applied) = live_before_and_applied.unwrap_or_else(|| {
+                let text = patch.base_text.clone();
+                (
+                    text.clone(),
+                    marklore_core::treeops::AppliedDraftPatch {
+                        text,
+                        applied_edits: Vec::new(),
+                        skipped_conflicts: 0,
+                    },
+                )
+            });
+            if !applied.applied_edits.is_empty() {
+                patched_count += 1;
+                patched_links += usize::from(patch.applied_links(&live_before, &applied));
+            }
+            if has_undo
+                && (applied.applied_edits.is_empty() || live_before != patch.base_text)
+                && updated_keys.insert(key)
+            {
+                pending_updates.push(crate::treedialogs::PendingDraftUndoUpdate {
+                    path: patch.path.clone(),
+                    live_before,
+                    applied,
+                });
+            }
+        }
+        (
+            patched_count,
+            patched_links,
+            skipped_conflicts,
+            patched_keys,
+            pending_updates,
+            updated_keys,
+            lazy_changed,
+        )
+    }
+
+    pub(crate) fn apply_lazy_outcome_rewrites(
+        &mut self,
+        rewritten_keys: &HashSet<String>,
+        patched_keys: &HashSet<String>,
+        disk_rewrite_map: &std::collections::HashMap<String, (&PathBuf, &str, &str)>,
+        has_undo: bool,
+        updated_keys: &mut HashSet<String>,
+        pending_updates: &mut Vec<crate::treedialogs::PendingDraftUndoUpdate>,
+    ) -> (usize, bool) {
+        let mut skipped_conflicts = 0usize;
+        let mut lazy_changed = false;
+        for tab in &mut self.tabs {
+            if !tab.is_lazy() {
+                continue;
+            }
+            let key = marklore_core::treeops::path_key(&tab.path.to_string_lossy());
+            if !rewritten_keys.contains(&key) {
+                continue;
+            }
+            let out = tab.apply_lazy_disk_rewrite(
+                patched_keys.contains(&key),
+                disk_rewrite_map.get(&key).copied(),
+            );
+            skipped_conflicts += out.skipped_conflicts;
+            lazy_changed |= out.changed;
+            if has_undo
+                && let Some((path, live_before, applied)) = out.undo_update
+                && updated_keys.insert(key)
+            {
+                pending_updates.push(crate::treedialogs::PendingDraftUndoUpdate {
+                    path,
+                    live_before,
+                    applied,
+                });
+            }
+        }
+        (skipped_conflicts, lazy_changed)
+    }
+
     pub(crate) fn strip_entries(&self) -> Vec<StripEntry> {
         let mut out = Vec::with_capacity(self.tabs.len() + self.tab_groups.len());
         let mut placed: HashSet<&str> = HashSet::new();

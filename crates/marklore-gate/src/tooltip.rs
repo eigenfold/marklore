@@ -315,7 +315,7 @@ impl RenderOnce for TooltipTrigger {
                     move |bounds, _, window, _cx| {
                         let had = anchor_cell.replace(Some(bounds)).is_some();
                         if show && !had {
-                            window.refresh();
+                            window.request_animation_frame();
                         }
                         if visible || has_pending {
                             let s1 = dismiss_state.clone();

@@ -263,8 +263,8 @@ pub(crate) mod tests {
         assert_eq!(ui_showcase_lang(), ShowcaseLang::for_ui(ui));
     }
 
-    /// Set in the child process `shell_new_copy_keeps_the_prompt_language`
-    /// starts: the scratch folder the child works in.
+    /// Set in the child process `shell_new_copy_keeps_the_prompt_language_child`:
+    /// the scratch folder the child works in.
     #[cfg(feature = "shot")]
     const SHELL_TEST_ROOT_ENV: &str = "MARKLORE_SHOWCASE_SHELL_TEST_ROOT";
 
@@ -276,10 +276,6 @@ pub(crate) mod tests {
     #[cfg(feature = "shot")]
     #[test]
     fn shell_new_copy_keeps_the_prompt_language() {
-        if let Some(root) = std::env::var_os(SHELL_TEST_ROOT_ENV) {
-            shell_new_copy_in(Path::new(&root));
-            return;
-        }
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -288,9 +284,9 @@ pub(crate) mod tests {
         std::fs::create_dir(&root).unwrap();
         let data = root.join("data");
         std::fs::create_dir(&data).unwrap();
-        let name = format!("{}::shell_new_copy_keeps_the_prompt_language", module_path!().split_once("::").unwrap().1);
+        let name = format!("{}::shell_new_copy_keeps_the_prompt_language_child", module_path!().split_once("::").unwrap().1);
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .args(["--exact", &name, "--ignored", "--nocapture", "--test-threads=1"])
             .env(SHELL_TEST_ROOT_ENV, &root)
             .env(crate::desktop::DATA_DIR_ENV, &data)
             .env_remove(crate::desktop::LEGACY_DATA_DIR_ENV)
@@ -302,6 +298,15 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(out.status.success(), "child failed\n{stdout}\n{stderr}");
         assert!(stdout.contains("1 passed"), "child ran no test\n{stdout}");
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    #[ignore = "child process for shell_new_copy_keeps_the_prompt_language"]
+    fn shell_new_copy_keeps_the_prompt_language_child() {
+        let root = std::env::var_os(SHELL_TEST_ROOT_ENV)
+            .expect("MARKLORE_SHOWCASE_SHELL_TEST_ROOT must be set for the child test");
+        shell_new_copy_in(Path::new(&root));
     }
 
     /// Shared headless `Shell` window fixture for `#[cfg(feature = "shot")]` tests.
@@ -388,12 +393,16 @@ pub(crate) mod tests {
                 assert_eq!(prompt.reason, ConflictReason::Edited);
                 s.apply_language(Language::Zh, w, cx);
                 assert_eq!(lang(), Lang::Zh);
+                let collided = docs.join("Marklore Sample 2");
+                std::fs::create_dir(&collided).unwrap();
                 s.answer_showcase_prompt(ShowcaseChoice::NewCopy, w, cx);
             })
             .unwrap();
         cx.run_until_parked();
 
-        let copy = docs.join("Marklore Sample 2");
+        let collided = docs.join("Marklore Sample 2");
+        assert_eq!(std::fs::read_dir(&collided).unwrap().count(), 0, "colliding folder changed");
+        let copy = docs.join("Marklore Sample 3");
         for (rel, bytes) in en.assets() {
             let want: &[u8] = if rel == edited_rel { edited_text } else { bytes };
             assert_eq!(std::fs::read(existing.join(rel)).unwrap().as_slice(), want, "original changed: {rel}");
@@ -404,6 +413,7 @@ pub(crate) mod tests {
         assert_eq!(manifest.version, SHOWCASE_VERSION);
         assert!(!docs.join(ShowcaseLang::Zh.folder_name()).exists());
         assert!(!docs.join("Marklore 示例 2").exists());
+        assert!(!docs.join("Marklore 示例 3").exists());
         let opened = shell.update(&mut cx, |s, _, _| s.roots()).unwrap();
         let copy_root = copy.canonicalize().unwrap();
         assert!(opened.contains(&copy_root), "{opened:?}");

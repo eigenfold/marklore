@@ -67,3 +67,90 @@ fn a_level_of_section_folds_moves_from_the_rebuilt_rows() {
         });
     });
 }
+
+#[test]
+fn an_index_section_with_a_footnote_definition_animates_on_its_first_fold() {
+    let font = gpui::font("sans");
+    let style = crate::textblock::TextStyle {
+        font: font.clone(),
+        mono: font,
+        size: px(16.0),
+        color: gpui::Hsla::default(),
+        muted: gpui::Hsla::default(),
+        link: gpui::Hsla::default(),
+        code_bg: gpui::Hsla::default(),
+        caret: gpui::Hsla::default(),
+        selection: gpui::Hsla::default(),
+        line_height: 1.7,
+        cjk: "".into(),
+        dpr: 1.0,
+    };
+    let src = "## Top\n\np\n\n### Sub\n\nq[^a]\n\n[^a]: note\n\n---\n\n## Next\n\nr\n";
+    let mut cx = gpui::TestAppContext::single();
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let (ed, vcx) = cx.add_window_view(|_, cx| {
+        let path = PathBuf::from("Folder").join("index.md");
+        let mut ed = crate::editor::Editor::from_text(path, src.into(), None, style, "test", 100, Default::default(), cx);
+        ed.index_view = Some(super::IndexViewState::new());
+        ed
+    });
+    vcx.simulate_resize(gpui::size(px(1000.0), px(900.0)));
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            assert!(e.is_index_view() && e.footnotes.is_def_block(4));
+            let map = e.sections();
+            let sub = &map.list[1];
+            assert_eq!((sub.key.as_str(), sub.head, sub.end), ("sub", 2, 6));
+            let (clip_slots, open_h) = e.collect_section_clip_slots_for(&sub.key, sub.head, sub.end);
+            let ready = e.index_view.as_ref().is_some_and(super::index_slots_ready);
+            let row_heights: Vec<(usize, usize, Option<f32>, Option<f32>, bool)> = e
+                .index_view
+                .as_ref()
+                .map(|ix| {
+                    ix.item_to_block
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot_ix, b)| {
+                            let b = (*b)?;
+                            (b > sub.head && b < sub.end).then(|| {
+                                (
+                                    slot_ix,
+                                    b,
+                                    e.list.bounds_for_item(slot_ix).map(|r| f32::from(r.size.height)),
+                                    e.list.item_span(slot_ix).map(|(_, h)| f32::from(h)),
+                                    e.block_has_no_row_height(b),
+                                )
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert!(
+                open_h.is_some(),
+                "expected open height for sub: ready={ready}, clip_slots={}, open_h={open_h:?}, rows(slot,block,bounds_h,span_h,no_h)={row_heights:?}",
+                clip_slots.len()
+            );
+            e.toggle_section(1, cx);
+        });
+    });
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, _| {
+        motion::fold_has_active(ed.entity_id())
+            && motion::fold_animating_sections(ed.entity_id()).contains("sub")
+    }));
+
+    let mut frames = 0;
+    while vcx.update(|_, _| motion::fold_has_active(ed.entity_id())) {
+        assert!(frames < 400, "the fold did not end");
+        frames += 1;
+        vcx.update(|w, cx| {
+            w.simulate_next_frame(cx);
+            w.refresh();
+        });
+        vcx.run_until_parked();
+    }
+    assert!(frames > 0);
+}

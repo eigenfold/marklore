@@ -133,10 +133,18 @@ impl DraftPatch {
 
     /// A rename may have applied the heading but skipped the link edits.
     pub fn applied_links(&self, live_before: &str, applied: &AppliedDraftPatch) -> bool {
-        self.counts_as_link_rewrite && !applied.applied_edits.is_empty()
-            && (applied.skipped_conflicts == 0 || destinations_differ(
-                live_before, &find_destinations(live_before), &applied.text, &find_destinations(&applied.text),
-            ))
+        if !self.counts_as_link_rewrite || applied.applied_edits.is_empty() {
+            return false;
+        }
+        if applied.skipped_conflicts == 0 {
+            return true;
+        }
+        if is_index_path(&self.path) {
+            return index_text::index_references(live_before) != index_text::index_references(&applied.text);
+        }
+        destinations_differ(
+            live_before, &find_destinations(live_before), &applied.text, &find_destinations(&applied.text),
+        )
     }
 }
 
@@ -728,14 +736,20 @@ pub struct FileIdentity {
     pub born: Option<std::time::SystemTime>,
 }
 
+impl FileIdentity {
+    /// The same file or folder, whatever was written to it since.
+    pub(super) fn same_entry(&self, other: &Self) -> bool {
+        (self.volume_or_dev, self.file_id) == (other.volume_or_dev, other.file_id)
+            && (self.born.is_none() || other.born.is_none() || self.born == other.born)
+    }
+}
+
 /// Two identities differ in birth time only when both know it: one kept
 /// without it (an undo record saved to disk, which stores none) matches on
 /// the rest, as before birth times were compared.
 impl PartialEq for FileIdentity {
     fn eq(&self, other: &Self) -> bool {
-        (self.volume_or_dev, self.file_id, self.size, self.modified)
-            == (other.volume_or_dev, other.file_id, other.size, other.modified)
-            && (self.born.is_none() || other.born.is_none() || self.born == other.born)
+        self.same_entry(other) && self.size == other.size && self.modified == other.modified
     }
 }
 
@@ -781,7 +795,7 @@ pub(super) struct WinFileTime {
 #[repr(C)]
 #[allow(non_snake_case)]
 pub(super) struct WinByHandleFileInfo {
-    dwFileAttributes: u32,
+    pub(super) dwFileAttributes: u32,
     ftCreationTime: WinFileTime,
     ftLastAccessTime: WinFileTime,
     ftLastWriteTime: WinFileTime,
@@ -875,7 +889,7 @@ pub fn path_identity(path: &Path) -> Option<FileIdentity> {
 }
 
 impl FileIdentity {
-    fn for_tree_ops(self) -> Self {
+    pub(super) fn for_tree_ops(self) -> Self {
         #[cfg(not(unix))]
         {
             Self { born: None, ..self }
@@ -954,7 +968,6 @@ fn move_handle_no_replace_once(
     to: &Path,
     expected_id: Option<&FileIdentity>,
 ) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     const DELETE: u32 = 0x0001_0000;
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
     const FILE_RENAME_INFO_CLASS: u32 = 3;
@@ -989,12 +1002,7 @@ fn move_handle_no_replace_once(
         ));
     }
 
-    let dst_abs = if to.is_absolute() {
-        to.to_path_buf()
-    } else {
-        std::path::absolute(to)?
-    };
-    let dst_wide: Vec<u16> = dst_abs.as_os_str().encode_wide().collect();
+    let dst_wide = crate::paths::win_extended_wide(to)?;
     if dst_wide.is_empty() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, t("无效路径")));
     }
@@ -1029,7 +1037,7 @@ fn move_handle_no_replace_once(
     } == 0
     {
         let err = std::io::Error::last_os_error();
-        if matches!(err.raw_os_error(), Some(80 | 183)) {
+        if super::dir_io::win_rename_error_is_target_exists(&err, to, &actual_id) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, err));
         }
         return Err(err);
@@ -1115,8 +1123,8 @@ pub(super) fn link_then_unlink_source(
             },
             tf!(
                 "已移到“{to}”，但原来的“{from}”未能删除：{e}",
-                to => to.display(),
-                from => from.display(),
+                to => crate::paths::display_path(to),
+                from => crate::paths::display_path(from),
                 e => e,
             ),
         )),
