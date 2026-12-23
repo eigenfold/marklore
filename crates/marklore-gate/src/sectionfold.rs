@@ -3672,6 +3672,8 @@ mod tests {
         let ed = win.root(&mut cx).unwrap();
         let mut vcx = gpui::VisualTestContext::from_window(win.into(), &cx);
         vcx.simulate_resize(size(px(900.0), px(300.0)));
+        // The folder is read in the background; its unlisted note comes with it.
+        vcx.run_until_parked();
         let (loaded_gen, slot_count) = vcx.update(|_, cx| {
             let ix = ed.read(cx).index_view.as_ref().expect("index view");
             assert!(matches!(
