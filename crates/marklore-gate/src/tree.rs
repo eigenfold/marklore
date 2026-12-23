@@ -799,10 +799,10 @@ impl Tree {
                 .collect();
             self.remap_paths(&moves_str);
         }
+        self.retain_unlisted();
         let roots = &self.roots;
         let outside = self.outside.as_deref();
         self.expanded.retain(|p| roots.root_for(p).is_some() || outside.is_some_and(|r| p.starts_with(r)));
-        self.retain_unlisted();
         if self.selected_unlisted.as_ref().is_some_and(|p| roots.root_for(p).is_none() && !outside.is_some_and(|r| p.starts_with(r))) {
             self.selected_unlisted = None;
         }
