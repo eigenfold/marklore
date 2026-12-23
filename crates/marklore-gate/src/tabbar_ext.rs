@@ -1897,6 +1897,7 @@ impl Shell {
                         )
                     })
                     .cursor_pointer()
+                    .children(crate::dialog::focus_target(kb_ring))
                     .when(kb_ring, |d| {
                         d.child(
                             crate::shell_style::focus::ring(radius::SM, crate::shell_style::focus::Kind::Button),
@@ -2012,6 +2013,7 @@ impl Shell {
                             .bg(p.bg)
                             .border_1()
                             .border_color(input_border)
+                            .children(crate::dialog::focus_target(input_focused))
                             .flex()
                             .items_center()
                             .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {

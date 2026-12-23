@@ -270,6 +270,7 @@ impl Editor {
             };
             let mut row = div()
                 .id(("link-option", ix))
+                .children(crate::dialog::focus_target(above_modal && is_active))
                 .relative()
                 .h(px(crate::shell_style::layout::ROW_H))
                 .pl(px(pad_l))

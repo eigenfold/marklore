@@ -712,11 +712,16 @@ mod short_window {
         vcx.update(|_, cx| dlg.update(cx, |d, cx| {
             let closed = closed.clone();
             d.on_close = Rc::new(move |_, _, _| closed.set(true));
-            d.kb_focus = Some(MultiExportFocus::Theme);
-            d.reveal_focus = true;
             cx.notify();
         }));
-        settle(vcx);
+        for stop in vcx.update(|_, cx| dlg.read(cx).focus_order()) {
+            vcx.simulate_keystrokes("tab");
+            settle(vcx);
+            if stop == MultiExportFocus::Theme {
+                break;
+            }
+        }
+        assert_eq!(vcx.update(|_, cx| dlg.read(cx).kb_focus), Some(MultiExportFocus::Theme));
         let anchor = vcx.update(|_, cx| dlg.read(cx).theme_select_bounds.get().unwrap());
         vcx.simulate_click(anchor.center(), gpui::Modifiers::none());
         settle(vcx);
