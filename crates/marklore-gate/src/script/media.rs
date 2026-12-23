@@ -81,10 +81,10 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                 (ent.entity_id(), diagram_path(ed, arg)?)
             };
             let position = if cmd == "hover-diagram" {
-                let doc_rev = handle.read(cx)?.doc_rev;
+                let doc_rev = handle.read(cx)?.doc_rev();
                 crate::diagram_view::frame_bounds(ed_id, doc_rev, &path).ok_or("the diagram is not on screen")?.center()
             } else {
-                let doc_rev = handle.read(cx)?.doc_rev;
+                let doc_rev = handle.read(cx)?.doc_rev();
                 if crate::diagram_view::frame_bounds(ed_id, doc_rev, &path).is_none() {
                     handle.update(cx, |ed, _, cx| {
                         ed.list.scroll_to_reveal_item(path.block);
@@ -93,7 +93,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                     draw(any, cx);
                 }
                 super::mouse::ensure_click_visible(handle, any, cx, |ed| {
-                    let b = crate::diagram_view::frame_bounds(ed_id, ed.doc_rev, &path)
+                    let b = crate::diagram_view::frame_bounds(ed_id, ed.doc_rev(), &path)
                         .ok_or("the diagram is not on screen")?;
                     Ok((b.center(), b.top(), b.bottom()))
                 })?
@@ -124,7 +124,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
         "diagram-paint-state" => {
             let (ed_id, doc_rev) = {
                 let ent = handle.entity(cx)?;
-                (ent.entity_id(), ent.read(cx).doc_rev)
+                (ent.entity_id(), ent.read(cx).doc_rev())
             };
             let (_, _, snap) = crate::diagram_view::paint_frame_snapshot(ed_id, doc_rev);
             let pending = crate::diagram_view::pending_count();
@@ -169,7 +169,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                         recs.extend(pv.read(cx).resolution_records());
                     }
                 }
-                (ent.entity_id(), ed.doc_rev, recs)
+                (ent.entity_id(), ed.doc_rev(), recs)
             };
             let diag_snap = crate::diagram_view::paint_resolution_snapshot(ed_id, doc_rev);
             let mut failures = Vec::new();
@@ -348,7 +348,7 @@ async fn wait_diagrams(handle: ActiveWindow, any: AnyWindowHandle, cx: &mut Asyn
         .update(|cx| {
             let ent = handle.entity(cx)?;
             let ed = ent.read(cx);
-            Ok::<_, String>((ent.entity_id(), ed.doc_rev, ed.diagram_paths()))
+            Ok::<_, String>((ent.entity_id(), ed.doc_rev(), ed.diagram_paths()))
         })?;
     if expected.is_empty() {
         return Err("no mermaid diagrams in note (0/0)".into());
@@ -484,7 +484,7 @@ async fn open_trace(
         .update(|cx| {
             let ent = handle.entity(cx)?;
             let ed = ent.read(cx);
-            Ok::<_, String>((ent.entity_id(), ed.doc_rev, ed.diagram_paths()))
+            Ok::<_, String>((ent.entity_id(), ed.doc_rev(), ed.diagram_paths()))
         })?;
     if expected.is_empty() {
         return Err("no mermaid diagrams in note (0/0)".into());

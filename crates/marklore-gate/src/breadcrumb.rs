@@ -26,7 +26,7 @@ use marklore_core::breadcrumb::{
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
 use crate::editor::Editor;
-use crate::floating::{FloatSpec, Side, mount_in_window, place_floating};
+use crate::floating::{FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{breadcrumb as bcss, layout, radius, space, typography, ui_font};
 
@@ -1383,7 +1383,6 @@ impl Editor {
             .siblings
             .iter()
             .any(|s| matches!(s.kind, SegmentKind::Root | SegmentKind::Folder));
-        let bounds_cell = self.breadcrumb.menu_bounds.clone();
         let menu_focus = self.breadcrumb.menu_focus_handle(cx);
         let menu_focused = menu_focus.is_focused(window);
         let ed_menu_hover = this.clone();
@@ -1489,24 +1488,7 @@ impl Editor {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(panel)
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        bounds_cell.set(Some(bounds));
-                        #[cfg(feature = "shot")]
-                        crate::chromefont::record(
-                            "breadcrumb-menu",
-                            window.text_style().font_family.as_ref(),
-                            false,
-                        );
-                        #[cfg(not(feature = "shot"))]
-                        let _ = window;
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            );
+            .child(record_bounds(self.breadcrumb.menu_bounds.clone(), Some("breadcrumb-menu")));
 
         let ed_up = this.clone();
         let ed_down = this.clone();

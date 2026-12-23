@@ -26,8 +26,6 @@ use crate::textblock::TextStyle;
 
 #[path = "imggrants.rs"]
 pub(crate) mod imggrants;
-#[path = "imgdecode.rs"]
-mod imgdecode;
 // Disk-write channel named in ARCHITECTURE.md ("Side effects").
 #[allow(clippy::disallowed_methods)]
 #[path = "raster_cache.rs"]
@@ -36,7 +34,7 @@ pub(crate) mod caption;
 mod html;
 pub use html::render_html_image;
 
-use imgdecode::{
+use crate::imgdecode::{
     DecodeTarget, GifAnimInfo, ImageContent, ImageMeta, ImageProblem, LoadFailure, PaintSource,
     capped_device_size, decode_raster_bytes, downsample, estimate_render_bytes, first_frame_only,
     load_local, needs_downsampling, raster_want_dims, svg_content, svg_variant_size,
@@ -44,7 +42,7 @@ use imgdecode::{
 #[cfg(test)]
 use gpui::SvgRenderer;
 #[cfg(test)]
-use imgdecode::{decode_local_raster, target_decode_max_dim};
+use crate::imgdecode::{decode_local_raster, target_decode_max_dim};
 use raster_cache::{MAX_GPU_TEXTURE_DIM, RasterCache, RasterQueue};
 
 pub(crate) fn init_grants(cx: &mut App) {
@@ -95,7 +93,7 @@ enum LoadSource {
 
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct LocalImage {
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     note_dir: Option<PathBuf>,
     library_root: Option<PathBuf>,
 }
@@ -1828,7 +1826,7 @@ pub(crate) fn finish_media_paint_frame_from(
 impl Editor {
     pub(crate) fn begin_media_paint_frame(&self, window: &Window, cx: &App) {
         let main_sig = screen_signature(
-            self.doc_rev,
+            self.doc_rev(),
             self.zoom_pct,
             self.list.logical_scroll_top(),
             self.list.laid_out_item_range(),

@@ -14,13 +14,10 @@ use {
     std::io::{self, Read},
 };
 
-#[cfg(windows)]
-#[path = "pdf_print_windows.rs"]
-mod windows;
-
 #[cfg(unix)]
-#[path = "pdf_print_unix.rs"]
-mod unix;
+use crate::pdf_print_unix as unix;
+#[cfg(windows)]
+use crate::pdf_print_windows as windows;
 
 #[cfg(any(target_os = "macos", all(unix, test)))]
 fn find_chromium_in(roots: &[PathBuf]) -> Option<PathBuf> {
@@ -159,7 +156,7 @@ fn read_pdf(path: &Path) -> Result<Vec<u8>, ExportError> {
 }
 
 #[cfg(any(windows, unix, test))]
-fn print_error(err: io::Error) -> ExportError {
+pub(crate) fn print_error(err: io::Error) -> ExportError {
     ExportError::new(err.to_string())
 }
 
@@ -346,6 +343,7 @@ done
 
     #[cfg(unix)]
     #[test]
+    #[allow(unsafe_code)]
     fn unix_print_timeout_and_cancel_kill_whole_process_group() {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;

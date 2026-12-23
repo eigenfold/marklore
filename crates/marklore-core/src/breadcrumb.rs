@@ -295,69 +295,11 @@ fn parse_link_item(line: &str) -> Option<(&str, &str, &str, &str, &str)> {
     None
 }
 
-fn is_fence_open(line: &str) -> Option<(u8, usize)> {
-    let trimmed = line.strip_prefix("   ").or_else(|| line.strip_prefix("  ")).or_else(|| line.strip_prefix(' ')).unwrap_or(line);
-    let b = *trimmed.as_bytes().first()?;
-    if b != b'`' && b != b'~' {
-        return None;
-    }
-    let count = trimmed.bytes().take_while(|&c| c == b).count();
-    (count >= 3).then_some((b, count))
-}
-
-fn is_fence_close(line: &str, ch: u8, min_len: usize) -> bool {
-    let trimmed = line.strip_prefix("   ").or_else(|| line.strip_prefix("  ")).or_else(|| line.strip_prefix(' ')).unwrap_or(line);
-    let count = trimmed.bytes().take_while(|&c| c == ch).count();
-    count >= min_len && trimmed[count..].trim().is_empty()
-}
-
 /// Parses folder index entries matching `desktop/folder-index.mjs::parseIndex`.
 pub fn parse_folder_index(text: &str) -> Vec<IndexEntry> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
     let lines: Vec<&str> = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let mut skip = vec![false; lines.len()];
-    let mut i = 0;
-    if lines.len() > 1 && lines[0].trim_end_matches([' ', '\t']) == "---" {
-        let mut end = 1;
-        while end < lines.len() {
-            let t = lines[end].trim_end_matches([' ', '\t']);
-            if t == "---" || t == "..." {
-                break;
-            }
-            end += 1;
-        }
-        if end < lines.len() {
-            for s in &mut skip[..=end] {
-                *s = true;
-            }
-            i = end + 1;
-        }
-    }
-    let mut fence: Option<(u8, usize)> = None;
-    let mut comment = false;
-    while i < lines.len() {
-        let line = lines[i];
-        if let Some((ch, len)) = fence {
-            skip[i] = true;
-            if is_fence_close(line, ch, len) {
-                fence = None;
-            }
-        } else if comment {
-            skip[i] = true;
-            if line.contains("-->") {
-                comment = false;
-            }
-        } else if let Some(open) = is_fence_open(line) {
-            fence = Some(open);
-            skip[i] = true;
-        } else if let Some(at) = line.find("<!--") {
-            skip[i] = true;
-            if !line[at + 4..].contains("-->") {
-                comment = true;
-            }
-        }
-        i += 1;
-    }
+    let skip = crate::index_list::index_skips(&lines);
 
     let mut entries: Vec<IndexEntry> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -2373,5 +2315,32 @@ mod tests {
             vec!["New Sub Title", "Note A"]
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_folder_index_keeps_entries_with_comment_open_in_label() {
+        let text = [
+            "# Notes `<!--`",
+            "",
+            "- [Escaped <\\!--](escaped/_目录.md)",
+            "- [Literal <!--](literal/_目录.md)",
+            "<!-- - [Commented](Out.md) -->",
+            "- [After](After.md)",
+            "",
+        ]
+        .join("\n");
+        let entries = parse_folder_index(&text);
+        let got: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|e| (e.text.as_str(), e.href.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (r"Escaped <\!--", "escaped/_目录.md"),
+                ("Literal <!--", "literal/_目录.md"),
+                ("After", "After.md"),
+            ]
+        );
     }
 }

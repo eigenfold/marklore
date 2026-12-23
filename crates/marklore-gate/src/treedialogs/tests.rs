@@ -940,7 +940,7 @@ mod suite {
                 let ed = reload_test_editor(path.clone(), "- [Page](Page.md)\n", cx);
                 let tab = s.insert_tab(path, ed.clone(), false, cx);
                 ed.update(cx, |e, _| {
-                    let (doc_rev, text) = (e.doc_rev, e.note_text());
+                    let (doc_rev, text) = (e.doc_rev(), e.note_text());
                     let ix = e.index_view.as_mut().unwrap();
                     if undone {
                         ix.just_undid_rename = Some(crate::indexview::JustUndidIndexRename { doc_rev, text });
@@ -962,6 +962,84 @@ mod suite {
             drop(cx);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn save_as_to_and_from_index_page_updates_tab_display_name() {
+        let _guard = tree_write_test_guard();
+        let dir = std::env::temp_dir().join(format!("marklore-save-as-index-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let src = root.join("a.md");
+        let idx_target = root.join("sub").join("_目录.md");
+        let copy_target = root.join("sub").join("copy.md");
+        std::fs::write(&src, "# Saved Guide\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![root.clone()]), false);
+        let ix = shell
+            .update(&mut cx, |s, window, cx| {
+                let ed = reload_test_editor(src.clone(), "# Saved Guide\n", cx);
+                let ix = s.insert_tab(src.clone(), ed, false, cx);
+                s.enqueue_save_as_to(ix, &idx_target, None, None, window, cx);
+                ix
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, window, cx| {
+                assert!(s.tabs[ix].is_index_page());
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "Saved Guide");
+                s.enqueue_save_as_to(ix, &copy_target, None, None, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, _, _| {
+                assert!(!s.tabs[ix].is_index_page());
+                assert!(s.tabs[ix].index_heading.is_none());
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "copy.md");
+            })
+            .unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn upgrade_generated_folder_tab_switches_display_name_to_index_heading() {
+        let dir = std::env::temp_dir().join(format!("marklore-upgrade-gen-tab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("gen-dir");
+        std::fs::create_dir_all(&folder).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let folder = root.join("gen-dir");
+        let index_path = folder.join("_目录.md");
+        let text = "# Upgraded Title\n\n- [A](a.md)\n".to_string();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![root]), false);
+        shell
+            .update(&mut cx, |s, window, cx| {
+                let (tab, ed) = s.make_generated_folder_tab(folder.clone(), cx);
+                let ed_id = ed.entity_id();
+                s.tabs.push(tab);
+                let ix = s.tabs.len() - 1;
+                s.activate(ix, window, cx);
+                assert!(s.tabs[ix].is_generated_folder(cx));
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "gen-dir");
+
+                upgrade_generated_editor_tab(s, ed_id, index_path.clone(), text.clone(), window, cx);
+                assert!(!s.tabs[ix].is_generated_folder(cx));
+                assert!(s.tabs[ix].is_index_page());
+                assert_eq!(crate::tabbar_ext::tab_display_name(&s.tabs[ix]), "Upgraded Title");
+            })
+            .unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "shot")]
@@ -1064,10 +1142,10 @@ mod suite {
             let ed = reload_test_editor(path.clone(), before, cx);
             s.insert_tab(path.clone(), ed.clone(), false, cx);
             apply_backlink_rewrite(s, ed.entity_id(), &path, batch.clone(), std::fs::read_to_string(&path).ok(), None, "success".into(), cx);
-            assert_eq!(with_tree_queue(s, |q| q.last_move().cloned()), Some(batch));
+            assert_eq!(s.tree_queue.last_move(), Some(&batch));
             let warning = t("链接已修复，但无法重新读取文件，编辑器未更新");
             let toast = s.toast.as_ref().unwrap();
-            assert_eq!(toast.move_id, Some(s.last_move_id));
+            assert_eq!(toast.move_id, Some(s.tree_queue.last_move_id()));
             assert_eq!(toast.message, warning);
             assert_eq!(ed.read(cx).status, warning);
             assert_eq!(ed.read(cx).file_text(), before);
@@ -1146,7 +1224,7 @@ mod suite {
         let mut cx = gpui::TestAppContext::single();
         let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
         shell.update(&mut cx, |s, window, cx| {
-            let previous = with_tree_queue(s, |q| q.record_move(moved.undo.unwrap()));
+            let previous = s.tree_queue.record_move(moved.undo.unwrap());
             let not_renamed = Shell::with_failed(tf!("未改名为“{to_display}”", to_display => "New"), &outcome.failed);
             for (affected_len, update_links) in [(plan.affected.len(), true), (1, false)] {
                 let _ = apply_rename_committed(s, &plan, outcome.clone(), OutcomeReloads::new(), None,
@@ -1214,7 +1292,7 @@ mod suite {
             let ed = reload_test_editor(other.clone(), draft, cx);
             s.insert_tab(other, ed.clone(), false, cx);
             ed.update(cx, |e, _| e.marked = Some(0..1));
-            let previous = with_tree_queue(s, |q| q.record_move(earlier.clone()));
+            let previous = s.tree_queue.record_move(earlier.clone());
             for kind in [
                 RenameSuccessKind::SavedHeading { editor_id: saved.entity_id() },
                 RenameSuccessKind::TreeOrIndex { affected_len: 1, update_links: true },
@@ -1232,7 +1310,7 @@ mod suite {
                 // Nothing changed: the move before it is still the one to undo.
                 assert!(s.toast.as_ref().unwrap().move_id.is_none());
                 assert_eq!(s.last_move_token(), Some(previous));
-                assert_eq!(s.last_move.as_ref(), Some(&earlier));
+                assert_eq!(s.tree_queue.last_move(), Some(&earlier));
                 let (undo, id, updates) = deferred.unwrap();
                 assert_eq!(id, previous);
                 let (kept, warning) = save_last_move(undo, updates, &backups, &last_move);
@@ -1303,7 +1381,7 @@ mod suite {
                     assert!(warning.is_none());
                     kept
                 }
-                None => s.last_move.clone(),
+                None => s.tree_queue.last_move().cloned(),
             };
             let mut batch = batch.unwrap();
             assert_eq!(treeops::UndoBatch::load(&last_move).as_ref(), Some(&batch));
@@ -1349,7 +1427,7 @@ mod suite {
             // The operation only skipped drafts: its notice has no undo, the earlier move stays.
             let mut earlier = ahead.clone();
             earlier.links = true;
-            let id = with_tree_queue(s, |q| q.record_move(earlier.clone()));
+            let id = s.tree_queue.record_move(earlier.clone());
             s.show_toast("kept your input", false, cx);
             let (backups, last_move) = (dir.join("backups"), last_move.clone());
             cx.spawn_in(window, async move |this, cx| {
@@ -1363,7 +1441,7 @@ mod suite {
             let message = &s.toast.as_ref().unwrap().message;
             assert!(message.starts_with("kept your input"), "{message}");
             assert!(message.len() > "kept your input".len(), "the failed save is not told");
-            assert!(s.last_move.as_ref().unwrap().links, "the earlier move can still be undone");
+            assert!(s.tree_queue.last_move().unwrap().links, "the earlier move can still be undone");
         }).unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1490,7 +1568,7 @@ mod suite {
                     tf!("已改名，{total} 篇笔记中的链接已更新", total => links)
                 };
                 assert_eq!(s.toast.as_ref().unwrap().message, Shell::with_conflicts(expected, usize::from(body != live_body)));
-                assert_eq!(s.toast.as_ref().unwrap().move_id, Some(s.last_move_id));
+                assert_eq!(s.toast.as_ref().unwrap().move_id, Some(s.tree_queue.last_move_id()));
             }).unwrap();
             drop(cx);
         }
@@ -2494,7 +2572,7 @@ mod suite {
             let m = s.tree_menu.as_ref().expect("tree menu open");
             let (_, sz) = tree_menu_size(&m.items);
             let b = m.bounds.get().expect("tree menu painted");
-            assert_eq!(b.origin, point(px(120.0), px(140.0 + crate::ctxmenu::PAD)));
+            assert_eq!(b.origin, point(px(120.0), px(140.0)));
             assert_eq!(b.size.width, px(TREE_MENU_W));
             let en: Vec<usize> = m
                 .items

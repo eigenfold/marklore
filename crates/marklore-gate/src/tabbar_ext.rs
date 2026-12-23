@@ -373,7 +373,6 @@ pub fn build_group_menu_entries(group: &TabGroup) -> Vec<TabMenuEntry> {
 }
 
 pub struct TabMenuState {
-    pub pos: Point<Pixels>,
     pub target: TabMenuTarget,
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub target_name: String,
@@ -778,11 +777,21 @@ impl TabExtraState {
     }
 }
 
+/// The name a tab goes by: its file name, but an index page goes by its
+/// folder (the page's own heading, else the folder's name on disk).
 pub(crate) fn tab_display_name(tab: &Tab) -> String {
     if tab.is_start() {
         marklore_core::i18n::t("起始页").to_string()
     } else if tab.untitled {
         marklore_core::i18n::t(UNTITLED).to_string()
+    } else if tab.is_index_page()
+        && let Some(name) = tab
+            .index_heading
+            .clone()
+            .or_else(|| tab.path.parent().map(marklore_core::library::path_display_name))
+            .filter(|s| !s.trim().is_empty())
+    {
+        name
     } else {
         tab.path
             .file_name()
@@ -1460,7 +1469,6 @@ impl Shell {
             cx,
         );
         let menu = TabMenuState {
-            pos,
             target,
             target_name,
             items,
@@ -1643,7 +1651,7 @@ impl Shell {
                 continue;
             };
             if let Some(ed) = self.tabs[ix].editor().cloned() {
-                ed.update(cx, |e, cx| e.commit_prop_edit(false, window, cx));
+                ed.update(cx, |e, cx| e.commit_before_leaving(window, cx));
                 if ed.read(cx).has_changes() {
                     self.confirm(ix, AfterClose::Tab, window, cx);
                     return;

@@ -31,10 +31,10 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
-    ElementInputHandler, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla,
-    InspectorElementId, KeyBinding, LayoutId, ListOffset, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, WeakEntity, Window, actions, canvas, div, fill, point, px,
+    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hsla,
+    InspectorElementId, KeyBinding, LayoutId, ListOffset, MouseButton, MouseDownEvent,
+    Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, WeakEntity, Window, actions, div, fill, point, px,
     size,
 };
 #[cfg(test)]
@@ -47,7 +47,12 @@ pub use crate::find_replace::{FindMatch, HitSpan, MatchLocation, find_in_str};
 #[cfg(test)]
 pub(crate) use crate::find_replace::search_document;
 use crate::find_replace::{search_blocks_with, search_document_with};
+use crate::libsearch::hit_target;
 use crate::textblock::TextStyle;
+
+#[path = "input_drag.rs"]
+pub(crate) mod input_drag;
+use input_drag::{Drag, DragInput};
 
 #[path = "find_input_text.rs"]
 mod input_text;
@@ -431,14 +436,20 @@ pub struct FindInput {
     sel: Range<usize>,
     reversed: bool,
     pub marked: Option<Range<usize>>,
+    /// What the IME showed when `marked` was last written.
+    #[cfg(windows)]
+    native_preedit: Option<crate::win_ime::Composition>,
     placeholder: SharedString,
     editor: Option<WeakEntity<Editor>>,
     scroll_x: Rc<Cell<Pixels>>,
     last_layout: Rc<RefCell<Option<(Bounds<Pixels>, ShapedLine)>>>,
-    selecting: bool,
+    drag: Drag,
     /// Text cannot change (a name waiting for its write); selecting and
     /// copying still work.
     read_only: bool,
+    /// Saving the note takes this field's text by itself, so Ctrl+S leaves the
+    /// field as it is typed in.
+    read_by_save: bool,
 }
 
 impl Focusable for FindInput {
@@ -471,12 +482,15 @@ impl FindInput {
             sel: 0..0,
             reversed: false,
             marked: None,
+            #[cfg(windows)]
+            native_preedit: None,
             placeholder,
             editor,
             scroll_x: Rc::new(Cell::new(px(0.0))),
             last_layout: Rc::new(RefCell::new(None)),
-            selecting: false,
+            drag: Drag::default(),
             read_only: false,
+            read_by_save: false,
         }
     }
 
@@ -506,6 +520,11 @@ impl FindInput {
         cx: &mut Context<Self>,
     ) -> Self {
         Self::new_inner(id.into(), key_ctx, placeholder.into(), false, None, Some(on_event), cx)
+    }
+
+    pub(crate) fn read_by_save(mut self) -> Self {
+        self.read_by_save = true;
+        self
     }
 
     #[cfg(feature = "shot")]
@@ -548,11 +567,26 @@ impl FindInput {
     }
 
     pub fn set_text(&mut self, s: &str, cx: &mut Context<Self>) {
+        self.end_composition(cx);
+        self.drag.stop();
+        self.last_layout.borrow_mut().take();
         self.text = s.replace(['\r', '\n'], " ");
         self.sel = self.text.len()..self.text.len();
         self.reversed = false;
-        self.marked = None;
         self.scroll_x.set(px(0.0));
+        cx.notify();
+    }
+
+    /// Ends an open composition with its text as it stands, in the field and in the IME: a later
+    /// result of the IME would be typed a second time, wherever the caret is by then.
+    pub(crate) fn end_composition(&mut self, cx: &mut Context<Self>) {
+        if !ime_unmark(&mut self.marked) {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(ime) = self.native_preedit.take() {
+            cx.spawn(async move |_, _| ime.cancel()).detach();
+        }
         cx.notify();
     }
 
@@ -644,6 +678,7 @@ impl FindInput {
         if !input_replace(&mut self.text, &mut self.sel, &mut self.reversed, self.read_only, range, s) {
             return;
         }
+        self.drag.stop();
         self.emit_editor(FindInputEvent::Changed, window, cx);
         cx.notify();
     }
@@ -859,6 +894,11 @@ impl FindInput {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        self.drag.stop();
+        #[cfg(windows)]
+        if let Some(ime) = self.native_preedit.take().filter(|_| self.marked.is_some()) {
+            cx.spawn(async move |_, _| ime.cancel()).detach();
+        }
         let ev = ime_cancel(&mut self.text, &mut self.sel, &mut self.reversed, &mut self.marked);
         self.emit_editor(ev, window, cx);
         cx.notify();
@@ -935,9 +975,11 @@ impl FindInput {
     }
 
     fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
-        if ime_unmark(&mut self.marked) {
-            cx.notify();
+        if self.read_by_save {
+            window.dispatch_action(Box::new(crate::editor::Save), cx);
+            return;
         }
+        self.end_composition(cx);
         if self.key_ctx == "PropInput" {
             if let Some(ed) = self.editor.clone() {
                 window.defer(cx, move |w, cx| {
@@ -1021,8 +1063,10 @@ impl FindInput {
     }
 
     fn on_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.drag.stop();
         window.focus(&self.focus, cx);
-        if ime_unmark(&mut self.marked) {
+        if self.marked.is_some() {
+            self.end_composition(cx);
             self.emit_editor(FindInputEvent::Changed, window, cx);
         }
         let i = self.index_for(ev.position);
@@ -1037,26 +1081,12 @@ impl FindInput {
             cx.notify();
             return;
         }
-        self.selecting = true;
+        self.drag.start(&self.focus, window, cx);
         if ev.modifiers.shift {
             self.select_to(i, cx);
         } else {
             self.move_to(i, cx);
         }
-    }
-
-    fn on_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selecting && ev.pressed_button == Some(MouseButton::Left) {
-            if ime_unmark(&mut self.marked) {
-                self.emit_editor(FindInputEvent::Changed, window, cx);
-            }
-            let i = self.index_for(ev.position);
-            self.select_to(i, cx);
-        }
-    }
-
-    fn on_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
-        self.selecting = false;
     }
 
     fn to16(&self, o: usize) -> usize {
@@ -1069,6 +1099,27 @@ impl FindInput {
 
     fn range8(&self, r: &Range<usize>) -> Range<usize> {
         range8(&self.text, r)
+    }
+}
+
+impl DragInput for FindInput {
+    fn drag(&mut self) -> &mut Drag {
+        &mut self.drag
+    }
+
+    fn extend(&mut self, pos: Point<Pixels>, seconds: f32, cx: &mut Context<Self>) -> bool {
+        let (at, more) = {
+            let layout = self.last_layout.borrow();
+            let Some((bounds, line)) = layout.as_ref() else { return false };
+            if self.text.is_empty() || &*line.text != self.text.as_str() {
+                return false;
+            }
+            self.drag.horizontal(*bounds, line, self.scroll_x.get(), pos.x, seconds)
+        };
+        if at != self.cursor() {
+            self.select_to(at, cx);
+        }
+        more
     }
 }
 
@@ -1106,6 +1157,8 @@ impl EntityInputHandler for FindInput {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        { self.native_preedit = None; }
         if ime_unmark(&mut self.marked) {
             self.emit_editor(FindInputEvent::Changed, window, cx);
         }
@@ -1122,6 +1175,9 @@ impl EntityInputHandler for FindInput {
         if self.read_only {
             return;
         }
+        self.drag.stop();
+        #[cfg(windows)]
+        { self.native_preedit = None; }
         if ime_replace_commit(
             &mut self.text,
             &mut self.sel,
@@ -1146,6 +1202,9 @@ impl EntityInputHandler for FindInput {
         if self.read_only {
             return;
         }
+        self.drag.stop();
+        #[cfg(windows)]
+        { self.native_preedit = if s.is_empty() { None } else { crate::win_ime::Composition::current() }; }
         if ime_replace_and_mark(
             &mut self.text,
             &mut self.sel,
@@ -1330,17 +1389,7 @@ impl Element for FindInputElement {
         if show_placeholder {
             self.scroll_x.set(px(0.0));
         } else {
-            let caret_x = f32::from(shaped.x_for_index(self.caret.min(self.text.len())));
-            let view_w = f32::from(bounds.size.width).max(1.0);
-            let mut sx = f32::from(self.scroll_x.get());
-            if caret_x - sx > view_w - 2.0 {
-                sx = caret_x - (view_w - 2.0);
-            }
-            if caret_x - sx < 0.0 {
-                sx = caret_x;
-            }
-            let max_sx = (f32::from(shaped.width) - view_w + 2.0).max(0.0);
-            self.scroll_x.set(px(sx.clamp(0.0, max_sx)));
+            input_drag::reveal(bounds, &shaped, self.caret, &self.scroll_x);
         }
 
         *self.last_layout.borrow_mut() = Some((bounds, shaped.clone()));
@@ -1400,8 +1449,6 @@ impl Element for FindInputElement {
 impl Render for FindInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        let entity = cx.entity();
-        let focus = self.focus.clone();
         let h = self.custom_size_px.map(|sz| (sz * 1.35).max(20.0)).unwrap_or(20.0);
         let el = FindInputElement {
             id: self.id.clone(),
@@ -1463,26 +1510,8 @@ impl Render for FindInput {
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::swallow))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
-            .on_mouse_move(cx.listener(Self::on_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_up))
             .child(el.into_any())
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, cx| {
-                        if focus.is_focused(window) {
-                            window.handle_input(
-                                &focus,
-                                ElementInputHandler::new(bounds, entity.clone()),
-                                cx,
-                            );
-                        }
-                    },
-                )
-                .absolute()
-                .size_full(),
-            )
+            .child(Drag::handlers(cx.entity()))
     }
 }
 
@@ -1612,7 +1641,7 @@ impl Editor {
         if self.find.is_none() {
             let fi = self.find_input.clone();
             self.find = Some(FindState::new(
-                self.doc_rev,
+                self.doc_rev(),
                 self.doc.blocks.len(),
                 cx.weak_entity(),
                 &fi,
@@ -1659,7 +1688,7 @@ impl Editor {
         });
         let fi = self.find_input.clone();
         let mut state = FindState::new(
-            self.doc_rev,
+            self.doc_rev(),
             self.doc.blocks.len(),
             cx.weak_entity(),
             &fi,
@@ -1883,7 +1912,7 @@ impl Editor {
         let Some(mut state) = self.find.take() else { return };
         let (matches, capped) = search_blocks_with(
             &self.doc,
-            self.doc_rev,
+            self.doc_rev(),
             &mut state.index,
             vis_blocks.iter().copied(),
             &compiled,
@@ -2140,7 +2169,7 @@ impl Editor {
         let compiled = crate::find_replace::CompiledQuery::compile(&query, opts);
         let invalid_regex = compiled.is_invalid();
         let (matches, capped) =
-            search_document_with(&self.doc, self.doc_rev, &mut state.index, &compiled, MAX_MATCHES);
+            search_document_with(&self.doc, self.doc_rev(), &mut state.index, &compiled, MAX_MATCHES);
 
         let prev_pos = state.current.and_then(|i| state.matches.get(i)).map(|m| {
             (m.block, m.path().clone(), m.sort_offset())
@@ -2497,9 +2526,9 @@ impl Editor {
         ) {
             return;
         }
-        let mut index = FindIndex::new(self.doc_rev, self.doc.blocks.len());
+        let mut index = FindIndex::new(self.doc_rev(), self.doc.blocks.len());
         let (all_matches, _) =
-            search_document_with(&self.doc, self.doc_rev, &mut index, &compiled, usize::MAX);
+            search_document_with(&self.doc, self.doc_rev(), &mut index, &compiled, usize::MAX);
         let mut grouped: Vec<(TextPath, Vec<Range<usize>>)> = Vec::new();
         let mut pos_map: HashMap<TextPath, usize> = HashMap::new();
         for m in all_matches {
@@ -2659,6 +2688,26 @@ impl Editor {
         window.refresh();
     }
 
+    /// app.js `openSearchResult`: the caret to the hit's line and the find
+    /// bar opened on its word, marking the occurrence found (`Enter` goes
+    /// on to the next).
+    pub(crate) fn reveal_search_hit(&mut self, line: u32, column: u32, term: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modes.is_source()
+            && self.jump_source_to_line_col(line as usize, column as usize, window, cx)
+        {
+            self.anchor = None;
+            self.reveal_find_match_at(term, None, window, cx);
+            return;
+        }
+        let source = self.doc.save();
+        let target = hit_target(&self.doc, &source, line as usize, column as usize, term);
+        if let Some((block, _)) = target {
+            self.put_caret_on_link(block, usize::MAX);
+        }
+        self.anchor = None;
+        self.reveal_find_match_at(term, target, window, cx);
+    }
+
     pub(crate) fn reveal_find_match_at(
         &mut self,
         term: &str,
@@ -2674,7 +2723,7 @@ impl Editor {
         if self.find.is_none() {
             let fi = self.find_input.clone();
             self.find = Some(FindState::new(
-                self.doc_rev,
+                self.doc_rev(),
                 self.doc.blocks.len(),
                 cx.weak_entity(),
                 &fi,

@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn editor_root_and_chrome_never_apply_reading_font() {
         let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let editor_src = std::fs::read_to_string(src_dir.join("editor.rs")).unwrap();
+        let editor_src = std::fs::read_to_string(src_dir.join("editor/render.rs")).unwrap();
         let render_impl = editor_src.split("impl Render for Editor").nth(1).unwrap();
         assert!(
             !render_impl.contains(".font(self.style.font.clone())"),

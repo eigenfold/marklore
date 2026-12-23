@@ -535,21 +535,6 @@ impl Focusable for SourceView {
     }
 }
 
-pub(crate) fn resolve_painted_source_index(
-    painted_rev: u64,
-    current_rev: u64,
-    ix: usize,
-    starts: &[usize],
-    line_len: impl FnOnce(usize) -> usize,
-    rel: usize,
-) -> Option<usize> {
-    if painted_rev != current_rev {
-        return None;
-    }
-    let start = *starts.get(ix)?;
-    Some(start + rel.min(line_len(ix)))
-}
-
 pub(crate) fn validate_captured_source_range(
     text: &str,
     current_rev: u64,
@@ -744,19 +729,6 @@ impl SourceView {
         self.reveal = true;
         self.reveal_center = true;
         self.reveal_tries = 0;
-        cx.notify();
-    }
-
-    pub(crate) fn set_plain_text(&mut self, plain_text: bool, cx: &mut Context<Self>) {
-        if self.plain_text == plain_text {
-            return;
-        }
-        self.plain_text = plain_text;
-        self.kinds.clear();
-        self.fence_after.clear();
-        self.shaped.borrow_mut().clear();
-        self.list.remeasure();
-        self.rev += 1;
         cx.notify();
     }
 
@@ -1189,8 +1161,7 @@ impl SourceView {
 
     // --- Moving ---------------------------------------------------------------
 
-    // The wrapped-row helpers live in `wrapgeom`; these names stay for the
-    // settings template input and the test scripts.
+    // The wrapped-row helpers live in `wrapgeom`; these names stay for the test scripts.
     pub(crate) fn rows(w: &WrappedLine) -> Vec<usize> {
         wrapgeom::rows(w)
     }
@@ -2763,21 +2734,6 @@ mod tests {
     }
 
     #[test]
-    fn resolve_painted_source_index_rejects_stale_or_out_of_bounds_rows() {
-        let starts = [0usize];
-        // Stale painted_rev after deleting lines 1..4 must return None instead of indexing starts[4].
-        assert_eq!(resolve_painted_source_index(1, 2, 4, &starts, |_| 0, 0), None);
-        // Stale painted_rev even for an in-bounds line index must be rejected.
-        assert_eq!(resolve_painted_source_index(1, 2, 0, &starts, |_| 0, 0), None);
-        // Matching revision but out-of-bounds row returns None safely.
-        assert_eq!(resolve_painted_source_index(2, 2, 4, &starts, |_| 0, 0), None);
-        // Matching revision and valid row returns exact clamped byte offset.
-        let starts2 = [0usize, 6];
-        assert_eq!(resolve_painted_source_index(2, 2, 1, &starts2, |l| if l == 1 { 5 } else { 5 }, 3), Some(9));
-        assert_eq!(resolve_painted_source_index(2, 2, 1, &starts2, |_| 5, 99), Some(11));
-    }
-
-    #[test]
     fn ime_cancel_restores_replaced_cjk_selection_and_to16_snaps_boundaries() {
         let s = "a中😀b";
         assert_eq!(to16(s, 2), 1);
@@ -2819,10 +2775,9 @@ mod tests {
         // Shared buffer holds preedit immediately so flushing before save sees committed text.
         let shared = Rc::new(RefCell::new(String::from("abc")));
         let mut sb = Buffer::with_shared("abc".to_string(), shared.clone());
-        let mut s_marked = None;
         let mut s_compose = None;
         let (sr, _) = ime_compose_into(&mut sb, &mut s_compose, 3..3, "你好");
-        s_marked = Some(sr);
+        let mut s_marked = Some(sr);
         assert!(ime_commit(&mut sb, &mut s_marked, &mut s_compose));
         assert_eq!(s_marked, None);
         assert_eq!(*shared.borrow(), "abc你好");

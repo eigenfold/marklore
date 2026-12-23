@@ -2,6 +2,7 @@
 //! gate data folder.
 
 pub mod ai_fonts;
+#[allow(unsafe_code)]
 pub mod guard;
 pub mod leveldb;
 pub mod session;

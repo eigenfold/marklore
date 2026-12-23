@@ -18,10 +18,9 @@ use crate::export::{
     pdf_print::find_chromium,
 };
 use crate::icons::{Icon, standard_icon_box};
+#[cfg(windows)]
+use crate::pdf_save_dialog;
 use crate::shell::Shell;
-
-#[path = "pdf_save_dialog.rs"]
-pub(super) mod pdf_save_dialog;
 
 #[path = "export_dialog/mod.rs"]
 mod multi_ui;
@@ -985,7 +984,7 @@ mod tests {
             .update(&mut cx, |s, _, cx| {
                 let ed = s.editor().cloned().expect("active editor");
                 ed.update(cx, |e, _| {
-                    e.modes.source_pending = true;
+                    e.modes.mark_source_pending();
                     *e.modes.source_text.borrow_mut() = "## A\n\nPending source edit\n".to_string();
                     assert_eq!(e.doc.save(), "## A\n\nSaved body\n");
                     assert_eq!(e.file_text(), "## A\n\nPending source edit\n");

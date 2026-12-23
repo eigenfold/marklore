@@ -507,7 +507,7 @@ impl Editor {
         // snapshots against the old document before discarding it.
         self.undo.close();
         self.undo.forget_index_effects();
-        let rev = self.doc_rev;
+        let rev = self.doc_rev();
         self.diff_offsets = now_diff.then(|| Offsets(Vec::new()));
         // The 源码 view is rebuilt for the new kind; if it held focus, hand
         // focus back to the editor so keys keep going to this tab.
@@ -528,7 +528,7 @@ impl Editor {
         let (_, _, ok) = Self::open_checked_doc(&self.file, text);
         self.modes = opening_checked(ok, text, now_diff);
         self.apply_document_text(text.to_string(), dirty, cx);
-        self.undo.follow_rev(rev, self.doc_rev);
+        self.undo.follow_rev(rev, self.doc_rev());
         self.modes_opened(cx);
         true
     }

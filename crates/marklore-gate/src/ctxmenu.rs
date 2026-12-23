@@ -34,14 +34,14 @@ use marklore_core::i18n::t;
 
 use gpui::prelude::*;
 use gpui::{
-    Anchor, AnchoredPositionMode, AnyElement, App, Bounds, Context, CursorStyle, Div, ElementId,
-    Entity, FocusHandle, Hsla, KeyBinding, MouseButton, Pixels, Point, SharedString, Size,
-    Stateful, Subscription, Task, WeakEntity, Window, actions, anchored, canvas, deferred, div,
-    point, px, size,
+    AnyElement, App, Bounds, Context, CursorStyle, Div, ElementId, Entity, FocusHandle, Hsla,
+    KeyBinding, MouseButton, Pixels, Point, SharedString, Size, Stateful, Subscription, Task,
+    WeakEntity, Window, actions, canvas, div, point, px, size,
 };
 use marklore_core::edit::Caret;
 
 use crate::editor::{Cut, Editor, Paste, SelectAll};
+use crate::floating::{mount_in_window, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{elevation, layout, motion, radius, space, typography, ui_font};
 
@@ -197,12 +197,31 @@ pub(crate) fn menu_separator() -> Div {
         .bg(crate::theme::palette().line)
 }
 
-/// Leading visual slot on a context-menu row (`DESIGN.md` §8, §11).
-#[derive(Clone, Copy)]
-pub(crate) enum MenuLead {
-    #[allow(dead_code)]
-    Icon(Icon, Hsla),
-    Swatch(Hsla),
+/// The panel of a menu (`DESIGN.md` §4, §7): paper, `L2` depth, `chrome-md`
+/// text and the padding above and below the rows. It keeps presses to itself;
+/// the caller sets the width and adds the rows.
+pub(crate) fn menu_panel(id: &'static str, cx: &App) -> Stateful<Div> {
+    let theme = crate::theme::current();
+    let p = crate::theme::palette_for(theme);
+    let md = typography::CHROME_MD;
+    elevation::apply_depth(
+        div()
+            .id(id)
+            .occlude()
+            .py(px(PAD))
+            .bg(p.paper)
+            .rounded(px(radius::MD))
+            .font(ui_font(cx))
+            .text_size(px(md.size))
+            .line_height(px(md.line_height))
+            .text_color(p.ink),
+        elevation::Elevation::L2,
+        theme,
+    )
+    .flex()
+    .flex_col()
+    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
 
 #[derive(Clone)]
@@ -222,7 +241,7 @@ pub(crate) struct MenuRow<'a> {
     label: SharedString,
     detail: Option<&'a str>,
     wrap_label: bool,
-    lead: Option<MenuLead>,
+    swatch: Option<Hsla>,
     trail: MenuTrail,
     selected: bool,
     kb_ring: bool,
@@ -239,7 +258,7 @@ impl<'a> MenuRow<'a> {
             label: label.into(),
             detail: None,
             wrap_label: false,
-            lead: None,
+            swatch: None,
             trail: MenuTrail::None,
             selected: false,
             kb_ring: false,
@@ -261,7 +280,8 @@ impl<'a> MenuRow<'a> {
 
     pub(crate) fn submenu_chevron(mut self) -> Self { self.trail = MenuTrail::Chevron; self }
     pub(crate) fn checked(mut self) -> Self { self.trail = MenuTrail::Check; self }
-    pub(crate) fn leading(mut self, lead: MenuLead) -> Self { self.lead = Some(lead); self }
+    /// A colour dot before the label (`DESIGN.md` §8).
+    pub(crate) fn swatch(mut self, color: Hsla) -> Self { self.swatch = Some(color); self }
     pub(crate) fn detail(mut self, detail: Option<&'a str>) -> Self { self.detail = detail; self }
     pub(crate) fn wrap_label(mut self, wrap: bool) -> Self { self.wrap_label = wrap; self }
     pub(crate) fn disabled(mut self, disabled: bool) -> Self { self.disabled = disabled; self }
@@ -310,18 +330,14 @@ impl<'a> MenuRow<'a> {
             .when(self.danger, |d| d.text_color(p.danger))
             .when(!self.danger && is_checked, |d| d.text_color(p.accent));
 
-        if let Some(lead) = self.lead {
-            row = row.child(match lead {
-                MenuLead::Icon(icon, color) => {
-                    icons::icon(icon, icons::COMPACT_GLYPH, color).into_any_element()
-                }
-                MenuLead::Swatch(color) => div()
+        if let Some(color) = self.swatch {
+            row = row.child(
+                div()
                     .size(px(crate::shell_style::tabs::GROUP_DOT_SIZE))
                     .rounded(px(radius::PILL))
                     .flex_none()
-                    .bg(color)
-                    .into_any_element(),
-            });
+                    .bg(color),
+            );
         }
 
         if let Some(sub) = self.detail {
@@ -857,6 +873,26 @@ fn submenu_row_rect_with_border(
     )
 }
 
+/// Places a panel opened from the menu row `row`: beside it on the right, or
+/// on the left when that would cross the right margin; its top `rise` above
+/// the row's, clamped within `EDGE` of `viewport`.
+fn place_beside_row(
+    row: Bounds<Pixels>,
+    panel: Size<Pixels>,
+    rise: f32,
+    viewport: Size<Pixels>,
+) -> Point<Pixels> {
+    let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+    let (w, h) = (f32::from(panel.width), f32::from(panel.height));
+    let right_x = f32::from(row.right()) + space::S1;
+    let x = if right_x + w + EDGE <= vw { right_x } else { f32::from(row.left()) - w - space::S1 };
+    let y = f32::from(row.top()) - rise;
+    point(
+        px(x.clamp(EDGE, (vw - w - EDGE).max(EDGE))),
+        px(y.clamp(EDGE, (vh - h - EDGE).max(EDGE))),
+    )
+}
+
 fn should_schedule_submenu(
     selected: Option<usize>,
     open_submenu: Option<usize>,
@@ -1241,7 +1277,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !can_open_ctx_menu(self.modes.source_pending, self.painted_doc_rev, self.doc_rev) {
+        if self.preview_paint_is_stale() {
             self.commit_pending_source(cx);
             return;
         }
@@ -1383,7 +1419,7 @@ impl Editor {
     /// (`Shift+F10` / `Menu`), preserving the current selection and pre-selecting
     /// the first enabled entry for keyboard navigation.
     pub(crate) fn open_ctx_menu_at_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !can_open_ctx_menu(self.modes.source_pending, self.painted_doc_rev, self.doc_rev) {
+        if self.preview_paint_is_stale() {
             self.commit_pending_source(cx);
             return;
         }
@@ -1733,46 +1769,26 @@ impl Editor {
     }
 }
 
+impl CtxMenuView {
+    /// Where row `ix` was last painted, or where it will be with the menu at `origin`.
+    fn row_rect(&self, ix: usize, origin: Point<Pixels>) -> Bounds<Pixels> {
+        self.row_bounds.borrow().get(&ix).copied().unwrap_or_else(|| {
+            let depth = elevation::depth(elevation::Elevation::L2, crate::theme::current());
+            let border = if depth.border_color.is_some() { BORDER } else { 0.0 };
+            submenu_row_rect_with_border(origin, &self.items, ix, border)
+        })
+    }
+}
+
 impl Render for CtxMenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = crate::theme::current();
-        let p = crate::theme::palette_for(theme);
-        let paper = p.paper;
-        let ink = p.ink;
-        let md = typography::CHROME_MD;
-        let font = ui_font(cx);
-
         let sz = menu_size(&self.items);
         let origin = place_menu(self.pos, sz, window.viewport_size());
         if self.row_bounds_origin != Some(origin) {
             self.row_bounds.borrow_mut().clear();
             self.row_bounds_origin = Some(origin);
         }
-        let bounds_cell = self.bounds.clone();
-
-        let make_panel = |id: &'static str, width: f32| {
-            elevation::apply_depth(
-                div()
-                    .id(id)
-                    .occlude()
-                    .min_w(px(width))
-                    .py(px(PAD))
-                    .bg(paper)
-                    .rounded(px(radius::MD))
-                    .font(font.clone())
-                    .text_size(px(md.size))
-                    .line_height(px(md.line_height))
-                    .text_color(ink),
-                elevation::Elevation::L2,
-                theme,
-            )
-            .flex()
-            .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        };
-
-        let mut panel = make_panel("ctx-menu", MENU_W);
+        let mut panel = menu_panel("ctx-menu", cx).min_w(px(MENU_W));
 
         for (ix, entry) in self.items.iter().enumerate() {
             let (id, label, shortcut, disabled, destructive, is_checked, is_sub) = match entry {
@@ -1840,26 +1856,7 @@ impl Render for CtxMenuView {
             panel = panel.child(el);
         }
 
-        panel = panel.child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    bounds_cell.set(Some(bounds));
-                    #[cfg(feature = "shot")]
-                    crate::chromefont::record(
-                        "ctx-menu",
-                        window.text_style().font_family.as_ref(),
-                        false,
-                    );
-                    #[cfg(not(feature = "shot"))]
-                    let _ = window;
-                },
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        );
+        panel = panel.child(record_bounds(self.bounds.clone(), Some("ctx-menu")));
 
         let picker_ix = self.open_submenu.filter(|&ix| self.is_picker_row(ix));
         if picker_ix.is_none() {
@@ -1867,44 +1864,15 @@ impl Render for CtxMenuView {
         }
         let picker_el = picker_ix.map(|sub_ix| {
             let picker = self.table_picker(window, cx);
-            let sub_sz = picker.read(cx).model.panel_size();
-            let border = if elevation::depth(elevation::Elevation::L2, theme).border_color.is_some() { BORDER } else { 0.0 };
-            let row_rect = self
-                .row_bounds
-                .borrow()
-                .get(&sub_ix)
-                .copied()
-                .unwrap_or_else(|| submenu_row_rect_with_border(origin, &self.items, sub_ix, border));
-            let vp = window.viewport_size();
-            let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
-            let (sw, sh) = (f32::from(sub_sz.width), f32::from(sub_sz.height));
-            let right_x = f32::from(row_rect.right()) + space::S1;
-            let raw_x = if right_x + sw + EDGE <= vw { right_x } else { f32::from(row_rect.left()) - sw - space::S1 };
-            let raw_y = f32::from(row_rect.top()) - space::S2;
-            let sub_origin = point(
-                px(raw_x.clamp(EDGE, (vw - sw - EDGE).max(EDGE))),
-                px(raw_y.clamp(EDGE, (vh - sh - EDGE).max(EDGE))),
+            let sub_origin = place_beside_row(
+                self.row_rect(sub_ix, origin),
+                picker.read(cx).model.panel_size(),
+                space::S2,
+                window.viewport_size(),
             );
-            let sub_bounds_cell = self.submenu_bounds.clone();
-            // Pinned to the top left: without an inset the measuring canvas
-            // sat below the picker, so the picker's own area counted as
-            // outside the menu and a click there closed it.
-            let tracked = div().relative().child(picker).child(
-                canvas(|_, _, _| (), move |bounds, _, _, _| sub_bounds_cell.set(Some(bounds)))
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
-            );
-            deferred(
-                anchored()
-                    .position_mode(AnchoredPositionMode::Window)
-                    .position(sub_origin)
-                    .anchor(Anchor::TopLeft)
-                    .snap_to_window_with_margin(px(EDGE))
-                    .child(tracked),
-            )
-            .with_priority(elevation::z::FLOAT_CARD)
+            let tracked =
+                div().relative().child(picker).child(record_bounds(self.submenu_bounds.clone(), None));
+            mount_in_window(sub_origin, elevation::z::FLOAT_CARD, tracked)
         });
 
         let submenu_el = self.open_submenu.and_then(|sub_ix| {
@@ -1916,37 +1884,13 @@ impl Render for CtxMenuView {
             else {
                 return None;
             };
-            let border = if elevation::depth(elevation::Elevation::L2, theme)
-                .border_color
-                .is_some()
-            {
-                BORDER
-            } else {
-                0.0
-            };
-            let row_rect = self
-                .row_bounds
-                .borrow()
-                .get(&sub_ix)
-                .copied()
-                .unwrap_or_else(|| submenu_row_rect_with_border(origin, &self.items, sub_ix, border));
-            let sub_sz = menu_size(sub_items);
-            let vp = window.viewport_size();
-            let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
-            let (sw, sh) = (f32::from(sub_sz.width), f32::from(sub_sz.height));
-            let right_x = f32::from(row_rect.right()) + space::S1;
-            let raw_x = if right_x + sw + EDGE <= vw {
-                right_x
-            } else {
-                f32::from(row_rect.left()) - sw - space::S1
-            };
-            let raw_y = f32::from(row_rect.top()) - PAD;
-            let sub_origin = point(
-                px(raw_x.clamp(EDGE, (vw - sw - EDGE).max(EDGE))),
-                px(raw_y.clamp(EDGE, (vh - sh - EDGE).max(EDGE))),
+            let sub_origin = place_beside_row(
+                self.row_rect(sub_ix, origin),
+                menu_size(sub_items),
+                PAD,
+                window.viewport_size(),
             );
-            let sub_bounds_cell = self.submenu_bounds.clone();
-            let mut sub_panel = make_panel("ctx-submenu", MENU_W);
+            let mut sub_panel = menu_panel("ctx-submenu", cx).min_w(px(MENU_W));
             for (c_ix, child) in sub_items.iter().enumerate() {
                 match child {
                     MenuEntry::Separator => {
@@ -1990,29 +1934,8 @@ impl Render for CtxMenuView {
                     MenuEntry::Submenu { .. } => {}
                 }
             }
-            sub_panel = sub_panel.child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, _, _| {
-                        sub_bounds_cell.set(Some(bounds));
-                    },
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            );
-            Some(
-                deferred(
-                    anchored()
-                        .position_mode(AnchoredPositionMode::Window)
-                        .position(sub_origin)
-                        .anchor(Anchor::TopLeft)
-                        .snap_to_window_with_margin(px(EDGE))
-                        .child(sub_panel),
-                )
-                .with_priority(elevation::z::FLOAT_CARD),
-            )
+            sub_panel = sub_panel.child(record_bounds(self.submenu_bounds.clone(), None));
+            Some(mount_in_window(sub_origin, elevation::z::FLOAT_CARD, sub_panel))
         });
         let submenu_el = submenu_el.or(picker_el);
         if submenu_el.is_none() {
@@ -2156,28 +2079,10 @@ impl Render for CtxMenuView {
                 m.pick_key(crate::tablepicker::PickKey::Header, cx);
             }))
             .on_key_down(|_, _, cx| cx.stop_propagation())
-            .child(
-                deferred(
-                    anchored()
-                        .position_mode(AnchoredPositionMode::Window)
-                        .position(origin)
-                        .anchor(Anchor::TopLeft)
-                        .snap_to_window_with_margin(px(EDGE))
-                        .child(panel),
-                )
-                .with_priority(elevation::z::FLOAT_MENU),
-            )
+            .child(mount_in_window(origin, elevation::z::FLOAT_MENU, panel))
             .children(submenu_el)
             .into_any_element()
     }
-}
-
-pub(crate) fn can_open_ctx_menu(
-    source_pending: bool,
-    painted_doc_rev: u64,
-    doc_rev: u64,
-) -> bool {
-    !crate::editor::is_preview_paint_stale(source_pending, painted_doc_rev, doc_rev)
 }
 
 #[cfg(feature = "shot")]
@@ -2551,10 +2456,11 @@ mod tests {
 
     #[test]
     fn stale_preview_paint_drops_context_menu_while_fresh_allows() {
-        assert!(!super::can_open_ctx_menu(true, 4, 4));
-        assert!(!super::can_open_ctx_menu(false, 3, 4));
-        assert!(!super::can_open_ctx_menu(false, u64::MAX, 4));
-        assert!(super::can_open_ctx_menu(false, 4, 4));
+        use crate::editor::hitmap::PaintRev;
+        assert!(PaintRev::at(4).is_stale(true, 4));
+        assert!(PaintRev::at(3).is_stale(false, 4));
+        assert!(PaintRev::at(u64::MAX).is_stale(false, 4));
+        assert!(!PaintRev::at(4).is_stale(false, 4));
     }
 
     #[test]
@@ -3007,14 +2913,14 @@ mod tests {
             let caret = e.caret.clone();
             let past = e.undo.past.len();
             let future = e.undo.future.len();
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
 
             e.paste_text_with_mode(marklore_core::table::NEW_TABLE, true, cx);
 
             assert!(e.img_insert.toast.is_some());
             assert_eq!(e.caret, caret);
             assert_eq!(e.doc.flat(&prose).unwrap().text, "afterX");
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.doc.save(), edited);
             assert_eq!(e.undo.past.len(), past);
             assert_eq!(e.undo.future.len(), future);
@@ -3077,14 +2983,14 @@ mod tests {
             let caret = e.caret.clone();
             let code = e.doc.code_at(&child(1)).unwrap().text;
             let past = e.undo.past.len();
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
 
             assert!(!e.run_table_action(TableAction::InsertTable, Some(TableSpot::After(child(0))), cx));
 
             assert_eq!(e.caret, caret);
             assert_eq!(e.doc.code_at(&child(1)).unwrap().text, code);
             assert_eq!(e.doc.save(), source);
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.undo.past.len(), past);
         }));
     }
@@ -3128,7 +3034,7 @@ mod tests {
         let (ed, vcx) = shot_editor(&mut cx, source);
         vcx.update(|_, cx| ed.update(cx, |e, cx| {
             e.caret = caret.clone();
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
             let past = e.undo.past.len();
             let future = e.undo.future.len();
 
@@ -3137,7 +3043,7 @@ mod tests {
             assert_eq!(e.doc.save(), source);
             assert_eq!(e.doc.blocks.len(), 1);
             assert_eq!(e.caret, caret);
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.undo.past.len(), past);
             assert_eq!(e.undo.future.len(), future);
         }));
@@ -3174,7 +3080,7 @@ mod tests {
         let (ed, vcx) = shot_editor(&mut cx, source);
         vcx.update(|_, cx| ed.update(cx, |e, cx| {
             e.caret = caret.clone();
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
             let past = e.undo.past.len();
             let future = e.undo.future.len();
 
@@ -3183,7 +3089,7 @@ mod tests {
             assert_eq!(e.doc.save(), source);
             assert_eq!(e.doc.blocks.len(), 1);
             assert_eq!(e.caret, caret);
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.undo.past.len(), past);
             assert_eq!(e.undo.future.len(), future);
         }));
@@ -3239,7 +3145,7 @@ mod tests {
             e.caret = caret.clone();
             let cell = e.doc.flat(&caret.path).unwrap();
             assert_eq!(cell.text, "&copy;AlphaBeta");
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
             let past = e.undo.past.len();
             let future = e.undo.future.len();
 
@@ -3249,7 +3155,7 @@ mod tests {
             assert_eq!(e.doc.blocks.len(), 1);
             assert_eq!(e.doc.flat(&caret.path), Some(cell));
             assert_eq!(e.caret, caret);
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.undo.past.len(), past);
             assert_eq!(e.undo.future.len(), future);
         }));
@@ -3346,7 +3252,7 @@ mod tests {
 
             e.caret = caret.clone();
             assert_eq!(e.doc.flat(&caret.path).unwrap().text, "Cell suffix");
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
             let past = e.undo.past.len();
             let future = e.undo.future.len();
             assert!(past > 0 && future > 0);
@@ -3358,7 +3264,7 @@ mod tests {
             assert_eq!(e.doc.flat(&TextPath::top(1)).unwrap().text, "Following prose.");
             assert_eq!(e.doc.save(), source);
             assert_eq!(e.caret, caret);
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.undo.past.len(), past);
             assert_eq!(e.undo.future.len(), future);
 
@@ -3387,7 +3293,7 @@ mod tests {
             assert_eq!(menu.table_spot, Some(crate::tablemenu::TableSpot::After(path.clone())));
             let past = e.undo.past.len();
             let future = e.undo.future.len();
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
             let shape = crate::editor::toolbar::markdown::TableShape { columns: 2, rows: 2, header: true, row_header: false };
 
             e.insert_table_from_ctx(Some(shape), w, cx);
@@ -3395,7 +3301,7 @@ mod tests {
             assert_eq!(e.doc.blocks.len(), 1);
             assert_eq!(e.doc.save(), source);
             assert_eq!(e.node_selected(), Some(&path));
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.undo.past.len(), past);
             assert_eq!(e.undo.future.len(), future);
         }));
@@ -3631,14 +3537,14 @@ mod tests {
         vcx.update(|_, cx| ed.update(cx, |e, cx| {
             e.caret = caret.clone();
             let past = e.undo.past.len();
-            let revision = e.doc_rev;
+            let revision = e.doc_rev();
             assert!(matches!(
                 e.preflight_table_paste("| New |\n| --- |", cx),
                 crate::tablemenu::TablePastePreflight::Prepared(_)
             ));
             assert_eq!(e.doc.save(), source);
             assert_eq!(e.caret, caret);
-            assert_eq!(e.doc_rev, revision);
+            assert_eq!(e.doc_rev(), revision);
             assert_eq!(e.undo.past.len(), past);
         }));
 

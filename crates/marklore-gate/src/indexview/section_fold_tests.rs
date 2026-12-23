@@ -42,7 +42,7 @@ fn a_level_of_section_folds_moves_from_the_rebuilt_rows() {
                 .collect();
             assert_eq!(moving.len(), 3);
             for (key, _) in &moving {
-                motion::fold_record_open_height(owner, ed.doc_rev, FoldKey::Section(key.clone()), 80.0);
+                motion::fold_record_open_height(owner, ed.doc_rev(), FoldKey::Section(key.clone()), 80.0);
             }
             // The view's top is section B's heading, so B1 is the row it stays put on.
             let b_head = map.list.iter().find(|s| s.level == 1 && s.head > moving[0].1).unwrap().head;

@@ -120,7 +120,7 @@ impl Action {
                 return;
             }
             if e.is_split_shown() && !matches!(self, Undo | Redo) {
-                e.modes.last_pane = crate::editsplit::ActivePane::Source;
+                e.modes.set_last_pane(crate::editsplit::ActivePane::Source);
             } else if !e.is_split_shown() && !matches!(self, Undo | Redo) {
                 e.clear_index_focus();
             }
@@ -284,7 +284,7 @@ impl Editor {
         self.toolbar.style_menu = None;
         if self.is_index_view() {
             if self.is_split_shown() {
-                self.modes.last_pane = crate::editsplit::ActivePane::Source;
+                self.modes.set_last_pane(crate::editsplit::ActivePane::Source);
             } else if self.index_row_focused() {
                 return;
             }

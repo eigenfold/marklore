@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use marklore_core::export::ExportError;
 use marklore_core::i18n::{t, tf};
 
+use crate::export::pdf_print::print_error;
+
 const PRINT_TIMEOUT_MS: u32 = 30_000;
 const POLL_INTERVAL_MS: u64 = 20;
 const TERM_GRACE_MS: u64 = 200;
@@ -52,9 +54,9 @@ pub(super) fn run_with_exact_timeout(
         .stderr(Stdio::null())
         .process_group(0);
 
-    let mut child = cmd.spawn().map_err(super::print_error)?;
+    let mut child = cmd.spawn().map_err(print_error)?;
     let pgid = i32::try_from(child.id())
-        .map_err(|_| super::print_error(io::Error::other("invalid child pid")))?;
+        .map_err(|_| print_error(io::Error::other("invalid child pid")))?;
 
     let started = Instant::now();
     let mut reaped = false;
@@ -71,7 +73,7 @@ pub(super) fn run_with_exact_timeout(
                 break Err(ExportError::new(t("无效的 PDF 导出结果")));
             }
             Ok(None) => {}
-            Err(err) => break Err(super::print_error(err)),
+            Err(err) => break Err(print_error(err)),
         }
         if started.elapsed().as_millis() >= timeout_ms as u128 {
             break Err(ExportError::new(tf!(
@@ -84,7 +86,7 @@ pub(super) fn run_with_exact_timeout(
 
     // Wait for the whole process group to release the profile before temp dir drops.
     let drained = drain_process_group(&mut child, pgid, reaped);
-    result.and(drained.map_err(super::print_error))
+    result.and(drained.map_err(print_error))
 }
 
 fn drain_process_group(child: &mut Child, pgid: i32, already_reaped: bool) -> io::Result<()> {

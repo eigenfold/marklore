@@ -72,7 +72,7 @@ fn open_text(cx: &mut gpui::TestAppContext, mode: Mode, text: String) -> (Entity
 }
 
 fn code_state(vcx: &mut VisualTestContext, ed: &Entity<Editor>) -> (bool, Point<Pixels>) {
-    vcx.update(|_, cx| {
+    vcx.update(|_, _| {
         let snap = shot_toolbar(Some(ed.entity_id()), &TextPath::top(CODE)).expect("the code toolbar is painted");
         assert!(snap.foldable, "the code block is long enough to fold");
         (snap.collapsed, snap.fold_bounds.expect("the fold button is painted").center())
@@ -131,7 +131,7 @@ fn selection(vcx: &mut VisualTestContext, ed: &Entity<Editor>) -> (Option<(Caret
 
 /// A click on the code block's `换行` button.
 fn click_wrap(vcx: &mut VisualTestContext, ed: &Entity<Editor>) -> bool {
-    let at = vcx.update(|_, cx| {
+    let at = vcx.update(|_, _| {
         let snap = shot_toolbar(Some(ed.entity_id()), &TextPath::top(CODE)).expect("the code toolbar is painted");
         snap.wrap_bounds.expect("the wrap button is painted").center()
     });
@@ -442,7 +442,7 @@ fn check_drag_below_trailing_folded(wrap: bool) {
         assert!(vp.bottom() > below_y, "{case}: below_y {below_y:?} is inside viewport {vp:?}");
     });
 
-    let (start_code, start_code_at) = spot(vcx, &ed, &code, "value_01", false);
+    let (_, start_code_at) = spot(vcx, &ed, &code, "value_01", false);
     let (start_intro, start_intro_at) = spot(vcx, &ed, &intro, "words", false);
 
     drag(vcx, start_code_at, point(col_a, below_y));

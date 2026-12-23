@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{LazyLock, RwLock};
+use std::sync::RwLock;
 
 use gpui::{App, FontFallbacks, FontStyle, FontWeight, SharedString, font, px};
 
@@ -2213,21 +2213,39 @@ pub fn apply_to_text_style(style: &mut TextStyle, s: &Settings, dpr: f32, viewpo
     style.cjk = SharedString::from(resolved.cjk);
 }
 
-static CURRENT: LazyLock<RwLock<Settings>> = LazyLock::new(|| RwLock::new(Settings::default()));
+#[cfg(not(test))]
+static CURRENT: std::sync::LazyLock<RwLock<Settings>> =
+    std::sync::LazyLock::new(|| RwLock::new(Settings::default()));
+// Tests run side by side, each on a thread of its own: one that changes a
+// setting must not change the layout of another.
+#[cfg(test)]
+thread_local! {
+    static CURRENT: RwLock<Settings> = RwLock::new(Settings::default());
+}
 static REV: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(not(test))]
+fn with_store<R>(f: impl FnOnce(&RwLock<Settings>) -> R) -> R {
+    f(&CURRENT)
+}
+
+#[cfg(test)]
+fn with_store<R>(f: impl FnOnce(&RwLock<Settings>) -> R) -> R {
+    CURRENT.with(f)
+}
+
 pub fn current() -> Settings {
-    CURRENT.read().unwrap().clone()
+    with_current(Settings::clone)
 }
 
 /// Reads the current settings without copying them.
 pub fn with_current<R>(f: impl FnOnce(&Settings) -> R) -> R {
-    f(&CURRENT.read().unwrap())
+    with_store(|store| f(&store.read().unwrap()))
 }
 
 pub fn set(next: Settings) {
     marklore_core::read::set_cjk_emphasis(next.cjk_emphasis);
-    *CURRENT.write().unwrap() = next;
+    with_store(|store| *store.write().unwrap() = next);
     REV.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -3015,7 +3033,6 @@ mod tests {
         assert_eq!(invalid.text_color, None);
 
         // Save/load round-trip via remembered_color & save_remembered_color.
-        let _lock = current_test_lock().lock().unwrap_or_else(|e| e.into_inner());
         let prev = current();
         set(Settings::default());
         assert_eq!(remembered_color(PaintKind::Highlight), HIGHLIGHT_COLORS[0].1);
@@ -3096,7 +3113,6 @@ mod tests {
             })
         );
 
-        let _lock = current_test_lock().lock().unwrap_or_else(|e| e.into_inner());
         let prev = current();
         set(Settings::default());
         let dir = std::env::temp_dir().join(format!("marklore-settings-winbounds-{}", std::process::id()));
@@ -3220,7 +3236,6 @@ mod tests {
             assert_eq!(Settings::parse(bad).last_update_check, None, "bad: {bad}");
         }
 
-        let _lock = current_test_lock().lock().unwrap_or_else(|e| e.into_inner());
         let prev = current();
         set(Settings::default());
         let dir = std::env::temp_dir().join(format!("marklore-settings-updchk-{}", std::process::id()));
@@ -3231,10 +3246,5 @@ mod tests {
         assert_eq!(Settings::load(&path).last_update_check, Some(1_700_000_123));
         let _ = std::fs::remove_dir_all(&dir);
         set(prev);
-    }
-
-    fn current_test_lock() -> &'static std::sync::Mutex<()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        &LOCK
     }
 }

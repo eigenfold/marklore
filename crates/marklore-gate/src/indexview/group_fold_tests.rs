@@ -1,10 +1,11 @@
-//! A level of group folds on an index page, driven through the editor (#T355).
+//! An index page driven through the editor: a level of group folds (#T355) and
+//! the painted rows' lifetime (#T343).
 
 use std::path::PathBuf;
 
 use gpui::{ListOffset, px};
 
-use crate::editor::state_tests::test_editor;
+use crate::editor::state_tests::{test_editor, test_editor_in_window};
 use crate::motion::{self, FoldKey};
 use crate::sectionfold::Level;
 
@@ -29,20 +30,56 @@ fn group_rows(ed: &crate::editor::Editor) -> Vec<(String, usize)> {
         .unwrap_or_default()
 }
 
+/// An index view whose folder is read already, so its groups are built at once.
+fn read_index_view(folder: PathBuf) -> super::IndexViewState {
+    let mut info = super::FolderInfo::new(folder);
+    info.status = super::LoadStatus::Ready;
+    info.has_presented = true;
+    info.unlisted_meta_loaded = true;
+    let mut ix = super::IndexViewState::new();
+    ix.folder = Some(info);
+    ix
+}
+
+#[test]
+fn a_painted_row_is_found_until_the_index_changes() {
+    let mut cx = gpui::TestAppContext::single();
+    let folder = PathBuf::from("Folder");
+    let ed = test_editor_in_window(folder.join("_目录.md"), INDEX, &mut cx, |ed, _| {
+        ed.index_view = Some(read_index_view(folder.clone()));
+        ed.modes.mode = crate::modes::Mode::Edit;
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        ed.update(cx, |ed, _| {
+            let ix = ed.index_view.as_ref().unwrap();
+            let id = ix
+                .slots
+                .iter()
+                .find_map(|s| match s {
+                    IndexSlot::Entry(r) if r.href == "a.md" => Some(r.ix_id.clone()),
+                    _ => None,
+                })
+                .expect("a row for a.md");
+            let row = ix.painted_row(&id, ed.doc_rev()).expect("the row was painted");
+            assert_eq!(ed.index_entry_source_range_at(row.center(), INDEX), Some(0.."- [A](a.md)".len()));
+
+            // The index changes and is not painted again yet: the old place finds nothing.
+            ed.bump_rev();
+            let ix = ed.index_view.as_ref().unwrap();
+            assert_eq!(ix.painted_row(&id, ed.doc_rev()), None);
+            assert_eq!(ed.index_entry_source_range_at(row.center(), INDEX), None);
+        });
+    });
+}
+
 #[test]
 fn a_level_of_group_folds_keeps_the_view_on_the_rebuilt_row() {
     gpui::TestAppContext::single().update(|cx| {
         let folder = PathBuf::from("Folder");
         let ed = test_editor(folder.join("_目录.md"), INDEX, cx);
         ed.update(cx, |ed, cx| {
-            // The folder is read: the groups are built at once.
-            let mut info = super::FolderInfo::new(folder.clone());
-            info.status = super::LoadStatus::Ready;
-            info.has_presented = true;
-            info.unlisted_meta_loaded = true;
-            let mut ix = super::IndexViewState::new();
-            ix.folder = Some(info);
-            ed.index_view = Some(ix);
+            ed.index_view = Some(read_index_view(folder.clone()));
             assert!(ed.is_index_view());
             super::load::sync_index_view(ed, cx);
             let before = group_rows(ed);

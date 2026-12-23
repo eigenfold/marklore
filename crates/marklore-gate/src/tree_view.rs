@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, Empty, Entity, FocusHandle, Font, MouseButton, Pixels, Point,
-    Render, RenderOnce, WeakEntity, Window, canvas, div, px, uniform_list,
+    Render, RenderOnce, WeakEntity, Window, canvas, div, px,
 };
 
 use super::{
@@ -134,9 +134,7 @@ impl TreeListView {
 /// The tree row whose preview card is open: it keeps its hover background
 /// while the pointer is on the card.
 fn tree_preview_row(shell: &Shell, cx: &App) -> Option<PathBuf> {
-    let open = shell.note_peek().read(cx).list_row();
-    let note = shell.tree.as_ref()?.preview.active_note.as_ref()?;
-    crate::linkpreview::row_lit(false, open, crate::linkpreview::PeekListRow::Tree).then(|| note.clone())
+    shell.note_peek().read(cx).tree_row().map(Path::to_owned)
 }
 
 fn start_tree_row_drag(
@@ -209,6 +207,10 @@ pub(super) fn classify_tree_click(
     }
 }
 
+fn row_indent(tree: &Tree, ix: usize) -> Pixels {
+    px(tree.hierarchy.row_indent_px(ix, 0.0, css::STEP + css::GUIDE, None))
+}
+
 fn populate_visible_row_bounds(state: &Shell, list_bounds: Bounds<Pixels>) {
     let Some(tree) = state.tree.as_ref() else {
         return;
@@ -231,7 +233,7 @@ fn populate_visible_row_bounds(state: &Shell, list_bounds: Bounds<Pixels>) {
         if row.input || renaming {
             continue;
         }
-        let indent = px(row.depth as f32 * (css::STEP + css::GUIDE));
+        let indent = row_indent(tree, ix);
         let b = Bounds {
             origin: gpui::point(
                 list_bounds.origin.x + indent,
@@ -257,10 +259,7 @@ fn tree_row_press_target(
     let tree = state.tree.as_ref()?;
     let row = tree.rows.get(ix)?;
     let renaming = matches!(&tree.editing, Some(TreeEditing::Rename(p)) if *p == row.entry.path);
-    if row.input
-        || renaming
-        || pos.x < list_bounds.origin.x + px(row.depth as f32 * (css::STEP + css::GUIDE))
-    {
+    if row.input || renaming || pos.x < list_bounds.origin.x + row_indent(tree, ix) {
         return None;
     }
     if row.separator {
@@ -292,7 +291,7 @@ fn handle_tree_row_left_click(
             }
         }
         TreePressTarget::Row(path) => {
-            shell.dismiss_sidebar_preview(cx);
+            shell.dismiss_list_peek(cx);
             let Some((top, dir)) = shell.tree.as_ref().and_then(|t| {
                 let r = t.rows.iter().find(|r| !r.separator && r.entry.path == path)?;
                 Some((
@@ -353,7 +352,7 @@ fn handle_tree_row_right_click(
         }) else {
             return false;
         };
-        shell.dismiss_sidebar_preview(cx);
+        shell.dismiss_list_peek(cx);
         if let Some(tree) = shell.tree.as_mut() {
             tree.kb_tip = false;
             tree.focus_index_btn = false;
@@ -372,22 +371,38 @@ impl Render for TreeListView {
         let Some(shell) = shell_weak.upgrade() else {
             return div().size_full().into_any_element();
         };
-        let (rows_len, scroll, wheel_handle, focus_handle, active_row_path) = {
-            let state = shell.read(cx);
-            let Some(tree) = state.tree.as_ref() else {
-                return div().size_full().into_any_element();
-            };
-            *tree.list_view.borrow_mut() = Some(cx.weak_entity());
-            #[cfg(feature = "shot")]
-            tree.index_btn_bounds.borrow_mut().clear();
-            (
-                tree.rows.len(),
-                tree.scroll.clone(),
-                tree.scroll.0.borrow().base_handle.clone(),
-                tree.focus.clone(),
-                state.active_path().map(|p| tree_row_path(p).to_path_buf()),
-            )
+        let state = shell.read(cx);
+        let Some(tree) = state.tree.as_ref() else {
+            return div().size_full().into_any_element();
         };
+        *tree.list_view.borrow_mut() = Some(cx.weak_entity());
+        #[cfg(feature = "shot")]
+        tree.index_btn_bounds.borrow_mut().clear();
+        let focus_handle = tree.focus.clone();
+        self.preview_row = tree_preview_row(state, cx);
+        let settings = crate::settings::current();
+        let row_ctx = Rc::new(TreeRowRenderCtx {
+            palette: crate::theme::palette(),
+            ui_font: crate::shell_style::ui_font(cx),
+            nav_size: settings.navigation_size as f32,
+            search_exclude: settings.search_exclude,
+            active_row_path: state.active_path().map(|p| tree_row_path(p).to_path_buf()),
+            tree_focused: focus_handle.is_focused(window),
+            keyboard: crate::shell_style::focus::visible(window),
+            hovered_ix: self.hovered_ix.get(),
+            preview_row: self.preview_row.clone(),
+            press_target: self.press_target.clone(),
+        });
+        let list_shell = shell.clone();
+        let (rows, wheel_handle) = tree.hierarchy.uniform_element("library-tree", move |range, _window, cx| {
+            let state = list_shell.read(cx);
+            let Some(tree) = state.tree.as_ref() else {
+                return range.map(|_| Empty.into_any_element()).collect();
+            };
+            range
+                .map(|ix| render_tree_row(&list_shell, state, tree, ix, &row_ctx))
+                .collect()
+        });
         if self
             .focus_subs
             .as_ref()
@@ -407,44 +422,16 @@ impl Render for TreeListView {
             ];
             self.focus_subs = Some((focus_handle.clone(), subs));
         }
-        self.preview_row = tree_preview_row(shell.read(cx), cx);
         if self.peek_sub.is_none() {
             let peek = shell.read(cx).note_peek().clone();
-            let sh = shell_weak.clone();
-            self.peek_sub = Some(cx.observe(&peek, move |v: &mut TreeListView, _, cx| {
-                let row = sh.upgrade().and_then(|s| tree_preview_row(s.read(cx), cx));
+            self.peek_sub = Some(cx.observe(&peek, |v: &mut TreeListView, peek, cx| {
+                let row = peek.read(cx).tree_row().map(Path::to_owned);
                 if v.preview_row != row {
                     v.preview_row = row;
                     cx.notify();
                 }
             }));
         }
-        let settings = crate::settings::current();
-        let row_ctx = Rc::new(TreeRowRenderCtx {
-            palette: crate::theme::palette(),
-            ui_font: crate::shell_style::ui_font(cx),
-            nav_size: settings.navigation_size as f32,
-            search_exclude: settings.search_exclude,
-            active_row_path,
-            tree_focused: focus_handle.is_focused(window),
-            keyboard: crate::shell_style::focus::visible(window),
-            hovered_ix: self.hovered_ix.get(),
-            preview_row: self.preview_row.clone(),
-            press_target: self.press_target.clone(),
-        });
-        let list_shell = shell.clone();
-        let rows = uniform_list("library-tree", rows_len, move |range, _window, cx| {
-            let state = list_shell.read(cx);
-            let Some(tree) = state.tree.as_ref() else {
-                return range.map(|_| Empty.into_any_element()).collect();
-            };
-            range
-                .map(|ix| render_tree_row(&list_shell, state, tree, ix, &row_ctx))
-                .collect()
-        })
-        .track_scroll(&scroll)
-        .flex_1()
-        .min_h_0();
         let view_id = cx.entity_id();
         let list_bounds_paint = self.list_bounds.clone();
         let bounds_shell = shell_weak.clone();
@@ -577,7 +564,7 @@ impl Render for TreeListView {
                     cx.notify(view_id);
                 }
             })
-            .child(rows)
+            .child(rows.flex_1().min_h_0())
             .child(crate::smooth_scroll::wheel_for_handle(
                 "library-tree-smooth",
                 wheel_handle,

@@ -41,7 +41,7 @@ use marklore_core::Block;
 
 use crate::editor::Editor;
 use crate::find::{FindInput, FindInputEvent};
-use crate::floating::{AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side};
+use crate::floating::{AnchoredOverlay, FloatSlot, FloatSpec, Popup, Side, record_bounds};
 use crate::icons::{self, Icon};
 use crate::shell_style::{layout, radius, space, typography, ui_font};
 use crate::tooltip::Tooltip;
@@ -308,10 +308,10 @@ impl Editor {
         let mut hits_columns = std::mem::take(&mut *self.img_edit.hits.columns.borrow_mut());
         if self.image_editing() {
             let settings_rev = crate::settings::revision();
-            let same_epoch = self.img_edit.shown_doc_rev == self.doc_rev
+            let same_epoch = self.img_edit.shown_doc_rev == self.doc_rev()
                 && self.img_edit.shown_settings_rev == settings_rev;
             // An edit while the note changed (an undo, or another edit) may move or replace the image under a gesture.
-            if self.img_edit.shown_doc_rev != self.doc_rev {
+            if self.img_edit.shown_doc_rev != self.doc_rev() {
                 let mut cancelled = self.img_edit.drag.take().is_some();
                 cancelled |= self.img_edit.moving.take().is_some();
                 if let Some(drag) = self.img_edit.divider_drag.take() {
@@ -323,7 +323,7 @@ impl Editor {
                     self.set_img_drag_fast(false);
                 }
             }
-            self.img_edit.shown_doc_rev = self.doc_rev;
+            self.img_edit.shown_doc_rev = self.doc_rev();
             self.img_edit.shown_settings_rev = settings_rev;
 
             let prev_shown = if same_epoch {
@@ -463,6 +463,19 @@ impl Editor {
         if self.image_box_typed(cx) {
             self.write_image_box(true, cx);
         }
+    }
+
+    /// Writes what is typed in the image box before the note is left or its images stop being
+    /// editable: the box hears of the lost focus only later. A composition ends as it stands.
+    pub(crate) fn leave_image_box(&mut self, cx: &mut Context<Self>) {
+        if let Some(bx) = &self.img_edit.box_inputs {
+            for input in [&bx.src, &bx.alt, &bx.title] {
+                if input.read(cx).marked.is_some() {
+                    input.update(cx, |input, cx| input.end_composition(cx));
+                }
+            }
+        }
+        self.commit_image_box(cx);
     }
 
     fn tell_image_kept(&mut self, cx: &mut Context<Self>) {
@@ -670,6 +683,7 @@ impl Editor {
                     }),
                     cx,
                 )
+                .read_by_save()
             })
         };
         let src = make_field("image-box-src", marklore_core::i18n::t("图片地址"), cx);
@@ -784,7 +798,10 @@ impl Editor {
             .as_mut()
             .is_some_and(|bx| std::mem::take(&mut bx.suppress_blur_apply));
         if !suppressed && self.img_edit.selected.is_some() {
+            // The press that took focus has already chosen the next pane.
+            let pane = self.modes.last_pane();
             self.apply_image_box_inputs(cx);
+            self.modes.set_last_pane(pane);
         }
     }
 
@@ -803,8 +820,8 @@ impl Editor {
         let (src, alt, title) = imglayout::document_image_raw_attrs(&self.doc, at).unwrap_or_default();
         let field = |input: &Entity<FindInput>, shown: &str, raw: String| {
             let input = input.read(cx);
-            let text = input.committed_text();
-            if text == shown || saving && input.marked.is_some() { raw } else { text.into_owned() }
+            // A press can replace the fields before blur. Keep the preedit with its image.
+            if input.text == shown || saving && input.marked.is_some() { raw } else { input.text.clone() }
         };
         let src = field(&bx.src, &bx.shown[0], src);
         let alt = field(&bx.alt, &bx.shown[1], alt);
@@ -814,6 +831,10 @@ impl Editor {
             bx.keep_typed = saving;
         }
         let applied = self.apply_image_layout(edit, cx);
+        if applied {
+            // Beside the source pane the note is saved from the text of the pane used last.
+            self.sync_rich_to_source(cx);
+        }
         if let Some(bx) = &mut self.img_edit.box_inputs {
             bx.keep_typed = false;
             if applied && saving {
@@ -830,6 +851,21 @@ impl Editor {
             self.reload_image_box_inputs(cx);
         }
         applied
+    }
+
+    // The floating bar gets the press instead of the preview pane. Take Source first,
+    // then check that the button or field still belongs to the same image.
+    fn use_image_bar(&mut self, at: &ImagePlace, cx: &mut Context<Self>) -> bool {
+        self.end_source_composition(cx);
+        self.commit_pending_source(cx);
+        if !self.image_editing() || self.current_image() != Some(at) {
+            return false;
+        }
+        if self.modes.last_pane() != crate::editsplit::ActivePane::Preview {
+            self.modes.set_last_pane(crate::editsplit::ActivePane::Preview);
+            cx.notify();
+        }
+        true
     }
 
     fn remove_image(&mut self, at: ImagePlace, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -895,7 +931,7 @@ impl Editor {
             return None;
         }
         if let Some(start) = self.divider_at(pos) {
-            self.img_edit.divider_drag = Some(DividerDrag { start, x: pos.x, doc_rev: self.doc_rev });
+            self.img_edit.divider_drag = Some(DividerDrag { start, x: pos.x, doc_rev: self.doc_rev() });
             self.set_img_drag_fast(true);
             cx.notify();
             return Some(self.focus.clone());
@@ -912,7 +948,7 @@ impl Editor {
                         dir: if k == 1 { 1.0 } else { -1.0 },
                         factor: if alone && centred { 2.0 } else { 1.0 },
                         share: None,
-                        doc_rev: self.doc_rev,
+                        doc_rev: self.doc_rev(),
                     });
                     self.set_img_drag_fast(true);
                     cx.notify();
@@ -928,7 +964,7 @@ impl Editor {
             }
             self.select_image(source.clone(), cx);
             if source.can_move() {
-                self.img_edit.moving = Some(MoveImage { source, start: pos, active: false, marker: None, doc_rev: self.doc_rev });
+                self.img_edit.moving = Some(MoveImage { source, start: pos, active: false, marker: None, doc_rev: self.doc_rev() });
                 self.set_img_drag_fast(true);
             }
             return Some(self.focus.clone());
@@ -955,9 +991,9 @@ impl Editor {
     }
 
     fn image_gesture_stale(&self) -> bool {
-        self.img_edit.moving.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev)
-            || self.img_edit.divider_drag.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev)
-            || self.img_edit.drag.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev)
+        self.img_edit.moving.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev())
+            || self.img_edit.divider_drag.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev())
+            || self.img_edit.drag.as_ref().is_some_and(|d| d.doc_rev != self.doc_rev())
     }
 
     fn image_mouse_move(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
@@ -1291,6 +1327,8 @@ impl Editor {
                     };
                     if may_hit {
                         if let Some(focus) = e.update(cx, |e, cx| e.image_mouse_down(ev.position, cx)) {
+                            // The press ends here, so the pane does not hear of it.
+                            e.update(cx, |e, _| e.modes.set_last_pane(crate::editsplit::ActivePane::Preview));
                             window.focus(&focus, cx);
                             cx.stop_propagation();
                         }
@@ -1388,7 +1426,7 @@ impl Editor {
             bar_slot: self.img_edit.bar_slot.clone(),
             box_inputs,
             focus_rev,
-            doc_rev: self.doc_rev,
+            doc_rev: self.doc_rev(),
             selected,
             drag_preview,
             active_divider,
@@ -1538,12 +1576,15 @@ impl gpui::Render for ImageOverlayView {
                 let alt_fh = alt.read(cx).focus_handle(cx);
                 let title_fh = title.read(cx).focus_handle(cx);
                 let mut subs = Vec::new();
-                for fh in [&src_fh, &alt_fh, &title_fh] {
+                for (fh, input) in [(&src_fh, src), (&alt_fh, alt), (&title_fh, title)] {
+                    let input = input.clone();
                     subs.push(cx.on_focus_in(fh, window, |_, _, cx| cx.notify()));
                     let s_fh = src_fh.clone();
                     let a_fh = alt_fh.clone();
                     let t_fh = title_fh.clone();
                     subs.push(cx.on_blur(fh, window, move |this, window, cx| {
+                        // The field loses its caret even when the next field is in this box.
+                        input.update(cx, |input, cx| input.end_composition(cx));
                         let ed = this.props.borrow().ed.clone();
                         let s_fh = s_fh.clone();
                         let a_fh = a_fh.clone();
@@ -1711,8 +1752,23 @@ fn image_bar_click(
 ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
     move |_, window, cx| {
         ed.update(cx, |e, cx| {
-            if e.current_image() == Some(&at) {
-                action(e, at.clone(), window, cx);
+            if !e.use_image_bar(&at, cx) {
+                return;
+            }
+            // A button has no caret of its own. Source must not keep handling shortcuts.
+            if e.modes.source_focus.as_ref().is_some_and(|focus| focus.is_focused(window)) {
+                window.focus(&e.focus, cx);
+            }
+            // A layout change selects the image again. Its fields still hold the user's text.
+            if let Some(bx) = &mut e.img_edit.box_inputs {
+                bx.keep_typed = true;
+            }
+            let changed = action(e, at.clone(), window, cx);
+            if let Some(bx) = &mut e.img_edit.box_inputs {
+                bx.keep_typed = false;
+            }
+            if changed {
+                e.sync_rich_to_source(cx);
             }
         });
     }
@@ -1822,14 +1878,7 @@ fn image_bar_element(
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(image_bar_click(ed.clone(), at.clone(), Editor::remove_image))
             .child(marklore_core::i18n::t("移除图片"))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, _, _| remove_cell.set(Some(bounds)),
-                )
-                .absolute()
-                .inset_0(),
-            )
+            .child(record_bounds(remove_cell, None))
     });
 
     if has_layout_row || remove_btn.is_some() {
@@ -1916,18 +1965,29 @@ fn image_bar_element(
         if let Some(btn) = remove_btn {
             row = row.child(btn);
         }
-        row = row.child(
-            canvas(|_, _, _| (), move |bounds, _, _, _| layout_cell.set(Some(bounds)))
-                .absolute()
-                .inset_0(),
-        );
+        row = row.child(record_bounds(layout_cell, None));
         box_col = box_col.child(row);
     }
 
     let ed_tab = ed.clone();
     let ed_stab = ed.clone();
+    let ed_press = ed.clone();
+    let ed_focus = ed.clone();
     let bar = div()
         .id("image-layout-bar")
+        .capture_any_mouse_down(move |ev, _, cx| {
+            if ev.button == MouseButton::Left && !ed_press.update(cx, |e, cx| e.use_image_bar(&at, cx)) {
+                cx.stop_propagation();
+            }
+        })
+        // A press beside the fields and buttons leaves Source too: the bar belongs to the page.
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            ed_focus.update(cx, |e, cx| {
+                if e.modes.source_focus.as_ref().is_some_and(|focus| focus.is_focused(window)) {
+                    window.focus(&e.focus, cx);
+                }
+            });
+        })
         .key_context("ImageBox")
         .on_action(move |_: &ImageBoxTab, window, cx| {
             ed_tab.update(cx, |e, cx| e.step_image_box_focus(false, window, cx));
@@ -1942,23 +2002,7 @@ fn image_bar_element(
         .text_color(p.ink)
         .font(ui_font(cx))
         .child(box_col)
-        .child(
-            canvas(|_, _, _| (), move |bounds, _, window, _| {
-                cell.set(Some(bounds));
-                #[cfg(feature = "shot")]
-                crate::chromefont::record(
-                    "image-bar",
-                    window.text_style().font_family.as_ref(),
-                    false,
-                );
-                #[cfg(not(feature = "shot"))]
-                let _ = window;
-            })
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        );
+        .child(record_bounds(cell, Some("image-bar")));
     let row_count = usize::from(box_inputs.is_some()) * 3 + usize::from(has_layout_row || box_inputs.is_some());
     Some((bar, row_count))
 }
@@ -2314,7 +2358,7 @@ mod tests {
                     dir: 1.0,
                     factor: 1.0,
                     share: Some(50.0),
-                    doc_rev: ed.doc_rev,
+                    doc_rev: ed.doc_rev(),
                 });
                 ed.undo(&crate::editor::Undo, window, cx);
                 assert!(ed.img_edit.drag.is_none());
@@ -2341,7 +2385,7 @@ mod tests {
                     start: point(px(10.0), px(10.0)),
                     active: true,
                     marker: None,
-                    doc_rev: ed.doc_rev,
+                    doc_rev: ed.doc_rev(),
                 });
                 ed.redo(&crate::editor::Redo, window, cx);
                 assert!(ed.img_edit.moving.is_none());
@@ -2366,7 +2410,7 @@ mod tests {
                     room: px(600.0),
                     shares: [30.0, 68.0],
                 };
-                ed.img_edit.divider_drag = Some(DividerDrag { start, x: px(0.0), doc_rev: ed.doc_rev });
+                ed.img_edit.divider_drag = Some(DividerDrag { start, x: px(0.0), doc_rev: ed.doc_rev() });
                 ed.img_edit.hits.preview.replace(Some((divider, [70.0, 28.0])));
                 ed.undo(&crate::editor::Undo, window, cx);
                 assert!(ed.img_edit.divider_drag.is_none());
@@ -2400,14 +2444,14 @@ mod tests {
                     dir: 1.0,
                     factor: 1.0,
                     share: Some(50.0),
-                    doc_rev: ed.doc_rev,
+                    doc_rev: ed.doc_rev(),
                 });
                 ed.img_edit.moving = Some(MoveImage {
                     source: first.clone(),
                     start: point(px(10.0), px(10.0)),
                     active: true,
                     marker: None,
-                    doc_rev: ed.doc_rev,
+                    doc_rev: ed.doc_rev(),
                 });
                 ed.bump_rev();
                 ed.snapshot_images();
@@ -2456,14 +2500,14 @@ mod tests {
                     dir: 1.0,
                     factor: 1.0,
                     share: None,
-                    doc_rev: ed.doc_rev,
+                    doc_rev: ed.doc_rev(),
                 });
                 ed.image_mouse_move(point(px(300.0), px(40.0)), cx);
                 assert_eq!(ed.img_edit.drag.as_ref().and_then(|d| d.share), Some(50.0));
 
-                let rev_before = ed.doc_rev;
+                let rev_before = ed.doc_rev();
                 assert!(ed.delete_selection_and_land(cx));
-                assert_ne!(ed.doc_rev, rev_before);
+                assert_ne!(ed.doc_rev(), rev_before);
                 let after_delete = ed.file_text();
                 assert!(after_delete.contains("![B](b.png)"));
                 assert!(!after_delete.contains("a.png"));
@@ -2489,7 +2533,7 @@ mod tests {
                     room: px(600.0),
                     shares: [32.0, 32.0],
                 };
-                ed.img_edit.divider_drag = Some(DividerDrag { start, x: px(0.0), doc_rev: ed.doc_rev });
+                ed.img_edit.divider_drag = Some(DividerDrag { start, x: px(0.0), doc_rev: ed.doc_rev() });
                 ed.image_mouse_move(point(px(60.0), px(40.0)), cx);
                 assert!(ed.img_edit.hits.preview.borrow().is_some());
 
@@ -2567,7 +2611,7 @@ mod tests {
                         start: point(left + px(50.0), top + px(40.0)),
                         active: true,
                         marker: None,
-                        doc_rev: ed.doc_rev,
+                        doc_rev: ed.doc_rev(),
                     });
                     assert!(would_move(ed));
 
@@ -2639,12 +2683,12 @@ mod tests {
             let (rev, steps, caret, anchor) = editor.update(cx, |ed, cx| {
                 ed.set_mode(crate::modes::Mode::Edit, window, cx);
                 ed.select_image(at.clone(), cx);
-                (ed.doc_rev, (ed.undo.past.len(), ed.undo.future.len()), ed.caret.clone(), ed.anchor.clone())
+                (ed.doc_rev(), (ed.undo.past.len(), ed.undo.future.len()), ed.caret.clone(), ed.anchor.clone())
             });
             let click = image_bar_click(editor.clone(), at.clone(), Editor::remove_image);
             click(&gpui::ClickEvent::default(), window, cx);
             editor.update(cx, |ed, _| {
-                assert_eq!((ed.file_text().as_str(), ed.doc_rev, ed.dirty), (src, rev, false));
+                assert_eq!((ed.file_text().as_str(), ed.doc_rev(), ed.is_dirty()), (src, rev, false));
                 assert_eq!((ed.undo.past.len(), ed.undo.future.len()), steps, "no undo step");
                 assert_eq!(ed.img_edit.selected, Some(at));
                 assert!(ed.caret == caret && ed.anchor == anchor, "the image stays selected");
@@ -2666,7 +2710,7 @@ mod tests {
                 let (rev, steps, caret, anchor) = editor.update(cx, |ed, cx| {
                     ed.set_mode(crate::modes::Mode::Edit, window, cx);
                     ed.select_image(at.clone(), cx);
-                    (ed.doc_rev, (ed.undo.past.len(), ed.undo.future.len()), ed.caret.clone(), ed.anchor.clone())
+                    (ed.doc_rev(), (ed.undo.past.len(), ed.undo.future.len()), ed.caret.clone(), ed.anchor.clone())
                 });
                 for op in [0, 1, 2] {
                     crate::editor::write_test_clipboard_item(gpui::ClipboardItem::new_string("KEEP".into()));
@@ -2676,7 +2720,7 @@ mod tests {
                             1 => ed.delete_forward(cx),
                             _ => ed.cut(&crate::editor::Cut, window, cx),
                         }
-                        assert_eq!((ed.file_text().as_str(), ed.doc_rev, ed.dirty), (src, rev, false), "op={op}");
+                        assert_eq!((ed.file_text().as_str(), ed.doc_rev(), ed.is_dirty()), (src, rev, false), "op={op}");
                         assert_eq!((ed.undo.past.len(), ed.undo.future.len()), steps, "no undo step op={op}");
                         assert_eq!(ed.img_edit.selected, Some(at.clone()), "stays selected op={op}");
                         assert!(ed.img_insert.toast.take().is_some(), "says why op={op}");
@@ -2883,9 +2927,9 @@ mod tests {
             editor.update(cx, |ed, cx| {
                 ed.set_mode(crate::modes::Mode::Edit, window, cx);
                 ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
-                let rev = ed.doc_rev;
+                let rev = ed.doc_rev();
                 ed.on_image_box_blur(cx);
-                assert_eq!((ed.file_text().as_str(), ed.doc_rev), (src, rev), "nothing was changed");
+                assert_eq!((ed.file_text().as_str(), ed.doc_rev()), (src, rev), "nothing was changed");
                 type_alt(ed, "New", cx);
                 ed.on_image_box_blur(cx);
                 assert_eq!(ed.file_text(), src.replace("A&#10;B", "New"), "the title stays as written");
@@ -2959,9 +3003,9 @@ mod tests {
                 assert!(ed.open_math_inline(TextPath::top(1), 0, None, cx));
                 let input = ed.math_pop.as_ref().unwrap().input.clone();
                 input.update(cx, |input, _| input.buf.text = "y".into());
-                let rev = ed.doc_rev;
+                let rev = ed.doc_rev();
                 ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
-                assert_ne!(ed.doc_rev, rev, "the formula was written");
+                assert_ne!(ed.doc_rev(), rev, "the formula was written");
                 type_alt(ed, "Typed", cx);
                 ed.on_image_box_blur(cx);
                 assert_eq!(ed.file_text(), "![Typed](a.png)\n\n$y$\n");
@@ -3026,6 +3070,153 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_composition_stays_in_its_field_and_blur_keeps_the_pane_clicked() {
+        use crate::editsplit::ActivePane;
+        use gpui::EntityInputHandler as _;
+
+        let mut cx = gpui::TestAppContext::single();
+        let (editor, win) = drawn_editor("![A](a.png)\n\nText\n", &mut cx);
+        let mut vcx = gpui::VisualTestContext::from_window(win, &cx);
+        // Focus listeners run only in an active simulated window.
+        vcx.update(|window, _| window.activate_window());
+        vcx.run_until_parked();
+        let (alt, title, source) = vcx.update(|window, cx| {
+            editor.update(cx, |ed, cx| {
+                // Show Source without changing the split setting shared by all tests.
+                ed.modes.rich_blocked = true;
+                ed.apply_edit_split_settings(window, cx);
+                ed.editable = true;
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                ed.source_pane_used();
+                ed.modes.mark_source_pending();
+                cx.notify();
+                let bx = ed.img_edit.box_inputs.as_ref().unwrap();
+                (bx.alt.clone(), bx.title.clone(), ed.modes.source.clone().unwrap())
+            })
+        });
+        for _ in 0..2 {
+            vcx.run_until_parked();
+            vcx.update(|window, _| window.refresh());
+        }
+        vcx.run_until_parked();
+        let pos = vcx.update(|_, cx| alt.read(cx).bounds_for_script().unwrap().center());
+        vcx.simulate_click(pos, gpui::Modifiers::default());
+        vcx.update(|window, cx| {
+            let ed = editor.read(cx);
+            assert_eq!(ed.modes.last_pane(), ActivePane::Preview);
+            assert!(!ed.modes.source_pending());
+            assert!(alt.read(cx).is_focused(window));
+            alt.update(cx, |input, cx| input.replace_and_mark_text_in_range(Some(0..1), "ni", None, window, cx));
+            window.focus(&title.read(cx).focus_handle(cx), cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(title.read(cx).is_focused(window));
+            assert!(alt.read(cx).marked.is_none());
+            assert_eq!(alt.read(cx).text, "ni");
+            assert!(title.read(cx).text.is_empty());
+            title.update(cx, |input, cx| input.replace_and_mark_text_in_range(None, "hao", None, window, cx));
+            let focus = source.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            editor.update(cx, |ed, _| ed.source_pane_used());
+        });
+        vcx.run_until_parked();
+        let pos = vcx.update(|window, cx| {
+            let ed = editor.read(cx);
+            assert!(source.read(cx).focus.is_focused(window));
+            assert_eq!(ed.modes.last_pane(), ActivePane::Source);
+            assert!(title.read(cx).marked.is_none());
+            let expected = "![ni](a.png \"hao\")\n\nText\n";
+            assert_eq!(ed.doc.save(), expected);
+            assert_eq!(source.read(cx).text(), expected);
+            alt.read(cx).bounds_for_script().unwrap().center()
+        });
+        vcx.simulate_click(pos, gpui::Modifiers::default());
+        let remove = vcx.update(|window, cx| {
+            assert_eq!(editor.read(cx).modes.last_pane(), ActivePane::Preview);
+            assert!(alt.read(cx).is_focused(window));
+            alt.update(cx, |input, cx| input.replace_and_mark_text_in_range(None, "gone", None, window, cx));
+            editor.read(cx).image_box_remove_center().unwrap()
+        });
+        vcx.simulate_click(remove, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(alt.read(cx).marked.is_none());
+            assert!(editor.read(cx).img_edit.selected.is_none());
+            assert_eq!(source.read(cx).text().trim(), "Text");
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_layout_button_takes_focus_from_source_and_keeps_text_in_the_box() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let editor = crate::editor::state_tests::test_editor("layout.md".into(), "![A](a.png)\n", cx);
+            let at = ImagePlace { line: TextPath::top(0), index: 0 };
+            editor.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                ed.modes.rich_blocked = true;
+                ed.apply_edit_split_settings(window, cx);
+                ed.editable = true;
+                ed.select_image(at.clone(), cx);
+                window.focus(ed.modes.source_focus.as_ref().unwrap(), cx);
+                ed.source_pane_used();
+            });
+            let align = |side: &'static str| image_bar_click(editor.clone(), at.clone(), move |e, at, _, cx| {
+                e.align_image(at, side, cx)
+            });
+            align("right")(&gpui::ClickEvent::default(), window, cx);
+            editor.update(cx, |ed, cx| {
+                assert!(ed.focus.is_focused(window));
+                assert_eq!(ed.modes.last_pane(), crate::editsplit::ActivePane::Preview);
+                ed.sync_from_source(cx);
+                assert!(ed.doc.save().contains("align=\"right\""));
+                type_alt(ed, "Typed", cx);
+            });
+            align("center")(&gpui::ClickEvent::default(), window, cx);
+            editor.update(cx, |ed, cx| {
+                ed.on_image_box_blur(cx);
+                ed.sync_from_source(cx);
+                assert_eq!(ed.prepare_for_save(cx).unwrap().3, "![Typed](a.png)\n");
+            });
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_bar_button_acts_on_the_pending_source_text_only_if_the_image_still_matches() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            for image in ["![A](a.png)", "![B](b.png)"] {
+                let editor = crate::editor::state_tests::test_editor("bar.md".into(), "![A](a.png)\n\nText\n", cx);
+                let at = ImagePlace { line: TextPath::top(0), index: 0 };
+                let pending = format!("{image}\n\nTyped in Source\n");
+                editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.select_image(at.clone(), cx);
+                    *ed.modes.source_text.borrow_mut() = pending.clone();
+                    ed.modes.set_last_pane(crate::editsplit::ActivePane::Source);
+                    ed.modes.mark_source_pending();
+                });
+                let click = image_bar_click(editor.clone(), at, Editor::remove_image);
+                click(&gpui::ClickEvent::default(), window, cx);
+                editor.update(cx, |ed, cx| {
+                    assert!(!ed.modes.source_pending());
+                    let saved = ed.prepare_for_save(cx).unwrap().3;
+                    if image == "![A](a.png)" {
+                        assert_eq!(ed.modes.last_pane(), crate::editsplit::ActivePane::Preview);
+                        assert_eq!(saved.trim(), "Typed in Source");
+                    } else {
+                        assert_eq!(saved, pending);
+                    }
+                });
+            }
+        });
+    }
+
     /// The box is on screen and has the focus, and the keys are the real ones.
     #[cfg(feature = "shot")]
     #[test]
@@ -3043,7 +3234,9 @@ mod tests {
             let saves = saves.clone();
             cx.subscribe(&editor, move |ed: Entity<Editor>, ev: &crate::editor::EditorEvent, cx| {
                 if matches!(ev, crate::editor::EditorEvent::SaveRequest) {
-                    saves.borrow_mut().push(ed.read(cx).file_text());
+                    // As the shell does it.
+                    let text = ed.update(cx, |ed, cx| ed.prepare_for_save(cx).expect("can be saved").3);
+                    saves.borrow_mut().push(text);
                 }
             })
             .detach();
@@ -3076,6 +3269,7 @@ mod tests {
         let text = "![Atyped](a.png)\n\nText\n";
         assert_eq!(vcx.update(|_, cx| editor.read(cx).file_text()), text);
         assert_eq!(*saves.borrow(), [text]);
+        assert!(vcx.update(|window, cx| alt.read(cx).is_focused(window)));
     }
 
     /// "Save my copy" in the bar about a changed file leaves the focus in the box.
@@ -3122,6 +3316,199 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "shot")]
+    #[test]
+    fn leaving_the_note_or_its_images_writes_what_is_typed_in_the_box() {
+        use crate::modes::Mode;
+        type Leave = fn(&mut Editor, &mut Window, &mut Context<Editor>);
+        let ways: [(&str, Leave); 6] = [
+            ("a save", |ed, _, cx| {
+                ed.leave_image_box(cx);
+                ed.commit_edits_quiet(cx);
+            }),
+            ("the source pane alone", |ed, window, cx| {
+                ed.modes.rich_blocked = true;
+                ed.apply_edit_split_settings(window, cx);
+            }),
+            ("reading", |ed, window, cx| ed.set_mode(Mode::Read, window, cx)),
+            ("source", |ed, window, cx| ed.set_mode(Mode::Source, window, cx)),
+            ("another tab", |ed, window, cx| ed.leave_tab(window, cx)),
+            ("a dialog of the window", |ed, window, cx| ed.begin_shell_modal(window, cx)),
+        ];
+        let typed = "![Typed ni](a.png)\n\nText\n";
+        for ((way, leave), split) in ways.into_iter().flat_map(|way| [(way, false), (way, true)]) {
+            let mut cx = gpui::TestAppContext::single();
+            let (editor, win) = drawn_editor("![A](a.png)\n\nText\n", &mut cx);
+            cx.update_window(win, |_, window, cx| {
+                editor.update(cx, |ed, cx| {
+                    if split {
+                        // The split setting is one for all tests; a note that cannot be edited
+                        // shows the source pane too, and here it can be all the same.
+                        ed.modes.rich_blocked = true;
+                        ed.apply_edit_split_settings(window, cx);
+                        ed.editable = true;
+                        ed.modes.set_last_pane(crate::editsplit::ActivePane::Source);
+                        assert!(ed.is_split_shown());
+                    }
+                    ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                    let alt = ed.img_edit.box_inputs.as_ref().unwrap().alt.clone();
+                    window.focus(&alt.read(cx).focus_handle(cx), cx);
+                    // The end of the text is still being composed.
+                    alt.update(cx, |input, _| {
+                        input.text = "Typed ni".into();
+                        input.marked = Some(6..8);
+                    });
+                    leave(ed, window, cx);
+                    assert_eq!(ed.file_text(), typed, "{way}, split: {split}");
+                    assert!(ed.has_changes(), "{way}, split: {split}");
+                    assert!(alt.read(cx).marked.is_none(), "{way}, split: {split}");
+                    if let Some(src) = &ed.modes.source {
+                        assert!(src.read(cx).text() == typed, "{way}, split: {split}");
+                    }
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let text = cx.update(|cx| editor.read(cx).file_text());
+            assert_eq!(text, typed, "{way}, split: {split}, after the box heard of it");
+        }
+    }
+
+    /// The composition may stand where the same text stood before.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn leaving_the_note_ends_a_composition_that_changes_nothing() {
+        let mut cx = gpui::TestAppContext::single();
+        let (editor, win) = drawn_editor("![A](a.png)\n\nText\n", &mut cx);
+        cx.update_window(win, |_, window, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                let alt = ed.img_edit.box_inputs.as_ref().unwrap().alt.clone();
+                alt.update(cx, |input, _| input.marked = Some(0..1));
+                ed.leave_tab(window, cx);
+                let input = alt.read(cx);
+                assert_eq!((input.text.as_str(), &input.marked), ("A", &None));
+                assert!(!ed.has_changes());
+            });
+        })
+        .unwrap();
+    }
+
+    /// A window with one note in Edit, its first image picked and "Typed" in the box, the caret there.
+    #[cfg(feature = "shot")]
+    fn shell_with_typed_box(
+        dir: &std::path::Path,
+        cx: &mut gpui::TestAppContext,
+    ) -> (gpui::WindowHandle<crate::shell::Shell>, Entity<Editor>, Entity<FindInput>) {
+        std::fs::create_dir_all(dir).unwrap();
+        let note = dir.join("note.md");
+        std::fs::write(&note, "![A](a.png)\n\nText\n").unwrap();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::find::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings = dir.join("settings.cfg");
+        let win = cx.add_window(move |window, cx| {
+            window.set_scroll_layers(false);
+            crate::shell::Shell::new(Some(note), Default::default(), style, "test", 100, settings, window, cx)
+        });
+        let editor = win.update(cx, |shell, window, cx| {
+            let editor = shell.editor().cloned().expect("the note is open");
+            editor.update(cx, |ed, cx| ed.set_mode(crate::modes::Mode::Edit, window, cx));
+            editor
+        }).unwrap();
+        cx.run_until_parked();
+        win.update(cx, |_, _, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                cx.notify();
+            });
+        }).unwrap();
+        for _ in 0..2 {
+            cx.run_until_parked();
+            win.update(cx, |_, window, _| window.refresh()).unwrap();
+        }
+        cx.run_until_parked();
+        let alt = win.update(cx, |_, window, cx| {
+            let alt = editor.read(cx).img_edit.box_inputs.as_ref().unwrap().alt.clone();
+            alt.update(cx, |input, cx| input.set_text("Typed", cx));
+            window.focus(&alt.read(cx).focus_handle(cx), cx);
+            alt
+        }).unwrap();
+        cx.run_until_parked();
+        (win, editor, alt)
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn closing_the_tab_or_the_window_writes_what_is_typed_in_the_box() {
+        use crate::shell::Shell;
+        type Close = fn(&mut Shell, &mut Window, &mut Context<Shell>);
+        let ways: [(&str, bool, Close); 6] = [
+            ("the tab", true, |shell, window, cx| shell.close(0, window, cx)),
+            ("several tabs", true, |shell, window, cx| {
+                let id = shell.tabs[0].id;
+                shell.tab_ext.pending_batch_close.push_back(id);
+                shell.continue_batch_close(window, cx);
+            }),
+            ("the window", true, |shell, window, cx| assert!(!shell.request_window_close(window, cx))),
+            ("to the tray", false, |shell, window, cx| assert!(shell.hide_to_tray_with_flush(window, cx))),
+            ("the app", false, |shell, window, cx| shell.flush_for_app_quit(window, cx)),
+            ("an update", false, |shell, _, cx| {
+                // Nothing is ready to start: only what comes before that is looked at.
+                assert!(!shell.restart_for_update(cx));
+            }),
+        ];
+        let dir = std::env::temp_dir().join(format!("marklore-box-close-{}", std::process::id()));
+        for (way, asks, close) in ways {
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut cx = gpui::TestAppContext::single();
+            let (win, editor, _) = shell_with_typed_box(&dir, &mut cx);
+            win.update(&mut cx, |shell, window, cx| {
+                close(shell, window, cx);
+                assert_eq!(editor.read(cx).file_text(), "![Typed](a.png)\n\nText\n", "{way}");
+                assert!(shell.tabs[0].has_changes(cx), "{way}");
+                assert_eq!(shell.has_pending_confirm(), asks, "{way}");
+            })
+            .unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Saving reads the box, so the field hands Ctrl+S on: a composition and the caret stay where they are.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn ctrl_s_in_the_box_leaves_a_composition_and_the_focus_there() {
+        let dir = std::env::temp_dir().join(format!("marklore-box-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cx = gpui::TestAppContext::single();
+        let (win, editor, alt) = shell_with_typed_box(&dir, &mut cx);
+        let mut vcx = gpui::VisualTestContext::from_window(win.into(), &cx);
+        vcx.simulate_keystrokes("ctrl-s");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert_eq!(editor.read(cx).file_text(), "![Typed](a.png)\n\nText\n");
+            assert!(alt.read(cx).is_focused(window));
+            alt.update(cx, |input, _| {
+                input.text = "Typed ni".into();
+                input.marked = Some(6..8);
+            });
+        });
+        vcx.simulate_keystrokes("ctrl-s");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let input = alt.read(cx);
+            assert_eq!((input.text.as_str(), input.marked.clone()), ("Typed ni", Some(6..8)));
+            assert!(input.is_focused(window));
+        });
+        let saved = std::fs::read_to_string(dir.join("note.md")).unwrap();
+        assert_eq!(saved, "![Typed](a.png)\n\nText\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The first of two equal images is removed by another program, or in the Source pane.
     #[cfg(feature = "shot")]
     #[test]
@@ -3161,7 +3548,7 @@ mod tests {
     #[test]
     fn picking_another_image_first_writes_what_was_typed_for_the_last_one() {
         for (src, block, index) in [("![A](a.png) ![B](b.png)\n", 0, 1), ("![A](a.png)\n\n![B](b.png)\n", 1, 0)] {
-            for on_caption in [false, true] {
+            for (on_caption, composing) in [(false, false), (true, false), (false, true), (true, true)] {
                 let mut cx = gpui::TestAppContext::single();
                 let (editor, win) = drawn_editor(src, &mut cx);
                 cx.update_window(win, |_, _, cx| {
@@ -3183,6 +3570,10 @@ mod tests {
                         ed.img_edit.shown = vec![second];
                         ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
                         type_alt(ed, "Typed", cx);
+                        let alt = ed.img_edit.box_inputs.as_ref().unwrap().alt.clone();
+                        if composing {
+                            alt.update(cx, |input, _| input.marked = Some(2..5));
+                        }
 
                         let y = top + px(if on_caption { 90.0 } else { 40.0 });
                         assert!(ed.image_mouse_down(point(left + px(50.0), y), cx).is_some());
@@ -3190,7 +3581,8 @@ mod tests {
                         assert_eq!(ed.file_text(), typed);
                         assert_eq!(ed.img_edit.selected.as_ref(), Some(&place));
                         assert_eq!(ed.img_edit.box_inputs.as_ref().unwrap().alt.read(cx).text, "B");
-                        assert!(ed.img_edit.moving.as_ref().is_none_or(|m| m.doc_rev == ed.doc_rev));
+                        assert!(alt.read(cx).marked.is_none());
+                        assert!(ed.img_edit.moving.as_ref().is_none_or(|m| m.doc_rev == ed.doc_rev()));
 
                         type_alt(ed, "Next", cx);
                         ed.on_image_box_blur(cx);

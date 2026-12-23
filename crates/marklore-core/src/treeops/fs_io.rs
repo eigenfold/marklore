@@ -2722,22 +2722,10 @@ pub fn edit_tree_index(
 pub fn create_index(root: &Path, folder: &Path) -> Result<PathBuf, String> {
     let _lock = lock_tree_writes();
     let folder_canon = ensure_inside_root(root, folder)?;
-    if find_index_file(&folder_canon).is_some() {
-        return Err(t("这个文件夹已有目录文件").to_string());
-    }
-    let entries = library::list(&root.canonicalize().unwrap_or_else(|_| root.to_path_buf()), &folder_canon)
-        .map_err(|e| e.to_string())?;
-    let children: Vec<(String, bool, Option<String>)> = entries
-        .into_iter()
-        .map(|e| {
-            let idx = if e.directory {
-                find_index_file(&e.path).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            } else {
-                None
-            };
-            (e.name, e.directory, idx)
-        })
-        .collect();
+    let r_canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let relative = folder_canon.strip_prefix(&r_canon).map_err(|e| e.to_string())?;
+    let folder_resolved = library::resolve(&r_canon, relative).map_err(|e| e.to_string())?;
+    let children = index_text::collect_new_index_children(&folder_resolved)?;
     let title = folder_canon
         .file_name()
         .unwrap_or(folder_canon.as_os_str())
