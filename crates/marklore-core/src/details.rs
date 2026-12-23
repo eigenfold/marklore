@@ -655,10 +655,23 @@ impl Document {
             if self.blocks[lo..hi].iter().any(|e| !can_wrap(&e.block)) {
                 return None;
             }
+            let mut origins: Vec<usize> = Vec::new();
+            for i in lo..hi {
+                if let Some(k) = self.hidden_defs_origin(i) && !origins.contains(&k) {
+                    origins.push(k);
+                }
+            }
             let body: Vec<Block> = self.blocks.drain(lo..hi).map(|e| e.block).collect();
-            self.blocks.insert(lo, crate::doc::Entry { block: make_details(body), origin: None });
+            let origin = (lo + 1 == hi && origins.len() == 1).then(|| origins[0]);
+            self.blocks.insert(lo, crate::doc::Entry { block: make_details(body), origin });
+            let mut shift = 0;
+            if origin.is_none() {
+                for orig in origins.into_iter().rev() {
+                    shift += self.rescue_hidden_defs(Some(orig), lo);
+                }
+            }
             let caret = Caret {
-                path: TextPath { block: lo, steps: vec![Step::Details(0)], cell: None },
+                path: TextPath { block: lo + shift, steps: vec![Step::Details(0)], cell: None },
                 at: 0,
             };
             return Some((caret, lo, hi));

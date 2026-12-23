@@ -28,6 +28,12 @@ impl RefDefs {
         let key = normalize_label(label);
         self.map.get(&key).map(|(d, t)| (d.as_str(), t.as_str()))
     }
+
+    pub(crate) fn extend_from(&mut self, other: &RefDefs) {
+        for (k, v) in &other.map {
+            self.map.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
 }
 
 /// Normalizes a CommonMark link reference label: trim outer ASCII whitespace,
@@ -83,20 +89,7 @@ pub fn extract(src: &str) -> RefDefs {
     }
 }
 
-/// A list can hold definitions that have no node in the edited tree. Check
-/// the writing on its own: a document-wide resolver can mask their loss.
-pub(crate) fn keep_missing(source: &str, origin: &Block, written: &mut String) {
-    if !source.contains("]:") {
-        return;
-    }
-    let parser = Parser::new_ext(source, crate::read::options());
-    let present = extract(written);
-    let mut missing: Vec<_> = parser.reference_definitions().iter()
-        .filter(|(label, _)| present.get(label).is_none())
-        .collect();
-    if missing.is_empty() {
-        return;
-    }
+fn editable_labels(origin: &Block) -> HashSet<String> {
     // A definition with its own block can be deleted or renamed in the editor.
     let mut editable = HashSet::new();
     crate::slug::walk_block::<()>(origin, 0, |_, block, _| {
@@ -105,8 +98,33 @@ pub(crate) fn keep_missing(source: &str, origin: &Block, written: &mut String) {
         }
         None
     });
+    editable
+}
+
+/// Whether `source` carries any link reference definition that has no
+/// editable block of its own in `origin`.
+pub(crate) fn has_hidden_defs(source: &str, origin: &Block) -> bool {
+    if !source.contains("]:") {
+        return false;
+    }
+    let parser = Parser::new_ext(source, crate::read::options());
+    let editable = editable_labels(origin);
+    parser
+        .reference_definitions()
+        .iter()
+        .any(|(label, _)| !editable.contains(&normalize_label(label)))
+}
+
+fn format_missing_defs(source: &str, origin: &Block, present: &RefDefs, gap: &str) -> String {
+    let parser = Parser::new_ext(source, crate::read::options());
+    let mut missing: Vec<_> = parser.reference_definitions().iter()
+        .filter(|(label, _)| present.get(label).is_none())
+        .collect();
+    if missing.is_empty() {
+        return String::new();
+    }
+    let editable = editable_labels(origin);
     missing.sort_by_key(|(_, def)| def.span.start);
-    let gap = if source.contains("\r\n") || written.contains("\r\n") { "\r\n\r\n" } else { "\n\n" };
     let mut defs = String::new();
     for (label, def) in missing {
         let key = normalize_label(label);
@@ -141,6 +159,46 @@ pub(crate) fn keep_missing(source: &str, origin: &Block, written: &mut String) {
         }
         defs.push_str(&text);
     }
+    defs
+}
+
+/// Standalone text of all link definitions in `source` that have no editable
+/// node of their own in `origin`, if any.
+pub(crate) fn hidden_defs_block(source: &str, origin: &Block) -> Option<String> {
+    if !source.contains("]:") {
+        return None;
+    }
+    let gap = if source.contains("\r\n") { "\r\n\r\n" } else { "\n\n" };
+    let defs = format_missing_defs(source, origin, &RefDefs::default(), gap);
+    (!defs.is_empty()).then_some(defs)
+}
+
+/// A list can hold definitions that have no node in the edited tree. Check
+/// the writing on its own: a document-wide resolver can mask their loss.
+pub(crate) fn keep_missing(source: &str, origin: &Block, written: &mut String) {
+    keep_missing_with(source, origin, written, None, false);
+}
+
+/// Same as [`keep_missing`], optionally accounting for definitions already
+/// present in sibling blocks split from the same slot (`extra_present`) and
+/// preferring to place recovered definitions before `written` (`prefer_before`).
+pub(crate) fn keep_missing_with(
+    source: &str,
+    origin: &Block,
+    written: &mut String,
+    extra_present: Option<&RefDefs>,
+    prefer_before: bool,
+) {
+    if !source.contains("]:") {
+        return;
+    }
+    let present_here = extract(written);
+    let mut lookup = present_here.clone();
+    if let Some(extra) = extra_present {
+        lookup.extend_from(extra);
+    }
+    let gap = if source.contains("\r\n") || written.contains("\r\n") { "\r\n\r\n" } else { "\n\n" };
+    let defs = format_missing_defs(source, origin, &lookup, gap);
     if defs.is_empty() {
         return;
     }
@@ -148,22 +206,42 @@ pub(crate) fn keep_missing(source: &str, origin: &Block, written: &mut String) {
     let defs_preserved = |text: &str| {
         let saved = extract(text);
         added.map.iter().all(|(k, v)| saved.map.get(k) == Some(v))
-            && present.map.iter().all(|(k, v)| saved.map.get(k) == Some(v))
-            && saved.map.len() == present.map.len() + added.map.len()
+            && present_here.map.iter().all(|(k, v)| saved.map.get(k) == Some(v))
+            && saved.map.len() == present_here.map.len() + added.map.len()
     };
-    let end = written.len();
-    written.push_str(gap);
-    written.push_str(&defs);
-    if defs_preserved(written) {
+    if written.is_empty() {
+        if defs_preserved(&defs) {
+            *written = defs;
+        }
         return;
     }
-    // An unclosed fence or HTML block swallows appended definitions; try prepending
-    // if that leaves every block of the written text unchanged.
-    written.truncate(end);
-    let candidate = format!("{defs}{gap}{written}");
-    let offset = defs.len() + gap.len();
-    if defs_preserved(&candidate) && keeps_tail_blocks(written, &candidate, offset) {
-        *written = candidate;
+    let try_before = |written: &mut String| -> bool {
+        let candidate = format!("{defs}{gap}{written}");
+        let offset = defs.len() + gap.len();
+        if defs_preserved(&candidate) && keeps_tail_blocks(written, &candidate, offset) {
+            *written = candidate;
+            true
+        } else {
+            false
+        }
+    };
+    let try_after = |written: &mut String| -> bool {
+        let end = written.len();
+        written.push_str(gap);
+        written.push_str(&defs);
+        if defs_preserved(written) {
+            true
+        } else {
+            written.truncate(end);
+            false
+        }
+    };
+    if prefer_before {
+        if !try_before(written) {
+            let _ = try_after(written);
+        }
+    } else if !try_after(written) {
+        let _ = try_before(written);
     }
 }
 

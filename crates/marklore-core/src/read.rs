@@ -229,15 +229,54 @@ fn split_with_frontmatter(src: &str, allow_frontmatter: bool) -> Vec<Span> {
     crate::details::group_spans(src, group_columns(src, filled))
 }
 
+#[cfg(test)]
+thread_local! {
+    static DISPLAY_RANGE_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_display_range_visits() {
+    DISPLAY_RANGE_VISITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn display_range_visits() -> usize {
+    DISPLAY_RANGE_VISITS.with(|c| c.get())
+}
+
+fn count_display_range_visit() {
+    #[cfg(test)]
+    DISPLAY_RANGE_VISITS.with(|c| c.set(c.get() + 1));
+}
+
 fn split_display_spans(src: &str, spans: Vec<(Span, bool)>, display_ranges: &[Range<usize>]) -> Vec<Span> {
     let mut out = Vec::with_capacity(spans.len());
+    let mut ri = 0usize;
     for (s, para) in spans {
-        if !para || s.raw.is_some() || !display_ranges.iter().any(|r| r.start >= s.from && r.end <= s.to) {
+        while ri < display_ranges.len() && display_ranges[ri].start < s.from {
+            count_display_range_visit();
+            ri += 1;
+        }
+        if !para || s.raw.is_some() {
+            out.push(s);
+            continue;
+        }
+        let start_ri = ri;
+        let mut has_contained = false;
+        while ri < display_ranges.len() && display_ranges[ri].start < s.to {
+            count_display_range_visit();
+            if display_ranges[ri].end <= s.to {
+                has_contained = true;
+            }
+            ri += 1;
+        }
+        if !has_contained {
             out.push(s);
             continue;
         }
         let mut pos = s.from;
-        for r in display_ranges {
+        for r in &display_ranges[start_ri..ri] {
+            count_display_range_visit();
             if r.start < pos || r.end > s.to {
                 continue;
             }
@@ -895,6 +934,13 @@ fn read_block_into(
             out.push(Block::Raw {
                 source: code_block_source(text, range, list_indent),
                 kind: RawKind::Code,
+            });
+            next
+        }
+        Event::Start(Tag::Table(_)) => {
+            out.push(Block::Raw {
+                source: code_block_source(text, range, list_indent),
+                kind: RawKind::Table,
             });
             next
         }
@@ -2222,6 +2268,40 @@ mod tests {
             doc.insert_text(&crate::edit::Caret { path: path.clone(), at: 0 }, "ab");
             doc.enter(&crate::edit::Caret { path, at: 1 });
             assert_eq!(doc.save(), "- \n\n- a\n\n- b\n".replace('\n', eol));
+        }
+    }
+
+    #[test]
+    fn display_formulas_in_one_quote_scale_linearly() {
+        for eol in ["\n", "\r\n"] {
+            let chunk = format!("> $$x$${eol}>{eol}");
+            let mut counts = Vec::new();
+            for n in [500usize, 2000usize] {
+                let src = chunk.repeat(n);
+                reset_display_range_visits();
+                let doc = crate::Document::open(&src);
+                let visits = display_range_visits();
+                let saved = doc.save();
+                assert_eq!(saved, src);
+                let [Block::Quote(children)] = std::slice::from_ref(&doc.blocks[0].block) else {
+                    panic!("expected quote for n={n}");
+                };
+                assert_eq!(children.len(), n, "n={n}");
+                assert!(
+                    children.iter().all(|b| matches!(b, Block::MathDisplay { tex } if tex == "x")),
+                    "unexpected child for n={n}"
+                );
+                let reopened = crate::Document::open(&saved);
+                assert_eq!(reopened.blocks[0].block, doc.blocks[0].block);
+                counts.push(visits);
+            }
+            assert!(counts[0] > 0, "counter must record display-range visits");
+            assert!(
+                counts[1] <= 4 * 2000 && counts[1] * 10 <= counts[0] * 45,
+                "expected linear scaling, got visits(500)={}, visits(2000)={}",
+                counts[0],
+                counts[1]
+            );
         }
     }
 }

@@ -518,16 +518,221 @@ pub(crate) fn strip_pdf_local_links(html: &str) -> String {
     out
 }
 
+fn split_css_declarations(style: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = style.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    let mut quote: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' {
+                i += 1;
+                if let Some(ch) = style[i..].chars().next() {
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < bytes.len() { i + 2 } else { bytes.len() };
+            continue;
+        }
+        if b == b'\\' {
+            i += 1;
+            if let Some(ch) = style[i..].chars().next() {
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = b;
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            out.push(&style[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start <= style.len() {
+        out.push(&style[start..]);
+    }
+    out
+}
+
+fn split_css_decl(part: &str) -> Option<(&str, &str)> {
+    let bytes = part.as_bytes();
+    let mut i = 0;
+    let mut quote: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' {
+                i += 1;
+                if let Some(ch) = part[i..].chars().next() {
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < bytes.len() { i + 2 } else { bytes.len() };
+            continue;
+        }
+        if b == b'\\' {
+            i += 1;
+            if let Some(ch) = part[i..].chars().next() {
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = b;
+            i += 1;
+            continue;
+        }
+        if b == b':' {
+            return Some((&part[..i], &part[i + 1..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn css_is_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+}
+
+fn css_ident_tokens(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() {
+            if css_is_ws(bytes[i]) {
+                i += 1;
+            } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = if i + 1 < bytes.len() { i + 2 } else { bytes.len() };
+            } else {
+                break;
+            }
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'!' {
+            tokens.push("!".to_string());
+            i += 1;
+            continue;
+        }
+        let mut tok = String::new();
+        while i < bytes.len() {
+            if css_is_ws(bytes[i])
+                || bytes[i] == b'!'
+                || (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*'))
+            {
+                break;
+            }
+            if bytes[i] == b'\\' {
+                i += 1;
+                if i >= bytes.len() {
+                    tok.push('\u{FFFD}');
+                    break;
+                }
+                let first = bytes[i];
+                if first.is_ascii_hexdigit() {
+                    let start = i;
+                    let mut count = 0;
+                    while i < bytes.len() && count < 6 && bytes[i].is_ascii_hexdigit() {
+                        i += 1;
+                        count += 1;
+                    }
+                    let code = u32::from_str_radix(&s[start..i], 16).unwrap_or(0);
+                    let ch = char::from_u32(code).filter(|_| code != 0).unwrap_or('\u{FFFD}');
+                    tok.push(ch.to_ascii_lowercase());
+                    if i < bytes.len() && css_is_ws(bytes[i]) {
+                        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                } else if matches!(first, b'\n' | b'\r' | 0x0c) {
+                    tok.push('\u{FFFD}');
+                    if first == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    let ch = s[i..].chars().next().unwrap();
+                    tok.push(ch.to_ascii_lowercase());
+                    i += ch.len_utf8();
+                }
+            } else {
+                let ch = s[i..].chars().next().unwrap();
+                tok.push(ch.to_ascii_lowercase());
+                i += ch.len_utf8();
+            }
+        }
+        if !tok.is_empty() {
+            tokens.push(tok);
+        }
+    }
+    tokens
+}
+
+fn is_disallowed_position(raw_key: &str, raw_val: &str) -> bool {
+    let kt = css_ident_tokens(raw_key);
+    if kt.len() != 1 || kt[0] != "position" {
+        return false;
+    }
+    let vt = css_ident_tokens(raw_val);
+    match vt.as_slice() {
+        [v] => v == "fixed" || v == "sticky",
+        [v, bang, imp] => (v == "fixed" || v == "sticky") && bang == "!" && imp == "important",
+        _ => false,
+    }
+}
+
 fn decorate_inline_style(tag: &str, style: &str) -> String {
     let mut parts_out = Vec::new();
     let mut mark_matched = false;
-    for part in style.split(';') {
-        let Some((k, v)) = part.split_once(':') else {
+    for part in split_css_declarations(style) {
+        let Some((k, v)) = split_css_decl(part) else {
             continue;
         };
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim();
         if val.is_empty() {
+            continue;
+        }
+        if is_disallowed_position(k, v) {
             continue;
         }
         let lower_v = val.to_ascii_lowercase();
@@ -3240,5 +3445,91 @@ mod tests {
 
         let deep_tbl = format!("{}leaf\n", "<table>".repeat(n));
         assert_eq!(article_of(&deep_tbl), format!("<article>{}leaf\n{}", "<table>".repeat(n), "</table>\n".repeat(n)));
+    }
+
+    #[test]
+    fn raw_inline_styles_strip_fixed_and_sticky_positions() {
+        for eol in ["\n", "\r\n"] {
+            let cases: &[(&str, &str)] = &[
+                (
+                    r#"<div style="position:fixed;inset:0;background:red;z-index:9999">X</div>"#,
+                    r#"<div style="inset: 0; background: red; z-index: 9999">X</div>"#,
+                ),
+                (
+                    r#"<div style="position:sticky;top:0">X</div>"#,
+                    r#"<div style="top: 0">X</div>"#,
+                ),
+                (
+                    r#"<div style="position: sticky">X</div>"#,
+                    "<div>X</div>",
+                ),
+                (
+                    r#"<div style="POSITION: FIXED; color: blue">X</div>"#,
+                    r#"<div style="color: blue">X</div>"#,
+                ),
+                (
+                    r#"<div style="Position: Sticky !IMPORTANT; color: blue">X</div>"#,
+                    r#"<div style="color: blue">X</div>"#,
+                ),
+                (
+                    r#"<div style="position: fixed /*c*/ ! /*c*/ \69 mportant; color: green">X</div>"#,
+                    r#"<div style="color: green">X</div>"#,
+                ),
+                (
+                    r#"<div style="/*a*/position/*b*/:/*c*/fixed/*d*/;inset:0">X</div>"#,
+                    r#"<div style="inset: 0">X</div>"#,
+                ),
+                (
+                    r#"<div style="/* ; */ position: fixed; color: red">X</div>"#,
+                    r#"<div style="color: red">X</div>"#,
+                ),
+                (
+                    r#"<div style="/* : */ position: sticky; color: red">X</div>"#,
+                    r#"<div style="color: red">X</div>"#,
+                ),
+                (
+                    r#"<div style="\70 osition: \66 ixed; color: red">X</div>"#,
+                    r#"<div style="color: red">X</div>"#,
+                ),
+                (
+                    r#"<div style="\p\o\s\i\t\i\o\n: \73 ticky; color: red">X</div>"#,
+                    r#"<div style="color: red">X</div>"#,
+                ),
+                (
+                    "<div style=\"pos\\000069tion: fix\\65\r\nd; color: red\">X</div>",
+                    r#"<div style="color: red">X</div>"#,
+                ),
+                (
+                    r#"<div style="&#112;osition:&#102;ixed;color:red">X</div>"#,
+                    r#"<div style="color: red">X</div>"#,
+                ),
+                // Non-fixed/sticky styles stay untouched.
+                (
+                    r#"<div style="position:relative;inset:0;z-index:2">X</div>"#,
+                    r#"<div style="position: relative; inset: 0; z-index: 2">X</div>"#,
+                ),
+                (
+                    r#"<div style="position:absolute;top:1px">X</div>"#,
+                    r#"<div style="position: absolute; top: 1px">X</div>"#,
+                ),
+                (
+                    r#"<div style="position:static">X</div>"#,
+                    r#"<div style="position: static">X</div>"#,
+                ),
+                (
+                    r#"<div style="background-position:fixed;color:red">X</div>"#,
+                    r#"<div style="background-position: fixed; color: red">X</div>"#,
+                ),
+                (
+                    r#"<div style="--position:fixed;color:red">X</div>"#,
+                    r#"<div style="--position: fixed; color: red">X</div>"#,
+                ),
+            ];
+            for (input, expected) in cases {
+                let md = format!("{input}{eol}");
+                let art = article_of(&md);
+                assert_eq!(art, format!("<article>{expected}\n"), "eol={eol:?} input={input:?}");
+            }
+        }
     }
 }

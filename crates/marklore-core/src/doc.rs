@@ -4,11 +4,12 @@
 //! and `write` (`src/rich/markdown.js`).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::mem::discriminant;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::merge::merge;
+use crate::merge::merge_with_defs;
 use crate::model::{Block, RawKind};
 use crate::read::{Span, parse_blocks, parse_blocks_with_heading_spans, split, split_index, with_ref_defs_arc};
 use crate::refdefs::RefDefs;
@@ -484,16 +485,42 @@ impl Document {
         self.slots.get(hit)
     }
 
-    fn resolve_block(&self, e: &Entry, next: &mut usize) -> Resolved<'_> {
-        if let Some(k) = self.match_slot(e, next) {
-            return (Cow::Borrowed(self.slots[k].text.as_deref().unwrap()), Some(k), true, true);
+    pub(crate) fn slot_has_hidden_defs(&self, origin: Option<usize>) -> bool {
+        let Some(k) = origin else { return false };
+        let Some(slot) = self.slots.get(k) else { return false };
+        let Some(text) = slot.text.as_deref() else { return false };
+        crate::refdefs::has_hidden_defs(text, &slot.node)
+    }
+
+    pub(crate) fn hidden_defs_origin(&self, block: usize) -> Option<usize> {
+        let origin = self.blocks.get(block)?.origin;
+        self.slot_has_hidden_defs(origin).then_some(origin).flatten()
+    }
+
+    /// Inserts standalone definitions for `origin` at `insert_at` when no
+    /// remaining entry in `self.blocks` carries that origin anymore. Returns
+    /// the number of blocks inserted (`0` or `1`).
+    pub(crate) fn rescue_hidden_defs(&mut self, origin: Option<usize>, insert_at: usize) -> usize {
+        let Some(k) = origin else { return 0 };
+        if self.blocks.iter().any(|e| e.origin == Some(k)) {
+            return 0;
         }
-        let origin = e.origin.filter(|&k| self.slots[k].text.is_some());
+        let Some(slot) = self.slots.get(k) else { return 0 };
+        let Some(text) = slot.text.as_deref() else { return 0 };
+        let Some(defs) = crate::refdefs::hidden_defs_block(text, &slot.node) else {
+            return 0;
+        };
+        let at = insert_at.min(self.blocks.len());
+        self.blocks.insert(at, Entry { block: Block::Raw { source: defs, kind: RawKind::Other }, origin: None });
+        1
+    }
+
+    fn resolve_block_unmatched(&self, e: &Entry, origin: Option<usize>, keep_defs: bool) -> Resolved<'_> {
         let text = match origin {
             Some(k) => with_ref_defs_arc(&self.ref_defs, || {
                 let slot = &self.slots[k];
                 let source = slot.text.as_deref().unwrap();
-                let merged = merge(source, &slot.node, &e.block);
+                let merged = merge_with_defs(source, &slot.node, &e.block, keep_defs);
                 // A one-line slot has no line ending of its own, so match the note's.
                 if !source.contains('\n') && merged.contains('\n') {
                     let gap = if slot.gap.contains('\n') { slot.gap.as_str() } else { self.default_blank_gap() };
@@ -508,6 +535,70 @@ impl Document {
         (Cow::Owned(text), origin, same, false)
     }
 
+    fn resolve_block_at(
+        &self,
+        idx: usize,
+        next: &mut usize,
+        shared: &mut HashMap<usize, HashMap<usize, String>>,
+    ) -> Resolved<'_> {
+        let e = &self.blocks[idx];
+        if let Some(k) = self.match_slot(e, next) {
+            return (Cow::Borrowed(self.slots[k].text.as_deref().unwrap()), Some(k), true, true);
+        }
+        let origin = e.origin.filter(|&k| self.slots[k].text.is_some());
+        let Some(k) = origin else {
+            return self.resolve_block_unmatched(e, None, true);
+        };
+        let slot_text = self.slots[k].text.as_deref().unwrap();
+        let is_shared = slot_text.contains("]:")
+            && self
+                .blocks
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != idx && other.origin == Some(k));
+        if !is_shared {
+            return self.resolve_block_unmatched(e, origin, true);
+        }
+        if !shared.contains_key(&k) {
+            let slot = &self.slots[k];
+            let members: Vec<usize> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(j, other)| (other.origin == Some(k)).then_some(j))
+                .collect();
+            let mut texts = Vec::with_capacity(members.len());
+            let mut present = RefDefs::default();
+            for &j in &members {
+                let text = if slot.node == self.blocks[j].block {
+                    slot_text.to_owned()
+                } else {
+                    self.resolve_block_unmatched(&self.blocks[j], Some(k), false).0.into_owned()
+                };
+                present.extend_from(&crate::refdefs::extract(&text));
+                texts.push(text);
+            }
+            let target_pos = members
+                .iter()
+                .position(|&j| discriminant(&self.blocks[j].block) != discriminant(&slot.node))
+                .unwrap_or(0);
+            let prefer_before =
+                discriminant(&self.blocks[members[target_pos]].block) != discriminant(&slot.node);
+            crate::refdefs::keep_missing_with(
+                slot_text,
+                &slot.node,
+                &mut texts[target_pos],
+                Some(&present),
+                prefer_before,
+            );
+            let map = members.into_iter().zip(texts).collect();
+            shared.insert(k, map);
+        }
+        let text = shared[&k][&idx].clone();
+        let same = discriminant(&self.slots[k].node) == discriminant(&e.block);
+        (Cow::Owned(text), origin, same, false)
+    }
+
     /// What follows block `i`, written as `cur`, when the block after it is written as `next`.
     fn gap_after(
         &self, i: usize, cur: &Resolved<'_>, next: Option<&Resolved<'_>>, default_gap: &'static str,
@@ -516,6 +607,9 @@ impl Document {
             return self.slots.last().map_or("\n", |s| s.gap.as_str());
         };
         let (text, Some(k), same, kept) = cur else { return default_gap };
+        if *next_slot == Some(*k) {
+            return default_gap;
+        }
         let gap = self.slots[*k].gap.as_str();
         if k + 1 == self.slots.len() || gap.is_empty() {
             return default_gap;
@@ -540,15 +634,16 @@ impl Document {
         };
         let n = self.blocks.len();
         let mut next = 0usize;
+        let mut shared = HashMap::new();
         let default_gap = self.default_blank_gap();
-        let mut cur = (0..n).next().map(|_| self.resolve_block(&self.blocks[0], &mut next));
+        let mut cur = (0..n).next().map(|_| self.resolve_block_at(0, &mut next, &mut shared));
         for i in 0..n {
             let written = cur.take().unwrap();
             let text: &str = &written.0;
             let Some(after_text) = rest.strip_prefix(text) else {
                 return false;
             };
-            let next_res = (i + 1 < n).then(|| self.resolve_block(&self.blocks[i + 1], &mut next));
+            let next_res = (i + 1 < n).then(|| self.resolve_block_at(i + 1, &mut next, &mut shared));
             let gap = self.gap_after(i, &written, next_res.as_ref(), default_gap);
             let Some(after_gap) = after_text.strip_prefix(gap) else {
                 return false;
@@ -573,8 +668,9 @@ impl Document {
         }
         let n = self.blocks.len();
         let mut next = 0usize;
+        let mut shared = HashMap::new();
         let default_gap = self.default_blank_gap();
-        let mut cur = (0..n).next().map(|_| self.resolve_block(&self.blocks[0], &mut next));
+        let mut cur = (0..n).next().map(|_| self.resolve_block_at(0, &mut next, &mut shared));
         for i in 0..n {
             let written = cur.take().unwrap();
             let text: &str = &written.0;
@@ -585,7 +681,7 @@ impl Document {
                 return out;
             }
             out.push_str(text);
-            let next_res = (i + 1 < n).then(|| self.resolve_block(&self.blocks[i + 1], &mut next));
+            let next_res = (i + 1 < n).then(|| self.resolve_block_at(i + 1, &mut next, &mut shared));
             let gap = self.gap_after(i, &written, next_res.as_ref(), default_gap);
             out.push_str(gap);
             if out.len() >= max_bytes {
@@ -606,7 +702,10 @@ impl Document {
 
     fn write_into(&self, mut ranges: Option<&mut Vec<Range<usize>>>) -> String {
         let mut next = 0;
-        let written: Vec<_> = self.blocks.iter().map(|e| self.resolve_block(e, &mut next)).collect();
+        let mut shared = HashMap::new();
+        let written: Vec<_> = (0..self.blocks.len())
+            .map(|i| self.resolve_block_at(i, &mut next, &mut shared))
+            .collect();
         let default_gap = self.default_blank_gap();
         let mut out = self.lead.clone();
         let n = written.len();

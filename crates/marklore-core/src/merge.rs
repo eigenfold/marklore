@@ -865,7 +865,7 @@ fn merge_table_after_code(source: &str, origin: &Block, node: &Block) -> Option<
     let mut source = if &before == origin {
         source.to_owned()
     } else {
-        merge_regular(source, origin, &before, true, None)?
+        merge_regular(source, origin, &before, None)
     };
     for (run, tables) in runs.iter().zip(tables.iter().rev()) {
         source = splice_table_run(&source, node, run, tables)?;
@@ -1319,6 +1319,51 @@ fn checked_table_rewrite(source: &str, node: &Block, written: String, inserting_
         .then_some(written)
 }
 
+/// Whether rewriting `origin` (with source `source`) into `node` as `written`
+/// fell back to a lossy whole-block rewrite during a table insertion. Used by
+/// the table-insertion preflight; `merge` itself never returns stale source.
+pub(crate) fn is_lossy_table_rewrite(
+    source: &str,
+    origin: &Block,
+    node: &Block,
+    written: &str,
+) -> bool {
+    if !contains_table(node) || !has_inserted_table(origin, node) {
+        return false;
+    }
+    if merge_table_after_code(source, origin, node).is_some() {
+        return false;
+    }
+    let spliced = match (origin, node) {
+        (Block::Quote(orig), Block::Quote(now)) => {
+            crate::quote::spliced_quote_matches(source, orig, now)
+        }
+        (Block::Columns(_), Block::Columns(_)) => false,
+        _ => {
+            let mut ok = false;
+            if let Some(spaced) = spaced_as(std::slice::from_ref(origin), std::slice::from_ref(node)) {
+                ok = splices(source, &write_with(origin, false), &write_with(&spaced[0], false))
+                    .into_iter()
+                    .any(|merged| {
+                        let parsed = crate::read::parse_blocks(&merged);
+                        crate::write::same_blocks(std::slice::from_ref(node), &parsed)
+                            && keeps_tight(std::slice::from_ref(node), &spaced, &parsed)
+                    });
+            }
+            ok || splices(source, &write_with(origin, false), &write_with(node, false))
+                .into_iter()
+                .any(|plain| reads_as(&plain, node))
+                || splices(source, &write_block(origin), &write_block(node))
+                    .into_iter()
+                    .any(|merged| reads_as(&merged, node))
+        }
+    };
+    if spliced {
+        return false;
+    }
+    checked_table_rewrite(source, node, written.to_owned(), true).is_none()
+}
+
 /// `node` with the lists loose again that are tight now and were loose in `origin`, `None` when
 /// there are none. An edit that takes a list's only blank line leaves the list tight, and the tight
 /// writing differs from the loose one at every item; written like this the two differ at the edit
@@ -1418,8 +1463,11 @@ pub(crate) fn keeps_tight(node: &[Block], spaced: &[Block], parsed: &[Block]) ->
 
 /// The edited block's text: its own source with only the edit carried over
 /// when that reads back as the block, or the block written from the tree.
-/// Unsafe table rewrites keep the saved source for the insertion preflight.
 pub fn merge(source: &str, origin: &Block, node: &Block) -> String {
+    merge_with_defs(source, origin, node, true)
+}
+
+pub(crate) fn merge_with_defs(source: &str, origin: &Block, node: &Block, keep_defs: bool) -> String {
     if let Block::Raw { kind: crate::model::RawKind::IndexRun, source } = node {
         return source.clone();
     }
@@ -1431,18 +1479,29 @@ pub fn merge(source: &str, origin: &Block, node: &Block) -> String {
         return merged;
     }
     let container = matches!(origin, Block::List { .. } | Block::Quote(_) | Block::Details { .. } | Block::Columns(_));
+    let same_kind = std::mem::discriminant(origin) == std::mem::discriminant(node);
+    if container && !same_kind {
+        let mut written = crate::match_crlf(source, &write_block(node));
+        if keep_defs {
+            let prefer_before =
+                !matches!(node, Block::List { .. } | Block::Quote(_) | Block::Details { .. } | Block::Columns(_));
+            crate::refdefs::keep_missing_with(source, origin, &mut written, None, prefer_before);
+        }
+        return written;
+    }
     let pairing = (container && !inserting_table)
         .then(|| ListPairing::new(source, origin, node))
         .flatten();
-    let mut written = merge_regular(source, origin, node, inserting_table, pairing.as_ref())
-        .unwrap_or_else(|| source.to_owned());
+    let mut written = merge_regular(source, origin, node, pairing.as_ref());
     if container {
         if let Some(pairing) = pairing.as_ref()
             && let Some(kept) = keep_list_items(source, &written, node, pairing)
         {
             written = kept;
         }
-        crate::refdefs::keep_missing(source, origin, &mut written);
+        if keep_defs {
+            crate::refdefs::keep_missing_with(source, origin, &mut written, None, false);
+        }
     }
     written
 }
@@ -1451,16 +1510,13 @@ fn merge_regular(
     source: &str,
     origin: &Block,
     node: &Block,
-    inserting_table: bool,
     pairing: Option<&ListPairing<'_>>,
-) -> Option<String> {
+) -> String {
     if let (Block::Quote(orig), Block::Quote(now)) = (origin, node) {
-        let written = crate::quote::merge_quote_paired(source, orig, now, pairing);
-        return checked_table_rewrite(source, node, written, inserting_table);
+        return crate::quote::merge_quote_paired(source, orig, now, pairing);
     }
     if let (Block::Columns(orig), Block::Columns(now)) = (origin, node) {
-        let written = crate::columns::merge_columns(source, orig, now);
-        return checked_table_rewrite(source, node, written, inserting_table);
+        return crate::columns::merge_columns(source, orig, now);
     }
     if let Some(spaced) = spaced_as(std::slice::from_ref(origin), std::slice::from_ref(node)) {
         for merged in splices_paired(source, &write_with(origin, false), &write_with(&spaced[0], false), pairing) {
@@ -1468,22 +1524,22 @@ fn merge_regular(
             if crate::write::same_blocks(std::slice::from_ref(node), &parsed)
                 && keeps_tight(std::slice::from_ref(node), &spaced, &parsed)
             {
-                return Some(merged);
+                return merged;
             }
         }
     }
     for plain in splices_paired(source, &write_with(origin, false), &write_with(node, false), pairing) {
         if reads_as(&plain, node) {
-            return Some(plain);
+            return plain;
         }
     }
     let after = write_block(node);
     for merged in splices_paired(source, &write_block(origin), &after, pairing) {
         if reads_as(&merged, node) {
-            return Some(merged);
+            return merged;
         }
     }
-    checked_table_rewrite(source, node, crate::match_crlf(source, &after), inserting_table)
+    crate::match_crlf(source, &after)
 }
 
 #[cfg(test)]
@@ -2046,5 +2102,237 @@ mod tests {
     #[test]
     fn identical_writings_keep_the_source() {
         assert_eq!(splices("x  y", "x y", "x y"), vec!["x  y".to_string()]);
+    }
+
+    #[test]
+    fn outdenting_top_level_list_items_keeps_hidden_link_definitions_once() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            let cases: &[(&str, usize, &str)] = &[
+                // Only item.
+                (
+                    "- [r]: /url\n  B\n\n[go][r]\n",
+                    0,
+                    "[r]: /url\n\nB\n\n[go][r]\n",
+                ),
+                // First item with definition in first item.
+                (
+                    "- [r]: /url\n  B\n- C\n\n[go][r]\n",
+                    0,
+                    "[r]: /url\n\nB\n\n- C\n\n[go][r]\n",
+                ),
+                // First item moved while definition stays in last item.
+                (
+                    "- A\n- [r]: /url\n  C\n\n[go][r]\n",
+                    0,
+                    "A\n\n- [r]: /url\n  C\n\n[go][r]\n",
+                ),
+                // Middle item with definition in middle item.
+                (
+                    "- A\n- [r]: /url\n  B\n- C\n\n[go][r]\n",
+                    1,
+                    "- A\n\n[r]: /url\n\nB\n\n- C\n\n[go][r]\n",
+                ),
+                // Middle item moved while definitions stay in first and last items.
+                (
+                    "- [a]: /a\n  A\n- B\n- [c]: /c\n  C\n\n[ga][a] [gc][c]\n",
+                    1,
+                    "- [a]: /a\n  A\n\nB\n\n- [c]: /c\n  C\n\n[ga][a] [gc][c]\n",
+                ),
+                // Last item with definition in last item.
+                (
+                    "- A\n- [r]: /url\n  B\n\n[go][r]\n",
+                    1,
+                    "- A\n\n[r]: /url\n\nB\n\n[go][r]\n",
+                ),
+                // Last item moved while definition stays in first item.
+                (
+                    "- [r]: /url\n  A\n- B\n\n[go][r]\n",
+                    1,
+                    "- [r]: /url\n  A\n\nB\n\n[go][r]\n",
+                ),
+            ];
+            for (src, item_ix, want) in cases {
+                let src = src.replace('\n', eol);
+                let want = want.replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                let undo_blocks = doc.blocks.clone();
+                assert_eq!(doc.save(), src);
+                let caret = Caret {
+                    path: TextPath { block: 0, steps: vec![Step::List(*item_ix, 0)], cell: None },
+                    at: 0,
+                };
+                assert!(doc.outdent(&caret).is_some(), "src={src:?}");
+                let saved = doc.save();
+                assert_eq!(saved, want, "src={src:?}");
+                let back = crate::Document::open(&saved);
+                assert_eq!(back.save(), saved, "saved={saved:?}");
+                assert_eq!(back.ref_defs(), doc.ref_defs(), "saved={saved:?}");
+                let link_ix = back.blocks.len() - 1;
+                assert!(!back.flat(&TextPath::top(link_ix)).unwrap().link_ranges().is_empty(), "saved={saved:?}");
+                // Undo restores the exact original bytes.
+                doc.blocks = undo_blocks;
+                assert_eq!(doc.save(), src, "undo failed for src={src:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn other_container_exits_and_joins_preserve_hidden_link_definitions() {
+        use crate::block_edit::Structure;
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            // Outdent inside a quote keeps definition, then lifting out of the quote keeps it too.
+            let qsrc = "> - [r]: /url\n>   B\n\n[go][r]\n".replace('\n', eol);
+            let mut doc = crate::Document::open(&qsrc);
+            let undo_blocks = doc.blocks.clone();
+            let list_b = Caret {
+                path: TextPath { block: 0, steps: vec![Step::Quote(0), Step::List(0, 0)], cell: None },
+                at: 0,
+            };
+            let lifted = doc.outdent(&list_b).unwrap();
+            let after_outdent = doc.save();
+            assert_eq!(after_outdent, "> B\n\n[r]: /url\n\n[go][r]\n".replace('\n', eol));
+            assert_eq!(after_outdent.matches("[r]: /url").count(), 1, "{after_outdent:?}");
+            assert_eq!(crate::Document::open(&after_outdent).ref_defs().get("r"), Some(("/url", "")));
+            doc.join_backward(&lifted).unwrap();
+            let after_lift = doc.save();
+            assert_eq!(after_lift, "[r]: /url\n\nB\n\n[go][r]\n".replace('\n', eol));
+            assert_eq!(after_lift.matches("[r]: /url").count(), 1, "{after_lift:?}");
+            assert_eq!(crate::Document::open(&after_lift).ref_defs().get("r"), Some(("/url", "")));
+            assert_eq!(crate::Document::open(&after_lift).save(), after_lift);
+            doc.blocks = undo_blocks;
+            assert_eq!(doc.save(), qsrc);
+
+            // Unwrapping a top-level list via toggle_structure.
+            for (src, item_ix, want) in [
+                ("- [r]: /url\n  B\n\n[go][r]\n", 0, "[r]: /url\n\nB\n\n[go][r]\n"),
+                ("- A\n- [r]: /url\n  B\n- C\n\n[go][r]\n", 1, "- A\n\n[r]: /url\n\nB\n\n- C\n\n[go][r]\n"),
+                ("- [r]: /url\n  A\n- B\n\n[go][r]\n", 1, "- [r]: /url\n  A\n\nB\n\n[go][r]\n"),
+            ] {
+                let src = src.replace('\n', eol);
+                let want = want.replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                let c = Caret {
+                    path: TextPath { block: 0, steps: vec![Step::List(item_ix, 0)], cell: None },
+                    at: 0,
+                };
+                doc.toggle_structure(&c, &c, Structure::Bullet).unwrap();
+                let saved = doc.save();
+                assert_eq!(saved, want, "unwrap list src={src:?}");
+                assert_eq!(crate::Document::open(&saved).ref_defs().get("r"), Some(("/url", "")));
+                assert_eq!(crate::Document::open(&saved).save(), saved);
+            }
+
+            // Unwrapping a top-level quote via toggle_structure.
+            let q2 = "> - [r]: /url\n>   B\n\n[go][r]\n".replace('\n', eol);
+            let mut doc = crate::Document::open(&q2);
+            let undo_q2 = doc.blocks.clone();
+            let qc = Caret {
+                path: TextPath { block: 0, steps: vec![Step::Quote(0), Step::List(0, 0)], cell: None },
+                at: 0,
+            };
+            doc.toggle_structure(&qc, &qc, Structure::Quote).unwrap();
+            let saved = doc.save();
+            assert_eq!(saved, "- B\n\n[r]: /url\n\n[go][r]\n".replace('\n', eol));
+            assert_eq!(saved.matches("[r]: /url").count(), 1, "{saved:?}");
+            let back_q2 = crate::Document::open(&saved);
+            assert_eq!(back_q2.ref_defs().get("r"), Some(("/url", "")));
+            assert_eq!(back_q2.save(), saved);
+            doc.blocks = undo_q2;
+            assert_eq!(doc.save(), q2);
+
+            // Joining a lifted item with the paragraph above (Backspace and Delete).
+            let jsrc = "Above\n\n- [r]: /url\n  B\n\n[go][r]\n".replace('\n', eol);
+            let mut doc_bs = crate::Document::open(&jsrc);
+            let undo_bs = doc_bs.blocks.clone();
+            let b_caret = Caret {
+                path: TextPath { block: 1, steps: vec![Step::List(0, 0)], cell: None },
+                at: 0,
+            };
+            let after_first_bs = doc_bs.join_backward(&b_caret).unwrap();
+            let after_second_bs = doc_bs.join_backward(&after_first_bs).unwrap();
+            let saved_bs = doc_bs.save();
+            assert_eq!(saved_bs, "[r]: /url\n\nAboveB\n\n[go][r]\n".replace('\n', eol));
+            assert_eq!(saved_bs.matches("[r]: /url").count(), 1);
+            assert_eq!(crate::Document::open(&saved_bs).ref_defs().get("r"), Some(("/url", "")));
+            assert_eq!(crate::Document::open(&saved_bs).save(), saved_bs);
+            assert_eq!(doc_bs.flat(&after_second_bs.path).unwrap().text, "AboveB");
+            doc_bs.blocks = undo_bs;
+            assert_eq!(doc_bs.save(), jsrc);
+
+            let mut doc_del = crate::Document::open(&jsrc);
+            let above_end = Caret { path: TextPath::top(0), at: 5 };
+            let _ = doc_del.delete_at_boundary(&above_end, true).unwrap();
+            let _ = doc_del.delete_at_boundary(&above_end, true).unwrap();
+            let saved_del = doc_del.save();
+            assert_eq!(saved_del, "[r]: /url\n\nAboveB\n\n[go][r]\n".replace('\n', eol));
+            assert_eq!(saved_del.matches("[r]: /url").count(), 1, "{saved_del:?}");
+            assert_eq!(crate::Document::open(&saved_del).ref_defs().get("r"), Some(("/url", "")));
+            assert_eq!(crate::Document::open(&saved_del).save(), saved_del);
+
+            // Joining two top-level lists where the second holds a hidden definition.
+            let lsrc = "- A\n\n+ [r]: /url\n  B\n\n[go][r]\n".replace('\n', eol);
+            let mut doc_jl = crate::Document::open(&lsrc);
+            let b_in_second = Caret {
+                path: TextPath { block: 1, steps: vec![Step::List(0, 0)], cell: None },
+                at: 0,
+            };
+            doc_jl.join_backward(&b_in_second).unwrap();
+            let saved_jl = doc_jl.save();
+            assert_eq!(saved_jl, "[r]: /url\n\n- A\n- B\n\n[go][r]\n".replace('\n', eol));
+            assert_eq!(saved_jl.matches("[r]: /url").count(), 1, "{saved_jl:?}");
+            assert_eq!(crate::Document::open(&saved_jl).ref_defs().get("r"), Some(("/url", "")));
+            assert_eq!(crate::Document::open(&saved_jl).save(), saved_jl);
+        }
+    }
+
+    #[test]
+    fn indenting_list_item_with_table_keeps_typed_text_and_table_rows() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            let src = "- A\n- B\n\n  | H |\n  | --- |\n  | V |\n".replace('\n', eol);
+            let want = "- A\n  - B!\n\n    | H |\n    | --- |\n    | V |\n".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            assert_eq!(doc.save(), src);
+            let b_path = TextPath { block: 0, steps: vec![Step::List(1, 0)], cell: None };
+            let indented = doc.indent(&Caret { path: b_path, at: 1 }).unwrap();
+            doc.insert_text(&indented, "!");
+            let saved = doc.save();
+            assert_eq!(saved, want, "src={src:?}");
+            let back = crate::Document::open(&saved);
+            assert!(same_writing(&doc.blocks[0].block, &back.blocks[0].block, None), "saved={saved:?}");
+            assert_eq!(back.save(), saved);
+
+            // Aligned/padded table keeps its rows byte-for-byte except for the new indent.
+            let padded_src = "- A\n- B\n\n  | Col   | Val |\n  | :---- | --: |\n  | alpha |  10 |\n".replace('\n', eol);
+            let padded_want = "- A\n  - B!\n\n    | Col   | Val |\n    | :---- | --: |\n    | alpha |  10 |\n".replace('\n', eol);
+            let mut doc_p = crate::Document::open(&padded_src);
+            let b_p = TextPath { block: 0, steps: vec![Step::List(1, 0)], cell: None };
+            let ind_p = doc_p.indent(&Caret { path: b_p, at: 1 }).unwrap();
+            doc_p.insert_text(&ind_p, "!");
+            let saved_p = doc_p.save();
+            assert_eq!(saved_p, padded_want, "padded_src={padded_src:?}");
+            let back_p = crate::Document::open(&saved_p);
+            assert!(same_writing(&doc_p.blocks[0].block, &back_p.blocks[0].block, None), "saved_p={saved_p:?}");
+            assert_eq!(back_p.save(), saved_p);
+
+            // Forced rewrite (changing marker + indent + edits on both items) never drops edits.
+            let mut doc_rw = crate::Document::open(&src);
+            let a_p = TextPath { block: 0, steps: vec![Step::List(0, 0)], cell: None };
+            doc_rw.insert_text(&Caret { path: a_p, at: 1 }, "!");
+            let b_rw = TextPath { block: 0, steps: vec![Step::List(1, 0)], cell: None };
+            let ind_rw = doc_rw.indent(&Caret { path: b_rw, at: 1 }).unwrap();
+            doc_rw.insert_text(&ind_rw, "!");
+            if let Block::List { marker, .. } = &mut doc_rw.blocks[0].block {
+                *marker = '*';
+            }
+            let saved_rw = doc_rw.save();
+            assert!(saved_rw.contains("A!") && saved_rw.contains("B!"), "{saved_rw:?}");
+            assert!(saved_rw.contains("    | H |"), "{saved_rw:?}");
+            let back_rw = crate::Document::open(&saved_rw);
+            assert!(same_writing(&doc_rw.blocks[0].block, &back_rw.blocks[0].block, None), "saved_rw={saved_rw:?}");
+            assert_eq!(back_rw.save(), saved_rw);
+        }
     }
 }

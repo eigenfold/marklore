@@ -289,6 +289,49 @@ pub fn merge_quote(origin_source: &str, origin_children: &[Block], node_children
     merge_quote_paired(origin_source, origin_children, node_children, None)
 }
 
+pub(crate) fn spliced_quote_matches(
+    origin_source: &str,
+    origin_children: &[Block],
+    node_children: &[Block],
+) -> bool {
+    if origin_children == node_children {
+        return true;
+    }
+    let escaped = serialize_quote(node_children, true);
+    let target = parse_blocks(&escaped);
+    let target_parsed = match target.as_slice() {
+        [Block::Quote(c)] => c.as_slice(),
+        _ => node_children,
+    };
+    if let Some(spaced) = crate::merge::spaced_as(origin_children, node_children) {
+        let (before, after) = (serialize_quote(origin_children, false), serialize_quote(&spaced, false));
+        if splices_apart_paired(origin_source, &before, &after, None).into_iter().any(|cand| {
+            let blocks = parse_blocks(&cand);
+            matches!(blocks.as_slice(), [Block::Quote(children)]
+                if crate::write::same_blocks(target_parsed, children)
+                    && crate::merge::keeps_tight(node_children, &spaced, children))
+        }) {
+            return true;
+        }
+    }
+    splices_apart_paired(
+        origin_source,
+        &serialize_quote(origin_children, false),
+        &serialize_quote(node_children, false),
+        None,
+    )
+    .into_iter()
+    .any(|cand| reads_as_quote(&cand, target_parsed))
+        || splices_apart_paired(
+            origin_source,
+            &write_quote(origin_children),
+            &write_quote(node_children),
+            None,
+        )
+        .into_iter()
+        .any(|cand| reads_as_quote(&cand, target_parsed))
+}
+
 pub(crate) fn merge_quote_paired(
     origin_source: &str,
     origin_children: &[Block],
@@ -376,7 +419,11 @@ impl Document {
                     self.replace_block_with(&quote_path, vec![lifted]);
                     return Caret { path: quote_path, at: 0 };
                 }
+                let origin = quote_path.steps.is_empty().then(|| self.hidden_defs_origin(quote_path.block)).flatten();
                 let inserted = self.insert_blocks_at(&quote_path, before, vec![lifted]);
+                if let Some(k) = origin && let Some(entry) = self.blocks.get_mut(inserted.block) {
+                    entry.origin = Some(k);
+                }
                 return Caret { path: inserted, at: 0 };
             }
             // Empty middle paragraph (`0 < i < len - 1`): `liftEmptyBlock` splits
@@ -423,6 +470,7 @@ impl Document {
 
         if let Some(prev) = sibling_before(&quote_path) {
             if matches!(self.node(&prev), Some(Block::Quote(_))) {
+                let removed_origin = quote_path.steps.is_empty().then(|| self.hidden_defs_origin(quote_path.block)).flatten();
                 let Some(Block::Quote(moved)) = self.take_block(&quote_path) else {
                     return None;
                 };
@@ -433,6 +481,8 @@ impl Document {
                 prev_children.extend(moved);
                 let mut next_path = prev;
                 next_path.steps.push(Step::Quote(first_moved));
+                let shift = self.rescue_hidden_defs(removed_origin, next_path.block);
+                next_path.block += shift;
                 return Some(Caret { path: next_path, at: 0 });
             }
         }
@@ -448,7 +498,11 @@ impl Document {
             self.replace_block_with(&quote_path, vec![lifted]);
             Some(Caret { path: quote_path, at: 0 })
         } else {
+            let origin = quote_path.steps.is_empty().then(|| self.hidden_defs_origin(quote_path.block)).flatten();
             let inserted = self.insert_blocks_at(&quote_path, true, vec![lifted]);
+            if let Some(k) = origin && let Some(entry) = self.blocks.get_mut(inserted.block) {
+                entry.origin = Some(k);
+            }
             Some(Caret { path: inserted, at: 0 })
         }
     }
