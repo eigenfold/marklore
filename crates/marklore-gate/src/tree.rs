@@ -325,6 +325,9 @@ pub enum TreeEditing {
     New { parent: PathBuf, child: bool },
 }
 
+pub(crate) use tree_view::remap_name_prompt;
+use tree_view::sync_name_prompt_with_editing;
+
 pub(super) struct Tree {
     pub roots: LibraryRoots,
     pub outside: Option<PathBuf>,
@@ -648,45 +651,152 @@ impl Tree {
         true
     }
 
+    fn remap_paths(&mut self, moves_str: &[(String, String)]) {
+        self.expanded = self
+            .expanded
+            .iter()
+            .map(|p| PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), moves_str)))
+            .collect();
+        self.folded_pages = self
+            .folded_pages
+            .iter()
+            .map(|p| PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), moves_str)))
+            .collect();
+        self.unlisted_open = self
+            .unlisted_open
+            .iter()
+            .map(|p| PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), moves_str)))
+            .collect();
+        if let Some(sel) = self.selected_row.take() {
+            self.selected_row = Some(PathBuf::from(treeops::moved_path_of(
+                &sel.to_string_lossy(),
+                moves_str,
+            )));
+        }
+        if let Some(sel) = self.selected_unlisted.take() {
+            self.selected_unlisted = Some(PathBuf::from(treeops::moved_path_of(
+                &sel.to_string_lossy(),
+                moves_str,
+            )));
+        }
+        if let Some(folder) = self.focused_folder.take() {
+            self.focused_folder = Some(PathBuf::from(treeops::moved_path_of(
+                &folder.to_string_lossy(),
+                moves_str,
+            )));
+        }
+        if let Some(editing) = self.editing.as_mut() {
+            editing.remap(moves_str);
+        }
+        let old_children = std::mem::take(&mut self.children);
+        for (dir, mut rows) in old_children {
+            let next_dir = PathBuf::from(treeops::moved_path_of(&dir.to_string_lossy(), moves_str));
+            for entry in rows.entries.iter_mut().chain(rows.extra_notes.iter_mut()) {
+                let next = PathBuf::from(treeops::moved_path_of(&entry.path.to_string_lossy(), moves_str));
+                if next != entry.path {
+                    if let Some(name) = next.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                        if entry.label == entry.name {
+                            entry.label = name.clone();
+                        }
+                        entry.name = name;
+                    }
+                    entry.path = next;
+                }
+            }
+            rows.child_indexes = rows
+                .child_indexes
+                .into_iter()
+                .map(|(k, v)| (PathBuf::from(treeops::moved_path_of(&k.to_string_lossy(), moves_str)), v))
+                .collect();
+            rows.listed_folders = rows
+                .listed_folders
+                .into_iter()
+                .map(|k| PathBuf::from(treeops::moved_path_of(&k.to_string_lossy(), moves_str)))
+                .collect();
+            self.children.insert(next_dir, rows);
+        }
+    }
+
+    pub(crate) fn follow_moves(&mut self, moves: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
+        if moves.is_empty() {
+            return Vec::new();
+        }
+        let moves_str: Vec<(String, String)> = moves
+            .iter()
+            .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
+            .collect();
+        self.remap_paths(&moves_str);
+        self.rebuild();
+        let mut relist = Vec::new();
+        for (from, to) in moves {
+            if self.find_folder_rows(to).is_some() {
+                relist.push(to.clone());
+            }
+            for cached in self.children.keys() {
+                if tree_badges::is_strict_descendant(to, cached) {
+                    relist.push(cached.clone());
+                }
+            }
+            for parent in [from.parent(), to.parent()].into_iter().flatten() {
+                if self.find_folder_rows(parent).is_some() {
+                    relist.push(parent.to_path_buf());
+                }
+            }
+        }
+        relist
+    }
+
+    fn editing_target(&self) -> Option<PathBuf> {
+        self.editing.as_ref().map(|e| e.target_path().to_path_buf())
+    }
+
+    fn editing_target_present(&self) -> bool {
+        match &self.editing {
+            None => true,
+            Some(TreeEditing::Rename(path)) => self.rows.iter().any(|r| {
+                !r.separator && !r.input && marklore_core::backlinks::same_path(&r.entry.path, path)
+            }),
+            Some(TreeEditing::New { parent, child: false }) => {
+                if !self.rows.iter().any(|r| r.input) {
+                    return false;
+                }
+                if self
+                    .focused_folder
+                    .as_deref()
+                    .is_some_and(|f| marklore_core::backlinks::same_path(f, parent))
+                    || self
+                        .top_folders()
+                        .any(|f| marklore_core::backlinks::same_path(f, parent))
+                {
+                    self.find_folder_rows(parent).is_some()
+                } else {
+                    self.rows.iter().any(|r| {
+                        !r.separator
+                            && !r.input
+                            && r.entry.directory
+                            && marklore_core::backlinks::same_path(&r.entry.path, parent)
+                    })
+                }
+            }
+            Some(TreeEditing::New { parent, child: true }) => {
+                self.rows.iter().any(|r| r.input)
+                    && self.rows.iter().any(|r| {
+                        !r.separator
+                            && !r.input
+                            && !r.entry.directory
+                            && marklore_core::backlinks::same_path(&r.entry.path, parent)
+                    })
+            }
+        }
+    }
+
     pub fn refresh_all(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut Context<Shell>) {
         if !moves.is_empty() {
             let moves_str: Vec<(String, String)> = moves
                 .iter()
                 .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
                 .collect();
-            self.expanded = self
-                .expanded
-                .iter()
-                .map(|p| PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), &moves_str)))
-                .collect();
-            self.folded_pages = self
-                .folded_pages
-                .iter()
-                .map(|p| PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), &moves_str)))
-                .collect();
-            self.unlisted_open = self
-                .unlisted_open
-                .iter()
-                .map(|p| PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), &moves_str)))
-                .collect();
-            if let Some(sel) = self.selected_row.take() {
-                self.selected_row = Some(PathBuf::from(treeops::moved_path_of(
-                    &sel.to_string_lossy(),
-                    &moves_str,
-                )));
-            }
-            if let Some(sel) = self.selected_unlisted.take() {
-                self.selected_unlisted = Some(PathBuf::from(treeops::moved_path_of(
-                    &sel.to_string_lossy(),
-                    &moves_str,
-                )));
-            }
-            if let Some(folder) = self.focused_folder.take() {
-                self.focused_folder = Some(PathBuf::from(treeops::moved_path_of(
-                    &folder.to_string_lossy(),
-                    &moves_str,
-                )));
-            }
+            self.remap_paths(&moves_str);
         }
         let roots = &self.roots;
         let outside = self.outside.as_deref();
@@ -706,18 +816,27 @@ impl Tree {
         self.probing = 0;
         self.relisting_folders.clear();
         self.applied_cache_gen.clear();
-        self.children.clear();
         self.folded = FoldedProbes::default();
         self.badges = BadgeDeps::default();
         self.loading.clear();
         self.focus_index_btn = false;
-        let folders: Vec<PathBuf> = self.expanded.iter().map(PathBuf::as_path)
+        let mut folders: Vec<PathBuf> = Vec::new();
+        for p in self
+            .expanded
+            .iter()
+            .map(PathBuf::as_path)
             .chain(self.top_folders().filter(|p| !self.top_folded(p)))
             .chain(self.focused_folder.as_deref())
-            .map(Path::to_owned).collect();
+        {
+            if !folders.iter().any(|existing| marklore_core::backlinks::same_path(existing, p)) {
+                folders.push(p.to_owned());
+            }
+        }
+        self.children
+            .retain(|k, _| folders.iter().any(|f| marklore_core::backlinks::same_path(k, f)));
         // Whether each is still there is found off the UI thread (#T358).
         for folder in folders {
-            self.fetch_listing(folder, true, cx);
+            self.fetch_listing(folder, true, true, cx);
         }
         let folded_tops: Vec<PathBuf> = self.top_folders().filter(|p| self.top_folded(p)).map(Path::to_owned).collect();
         self.probe_folded_roots(folded_tops, cx);
@@ -857,9 +976,18 @@ impl Tree {
             }
         }
         if let Some(TreeEditing::New { parent, child }) = &self.editing {
-            let insert_at = if self.focused_folder.as_ref() == Some(parent) && !*child {
+            let insert_at = if self
+                .focused_folder
+                .as_deref()
+                .is_some_and(|f| marklore_core::backlinks::same_path(f, parent))
+                && !*child
+            {
                 Some((0, 0))
-            } else if let Some(ix) = self.rows.iter().position(|r| !r.separator && &r.entry.path == parent) {
+            } else if let Some(ix) = self
+                .rows
+                .iter()
+                .position(|r| !r.separator && marklore_core::backlinks::same_path(&r.entry.path, parent))
+            {
                 let depth = self.rows[ix].depth + 1;
                 // A folder's new entry goes first in it; a child page after its
                 // note and the pages already under it.
@@ -908,14 +1036,14 @@ impl Tree {
     }
 
     pub fn fetch(&mut self, path: PathBuf, cx: &mut Context<Shell>) {
-        self.fetch_listing(path, false, cx);
+        self.fetch_listing(path, false, false, cx);
     }
 
     /// `quiet`: a folder no longer there, found off the UI thread, is let go
     /// without a message (and stops being the focused folder).
-    fn fetch_listing(&mut self, path: PathBuf, quiet: bool, cx: &mut Context<Shell>) {
+    fn fetch_listing(&mut self, path: PathBuf, quiet: bool, force: bool, cx: &mut Context<Shell>) {
         let Some(list_root) = self.root_for(&path).map(Path::to_owned) else { return };
-        if self.children.contains_key(&path) || !self.loading.insert(path.clone()) { return; }
+        if (!force && self.children.contains_key(&path)) || !self.loading.insert(path.clone()) { return; }
         let epoch = self.listing_epoch;
         let fetch_gen = self.next_cache_gen();
         let folder = path.clone();
@@ -935,11 +1063,18 @@ impl Tree {
                 if other_formats != crate::settings::current().other_formats { tree.loading.remove(&path); return; }
                 tree.loading.remove(&path);
                 let Some((result, has_case_temps, start)) = listed else {
-                    if tree.focused_folder.as_ref() == Some(&path) {
+                    tree.children.retain(|k, _| !marklore_core::backlinks::same_path(k, &path));
+                    tree.expanded.retain(|k| !marklore_core::backlinks::same_path(k, &path));
+                    if tree
+                        .focused_folder
+                        .as_deref()
+                        .is_some_and(|f| marklore_core::backlinks::same_path(f, &path))
+                    {
                         tree.focused_folder = None;
-                        tree.rebuild();
-                        cx.notify();
                     }
+                    tree.rebuild();
+                    shell.reconcile_tree_editing(cx);
+                    cx.notify();
                     return;
                 };
                 let mut recover_folder = None;
@@ -967,7 +1102,9 @@ impl Tree {
                             }
                             cache_updates.push((folder, gen_opt));
                             tree.rebuild();
-                            if let Some(p) = tree.keep_relisted_focus().or(selected) { tree.follow(&p); }
+                            if let Some(p) = tree.editing_target().or_else(|| tree.keep_relisted_focus()).or(selected) {
+                                tree.follow(&p);
+                            }
                         }
                     }
                     Err(e) => shell.show_toast(format!("{}: {e}", marklore_core::paths::display_path(&path)), false, cx),
@@ -978,6 +1115,7 @@ impl Tree {
                 if let Some(folder) = recover_folder {
                     crate::treedialogs::TreeOpJob::enqueue_case_temp_recovery(shell, vec![folder], cx);
                 }
+                shell.reconcile_tree_editing(cx);
                 cx.notify();
                 shell.recheck_badges(again, cx);
             });
@@ -1361,7 +1499,9 @@ impl Tree {
                 }
                 if !cache_updates.is_empty() {
                     tree.rebuild();
-                    if let Some(path) = tree.keep_relisted_focus() { tree.follow(&path); }
+                    if let Some(path) = tree.editing_target().or_else(|| tree.keep_relisted_focus()) {
+                        tree.follow(&path);
+                    }
                     shell.notify_index_views_tree_cache_updated(&cache_updates, cx);
                     if !recovery_folders.is_empty() {
                         crate::treedialogs::TreeOpJob::enqueue_case_temp_recovery(
@@ -1371,6 +1511,7 @@ impl Tree {
                         );
                     }
                 }
+                shell.reconcile_tree_editing(cx);
                 cx.notify();
                 shell.recheck_badges(again, cx);
             });
@@ -1516,6 +1657,44 @@ impl Tree {
 }
 
 impl Shell {
+    fn reconcile_tree_editing(&mut self, cx: &mut Context<Self>) {
+        let Some(tree) = self.tree.as_mut() else { return };
+        if tree.editing.is_none() || !tree.loading.is_empty() || tree.relisting > 0 {
+            return;
+        }
+        if tree.editing_target_present() {
+            if let Some(editing) = tree.editing.clone() {
+                sync_name_prompt_with_editing(&mut self.tree_dialog, &editing);
+            }
+            return;
+        }
+        tree.editing = None;
+        tree.rebuild();
+        let cancelled = matches!(
+            self.tree_dialog,
+            Some(crate::treedialogs::TreeDialog::NamePrompt { .. })
+        );
+        if cancelled {
+            self.tree_dialog = None;
+            let shell = cx.entity().downgrade();
+            let shell_id = shell.entity_id();
+            cx.defer(move |cx| {
+                let Some(handle) = cx
+                    .windows()
+                    .into_iter()
+                    .find(|h| h.read::<Shell, _, _>(cx, |e, _| e.entity_id()).ok() == Some(shell_id))
+                    .or_else(|| cx.windows().into_iter().next())
+                else {
+                    return;
+                };
+                let _ = cx.update_window(handle, |_, window, cx| {
+                    let _ = shell.update(cx, |s, cx| s.restore_focus(window, cx));
+                });
+            });
+        }
+        cx.notify();
+    }
+
     #[cfg(feature = "fast")]
     fn set_tree_drag_fast(&self, pause: bool, cx: &gpui::App) {
         if let Some(ed) = self.editor() {
@@ -2096,9 +2275,9 @@ fn render_tree_row(
         return frame.items_center().child(btn).into_any_element();
     }
     let entry = &row.entry;
-    let renaming = matches!(&tree.editing, Some(TreeEditing::Rename(p)) if *p == entry.path);
+    let renaming = matches!(&tree.editing, Some(TreeEditing::Rename(p)) if marklore_core::backlinks::same_path(p, &entry.path));
     if row.input || renaming {
-        return name_box_row(frame, state, row, renaming, ix);
+        return name_box_row(frame, state, row, renaming);
     }
     let current = ctx.active_row_path.as_deref().is_some_and(|p| {
         marklore_core::backlinks::same_path(p, &entry.path)
@@ -2379,7 +2558,7 @@ fn title_cell(
 
 // library-index.css #tree .tree-name (with .tree-new and summary > .tree-name):
 // a 1px accent border on the paper, 4px 6px padding, 5px radius.
-fn name_box_row(frame: gpui::Div, state: &Shell, row: &Row, renaming: bool, ix: usize) -> AnyElement {
+fn name_box_row(frame: gpui::Div, state: &Shell, row: &Row, renaming: bool) -> AnyElement {
     let p = crate::theme::palette();
     // A row's name starts after its 1 px border, the left pad, the chevron
     // column and its gap; the box's border and 4 px padding come out of that,
@@ -2398,7 +2577,7 @@ fn name_box_row(frame: gpui::Div, state: &Shell, row: &Row, renaming: bool, ix: 
             d.child(icons::icon(Icon::ChevronDown, css::ARROW_SIZE, p.muted))
         });
     let input = div()
-        .id(("tree-name", ix))
+        .id("tree-name")
         .flex_1()
         .min_w_0()
         .h(px(24.0))

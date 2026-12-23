@@ -195,22 +195,16 @@ pub(crate) fn remap_tabs_for_moves(
 ) {
     let mut moved = false;
     for tab in &mut shell.tabs {
+        if tab.is_start() || tab.untitled {
+            continue;
+        }
         let old_str = tab.path.to_string_lossy().into_owned();
         // Matched without touching the disk: the case twins came from the worker.
         let next_str = case_twins.moved_path(&old_str, moves_str);
         let forget_id = open_note_identity_changed(&old_str, &next_str, rewritten_keys);
         if next_str != old_str {
-            let was_index = tab.is_index_page();
-            let next_path = PathBuf::from(&next_str);
-            tab.path = next_path.clone();
-            if let Some(ed) = tab.editor().cloned() {
-                ed.update(cx, |ed, cx| ed.set_file_path(next_path, cx));
-                tab.invalidate_index_heading();
-                tab.sync_index_heading(cx);
-            } else if was_index != tab.is_index_page() {
-                let root = shell.tree.as_ref().and_then(|tree| tree.roots.root_for(&tab.path));
-                tab.sync_lazy_index_heading(root);
-            }
+            let root = shell.tree.as_ref().and_then(|tree| tree.roots.root_for(&PathBuf::from(&next_str)));
+            tab.apply_tree_move(PathBuf::from(&next_str), root, cx);
             moved = true;
         }
         if forget_id && let Some(ed) = tab.editor() {
@@ -462,7 +456,9 @@ pub(super) fn apply_tree_index_rewrite(
 ) {
     shell.forget_saved_identity_of(index, twins, cx);
     let index_str = index.to_string_lossy();
-    for tab in shell.tabs.iter().filter(|tab| twins.under(&tab.path.to_string_lossy(), &index_str)) {
+    let mut lazy_heading = false;
+    for tab in shell.tabs.iter_mut().filter(|tab| twins.under(&tab.path.to_string_lossy(), &index_str)) {
+        if tab.is_lazy() { lazy_heading |= tab.sync_lazy_index_text(text.as_ref()); continue; }
         let Some(ed) = tab.editor() else { continue };
         let id = ed.entity_id();
         if let Some((before, after)) = &text
@@ -478,6 +474,7 @@ pub(super) fn apply_tree_index_rewrite(
             reread_rewritten_editor(&mut shell.disk, id, tab.path.clone(), e.file_text(), cx);
         }
     }
+    if lazy_heading { cx.notify(); }
 }
 
 /// Rereads a rewrite using the editor's text at dispatch as the baseline.
@@ -1297,6 +1294,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 .filter(|&ix| !this_shell.tabs[ix].untitled)
                 .and_then(|ix| Some((ix, this_shell.tabs[ix].editor().cloned()?)));
             let Some((ix, ed)) = tab_ed else {
+                this_shell.abort_save_close(matches!(after, SaveAfter::ConfirmClose(_)), after.is_closing(), window, cx);
                 if let Some(report) = report {
                     report(false, window, cx);
                 }
@@ -1431,7 +1429,9 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 SaveAfter::SaveAsClose(ac) if cur_ix.is_some() => {
                                     finish_after_close(shell, cur_ix, ac, draft_unchanged, false, window, cx);
                                 }
-                                SaveAfter::SaveAsClose(_) => {}
+                                SaveAfter::SaveAsClose(ac) => {
+                                    shell.abort_save_close(false, ac.is_some(), window, cx);
+                                }
                             }
                         }
                         Err((baseline, err, conflict_disk)) => {
@@ -1468,7 +1468,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     }
                                 }
                             } else {
-                                shell.cancel_save_close(closing);
+                                shell.abort_save_close(matches!(after, SaveAfter::ConfirmClose(_)), closing, window, cx);
                                 shell.show_toast(tf!("保存失败：{}", err), false, cx);
                             }
                         }
@@ -1561,6 +1561,8 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 shell.recent_add(&target);
                                 let draft_unchanged = ed.read(cx).file_text() == text;
                                 finish_after_close(shell, Some(cur_ix), after, draft_unchanged, false, window, cx);
+                            } else if closing {
+                                shell.abort_save_close(false, true, window, cx);
                             }
                             cx.notify();
                         }
@@ -2865,10 +2867,8 @@ pub(super) fn finish_tree_op(this_shell: &mut Shell,
     cx: &mut Context<Shell>,
 ) {
     clear_active_task(this_shell, after_close.is_some());
-    if matches!(after_close, Some(crate::shell::AfterClose::Window))
-        && this_shell.request_window_close(window, cx)
-    {
-        this_shell.finish_window_close(window, cx);
+    if matches!(after_close, Some(crate::shell::AfterClose::Window)) {
+        this_shell.finish_close_window(window, cx);
     }
     pump_tree_op_queue(this_shell, window, cx);
 }
@@ -2892,9 +2892,7 @@ pub(super) fn finish_after_close(this_shell: &mut Shell,
     match after {
         crate::shell::AfterClose::Tab => this_shell.continue_batch_close(window, cx),
         crate::shell::AfterClose::Window => {
-            if !defer_window_close && this_shell.request_window_close(window, cx) {
-                this_shell.finish_window_close(window, cx);
-            }
+            if !defer_window_close { this_shell.finish_close_window(window, cx); }
         }
     }
 }

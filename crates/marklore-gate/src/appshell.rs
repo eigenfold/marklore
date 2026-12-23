@@ -815,23 +815,64 @@ impl Shell {
         );
     }
 
+    pub(crate) fn finish_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.request_window_close(window, cx) {
+            self.finish_window_close(window, cx);
+        } else if self.disk.quit_prompt.is_none() {
+            self.cancel_save_close(true);
+        }
+    }
+
+    pub(crate) fn abort_save_close(
+        &mut self,
+        clear_modal: bool,
+        closing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if clear_modal {
+            self.dialog_focus.sync(false, &self.focus, window, cx);
+            if let Some(editor) = self.editor() {
+                editor.update(cx, |e, cx| e.set_shell_modal_open(false, cx));
+            }
+        }
+        if closing {
+            self.cancel_save_close(true);
+            self.restore_focus(window, cx);
+        }
+        if clear_modal || closing {
+            cx.notify();
+        }
+    }
+
     /// `Ctrl+Shift+S` (and saving an untitled note): asks where, then
     /// writes there; the tab then holds that file. `after`: a tab or the
     /// window closing once it is saved.
     pub(crate) fn save_as_dialog(&mut self, ix: usize, after: Option<AfterClose>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(ix) else { return };
+        let Some(tab) = self.tabs.get(ix) else {
+            self.abort_save_close(false, after.is_some(), window, cx);
+            return;
+        };
         if tab.is_generated_folder(cx) {
+            self.abort_save_close(false, after.is_some(), window, cx);
             self.show_toast(t("自动生成的目录为只读视图"), false, cx);
             return;
         }
         if tab.is_lazy()
             && let Err(e) = self.hydrate_tab(ix, window, cx)
         {
+            self.abort_save_close(false, after.is_some(), window, cx);
             self.show_toast(e, false, cx);
             return;
         }
-        let Some(tab) = self.tabs.get(ix) else { return };
-        let Some(ed) = tab.editor() else { return };
+        let Some(tab) = self.tabs.get(ix) else {
+            self.abort_save_close(false, after.is_some(), window, cx);
+            return;
+        };
+        let Some(ed) = tab.editor() else {
+            self.abort_save_close(false, after.is_some(), window, cx);
+            return;
+        };
         let id = ed.entity_id();
         let name = if tab.untitled { t(UNTITLED).to_string() } else { tab.path.file_name().unwrap_or_default().to_string_lossy().into_owned() };
         let req = self.save_as_request(ix, name, cx);

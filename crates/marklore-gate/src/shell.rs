@@ -1326,12 +1326,9 @@ impl Shell {
         self.message = None;
         if matches!(choice, Choice::Save) {
             if let Err(e) = self.hydrate_tab(pending.ix, window, cx) {
-                self.dialog_focus.sync(false, &self.focus, window, cx);
-                if let Some(editor) = self.editor() {
-                    editor.update(cx, |e, cx| e.set_shell_modal_open(false, cx));
-                }
+                self.abort_save_close(true, true, window, cx);
                 self.show_toast(e, false, cx);
-                return cx.notify();
+                return;
             }
             if self.tabs[pending.ix].untitled {
                 self.dialog_focus.sync(false, &self.focus, window, cx);
@@ -1341,7 +1338,9 @@ impl Shell {
                 self.save_as_dialog(pending.ix, Some(pending.after), window, cx);
                 return cx.notify();
             }
-            let Some(ed_id) = self.tabs[pending.ix].editor_id() else { return };
+            let Some(ed_id) = self.tabs[pending.ix].editor_id() else {
+                return self.abort_save_close(true, true, window, cx);
+            };
             let rename_heading = !self.tabs[pending.ix].editor().is_some_and(|e| e.read(cx).is_diff());
             self.enqueue_save_editor(
                 ed_id,

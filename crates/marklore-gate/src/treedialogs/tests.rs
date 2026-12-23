@@ -3380,4 +3380,334 @@ mod suite {
             }
         });
     }
+
+    #[cfg(feature = "shot")]
+    fn lazy_draft_state(path: PathBuf, text: &str, base: &str) -> crate::session::TabState {
+        crate::session::TabState {
+            path,
+            mode: crate::modes::Mode::Read,
+            block: 0,
+            offset_y: 0.0,
+            caret: None,
+            source_top: None,
+            folds: Vec::new(),
+            details: None,
+            generated: false,
+            group_id: None,
+            draft: None,
+            file_draft: Some(crate::session::FileDraftState {
+                text: text.to_string(),
+                base: base.to_string(),
+            }),
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn lazy_file_draft_participates_in_rename_move_trash_and_link_rewrite() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-lazy-draft-ops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        let sub = lib.join("sub");
+        let dest = lib.join("dest").join("deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let target = lib.join("target.md");
+        let other = lib.join("other.md");
+        let inside = sub.join("inside.md");
+        let sub_idx = sub.join("_目录.md");
+        let target_disk = "# Target\n\nbody\n";
+        let other_disk = "# Other\n\nplain\n";
+        let inside_disk = "# Inside\n\n[Ref](../other.md)\n";
+        let idx_disk = "# Sub\n\n- [Inside](inside.md)\n";
+        std::fs::write(&target, target_disk).unwrap();
+        std::fs::write(&other, other_disk).unwrap();
+        std::fs::write(&inside, inside_disk).unwrap();
+        std::fs::write(&sub_idx, idx_disk).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            dir.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let (target_tid, other_tid, inside_tid, idx_tid) = shell
+            .update(&mut cx, |s, _, cx| {
+                let target_tab = s.make_lazy_tab(
+                    target.clone(),
+                    lazy_draft_state(target.clone(), "# Target\n\nunsaved edit\n", target_disk),
+                    cx,
+                );
+                let other_tab = s.make_lazy_tab(
+                    other.clone(),
+                    lazy_draft_state(other.clone(), "# Other\n\n[T](target.md)\nunsaved note\n", other_disk),
+                    cx,
+                );
+                let inside_tab = s.make_lazy_tab(
+                    inside.clone(),
+                    lazy_draft_state(inside.clone(), "# Inside\n\n[Ref](../other.md)\nunsaved move\n", inside_disk),
+                    cx,
+                );
+                let idx_tab = s.make_lazy_tab(
+                    sub_idx.clone(),
+                    lazy_draft_state(sub_idx.clone(), "# Sub\n\n- [Inside](inside.md)\nunsaved index\n", idx_disk),
+                    cx,
+                );
+                let ids = (target_tab.id, other_tab.id, inside_tab.id, idx_tab.id);
+                s.tabs.push(target_tab);
+                s.tabs.push(other_tab);
+                s.tabs.push(inside_tab);
+                s.tabs.push(idx_tab);
+                let drafts = s.collect_open_drafts(cx);
+                assert_eq!(drafts.get(&treeops::path_key(&target.to_string_lossy())).map(String::as_str), Some("# Target\n\nunsaved edit\n"));
+                assert_eq!(drafts.get(&treeops::path_key(&other.to_string_lossy())).map(String::as_str), Some("# Other\n\n[T](target.md)\nunsaved note\n"));
+                ids
+            })
+            .unwrap();
+
+        // 1. Rename target.md while other.md links to it only in its lazy draft.
+        shell
+            .update(&mut cx, |s, w, cx| {
+                enqueue_tree_op(
+                    s,
+                    TreeOpJob::PlanRename {
+                        root: lib.clone(),
+                        folder: lib.clone(),
+                        old_name: "target.md".into(),
+                        typed: "Renamed".into(),
+                        shown: "Target".into(),
+                        origin: None,
+                    },
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                assert!(
+                    matches!(
+                        &s.tree_dialog,
+                        Some(TreeDialog::AskLinks { affected, .. })
+                            if affected.iter().any(|a| marklore_core::backlinks::same_path(&a.path, &other))
+                    ),
+                    "expected lazy draft linker in AskLinks dialog"
+                );
+                s.submit_tree_dialog(w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let renamed_path = shell
+            .update(&mut cx, |s, _, _| {
+                let t_tab = s.tabs.iter().find(|t| t.id == target_tid).unwrap();
+                assert!(t_tab.is_lazy());
+                assert_ne!(t_tab.path, target);
+                assert_eq!(t_tab.lazy_state().unwrap().path, t_tab.path);
+                let t_fd = t_tab.lazy_state().unwrap().file_draft.as_ref().unwrap();
+                assert!(t_fd.text.contains("# Renamed"), "{t_fd:?}");
+                assert!(t_fd.text.contains("unsaved edit"), "{t_fd:?}");
+
+                let o_tab = s.tabs.iter().find(|t| t.id == other_tid).unwrap();
+                assert!(o_tab.is_lazy());
+                let new_name = t_tab.path.file_name().unwrap().to_string_lossy().into_owned();
+                let o_fd = o_tab.lazy_state().unwrap().file_draft.as_ref().unwrap();
+                assert!(!o_fd.text.contains("(target.md)"), "{o_fd:?}");
+                assert!(o_fd.text.contains(&new_name), "{o_fd:?}");
+                assert!(o_fd.text.contains("unsaved note"), "{o_fd:?}");
+                t_tab.path.clone()
+            })
+            .unwrap();
+        assert!(renamed_path.exists());
+
+        // 2. Trash is refused for a lazy tab with unsaved text, and creating a sibling patches the lazy index draft.
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.toast = None;
+                s.start_trash(&inside, "inside.md", false, w, cx);
+                assert!(s.tree_dialog.is_none());
+                assert!(s.toast.is_some());
+                enqueue_tree_op(
+                    s,
+                    TreeOpJob::CreateEntry {
+                        root: lib.clone(),
+                        folder: sub.clone(),
+                        typed: "Added".into(),
+                        is_folder: false,
+                        under: None,
+                    },
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, _, _| {
+                let idx_tab = s.tabs.iter().find(|t| t.id == idx_tid).unwrap();
+                assert!(idx_tab.is_lazy());
+                let fd = idx_tab.lazy_state().unwrap().file_draft.as_ref().unwrap();
+                assert!(fd.text.contains("Added"), "{fd:?}");
+                assert!(fd.text.contains("unsaved index"), "{fd:?}");
+            })
+            .unwrap();
+
+        // 3. Move inside.md deeper into dest/deep so its relative link inside the lazy draft is rewritten.
+        shell
+            .update(&mut cx, |s, w, cx| {
+                enqueue_tree_op(
+                    s,
+                    TreeOpJob::PlanMove {
+                        bounds: lib.clone(),
+                        source_root: lib.clone(),
+                        source: inside.clone(),
+                        dest: dest.clone(),
+                        tree_drop: false,
+                    },
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                if matches!(s.tree_dialog, Some(TreeDialog::AskLinks { .. })) {
+                    s.submit_tree_dialog(w, cx);
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                let i_ix = s.tabs.iter().position(|t| t.id == inside_tid).unwrap();
+                let expected = dest.join("inside.md");
+                assert!(s.tabs[i_ix].is_lazy());
+                assert_eq!(s.tabs[i_ix].path, expected);
+                assert_eq!(s.tabs[i_ix].lazy_state().unwrap().path, expected);
+                let fd = s.tabs[i_ix].lazy_state().unwrap().file_draft.as_ref().unwrap();
+                assert!(fd.text.contains("../../other.md"), "{fd:?}");
+                assert!(fd.text.contains("unsaved move"), "{fd:?}");
+
+                // Hydrating renamed, linker, and moved tabs keeps user text without false conflicts.
+                for tid in [target_tid, other_tid, inside_tid] {
+                    let ix = s.tabs.iter().position(|t| t.id == tid).unwrap();
+                    let ed = s.hydrate_tab(ix, w, cx).unwrap();
+                    assert!(!s.disk.conflicts.contains_key(&ed.entity_id()));
+                    assert!(s.tabs[ix].dirty);
+                }
+                let t_ix = s.tabs.iter().position(|t| t.id == target_tid).unwrap();
+                let o_ix = s.tabs.iter().position(|t| t.id == other_tid).unwrap();
+                let i_ix = s.tabs.iter().position(|t| t.id == inside_tid).unwrap();
+                assert!(s.tabs[t_ix].editor().unwrap().read(cx).file_text().contains("unsaved edit"));
+                assert!(s.tabs[o_ix].editor().unwrap().read(cx).file_text().contains("unsaved note"));
+                assert!(s.tabs[i_ix].editor().unwrap().read(cx).file_text().contains("../../other.md"));
+            })
+            .unwrap();
+
+        // 4. A disk rewrite against the lazy draft's base advances both text and base without a conflict.
+        shell
+            .update(&mut cx, |s, _, cx| {
+                let p = lib.join("disk_rw.md");
+                let mut tab = s.make_lazy_tab(
+                    p.clone(),
+                    lazy_draft_state(p.clone(), "# Old\n\nuser\n", "# Old\n\norig\n"),
+                    cx,
+                );
+                let out = tab.apply_lazy_disk_rewrite(false, Some((&p, "# Old\n\norig\n", "# New\n\norig\n")));
+                assert!(out.changed);
+                assert_eq!(out.skipped_conflicts, 0);
+                let fd = tab.lazy_state().unwrap().file_draft.as_ref().unwrap();
+                assert_eq!(fd.base, "# New\n\norig\n");
+                assert_eq!(fd.text, "# New\n\nuser\n");
+                assert!(tab.dirty);
+            })
+            .unwrap();
+
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn save_before_close_waiting_behind_trash_clears_closing_state() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-save-behind-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("note.md");
+        let other = lib.join("other.md");
+        std::fs::write(&note, "# Note\n\nbody\n").unwrap();
+        std::fs::write(&other, "# Other\n\nbody\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            dir.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let ed_id = shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![other.clone(), note.clone()], w, cx);
+                let ed = s.editor().cloned().unwrap();
+                ed.update(cx, |e, cx| {
+                    e.replace_text_in_memory("# Note\n\nedited\n".into(), cx);
+                });
+                let ed_id = ed.entity_id();
+                s.disk.closing = true;
+                s.disk.quit_after_close = true;
+                s.disk.closing_session = Some(crate::session::Session::default());
+                let note_bg = note.clone();
+                let note_apply = note.clone();
+                enqueue_tree_op(
+                    s,
+                    TreeOpJob::AiNewNote {
+                        write: Box::new(move |_| {
+                            let _ = std::fs::remove_file(&note_bg);
+                            Box::new(move |s, w, cx| {
+                                s.close_trashed_tabs(&note_apply, w, cx);
+                            })
+                        }),
+                    },
+                    w,
+                    cx,
+                );
+                enqueue_tree_op(
+                    s,
+                    TreeOpJob::SaveNote {
+                        editor_id: ed_id,
+                        rename_heading: false,
+                        after: SaveAfter::ConfirmClose(crate::shell::AfterClose::Window),
+                        report: None,
+                    },
+                    w,
+                    cx,
+                );
+                ed_id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                assert!(s.index_of(ed_id).is_none());
+                assert!(!s.disk.closing);
+                assert!(!s.disk.quit_after_close);
+                assert!(s.disk.closing_session.is_none());
+                assert!(s.tab_ext.pending_batch_close.is_empty());
+                assert!(!s.has_pending_save_close());
+                assert!(!s.tree_ops_busy());
+                assert!(s.request_window_close(w, cx));
+            })
+            .unwrap();
+
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

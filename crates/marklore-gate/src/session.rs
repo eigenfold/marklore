@@ -1318,7 +1318,7 @@ impl Shell {
         ix
     }
 
-    fn make_lazy_tab(
+    pub(crate) fn make_lazy_tab(
         &self,
         path: PathBuf,
         state: TabState,
@@ -1545,6 +1545,10 @@ impl Shell {
             match self.hydrate_tab(ix, window, cx) {
                 Ok(_) => return Some(ix),
                 Err(err) => {
+                    if self.tabs[ix].lazy_state().is_some_and(|st| st.file_draft.is_some()) {
+                        self.show_toast(err, false, cx);
+                        return None;
+                    }
                     let closing_group =
                         crate::tabgroups::GroupedTab::group_id(&self.tabs[ix]).map(str::to_owned);
                     self.show_toast(err, false, cx);
