@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Ely GPUI Component contributors. MIT, see THIRD_PARTY.md.
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use gpui::prelude::*;
@@ -198,13 +198,14 @@ impl Tab {
         changed
     }
 
-    /// Keeps `index_heading` for a lazy tab directly from its own draft or file.
-    pub(crate) fn sync_lazy_index_heading(&mut self) -> bool {
+    /// Keeps `index_heading` for a lazy tab directly from its own draft or
+    /// file, a file in the library `root` if it is in one.
+    pub(crate) fn sync_lazy_index_heading(&mut self, root: Option<&Path>) -> bool {
         self.index_heading_rev = None;
         let heading = match self.lazy_state() {
             Some(st) if self.is_index_page() => match &st.file_draft {
                 Some(draft) => marklore_core::treeops::leading_heading(&draft.text).map(|h| h.title),
-                None => marklore_core::library::file_leading_heading(&self.path),
+                None => marklore_core::library::leading_heading_in(root, &self.path),
             },
             _ => None,
         };

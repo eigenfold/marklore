@@ -4,7 +4,7 @@
 //! rules are here. The rows of the contents lists (index page, start page)
 //! report to the card themselves ([`ContentsRow`]).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -200,8 +200,9 @@ pub(crate) fn wait_to_peek<T: 'static>(
 pub(crate) struct ContentsRow {
     peek: WeakEntity<NotePeek>,
     source: PeekSourceKind,
-    path: PathBuf,
-    library_root: Option<PathBuf>,
+    /// The note the row shows and its library folder. The place in the list
+    /// names the row, so the row under the pointer can come to show another.
+    note: Rc<RefCell<(PathBuf, Option<PathBuf>)>>,
     /// Where the row was last painted. A row that is no longer drawn keeps
     /// its bounds here, but the window forgets its hitbox.
     place: Rc<Cell<Option<(HitboxId, Bounds<Pixels>)>>>,
@@ -226,15 +227,19 @@ impl ContentsRow {
             return None;
         }
         let source = PeekSourceKind::ContentsRow { list, key: key.to_string() };
-        // The row under the pointer keeps its cell when the list is drawn
-        // again: a card that opens later finds where the row is now.
+        // The row under the pointer keeps its cells when the list is drawn
+        // again: a card that opens later finds where the row is now, and
+        // which note it shows.
         let hovered = peek.read(cx).contents.hovered.as_ref();
-        let place = hovered.filter(|row| row.source == source).map(|row| row.place.clone()).unwrap_or_default();
+        let (note, place) = hovered
+            .filter(|row| row.source == source)
+            .map(|row| (row.note.clone(), row.place.clone()))
+            .unwrap_or_default();
+        *note.borrow_mut() = (path.to_path_buf(), library_root);
         Some(Self {
             peek: peek.downgrade(),
             source,
-            path: path.to_path_buf(),
-            library_root,
+            note,
             place,
             location: PeekLocation::Top,
             surface: ContentsSurface::Page,
@@ -338,10 +343,11 @@ impl ContentsRow {
         } else {
             PeekPlacement::InlineRect(row_bounds)
         };
+        let (path, library_root) = self.note.borrow().clone();
         Some(PeekRequest {
             placement,
-            path: self.path,
-            library_root: self.library_root,
+            path,
+            library_root,
             location: self.location,
             trigger: PeekTrigger::ListCtrlHover,
             source: self.source,
@@ -410,13 +416,14 @@ impl NotePeek {
             && row.bounds_under(pointer, window).is_some()
             && let Some(delay) = self.list_peek_delay()
         {
+            let path = row.note.borrow().0.clone();
             let task = after_rest(delay, Some(row.surface), window, cx, move |this, pointer, window, cx| {
                 let _ = this.update(cx, |p, cx| {
                     if p.contents.wait.finish_wait(&row.source)
                         && let Some(pos) = pointer
                         && !p.contains_pointer(pos)
                         && let Some(current) = p.contents.hovered.as_ref()
-                        && current.source == row.source && current.path == row.path
+                        && current.source == row.source && current.note.borrow().0 == path
                         && let Some(req) = current.clone().request(pos, window)
                     {
                         let surface = current.surface;
@@ -575,8 +582,7 @@ mod tests {
         let row = ContentsRow {
             peek: WeakEntity::new_invalid(),
             source: PeekSourceKind::ContentsRow { list: EntityId::from(1u64), key: "a".into() },
-            path: "a.md".into(),
-            library_root: None,
+            note: Rc::new(RefCell::new(("a.md".into(), None))),
             place: Rc::default(),
             location: PeekLocation::Top,
             surface: ContentsSurface::Page,

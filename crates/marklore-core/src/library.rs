@@ -889,6 +889,15 @@ pub fn file_leading_heading(path: &Path) -> Option<String> {
     heading(&String::from_utf8_lossy(&buf))
 }
 
+/// [`file_leading_heading`] of a file in the library `root` (`None`: of no
+/// library), found as opening it would: a folder above it that has become a
+/// link is not followed.
+pub fn leading_heading_in(root: Option<&Path>, path: &Path) -> Option<String> {
+    let Some(root) = root else { return file_leading_heading(path) };
+    let relative = relative_to_root(root, path).ok()?;
+    file_leading_heading(&resolve(root, &relative).ok()?)
+}
+
 /// A folder's display name: the leading `#` heading of its own index file,
 /// if it has one (else it shows its name on disk). Reads only the start of
 /// the index file.
@@ -2574,6 +2583,24 @@ mod tests {
         assert_eq!(file_leading_heading(&empty), None);
         assert_eq!(file_leading_heading(&dir.join("missing.md")), None);
         assert_eq!(file_leading_heading(&dir), None);
+        assert_eq!(leading_heading_in(Some(&dir), &summary).as_deref(), Some("Summary Heading"));
+        assert_eq!(leading_heading_in(None, &summary).as_deref(), Some("Summary Heading"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leading_heading_in_does_not_follow_a_folder_replaced_by_a_link() {
+        let dir = std::env::temp_dir().join(format!("marklore-linked-heading-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (lib, outside) = (dir.join("lib"), dir.join("outside"));
+        fs::create_dir_all(&lib).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("SUMMARY.md"), "# Outside\n").unwrap();
+        std::os::unix::fs::symlink(&outside, lib.join("folder")).unwrap();
+        let note = lib.join("folder").join("SUMMARY.md");
+        assert_eq!(file_leading_heading(&note).as_deref(), Some("Outside"));
+        assert_eq!(leading_heading_in(Some(&lib), &note), None);
         let _ = fs::remove_dir_all(&dir);
     }
 

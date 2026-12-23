@@ -208,7 +208,8 @@ pub(crate) fn remap_tabs_for_moves(
                 tab.invalidate_index_heading();
                 tab.sync_index_heading(cx);
             } else if was_index != tab.is_index_page() {
-                tab.sync_lazy_index_heading();
+                let root = shell.tree.as_ref().and_then(|tree| tree.roots.root_for(&tab.path));
+                tab.sync_lazy_index_heading(root);
             }
             moved = true;
         }

@@ -1382,7 +1382,16 @@ impl Shell {
     }
 
     pub(crate) fn close_prompt_message(&self, ix: usize) -> String {
-        let mut msg = crate::tabbar_ext::tab_display_name(&self.tabs[ix]);
+        let tab = &self.tabs[ix];
+        let mut msg = crate::tabbar_ext::tab_display_name(tab);
+        let shared = self.tabs.iter().any(|t| t.id != tab.id && crate::tabbar_ext::tab_display_name(t) == msg);
+        if shared && tab.is_note_tab() && !tab.untitled {
+            msg.push('\n');
+            msg.push_str(&match self.library_root_for(&tab.path) {
+                Some(root) => crate::tree::library_path(Some(root), &tab.path),
+                None => crate::ai_settings::plain(&tab.path),
+            });
+        }
         if let Some(error) = &self.message { msg.push('\n'); msg.push_str(error); }
         msg
     }

@@ -868,6 +868,7 @@ impl Shell {
             })
             .collect();
         let plan = plan(&batch, &roots, &paths);
+        self.reread_lazy_headings(&batch, cx);
         let mut moved_pairs = Vec::new();
         let mut root_changed = false;
         for (ix, to) in &plan.moved {
@@ -1012,6 +1013,50 @@ impl Shell {
                 }
                 shell.disk.batches += 1;
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Reads the headings of the index pages `batch` touched again, off the
+    /// UI thread, for tabs that have not loaded their page yet.
+    fn reread_lazy_headings(&self, batch: &Batch, cx: &mut Context<Self>) {
+        let touched = |path: &Path| {
+            batch.rescan
+                || batch.changes.iter().any(|c| {
+                    same_path(path, &c.path) || c.action != Action::Modified && is_within(&c.path, path)
+                })
+        };
+        let pages: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|t| t.is_index_page() && t.lazy_state().is_some_and(|st| st.file_draft.is_none()))
+            .filter(|t| touched(&t.path))
+            .map(|t| (t.id, t.path.clone(), self.library_root_for(&t.path).map(Path::to_path_buf)))
+            .collect();
+        if pages.is_empty() {
+            return;
+        }
+        let read = cx.background_executor().spawn(async move {
+            pages
+                .into_iter()
+                .map(|(id, path, root)| {
+                    let heading = marklore_core::library::leading_heading_in(root.as_deref(), &path);
+                    (id, path, heading)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let headings = read.await;
+            let _ = this.update(cx, |shell, cx| {
+                for (id, path, heading) in headings {
+                    if let Some(tab) = shell.tabs.iter_mut().find(|t| t.id == id && t.is_lazy() && t.path == path)
+                        && tab.index_heading != heading
+                    {
+                        tab.index_heading = heading;
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
