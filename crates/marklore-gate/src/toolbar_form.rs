@@ -836,10 +836,9 @@ impl Editor {
             FormKind::Anchor => return None,
         };
         let mut card = Dialog::new("toolbar-form")
-            .relative()
             .title(form.kind.title())
             .child(fields)
-            .child(crate::floating::record_bounds(form.bounds.clone(), None));
+            .record_bounds(form.bounds.clone());
         if form.kind == FormKind::Table {
             let mut checks = div().flex().flex_col();
             for (which, id, checked, label) in [

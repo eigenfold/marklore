@@ -288,7 +288,6 @@ pub(super) fn render_repair_dialog_card(
     let step_cand = actions.on_step_candidate;
 
     let card = Dialog::new("repair-dialog")
-        .relative()
         .title(title)
         .description(desc)
         .footer(footer)
@@ -309,7 +308,7 @@ pub(super) fn render_repair_dialog_card(
             }
         })
         .child(body)
-        .child(crate::floating::record_bounds(dlg.bounds.clone(), None));
+        .record_bounds(dlg.bounds.clone());
 
     ModalFrame::new("repair-dialog", ModalPlacement::Centered, card).into_any_element()
 }

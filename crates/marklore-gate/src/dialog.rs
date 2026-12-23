@@ -37,6 +37,7 @@ use gpui::{
 };
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
+use crate::floating::{BoundsCell, record_bounds};
 use crate::shell_style::space;
 use crate::smooth_scroll::{SmoothScroller, bring_into_view_shift, wheel_for_scroller};
 
@@ -433,6 +434,7 @@ pub struct Dialog {
     title: Option<AnyElement>,
     description: Option<SharedString>,
     footer: Option<AnyElement>,
+    bounds: Option<BoundsCell>,
     children: Vec<AnyElement>,
     close: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
     escape: Option<Box<dyn Fn(&mut Window, &mut App)>>,
@@ -473,6 +475,7 @@ impl Dialog {
             title: None,
             description: None,
             footer: None,
+            bounds: None,
             children: Vec::new(),
             close: None,
             escape: None,
@@ -496,6 +499,13 @@ impl Dialog {
 
     pub(crate) fn header(mut self, el: impl IntoElement) -> Self {
         self.title = Some(el.into_any_element());
+        self
+    }
+
+    /// Stores where the card was painted in `cell`. A child cannot do this: it
+    /// is laid out in a row of its own.
+    pub(crate) fn record_bounds(mut self, cell: BoundsCell) -> Self {
+        self.bounds = Some(cell);
         self
     }
 
@@ -638,6 +648,7 @@ impl RenderOnce for Dialog {
             title,
             description,
             footer,
+            bounds,
             mut children,
             close,
             escape,
@@ -689,6 +700,10 @@ impl RenderOnce for Dialog {
             #[cfg(not(feature = "shot"))]
             d
         });
+
+        if let Some(cell) = bounds {
+            card = card.relative().child(record_bounds(cell, None));
+        }
 
         if let Some(on_close) = close {
             let hover_bg = p.hover;
