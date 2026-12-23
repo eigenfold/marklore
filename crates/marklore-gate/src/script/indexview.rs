@@ -261,16 +261,6 @@ pub(super) fn try_step(
             let top = ed.list.logical_scroll_top();
             Ok(format!("{}:{:.1}", top.item_ix, f32::from(top.offset_in_item)))
         },
-        "start-toggle" => {
-            let closed = handle
-                .0
-                .update(cx, |s, _, cx| {
-                    s.start_contents.update(cx, |sc, cx| sc.toggle_by_title(arg.trim(), cx))
-                })
-                .map_err(|e| e.to_string())??;
-            Ok(format!("closed={closed}"))
-        },
-        "ix-toggle" => handle.update(cx, |ed, _, cx| ed.toggle_index_fold_by_title(arg.trim(), cx))?,
     )
 }
 
@@ -632,33 +622,6 @@ pub(super) async fn open_trace(
 }
 
 const WAIT_TIMEOUT_SECS: u64 = 15;
-
-pub(super) async fn wait_start_idle(
-    root: gpui::WindowHandle<Shell>,
-    any: AnyWindowHandle,
-    cx: &mut AsyncApp,
-) {
-    let start = std::time::Instant::now();
-    cx.update(|cx| draw(any, cx));
-    loop {
-        let ready = cx.update(|cx| {
-            root.read(cx)
-                .ok()
-                .is_none_or(|s| s.start_contents.read(cx).is_idle())
-        });
-        if ready {
-            cx.update(|cx| draw(any, cx));
-            log(&format!("start-wait → {:.2}ms", start.elapsed().as_secs_f64() * 1000.0));
-            return;
-        }
-        if start.elapsed() > Duration::from_secs(WAIT_TIMEOUT_SECS) {
-            log("start-wait → ERROR timed out");
-            return;
-        }
-        cx.background_executor().timer(STEP_INTERVAL).await;
-        cx.update(|cx| draw(any, cx));
-    }
-}
 
 pub(super) async fn wait_idle(
     root: gpui::WindowHandle<Shell>,

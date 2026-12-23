@@ -1451,30 +1451,6 @@ impl StartContents {
     }
 
     #[cfg(feature = "shot")]
-    pub(crate) fn is_idle(&self) -> bool {
-        !self.rows_dirty
-            && self
-                .roots
-                .iter()
-                .all(|r| !matches!(self.loaded.get(r), None | Some(Loaded::Loading)))
-            && !self.loaded.values().any(|v| matches!(v, Loaded::Loading))
-    }
-
-    #[cfg(feature = "shot")]
-    pub(crate) fn toggle_by_title(&mut self, title: &str, cx: &mut Context<Self>) -> Result<bool, String> {
-        let Some((fk, closed)) = self
-            .flat_rows
-            .iter()
-            .find(|r| r.title == title && r.expandable)
-            .map(|r| (r.fold_key.clone(), r.closed))
-        else {
-            return Err(format!("expandable start row {title:?} not found"));
-        };
-        self.set_closed(fk, !closed, cx);
-        Ok(!closed)
-    }
-
-    #[cfg(feature = "shot")]
     pub(crate) fn script_state(&self) -> String {
         let (offset, content, view) = crate::scrollbar::estimated_metrics(&self.list);
         let thumb = self.scrollbar.snapshot().map_or_else(

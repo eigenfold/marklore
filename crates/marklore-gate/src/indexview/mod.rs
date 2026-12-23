@@ -2636,27 +2636,6 @@ impl Editor {
     pub(crate) fn pending_index_title_note_text(&self) -> Option<String> {
         actions::pending_index_title_note_text(self)
     }
-
-    #[cfg(feature = "shot")]
-    pub(crate) fn toggle_index_fold_by_title(
-        &mut self,
-        title: &str,
-        cx: &mut Context<Self>,
-    ) -> Result<String, String> {
-        let found = self.index_view.as_ref().and_then(|ix| {
-            ix.slots.iter().find_map(|s| match s {
-                IndexSlot::Entry(r) if r.title == title && r.expandable => {
-                    Some((r.fold_key.clone(), r.default_closed, r.child_path.clone(), r.closed))
-                }
-                _ => None,
-            })
-        });
-        let Some((fk, def_closed, child_path, was_closed)) = found else {
-            return Err(format!("expandable index row {title:?} not found"));
-        };
-        actions::toggle_index_fold(self, &fk, def_closed, child_path, cx);
-        Ok(format!("closed={}", !was_closed))
-    }
 }
 
 /// The bytes of line `line` of `text`, without its line ending. Lines count
