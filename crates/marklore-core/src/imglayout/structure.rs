@@ -998,6 +998,29 @@ mod tests {
     }
 
     #[test]
+    fn deleting_one_item_and_splitting_another_after_image_removal_keeps_the_list_tight() {
+        for eol in ["\n", "\r\n"] {
+            let src = "- ![A](a.png)\n\n  xy\n- [ref]: /url\n  _b_\n- last\n\n[go][ref]\n".replace('\n', eol);
+            let mut doc = Document::open(&src);
+            assert_eq!(doc.save(), src);
+            let line = ImageLine { block: 0, steps: vec![Step::List(0, 0)], cell: None };
+            let at = ImagePlace { line: line.clone(), index: 0 };
+            remove_image(&doc, at, Document::open).expect("removal").apply(&mut doc);
+            let last = ImageLine { block: 0, steps: vec![Step::List(2, 0)], cell: None };
+            let caret = doc.delete_range(&last, 0, "last".len());
+            let caret = doc.join_backward(&caret).expect("join deleted item into previous");
+            doc.join_backward(&caret).expect("remove empty paragraph");
+            doc.enter(&crate::edit::Caret { path: line, at: 1 });
+            let saved = doc.save();
+            assert_eq!(saved, "- x\n- y\n- [ref]: /url\n  _b_\n\n[go][ref]\n".replace('\n', eol));
+            let back = Document::open(&saved);
+            assert!(matches!(back.blocks[0].block, Block::List { tight: true, .. }), "{saved:?}");
+            assert_eq!(back.blocks[0].block, doc.blocks[0].block);
+            assert_eq!(back.flat(&ImageLine::top(1)).unwrap().link_ranges()[0].1.dest, "/url");
+        }
+    }
+
+    #[test]
     fn splitting_a_sibling_after_removing_a_task_image_keeps_the_list_tight() {
         for eol in ["\n", "\r\n"] {
             let src = "- [x] ![A](a.png)\n\n  - Sub\n- ab\n".replace('\n', eol);

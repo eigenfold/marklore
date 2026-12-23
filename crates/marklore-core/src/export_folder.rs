@@ -1146,7 +1146,6 @@ pub(crate) fn stage_html_folder_with_assets(
             max_html_bytes: MAX_EXPORT_BYTES,
             continue_on_image_error: true,
             note_label: Some(meta.note.title.clone()),
-            raw_link_kept: Vec::new(),
             left_out_closers: Vec::new(),
             section_spans: crate::export::body_section_spans(&note_opts, source, rest_src),
         };
@@ -1332,7 +1331,6 @@ pub(crate) fn stage_html_folder_with_assets(
                 max_html_bytes: MAX_EXPORT_BYTES,
                 continue_on_image_error: true,
                 note_label: Some(fm.title.clone()),
-                raw_link_kept: Vec::new(),
                 left_out_closers: Vec::new(),
                 section_spans: crate::export::body_section_spans(&idx_opts, source, rest_src),
             };

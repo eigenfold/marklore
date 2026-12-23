@@ -330,11 +330,19 @@ impl<'a> Containers<'a> {
         self.0.borrow_mut().container(from).map(|(_, _, end)| end - from)
     }
 
-    /// `parse(&src[from..from + len])` reusing this scan's kept closes.
-    pub(crate) fn parse_at(&self, from: usize) -> Option<Vec<Column>> {
+    /// `parse(&body_src[from..from + len])` locating the container on this
+    /// scan's text and slicing each column body from `body_src` (which must
+    /// share byte offsets with the scanned text).
+    pub(crate) fn parse_at(&self, from: usize, body_src: &str) -> Option<Vec<Column>> {
         let mut scan = self.0.borrow_mut();
         let (columns, _, _) = scan.container(from)?;
-        Some(scan.extract_columns(columns))
+        columns
+            .into_iter()
+            .map(|(open, close, width)| {
+                let body = body_src.get(scan.body(open, close))?.to_owned();
+                Some(Column { width, body })
+            })
+            .collect()
     }
 }
 

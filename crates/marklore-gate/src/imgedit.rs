@@ -1228,15 +1228,26 @@ impl Editor {
             if col == 0 {
                 return None;
             }
-            let path = (line.block..line.block + blocks).rev().find_map(|block| self.doc.text_paths_in(block).pop())?;
+            let path = (line.block..line.block + blocks).rev().find_map(|block| {
+                self.doc
+                    .text_paths_in(block)
+                    .into_iter()
+                    .rev()
+                    .find(|p| !self.doc.is_folded_away(p))
+            })?;
             return Some(Caret { at: len(&path)?, path });
         }
-        if let Some(len) = len(line) {
+        if !self.doc.is_folded_away(line) && let Some(len) = len(line) {
             let at = if row_stays { self.image_atom_offset(at).unwrap_or(len) } else { 0 };
             return Some(Caret { path: line.clone(), at });
         }
         let (_, holder) = line.steps.split_last()?;
-        let texts = self.doc.text_paths_in(line.block);
+        let texts: Vec<_> = self
+            .doc
+            .text_paths_in(line.block)
+            .into_iter()
+            .filter(|p| !self.doc.is_folded_away(p))
+            .collect();
         let next = texts.iter().find(|path| *path > line);
         let prev = texts.iter().rev().find(|path| *path < line);
         if let Some(path) = next.filter(|path| prev.is_none() || path.steps.starts_with(holder)) {
@@ -1275,7 +1286,12 @@ impl Editor {
             self.caret = removed
                 .and_then(|removed| self.landing_after_image(removed))
                 .or_else(|| {
-                    let leaves = self.doc.leaf_paths();
+                    let leaves: Vec<_> = self
+                        .doc
+                        .leaf_paths()
+                        .into_iter()
+                        .filter(|p| !self.doc.is_folded_away(p))
+                        .collect();
                     let path = leaves.iter().find(|p| p.block >= block).or(leaves.first())?.clone();
                     Some(Caret { path, at: 0 })
                 })
@@ -2892,6 +2908,46 @@ mod tests {
                     assert_eq!(ed.file_text(), removed);
                 });
             }
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn removing_an_image_never_lands_the_caret_in_a_folded_body() {
+        use marklore_core::edit::Step;
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            // Collapsed columns: left column holds a closed <details>, right holds the removed image.
+            let col_src = "<div class=\"columns\">\n<div class=\"column\">\n\n<details>\n<summary>Sum</summary>\n\nHidden\n\n</details>\n\n</div>\n<div class=\"column\">\n\n![A](a.png)\n\n</div>\n</div>\n";
+            let col_ed = crate::editor::state_tests::test_editor("fold-col.md".into(), col_src, cx);
+            col_ed.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let line = TextPath { block: 0, steps: vec![Step::Column(1, 0)], cell: None };
+                ed.select_image(ImagePlace { line, index: 0 }, cx);
+                ed.delete_forward(cx);
+                assert_ne!(ed.file_text(), col_src);
+                assert!(!ed.doc.is_folded_away(&ed.caret.path), "caret folded: {:?}", ed.caret);
+                assert_eq!(
+                    ed.caret,
+                    Caret { path: TextPath { block: 0, steps: vec![Step::Details(0)], cell: None }, at: 3 }
+                );
+            });
+
+            // Quote holding a closed <details> followed by the removed image.
+            let q_src = "> <details>\n> <summary>Sum</summary>\n>\n> Hidden\n>\n> </details>\n>\n> ![A](a.png)\n";
+            let q_ed = crate::editor::state_tests::test_editor("fold-quote.md".into(), q_src, cx);
+            q_ed.update(cx, |ed, cx| {
+                ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                let line = TextPath { block: 0, steps: vec![Step::Quote(1)], cell: None };
+                ed.select_image(ImagePlace { line, index: 0 }, cx);
+                ed.delete_forward(cx);
+                assert_ne!(ed.file_text(), q_src);
+                assert!(!ed.doc.is_folded_away(&ed.caret.path), "caret folded: {:?}", ed.caret);
+                assert_eq!(
+                    ed.caret,
+                    Caret { path: TextPath { block: 0, steps: vec![Step::Quote(0), Step::Details(0)], cell: None }, at: 3 }
+                );
+            });
         });
     }
 

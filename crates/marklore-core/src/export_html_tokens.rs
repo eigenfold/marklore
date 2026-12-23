@@ -39,6 +39,7 @@ pub(super) struct HtmlTokens<'a> {
     tag_ends: Option<HashMap<usize, usize>>,
     whole_block: bool,
     comment_close_missing: bool,
+    script_comment_close: CommentCloseCache,
 }
 
 impl<'a> HtmlTokens<'a> {
@@ -49,6 +50,7 @@ impl<'a> HtmlTokens<'a> {
             tag_ends: None,
             whole_block: false,
             comment_close_missing: false,
+            script_comment_close: CommentCloseCache::default(),
         }
     }
 
@@ -101,7 +103,7 @@ impl<'a> HtmlTokens<'a> {
             if self.whole_block && !closing && !self_close
                 && (name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style"))
             {
-                self.pos = skip_raw_close(src.as_bytes(), self.pos, name.as_bytes());
+                self.pos = skip_raw_close(src.as_bytes(), self.pos, name.as_bytes(), &mut self.script_comment_close);
                 return Some(HtmlToken { start, end: self.pos, tag: None });
             }
             let tag = (!name.starts_with(['!', '?'])).then_some(HtmlTag { name, closing, self_close });
@@ -249,34 +251,53 @@ fn count_comment_bytes(_bytes: usize) {
     COMMENT_BYTES.set(COMMENT_BYTES.get() + _bytes);
 }
 
+#[derive(Default)]
+struct CommentCloseCache {
+    /// Next `-->` at or after an earlier search position:
+    /// `None` = not searched past current position yet,
+    /// `Some(None)` = no `-->` in the rest of the input,
+    /// `Some(Some(end))` = next `-->` starts at `end`.
+    next: Option<Option<usize>>,
+}
+
+impl CommentCloseCache {
+    fn find(&mut self, bytes: &[u8], from: usize) -> Option<usize> {
+        match self.next {
+            Some(None) => return None,
+            Some(Some(end)) if end >= from => return Some(end),
+            _ => {}
+        }
+        let close = find_bytes(&bytes[from..], b"-->");
+        count_comment_bytes(close.unwrap_or(bytes.len().saturating_sub(from)));
+        let found = close.map(|rel| from + rel);
+        self.next = Some(found);
+        found
+    }
+}
+
 /// One past the matching `</tag …>` closing a raw-text element starting at
 /// `from`, or `bytes.len()` when unclosed (or for `<plaintext>`).
-fn skip_raw_close(bytes: &[u8], from: usize, tag: &[u8]) -> usize {
+fn skip_raw_close(bytes: &[u8], from: usize, tag: &[u8], comment_close: &mut CommentCloseCache) -> usize {
     if tag == b"plaintext" {
         return bytes.len();
     }
     let is_script = tag.eq_ignore_ascii_case(b"script");
-    let mut comment_close_missing = false;
     let mut checked_comment_end = 0usize;
     let mut i = from;
     while i + 2 + tag.len() < bytes.len() {
         if is_script
-            && !comment_close_missing
             && i + 4 > checked_comment_end
             && bytes[i..].starts_with(b"<!--")
         {
-            let close = find_bytes(&bytes[i + 4..], b"-->");
-            count_comment_bytes(close.unwrap_or(bytes.len() - i - 4));
-            match close {
-                Some(rel) => {
-                    let end = i + 4 + rel;
+            match comment_close.find(bytes, i + 4) {
+                Some(end) => {
                     if script_comment_opens_before_close(&bytes[i + 4..end]) {
                         i = end + 3;
                         continue;
                     }
                     checked_comment_end = end;
                 }
-                None => comment_close_missing = true,
+                None => checked_comment_end = bytes.len(),
             }
         }
         if bytes[i] == b'<'
@@ -308,6 +329,7 @@ pub fn scan_html_parts(
     let mut pos = 0;
     let mut text_start = 0;
     let mut comment_close_missing = false;
+    let mut script_comment_close = CommentCloseCache::default();
     while pos < bytes.len() {
         let Some(rel) = s[pos..].find('<') else {
             break;
@@ -343,7 +365,7 @@ pub fn scan_html_parts(
         let slice = &s[lt..=end];
         if let Some((closing, tag, _, self_close)) = tag_name_and_rest(slice.trim()) {
             if !closing && !self_close && raw_tags.contains(&tag.as_str()) {
-                pos = skip_raw_close(bytes, end + 1, tag.as_bytes());
+                pos = skip_raw_close(bytes, end + 1, tag.as_bytes(), &mut script_comment_close);
                 text_start = pos;
                 continue;
             }
