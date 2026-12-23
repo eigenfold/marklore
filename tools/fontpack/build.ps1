@@ -4,6 +4,7 @@ param(
   [string]$Root
 )
 $ErrorActionPreference = 'Stop'
+$Root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
 . "$PSScriptRoot\fontinfo.ps1"
 $u = Join-Path $Root 'upstream'
 $rel = Join-Path $Root 'release'
