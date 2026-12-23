@@ -1003,15 +1003,26 @@ fn item_spans(text: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// A lifted child leaves the prefix and suffix of its container in separate
-/// entries. Match each against its own end, even when both ends read alike.
-pub(crate) fn merge_split_end(source: &str, origin: &Block, node: &Block, suffix: bool) -> Option<String> {
-    let (old, len, quotes) = match (origin, node) {
-        (Block::List { items, .. }, Block::List { items: rest, .. }) => (items.len(), rest.len(), 0),
-        (Block::Quote(items), Block::Quote(rest)) => (items.len(), rest.len(), 1),
+/// How many children of the container `origin` a block split off from it holds.
+pub(crate) fn split_len(origin: &Block, block: &Block) -> usize {
+    match (origin, block) {
+        (Block::List { .. }, Block::List { items, .. }) => items.len(),
+        (Block::Quote(_), Block::Quote(children)) => children.len(),
+        _ => 1,
+    }
+}
+
+/// Lifted children leave the rest of their container in separate entries.
+/// Merge the entry that starts at child `at` with its own part of the
+/// source, even when children of two entries read alike.
+pub(crate) fn merge_split_part(source: &str, origin: &Block, node: &Block, at: usize) -> Option<String> {
+    let quotes = match (origin, node) {
+        (Block::List { .. }, Block::List { .. }) => 0,
+        (Block::Quote(_), Block::Quote(_)) => 1,
         _ => return None,
     };
-    if len == 0 || len >= old {
+    let (old, end) = (split_len(origin, origin), at + split_len(origin, node));
+    if at == end || end > old || end - at == old {
         return None;
     }
     let mut depth = 0usize;
@@ -1032,23 +1043,41 @@ pub(crate) fn merge_split_end(source: &str, origin: &Block, node: &Block, suffix
     if spans.len() != old {
         return None;
     }
-    let part = if suffix {
-        let at = spans[old - len].start;
-        &source[source[..at].rfind('\n').map_or(0, |i| i + 1)..]
-    } else {
-        item_body(&source[..spans[len - 1].end], quotes)
-    };
+    let body_end = |i: usize| item_body(&source[..spans[i].end], quotes).len();
+    let mut from = 0;
+    if at > 0 {
+        // A definition above a quoted paragraph stands before its span.
+        from = body_end(at - 1);
+        from += source[from..].find('\n')? + 1;
+        while let Some(len) = source[from..].find('\n').filter(|&len| is_blank_in(&source[from..from + len], quotes)) {
+            from += len + 1;
+        }
+    }
+    let to = if end == old { source.len() } else { body_end(end - 1) };
+    let part = source.get(from..to)?;
     let parsed = crate::read::parse_blocks(part);
     let [base] = parsed.as_slice() else { return None };
+    // Moved or replaced children do not come from this part.
+    let shares = |with: &Block| match (with, node) {
+        (Block::List { items: a, .. }, Block::List { items: b, .. }) => a.iter().any(|x| b.contains(x)),
+        (Block::Quote(a), Block::Quote(b)) => a.iter().any(|x| b.contains(x)),
+        _ => false,
+    };
+    if !shares(base) && shares(origin) {
+        return None;
+    }
     Some(merge_with_defs(part, base, node, false))
+}
+
+fn is_blank_in(line: &str, quotes: usize) -> bool {
+    line.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'>')) && line.matches('>').count() <= quotes
 }
 
 /// An item without the blank lines under it, which belong to the gap. In a quote they hold `>`.
 fn item_body(text: &str, quotes: usize) -> &str {
     let mut text = text.trim_end_matches(['\r', '\n']);
     while let Some(at) = text.rfind('\n')
-        && text[at + 1..].bytes().all(|b| matches!(b, b' ' | b'\t' | b'>'))
-        && text[at + 1..].matches('>').count() <= quotes
+        && is_blank_in(&text[at + 1..], quotes)
     {
         text = text[..at].trim_end_matches(['\r', '\n']);
     }
@@ -1098,11 +1127,29 @@ impl<'a> ByteToChar<'a> {
 
 type Item<'a> = (char, usize, &'a crate::model::ListItem);
 
-fn own_text<'a>(items: &[Item<'a>]) -> Vec<(char, usize, Option<bool>, bool, Vec<&'a Block>)> {
+/// An item without its nested lists, which only leave their place.
+fn own_text<'a>(items: &[Item<'a>]) -> Vec<(char, usize, Option<bool>, bool, Vec<Option<&'a Block>>)> {
     items.iter().map(|&(marker, quotes, item)| {
-        let own = item.blocks.iter().filter(|b| !matches!(b, Block::List { .. })).collect();
+        let own = item.blocks.iter().map(|b| (!matches!(b, Block::List { .. })).then_some(b)).collect();
         (marker, quotes, item.task, item.task_gap_removed, own)
     }).collect()
+}
+
+/// Between the items that are equal as a whole, pair those whose own text is
+/// equal and only a nested list changed.
+fn with_own_text_matches(
+    old: &[Item<'_>], new: &[Item<'_>], equal: Vec<(usize, usize, usize)>,
+) -> Option<Vec<(usize, usize, usize)>> {
+    let (was, now) = (own_text(old), own_text(new));
+    let (mut i, mut j) = (0, 0);
+    let mut all = Vec::new();
+    for (from, to, next) in equal {
+        let own = sibling_matches(&was[i..from], &now[j..next])?;
+        all.extend(own.into_iter().map(|(a, b, c)| (a + i, b + i, c + j)));
+        all.push((from, to, next));
+        (i, j) = (to, next + (to - from));
+    }
+    Some(all)
 }
 
 pub(crate) struct ListPairing<'a> {
@@ -1129,11 +1176,10 @@ impl<'a> ListPairing<'a> {
         }
         let mut pairs = Vec::new();
         let mut src_end = 0;
-        let matches = if source.contains("]:") {
-            sibling_matches(&own_text(&old), &own_text(&new))?
-        } else {
-            sibling_matches(&old, &new)?
-        };
+        let mut matches = sibling_matches(&old, &new)?;
+        if source.contains("]:") {
+            matches = with_own_text_matches(&old, &new, matches)?;
+        }
         for (from, to, next) in matches {
             for i in from..to {
                 let j = next + (i - from);
@@ -1141,6 +1187,9 @@ impl<'a> ListPairing<'a> {
                     continue; // Already covered by its enclosing item.
                 }
                 let own_only = old[i] != new[j];
+                if own_only && matches!(old[i].2.blocks.first(), Some(Block::List { .. })) {
+                    continue; // No text of its own on a line of its own.
+                }
                 let Some(body) = item_body_range(source, &src_spans, i, old[i].1, own_only) else {
                     continue;
                 };
@@ -1385,42 +1434,23 @@ fn checked_table_rewrite(source: &str, node: &Block, written: String) -> Option<
         .then_some(written)
 }
 
-/// A splice may include earlier edits (including a deleted table). Lines
-/// missing from the original tree's writing are not covered by reads_as.
-fn keeps_unwritten_lines(source: &str, origin: &Block, spliced: &str) -> bool {
-    if source.contains("]:") && !crate::refdefs::same_definitions(source, spliced) {
+/// A splice may include earlier edits (including a deleted table). The tree
+/// holds neither hidden definitions nor links without text, so reads_as does
+/// not notice their loss.
+fn keeps_hidden_text(source: &str, origin: &Block, spliced: &str) -> bool {
+    if !crate::refdefs::keeps_hidden_defs(source, origin, spliced) {
         return false;
     }
-    if source.contains('[') {
-        let defs = crate::refdefs::extract(source);
-        let links = empty_label_links(source, &defs);
-        if !links.is_empty() {
-            let mut saved = empty_label_links(spliced, &defs).into_iter();
-            if !links.into_iter().all(|link| saved.any(|s| s == link)) {
-                return false;
-            }
-        }
-    }
-    let mut saved = spliced.lines();
-    if source.lines().all(|line| saved.any(|s| s == line)) {
+    if !source.contains('[') {
         return true;
     }
-    let before = write_with(origin, false);
-    let lines: Vec<_> = source.lines().collect();
-    let Some(matches) = sibling_matches(&lines, &before.lines().collect::<Vec<_>>()) else {
-        return false;
-    };
-    let mut saved = spliced.lines();
-    let mut from = 0;
-    for (start, end, _) in matches {
-        for line in &lines[from..start] {
-            if !saved.any(|s| s == *line) {
-                return false;
-            }
-        }
-        from = end;
+    let defs = crate::refdefs::extract(source);
+    let links = empty_label_links(source, &defs);
+    if links.is_empty() {
+        return true;
     }
-    true
+    let mut saved = empty_label_links(spliced, &defs).into_iter();
+    links.into_iter().all(|link| saved.any(|s| s == link))
 }
 
 /// `origin` rewritten into `node` with its other lines intact: spliced into
@@ -1432,7 +1462,7 @@ fn merge_keeping_lines(source: &str, origin: &Block, node: &Block) -> Option<Str
             merge_regular(source, origin, node, None)
         }
         _ => match splice_regular(source, origin, node, None) {
-            Some(spliced) => return keeps_unwritten_lines(source, origin, &spliced).then_some(spliced),
+            Some(spliced) => return keeps_hidden_text(source, origin, &spliced).then_some(spliced),
             None => crate::match_crlf(source, &write_block(node)),
         },
     };
@@ -1744,6 +1774,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn splitting_a_list_twice_keeps_every_parts_own_source() {
+        use crate::edit::{Caret, TextPath};
+        let src = "- [a]: /one\n  X\n- M1\n- [r]: /two\n  X\n- M2\n- [c]: /three\n  X\n\n[go][r]";
+        let mut doc = crate::Document::open(src);
+        for block in [0, 2] {
+            let path = TextPath { steps: vec![Step::List(1, 0)], ..TextPath::top(block) };
+            doc.outdent(&Caret { path, at: 0 }).unwrap();
+        }
+        let want = "- [a]: /one\n  X\n\nM1\n\n- [r]: /two\n  X\n\nM2\n\n- [c]: /three\n  X\n\n[go][r]";
+        assert_saved_link(&doc, want, "/two");
+    }
+
+    #[test]
+    fn deleting_an_item_after_a_split_keeps_the_next_items_definition() {
+        use crate::edit::{Caret, TextPath};
+        let mut doc = crate::Document::open("- [a]: /one\n  A\n- [r]: /two\n  B\n- C\n\n[go][r]");
+        let path = TextPath { steps: vec![Step::List(2, 0)], ..TextPath::top(0) };
+        doc.outdent(&Caret { path, at: 0 }).unwrap();
+        let Block::List { items, .. } = &mut doc.blocks[0].block else { panic!() };
+        items.remove(0);
+        assert_saved_link(&doc, "- [r]: /two\n  B\n\n[a]: /one\n\nC\n\n[go][r]", "/two");
+    }
+
+    #[test]
+    fn deleting_an_item_keeps_the_source_of_one_with_equal_text() {
+        let src = "- [a]: /one\n  _B_\n  - sub1\n- [r]: /two\n  *B*\n  - sub2\n\n[go][r]";
+        let mut doc = crate::Document::open(src);
+        let Block::List { items, .. } = &mut doc.blocks[0].block else { panic!() };
+        items.remove(0);
+        assert_saved_link(&doc, "- [r]: /two\n  *B*\n  - sub2\n\n[a]: /one\n\n[go][r]", "/two");
+    }
+
+    #[test]
+    fn a_table_goes_into_an_item_the_writer_spells_differently() {
+        for (src, want) in [
+            ("- _Hello_ world", "- _Hello_\n\n  | H |\n  | --- |\n\n  world"),
+            ("- a &amp; b world", "- a &amp; b\n\n  | H |\n  | --- |\n\n  world"),
+        ] {
+            let origin = crate::read::parse_blocks(src).remove(0);
+            let node = crate::read::parse_blocks(want).remove(0);
+            assert!(!is_lossy_table_rewrite(src, &origin, &node), "{src}");
+            assert_eq!(merge(src, &origin, &node), want);
+        }
+    }
+
+    #[test]
+    fn splitting_a_quote_keeps_the_definition_above_a_paragraph() {
+        use crate::block_edit::Structure;
+        use crate::edit::{Caret, TextPath};
+        let mut doc = crate::Document::open("> X\n>\n> Mid\n>\n> [r]: /two\n> X\n\n[go][r]");
+        let path = TextPath { steps: vec![Step::Quote(1)], ..TextPath::top(0) };
+        let c = Caret { path, at: 0 };
+        doc.toggle_structure(&c, &c, Structure::Quote).unwrap();
+        assert_saved_link(&doc, "> X\n\nMid\n\n> [r]: /two\n> X\n\n[go][r]", "/two");
     }
 
     #[test]

@@ -580,20 +580,25 @@ impl Document {
                 .enumerate()
                 .filter_map(|(j, other)| (other.origin == Some(k)).then_some(j))
                 .collect();
+            let len = |block: &Block| crate::merge::split_len(&slot.node, block);
+            // An item added or deleted since the split moves the others.
+            let whole = members.iter().map(|&j| len(&self.blocks[j].block)).sum::<usize>() == len(&slot.node);
+            let mut at = 0;
             let mut texts = Vec::with_capacity(members.len());
             for &j in &members {
                 let block = &self.blocks[j].block;
                 let text = if slot.node == *block {
                     slot_text.to_owned()
-                } else if (j == members[0] || j == members[members.len() - 1])
+                } else if whole
                     && let Some(part) = with_ref_defs_arc(&self.ref_defs, || {
-                        crate::merge::merge_split_end(slot_text, &slot.node, block, j != members[0])
+                        crate::merge::merge_split_part(slot_text, &slot.node, block, at)
                     })
                 {
                     part
                 } else {
                     self.resolve_block_unmatched(&self.blocks[j], Some(k), false).0.into_owned()
                 };
+                at += len(block);
                 texts.push(text);
             }
             let target_pos = members

@@ -186,6 +186,14 @@ pub(crate) fn has_hidden_defs(source: &str, origin: &Block) -> bool {
     source.contains("]:") && !hidden_defs(source, origin).is_empty()
 }
 
+pub(crate) fn keeps_hidden_defs(source: &str, origin: &Block, written: &str) -> bool {
+    if !source.contains("]:") {
+        return true;
+    }
+    let mut kept = counts(definitions(written));
+    hidden_defs(source, origin).iter().all(|d| take(&mut kept, &d.target))
+}
+
 pub(crate) fn same_definitions(source: &str, written: &str) -> bool {
     definitions(source).into_iter().map(|d| d.target)
         .eq(definitions(written).into_iter().map(|d| d.target))
@@ -201,10 +209,11 @@ fn format_missing_defs(
     let mut available = counts(present);
     let hidden = hidden_defs(source, origin);
     let mut original = HashMap::new();
-    for d in &hidden {
+    let mut known = std::collections::HashSet::new();
+    for d in definitions(source) {
         original.entry(d.target.0.clone()).or_insert_with(|| d.target.clone());
+        known.insert(d.target);
     }
-    let known: std::collections::HashSet<_> = hidden.iter().map(|d| d.target.clone()).collect();
     let mut result = [String::new(), String::new()];
     for Definition { label, target, span } in hidden {
         if take(&mut available, &target) {
@@ -382,6 +391,19 @@ pub fn is_link_ref_def_source(source: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unchanged_definition_block_does_not_replace_a_hidden_one() {
+        for (src, written, want) in [
+            ("> - [r]: /one\n>   A\n>\n> [r]: /two", "> A\n>\n> [r]: /two", "[r]: /one\n\n> A\n>\n> [r]: /two"),
+            ("> [r]: /one\n>\n> - [r]: /two\n>   A", "> [r]: /one\n>\n> A", "> [r]: /one\n>\n> A\n\n[r]: /two"),
+        ] {
+            let origin = crate::read::parse_blocks(src).remove(0);
+            let mut written = written.to_owned();
+            keep_missing(src, &origin, &mut written);
+            assert_eq!(written, want);
+        }
+    }
 
     #[test]
     fn extracts_normalizes_and_identifies_link_ref_defs() {
