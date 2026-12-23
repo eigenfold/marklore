@@ -969,32 +969,41 @@ impl Shell {
             .collect()
     }
 
-    pub(crate) fn on_disk_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn on_disk_batch(&mut self, mut batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut held) = self.disk.held_batch.take() {
-            self.disk.held_rename_timer = None;
             held.extend(batch);
-            self.apply_disk_batch(held, window, cx);
-            return;
+            batch = held;
         }
         let paths = self.open_disk_paths(cx);
-        if crate::watch::has_open_note_rename(&batch, &paths) {
+        let waits = crate::watch::has_open_note_rename(&batch, &paths) && {
             let mut probe = batch.clone();
             crate::watch::drop_replace_save_renames(&mut probe, &paths);
-            if crate::watch::has_open_note_rename(&probe, &paths) {
-                self.disk.held_batch = Some(batch);
-                self.disk.held_rename_timer = Some(cx.spawn_in(window, async move |this, cx| {
-                    cx.background_executor().timer(RENAME_HOLD).await;
-                    let _ = this.update_in(cx, |shell, window, cx| {
-                        shell.disk.held_rename_timer = None;
-                        if let Some(held) = shell.disk.held_batch.take() {
-                            shell.apply_disk_batch(held, window, cx);
-                        }
-                    });
-                }));
-                return;
-            }
+            crate::watch::has_open_note_rename(&probe, &paths)
+        };
+        if !waits {
+            self.disk.held_rename_timer = None;
+            return self.apply_disk_batch(batch, window, cx);
         }
-        self.apply_disk_batch(batch, window, cx);
+        self.disk.held_batch = Some(batch);
+        // A later batch does not start the time again.
+        if self.disk.held_rename_timer.is_none() {
+            self.disk.held_rename_timer = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(RENAME_HOLD).await;
+                let _ = this.update_in(cx, |shell, window, cx| {
+                    shell.disk.held_rename_timer = None;
+                    if let Some(held) = shell.disk.held_batch.take() {
+                        shell.apply_disk_batch(held, window, cx);
+                    }
+                });
+            }));
+        }
+    }
+
+    /// Whether a held batch still has to say where the note at `path` went.
+    fn rename_held(&self, path: &Path) -> bool {
+        self.disk.held_batch.as_ref().is_some_and(|batch| {
+            crate::watch::has_open_note_rename(batch, &[path.to_path_buf()])
+        })
     }
 
     fn apply_disk_batch(&mut self, mut batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
@@ -1327,6 +1336,9 @@ impl Shell {
         }
         let Some(ix) = self.index_of(id) else { return };
         let Some(ed) = self.tabs[ix].editor().cloned() else { return };
+        if !manual && matches!(disk, Disk::Missing) && self.rename_held(&self.tabs[ix].path) {
+            return;
+        }
         let active = self.active == Some(ix);
         let (base, changed) = {
             let e = ed.read(cx);
@@ -3281,6 +3293,15 @@ mod tests {
         shell
             .update(&mut cx, |s, w, cx| {
                 s.on_disk_batch(c_b, w, cx);
+                assert!(s.disk.held_batch.is_some());
+                assert_eq!(s.tabs[2].path, c);
+                // Back in the window meanwhile: the note is not reported as gone.
+                s.apply_disk(c_ed.entity_id(), Disk::Missing, w, cx);
+                assert!(!s.disk.missing.contains(&c_ed.entity_id()));
+                // A change of another file does not end the wait.
+                let other = lib.join("other.md");
+                std::fs::write(&other, "# Other\n").unwrap();
+                s.on_disk_batch(make_batch(vec![Change { path: other, action: Action::Added }]), w, cx);
                 assert!(s.disk.held_batch.is_some());
                 assert_eq!(s.tabs[2].path, c);
             })

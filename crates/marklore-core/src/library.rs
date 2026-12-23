@@ -1178,6 +1178,8 @@ fn list_with_diffs_and_extras_with_meta(
         if hidden(&name) { continue; }
         let meta = match stat(&path) {
             Ok(meta) => meta,
+            // Deleted since the folder was read.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {
                 unreadable.push(UnreadableEntry { name, path, error: err.to_string() });
                 continue;
@@ -2716,10 +2718,13 @@ mod tests {
         let blocked = dir.join("blocked.md");
         fs::write(&kept, "# Kept\n").unwrap();
         fs::write(&blocked, "# Blocked\n").unwrap();
+        fs::write(dir.join("gone.md"), "# Gone\n").unwrap();
 
         let listing = list_with_diffs_and_extras_with_meta(&dir, &dir, false, |path| {
             if path.file_name().and_then(|n| n.to_str()) == Some("blocked.md") {
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+            } else if path.file_name().and_then(|n| n.to_str()) == Some("gone.md") {
+                Err(io::ErrorKind::NotFound.into())
             } else {
                 fs::symlink_metadata(path)
             }
