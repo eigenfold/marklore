@@ -916,23 +916,9 @@ fn esc(text: &str) -> String {
 }
 
 fn address(url: &str) -> String {
-    if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c == '<' || c == '>') {
-        let mut s = String::from("<");
-        for c in url.chars() {
-            match c {
-                '\n' => s.push(' '),
-                '<' | '>' | '\\' => {
-                    s.push('\\');
-                    s.push(c);
-                }
-                c => s.push(c),
-            }
-        }
-        s.push('>');
-        s
-    } else {
-        url.replace('(', "\\(").replace(')', "\\)")
-    }
+    let mut out = String::with_capacity(url.len());
+    crate::write::write_link_target(&mut out, url, "");
+    out
 }
 
 /// An image as Markdown: an `<img>` tag when resized or aligned.

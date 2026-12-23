@@ -1475,9 +1475,11 @@ pub(super) fn index_drag_move(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut
 }
 
 pub(super) fn index_drag_end(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut Context<Editor>) {
-    if this_ed.is_generated_index() {
-        if let Some(ix) = &mut this_ed.index_view {
-            ix.drag = None;
+    if this_ed.is_generated_index() || this_ed.ctx_menu.is_some() {
+        if let Some(ix) = &mut this_ed.index_view
+            && ix.drag.take().is_some()
+        {
+            cx.notify();
         }
         return;
     }

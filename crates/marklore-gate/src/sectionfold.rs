@@ -1375,6 +1375,7 @@ impl Editor {
         let props = SectionRailProps {
             ed: this.clone(),
             list: self.list.clone(),
+            smooth: self.smooth_scroll.clone(),
             sections: map.clone(),
             hidden: hidden.clone(),
             places,
@@ -1649,6 +1650,8 @@ fn collect_rail_geoms(
 struct SectionRailProps {
     ed: Entity<Editor>,
     list: ListState,
+    // Replaced alongside `Editor::list` whenever the list is rebuilt (`ListState` has no `PartialEq`).
+    smooth: Rc<crate::smooth_scroll::SmoothScroller>,
     sections: Rc<Sections>,
     hidden: Rc<Vec<bool>>,
     places: Rc<Vec<crate::sections::Place>>,
@@ -1673,6 +1676,7 @@ struct SectionRailProps {
 impl PartialEq for SectionRailProps {
     fn eq(&self, other: &Self) -> bool {
         self.ed == other.ed
+            && Rc::ptr_eq(&self.smooth, &other.smooth)
             && Rc::ptr_eq(&self.sections, &other.sections)
             && Rc::ptr_eq(&self.hidden, &other.hidden)
             && Rc::ptr_eq(&self.places, &other.places)
@@ -3554,6 +3558,100 @@ mod tests {
             let painted = vcx.update(|_, cx| ed.read(cx).modes.folds.rails.last_painted_hot.get());
             assert_eq!(painted, Some(section));
         }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn section_rails_follow_a_rebuilt_index_list() {
+        use crate::indexview::{IndexSlot, IndexViewState};
+        use crate::modes::Mode;
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "marklore-rail-rebuild-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let folder = dir.0.join("Vault");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Extra.md"), "# Extra\n").unwrap();
+        let mut text = String::from("# First\n\n");
+        for i in 0..16 {
+            text.push_str(&format!("Paragraph {i}.\n\n"));
+        }
+        text.push_str("# Second\n\nTarget paragraph.\n");
+        let index_path = folder.join("_目录.md");
+        std::fs::write(&index_path, &text).unwrap();
+
+        let second_head = 17;
+        let second_body = 18;
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let win = cx.add_window(|w, cx| {
+            let mut ed = Editor::from_text(
+                index_path,
+                text,
+                None,
+                text_style(),
+                "test",
+                100,
+                Default::default(),
+                cx,
+            );
+            ed.index_view = Some(IndexViewState::new());
+            ed.set_mode(Mode::Read, w, cx);
+            ed
+        });
+        let ed = win.root(&mut cx).unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(win.into(), &cx);
+        vcx.simulate_resize(size(px(900.0), px(300.0)));
+        let slot_count = vcx.update(|_, cx| {
+            let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert_eq!(ix.list_gen, 1);
+            assert!(matches!(ix.slots.last(), Some(IndexSlot::Loading)));
+            ix.slots.len()
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert_eq!(ix.list_gen, 2);
+            assert_eq!(ix.slots.len(), slot_count);
+            assert!(matches!(
+                ix.slots.last(),
+                Some(IndexSlot::UnlistedHeader { count: 1, open: false })
+            ));
+        });
+
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.list.scroll_to(gpui::ListOffset {
+                    item_ix: second_head,
+                    offset_in_item: px(0.0),
+                });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let at = vcx.update(|_, cx| {
+            ed.read(cx)
+                .painted
+                .get(&TextPath::top(second_body))
+                .expect("second body painted")
+                .0
+                .center()
+        });
+        vcx.simulate_mouse_move(at, None, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.update(|_, cx| ed.read(cx).modes.folds.rails.last_painted_hot.get()),
+            Some(1)
+        );
     }
 
     #[test]

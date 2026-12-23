@@ -1869,6 +1869,14 @@ impl Editor {
         )
     }
 
+    pub(crate) fn cancel_index_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.index_view.as_mut().is_some_and(|ix| ix.drag.take().is_some()) {
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn handle_index_drag_move(&mut self, pos: Point<Pixels>, pressed_left: bool, cx: &mut Context<Self>) {
         if !self.is_index_view() {
             return;
@@ -1876,8 +1884,8 @@ impl Editor {
         if self.index_view.as_ref().is_some_and(|ix| ix.drag.is_some()) {
             if pressed_left {
                 actions::index_drag_move(self, pos, cx);
-            } else if self.index_view.as_mut().is_some_and(|ix| ix.drag.take().is_some()) {
-                cx.notify();
+            } else {
+                self.cancel_index_drag(cx);
             }
         }
     }
