@@ -1,10 +1,9 @@
 //! The files of a program update (the gate's `desktop_update.rs`; Electron's
 //! `desktop/updater.mjs`): a checked download is put in place of the program,
 //! and the folder it went through is cleared after the next start. Windows
-//! lets a running program be renamed but not replaced, so the program moves
-//! into that folder first and the new one takes its name; when that second
-//! step fails the first is undone, so the program is never missing from its
-//! path. No network here: the caller downloads and checks the bytes.
+//! lets a running program be renamed but not replaced. Swap the companion
+//! first, then move the running app aside only for the final rename.
+//! No network here: the caller downloads and checks the bytes.
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -13,6 +12,7 @@ use std::path::{Path, PathBuf};
 use flate2::Crc;
 use flate2::read::DeflateDecoder;
 
+use crate::backlinks::is_reparse_or_symlink;
 use crate::backups::sha256_hex;
 use crate::export_multi::export_zip::{
     CENTRAL_DIR_HEADER_SIG, EOCD_SIG, LOCAL_FILE_HEADER_SIG, METHOD_DEFLATE, METHOD_STORE,
@@ -393,25 +393,85 @@ pub fn dir_writable(dir: &Path) -> bool {
     }
 }
 
-fn write_staged(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut out = fs::File::create(path)?;
-    out.write_all(bytes)?;
-    out.sync_all()
+fn plain_file(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !is_reparse_or_symlink(&meta) => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            crate::tf!("{name}：不是普通文件", name => path.display()),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
-fn previous_mcp_path(dir: &Path) -> PathBuf {
-    let pid = std::process::id();
-    let first = dir.join(format!("previous-mcp-{pid}.exe"));
-    if fs::symlink_metadata(&first).is_err() {
-        return first;
+fn write_staged(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut out = fs::File::create_new(path)?;
+    let result = out.write_all(bytes).and_then(|_| out.sync_all());
+    if result.is_err() {
+        drop(out);
+        let _ = remove_plain(path);
     }
-    for n in 1u32.. {
-        let candidate = dir.join(format!("previous-mcp-{pid}-{n}.exe"));
-        if fs::symlink_metadata(&candidate).is_err() {
-            return candidate;
+    result
+}
+
+const APP_PREFIX: &str = "previous-";
+const MCP_PREFIX: &str = "previous-mcp-";
+
+fn previous_path(dir: &Path, prefix: &str) -> io::Result<PathBuf> {
+    let pid = std::process::id();
+    for n in 0u32.. {
+        let suffix = if n == 0 { String::new() } else { format!("-{n}") };
+        let path = dir.join(format!("{prefix}{pid}{suffix}.exe"));
+        if !plain_file(&path)? {
+            return Ok(path);
         }
     }
     unreachable!("exhausted u32 backup suffixes")
+}
+
+// Only a generated leaf name may be taken from pending or the directory.
+fn backup_name(name: &str, prefix: &str) -> bool {
+    let Some(id) = name.strip_prefix(prefix).and_then(|s| s.strip_suffix(".exe")) else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    id.split_once('-').map_or_else(|| digits(id), |(pid, n)| digits(pid) && digits(n))
+}
+
+fn remove_plain(path: &Path) -> io::Result<()> {
+    if plain_file(path)? {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn restore(
+    backup: &Path,
+    target: &Path,
+    rename: &impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if !plain_file(backup)? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    plain_file(target)?;
+    rename(backup, target)
+}
+
+fn clear_staging(dir: &Path, app: bool, mcp: bool) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if matches!(name, NEW | NEW_MCP)
+                || (app && backup_name(name, APP_PREFIX))
+                || (mcp && backup_name(name, MCP_PREFIX))
+            {
+                let _ = remove_plain(&entry.path());
+            }
+        }
+    }
+    let _ = fs::remove_dir(dir);
 }
 
 /// Puts `program` (and optional `mcp` companion executable for release
@@ -436,93 +496,179 @@ fn install_with(
     version: &str,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    // An earlier update's folder: a program still running from it keeps it.
-    let _ = fs::remove_dir_all(dir);
-    fs::create_dir_all(dir)?;
-    let new = dir.join(NEW);
-    let old = dir.join(format!("previous-{}.exe", std::process::id()));
     let mcp_exe = exe.with_file_name(MCP_EXE_NAME);
-    let mcp_new = dir.join(NEW_MCP);
-    let mcp_old = previous_mcp_path(dir);
-    let mut stranded = false;
-    let rollback = |error: io::Error, app_moved: bool, mcp_moved: bool, stranded: &mut bool| {
-        let mut kind = error.kind();
-        let mut notes = Vec::new();
-        if app_moved && let Err(back) = rename(&old, exe) {
-            *stranded = true;
-            kind = back.kind();
-            notes.push(format!("{back}: {}", old.display()));
-        }
-        if mcp_moved && let Err(back) = rename(&mcp_old, &mcp_exe) {
-            *stranded = true;
-            kind = back.kind();
-            notes.push(format!("{back}: {}", mcp_old.display()));
-        }
-        if notes.is_empty() {
-            error
-        } else {
-            io::Error::new(kind, format!("{error}; {}", notes.join("; ")))
-        }
-    };
-    let result = (|| {
-        write_staged(&new, program)?;
-        let mcp_existed = if let Some(mcp_bytes) = mcp {
-            let existed = match fs::symlink_metadata(&mcp_exe) {
-                Ok(_) => true,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e),
-            };
-            write_staged(&mcp_new, mcp_bytes)?;
-            existed
-        } else {
-            false
-        };
-        let pending = match mcp {
-            Some(mcp_bytes) => {
-                format!("{version}\n{}\n{}\n", sha256_hex(program), sha256_hex(mcp_bytes))
-            }
-            None => format!("{version}\n{}\n", sha256_hex(program)),
-        };
-        fs::write(dir.join(PENDING), pending)?;
-        rename(exe, &old)?;
-        if mcp_existed && let Err(error) = rename(&mcp_exe, &mcp_old) {
-            return Err(rollback(error, true, false, &mut stranded));
-        }
-        if let Err(error) = rename(&new, exe) {
-            return Err(rollback(error, true, mcp_existed, &mut stranded));
-        }
-        if mcp.is_some() && let Err(error) = rename(&mcp_new, &mcp_exe) {
-            return Err(rollback(error, true, mcp_existed, &mut stranded));
-        }
-        Ok(())
-    })();
-    // Nothing of a failed update stays behind, unless a program itself
-    // could not go back (the error names where it is).
-    if result.is_err() && !stranded {
-        let _ = fs::remove_dir_all(dir);
+    let mcp_existed = plain_file(&mcp_exe)?;
+    if !plain_file(exe)? {
+        return Err(io::ErrorKind::NotFound.into());
     }
-    result
+    fs::create_dir_all(dir)?;
+    if is_reparse_or_symlink(&dir.symlink_metadata()?) || plain_file(&dir.join(PENDING))? {
+        // A failed repair must keep its record for the next start.
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let new = dir.join(NEW);
+    let mcp_new = dir.join(NEW_MCP);
+    let old = previous_path(dir, APP_PREFIX)?;
+    let mcp_old = if mcp.is_some() && mcp_existed {
+        Some(previous_path(dir, MCP_PREFIX)?)
+    } else {
+        None
+    };
+    // Keep the first three lines readable by older versions. The last two
+    // identify this swap even if an earlier program is still running in dir.
+    let mcp_backup = match &mcp_old {
+        Some(path) => path.file_name().unwrap().to_string_lossy(),
+        None if mcp.is_some() => "added".into(),
+        None => "unchanged".into(),
+    };
+    let pending = format!(
+        "{version}\n{}\n{}\n{}\n{mcp_backup}\n",
+        sha256_hex(program),
+        mcp.map(sha256_hex).unwrap_or_default(),
+        old.file_name().unwrap().to_string_lossy(),
+    );
+    write_staged(&new, program)?;
+    let mut recorded = false;
+    let mut app_moved = false;
+    let mut mcp_moved = false;
+    let mut mcp_added = false;
+    let result = (|| {
+        if let Some(bytes) = mcp {
+            write_staged(&mcp_new, bytes)?;
+        }
+        write_staged(&dir.join(PENDING), pending.as_bytes())?;
+        recorded = true;
+        // Recheck after the potentially long writes, before moving either file.
+        if plain_file(&mcp_exe)? != mcp_existed || plain_file(&old)? {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        if mcp.is_some() {
+            if let Some(backup) = &mcp_old {
+                if plain_file(backup)? {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                rename(&mcp_exe, backup)?;
+                mcp_moved = true;
+            }
+            rename(&mcp_new, &mcp_exe)?;
+            mcp_added = !mcp_existed;
+        }
+        if !plain_file(exe)? {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        rename(exe, &old)?;
+        app_moved = true;
+        rename(&new, exe)
+    })();
+    let Err(error) = result else { return Ok(()) };
+
+    // Put the app back first. Attempt both repairs even if the first fails.
+    let mut notes = Vec::new();
+    if app_moved && let Err(back) = restore(&old, exe, &rename) {
+        notes.push(format!("{back}: {}", old.display()));
+    }
+    if mcp_moved && let Some(backup) = &mcp_old
+        && let Err(back) = restore(backup, &mcp_exe, &rename)
+    {
+        notes.push(format!("{back}: {}", backup.display()));
+    }
+    if mcp_added && let Err(back) = remove_plain(&mcp_exe) {
+        notes.push(format!("{back}: {}", mcp_exe.display()));
+    }
+    if !notes.is_empty() {
+        return Err(io::Error::new(error.kind(), format!("{error}; {}", notes.join("; "))));
+    }
+    if recorded {
+        let _ = remove_plain(&dir.join(PENDING));
+    }
+    clear_staging(dir, false, false);
+    Err(error)
 }
 
-/// At start: what the last `install` left, reported once, then `dir` is
-/// removed (a program still running from it keeps it until a later start).
+// Older records lack names. Never guess between multiple leftover backups.
+fn backup_for(dir: &Path, name: Option<&str>, prefix: &str) -> io::Result<Option<PathBuf>> {
+    if let Some(name) = name {
+        if !backup_name(name, prefix) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let path = dir.join(name);
+        return Ok(plain_file(&path)?.then_some(path));
+    }
+    let mut found = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if backup_name(&entry.file_name().to_string_lossy(), prefix) && plain_file(&entry.path())? {
+            if found.is_some() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            found = Some(entry.path());
+        }
+    }
+    Ok(found)
+}
+
+fn matches_sum(path: &Path, sum: &str) -> io::Result<bool> {
+    Ok(plain_file(path)? && sha256_hex(&fs::read(path)?) == sum)
+}
+
+/// At start, repair an interrupted swap before discarding its record.
+/// A failed repair leaves pending and the remaining backups for a retry.
 pub fn settle(dir: &Path, exe: &Path) -> Option<Settled> {
-    dir.symlink_metadata().ok()?;
-    let pending = fs::read_to_string(dir.join(PENDING)).ok();
-    let _ = fs::remove_file(dir.join(PENDING));
-    let settled = pending.and_then(|text| {
-        let mut lines = text.lines();
-        let (version, sum) = (lines.next()?, lines.next()?);
-        let mcp_sum = lines.next().filter(|line| !line.is_empty());
-        let app_ok = fs::read(exe).is_ok_and(|bytes| sha256_hex(&bytes) == sum);
-        let mcp_ok = mcp_sum.is_none_or(|expected| {
-            fs::read(exe.with_file_name(MCP_EXE_NAME))
-                .is_ok_and(|bytes| sha256_hex(&bytes) == expected)
-        });
-        Some(Settled { version: version.to_string(), updated: app_ok && mcp_ok })
-    });
-    let _ = fs::remove_dir_all(dir);
-    settled
+    settle_with(dir, exe, |from, to| fs::rename(from, to))
+}
+
+fn settle_with(
+    dir: &Path,
+    exe: &Path,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Option<Settled> {
+    let meta = dir.symlink_metadata().ok()?;
+    if !meta.is_dir() || is_reparse_or_symlink(&meta) {
+        return None;
+    }
+    let mcp = exe.with_file_name(MCP_EXE_NAME);
+    let pending = dir.join(PENDING);
+    if !plain_file(&pending).ok()? {
+        let both = plain_file(exe).ok()? && plain_file(&mcp).ok()?;
+        clear_staging(dir, both, both);
+        return None;
+    }
+    let text = fs::read_to_string(&pending).ok()?;
+    let mut lines = text.lines();
+    let (Some(version), Some(sum)) = (lines.next(), lines.next()) else {
+        // Cut off while the record was written, so before the first rename.
+        let both = plain_file(exe).ok()? && plain_file(&mcp).ok()?;
+        fs::remove_file(&pending).ok()?;
+        clear_staging(dir, both, both);
+        return None;
+    };
+    let mcp_sum = lines.next().filter(|line| !line.is_empty());
+    let app_backup = lines.next();
+    let mcp_backup = lines.next();
+    if !plain_file(exe).ok()? {
+        let old = backup_for(dir, app_backup, APP_PREFIX).ok()??;
+        restore(&old, exe, &rename).ok()?;
+    }
+    let app_ok = matches_sum(exe, sum).ok()?;
+    let mut mcp_ok = true;
+    if let Some(expected) = mcp_sum {
+        let present = plain_file(&mcp).ok()?;
+        if mcp_backup == Some("added") {
+            // Never remove an unrelated replacement at the same path.
+            if !app_ok && matches_sum(&mcp, expected).ok()? {
+                remove_plain(&mcp).ok()?;
+            }
+        } else if (!present || (!app_ok && matches_sum(&mcp, expected).ok()?))
+            // A program that an installer put there since then stays.
+            && let Some(old) = backup_for(dir, mcp_backup, MCP_PREFIX).ok()?
+        {
+            restore(&old, &mcp, &rename).ok()?;
+        }
+        mcp_ok = matches_sum(&mcp, expected).ok()?;
+    }
+    fs::remove_file(pending).ok()?;
+    clear_staging(dir, plain_file(exe).unwrap_or(false), plain_file(&mcp).unwrap_or(false));
+    Some(Settled { version: version.to_string(), updated: app_ok && mcp_ok })
 }
 
 #[cfg(test)]
@@ -634,11 +780,13 @@ mod tests {
         fs::remove_file(f.mcp()).unwrap();
         assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.5".into(), updated: false }));
         assert!(!f.dir().exists());
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"stale mcp");
 
         // Only the app differs -> not landed.
         install(&f.dir(), &f.exe(), b"new program 4", Some(b"new mcp 4"), "1.2.6").unwrap();
         fs::write(f.exe(), b"stale app").unwrap();
         assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.6".into(), updated: false }));
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"stale mcp");
         assert!(!f.dir().exists());
     }
 
@@ -719,7 +867,7 @@ mod tests {
             let is_mcp_restore = from
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().starts_with("previous-mcp-"));
-            if calls.get() == 3 || is_mcp_restore {
+            if calls.get() == 4 || is_mcp_restore {
                 Err(io::Error::other("in use"))
             } else {
                 fs::rename(from, to)
@@ -729,6 +877,9 @@ mod tests {
         assert!(err.to_string().contains("previous-mcp-"), "{err}");
         assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
         assert!(f.dir().exists());
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"new mcp");
+        assert!(!settle(&f.dir(), &f.exe()).unwrap().updated);
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"old mcp");
 
         // Neither can roll back: error names both backups and dir is kept.
         let f = Fixture::new();
@@ -736,7 +887,7 @@ mod tests {
         let calls = std::cell::Cell::new(0);
         let strand_both = |from: &Path, to: &Path| {
             calls.set(calls.get() + 1);
-            if calls.get() >= 3 {
+            if calls.get() >= 4 {
                 Err(io::Error::other("in use"))
             } else {
                 fs::rename(from, to)
@@ -744,9 +895,168 @@ mod tests {
         };
         let err = install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", strand_both).unwrap_err();
         let msg = err.to_string();
+        assert!(!f.exe().exists());
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"new mcp");
         assert!(msg.contains(&format!("previous-{}.exe", std::process::id())), "{msg}");
         assert!(msg.contains(&format!("previous-mcp-{}.exe", std::process::id())), "{msg}");
         assert!(f.dir().exists());
+        assert!(!settle(&f.dir(), &f.exe()).unwrap().updated);
+        assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"old mcp");
+        assert!(!f.dir().exists());
+    }
+
+    // Unwind immediately after the rename so install_with cannot run rollback.
+    fn stop_after(f: &Fixture, step: usize) {
+        let stopped = std::panic::catch_unwind(|| {
+            let calls = std::cell::Cell::new(0);
+            install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", |from, to| {
+                fs::rename(from, to)?;
+                calls.set(calls.get() + 1);
+                if calls.get() == step {
+                    panic!("process exit");
+                }
+                Ok(())
+            })
+        });
+        assert!(stopped.is_err(), "did not reach rename {step}");
+    }
+
+    #[test]
+    fn each_interrupted_swap_recovers_the_pair_on_start() {
+        for existed in [true, false] {
+            let last = if existed { 4 } else { 3 };
+            for step in 1..=last {
+                let f = Fixture::new();
+                if existed {
+                    fs::write(f.mcp(), b"old mcp").unwrap();
+                }
+                stop_after(&f, step);
+                if step < last - 1 {
+                    assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
+                } else if step == last - 1 {
+                    assert!(!f.exe().exists());
+                    // Start the previous app from its backup under its original name.
+                    let old = f.dir().join(format!("previous-{}.exe", std::process::id()));
+                    fs::rename(old, f.exe()).unwrap();
+                }
+                if existed && step == 1 {
+                    assert!(!f.mcp().exists());
+                } else {
+                    assert_eq!(fs::read(f.mcp()).unwrap(), b"new mcp");
+                }
+                assert_eq!(settle(&f.dir(), &f.exe()).unwrap().updated, step == last);
+                if step == last {
+                    assert_eq!(fs::read(f.exe()).unwrap(), b"new program");
+                    assert_eq!(fs::read(f.mcp()).unwrap(), b"new mcp");
+                } else {
+                    assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
+                    if existed {
+                        assert_eq!(fs::read(f.mcp()).unwrap(), b"old mcp");
+                    } else {
+                        assert!(!f.mcp().exists());
+                    }
+                }
+                assert!(!f.dir().exists());
+            }
+        }
+    }
+
+    #[test]
+    fn failed_restore_keeps_the_correct_backup_and_retries() {
+        let f = Fixture::new();
+        fs::write(f.mcp(), b"old mcp").unwrap();
+        fs::create_dir(f.dir()).unwrap();
+        let first = f.dir().join(format!("previous-mcp-{}.exe", std::process::id()));
+        fs::write(&first, b"earlier mcp").unwrap();
+        stop_after(&f, 2);
+        let pending = f.dir().join(PENDING);
+        let record = fs::read(&pending).unwrap();
+        assert_eq!(settle_with(&f.dir(), &f.exe(), |_, _| Err(io::Error::other("busy"))), None);
+        assert_eq!(fs::read(&pending).unwrap(), record);
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"new mcp");
+        assert!(install(&f.dir(), &f.exe(), b"other", None, "1.2.4").is_err());
+        assert_eq!(fs::read(first).unwrap(), b"earlier mcp");
+        assert!(!settle(&f.dir(), &f.exe()).unwrap().updated);
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"old mcp");
+        assert!(!f.dir().exists());
+    }
+
+    #[test]
+    fn update_never_moves_a_user_folder_or_clears_it_as_a_backup() {
+        let f = Fixture::new();
+        fs::create_dir(f.mcp()).unwrap();
+        let note = f.mcp().join("keep.md");
+        fs::write(&note, b"keep").unwrap();
+        assert!(install_with(&f.dir(), &f.exe(), b"new", Some(b"mcp"), "1.2.3", |_, _| {
+            panic!("unexpected rename")
+        }).is_err());
+        assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
+        assert_eq!(fs::read(note).unwrap(), b"keep");
+        assert!(!f.dir().exists());
+
+        let f = Fixture::new();
+        let backup = f.dir().join("previous-mcp-7.exe");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("keep.md"), b"keep").unwrap();
+        let old = f.dir().join("previous-mcp-8.exe");
+        fs::write(&old, b"old mcp").unwrap();
+        assert_eq!(settle(&f.dir(), &f.exe()), None);
+        assert_eq!(fs::read(&old).unwrap(), b"old mcp");
+        fs::write(f.mcp(), b"mcp").unwrap();
+        assert_eq!(settle(&f.dir(), &f.exe()), None);
+        assert!(!old.exists());
+        assert_eq!(fs::read(backup.join("keep.md")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn a_cut_off_record_is_dropped_and_programs_installed_since_stay() {
+        let f = Fixture::new();
+        for record in ["", "1.2.3", "1.2.3\n"] {
+            fs::create_dir_all(f.dir()).unwrap();
+            fs::write(f.dir().join(NEW), b"part").unwrap();
+            fs::write(f.dir().join(PENDING), record).unwrap();
+            assert_eq!(settle(&f.dir(), &f.exe()), None, "{record:?}");
+            assert!(!f.dir().exists(), "{record:?}");
+        }
+
+        fs::write(f.mcp(), b"old mcp").unwrap();
+        install(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3").unwrap();
+        fs::write(f.exe(), b"installed program").unwrap();
+        fs::write(f.mcp(), b"installed mcp").unwrap();
+        assert!(!settle(&f.dir(), &f.exe()).unwrap().updated);
+        assert_eq!(fs::read(f.exe()).unwrap(), b"installed program");
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"installed mcp");
+        assert!(!f.dir().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_companion_link_stops_install() {
+        let f = Fixture::new();
+        std::os::unix::fs::symlink(f.0.join("absent"), f.mcp()).unwrap();
+        assert!(install(&f.dir(), &f.exe(), b"new", Some(b"mcp"), "1.2.3").is_err());
+        assert!(f.mcp().is_symlink());
+        assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
+    }
+
+    #[test]
+    fn settle_reads_legacy_three_line_pending_file() {
+        let f = Fixture::new();
+        for updated in [false, true] {
+            fs::create_dir(f.dir()).unwrap();
+            fs::write(f.dir().join("previous-mcp-7.exe"), b"old mcp").unwrap();
+            fs::write(f.dir().join(PENDING), format!(
+                "1.2.3\n{}\n{}\n", sha256_hex(b"new program"), sha256_hex(b"new mcp")
+            )).unwrap();
+            if updated {
+                fs::write(f.exe(), b"new program").unwrap();
+                fs::write(f.mcp(), b"new mcp").unwrap();
+            }
+            assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.3".into(), updated }));
+            assert_eq!(fs::read(f.mcp()).unwrap(), if updated { b"new mcp" } else { b"old mcp" });
+            assert!(!f.dir().exists());
+        }
     }
 
     #[test]
@@ -775,13 +1085,13 @@ mod tests {
     }
 
     #[test]
-    fn previous_mcp_path_skips_occupied_backup_name() {
+    fn previous_path_skips_occupied_backup_name() {
         let f = Fixture::new();
         fs::create_dir_all(f.dir()).unwrap();
         let pid = std::process::id();
         let first = f.dir().join(format!("previous-mcp-{pid}.exe"));
         fs::write(&first, b"still running").unwrap();
-        assert_eq!(previous_mcp_path(&f.dir()), f.dir().join(format!("previous-mcp-{pid}-1.exe")));
+        assert_eq!(previous_path(&f.dir(), MCP_PREFIX).unwrap(), f.dir().join(format!("previous-mcp-{pid}-1.exe")));
     }
 
     #[test]

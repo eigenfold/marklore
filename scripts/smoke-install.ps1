@@ -165,6 +165,10 @@ function Test-McpInitialize([string]$label, [string]$exe) {
         if ($exited) {
             Check "$label marklore-mcp exit code 0" ($proc.ExitCode -eq 0) "code $($proc.ExitCode)"
         }
+        else {
+            $proc.Kill()
+            if (-not $proc.WaitForExit(5000)) { throw "Timed out stopping $label marklore-mcp" }
+        }
         $err = $proc.StandardError.ReadToEnd()
         Check "$label marklore-mcp stderr is empty" ([string]::IsNullOrEmpty($err)) $err
     }
@@ -233,7 +237,31 @@ try {
     $afterRun = @(Get-ChildItem -LiteralPath $instDir -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Sort-Object)
     Check "installed app wrote nothing into the install folder" (($afterRun -join '|') -eq ($expectedFiles -join '|')) ($afterRun -join ', ')
 
-    # 2b. Reinstall silently while marklore-mcp.exe is running with open stdin.
+    # 2b. Both targets must be replaceable before setup changes either one.
+    $appHash = (Get-FileHash -LiteralPath $installedExe).Hash
+    $mcpHash = (Get-FileHash -LiteralPath $installedMcp).Hash
+    # Run a copy with _?= so the exit code belongs to the actual uninstaller.
+    $uninstallCopy = Join-Path $WorkDir $uninstName
+    Copy-Item -LiteralPath $uninstExe -Destination $uninstallCopy
+    $locked = [IO.File]::Open($installedMcp, 'Open', 'Read', 'None')
+    try {
+        $blocked = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
+        Check "setup stops when marklore-mcp.exe stays locked" ($blocked.ExitCode -ne 0)
+        Check "blocked setup leaves the app intact" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $appHash)
+        $blocked = Start-Process -FilePath $uninstallCopy -ArgumentList "/S", "_?=$instDir" -PassThru -Wait
+        Check "uninstall stops when marklore-mcp.exe stays locked" ($blocked.ExitCode -ne 0)
+    }
+    finally { $locked.Dispose() }
+    Check "blocked setup and uninstall preserve both programs" (((Get-FileHash -LiteralPath $installedExe).Hash -eq $appHash) -and ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $mcpHash))
+    Check "blocked setup and uninstall keep the uninstall entry" ((Test-Path -LiteralPath $uninstExe) -and ((Get-ItemProperty -LiteralPath $uninstKey).QuietUninstallString -eq $reg.QuietUninstallString))
+
+    (Get-Item -LiteralPath $installedExe).IsReadOnly = $true
+    (Get-Item -LiteralPath $installedMcp).IsReadOnly = $true
+    $reinstall = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
+    Check "reinstall replaces read-only programs" ($reinstall.ExitCode -eq 0 -and -not (Get-Item -LiteralPath $installedExe).IsReadOnly -and -not (Get-Item -LiteralPath $installedMcp).IsReadOnly)
+    Check "both programs match the release after read-only reinstall" (((Get-FileHash -LiteralPath $installedExe).Hash -eq $appHash) -and ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $mcpHash))
+
+    # 2c. Reinstall silently while marklore-mcp.exe is running with open stdin.
     if (Test-Path -LiteralPath $installedMcp) {
         $busyProc = Start-McpProcess $installedMcp (Join-Path $WorkDir "mcp-reinstall")
         try {
@@ -269,12 +297,33 @@ try {
     # uninstaller copies itself to %TEMP% and returns at once, so wait for its effects.
     $quiet = if ($reg) { [regex]::Match("$($reg.QuietUninstallString)", '^"([^"]+)" /S$') } else { $null }
     if ($quiet -and $quiet.Success -and (Test-Path -LiteralPath $quiet.Groups[1].Value)) {
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        $un = Start-Process -FilePath $quiet.Groups[1].Value -ArgumentList "/S" -PassThru -Wait
-        Check "uninstaller /S exit code 0" ($un.ExitCode -eq 0) "code $($un.ExitCode)"
+        $updateDir = Join-Path $instDir 'marklore-gate-update'
+        New-Item -ItemType Directory -Path $updateDir | Out-Null
+        $backup = Join-Path $updateDir 'previous-mcp-123-1.exe'
+        Copy-Item -LiteralPath $installedMcp -Destination $backup
+        [IO.File]::WriteAllText((Join-Path $updateDir 'previous-123.exe'), "old program")
+        (Get-Item -LiteralPath $installedExe).IsReadOnly = $true
+        (Get-Item -LiteralPath $installedMcp).IsReadOnly = $true
+        $oldProc = Start-McpProcess $backup (Join-Path $WorkDir "mcp-backup")
+        try {
+            Send-McpInitialize $oldProc "update backup"
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $un = Start-Process -FilePath $quiet.Groups[1].Value -ArgumentList "/S" -PassThru -Wait
+            Check "uninstaller /S exit code 0" ($un.ExitCode -eq 0) "code $($un.ExitCode)"
+            Check "uninstall stops the running update backup" ($oldProc.WaitForExit(15000))
+        }
+        finally {
+            if (-not $oldProc.HasExited) {
+                try { $oldProc.Kill() } catch {}
+                [void]$oldProc.WaitForExit(5000)
+            }
+            $oldProc.Dispose()
+        }
         $gone = Wait-Until 60 { -not (Test-Path -LiteralPath $instDir) -and -not (Test-Path -LiteralPath $uninstKey) }
         Write-Host ("      uninstall took {0:N1} s" -f $sw.Elapsed.TotalSeconds)
         $left = @(Get-ChildItem -LiteralPath $instDir -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+        Check "uninstall removed the update backups" (-not (Test-Path -LiteralPath $updateDir))
+        Check "uninstall removed both read-only programs" (-not (Test-Path -LiteralPath $installedExe) -and -not (Test-Path -LiteralPath $installedMcp))
         Check "install folder removed" (-not (Test-Path -LiteralPath $instDir)) ($left -join ', ')
         Check "HKCU uninstall entry removed" (-not (Test-Path -LiteralPath $uninstKey))
         Check "Start menu shortcut removed" (-not (Test-Path -LiteralPath $shortcut))

@@ -74,6 +74,9 @@ LangString MSG_RUNNING_CLOSE ${LANG_SIMPCHINESE} "${APP_NAME} 正在此文件夹
 LangString MSG_STILL_RUNNING ${LANG_ENGLISH} "${APP_NAME} is still running from this folder. Please close it and retry."
 LangString MSG_STILL_RUNNING ${LANG_SIMPCHINESE} "${APP_NAME} 仍在此文件夹中运行，请手动关闭后重试。"
 
+LangString MSG_CANNOT_CHANGE ${LANG_ENGLISH} "Cannot change the program files. Close Marklore and the AI connection, check folder permissions and try again."
+LangString MSG_CANNOT_CHANGE ${LANG_SIMPCHINESE} "无法更改程序文件。请关闭 Marklore 和 AI 连接，检查文件夹权限后重试。"
+
 LangString SEC_MAIN_NAME ${LANG_ENGLISH} "${APP_NAME}"
 LangString SEC_MAIN_NAME ${LANG_SIMPCHINESE} "${APP_NAME}"
 
@@ -100,13 +103,105 @@ Function un.onInit
   SetShellVarContext current
 FunctionEnd
 
+; Keep a copy on the same volume until the last operation on the companion
+; succeeds. An assistant can reopen it at any time after the probes.
+!macro markloreSaveApp TAG
+  ClearErrors
+  GetTempFileName $R2 "$INSTDIR"
+  IfErrors denied_${TAG}
+  System::Call 'kernel32::CopyFileW(w "$INSTDIR\Marklore.exe", w "$R2", i 0) i .r0 ?e'
+  Pop $1
+  ${If} $0 == 0
+    Delete "$R2"
+    StrCpy $R2 ""
+    ${If} $1 != 2
+    ${AndIf} $1 != 3
+      Goto denied_${TAG}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro markloreRestoreApp TAG
+  ${If} $R2 != ""
+    ; If this fails too, keep the copy for recovery.
+    System::Call 'kernel32::MoveFileExW(w "$R2", w "$INSTDIR\Marklore.exe", i 1) i .r0'
+    ${If} $0 == 0
+      DetailPrint "$R2"
+    ${EndIf}
+  ${Else}
+    Delete "$INSTDIR\Marklore.exe"
+  ${EndIf}
+  Goto denied_${TAG}
+!macroend
+
+!macro markloreRequireGone FILE FAIL
+  System::Call 'kernel32::GetFileAttributesW(w "${FILE}") i .r0 ?e'
+  Pop $1
+  ${If} $0 != -1
+    Goto ${FAIL}
+  ${ElseIf} $1 != 2
+  ${AndIf} $1 != 3
+    Goto ${FAIL}
+  ${EndIf}
+!macroend
+
 Section "$(SEC_MAIN_NAME)" SecMain
   SetShellVarContext current
   !insertmacro markloreEnsureNotRunning "inst"
 
-  SetOutPath "$INSTDIR"
+  ; Extract away from the live names. Only same-volume renames can publish
+  ; these files, so an in-use destination cannot be truncated or skipped.
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  ClearErrors
   File "/oname=Marklore.exe" "${APP_EXE}"
   File "/oname=marklore-mcp.exe" "${APP_MCP_EXE}"
+  IfErrors denied_inst
+  SetOutPath "$INSTDIR"
+  !insertmacro markloreSaveApp "inst"
+  StrCpy $R3 ""
+  StrCpy $R4 ""
+  ClearErrors
+  GetTempFileName $R3 "$INSTDIR"
+  IfErrors stage_failed
+  GetTempFileName $R4 "$INSTDIR"
+  IfErrors stage_failed
+  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\Marklore.exe", w "$R3", i 0) i .r0'
+  StrCmp $0 0 stage_failed
+  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\marklore-mcp.exe", w "$R4", i 0) i .r0'
+  StrCmp $0 0 stage_failed
+  ; Allow rename but prevent the new app from starting before the pair is ready.
+  System::Call 'kernel32::CreateFileW(w "$R3", i 0x40000000, i 4, p 0, i 3, i 0, p 0) p .r5'
+  StrCmp $5 -1 stage_failed
+  System::Call 'kernel32::MoveFileExW(w "$R3", w "$INSTDIR\Marklore.exe", i 1) i .r0'
+  ${If} $0 == 0
+    System::Call 'kernel32::CloseHandle(p r5)'
+    Goto stage_failed
+  ${EndIf}
+  System::Call 'kernel32::MoveFileExW(w "$R4", w "$INSTDIR\marklore-mcp.exe", i 1) i .r0'
+  System::Call 'kernel32::CloseHandle(p r5)'
+  ${If} $0 == 0
+    Delete "$R4"
+    !insertmacro markloreRestoreApp "inst"
+  ${EndIf}
+  ${If} $R2 != ""
+    Delete "$R2"
+  ${EndIf}
+  Goto installed
+
+  stage_failed:
+  ${If} $R4 != ""
+    Delete "$R4"
+  ${EndIf}
+  ${If} $R3 != ""
+    Delete "$R3"
+  ${EndIf}
+  ${If} $R2 != ""
+    Delete "$R2"
+  ${EndIf}
+  Goto denied_inst
+
+  installed:
   File "/oname=LICENSE" "${APP_LICENSE}"
   File "/oname=THIRD-PARTY-NOTICES.txt" "${APP_NOTICES}"
   WriteUninstaller "$INSTDIR\${UNINST_EXE}"
@@ -129,11 +224,36 @@ SectionEnd
 Section "Uninstall"
   SetShellVarContext current
   !insertmacro markloreEnsureNotRunning "un"
-  !insertmacro markloreUnregisterIfOurs
+  StrCpy $R1 "delete"
+  Call un.UpdateFiles
+  StrCmp $R0 "ready" 0 denied_un
+  Delete "${UPDATE_DIR}\new.exe"
+  Delete "${UPDATE_DIR}\new-mcp.exe"
+  Delete "${UPDATE_DIR}\pending"
+  RMDir "${UPDATE_DIR}"
 
-  Delete "$SMPROGRAMS\Marklore Preview.lnk"
+  !insertmacro markloreSaveApp "un"
   Delete "$INSTDIR\Marklore.exe"
+  !insertmacro markloreRequireGone "$INSTDIR\Marklore.exe" app_remains
   Delete "$INSTDIR\marklore-mcp.exe"
+  !insertmacro markloreRequireGone "$INSTDIR\marklore-mcp.exe" mcp_remains
+  ${If} $R2 != ""
+    Delete "$R2"
+  ${EndIf}
+  Goto removed
+
+  app_remains:
+  ${If} $R2 != ""
+    Delete "$R2"
+  ${EndIf}
+  Goto denied_un
+
+  mcp_remains:
+  !insertmacro markloreRestoreApp "un"
+
+  removed:
+  !insertmacro markloreUnregisterIfOurs
+  Delete "$SMPROGRAMS\Marklore Preview.lnk"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
   Delete "$INSTDIR\${UNINST_EXE}"
