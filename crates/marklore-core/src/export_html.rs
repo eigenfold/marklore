@@ -40,6 +40,18 @@ const FORBIDDEN_TAGS: &[&str] = &[
     "object", "embed", "noscript", "head", "meta", "link", "base", "title",
 ];
 
+fn is_void_html_tag(tag: &str) -> bool {
+    matches!(tag, "br" | "wbr" | "hr" | "col" | "input")
+}
+
+fn is_table_part(tag: &str) -> bool {
+    matches!(tag, "thead" | "tbody" | "tfoot" | "tr" | "th" | "td" | "caption" | "colgroup" | "col")
+}
+
+fn is_heading_tag(tag: &str) -> bool {
+    matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+}
+
 pub(super) fn tag_name_and_rest(trimmed: &str) -> Option<(bool, String, &str, bool)> {
     if !trimmed.starts_with('<') || !trimmed.ends_with('>') {
         return None;
@@ -119,7 +131,7 @@ fn sanitize_checkbox_input(rest: &str) -> Option<String> {
 
 /// The allowed form of one HTML tag. `force_open` opens a `<details>` that the
 /// export option would leave closed.
-pub(super) fn sanitize_html_tag(raw: &str, ctx: &mut ExportContext<'_>, force_open: bool) -> String {
+fn sanitize_html_tag(raw: &str, ctx: &mut ExportContext<'_>, force_open: bool) -> String {
     let trimmed = raw.trim();
     if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
         return String::new();
@@ -134,9 +146,6 @@ pub(super) fn sanitize_html_tag(raw: &str, ctx: &mut ExportContext<'_>, force_op
         return String::new();
     }
     if closing {
-        if tag == "a" && ctx.link_resolver.is_some() && !ctx.raw_link_kept.pop().unwrap_or(true) {
-            return String::new();
-        }
         return format!("</{tag}>");
     }
     let has_link_resolver = ctx.link_resolver.is_some();
@@ -154,19 +163,11 @@ pub(super) fn sanitize_html_tag(raw: &str, ctx: &mut ExportContext<'_>, force_op
             None
         },
     );
-    if tag == "a" && has_link_resolver {
-        if unwrap_link {
-            ctx.out_of_set_links += 1;
-            if !self_close {
-                ctx.raw_link_kept.push(false);
-            }
-            return String::new();
-        }
-        if !self_close {
-            ctx.raw_link_kept.push(true);
-        }
+    if tag == "a" && has_link_resolver && unwrap_link {
+        ctx.out_of_set_links += 1;
+        return String::new();
     }
-    let is_void = matches!(tag.as_str(), "br" | "wbr" | "hr" | "col" | "input");
+    let is_void = is_void_html_tag(&tag);
     if is_void {
         format!("<{tag}{attrs}>")
     } else if self_close {
@@ -403,17 +404,6 @@ pub(super) fn parse_export_img_tag(tag: &str) -> Option<(ImageSpec, Option<Strin
         parse_width(t).map(|_| t.to_string())
     });
     Some((spec, height))
-}
-
-pub(super) fn is_raw_anchor_open_or_close(raw: &str) -> (bool, bool) {
-    let trimmed = raw.trim();
-    if let Some((closing, tag, _, self_close)) = tag_name_and_rest(trimmed)
-        && tag == "a"
-        && !self_close
-    {
-        return (!closing, closing);
-    }
-    (false, false)
 }
 
 fn is_url_stop(ch: char) -> bool {
@@ -826,18 +816,7 @@ pub(super) fn render_html_block(
             continue;
         }
         i += 1;
-        if is_page_or_wrapper(&name) {
-            if tag.closing {
-                if !state.close(&name, &mut out) {
-                    continue;
-                }
-            } else if name == "li" && !state.has_open_list() {
-                continue;
-            } else if !tag.self_close {
-                state.open(name, at);
-            }
-        }
-        out.push_str(&sanitize_html_tag(part, ctx, never_closed));
+        state.emit_tag(part, at, never_closed, false, &mut out, None, ctx);
     }
     out.push_str(&escape_html(&decode_entities(&trimmed[text_start..])));
     if out.trim().is_empty() {
@@ -846,18 +825,6 @@ pub(super) fn render_html_block(
         out.push('\n');
     }
     Ok(out)
-}
-
-fn is_fold_or_wrapper(name: &str) -> bool {
-    name == "details" || crate::rawview::is_html_wrapper_container(name)
-}
-
-fn is_page_or_wrapper(name: &str) -> bool {
-    is_fold_or_wrapper(name)
-        || matches!(
-            name,
-            "summary" | "blockquote" | "ul" | "ol" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
-        )
 }
 
 struct Summary<'a> {
@@ -1155,13 +1122,13 @@ pub(super) fn markdown_summary_folds(
     let (mut depth, mut open, mut paired) = (0usize, Vec::new(), Vec::new());
     let mut i = 0;
     while let Some((event, range)) = events.get(i) {
-        #[cfg(test)]
-        FOLD_EVENT_VISITS.set(FOLD_EVENT_VISITS.get() + 1);
         match event {
             Event::Start(tag) if (depth == 0 && matches!(tag, Tag::BlockQuote(_) | Tag::FootnoteDefinition(_)))
                 || (depth == 1 && matches!(tag, Tag::Item)) =>
             {
                 let end = super::skip_event(events, i);
+                #[cfg(test)]
+                FOLD_EVENT_VISITS.set(FOLD_EVENT_VISITS.get() + (end - i).max(1));
                 let footnote = matches!(tag, Tag::FootnoteDefinition(_));
                 let folds = src.get(range.clone())
                     .and_then(|text| container_folds(text, &events[i..end], marker, footnote));
@@ -1192,6 +1159,8 @@ pub(super) fn markdown_summary_folds(
                         }
                     }
                 }
+                #[cfg(test)]
+                FOLD_EVENT_VISITS.set(FOLD_EVENT_VISITS.get() + (end - i).max(1));
                 i = end;
                 continue;
             }
@@ -1199,6 +1168,8 @@ pub(super) fn markdown_summary_folds(
             Event::End(_) => depth -= 1,
             _ => {}
         }
+        #[cfg(test)]
+        FOLD_EVENT_VISITS.set(FOLD_EVENT_VISITS.get() + 1);
         i += 1;
     }
     paired.sort_unstable();
@@ -1399,20 +1370,523 @@ pub(super) fn append_fold_css(css: &mut String, reading_style: ExportReadingStyl
     ));
 }
 
+const MAX_QUOTE_REPARSE_DEPTH: usize = 32;
+
+pub(super) enum SeqFrame<'b, 'e> {
+    Blocks {
+        events: &'b [(Event<'e>, Range<usize>)],
+        i: usize,
+        out: String,
+        html_state: HtmlBlockState,
+        is_quote: bool,
+    },
+    List {
+        start: Option<u64>,
+        events: &'b [(Event<'e>, Range<usize>)],
+        i: usize,
+        items_html: Vec<String>,
+        has_task: bool,
+        is_tight: bool,
+    },
+    ListItem {
+        body: &'b [(Event<'e>, Range<usize>)],
+        m: usize,
+        is_tight: bool,
+        task: Option<bool>,
+        empty_para_task: bool,
+        item_buf: String,
+        loose_run: Vec<(Event<'e>, Range<usize>)>,
+        html_state: HtmlBlockState,
+    },
+}
+
+fn push_child_html(parent: Option<&mut SeqFrame<'_, '_>>, html: String) -> Option<String> {
+    match parent {
+        Some(SeqFrame::Blocks { out, .. }) => { out.push_str(&html); None }
+        Some(SeqFrame::ListItem { item_buf, .. }) => { item_buf.push_str(&html); None }
+        Some(SeqFrame::List { items_html, .. }) => { items_html.push(html); None }
+        None => Some(html),
+    }
+}
+
+fn flush_item_inlines(
+    buf: &super::ParseBuf<'_>, slice: &[(Event<'_>, Range<usize>)], wrap_p: bool,
+    html_state: &mut HtmlBlockState, out: &mut String, ctx: &mut ExportContext<'_>,
+) -> Result<(), ExportError> {
+    let outer = std::mem::take(&mut ctx.left_out_closers);
+    let res = super::render_split_inlines(buf, slice, wrap_p, ctx);
+    let closers = std::mem::replace(&mut ctx.left_out_closers, outer);
+    let mut html = res?;
+    super::close_after_text(closers, html_state, &mut html);
+    out.push_str(&html);
+    Ok(())
+}
+
+pub(super) fn try_reparsed_quote(
+    buf: &super::ParseBuf<'_>, events: &[(Event<'_>, Range<usize>)],
+    start_idx: usize, end_idx: usize, ctx: &mut ExportContext<'_>,
+) -> Result<Option<String>, ExportError> {
+    if ctx.footnotes.quote_reparse_depth >= MAX_QUOTE_REPARSE_DEPTH {
+        return Ok(None);
+    }
+    let (start_off, end_off) = (
+        events[start_idx].1.start.min(buf.orig_src.len()),
+        events[start_idx].1.end.min(buf.orig_src.len()),
+    );
+    let Some(raw_check) = buf.orig_src.get(start_off..end_off) else { return Ok(None) };
+    if !quote_needs_reparse(raw_check) {
+        return Ok(None);
+    }
+    let raw = super::unmask(raw_check, buf.marker);
+    let (inner, layers) = peel_quote_layers(&raw, quote_col_indent(buf.orig_src, start_off));
+    let has_outer_label = events[start_idx + 1..end_idx]
+        .iter()
+        .any(|(ev, r)| matches!(ev, Event::Start(Tag::HtmlBlock)) && buf.markdown_labels.contains(&r.start));
+    let prep = super::prepare_export_source(&inner);
+    let _cjk_guard = super::CjkMapGuard(super::EXPORT_CJK_MAP.with(|c| c.replace(prep.cjk_map.clone())));
+    let inner_events = super::parse_nested_events(&prep.parse_src, &ctx.footnotes.ref_defs);
+    let columns = ColumnEvents::new(&prep.parse_src);
+    let (prev_qdepth, prev_rdepth) = (ctx.footnotes.quote_depth, ctx.footnotes.quote_reparse_depth);
+    ctx.footnotes.quote_depth = prev_qdepth.saturating_add(layers);
+    ctx.footnotes.quote_reparse_depth = prev_rdepth + 1;
+    let labels: HashSet<usize> = if has_outer_label
+        && ctx.footnotes.inline_depth == 0
+        && ctx.footnotes.quote_depth <= crate::quote::MAX_QUOTE_DEPTH
+    {
+        container_folds(&prep.orig_src, &inner_events, prep.marker, false)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|k| inner_events[k].1.start)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let inner_buf = super::ParseBuf {
+        in_table_cell: false, parse_src: &prep.parse_src, orig_src: &prep.orig_src,
+        marker: prep.marker, math_tokens: Some(&prep.math_tokens),
+        columns: &columns, markdown_labels: &labels,
+    };
+    let rendered = render_block_sequence(&inner_buf, &inner_events, ctx);
+    ctx.footnotes.quote_depth = prev_qdepth;
+    ctx.footnotes.quote_reparse_depth = prev_rdepth;
+    let inner_html = rendered?;
+    if inner_html.is_empty() {
+        return Ok(Some(String::new()));
+    }
+    let mut wrapped = String::with_capacity(inner_html.len() + layers * 27);
+    for _ in 0..layers { wrapped.push_str("<blockquote>\n"); }
+    wrapped.push_str(&inner_html);
+    for _ in 0..layers { wrapped.push_str("</blockquote>\n"); }
+    Ok(Some(wrapped))
+}
+
+pub(super) fn render_block_sequence(
+    buf: &super::ParseBuf<'_>, events: &[(Event<'_>, Range<usize>)], ctx: &mut ExportContext<'_>,
+) -> Result<String, ExportError> {
+    let split_cols = ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH;
+    run_seq_frames(buf, SeqFrame::Blocks {
+        events, i: 0, out: String::new(),
+        html_state: super::html_block_state(buf, events, split_cols, &ctx.footnotes.ref_defs),
+        is_quote: false,
+    }, ctx)
+}
+
+pub(super) fn run_seq_frames<'b, 'e>(
+    buf: &super::ParseBuf<'_>, initial: SeqFrame<'b, 'e>, ctx: &mut ExportContext<'_>,
+) -> Result<String, ExportError> {
+    let saved_qdepth = ctx.footnotes.quote_depth;
+    let res = (|| -> Result<String, ExportError> {
+        let mut frames = vec![initial];
+        loop {
+            let (mut push, mut finish) = (None::<SeqFrame<'b, 'e>>, None::<String>);
+            let split_cols = ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH;
+            match frames.last_mut().unwrap() {
+                SeqFrame::Blocks { events, i, out, html_state, is_quote } => {
+                    let events = *events;
+                    while *i < events.len() {
+                        let old_i = *i;
+                        if let Some((cols_html, next_i)) = super::try_columns_block(buf, events, old_i, ctx)? {
+                            out.push_str(&cols_html);
+                            *i = next_i;
+                        } else if matches!(events[old_i].0, Event::Start(Tag::BlockQuote(_))) {
+                            let end = super::skip_event(events, old_i);
+                            *i = end;
+                            if let Some(html) = try_reparsed_quote(buf, events, old_i, end, ctx)? {
+                                out.push_str(&html);
+                            } else {
+                                let sub = &events[old_i + 1..end - 1];
+                                ctx.footnotes.quote_depth += 1;
+                                push = Some(SeqFrame::Blocks {
+                                    events: sub, i: 0, out: String::new(), is_quote: true,
+                                    html_state: super::html_block_state(buf, sub, split_cols, &ctx.footnotes.ref_defs),
+                                });
+                                break;
+                            }
+                        } else if let Event::Start(Tag::List(start)) = events[old_i].0 {
+                            let end = super::skip_event(events, old_i);
+                            *i = end;
+                            push = Some(SeqFrame::List {
+                                start, events: &events[old_i + 1..end - 1],
+                                i: 0, items_html: Vec::new(), has_task: false, is_tight: true,
+                            });
+                            break;
+                        } else {
+                            let (html, end) = super::render_next_block(buf, events, old_i, html_state, ctx)?;
+                            out.push_str(&html);
+                            *i = end;
+                        }
+                    }
+                    if push.is_none() {
+                        let mut html = std::mem::take(out);
+                        std::mem::take(html_state).close_all(&mut html);
+                        if *is_quote {
+                            ctx.footnotes.quote_depth = ctx.footnotes.quote_depth.saturating_sub(1);
+                            html = if html.is_empty() { String::new() } else { format!("<blockquote>\n{html}</blockquote>\n") };
+                        }
+                        finish = Some(html);
+                    }
+                }
+                SeqFrame::List { start, events, i, items_html, has_task, is_tight } => {
+                    let events = *events;
+                    while *i < events.len() {
+                        if let Event::Start(Tag::Item) = events[*i].0 {
+                            let end = super::skip_event(events, *i);
+                            let inner = &events[*i + 1..end - 1];
+                            *i = end;
+                            let (mut task, mut empty_para_task, mut k) = (None, false, 0);
+                            if let Some((Event::TaskListMarker(checked), _)) = inner.first() {
+                                task = Some(*checked); *has_task = true; k = 1;
+                            } else if let Some((Event::Start(Tag::Paragraph), _)) = inner.first()
+                                && let Some((Event::TaskListMarker(checked), _)) = inner.get(1)
+                            {
+                                task = Some(*checked); *has_task = true;
+                            } else if let Some((checked, was_para, skip_to)) = empty_task_marker(inner, buf.marker) {
+                                task = Some(checked); *has_task = true; empty_para_task = was_para; k = skip_to;
+                            }
+                            if inner[k..].iter().any(|(e, _)| matches!(e, Event::Start(Tag::Paragraph))) || empty_para_task {
+                                *is_tight = false;
+                            }
+                            let body = &inner[k..];
+                            if *is_tight && !body.iter().any(|(e, _)| super::is_block_start(e)) {
+                                let (mut item_inner, mut dummy) = (String::new(), HtmlBlockState::default());
+                                flush_item_inlines(buf, body, false, &mut dummy, &mut item_inner, ctx)?;
+                                items_html.push(format_list_item(item_inner, task, empty_para_task));
+                            } else {
+                                push = Some(SeqFrame::ListItem {
+                                    body, m: 0, is_tight: *is_tight, task, empty_para_task,
+                                    item_buf: String::new(), loose_run: Vec::new(),
+                                    html_state: super::html_block_state(buf, body, split_cols, &ctx.footnotes.ref_defs),
+                                });
+                                break;
+                            }
+                        } else {
+                            *i += 1;
+                        }
+                    }
+                    if push.is_none() {
+                        finish = Some(format_list(*start, std::mem::take(items_html), *has_task));
+                    }
+                }
+                SeqFrame::ListItem { body, m, is_tight, task, empty_para_task, item_buf, loose_run, html_state } => {
+                    let body = *body;
+                    while *m < body.len() {
+                        let old_m = *m;
+                        if super::is_block_start(&body[old_m].0) {
+                            if !loose_run.is_empty() {
+                                flush_item_inlines(buf, loose_run, !*is_tight, html_state, item_buf, ctx)?;
+                                loose_run.clear();
+                            }
+                            if let Some((cols_html, next_m)) = super::try_columns_block(buf, body, old_m, ctx)? {
+                                item_buf.push_str(&cols_html);
+                                *m = next_m;
+                            } else if matches!(body[old_m].0, Event::Start(Tag::Paragraph)) && *is_tight {
+                                let bend = super::skip_event(body, old_m);
+                                flush_item_inlines(buf, &body[old_m + 1..bend - 1], false, html_state, item_buf, ctx)?;
+                                *m = bend;
+                            } else if matches!(body[old_m].0, Event::Start(Tag::BlockQuote(_))) {
+                                let bend = super::skip_event(body, old_m);
+                                *m = bend;
+                                if let Some(html) = try_reparsed_quote(buf, body, old_m, bend, ctx)? {
+                                    item_buf.push_str(&html);
+                                } else {
+                                    let sub = &body[old_m + 1..bend - 1];
+                                    ctx.footnotes.quote_depth += 1;
+                                    push = Some(SeqFrame::Blocks {
+                                        events: sub, i: 0, out: String::new(), is_quote: true,
+                                        html_state: super::html_block_state(buf, sub, split_cols, &ctx.footnotes.ref_defs),
+                                    });
+                                    break;
+                                }
+                            } else if let Event::Start(Tag::List(sub_start)) = body[old_m].0 {
+                                let bend = super::skip_event(body, old_m);
+                                *m = bend;
+                                push = Some(SeqFrame::List {
+                                    start: sub_start, events: &body[old_m + 1..bend - 1],
+                                    i: 0, items_html: Vec::new(), has_task: false, is_tight: true,
+                                });
+                                break;
+                            } else {
+                                let (html, bend) = super::render_next_block(buf, body, old_m, html_state, ctx)?;
+                                item_buf.push_str(&html);
+                                *m = bend;
+                            }
+                        } else {
+                            let bend = super::skip_event(body, old_m);
+                            loose_run.extend(body[old_m..bend].iter().cloned());
+                            *m = bend;
+                        }
+                    }
+                    if push.is_none() {
+                        if !loose_run.is_empty() {
+                            flush_item_inlines(buf, loose_run, !*is_tight, html_state, item_buf, ctx)?;
+                            loose_run.clear();
+                        }
+                        let mut html = std::mem::take(item_buf);
+                        std::mem::take(html_state).close_all(&mut html);
+                        finish = Some(format_list_item(html, *task, *empty_para_task));
+                    }
+                }
+            }
+            if let Some(frame) = push {
+                frames.push(frame);
+            } else if let Some(html) = finish {
+                frames.pop();
+                if let Some(done) = push_child_html(frames.last_mut(), html) {
+                    return Ok(done);
+                }
+            }
+        }
+    })();
+    ctx.footnotes.quote_depth = saved_qdepth;
+    res
+}
+
+pub(super) fn empty_task_marker(
+    events: &[(Event<'_>, Range<usize>)],
+    marker: Option<char>,
+) -> Option<(bool, bool, usize)> {
+    let parse_box = |ev: &Event<'_>| -> Option<bool> {
+        let Event::Text(t) = ev else { return None };
+        match super::unmask(t, marker).as_str() {
+            "[ ]" => Some(false),
+            "[x]" | "[X]" => Some(true),
+            _ => None,
+        }
+    };
+    let tail_only_list = |start: usize| {
+        start == events.len()
+            || (matches!(events.get(start), Some((Event::Start(Tag::List(_)), _)))
+                && super::skip_event(events, start) == events.len())
+    };
+    if matches!(events.first(), Some((Event::Start(Tag::Paragraph), _))) {
+        let pend = super::skip_event(events, 0);
+        if pend == 3 && tail_only_list(pend) {
+            return parse_box(&events[1].0).map(|checked| (checked, true, pend));
+        }
+        return None;
+    }
+    if let Some((ev, _)) = events.first()
+        && tail_only_list(1)
+    {
+        return parse_box(ev).map(|checked| (checked, false, 1));
+    }
+    None
+}
+
+pub(super) fn format_list_item(mut item_inner: String, task: Option<bool>, empty_para_task: bool) -> String {
+    if empty_para_task {
+        item_inner = format!("<p></p>\n{item_inner}");
+    }
+    if let Some(checked) = task {
+        let chk = if checked { " checked=\"\"" } else { "" };
+        let box_html = format!("<input class=\"task-list-item-checkbox\" disabled=\"\"{chk} type=\"checkbox\"> ");
+        let content = if item_inner.starts_with("<p>") {
+            format!("<p>{box_html}{}", &item_inner[3..])
+        } else {
+            format!("{box_html}{item_inner}")
+        };
+        format!("<li class=\"task-list-item\">{content}</li>\n")
+    } else {
+        format!("<li>{item_inner}</li>\n")
+    }
+}
+
+pub(super) fn format_list(start: Option<u64>, items_html: Vec<String>, has_task: bool) -> String {
+    let tag = if start.is_some() { "ol" } else { "ul" };
+    let mut attrs = String::new();
+    if has_task {
+        attrs.push_str(" class=\"contains-task-list\"");
+    }
+    if let Some(n) = start.filter(|&n| n != 1) {
+        attrs.push_str(&format!(" start=\"{n}\""));
+    }
+    format!("<{tag}{attrs}>\n{}</{tag}>\n", items_html.join(""))
+}
+
+/// Whether a quote slice needs its `> ` markers stripped and reparsed:
+/// either it holds a column container or an HTML tag split across lines.
+pub(super) fn quote_needs_reparse(raw: &str) -> bool {
+    if !raw.contains('\n') || !raw.contains('<') {
+        return false;
+    }
+    if raw.contains("<div class=\"columns\">") {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = raw[i..].find('<') {
+        let lt = i + rel;
+        i = lt + 1;
+        let Some(&next) = bytes.get(i) else { break };
+        let valid_start = next.is_ascii_alphabetic()
+            || matches!(next, b'!' | b'?')
+            || (next == b'/' && bytes.get(i + 1).is_some_and(u8::is_ascii_alphabetic));
+        if !valid_start {
+            continue;
+        }
+        let mut quote: Option<u8> = None;
+        for &b in &bytes[i..] {
+            if b == b'\n' {
+                return true;
+            }
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' || b == b'<' {
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// Column offset from the start of its line to `start_off` (tab stops of 4).
+pub(super) fn quote_col_indent(src: &str, start_off: usize) -> usize {
+    let start = start_off.min(src.len());
+    let line_start = src[..start].rfind('\n').map_or(0, |k| k + 1);
+    let mut col = 0;
+    for &b in &src.as_bytes()[line_start..start] {
+        if b == b'\t' {
+            col += 4 - (col % 4);
+        } else {
+            col += 1;
+        }
+    }
+    col
+}
+
+fn strip_leading_cols(line: &str, max_cols: usize) -> std::borrow::Cow<'_, str> {
+    if max_cols == 0 {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut col = 0;
+    while i < bytes.len() && col < max_cols {
+        match bytes[i] {
+            b' ' => {
+                col += 1;
+                i += 1;
+            }
+            b'\t' => {
+                let next = col + (4 - (col % 4));
+                if next > max_cols {
+                    let mut s = String::with_capacity((next - max_cols) + (line.len() - i - 1));
+                    for _ in 0..(next - max_cols) {
+                        s.push(' ');
+                    }
+                    s.push_str(&line[i + 1..]);
+                    return std::borrow::Cow::Owned(s);
+                }
+                col = next;
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    std::borrow::Cow::Borrowed(&line[i..])
+}
+
+fn strip_quote_layer(source: &str, col_indent: usize) -> String {
+    let mut inner = String::with_capacity(source.len());
+    for (idx, raw_line) in source.split('\n').enumerate() {
+        if idx > 0 {
+            inner.push('\n');
+        }
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let shifted = if idx > 0 {
+            strip_leading_cols(line, col_indent)
+        } else {
+            std::borrow::Cow::Borrowed(line)
+        };
+        let trimmed = shifted.trim_start_matches(' ');
+        let indent = shifted.len() - trimmed.len();
+        if indent <= 3
+            && let Some(rest) = trimmed.strip_prefix('>')
+        {
+            if let Some(after_sp) = rest.strip_prefix(' ') {
+                inner.push_str(after_sp);
+            } else if let Some(after_tab) = rest.strip_prefix('\t') {
+                let expand = 4 - ((indent + 1) % 4);
+                for _ in 1..expand {
+                    inner.push(' ');
+                }
+                inner.push_str(after_tab);
+            } else {
+                inner.push_str(rest);
+            }
+        } else {
+            inner.push_str(&shifted);
+        }
+    }
+    inner
+}
+
+fn line_starts_with_quote(raw_line: &str) -> bool {
+    let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let trimmed = line.trim_start_matches(' ');
+    line.len() - trimmed.len() <= 3 && trimmed.starts_with('>')
+}
+
+/// Strips one quote layer (using `col_indent` on continuation lines) and any
+/// further layers that cover every remaining line, returning the peeled text
+/// and the number of layers removed.
+pub(super) fn peel_quote_layers(raw: &str, col_indent: usize) -> (String, usize) {
+    let mut cur = strip_quote_layer(raw, col_indent);
+    let mut layers = 1usize;
+    loop {
+        let check = cur.strip_suffix('\n').unwrap_or(&cur);
+        if check.is_empty() || !check.split('\n').all(line_starts_with_quote) {
+            break;
+        }
+        cur = strip_quote_layer(&cur, 0);
+        layers += 1;
+    }
+    (cur, layers)
+}
+
 /// A tag in a raw HTML block: the block's source offset, and the tag's in the trimmed block.
 type TagAt = (usize, usize);
 
-/// The folds and wrapper elements open between the blocks of one sequence.
+/// The HTML elements open within one container (block sequence or inline run).
 #[derive(Default)]
 pub(super) struct HtmlBlockState {
     /// `(tag_name, tag_at, live)`, where `live` is false once an earlier
-    /// segment boundary already emitted the closing tag.
+    /// segment boundary already emitted the closing tag or the opener was suppressed.
     open: Vec<(String, TagAt, bool)>,
     counts: HashMap<String, usize>,
     never_closed: HashSet<TagAt>,
+    in_heading: bool,
 }
 
 impl HtmlBlockState {
+    pub(super) fn in_heading() -> Self {
+        Self { in_heading: true, ..Self::default() }
+    }
+
     /// The state to render a sequence with, once `track` has seen its blocks.
     /// A `<details>` still open then would hide the rest of the sequence when
     /// closed, so it renders open.
@@ -1433,14 +1907,7 @@ impl HtmlBlockState {
         for token in HtmlTokens::whole_block(raw).collect() {
             let Some(tag) = token.tag else { continue };
             let name = tag.name.to_ascii_lowercase();
-            if tag.self_close || !is_page_or_wrapper(&name) {
-                continue;
-            }
-            if tag.closing {
-                self.close(&name, &mut closed);
-            } else if name != "li" || self.has_open_list() {
-                self.open(name, (block, token.start));
-            }
+            self.step_tag(tag.closing, name, tag.self_close, (block, token.start), false, &mut closed, None);
             if markdown_label {
                 break; // The rest of the block is its label.
             }
@@ -1450,18 +1917,29 @@ impl HtmlBlockState {
     /// Follows the tags in the text of a paragraph or heading. What the text
     /// ends of the blocks before it is closed after the whole text, so a fold
     /// ended before more of the text would hide that when closed: it renders open.
-    pub(super) fn track_text(&mut self, events: &[(Event<'_>, Range<usize>)], marker: Option<char>) {
-        let mut text = Self::default();
+    pub(super) fn track_text(
+        &mut self, events: &[(Event<'_>, Range<usize>)], marker: Option<char>, in_heading: bool,
+    ) {
+        let mut text = if in_heading { Self::in_heading() } else { Self::default() };
         let (mut out, mut left_out, mut ended) = (String::new(), Vec::new(), Vec::new());
+        let mut link_depth = 0usize;
         let mut i = 0;
         while let Some((event, _)) = events.get(i) {
             let shown = match event {
+                Event::Start(Tag::Link { .. }) => {
+                    link_depth += 1;
+                    false
+                }
+                Event::End(TagEnd::Link) => {
+                    link_depth = link_depth.saturating_sub(1);
+                    false
+                }
                 Event::InlineHtml(html) => {
                     let raw = super::unmask(html, marker);
                     if parse_export_img_tag(&raw).is_some() {
                         true
                     } else {
-                        text.keeps_inline(&raw, (0, i), &mut out, &mut left_out);
+                        text.track_inline(&raw, (0, i), link_depth > 0, &mut out, &mut left_out);
                         is_visible_void_html(&raw)
                     }
                 }
@@ -1498,24 +1976,43 @@ impl HtmlBlockState {
         self.open.iter().any(|(name, _, live)| *live && matches!(name.as_str(), "ul" | "ol"))
     }
 
-    /// Follows a tag in inline text, which has a state of its own: whether it
-    /// is written. A closing tag that nothing in the text opened would end a
-    /// container of the page around it, so it is left out and noted in
-    /// `left_out`. So would an `<li>` outside a list of the text's own.
-    pub(super) fn keeps_inline(
-        &mut self, raw: &str, at: TagAt, out: &mut String, left_out: &mut Vec<String>,
+    fn has_open_table(&self) -> bool {
+        self.counts.get("table").copied().unwrap_or_default() > 0
+    }
+
+    pub(super) fn has_live(&self, target: &str) -> bool {
+        self.open.iter().any(|(name, _, live)| *live && name == target)
+    }
+
+    fn step_tag(
+        &mut self,
+        closing: bool,
+        name: String,
+        self_close: bool,
+        at: TagAt,
+        in_link: bool,
+        out: &mut String,
+        mut left_out: Option<&mut Vec<String>>,
     ) -> bool {
-        let Some((closing, name, _, self_close)) = tag_name_and_rest(raw.trim()) else {
-            return true;
-        };
-        if !is_page_or_wrapper(&name) {
+        if !ALLOWED_HTML_TAGS.contains(&name.as_str()) {
+            return !closing && name == "input";
+        }
+        if is_void_html_tag(&name) {
+            if closing {
+                return false;
+            }
+            if name == "col" && !self.has_live("table") {
+                return false;
+            }
             return true;
         }
         if closing {
             return match self.close_tracked(&name, out) {
                 Some(live) => live,
                 None => {
-                    left_out.push(name);
+                    if let Some(lo) = left_out.as_deref_mut() {
+                        lo.push(name);
+                    }
                     false
                 }
             };
@@ -1530,10 +2027,70 @@ impl HtmlBlockState {
             }
             return live;
         }
+        if is_table_part(&name) {
+            if !self.has_open_table() {
+                return false;
+            }
+            let live = self.has_live("table");
+            if !self_close {
+                self.open_with(name, at, live);
+            }
+            return live;
+        }
+        if (self.in_heading && is_heading_tag(&name)) || (in_link && name == "a") {
+            if !self_close {
+                self.open_with(name, at, false);
+            }
+            return false;
+        }
         if !self_close {
             self.open(name, at);
         }
         true
+    }
+
+    fn track_inline(
+        &mut self, raw: &str, at: TagAt, in_link: bool, out: &mut String, left_out: &mut Vec<String>,
+    ) {
+        if let Some((closing, name, _, self_close)) = tag_name_and_rest(raw.trim()) {
+            self.step_tag(closing, name, self_close, at, in_link, out, Some(left_out));
+        }
+    }
+
+    /// Updates state and appends the sanitized form of a raw HTML tag (or
+    /// escaped text when `raw` is not a tag) to `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_tag(
+        &mut self,
+        raw: &str,
+        at: TagAt,
+        force_open: bool,
+        in_link: bool,
+        out: &mut String,
+        left_out: Option<&mut Vec<String>>,
+        ctx: &mut ExportContext<'_>,
+    ) {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+            return;
+        }
+        let Some((closing, name, _, self_close)) = tag_name_and_rest(trimmed) else {
+            out.push_str(&escape_html(&decode_entities(raw)));
+            return;
+        };
+        if !self.step_tag(closing, name.clone(), self_close, at, in_link, out, left_out) {
+            return;
+        }
+        let sanitized = sanitize_html_tag(raw, ctx, force_open);
+        if !closing && !self_close && sanitized.is_empty() && name == "a" {
+            if let Some(top) = self.open.last_mut()
+                && top.0 == "a"
+            {
+                top.2 = false;
+            }
+            return;
+        }
+        out.push_str(&sanitized);
     }
 
     fn open(&mut self, name: String, at: TagAt) {
@@ -1562,7 +2119,7 @@ impl HtmlBlockState {
     }
 
     pub(super) fn close(&mut self, name: &str, out: &mut String) -> bool {
-        self.close_tracked(name, out).is_some()
+        self.close_tracked(name, out) == Some(true)
     }
 
     /// Closes elements still open in the emitted HTML at the end of a segment
@@ -2213,10 +2770,21 @@ mod tests {
             let expected = crate::details::match_open(text).map(|(head, label, _)| head.len()..head.len() + label.len());
             assert_eq!(super::reader_summary_label(text), expected, "{text:?}");
         }
-        let text = format!("<details>\n<summary>{}x\n", "</summary>".repeat(250_000));
-        let t0 = std::time::Instant::now();
-        assert_eq!(super::reader_summary_label(&text), None);
-        assert!(t0.elapsed().as_millis() < 250);
+        let measure = |n: usize, tail: &str| {
+            let text = format!("<details>\n<summary>{}{tail}", "</summary>".repeat(n));
+            crate::details::take_match_open_bytes();
+            let got = super::reader_summary_label(&text);
+            (got, crate::details::take_match_open_bytes(), text.len())
+        };
+        for (tail, ok) in [("x\n", false), (" \r\n", true)] {
+            let (got_s, small, _) = measure(10_000, tail);
+            let (got_l, large, len_l) = measure(40_000, tail);
+            assert_eq!(got_s.is_some(), ok, "{tail:?}");
+            assert_eq!(got_l.is_some(), ok, "{tail:?}");
+            assert!(small > 0, "{tail:?}");
+            assert!(large <= 5 * small, "{tail:?}: {large} vs {small}");
+            assert!(large <= 4 * len_l, "{tail:?}: {large} bytes for {len_l}-byte input");
+        }
     }
 
     #[test]
@@ -2227,13 +2795,268 @@ mod tests {
         assert_eq!(label_search(&md).0, 0);
         // The fold scan itself, over as many top-level HTML blocks, and over
         // as many column containers.
+        let measure_visits = |src: &str| {
+            let events: Vec<_> = pulldown_cmark::Parser::new_ext(src, read_options()).into_offset_iter().collect();
+            let containers = crate::columns::Containers::new(src);
+            super::FOLD_EVENT_VISITS.set(0);
+            crate::columns::reset_steps();
+            assert!(super::markdown_summary_folds(src, &events, None, &containers).is_empty());
+            (super::FOLD_EVENT_VISITS.get(), events.len(), crate::columns::step_count())
+        };
+        let (small_v, _, _) = measure_visits(&"<!-- x -->\n".repeat(5_000));
+        let (large_v, large_e, _) = measure_visits(&"<!-- x -->\n".repeat(20_000));
+        assert!(small_v > 0 && large_v <= 5 * small_v && large_v <= 2 * large_e, "{small_v} {large_v} {large_e}");
+
         let column = "<div class=\"columns\">\n<div class=\"column\">\n\nLeft\n\n</div>\n</div>\n\n";
-        for src in [md[3..md.len() - 3].to_string(), column.repeat(20_000)] {
-            let events: Vec<_> = pulldown_cmark::Parser::new_ext(&src, read_options()).into_offset_iter().collect();
-            let containers = crate::columns::Containers::new(&src);
-            let t0 = std::time::Instant::now();
-            assert!(super::markdown_summary_folds(&src, &events, None, &containers).is_empty());
-            assert!(t0.elapsed().as_millis() < 500, "{:?}", t0.elapsed());
+        let (small_cv, _, small_steps) = measure_visits(&column.repeat(2_000));
+        let large_col_src = column.repeat(8_000);
+        let (large_cv, large_ce, large_steps) = measure_visits(&large_col_src);
+        let lines = large_col_src.split('\n').count();
+        assert!(small_cv > 0 && large_cv <= 5 * small_cv && large_cv <= 2 * large_ce, "{small_cv} {large_cv} {large_ce}");
+        assert!(small_steps > 0 && large_steps <= 5 * small_steps && large_steps <= 4 * lines, "{small_steps} {large_steps} {lines}");
+    }
+
+    #[test]
+    fn stray_and_unclosed_tags_stay_inside_their_container() {
+        let tbl_label = super::escape_html(crate::i18n::t("表格，可横向滚动"));
+        let stray_closers = [
+            "</li>", "</ul>", "</ol>", "</blockquote>", "</summary>", "</details>",
+            "</table>", "</thead>", "</tbody>", "</tfoot>", "</tr>", "</th>", "</td>",
+            "</caption>", "</colgroup>", "</a>", "</h2>", "</p>", "</div>",
+        ];
+        let table_closers = ["</table>", "</thead>", "</tbody>", "</tfoot>", "</tr>", "</th>", "</td>", "</caption>", "</colgroup>"];
+        for close in stray_closers {
+            let empty_blk = if close == "</a>" { "<p></p>\n" } else { "" };
+            assert_eq!(article_of(&format!("{close}\n\nAfter\n")), format!("<article>{empty_blk}<p>After</p>\n"), "block {close}");
+            assert_eq!(article_of(&format!("a {close} b\n")), "<article><p>a  b</p>\n", "para {close}");
+            assert_eq!(article_of(&format!("- a {close} b\n- c\n")), "<article><ul>\n<li>a  b</li>\n<li>c</li>\n</ul>\n", "tight list {close}");
+            assert_eq!(
+                article_of(&format!("- {close}\n\n  after\n- next\n")),
+                format!("<article><ul>\n<li>{empty_blk}<p>after</p>\n</li>\n<li><p>next</p>\n</li>\n</ul>\n"),
+                "list block {close}",
+            );
+            assert_eq!(
+                article_of(&format!("> {close}\n>\n> after\n")),
+                format!("<article><blockquote>\n{empty_blk}<p>after</p>\n</blockquote>\n"),
+                "quote block {close}",
+            );
+            assert_eq!(article_of(&format!("> a {close} b\n")), "<article><blockquote>\n<p>a  b</p>\n</blockquote>\n", "quote para {close}");
+            let cell_mid = if table_closers.contains(&close) { super::escape_html(close) } else { String::new() };
+            assert_eq!(
+                article_of(&format!("| H |\n| --- |\n| a {close} b |\n")),
+                format!("<article><div class=\"table-scroll folio-table-soft\" role=\"region\" aria-label=\"{tbl_label}\"><table>\n<thead>\n<tr>\n<th>H</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>a {cell_mid} b</td>\n</tr>\n</tbody>\n</table>\n</div>\n"),
+                "table cell {close}",
+            );
+            assert_eq!(
+                article_of(&format!("<div class=\"columns\">\n<div class=\"column\">\n\n{close}\n\nafter\n\n</div>\n</div>\n")),
+                format!("<article><div class=\"columns\">\n<div class=\"column\">\n{empty_blk}<p>after</p>\n</div>\n</div>\n"),
+                "column {close}",
+            );
         }
+
+        let unclosed = [
+            ("<table>", "<table>", "</table>"),
+            ("<a href=\"https://example.com\">", "<a href=\"https://example.com\">", "</a>"),
+            ("<h2>", "<h2>", "</h2>"),
+            ("<p>", "<p>", "</p>"),
+            ("<ul>", "<ul>", "</ul>"),
+            ("<blockquote>", "<blockquote>", "</blockquote>"),
+            ("<details>", "<details open=\"\">", "</details>"),
+            ("<div>", "<div>", "</div>"),
+        ];
+        for (open, emitted, close) in unclosed {
+            assert_eq!(
+                article_of(&format!("a {open}b\n\nAfter\n")),
+                format!("<article><p>a {emitted}b{close}\n</p>\n<p>After</p>\n"),
+                "para unclosed {open}",
+            );
+            let is_a = open == "<a href=\"https://example.com\">";
+            let blk = if is_a { format!("<p>{emitted}{close}\n</p>\n") } else { format!("{emitted}\n") };
+            let blk_end = if is_a { String::new() } else { format!("{close}\n") };
+            assert_eq!(article_of(&format!("{open}\n\nAfter\n")), format!("<article>{blk}<p>After</p>\n{blk_end}"), "block unclosed {open}");
+            assert_eq!(
+                article_of(&format!("- {open}\n\n  after\n- next\n")),
+                format!("<article><ul>\n<li>{blk}<p>after</p>\n{blk_end}</li>\n<li><p>next</p>\n</li>\n</ul>\n"),
+                "list unclosed {open}",
+            );
+            assert_eq!(
+                article_of(&format!("> {open}\n>\n> after\n\noutside\n")),
+                format!("<article><blockquote>\n{blk}<p>after</p>\n{blk_end}</blockquote>\n<p>outside</p>\n"),
+                "quote unclosed {open}",
+            );
+            let cell = if open == "<table>" {
+                "a &lt;table&gt;b".to_string()
+            } else {
+                format!("a {emitted}b{close}\n")
+            };
+            assert_eq!(
+                article_of(&format!("| H |\n| --- |\n| a {open}b |\n")),
+                format!("<article><div class=\"table-scroll folio-table-soft\" role=\"region\" aria-label=\"{tbl_label}\"><table>\n<thead>\n<tr>\n<th>H</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>{cell}</td>\n</tr>\n</tbody>\n</table>\n</div>\n"),
+                "cell unclosed {open}",
+            );
+            assert_eq!(
+                article_of(&format!("<div class=\"columns\">\n<div class=\"column\">\n\n{open}\n\nafter\n\n</div>\n</div>\n")),
+                format!("<article><div class=\"columns\">\n<div class=\"column\">\n{blk}<p>after</p>\n{blk_end}</div>\n</div>\n"),
+                "column unclosed {open}",
+            );
+        }
+
+        // Stray child start tags require an open parent list/table.
+        for (src, expected) in [
+            ("<li>x</li>\n", "<article>x\n"),
+            ("<td>x</td>\n", "<article>x\n"),
+            ("<tr><td>x</td></tr>\n", "<article>x\n"),
+            ("<col>\n", "<article>"),
+            ("a <li>x</li> b\n", "<article><p>a x b</p>\n"),
+            ("a <td>x</td> b\n", "<article><p>a x b</p>\n"),
+            ("a <tr><td>x</td></tr> b\n", "<article><p>a x b</p>\n"),
+            ("a <col> b\n", "<article><p>a  b</p>\n"),
+            ("> <td>x</td>\n", "<article><blockquote>\nx\n</blockquote>\n"),
+            ("- <li>x</li>\n- y\n", "<article><ul>\n<li>x\n</li>\n<li>y</li>\n</ul>\n"),
+            ("<div class=\"columns\">\n<div class=\"column\">\n\n<td>x</td>\n\n</div>\n</div>\n", "<article><div class=\"columns\">\n<div class=\"column\">\nx\n</div>\n</div>\n"),
+        ] {
+            assert_eq!(article_of(src), expected, "{src:?}");
+        }
+
+        // Headings keep inner heading tags and stray closers from splitting them.
+        for (src, expected) in [
+            ("## Title <h3>sub</h3>\n", "<article><details class=\"note-section\" open=\"\"><summary class=\"section-head\"><h2 id=\"title-sub\">Title sub</h2></summary><div class=\"section-body\"></div></details>"),
+            ("## Title <h2>sub\n", "<article><details class=\"note-section\" open=\"\"><summary class=\"section-head\"><h2 id=\"title-sub\">Title sub</h2></summary><div class=\"section-body\"></div></details>"),
+            ("## Title </h2>\n", "<article><details class=\"note-section\" open=\"\"><summary class=\"section-head\"><h2 id=\"title\">Title </h2></summary><div class=\"section-body\"></div></details>"),
+            ("## Title <a href=\"https://example.com\">x\n", "<article><details class=\"note-section\" open=\"\"><summary class=\"section-head\"><h2 id=\"title-x\">Title <a href=\"https://example.com\">x</a>\n</h2></summary><div class=\"section-body\"></div></details>"),
+            ("## Title <table>x\n", "<article><details class=\"note-section\" open=\"\"><summary class=\"section-head\"><h2 id=\"title-x\">Title <table>x</table>\n</h2></summary><div class=\"section-body\"></div></details>"),
+            ("## Title </table>\n", "<article><details class=\"note-section\" open=\"\"><summary class=\"section-head\"><h2 id=\"title\">Title </h2></summary><div class=\"section-body\"></div></details>"),
+            ("## Title </summary>\n", "<article><details class=\"note-section\" open=\"\"><summary class=\"section-head\"><h2 id=\"title\">Title </h2></summary><div class=\"section-body\"></div></details>"),
+        ] {
+            assert_eq!(article_of(src), expected, "{src:?}");
+        }
+
+        // Raw anchor tags inside a Markdown link cannot close or nest it.
+        for src in [
+            "[Click </a> here](https://example.com)\n",
+            "[Click <a href=\"https://other.test\">here</a> end](https://example.com)\n",
+            "[Click <a href=\"https://other.test\">here end](https://example.com)\n",
+        ] {
+            let expected = if src.contains("</a> here") {
+                "<article><p><a href=\"https://example.com\" rel=\"noreferrer\">Click  here</a></p>\n"
+            } else {
+                "<article><p><a href=\"https://example.com\" rel=\"noreferrer\">Click here end</a></p>\n"
+            };
+            assert_eq!(article_of(src), expected, "{src:?}");
+        }
+
+        // Balanced raw HTML stays byte-for-byte identical.
+        for (src, expected) in [
+            ("<table><colgroup><col></colgroup><thead><tr><th>H</th></tr></thead><tbody><tr><td>D</td></tr></tbody></table>\n", "<article><table><colgroup><col></colgroup><thead><tr><th>H</th></tr></thead><tbody><tr><td>D</td></tr></tbody></table>\n"),
+            ("<ul><li>one</li><li>two</li></ul>\n", "<article><ul><li>one</li><li>two</li></ul>\n"),
+            ("<blockquote><p>q</p></blockquote>\n", "<article><blockquote><p>q</p></blockquote>\n"),
+            ("Go <a href=\"https://example.com\">here</a> and <table><tr><td>1</td></tr></table>.\n", "<article><p>Go <a href=\"https://example.com\">here</a> and <table><tr><td>1</td></tr></table>.</p>\n"),
+            ("- <table><tr><td>1</td></tr></table>\n", "<article><ul>\n<li><table><tr><td>1</td></tr></table>\n</li>\n</ul>\n"),
+            ("> <table><tr><td>1</td></tr></table>\n", "<article><blockquote>\n<table><tr><td>1</td></tr></table>\n</blockquote>\n"),
+            ("<div class=\"columns\">\n<div class=\"column\">\n\n<table><tr><td>1</td></tr></table>\n\n</div>\n</div>\n", "<article><div class=\"columns\">\n<div class=\"column\">\n<table><tr><td>1</td></tr></table>\n</div>\n</div>\n"),
+        ] {
+            assert_eq!(article_of(src), expected, "balanced {src:?}");
+        }
+    }
+
+    #[test]
+    fn folds_in_columns_inside_quotes_keep_custom_fold() {
+        let md = "> <div class=\"columns\">\n> <div class=\"column\" data-width=\"60%\">\n>\n> <details>\n> <summary>x < y</summary>\n>\n> Body\n>\n> </details>\n>\n> </div>\n> <div class=\"column\" data-width=\"40%\">\n>\n> Right\n>\n> </div>\n> </div>\n";
+        assert_eq!(
+            article_of(md),
+            "<article><blockquote>\n<div class=\"columns\">\n<div class=\"column\" style=\"--share: 60\">\n<details data-export-fold=\"\">\n<summary>x &lt; y</summary>\n<p>Body</p>\n</details>\n</div>\n<div class=\"column\" style=\"--share: 40\">\n<p>Right</p>\n</div>\n</div>\n</blockquote>\n",
+        );
+
+        let nested = "> > <div class=\"columns\">\n> > <div class=\"column\">\n> >\n> > <details>\n> > <summary>Use `<b>`</summary>\n> >\n> > Body\n> >\n> > </details>\n> >\n> > </div>\n> > </div>\n";
+        assert_eq!(
+            article_of(nested),
+            "<article><blockquote>\n<blockquote>\n<div class=\"columns\">\n<div class=\"column\">\n<details data-export-fold=\"\">\n<summary>Use <code>&lt;b&gt;</code></summary>\n<p>Body</p>\n</details>\n</div>\n</div>\n</blockquote>\n</blockquote>\n",
+        );
+
+        let list_quote = "- > <div class=\"columns\">\n  > <div class=\"column\">\n  >\n  > <details>\n  > <summary>[Guide](<team notes.md>)</summary>\n  >\n  > Body\n  >\n  > </details>\n  >\n  > </div>\n  > </div>\n";
+        assert_eq!(
+            article_of(list_quote),
+            "<article><ul>\n<li><blockquote>\n<div class=\"columns\">\n<div class=\"column\">\n<details data-export-fold=\"\">\n<summary><a href=\"team notes.md\" rel=\"noreferrer\">Guide</a></summary>\n<p>Body</p>\n</details>\n</div>\n</div>\n</blockquote>\n</li>\n</ul>\n",
+        );
+
+        let deep = "> ".repeat(9);
+        let over = format!("{deep}<div class=\"columns\">\n{deep}<div class=\"column\">\n{deep}\n{deep}<details>\n{deep}<summary>x < y</summary>\n{deep}\n{deep}Body\n{deep}\n{deep}</details>\n{deep}\n{deep}</div>\n{deep}</div>\n");
+        let expected_over = format!(
+            "<article>{}<div class=\"columns\">\n<div class=\"column\">\n<details>\n<summary>x &lt; y</summary>\n<p>Body</p>\n</details>\n</div>\n</div>\n{}",
+            "<blockquote>\n".repeat(9),
+            "</blockquote>\n".repeat(9),
+        );
+        assert_eq!(article_of(&over), expected_over);
+    }
+
+    #[test]
+    fn multiline_start_tags_inside_quotes_strip_quote_markers() {
+        for (src, expected) in [
+            ("> Hello <span\n> title=\"a\">world</span>\n", "<article><blockquote>\n<p>Hello <span title=\"a\">world</span></p>\n</blockquote>\n"),
+            ("> Hello <span title=\"a\n> b\">world</span>\n", "<article><blockquote>\n<p>Hello <span title=\"a\nb\">world</span></p>\n</blockquote>\n"),
+            ("> Hello <a\n> href=\"https://example.com\"\n> title=\"link\">click</a>\n", "<article><blockquote>\n<p>Hello <a href=\"https://example.com\" title=\"link\">click</a></p>\n</blockquote>\n"),
+            ("> Hello <a\n> href=\"https://example.com\">click\n", "<article><blockquote>\n<p>Hello <a href=\"https://example.com\">click</a>\n</p>\n</blockquote>\n"),
+            ("> > Hello <span\n> > title=\"a\">world</span>\n", "<article><blockquote>\n<blockquote>\n<p>Hello <span title=\"a\">world</span></p>\n</blockquote>\n</blockquote>\n"),
+            ("- > Hello <span\n  > title=\"a\">world</span>\n", "<article><ul>\n<li><blockquote>\n<p>Hello <span title=\"a\">world</span></p>\n</blockquote>\n</li>\n</ul>\n"),
+            (
+                "> Hello <span\n> title=\"a\">world</span>\n>\n> <details>\n> <summary>x < y</summary>\n>\n> Body\n>\n> </details>\n",
+                "<article><blockquote>\n<p>Hello <span title=\"a\">world</span></p>\n<details data-export-fold=\"\">\n<summary>x &lt; y</summary>\n<p>Body</p>\n</details>\n</blockquote>\n",
+            ),
+        ] {
+            assert_eq!(article_of(src), expected, "{src:?}");
+        }
+    }
+
+    #[test]
+    fn lf_and_crlf_export_identically_for_containers_and_quotes() {
+        let lf = concat!(
+            "<table>\n\nAfter\n\n",
+            "## Title <h3>sub</h3>\n\n",
+            "> Hello <span\n> title=\"a\">world</span>\n\n",
+            "> <div class=\"columns\">\n> <div class=\"column\" data-width=\"50%\">\n>\n> <details>\n> <summary>x < y</summary>\n>\n> Body\n>\n> </details>\n>\n> </div>\n> </div>\n",
+        );
+        let expected = concat!(
+            "<article><table>\n<p>After</p>\n",
+            "<h2 id=\"title-sub\">Title sub</h2>\n",
+            "<blockquote>\n<p>Hello <span title=\"a\">world</span></p>\n</blockquote>\n",
+            "<blockquote>\n<div class=\"columns\">\n<div class=\"column\" style=\"--share: 50\">\n",
+            "<details data-export-fold=\"\">\n<summary>x &lt; y</summary>\n<p>Body</p>\n</details>\n",
+            "</div>\n</div>\n</blockquote>\n",
+            "</table>\n",
+        );
+        let crlf = lf.replace('\n', "\r\n");
+        assert_eq!(article_of(lf), expected);
+        assert_eq!(article_of(&crlf), expected);
+    }
+
+    #[test]
+    fn deep_nesting_exports_without_stack_overflow() {
+        let n = 300;
+        let deep_q: String = (1..=n).map(|d| format!("{}a\n", "> ".repeat(d))).collect();
+        assert_eq!(
+            article_of(&deep_q),
+            format!("<article>{}{}", "<blockquote>\n<p>a</p>\n".repeat(n), "</blockquote>\n".repeat(n)),
+        );
+
+        let prefix = "> ".repeat(n);
+        let deep_q_tag = format!("{prefix}Hello <span\n{prefix}title=\"a\">world</span>\n");
+        assert_eq!(
+            article_of(&deep_q_tag),
+            format!("<article>{}<p>Hello <span title=\"a\">world</span></p>\n{}", "<blockquote>\n".repeat(n), "</blockquote>\n".repeat(n)),
+        );
+
+        let deep_l: String = (0..n).map(|d| format!("{}- a\n", "  ".repeat(d))).collect();
+        let expected_l = format!(
+            "<article>{}<ul>\n<li>a</li>\n</ul>\n{}",
+            "<ul>\n<li>a".repeat(n - 1),
+            "</li>\n</ul>\n".repeat(n - 1),
+        );
+        assert_eq!(article_of(&deep_l), expected_l);
+
+        let deep_div = format!("{}leaf\n", "<div>".repeat(n));
+        assert_eq!(article_of(&deep_div), format!("<article>{}leaf\n{}", "<div>".repeat(n), "</div>\n".repeat(n)));
+
+        let deep_tbl = format!("{}leaf\n", "<table>".repeat(n));
+        assert_eq!(article_of(&deep_tbl), format!("<article>{}leaf\n{}", "<table>".repeat(n), "</table>\n".repeat(n)));
     }
 }
