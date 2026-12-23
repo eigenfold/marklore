@@ -3113,7 +3113,7 @@ mod tests {
             ),
         );
 
-        let rich_line = "  See \\(x\\), \\(|a|\\), ^[脚注 \\(|b|\\)], [^1], 中文，**定义：**foo.";
+        let rich_line = "  See \\(x\\), \\(|a|\\), ^[脚注 \\(|b|\\)], [^1], 中文，**定义：**其中。";
         let rich_list = format!(
             "- intro\n\n  <div class=\"columns\">\n  <div class=\"column\">\n\n{rich_line}\n\n  [^1]: 栏内 \\(|d|\\)\n\n  </div>\n  </div>\n",
         );
@@ -3123,7 +3123,7 @@ mod tests {
             "<span class=\"formula\"><span class=\"katex\">|a|</span></span>, ",
             "<sup class=\"footnote-ref\"><a href=\"#fn1\" id=\"fnref1\">[1]</a></sup>, ",
             "<sup class=\"footnote-ref\"><a href=\"#fn2\" id=\"fnref2\">[2]</a></sup>, ",
-            "中文，<strong>定义：</strong>foo.</p>\n",
+            "中文，<strong>定义：</strong>其中。</p>\n",
             "</div>\n</div>\n",
         );
         let rich_footnotes = concat!(
@@ -3137,7 +3137,7 @@ mod tests {
             format!("<article><ul>\n<li><p>intro</p>\n{rich_inner_html}</li>\n</ul>\n{rich_footnotes}"),
         );
 
-        let quote_line = "  See \\(x\\), \\(|a|\\), ^[脚注 \\(|b|\\)], 中文，**定义：**foo.";
+        let quote_line = "  See \\(x\\), \\(|a|\\), ^[脚注 \\(|b|\\)], 中文，**定义：**其中。";
         let rich_quote_list = format!(
             "> - intro\n>\n>   <div class=\"columns\">\n>   <div class=\"column\">\n>\n> {quote_line}\n>\n>   </div>\n>   </div>\n",
         );
@@ -3146,7 +3146,7 @@ mod tests {
             "<p>See <span class=\"formula\"><span class=\"katex\">x</span></span>, ",
             "<span class=\"formula\"><span class=\"katex\">|a|</span></span>, ",
             "<sup class=\"footnote-ref\"><a href=\"#fn1\" id=\"fnref1\">[1]</a></sup>, ",
-            "中文，<strong>定义：</strong>foo.</p>\n",
+            "中文，<strong>定义：</strong>其中。</p>\n",
             "</div>\n</div>\n",
         );
         let quote_footnotes = concat!(
