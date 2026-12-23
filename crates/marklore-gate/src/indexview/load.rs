@@ -689,17 +689,11 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
                 open_index_texts,
             };
             let req_folder = folder_path.clone();
-            #[cfg(all(test, feature = "shot"))]
-            let test_gate = this_ed.index_view.as_mut().unwrap().test_prep_gate.take();
             this_ed.index_view.as_mut().unwrap().folder_task = Some(cx.spawn(async move |this, cx| {
                 let mut snapshot = cx
                     .background_executor()
                     .spawn(async move { prepare_index_snapshot_bg(prep_input) })
                     .await;
-                #[cfg(all(test, feature = "shot"))]
-                if let Some(gate) = test_gate {
-                    gate.wait().await;
-                }
                 let _ = this.update(cx, |ed, cx| {
                     let cur_fold_rev = load::modes_fold_rev(ed);
                     let cur_doc_rev = ed.doc_rev();

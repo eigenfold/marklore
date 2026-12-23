@@ -596,43 +596,6 @@ pub(crate) struct IndexShotBounds {
     pub(crate) create_index_cta: Option<Bounds<Pixels>>,
 }
 
-#[cfg(all(test, feature = "shot"))]
-#[derive(Clone)]
-pub(crate) struct TestLoadGate(
-    std::sync::Arc<std::sync::Mutex<(bool, Option<std::task::Waker>)>>,
-);
-
-#[cfg(all(test, feature = "shot"))]
-impl TestLoadGate {
-    pub(crate) fn new() -> Self {
-        Self(std::sync::Arc::new(std::sync::Mutex::new((false, None))))
-    }
-
-    pub(crate) fn release(&self) {
-        let waker = {
-            let mut state = self.0.lock().unwrap();
-            state.0 = true;
-            state.1.take()
-        };
-        if let Some(w) = waker {
-            w.wake();
-        }
-    }
-
-    pub(crate) async fn wait(&self) {
-        std::future::poll_fn(|cx| {
-            let mut state = self.0.lock().unwrap();
-            if state.0 {
-                std::task::Poll::Ready(())
-            } else {
-                state.1 = Some(cx.waker().clone());
-                std::task::Poll::Pending
-            }
-        })
-        .await
-    }
-}
-
 pub(crate) struct IndexViewState {
     pub(crate) generated_folder: Option<PathBuf>,
     pub(crate) doc_rev: u64,
@@ -711,8 +674,6 @@ pub(crate) struct IndexViewState {
     pub(crate) kb_focus: Cell<bool>,
     #[cfg(feature = "shot")]
     pub(crate) shot_bounds: Rc<RefCell<IndexShotBounds>>,
-    #[cfg(all(test, feature = "shot"))]
-    pub(crate) test_prep_gate: Option<TestLoadGate>,
 }
 
 impl IndexViewState {
@@ -786,8 +747,6 @@ impl IndexViewState {
             kb_focus: Cell::new(false),
             #[cfg(feature = "shot")]
             shot_bounds: Rc::new(RefCell::new(IndexShotBounds::default())),
-            #[cfg(all(test, feature = "shot"))]
-            test_prep_gate: None,
         }
     }
 
