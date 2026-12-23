@@ -305,20 +305,13 @@ try {
     Check "blocked setup and uninstall preserve both programs" (((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash) -and ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $prevMcpHash))
     Check "blocked setup and uninstall keep the uninstall entry" ((Test-Path -LiteralPath $uninstExe) -and ((Get-ItemProperty -LiteralPath $uninstKey).QuietUninstallString -eq $reg.QuietUninstallString))
 
-    # A mapped view without an open handle passes the probes, then stops the
-    # replacement of marklore-mcp.exe, which comes after that of the app.
-    $stream = [IO.File]::Open($installedMcp, 'Open', 'Read', 'Read')
-    $map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateFromFile($stream, $null, 0, 'Read', 'None', $true)
-    $view = $map.CreateViewAccessor(0, 0, 'Read')
-    $stream.Dispose()
-    try {
-        $blocked = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
-    }
-    finally {
-        $view.Dispose()
-        $map.Dispose()
-    }
-    Check "setup reports that marklore-mcp.exe could not be replaced" ($blocked.ExitCode -ne 0)
+    # Once setup has passed its probes and copies files beside the live names,
+    # keep marklore-mcp.exe from being replaced. It comes after the app.
+    $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru
+    while (-not $setup.HasExited -and [IO.Directory]::GetFiles($instDir, '*.tmp').Count -eq 0) { Start-Sleep -Milliseconds 1 }
+    $locked = [IO.File]::Open($installedMcp, 'Open', 'Read', 'Read')
+    try { $setup.WaitForExit() } finally { $locked.Dispose() }
+    Check "setup reports that marklore-mcp.exe could not be replaced" ($setup.ExitCode -ne 0) "code $($setup.ExitCode)"
     Check "stopped setup puts the app back" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash)
     Check "stopped setup leaves marklore-mcp.exe intact" ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $prevMcpHash)
     $afterStop = @(Get-ChildItem -LiteralPath $instDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
