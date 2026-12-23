@@ -186,11 +186,13 @@ pub(crate) fn has_hidden_defs(source: &str, origin: &Block) -> bool {
     source.contains("]:") && !hidden_defs(source, origin).is_empty()
 }
 
-pub(crate) fn keeps_hidden_defs(source: &str, origin: &Block, written: &str) -> bool {
+/// Whether `written`, read as `node`, still holds every hidden definition of
+/// `source`. A definition with its own block does not stand in for one.
+pub(crate) fn keeps_hidden_defs(source: &str, origin: &Block, written: &str, node: &Block) -> bool {
     if !source.contains("]:") {
         return true;
     }
-    let mut kept = counts(definitions(written));
+    let mut kept = counts(hidden_defs(written, node));
     hidden_defs(source, origin).iter().all(|d| take(&mut kept, &d.target))
 }
 
@@ -208,11 +210,10 @@ fn format_missing_defs(
     }
     let mut available = counts(present);
     let hidden = hidden_defs(source, origin);
-    let mut original = HashMap::new();
-    let mut known = std::collections::HashSet::new();
+    // Where each target first stands in the source.
+    let mut known = HashMap::new();
     for d in definitions(source) {
-        original.entry(d.target.0.clone()).or_insert_with(|| d.target.clone());
-        known.insert(d.target);
+        known.entry(d.target).or_insert(d.span.start);
     }
     let mut result = [String::new(), String::new()];
     for Definition { label, target, span } in hidden {
@@ -221,10 +222,10 @@ fn format_missing_defs(
         }
         let before = match first.get(&target.0) {
             // A replacement block can supply its own explicitly edited target.
-            Some(current) if !known.contains(current) => continue,
+            Some(current) if !known.contains_key(current) => continue,
             // A lifted item's definitions precede its text, even when
             // another item has an identical definition.
-            Some(current) => prefer_before || original.get(&target.0) != Some(current),
+            Some(current) => prefer_before || known.get(&target) < known.get(current),
             None => prefer_before,
         };
         let defs = &mut result[usize::from(!before)];
@@ -397,12 +398,28 @@ mod tests {
         for (src, written, want) in [
             ("> - [r]: /one\n>   A\n>\n> [r]: /two", "> A\n>\n> [r]: /two", "[r]: /one\n\n> A\n>\n> [r]: /two"),
             ("> [r]: /one\n>\n> - [r]: /two\n>   A", "> [r]: /one\n>\n> A", "> [r]: /one\n>\n> A\n\n[r]: /two"),
+            // The first one deleted: the second one is in force, not the hidden third.
+            (
+                "> [r]: /one\n>\n> [r]: /two\n>\n> - [r]: /three\n>   A",
+                "> [r]: /two\n>\n> A",
+                "> [r]: /two\n>\n> A\n\n[r]: /three",
+            ),
         ] {
             let origin = crate::read::parse_blocks(src).remove(0);
             let mut written = written.to_owned();
             keep_missing(src, &origin, &mut written);
             assert_eq!(written, want);
         }
+    }
+
+    #[test]
+    fn an_equal_definition_block_does_not_stand_in_for_a_hidden_one() {
+        let src = "> - [r]: /one\n>   A\n>\n> [r]: /one";
+        let origin = crate::read::parse_blocks(src).remove(0);
+        assert!(keeps_hidden_defs(src, &origin, src, &origin));
+        let written = "> - A\n>\n> [r]: /one";
+        let node = crate::read::parse_blocks(written).remove(0);
+        assert!(!keeps_hidden_defs(src, &origin, written, &node));
     }
 
     #[test]

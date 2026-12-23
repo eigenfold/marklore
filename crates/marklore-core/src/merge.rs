@@ -1438,8 +1438,8 @@ fn checked_table_rewrite(source: &str, node: &Block, written: String) -> Option<
 /// A splice may include earlier edits (including a deleted table). The tree
 /// holds neither hidden definitions nor links without text, so reads_as does
 /// not notice their loss.
-fn keeps_hidden_text(source: &str, origin: &Block, spliced: &str) -> bool {
-    if !crate::refdefs::keeps_hidden_defs(source, origin, spliced) {
+fn keeps_hidden_text(source: &str, origin: &Block, spliced: &str, node: &Block) -> bool {
+    if !crate::refdefs::keeps_hidden_defs(source, origin, spliced, node) {
         return false;
     }
     if !source.contains('[') {
@@ -1463,7 +1463,7 @@ fn merge_keeping_lines(source: &str, origin: &Block, node: &Block) -> Option<Str
             merge_regular(source, origin, node, None)
         }
         _ => match splice_regular(source, origin, node, None) {
-            Some(spliced) => return keeps_hidden_text(source, origin, &spliced).then_some(spliced),
+            Some(spliced) => return keeps_hidden_text(source, origin, &spliced, node).then_some(spliced),
             None => crate::match_crlf(source, &write_block(node)),
         },
     };
