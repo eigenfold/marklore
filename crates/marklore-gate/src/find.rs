@@ -547,6 +547,11 @@ impl FindInput {
         cx.notify();
     }
 
+    #[cfg(all(test, feature = "shot"))]
+    pub(crate) fn name_style(&self) -> (Option<f32>, bool) {
+        (self.custom_size_px, self.custom_bold)
+    }
+
     pub fn set_custom_font(&mut self, font: Option<gpui::Font>, cx: &mut Context<Self>) {
         self.custom_font = font;
         cx.notify();

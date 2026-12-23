@@ -22,6 +22,7 @@ use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
 use crate::icons::{self, Icon};
 use crate::motion::{self, FoldClip, FoldKey};
 use crate::scrollbar::{self, Scrollbar};
+use crate::settings::Typeface;
 use crate::shell_style::{index_page as ix_css, radius, space, tabular_nums, typography, ui_font};
 use crate::theme::Palette;
 
@@ -635,9 +636,87 @@ pub(crate) fn render_fold_clip(
 
 /// How far the body text is scaled from its base size, by the reading size and the window width.
 /// The lists of notes on the start page and on index pages scale by the same factor.
-pub(crate) fn reading_scale(note_px: f32) -> f32 {
-    let base = crate::settings::base_note_px(crate::settings::with_current(|s| s.typeface));
-    (note_px / base).max(0.5)
+pub(crate) fn reading_scale(typeface: Typeface, note_px: f32) -> f32 {
+    (note_px / crate::settings::base_note_px(typeface)).max(0.5)
+}
+
+fn row_pad_y(below: bool, zoom: f32) -> f32 {
+    (if below { ix_css::ROW_PAD_Y_BELOW } else { ix_css::ROW_PAD_Y }) * zoom
+}
+
+/// The height `row_shell` gives a row with a one-line title and `excerpt_lines` lines of excerpt
+/// under it. `below`: the page shows excerpts under its rows.
+pub(crate) fn row_height(excerpt_lines: f32, below: bool, zoom: f32) -> f32 {
+    let excerpt = if excerpt_lines > 0.0 {
+        ix_css::EXCERPT_BELOW_MT + ix_css::EXCERPT_BELOW_LH * excerpt_lines
+    } else {
+        0.0
+    };
+    let content = (ix_css::NOTE_LH + excerpt) * zoom;
+    (content + (row_pad_y(below, zoom) + ix_css::ROW_BORDER) * 2.0).max(ix_css::ROW_MIN_H * zoom)
+}
+
+/// The place read, once everything below the item's top is `factor` times as high.
+pub(crate) fn scaled_place(place: ListOffset, factor: f32) -> ListOffset {
+    ListOffset { offset_in_item: place.offset_in_item * factor, ..place }
+}
+
+/// What `rows` list, at every depth.
+pub(crate) fn listed_targets<T: Copy>(
+    rows: &[T],
+    target: &impl Fn(T) -> Option<String>,
+    children: &impl Fn(T) -> Vec<T>,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut todo = rows.to_vec();
+    while let Some(row) = todo.pop() {
+        out.extend(target(row));
+        todo.extend(children(row));
+    }
+    out
+}
+
+/// `rows` without those `listed` has already. What such a row holds takes its place.
+pub(crate) fn rows_not_listed<T: Copy>(
+    rows: &[T],
+    listed: &HashSet<String>,
+    target: &impl Fn(T) -> Option<String>,
+    children: &impl Fn(T) -> Vec<T>,
+) -> Vec<T> {
+    let mut out = Vec::with_capacity(rows.len());
+    for &row in rows {
+        if target(row).is_some_and(|t| listed.contains(&t)) {
+            out.extend(rows_not_listed(&children(row), listed, target, children));
+        } else {
+            out.push(row);
+        }
+    }
+    out
+}
+
+/// How many rows `rows_not_listed` leaves, at every depth.
+pub(crate) fn count_not_listed<T: Copy>(
+    rows: &[T],
+    listed: &HashSet<String>,
+    target: &impl Fn(T) -> Option<String>,
+    children: &impl Fn(T) -> Vec<T>,
+) -> usize {
+    rows_not_listed(rows, listed, target, children)
+        .into_iter()
+        .map(|row| 1 + count_not_listed(&children(row), listed, target, children))
+        .sum()
+}
+
+/// The number a closed folder shows: the `nested` pages listed under it and its `own`, once they
+/// are read. Before that the `counted` ones stand in, unless some of them may be nested as well.
+/// Zero: no number is known.
+pub(crate) fn closed_count(nested: usize, own: Option<usize>, counted: Option<usize>) -> usize {
+    match (own, counted) {
+        (Some(own), _) => nested + own,
+        (None, Some(0)) => nested,
+        (None, Some(n)) if nested == 0 => n,
+        _ => 0,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -646,7 +725,6 @@ pub(crate) enum RowKind {
     Note,
     Missing,
     UnlistedGroup,
-    Unlisted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -657,7 +735,8 @@ pub(crate) struct RowLook {
     pub ink: Hsla,
 }
 
-pub(crate) fn row_look(kind: RowKind, zoom: f32, p: &Palette) -> RowLook {
+/// `unlisted`: the index leaves the row out, which only mutes its ink.
+pub(crate) fn row_look(kind: RowKind, unlisted: bool, zoom: f32, p: &Palette) -> RowLook {
     let (size, line_height, weight, ink) = match kind {
         RowKind::Folder => (ix_css::FOLDER_SIZE, ix_css::FOLDER_LH, FontWeight::SEMIBOLD, p.ink),
         RowKind::Note => (ix_css::NOTE_SIZE, ix_css::NOTE_LH, FontWeight::NORMAL, p.ink),
@@ -666,8 +745,8 @@ pub(crate) fn row_look(kind: RowKind, zoom: f32, p: &Palette) -> RowLook {
             let sm = typography::CHROME_SM;
             (sm.size, sm.line_height, FontWeight::NORMAL, p.muted)
         }
-        RowKind::Unlisted => (ix_css::NOTE_SIZE, ix_css::NOTE_LH, FontWeight::NORMAL, p.muted),
     };
+    let ink = if unlisted && kind != RowKind::Missing { p.muted } else { ink };
     RowLook {
         size: size * zoom,
         line_height: line_height * zoom,
@@ -910,12 +989,12 @@ pub(crate) fn render_ancestor_rails(
     rails
 }
 
+/// `below`: the page shows excerpts under its rows (see `row_height`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn row_shell(
     row_id: SharedString,
     group_name: SharedString,
-    align_start: bool,
-    pad_y: f32,
+    below: bool,
     border_color: Hsla,
     bg_color: Option<Hsla>,
     clickable: bool,
@@ -930,16 +1009,16 @@ pub(crate) fn row_shell(
         .w_full()
         .min_h(px(ix_css::ROW_MIN_H * zoom))
         .pr(px(ix_css::ROW_PAD_R * zoom))
-        .py(px(pad_y))
+        .py(px(row_pad_y(below, zoom)))
         .rounded(px(radius::SM))
-        .border_1()
+        .border(px(ix_css::ROW_BORDER))
         .border_color(border_color)
         .when_some(bg_color, |d, bg| d.bg(bg))
         .hover(move |s| s.bg(hover_bg))
         .flex()
         .flex_row()
-        .when(align_start, |d| d.items_start())
-        .when(!align_start, |d| d.items_center())
+        .when(below, |d| d.items_start())
+        .when(!below, |d| d.items_center())
         .gap(px(ix_css::ROW_GAP * zoom))
         .when(clickable, |d| d.cursor_pointer())
 }
@@ -972,39 +1051,38 @@ mod tests {
     #[test]
     fn row_look_decides_by_kind_without_level() {
         let p = palette_for(Theme::Light);
-        let folder = row_look(RowKind::Folder, 1.0, &p);
+        let folder = row_look(RowKind::Folder, false, 1.0, &p);
         assert_eq!(
             (folder.size, folder.line_height, folder.weight, folder.ink),
             (16.0, 24.0, FontWeight::SEMIBOLD, p.ink)
         );
 
-        let note = row_look(RowKind::Note, 1.0, &p);
+        let note = row_look(RowKind::Note, false, 1.0, &p);
         assert_eq!(
             (note.size, note.line_height, note.weight, note.ink),
             (16.0, 24.0, FontWeight::NORMAL, p.ink)
         );
 
-        let miss = row_look(RowKind::Missing, 1.0, &p);
+        let miss = row_look(RowKind::Missing, false, 1.0, &p);
         assert_eq!(
             (miss.size, miss.line_height, miss.weight, miss.ink),
             (16.0, 24.0, FontWeight::NORMAL, p.danger)
         );
 
-        let grp = row_look(RowKind::UnlistedGroup, 1.0, &p);
+        let grp = row_look(RowKind::UnlistedGroup, false, 1.0, &p);
         assert_eq!(
             (grp.size, grp.line_height, grp.weight, grp.ink),
             (12.0, 16.0, FontWeight::NORMAL, p.muted)
         );
 
-        let unlisted = row_look(RowKind::Unlisted, 1.0, &p);
-        assert_eq!(
-            (unlisted.size, unlisted.line_height, unlisted.weight, unlisted.ink),
-            (16.0, 24.0, FontWeight::NORMAL, p.muted)
-        );
+        // Left out by the index: only the ink tells it, a folder keeps its weight.
+        assert_eq!(row_look(RowKind::Note, true, 1.0, &p), RowLook { ink: p.muted, ..note });
+        assert_eq!(row_look(RowKind::Folder, true, 1.0, &p), RowLook { ink: p.muted, ..folder });
+        assert_eq!(row_look(RowKind::Missing, true, 1.0, &p), miss);
 
-        let folder_z = row_look(RowKind::Folder, 1.5, &p);
+        let folder_z = row_look(RowKind::Folder, false, 1.5, &p);
         assert_eq!((folder_z.size, folder_z.line_height), (24.0, 36.0));
-        let note_z = row_look(RowKind::Note, 1.5, &p);
+        let note_z = row_look(RowKind::Note, false, 1.5, &p);
         assert_eq!((note_z.size, note_z.line_height), (24.0, 36.0));
     }
 
@@ -1012,9 +1090,59 @@ mod tests {
     fn rows_scale_with_the_body_text() {
         use crate::settings::{current, note_size_px};
         let typeface = current().typeface;
-        assert_eq!(reading_scale(note_size_px(typeface, 100, 1280.0)), 1.0);
-        assert!((reading_scale(note_size_px(typeface, 150, 1280.0)) - 1.5).abs() < 1e-4);
-        assert!((reading_scale(note_size_px(typeface, 100, 1920.0)) - 1.09).abs() < 1e-4);
+        assert_eq!(reading_scale(typeface, note_size_px(typeface, 100, 1280.0)), 1.0);
+        assert!((reading_scale(typeface, note_size_px(typeface, 150, 1280.0)) - 1.5).abs() < 1e-4);
+        assert!((reading_scale(typeface, note_size_px(typeface, 100, 1920.0)) - 1.09).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_row_is_as_high_as_its_parts() {
+        assert_eq!(row_height(0.0, false, 1.0), 32.0);
+        assert_eq!(row_height(0.0, false, 1.5), 48.0);
+        // The border does not scale: 24 + 2 * 5 at the row's scale, and 2 * 1.
+        assert_eq!(row_height(0.0, true, 1.0), 36.0);
+        assert_eq!(row_height(0.0, true, 1.5), 53.0);
+        // One line of title, the gap and two lines of excerpt.
+        assert_eq!(row_height(2.0, true, 1.0), 24.0 + 1.0 + 42.0 + 12.0);
+    }
+
+    #[test]
+    fn a_page_listed_twice_is_left_out_once_and_counted_once() {
+        // Each row: what it leads to, and its parent.
+        type Row = (Option<&'static str>, Option<usize>);
+        fn list(rows: &[Row], listed: &HashSet<String>) -> (Vec<usize>, usize) {
+            let target = |i: usize| rows[i].0.map(str::to_string);
+            let children = |i: usize| (0..rows.len()).filter(|&c| rows[c].1 == Some(i)).collect::<Vec<_>>();
+            let roots: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].1.is_none()).collect();
+            (
+                rows_not_listed(&roots, listed, &target, &children),
+                count_not_listed(&roots, listed, &target, &children),
+            )
+        }
+        let nested: [Row; 2] = [(Some("a"), None), (Some("b"), Some(0))];
+        let listed = listed_targets(
+            &[0usize],
+            &|i: usize| nested[i].0.map(str::to_string),
+            &|i: usize| if i == 0 { vec![1] } else { Vec::new() },
+        );
+        assert_eq!(listed, HashSet::from(["a".to_string(), "b".to_string()]));
+
+        // `a` goes, the page under it stays; `b` goes from under `d`; a row that leads nowhere stays.
+        let own: [Row; 5] =
+            [(Some("a"), None), (Some("c"), Some(0)), (Some("d"), None), (Some("b"), Some(2)), (None, None)];
+        assert_eq!(list(&own, &listed), (vec![1, 2, 4], 3));
+        assert_eq!(list(&own, &HashSet::new()), (vec![0, 2, 4], 5));
+    }
+
+    #[test]
+    fn a_closed_folder_counts_what_was_read_before_what_was_counted() {
+        assert_eq!(closed_count(1, Some(2), Some(9)), 3);
+        assert_eq!(closed_count(0, Some(0), Some(9)), 0);
+        assert_eq!(closed_count(0, None, Some(4)), 4);
+        // Some of the four may be the nested one: no number.
+        assert_eq!(closed_count(1, None, Some(4)), 0);
+        assert_eq!(closed_count(1, None, None), 0);
+        assert_eq!(closed_count(1, None, Some(0)), 1);
     }
 
     #[test]

@@ -661,15 +661,7 @@ pub(super) fn start_index_new_entry(
             cx,
         )
     });
-    let z = render::index_zoom(this_ed);
-    input.update(cx, |inp, cx| {
-        let new_kind = match kind {
-            NewEntryKind::Folder => crate::indexrow::RowKind::Folder,
-            NewEntryKind::Page => crate::indexrow::RowKind::Note,
-        };
-        let look = crate::indexrow::row_look(new_kind, z, crate::theme::palette());
-        inp.set_text_style(Some(look.size), look.weight == gpui::FontWeight::SEMIBOLD, cx);
-    });
+    actions::size_name_input(&input, kind.row_kind(), render::index_zoom(this_ed), cx);
     let fh = input.read(cx).focus_handle(cx);
     window.focus(&fh, cx);
     let blur_sub = cx.on_blur(&fh, window, |e, w, cx| {

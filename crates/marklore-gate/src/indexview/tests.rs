@@ -988,20 +988,15 @@ mod suite {
             excerpt: None,
             page_count: Some(3),
         };
-        assert_eq!(subfolder_count_and_empty(None, false, Some(&dir_with_pages)), (3, false));
+        assert_eq!(subfolder_count_and_empty(0, None, false, Some(&dir_with_pages)), (3, false));
 
         let empty_dir = FolderChild {
             page_count: Some(0),
             ..dir_with_pages
         };
-        assert_eq!(subfolder_count_and_empty(None, false, Some(&empty_dir)), (0, false));
-        let empty_res = ResolvedSub {
-            items: Some(Vec::new()),
-            scan: None,
-            roots: Vec::new(),
-        };
-        assert_eq!(subfolder_count_and_empty(Some(&empty_res), false, Some(&empty_dir)), (0, true));
-        assert_eq!(subfolder_count_and_empty(Some(&empty_res), true, Some(&empty_dir)), (0, false));
+        assert_eq!(subfolder_count_and_empty(0, None, false, Some(&empty_dir)), (0, false));
+        assert_eq!(subfolder_count_and_empty(0, Some(0), false, Some(&empty_dir)), (0, true));
+        assert_eq!(subfolder_count_and_empty(0, Some(0), true, Some(&empty_dir)), (0, false));
 
         assert_eq!(row_modality_flags(true, false, false), (true, false));
         assert_eq!(row_modality_flags(false, false, false), (false, true));
@@ -1538,18 +1533,18 @@ mod suite {
     #[test]
     fn index_zoom_scales_row_look_and_slot_heights() {
         let p = crate::theme::palette();
-        let folder_base = crate::indexrow::row_look(crate::indexrow::RowKind::Folder, 1.0, p);
+        let folder_base = crate::indexrow::row_look(crate::indexrow::RowKind::Folder, false, 1.0, p);
         assert_eq!(folder_base.size, crate::shell_style::index_page::FOLDER_SIZE);
         assert_eq!(folder_base.line_height, crate::shell_style::index_page::FOLDER_LH);
-        let note_base = crate::indexrow::row_look(crate::indexrow::RowKind::Note, 1.0, p);
+        let note_base = crate::indexrow::row_look(crate::indexrow::RowKind::Note, false, 1.0, p);
         assert_eq!(note_base.size, crate::shell_style::index_page::NOTE_SIZE);
         assert_eq!(note_base.line_height, crate::shell_style::index_page::NOTE_LH);
 
-        let folder_zoomed = crate::indexrow::row_look(crate::indexrow::RowKind::Folder, 1.5, p);
+        let folder_zoomed = crate::indexrow::row_look(crate::indexrow::RowKind::Folder, false, 1.5, p);
         assert!((folder_zoomed.size - folder_base.size * 1.5).abs() < 1e-4);
         assert!((folder_zoomed.line_height - folder_base.line_height * 1.5).abs() < 1e-4);
 
-        let note_small = crate::indexrow::row_look(crate::indexrow::RowKind::Note, 0.8, p);
+        let note_small = crate::indexrow::row_look(crate::indexrow::RowKind::Note, false, 0.8, p);
         assert!((note_small.size - note_base.size * 0.8).abs() < 1e-4);
         assert!((note_small.line_height - note_base.line_height * 0.8).abs() < 1e-4);
 
@@ -2377,6 +2372,39 @@ mod suite {
             sum_measured_slot_heights(2, 5, |ix| if ix == 5 { Some(70.0) } else { Some(0.0) }),
             None
         );
+    }
+
+    #[test]
+    fn a_row_is_estimated_from_the_parts_it_is_drawn_from() {
+        let note = |rest: &str| make_entry_slot("a", 2, false, false, rest, None);
+        let folder = make_entry_slot("sub", 2, true, false, "", None);
+        let slots = [note(""), folder, note("short")];
+        let heights = |zoom: f32, mode: IndexExcerptMode| -> Vec<f32> {
+            estimate_slot_heights(&slots, None, 16.0 * zoom, 1.7, zoom, 680.0 * zoom, mode, None)
+                .into_iter()
+                .map(f32::from)
+                .collect()
+        };
+        assert_eq!(heights(1.0, IndexExcerptMode::Hover), [32.0, 32.0, 32.0]);
+        assert_eq!(heights(1.5, IndexExcerptMode::Hover), [48.0, 48.0, 48.0]);
+        // A row without an excerpt has the padding of the rows with one.
+        assert_eq!(heights(1.0, IndexExcerptMode::Below), [36.0, 36.0, 58.0]);
+        assert_eq!(heights(1.5, IndexExcerptMode::Below), [53.0, 53.0, 86.0]);
+    }
+
+    #[test]
+    fn a_link_to_a_folder_or_its_index_is_the_folder() {
+        let scan = marklore_core::index_list::scan_index(
+            "- [A](Sub/_目录.md)\n- [B](Sub/)\n- [C](Sub/Deep/_目录.md)\n- [D](Sub/Page.md)\n- [E](https://example.com/)\n",
+        );
+        let owner = Path::new("/kb");
+        let target = |i: usize| entry_target(owner, &scan.entries[i]);
+        let at = |rel: &str| Some(path_lower(&owner.join(rel)));
+        assert_eq!(target(0), at("Sub"));
+        assert_eq!(target(1), at("Sub"));
+        assert_eq!(target(2), at("Sub/Deep"));
+        assert_eq!(target(3), at("Sub/Page.md"));
+        assert_eq!(target(4), None);
     }
 
     #[test]

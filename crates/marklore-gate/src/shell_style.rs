@@ -916,6 +916,7 @@ pub(crate) mod index_page {
     pub const ROW_PAD_R: f32 = space::S1;
     pub const ROW_PAD_Y: f32 = space::INSET_HAIR;
     pub const ROW_PAD_Y_BELOW: f32 = 5.0;
+    pub const ROW_BORDER: f32 = 1.0;
     pub const FOLDER_ICON: f32 = 16.0;
     pub const TAG_PAD_X: f32 = 6.0;
     pub const COUNT_PAD_R: f32 = 6.0;
