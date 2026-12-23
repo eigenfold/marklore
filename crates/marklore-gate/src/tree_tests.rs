@@ -2666,7 +2666,33 @@ mod suite {
             assert_eq!(tree.cache_gen_seq, failed + 1, "one request for both");
             assert!(shows_top(s));
         });
-        vcx.update(|_, cx| shell.update(cx, |s, cx| fail_both(s, cx)));
+        // The retry of a folder that is back meanwhile does not take the other's.
+        let fail = |s: &mut Shell, folder: &Path, cx: &mut Context<Shell>| {
+            let generation = s.tree.as_mut().unwrap().next_cache_gen();
+            answer(s, folder, generation, Answer::Timeout, cx);
+        };
+        vcx.update(|_, cx| shell.update(cx, |s, cx| fail(s, &inner[0], cx)));
+        vcx.executor().advance_clock(std::time::Duration::from_millis(1500));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                let generation = s.tree.as_mut().unwrap().next_cache_gen();
+                answer(s, &inner[0], generation, Answer::Read, cx);
+                fail(s, &inner[1], cx);
+            });
+        });
+        for left in [1, 0] {
+            vcx.executor().advance_clock(std::time::Duration::from_secs(1));
+            vcx.run_until_parked();
+            vcx.update(|_, cx| assert_eq!(shell.read(cx).tree.as_ref().unwrap().unread.len(), left));
+        }
+        // Also with no listing kept of the folder between them.
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                fail_both(s, cx);
+                s.tree.as_mut().unwrap().children.remove(&top);
+            });
+        });
         std::fs::remove_dir_all(&top).unwrap();
         vcx.executor().advance_clock(std::time::Duration::from_secs(2));
         vcx.run_until_parked();

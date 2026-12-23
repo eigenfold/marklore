@@ -8,7 +8,7 @@
 //! looked at again when they land, against the changes since they started.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::Context;
 use marklore_core::backlinks::{is_within, path_key, same_path};
@@ -27,8 +27,8 @@ pub(super) struct Unread {
     failed: u64,
     /// The retries made.
     pub(super) made: usize,
-    /// The round of retries it waits for: the folders of a round are read together.
-    waiting: Option<usize>,
+    /// When its next retry is due: folders due at one time are read together.
+    waiting: Option<Instant>,
     /// The last retry's request: one before it that fails sets no other.
     asked: u64,
 }
@@ -642,14 +642,16 @@ impl Tree {
         if unread.waiting.is_some() || generation < unread.asked {
             return;
         }
-        let round = unread.made;
-        let Some(wait) = RETRY_AFTER.get(round).copied() else { return };
+        let Some(wait) = RETRY_AFTER.get(unread.made).copied() else { return };
         unread.made += 1;
-        let under_way = self.unread.values().any(|u| u.waiting == Some(round));
+        // Shares a retry set a moment ago, never one so near that this folder gets less time.
+        let latest = cx.background_executor().now() + wait;
+        let set = self.unread.values().filter_map(|u| u.waiting).find(|due| *due <= latest && *due + wait / 4 >= latest);
+        let due = set.unwrap_or(latest);
         if let Some(unread) = self.unread.get_mut(folder) {
-            unread.waiting = Some(round);
+            unread.waiting = Some(due);
         }
-        if under_way {
+        if set.is_some() {
             return;
         }
         let epoch = self.listing_epoch;
@@ -657,7 +659,7 @@ impl Tree {
             cx.background_executor().timer(wait).await;
             let _ = shell.update(cx, |shell, cx| {
                 let Some(tree) = shell.tree.as_mut().filter(|t| t.listing_epoch == epoch) else { return };
-                let waiting = tree.unread.iter().filter(|(_, u)| u.waiting == Some(round));
+                let waiting = tree.unread.iter().filter(|(_, u)| u.waiting == Some(due));
                 let folders: Vec<PathBuf> = waiting.map(|(p, _)| p.clone()).collect();
                 if folders.is_empty() {
                     return;
@@ -688,7 +690,7 @@ impl Tree {
         for (gone, _) in landed.iter().filter(|(_, generation)| generation.is_none()) {
             let above = gone.ancestors().skip(1).find_map(|a| Some((a, self.find_folder_rows(a)?)));
             if let Some((above, rows)) = above
-                && rows.entries.iter().any(|e| e.directory && is_within(gone, &e.path))
+                && rows.entries.iter().any(|e| e.directory && is_within(&e.path, gone))
                 && !out.iter().any(|p| same_path(p, above))
             {
                 out.push(above.to_path_buf());
