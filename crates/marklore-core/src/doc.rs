@@ -39,6 +39,9 @@ pub struct Slot {
 /// slot's kind of block, and whether the text is the slot's own.
 type Resolved<'a> = (Cow<'a, str>, Option<usize>, bool, bool);
 
+/// The slot of each top-level block a deletion took, and where it stood.
+pub(crate) type LostDefs = Vec<(usize, usize)>;
+
 /// A block of the document now, and the slot it came from (kept through
 /// edits of that block; `None` for a new block).
 #[derive(Debug, Clone)]
@@ -497,6 +500,11 @@ impl Document {
         self.slot_has_hidden_defs(origin).then_some(origin).flatten()
     }
 
+    fn hidden_defs_of(&self, origin: usize) -> Option<String> {
+        let slot = self.slots.get(origin)?;
+        crate::refdefs::hidden_defs_block(slot.text.as_deref()?, &slot.node)
+    }
+
     /// Inserts standalone definitions for `origin` at `insert_at` when no
     /// remaining entry in `self.blocks` carries that origin anymore. Returns
     /// the number of blocks inserted (`0` or `1`).
@@ -505,27 +513,62 @@ impl Document {
         if self.blocks.iter().any(|e| e.origin == Some(k)) {
             return 0;
         }
-        let Some(slot) = self.slots.get(k) else { return 0 };
-        let Some(text) = slot.text.as_deref() else { return 0 };
-        let Some(defs) = crate::refdefs::hidden_defs_block(text, &slot.node) else {
-            return 0;
-        };
+        let Some(defs) = self.hidden_defs_of(k) else { return 0 };
         let at = insert_at.min(self.blocks.len());
         self.blocks.insert(at, Entry { block: Block::Raw { source: defs, kind: RawKind::Other }, origin: None });
         1
     }
 
-    /// A lifted paragraph can be the last entry carrying a list's
-    /// definitions. The cut stays at the surviving sibling after them.
-    pub(crate) fn remove_preserving_defs(&mut self, p: &crate::edit::TextPath) -> crate::edit::TextPath {
-        let origin = if p.steps.is_empty() && matches!(self.node(p), Some(Block::Paragraph(_))) {
-            self.blocks[p.block].origin.filter(|&k| matches!(self.slot_node(k), Some(Block::List { .. })))
-        } else {
-            None
-        };
-        let mut cut = self.remove_text_block(p);
-        cut.block += self.rescue_hidden_defs(origin, p.block);
+    /// Removes the block at `p` as `remove_text_block` does. When that takes
+    /// a whole top-level block, its slot and place go into `lost`.
+    pub(crate) fn remove_noting_defs(&mut self, p: &crate::edit::TextPath, lost: &mut LostDefs) -> crate::edit::TextPath {
+        let origin = self.blocks[p.block].origin;
+        let before = self.blocks.len();
+        let cut = self.remove_text_block(p);
+        if self.blocks.len() < before {
+            for (_, at) in lost.iter_mut().filter(|(_, at)| *at > p.block) {
+                *at -= 1;
+            }
+            lost.extend(origin.map(|k| (k, p.block)));
+        }
         cut
+    }
+
+    /// Puts the hidden definitions of the deleted blocks in `lost` back where
+    /// those blocks stood, as far as a remaining link or image still means
+    /// them. Returns how many blocks went in at `cut` or before it.
+    pub(crate) fn restore_used_defs(&mut self, mut lost: LostDefs, cut: usize) -> usize {
+        lost.sort_unstable_by_key(|&(_, at)| at);
+        let mut seen = std::collections::HashSet::new();
+        lost.retain(|&(k, _)| seen.insert(k) && self.blocks.iter().all(|e| e.origin != Some(k)));
+        let found: Vec<(usize, String)> =
+            lost.into_iter().filter_map(|(k, at)| Some((at, self.hidden_defs_of(k)?))).collect();
+        if found.is_empty() {
+            return 0;
+        }
+        let mut rest = self.save();
+        let mut added = 0;
+        let mut before_cut = 0;
+        for (at, defs) in found {
+            let Some(source) = crate::refdefs::defs_in_use(&defs, &rest, &self.ref_defs) else { continue };
+            // Seen by the next one: a definition goes back only once.
+            rest = format!("{source}\n\n{rest}");
+            let place = (at + added).min(self.blocks.len());
+            self.blocks.insert(place, Entry { block: Block::Raw { source, kind: RawKind::Other }, origin: None });
+            added += 1;
+            before_cut += usize::from(at <= cut);
+        }
+        before_cut
+    }
+
+    /// Deletes the block at `p`, keeping the hidden definitions still in use.
+    /// Gives the cut, after any put back there, and how many blocks those are.
+    pub(crate) fn remove_preserving_defs(&mut self, p: &crate::edit::TextPath) -> (crate::edit::TextPath, usize) {
+        let mut lost = LostDefs::new();
+        let mut cut = self.remove_noting_defs(p, &mut lost);
+        let restored = self.restore_used_defs(lost, cut.block);
+        cut.block += restored;
+        (cut, restored)
     }
 
     fn resolve_block_unmatched(&self, e: &Entry, origin: Option<usize>, keep_defs: bool) -> Resolved<'_> {

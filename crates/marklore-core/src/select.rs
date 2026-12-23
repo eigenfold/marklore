@@ -3,7 +3,7 @@
 //! L1), as the Electron editor (ProseMirror) does them: deleting joins what
 //! is left of the last block onto the first; pasted text is read as Markdown.
 
-use crate::doc::Document;
+use crate::doc::{Document, LostDefs};
 use crate::edit::{Caret, Flat, Landing, Step, TextPath, block_at_mut, code_text_to_flat};
 use crate::model::{Block, Inline, ListItem, normalise_inlines};
 use crate::Entry;
@@ -353,6 +353,7 @@ impl Document {
         a: &TextPath,
         to_inclusive: bool,
         b: &TextPath,
+        lost: &mut LostDefs,
     ) -> TextPath {
         let in_doomed = |p: &TextPath| {
             (if from_inclusive { p >= a } else { p > a }) && (if to_inclusive { p <= b } else { p < b })
@@ -388,7 +389,7 @@ impl Document {
         targets.sort();
         let mut cut = a.clone();
         for p in targets.iter().rev() {
-            cut = self.remove_preserving_defs(p);
+            cut = self.remove_noting_defs(p, lost);
         }
         cut
     }
@@ -415,6 +416,7 @@ impl Document {
             self.apply_task_sel(&a.path, range.task);
             return Landing::Caret(c);
         }
+        let mut lost = LostDefs::new();
         if range.start_before {
             if !range.end_after {
                 if b.at > 0 && self.is_joinable_text(&b.path) {
@@ -422,12 +424,14 @@ impl Document {
                 }
                 self.apply_task_sel(&b.path, range.end_task);
             }
-            let cut = self.remove_covered_blocks(true, &a.path, range.end_after, &b.path);
+            let mut cut = self.remove_covered_blocks(true, &a.path, range.end_after, &b.path, &mut lost);
             if self.blocks.is_empty() {
                 self.blocks.push(Entry { block: Block::empty_paragraph(), origin: None });
                 return Landing::Caret(Caret { path: TextPath::top(0), at: 0 });
             }
-            return self.land_after_cut(cut);
+            let restored = self.restore_used_defs(lost, cut.block);
+            cut.block += restored;
+            return self.land_after_cut(cut, restored);
         }
         let end_excluded = !range.end_after
             && b.at == 0
@@ -441,7 +445,8 @@ impl Document {
                 self.set_flat(&a.path, &head);
             }
             self.apply_task_sel(&a.path, range.task);
-            self.remove_covered_blocks(false, &a.path, false, &b.path);
+            self.remove_covered_blocks(false, &a.path, false, &b.path, &mut lost);
+            self.restore_used_defs(lost, a.path.block);
             return Landing::Caret(a.clone());
         }
         if !self.is_joinable_text(&a.path) {
@@ -451,7 +456,8 @@ impl Document {
                 }
                 self.apply_task_sel(&b.path, range.end_task);
             }
-            self.remove_covered_blocks(false, &a.path, range.end_after, &b.path);
+            self.remove_covered_blocks(false, &a.path, range.end_after, &b.path, &mut lost);
+            self.restore_used_defs(lost, a.path.block);
             return Landing::Caret(a.clone());
         }
         let Some(head) = self.flat(&a.path) else {
@@ -567,7 +573,9 @@ impl Document {
                 }
             }
         }
-        self.remove_covered_blocks(false, &a.path, true, &b.path);
+        // Put back last: a link in the rest can still need a definition.
+        let mut lost = LostDefs::new();
+        self.remove_covered_blocks(false, &a.path, true, &b.path, &mut lost);
         // Levels deeper than `a`'s: after `a`'s block, items as lists, quotes as quotes.
         let k = a.path.steps.len();
         let mut deeper: Vec<Block> = Vec::new();
@@ -594,6 +602,7 @@ impl Document {
             if !deeper.is_empty() {
                 self.insert_after_block(&a.path, deeper);
             }
+            self.restore_used_defs(lost, a.path.block);
             return a.clone();
         }
         for d in (1..=k).rev() {
@@ -662,6 +671,7 @@ impl Document {
                 }
             }
         }
+        self.restore_used_defs(lost, a.path.block);
         a.clone()
     }
 

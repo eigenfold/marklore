@@ -1762,7 +1762,7 @@ impl Document {
                     return Some((Landing::Caret(self.clear_node(p)), true));
                 }
                 if let Some(prev) = sibling_before(p) && !self.is_frontmatter(&prev) {
-                    self.remove_text_block(p);
+                    self.remove_preserving_defs(p);
                     return Some((self.land_on_remaining(prev, false), true));
                 }
                 return Some((Landing::Caret(self.clear_node(p)), true));
@@ -1786,10 +1786,15 @@ impl Document {
             && !matches!(p.steps.last(), Some(Step::List(_, 0)))
             && self.find_cut_after(p).is_some_and(|(next, own)| own && !self.is_frontmatter(&next))
         {
-            self.remove_text_block(p);
-            return Some((self.land_on_remaining(p.clone(), true), true));
+            return Some((self.remove_landing_after(p), true));
         }
         None
+    }
+
+    /// Removes the block at `p` and lands on what follows it.
+    fn remove_landing_after(&mut self, p: &TextPath) -> Landing {
+        let (_, restored) = self.remove_preserving_defs(p);
+        self.land_on_remaining(TextPath { block: p.block + restored, ..p.clone() }, true)
     }
 
     /// Backspace at the start (`!forward`) or Delete at the end (`forward`)
@@ -1823,18 +1828,17 @@ impl Document {
             }
             if !forward {
                 if let Some(prev) = sibling_before(p) && !self.is_frontmatter(&prev) {
-                    self.remove_text_block(p);
+                    self.remove_preserving_defs(p);
                     return Some((self.land_on_remaining(prev, false), true));
                 }
-                self.remove_text_block(p);
+                self.remove_preserving_defs(p);
                 if self.blocks.is_empty() {
                     self.blocks.push(Entry { block: Block::empty_paragraph(), origin: None });
                 }
                 return Some((self.land_on_remaining(TextPath::top(0), true), true));
             }
             if self.sibling_block(p, true).is_some() {
-                self.remove_text_block(p);
-                return Some((self.land_on_remaining(p.clone(), true), true));
+                return Some((self.remove_landing_after(p), true));
             }
             if self.is_frontmatter(p) {
                 self.remove_text_block(p);
@@ -1851,7 +1855,7 @@ impl Document {
             if !forward {
                 if !has_body && len == 0 {
                     if let Some(prev) = sibling_before(&det) && !self.is_frontmatter(&prev) {
-                        self.remove_text_block(&det);
+                        self.remove_preserving_defs(&det);
                         return Some((self.land_on_remaining(prev, false), true));
                     }
                     return Some((Landing::Caret(self.clear_node(&det)), true));
@@ -1863,8 +1867,7 @@ impl Document {
                 return Some((Landing::Node(prev), false));
             }
             if !has_body && len == 0 && self.find_cut_after(&det).is_some_and(|(n, _)| !self.is_frontmatter(&n)) {
-                self.remove_text_block(&det);
-                return Some((self.land_on_remaining(det, true), true));
+                return Some((self.remove_landing_after(&det), true));
             }
             return None;
         }
@@ -1922,20 +1925,26 @@ impl Document {
         if own && len == 0 && !keep_own {
             // The empty block goes; the caret goes to the near edge of the
             // text beside it, if it holds any, or the block is selected.
-            let cut = self.remove_preserving_defs(p);
+            let (cut, _) = self.remove_preserving_defs(p);
             let block = if forward { cut } else { next };
             return Some((self.land_on_remaining(block, forward), true));
         }
         if !atom {
             return Some((Landing::Node(next), false));
         }
-        self.remove_text_block(&next);
-        Some((Landing::Caret(if forward { caret.clone() } else { Caret { path: next, at: 0 } }), true))
+        let (_, restored) = self.remove_preserving_defs(&next);
+        Some((Landing::Caret(if forward {
+            caret.clone()
+        } else {
+            Caret { path: TextPath { block: next.block + restored, ..next }, at: 0 }
+        }), true))
     }
 
-    pub(crate) fn land_after_cut(&self, cut: TextPath) -> Landing {
+    /// Lands at `cut`; `restored` definition blocks stand right before it.
+    pub(crate) fn land_after_cut(&self, cut: TextPath, restored: usize) -> Landing {
+        let before = TextPath { block: cut.block.saturating_sub(restored), ..cut.clone() };
         if self.node(&cut).is_none()
-            && let Some(b) = sibling_before(&cut).and_then(|q| self.land_in_block(&q, false))
+            && let Some(b) = sibling_before(&before).and_then(|q| self.land_in_block(&q, false))
         {
             return b;
         }
@@ -1951,22 +1960,24 @@ impl Document {
             self.replace_block_with(p, vec![Block::empty_paragraph()]);
             return Some(Landing::Caret(Caret { path: p.clone(), at: 0 }));
         }
-        let cut = self.remove_text_block(p);
+        let (cut, restored) = self.remove_preserving_defs(p);
         if self.blocks.is_empty() {
             self.blocks.push(Entry { block: Block::empty_paragraph(), origin: None });
             return Some(Landing::Caret(Caret { path: TextPath::top(0), at: 0 }));
         }
-        Some(self.land_after_cut(cut))
+        Some(self.land_after_cut(cut, restored))
     }
 
     /// Typing or pasting over the block selected whole at `p`: an empty
     /// paragraph takes its place, the caret in it (`replaceSelectionWith`).
     pub fn clear_node(&mut self, p: &TextPath) -> Caret {
+        let mut lost = crate::doc::LostDefs::new();
         if p.steps.is_empty() && let Some(entry) = self.blocks.get_mut(p.block) {
-            entry.origin = None;
+            lost.extend(entry.origin.take().map(|k| (k, p.block)));
         }
         self.replace_block_with(p, vec![Block::empty_paragraph()]);
-        Caret { path: p.clone(), at: 0 }
+        let restored = self.restore_used_defs(lost, p.block);
+        Caret { path: TextPath { block: p.block + restored, ..p.clone() }, at: 0 }
     }
 
     /// Backspace at the start of a list right after another list: the two

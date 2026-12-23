@@ -854,9 +854,11 @@ fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]
 
 /// Strips new table runs once, then replays them in source order. The same
 /// paths locate each run on replay because its preceding runs are back in place.
-fn merge_table_after_code(source: &str, origin: &Block, node: &Block) -> Option<String> {
+/// `any_gap` also takes tables that follow no fence, and merges the other
+/// edits item by item where one splice over them would lose hidden text.
+fn merge_table_after_code(source: &str, origin: &Block, node: &Block, any_gap: bool) -> Option<String> {
     let mut runs = Vec::new();
-    if !table_runs(origin, node, &mut Vec::new(), &mut runs) || runs.is_empty() {
+    if !(table_runs(origin, node, &mut Vec::new(), &mut runs) || any_gap) || runs.is_empty() {
         return None;
     }
     let mut before = node.clone();
@@ -867,7 +869,10 @@ fn merge_table_after_code(source: &str, origin: &Block, node: &Block) -> Option<
     let mut source = if &before == origin {
         source.to_owned()
     } else {
-        merge_keeping_lines(source, origin, &before)?
+        merge_keeping_lines(source, origin, &before).or_else(|| {
+            let merged = any_gap.then(|| merge_with_defs(source, origin, &before, false))?;
+            (reads_as(&merged, &before) && keeps_hidden_text(source, origin, &merged, &before)).then_some(merged)
+        })?
     };
     for (run, tables) in runs.iter().zip(tables.iter().rev()) {
         source = splice_table_run(&source, node, run, tables)?;
@@ -1476,7 +1481,7 @@ fn merge_keeping_lines(source: &str, origin: &Block, node: &Block) -> Option<Str
 pub(crate) fn is_lossy_table_rewrite(source: &str, origin: &Block, node: &Block) -> bool {
     contains_table(node)
         && has_inserted_table(origin, node)
-        && merge_table_after_code(source, origin, node).is_none()
+        && merge_table_after_code(source, origin, node, false).is_none()
         && merge_keeping_lines(source, origin, node).is_none()
 }
 
@@ -1592,7 +1597,7 @@ pub(crate) fn merge_with_defs(source: &str, origin: &Block, node: &Block, keep_d
     }
     let container = matches!(origin, Block::List { .. } | Block::Quote(_) | Block::Details { .. } | Block::Columns(_));
     let inserting_table = contains_table(node) && has_inserted_table(origin, node);
-    if inserting_table && let Some(mut merged) = merge_table_after_code(source, origin, node) {
+    if inserting_table && let Some(mut merged) = merge_table_after_code(source, origin, node, false) {
         // Edits made before the table went in can have taken definitions with them.
         if container && keep_defs {
             crate::refdefs::keep_missing_with(source, origin, &mut merged, None, false);
@@ -1613,6 +1618,11 @@ pub(crate) fn merge_with_defs(source: &str, origin: &Block, node: &Block, keep_d
         .then(|| ListPairing::new(source, origin, node))
         .flatten();
     let mut written = merge_regular(source, origin, node, pairing.as_ref());
+    if container && inserting_table && !keeps_hidden_text(source, origin, &written, node)
+        && let Some(merged) = merge_table_after_code(source, origin, node, true)
+    {
+        written = merged;
+    }
     if container {
         if let Some(pairing) = pairing.as_ref()
             && let Some(kept) = keep_list_items(source, &written, node, pairing)
@@ -2578,6 +2588,107 @@ mod tests {
             assert!(changed);
             assert_eq!(landing, Landing::Node(TextPath::top(1 - block)));
             assert_saved_link(&doc, want, "/url");
+        }
+    }
+
+    #[test]
+    fn deleting_a_whole_block_keeps_the_hidden_definitions_still_in_use() {
+        use crate::edit::TextPath;
+        for (src, block, want) in [
+            ("Above\n\n- [r]: /url\n  A\n\n[go][r]", 1, "Above\n\n[r]: /url\n\n[go][r]"),
+            ("Above\n\n> - [r]: /url\n>   A\n\n[go][r]", 1, "Above\n\n[r]: /url\n\n[go][r]"),
+            ("Above\n\n- [r]: /url\n  A\n\n![go][r]", 1, "Above\n\n[r]: /url\n\n![go][r]"),
+            // Only the definition a link means comes back.
+            ("Above\n\n- [r]: /url\n  A\n- [s]: /two\n  B\n\n[go][r]", 1, "Above\n\n[r]: /url\n\n[go][r]"),
+            ("Above\n\n- [r]: /url\n  A\n\nBelow", 1, "Above\n\nBelow"),
+            ("[r]: /one\n\n- [r]: /two\n  A\n\n[go][r]", 1, "[r]: /one\n\n[go][r]"),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let src = src.replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                let undo = doc.blocks.clone();
+                doc.delete_node(&TextPath::top(block)).unwrap();
+                assert_eq!(doc.save(), want.replace('\n', eol), "{src:?}");
+                doc.blocks = undo;
+                assert_eq!(doc.save(), src);
+            }
+        }
+    }
+
+    #[test]
+    fn a_definition_two_deleted_lists_held_comes_back_once() {
+        use crate::edit::{Caret, TextPath};
+        let mut doc = crate::Document::open("Top\n\n- [r]: /url\n  A\n\nMid\n\n- [r]: /url\n  B\n\n[go][r]");
+        doc.delete_node(&TextPath::top(1)).unwrap();
+        assert_saved_link(&doc, "Top\n\nMid\n\n- [r]: /url\n  B\n\n[go][r]", "/url");
+        doc.delete_node(&TextPath::top(2)).unwrap();
+        assert_saved_link(&doc, "Top\n\nMid\n\n[r]: /url\n\n[go][r]", "/url");
+
+        let mut doc = crate::Document::open("Top\n\n- [r]: /url\n  A\n\n1. [r]: /url\n   B\n\nEnd\n\n[go][r]");
+        let start = Caret { path: TextPath::top(0), at: 3 };
+        doc.delete_between(&start, &Caret { path: TextPath::top(3), at: 0 });
+        assert_saved_link(&doc, "TopEnd\n\n[r]: /url\n\n[go][r]", "/url");
+    }
+
+    #[test]
+    fn a_link_joined_out_of_a_deleted_list_keeps_its_definition() {
+        use crate::edit::{Caret, TextPath};
+        let mut doc = crate::Document::open("Top\n\n- [r]: /url\n  A\n- B [go][r]\n\nEnd");
+        let start = Caret { path: TextPath::top(0), at: 3 };
+        let end = Caret { path: TextPath { steps: vec![Step::List(1, 0)], ..TextPath::top(1) }, at: 0 };
+        assert_eq!(doc.delete_between(&start, &end), start);
+        let back = crate::Document::open(&doc.save());
+        let first = back.flat(&TextPath::top(0)).unwrap();
+        assert_eq!(first.text, "TopB go");
+        assert_eq!(first.link_ranges()[0].1.dest, "/url");
+    }
+
+    #[test]
+    fn the_caret_skips_the_definitions_a_deletion_puts_back() {
+        use crate::edit::{Caret, Landing, TextPath};
+        let mut doc = crate::Document::open("Above\n\n- [r]: /url\n  A\n\n[go][r]");
+        let caret = doc.clear_node(&TextPath::top(1));
+        assert_eq!(caret, Caret { path: TextPath::top(2), at: 0 });
+        doc.insert_text(&caret, "New");
+        assert_saved_link(&doc, "Above\n\n[r]: /url\n\nNew\n\n[go][r]", "/url");
+
+        let mut doc = crate::Document::open("[go][r]\n\n- [r]: /url\n  A");
+        let landing = doc.delete_node(&TextPath::top(1)).unwrap();
+        assert_eq!(landing, Landing::Caret(Caret { path: TextPath::top(0), at: 2 }));
+        assert_eq!(doc.save(), "[go][r]\n\n[r]: /url");
+
+        let mut doc = crate::Document::open("- [r]: /url\n  A");
+        doc.delete_node(&TextPath::top(0)).unwrap();
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].block, Block::empty_paragraph());
+    }
+
+    #[test]
+    fn a_table_between_edited_items_keeps_a_link_without_text() {
+        use crate::edit::{Caret, TextPath};
+        for (src, after, want) in [
+            (
+                "- A\n  ```\n  x\n  ```\n- see [](/u) here\n- C\n",
+                1,
+                "- A!\n  ```\n  x\n  ```\n  | H |\n  | --- |\n- see [](/u) here\n- C!\n",
+            ),
+            (
+                "- A\n\n  B\n\n- see [](/u) here\n\n- C\n",
+                0,
+                "- A!\n\n  | H |\n  | --- |\n\n  B\n\n- see [](/u) here\n\n- C!\n",
+            ),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let src = src.replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                let at = |item, child| TextPath { steps: vec![Step::List(item, child)], ..TextPath::top(0) };
+                for item in [0, 2] {
+                    doc.insert_text(&Caret { path: at(item, 0), at: 1 }, "!");
+                }
+                let table = Block::Raw { source: "| H |\n| --- |".into(), kind: RawKind::Table };
+                doc.place_block_after(&at(0, after), table).unwrap();
+                assert_eq!(doc.save(), want.replace('\n', eol));
+            }
         }
     }
 

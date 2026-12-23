@@ -182,7 +182,7 @@ impl Document {
         if p.steps.is_empty() && self.blocks.len() == 1 {
             self.blocks[0] = Entry { block: Block::empty_paragraph(), origin: None };
         } else {
-            self.remove_text_block(p);
+            self.remove_preserving_defs(p);
         }
         true
     }

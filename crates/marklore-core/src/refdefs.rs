@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-use pulldown_cmark::Parser;
+use pulldown_cmark::{Event, LinkType, Parser, Tag};
 
 use crate::model::{Block, RawKind};
 
@@ -271,6 +271,36 @@ pub(crate) fn hidden_defs_block(source: &str, origin: &Block) -> Option<String> 
     let gap = if source.contains("\r\n") { "\r\n\r\n" } else { "\n\n" };
     let [_, defs] = format_missing_defs(source, origin, Vec::new(), gap, false);
     (!defs.is_empty()).then_some(defs)
+}
+
+/// The definitions in `defs` that a reference link or image in `rest` still
+/// means, going by `meant`, and that `rest` does not define itself.
+pub(crate) fn defs_in_use(defs: &str, rest: &str, meant: &RefDefs) -> Option<String> {
+    let own = extract(rest);
+    // `defs` first: `rest` can end inside an unclosed fence.
+    let text = format!("{defs}\n\n{rest}");
+    let mut used = std::collections::HashSet::new();
+    for event in Parser::new_ext(&text, crate::read::options()) {
+        if let Event::Start(Tag::Link { link_type, id, .. } | Tag::Image { link_type, id, .. }) = event
+            && matches!(link_type, LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut)
+        {
+            used.insert(normalize_label(&id));
+        }
+    }
+    let mut kept = String::new();
+    for Definition { target: (key, dest, title), span, .. } in definitions(defs) {
+        let target = Some((dest.as_str(), title.as_deref().unwrap_or("")));
+        let shadowed = meant.get(&key).is_some_and(|m| Some(m) != target);
+        // `remove`: a second definition of the same label means nothing.
+        if shadowed || own.get(&key) == target || !used.remove(&key) {
+            continue;
+        }
+        if !kept.is_empty() {
+            kept.push_str(if defs.contains("\r\n") { "\r\n\r\n" } else { "\n\n" });
+        }
+        kept.push_str(defs[span].trim_end_matches(['\r', '\n']));
+    }
+    (!kept.is_empty()).then_some(kept)
 }
 
 /// A list can hold definitions that have no node in the edited tree. Check

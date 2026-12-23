@@ -748,7 +748,7 @@ fn wrap_or_join_list(doc: &mut Document, p: &TextPath, item: ListItem, start: Op
             } else {
                 unreachable!()
             };
-            doc.remove_text_block(p);
+            doc.remove_preserving_defs(p);
             let mut joined = prev_p;
             joined.steps.push(Step::List(new_ix, 0));
             return RuleResult {
@@ -843,7 +843,7 @@ pub fn apply_input_rule(doc: &mut Document, caret: &Caret, typed_len: usize) -> 
             {
                 let index = children.len();
                 children.push(paragraph);
-                doc.remove_text_block(p);
+                doc.remove_preserving_defs(p);
                 let lo = prev.block;
                 prev.steps.push(Step::Quote(index));
                 return Some(RuleResult { caret: Caret { path: prev, at: 0 }, lo, old_hi: top + 1 });
