@@ -2484,7 +2484,7 @@ impl Editor {
     /// moving as a click on it does (#T318); `reset` first drops every
     /// group's own fold (fold all).
     fn fold_index_targets(&mut self, targets: Vec<(String, bool)>, closed: bool, reset: bool, cx: &mut Context<Self>) {
-        let moving = self
+        let (moving, changed_count) = self
             .index_view
             .as_ref()
             .map(|ix| actions::level_fold_moving(&ix.slots, &targets, closed))
@@ -2498,7 +2498,7 @@ impl Editor {
                 set_entry_closed(folded, &fk, def, closed);
             }
         };
-        actions::fold_index_level(self, &moving, closed, change, cx);
+        actions::fold_index_level(self, &moving, changed_count, closed, change, cx);
     }
     pub(crate) fn excerpt_prefix(&self, max_bytes: usize) -> String {
         let prefix_slice = |s: &str| -> String {

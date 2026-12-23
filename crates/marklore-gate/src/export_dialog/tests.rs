@@ -1740,3 +1740,91 @@ fn pin_export_plan_depth_indent_filter_tristate_reveal_and_busy_cancel() {
         );
     });
 }
+
+#[cfg(test)]
+mod single_note_title_tests {
+    #[cfg(feature = "shot")]
+    #[test]
+    fn single_note_dialog_export_uses_draft_title_for_unsaved_index_page() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use marklore_core::images::ImageGrants;
+        use crate::settings::Settings;
+        use super::super::{MultiExportDialog, MultiExportFormat, MultiExportSource};
+
+        let dir = std::env::temp_dir().join(format!("marklore-export-dlg-idx-title-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let titled = dir.join("Titled");
+        std::fs::create_dir_all(&titled).unwrap();
+        let idx = titled.join("SUMMARY.md");
+        let note = dir.join("note.md");
+        std::fs::write(&idx, "# Old Disk Title\n\n- [A](a.md)\n").unwrap();
+        std::fs::write(&note, "# Old Note\n\nBody\n").unwrap();
+        let settings_path = dir.join("settings.cfg");
+
+        let mut cx = gpui::TestAppContext::single();
+        let export_single = |cx: &mut gpui::TestAppContext,
+                             note_path: PathBuf,
+                             title: &str,
+                             draft: &str,
+                             dest: &std::path::Path| {
+            let sp = settings_path.clone();
+            let title = title.to_string();
+            let draft = draft.to_string();
+            let (dlg, vcx) = cx.add_window_view(move |_, cx| {
+                let mut dlg = MultiExportDialog::new(
+                    MultiExportSource::SingleNote {
+                        note_path: Some(note_path),
+                        title,
+                        raw_markdown: draft.clone(),
+                        live_markdown: draft,
+                        folded_headings: Default::default(),
+                        can_pick_multi: false,
+                    },
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Arc::new(ImageGrants::default()),
+                    Settings::default(),
+                    sp,
+                    1.0,
+                    Rc::new(|_, _, _| {}),
+                    None,
+                    cx,
+                );
+                dlg.format = MultiExportFormat::Html;
+                dlg.single_file = true;
+                dlg
+            });
+            vcx.update(|_, cx| dlg.read(cx).export_sync_to_path(dest)).unwrap();
+            std::fs::read_to_string(dest).unwrap()
+        };
+
+        let dest_deleted = dir.join("deleted.html");
+        let html_deleted = export_single(&mut cx, idx.clone(), "Titled", "- [A](a.md)\n", &dest_deleted);
+        assert!(html_deleted.contains("<title>Titled</title>"), "{html_deleted}");
+        assert!(!html_deleted.contains("Old Disk Title"), "{html_deleted}");
+
+        let dest_renamed = dir.join("renamed.html");
+        let html_renamed = export_single(
+            &mut cx,
+            idx,
+            "Draft Heading",
+            "# Draft Heading\n\n- [A](a.md)\n",
+            &dest_renamed,
+        );
+        assert!(html_renamed.contains("<title>Draft Heading</title>"), "{html_renamed}");
+        assert!(!html_renamed.contains("Old Disk Title"), "{html_renamed}");
+
+        let dest_note = dir.join("note.html");
+        let html_note = export_single(&mut cx, note, "Draft Note", "# Draft Note\n\nBody\n", &dest_note);
+        assert!(html_note.contains("<title>note.md</title>"), "{html_note}");
+
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

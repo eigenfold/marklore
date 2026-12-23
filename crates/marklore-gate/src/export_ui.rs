@@ -14,7 +14,7 @@ use marklore_core::export::{ExportError, ExportOptions, ExportResult};
 use marklore_core::i18n::{t, tf};
 
 use crate::export::{
-    LiveNote, export_note_to_file, export_note_to_pdf, export_options_for,
+    LiveNote, export_note_to_file, export_note_to_pdf, export_options_for_index_title,
     pdf_print::find_chromium,
 };
 use crate::icons::{Icon, standard_icon_box};
@@ -334,13 +334,20 @@ impl Shell {
         let image_grants = (*crate::images::grants_snapshot(cx)).clone();
         let (doc, folded, raw_text, note_path, options) = {
             let ed = ed_entity.read(cx);
-            let mut options = export_options_for(Some(&ed.file), &crate::settings::current(), dpr);
+            let raw_text = ed.file_text();
+            let title = single_export_title(Some(&ed.file), &raw_text);
+            let mut options = export_options_for_index_title(
+                Some(&ed.file),
+                Some(&title),
+                &crate::settings::current(),
+                dpr,
+            );
             options.image_grants = image_grants;
             options.library_roots = library_roots;
             (
                 ed.doc.clone(),
                 ed.modes.folds.folded.clone(),
-                ed.file_text(),
+                raw_text,
                 ed.file.clone(),
                 options,
             )
@@ -491,10 +498,17 @@ impl Shell {
         let image_grants = (*crate::images::grants_snapshot(cx)).clone();
         let (markdown, options) = {
             let ed = ed_entity.read(cx);
-            let mut options = export_options_for(Some(&ed.file), &crate::settings::current(), dpr);
+            let raw_text = ed.file_text();
+            let title = single_export_title(Some(&ed.file), &raw_text);
+            let mut options = export_options_for_index_title(
+                Some(&ed.file),
+                Some(&title),
+                &crate::settings::current(),
+                dpr,
+            );
             options.image_grants = image_grants;
             options.library_roots = library_roots;
-            quick_export_payload(action, &ed.doc, &ed.modes.folds.folded, ed.file_text(), options)
+            quick_export_payload(action, &ed.doc, &ed.modes.folds.folded, raw_text, options)
         };
         let open_paths = self.open_note_paths();
         match action.write(&markdown, dest, &options, &open_paths) {
@@ -828,6 +842,7 @@ fn tab_export_entry(t: &crate::tabs::Tab, cx: &gpui::App) -> ((Option<PathBuf>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::export::export_options_for;
 
     #[test]
     fn suggested_html_target_strips_extension_and_handles_empty() {
@@ -874,6 +889,43 @@ mod tests {
         assert_eq!(export_options_for(Some(&guide_idx), &settings, 1.0).name, "Guide");
         assert_eq!(export_options_for(Some(&titled_idx), &settings, 1.0).name, "Heading");
         assert_eq!(export_options_for(Some(&note), &settings, 1.0).name, "note.md");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsaved_index_page_export_options_use_draft_title_not_disk() {
+        let dir = std::env::temp_dir().join(format!("marklore-export-ui-draft-title-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let titled = dir.join("Titled");
+        std::fs::create_dir_all(&titled).unwrap();
+        let idx = titled.join("SUMMARY.md");
+        let note = dir.join("note.md");
+        std::fs::write(&idx, "# Old Disk Title\n\n- [A](a.md)\n").unwrap();
+        std::fs::write(&note, "# Old Note\n\nBody\n").unwrap();
+
+        let settings = crate::settings::Settings::default();
+
+        let renamed_draft = "# Draft Title\n\n- [A](a.md)\n";
+        let renamed_title = single_export_title(Some(&idx), renamed_draft);
+        let renamed_opts = export_options_for_index_title(Some(&idx), Some(&renamed_title), &settings, 1.0);
+        assert_eq!(renamed_opts.name, "Draft Title");
+        let renamed_html = crate::export::render_pdf_html(renamed_draft, &renamed_opts).unwrap().html;
+        assert!(renamed_html.contains("<title>Draft Title</title>"), "{renamed_html}");
+        assert!(!renamed_html.contains("Old Disk Title"), "{renamed_html}");
+
+        let deleted_draft = "- [A](a.md)\n";
+        let deleted_title = single_export_title(Some(&idx), deleted_draft);
+        let deleted_opts = export_options_for_index_title(Some(&idx), Some(&deleted_title), &settings, 1.0);
+        assert_eq!(deleted_opts.name, "Titled");
+        let deleted_html = crate::export::render_pdf_html(deleted_draft, &deleted_opts).unwrap().html;
+        assert!(deleted_html.contains("<title>Titled</title>"), "{deleted_html}");
+        assert!(!deleted_html.contains("Old Disk Title"), "{deleted_html}");
+
+        let note_draft = "# Draft Note\n\nBody\n";
+        let note_title = single_export_title(Some(&note), note_draft);
+        let note_opts = export_options_for_index_title(Some(&note), Some(&note_title), &settings, 1.0);
+        assert_eq!(note_opts.name, "note.md");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -98,6 +98,9 @@ pub struct DiskState {
     conflict_focuses: std::cell::RefCell<Option<[FocusHandle; 3]>>,
     /// Active off-UI `Ctrl+R` / conflict-load disk reads per tab editor.
     manual_refresh_tasks: HashMap<EntityId, Task<()>>,
+    /// Active off-UI rereads after a tree rewrite, one replaceable task per tab.
+    reread_tasks: HashMap<EntityId, (u64, Task<()>)>,
+    reread_seq: u64,
     /// Completed manual disk refreshes (for scripts).
     pub(crate) manual_refreshes: u64,
 }
@@ -131,6 +134,64 @@ impl DiskState {
     pub(crate) fn end_focus_check(&mut self) {
         self.focus_check_in_flight = false;
     }
+
+    pub(crate) fn clear_conflict_and_reread(&mut self, id: EntityId) {
+        self.conflicts.remove(&id);
+        self.reread_tasks.remove(&id);
+    }
+
+    pub(crate) fn start_reread(&mut self, id: EntityId, build: impl FnOnce(u64) -> Task<()>) -> u64 {
+        self.reread_seq = self.reread_seq.wrapping_add(1);
+        let seq = self.reread_seq;
+        self.reread_tasks.insert(id, (seq, build(seq)));
+        seq
+    }
+
+    pub(crate) fn finish_reread(&mut self, id: EntityId, seq: u64) -> bool {
+        if self.reread_tasks.get(&id).is_some_and(|(cur, _)| *cur == seq) {
+            self.reread_tasks.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Replaces any in-flight rewrite reread for `id` with `read` so only the
+/// newest read can apply against `expected_text`.
+pub(crate) fn reread_rewritten_editor_from(
+    disk: &mut DiskState,
+    id: EntityId,
+    path: PathBuf,
+    expected_text: String,
+    read: Task<Option<String>>,
+    cx: &mut Context<Shell>,
+) {
+    disk.start_reread(id, |seq| {
+        cx.spawn(async move |shell, cx| {
+            let text = read.await;
+            let _ = shell.update(cx, |shell, cx| {
+                if shell.disk.finish_reread(id, seq)
+                    && let Some(text) = text
+                    && let Some(ix) = shell.index_of(id)
+                    && shell.tabs[ix].path == path
+                    && let Some(ed) = shell.tabs[ix].editor()
+                    && ed.update(cx, |ed, cx| {
+                        crate::treedialogs::reload_clean_editor(
+                            ed,
+                            &path,
+                            Some(&expected_text),
+                            &text,
+                            cx,
+                        )
+                    })
+                {
+                    shell.disk.conflicts.remove(&id);
+                    cx.notify();
+                }
+            });
+        })
+    });
 }
 
 /// The disk's newer version of a note with unsaved edits.

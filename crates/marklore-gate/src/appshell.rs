@@ -842,8 +842,7 @@ impl Shell {
             if after.is_some() {
                 s.set_save_close_active(false);
             }
-            let Some(ix) = s.index_of(id) else { return };
-            let Some(chosen) = chosen else {
+            let (Some(ix), Some(chosen)) = (s.index_of(id), chosen) else {
                 s.cancel_save_close(after.is_some());
                 return s.restore_focus(w, cx);
             };
