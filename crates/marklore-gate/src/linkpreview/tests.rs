@@ -705,6 +705,120 @@ mod suite {
     }
 
     #[cfg(feature = "shot")]
+    fn row_preview(path: &Path, list: gpui::EntityId, location: PeekLocation) -> super::super::PeekRequest {
+        use super::super::{PeekRequest, PeekSourceKind, PeekTrigger};
+
+        PeekRequest {
+            path: path.to_owned(),
+            library_root: None,
+            location,
+            placement: PeekPlacement::InlineRect(Bounds::new(point(px(300.0), px(80.0)), size(px(100.0), px(24.0)))),
+            trigger: PeekTrigger::ListCtrlHover,
+            source: PeekSourceKind::ContentsRow { list, key: "row".into() },
+            return_focus: None,
+            step: None,
+            on_open: None,
+            above_modal: false,
+            live_doc: None,
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn clicking_a_web_link_in_a_pinned_or_transient_preview_asks_for_confirmation() {
+        let dir = std::env::temp_dir().join(format!("marklore-preview-web-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("here.md");
+        std::fs::write(&path, "[Example](https://example.com/docs)\n").unwrap();
+        let path = path.canonicalize().unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let (shell, vcx) = cx.add_window_view(|w, cx| {
+            w.set_scroll_layers(false);
+            crate::shell::Shell::new(Some(path.clone()), Default::default(), style, "test-preview-web", 100, dir.join("settings.cfg"), w, cx)
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+        let (ed, peek) = vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            (s.editor().unwrap().clone(), s.note_peek().clone())
+        });
+        for pinned in [false, true] {
+            vcx.update(|w, cx| {
+                peek.update(cx, |pk, cx| {
+                    pk.request(row_preview(&path, ed.entity_id(), PeekLocation::Top), cx);
+                    if pinned {
+                        assert!(pk.toggle_pin(Some(w), cx));
+                    }
+                });
+            });
+            vcx.run_until_parked();
+            let pos = vcx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                let loaded = peek.read(cx).loaded().expect("preview loaded");
+                loaded.sync_flats();
+                let flats = loaded.painted_flats.borrow();
+                let (_, bounds, layout) = &flats.rows[0];
+                bounds.origin + layout.rects(layout.links[0].0.clone())[0].center()
+            });
+            vcx.simulate_mouse_move(pos, None, gpui::Modifiers::default());
+            vcx.simulate_click(pos, gpui::Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|w, cx| {
+                let dialog = ed.read(cx).modal_dialog.as_ref().expect("external link confirmation");
+                assert_eq!(dialog.message.as_ref(), "https://example.com/docs");
+                assert_eq!(peek.read(cx).is_visible(), pinned);
+                ed.update(cx, |e, cx| e.close_dialog(w, cx));
+            });
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn opening_a_row_preview_passes_the_current_note_and_heading_to_the_host() {
+        use super::super::{LivePreviewDoc, NotePeek, NotePeekHost};
+        use gpui::AppContext;
+        use std::{cell::RefCell, rc::Rc};
+
+        let mut cx = gpui::TestAppContext::single();
+        let vcx = cx.add_empty_window();
+        let opened = Rc::new(RefCell::new(None));
+        let record = opened.clone();
+        let peek = vcx.update(|_, cx| {
+            let doc = crate::editor::state_tests::test_editor("a.md".into(), "# First\n\n# Next\n", cx);
+            let host = NotePeekHost {
+                on_open_tab_doc: Rc::new(move |_, source, cx| Some(LivePreviewDoc::of(doc.read(cx), source))),
+                on_open_note: Rc::new(move |path, anchor, _, _| *record.borrow_mut() = Some((path, anchor))),
+                on_open_link: Rc::new(|_, _, _, _| {}),
+                on_open_diagram: Rc::new(|_, _, _| {}),
+                on_toast: Rc::new(|_, _| {}),
+                active_note_info: Rc::new(|_| (None, false, false)),
+                on_insert_link: Rc::new(|_, _, _, _| false),
+                snap_guides: Rc::new(|_, _| Default::default()),
+            };
+            let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+            cx.new(|cx| NotePeek::new(style, host, cx))
+        });
+        for (path, heading) in [("a.md", "first"), ("b.md", "next")] {
+            vcx.update(|w, cx| {
+                let req = row_preview(Path::new("a.md"), peek.entity_id(), PeekLocation::Anchor("first".into()));
+                peek.update(cx, |pk, cx| {
+                    pk.request(req, cx);
+                    if path == "b.md" {
+                        assert!(pk.toggle_pin(Some(w), cx));
+                        pk.navigate_pinned_in_place("b.md".into(), PeekLocation::Anchor("next".into()), cx);
+                    }
+                    pk.open_current(w, cx);
+                });
+            });
+            vcx.run_until_parked();
+            assert_eq!(opened.borrow_mut().take(), Some((path.into(), Some(heading.into()))));
+        }
+    }
+
+    #[cfg(feature = "shot")]
     #[test]
     fn a_press_a_menu_or_a_shortcut_ends_the_normal_link_hover_wait() {
         use gpui::{Modifiers, MouseButton, VisualTestContext};

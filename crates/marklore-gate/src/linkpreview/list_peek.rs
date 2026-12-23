@@ -140,11 +140,17 @@ pub(super) fn place_beside_popup(
             ..FloatSpec::in_window(anchor, size(px(card_w), px(card_h)), viewport, Side::Below)
         });
     }
-    let keep_clear = avoid_bounds.map_or(row_bounds, |a| bounds_union(row_bounds, a));
     let card_w = 560.0f32.min((vw - margin * 2.0).max(240.0));
     let max_h = 440.0f32.min((vh - margin * 2.0).max(140.0));
-    let below = (vh - f32::from(keep_clear.bottom()) - (margin + space::S2)).max(0.0);
-    let above = (f32::from(keep_clear.top()) - (margin + space::S2)).max(0.0);
+    let room = |bounds: Bounds<Pixels>| {
+        let below = vh - f32::from(bounds.bottom()) - (margin + space::S2);
+        let above = f32::from(bounds.top()) - (margin + space::S2);
+        (bounds, below.max(0.0), above.max(0.0))
+    };
+    let (keep_clear, below, above) = match room(shell_bounds) {
+        full @ (_, below, above) if below.max(above) >= 140.0 => full,
+        _ => room(avoid_bounds.map_or(row_bounds, |a| bounds_union(row_bounds, a))),
+    };
     let side = if below >= 240.0f32.min(max_h) || below >= above { Side::Below } else { Side::Above };
     let avail_h = if side == Side::Below { below } else { above };
     let card_h = max_h.min(avail_h.max(80.0));
@@ -471,6 +477,17 @@ impl NotePeek {
         }
     }
 
+    fn close_contents_card(&mut self, cx: &mut Context<Self>) {
+        // Only the popup that opened the card lets it sit above a dialog.
+        self.contents.active_surface = None;
+        if self.pinned {
+            self.above_modal = false;
+            cx.notify();
+        } else {
+            self.dismiss(false, None, cx);
+        }
+    }
+
     /// Ends the wait and closes the card of a contents row: of `list` only,
     /// or of any list. A pinned card stays.
     pub(crate) fn close_contents(&mut self, list: Option<EntityId>, cx: &mut Context<Self>) {
@@ -483,7 +500,7 @@ impl NotePeek {
         }
         self.contents.hovered.take_if(|row| of_list(&row.source));
         if self.is_contents_active() && self.source.as_ref().is_some_and(of_list) {
-            self.dismiss(false, None, cx);
+            self.close_contents_card(cx);
         }
     }
 
@@ -494,7 +511,7 @@ impl NotePeek {
             self.contents.hovered = None;
         }
         if self.is_surface_active(surface) {
-            self.dismiss(false, None, cx);
+            self.close_contents_card(cx);
         }
     }
 
@@ -633,12 +650,13 @@ mod tests {
         assert!(!overlaps(card_dlg, dlg) && !overlaps(card_dlg, dlg_row));
         assert!(card_dlg.0 >= f32::from(dlg.right()) + space::S2 - 0.5 || card_dlg.0 + card_dlg.2 <= f32::from(dlg.left()) - space::S2 + 0.5);
 
-        // Narrow window: falls back vertically, clearing both row and companion input field.
+        // Narrow window: keep the whole popup and companion input field clear.
         let narrow = size(px(480.0), px(700.0));
         let top_popup = b(60.0, 120.0, 360.0, 200.0);
         let top_row = b(64.0, 128.0, 352.0, 28.0);
         let top_avoid = b(60.0, 80.0, 360.0, 36.0);
         let card_below = place_beside_popup(top_row, top_popup, Some(top_avoid), narrow);
+        assert!(!overlaps(card_below, top_popup));
         assert!(!overlaps(card_below, top_row) && !overlaps(card_below, top_avoid));
         assert!(card_below.1 >= f32::from(top_row.bottom()) + space::S2 - 0.5);
 
@@ -646,6 +664,7 @@ mod tests {
         let low_row = b(64.0, 560.0, 352.0, 28.0);
         let low_avoid = b(60.0, 624.0, 360.0, 36.0);
         let card_above = place_beside_popup(low_row, low_popup, Some(low_avoid), narrow);
+        assert!(!overlaps(card_above, low_popup));
         assert!(!overlaps(card_above, low_row) && !overlaps(card_above, low_avoid));
         assert!(card_above.1 + card_above.3 <= f32::from(low_row.top()) - space::S2 + 0.5);
     }

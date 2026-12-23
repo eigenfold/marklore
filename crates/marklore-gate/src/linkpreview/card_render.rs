@@ -1327,12 +1327,14 @@ mod tests {
     use super::*;
 
     #[cfg(feature = "shot")]
-    struct Host(Entity<super::super::NotePeekCardView>);
+    struct Host(Entity<super::super::NotePeekCardView>, Option<gpui::FocusHandle>);
 
     #[cfg(feature = "shot")]
     impl Render for Host {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().size_full().child(self.0.clone())
+            div().size_full()
+                .when_some(self.1.as_ref(), |d, focus| d.track_focus(focus))
+                .child(self.0.clone())
         }
     }
 
@@ -1387,7 +1389,7 @@ mod tests {
             });
             let card_view = peek.read(cx).card_view.clone();
             *peek_cell_init.borrow_mut() = Some(peek);
-            Host(card_view)
+            Host(card_view, None)
         });
         vcx.run_until_parked();
 
@@ -1492,7 +1494,7 @@ mod tests {
             });
             let card_view = peek.read(cx).card_view.clone();
             *peek_cell_init.borrow_mut() = Some(peek);
-            Host(card_view)
+            Host(card_view, None)
         });
         vcx.simulate_resize(size(px(1000.0), px(700.0)));
         vcx.run_until_parked();
@@ -1695,7 +1697,7 @@ mod tests {
                 pk.title = "Target".into();
                 pk.path_label = "Target.md".into();
                 pk.active_path = Some(PathBuf::from("Target.md"));
-                pk.return_focus = Some(return_focus);
+                pk.return_focus = Some(return_focus.clone());
                 pk.placement = PeekPlacement::InlineRect(Bounds::new(
                     point(px(900.0), px(460.0)),
                     size(px(80.0), px(20.0)),
@@ -1704,7 +1706,7 @@ mod tests {
             });
             let card_view = peek.read(cx).card_view.clone();
             *peek_cell_init.borrow_mut() = Some(peek);
-            Host(card_view)
+            Host(card_view, Some(return_focus))
         });
         vcx.simulate_resize(size(px(1000.0), px(600.0)));
         vcx.run_until_parked();

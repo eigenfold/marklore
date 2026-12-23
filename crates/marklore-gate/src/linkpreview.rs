@@ -736,6 +736,10 @@ impl NotePeek {
         preview_grant_dialog_active(self.grant_dialog_open, self.modal_dialog.is_some())
     }
 
+    pub(crate) fn card_focus_handle(&self) -> &FocusHandle {
+        &self.card_focus
+    }
+
     pub(crate) fn is_card_focused(&self, window: &Window) -> bool {
         self.card_focus.is_focused(window)
     }
@@ -1176,7 +1180,9 @@ impl NotePeek {
     }
 
     fn image_grant_error(&mut self, message: &str, retry: bool, cx: &mut Context<Self>) {
-        (self.host.on_toast)(message.to_string(), cx);
+        let cb = self.host.on_toast.clone();
+        let message = message.to_string();
+        cx.defer(move |cx| cb(message, cx));
         if retry {
             self.retry_failed_images(cx);
         }
@@ -2005,6 +2011,7 @@ impl NotePeek {
         if let Some(w) = window
             && let Some(fh) = ret
             && (was_card_focused || force_unpin)
+            && fh.is_rendered(w)
         {
             w.focus(&fh, cx);
         }
@@ -2016,6 +2023,11 @@ impl NotePeek {
             return false;
         }
         self.leave_timer = None;
+        if !self.card_focus.is_focused(window)
+            && self.return_focus.as_ref().is_none_or(|fh| !fh.is_rendered(window))
+        {
+            self.return_focus = window.focused(cx);
+        }
         self.card_focused_flag.set(true);
         window.focus(&self.card_focus, cx);
         cx.notify();
@@ -2028,7 +2040,9 @@ impl NotePeek {
         }
         if self.card_focus.is_focused(window) {
             self.card_focused_flag.set(false);
-            if let Some(fh) = &self.return_focus {
+            if let Some(fh) = &self.return_focus
+                && fh.is_rendered(window)
+            {
                 window.focus(fh, cx);
             }
             cx.notify();
@@ -2135,31 +2149,16 @@ impl NotePeek {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pinned && !ctrl {
-            match resolve_link(&note_path, dest) {
-                ResolvedLink::Heading { anchor } => {
-                    self.navigate_pinned_in_place(note_path, PeekLocation::Anchor(anchor), cx);
-                    return;
-                }
-                ResolvedLink::Note { path, anchor, .. } => {
-                    self.navigate_pinned_in_place(
-                        path,
-                        PeekLocation::Anchor(anchor.unwrap_or_default()),
-                        cx,
-                    );
-                    return;
-                }
-                _ => {
-                    (self.host.on_open_link)(note_path, dest.to_string(), window, cx);
-                    return;
-                }
-            }
-        }
-        let keep = self.pinned;
-        if !keep {
+        if !self.pinned {
             self.dismiss(false, None, cx);
         }
         match resolve_link(&note_path, dest) {
+            ResolvedLink::Heading { anchor } if self.pinned && !ctrl => {
+                self.navigate_pinned_in_place(note_path, PeekLocation::Anchor(anchor), cx);
+            }
+            ResolvedLink::Note { path, anchor, .. } if self.pinned && !ctrl => {
+                self.navigate_pinned_in_place(path, PeekLocation::Anchor(anchor.unwrap_or_default()), cx);
+            }
             ResolvedLink::Heading { anchor } => {
                 let cb = self.host.on_open_note.clone();
                 window.defer(cx, move |w, cx| cb(note_path, Some(anchor), w, cx));
@@ -2169,7 +2168,9 @@ impl NotePeek {
                 window.defer(cx, move |w, cx| cb(path, anchor, w, cx));
             }
             _ => {
-                (self.host.on_open_link)(note_path, dest.to_string(), window, cx);
+                let cb = self.host.on_open_link.clone();
+                let dest = dest.to_string();
+                window.defer(cx, move |w, cx| cb(note_path, dest, w, cx));
             }
         }
     }
@@ -2183,7 +2184,8 @@ impl NotePeek {
         if !self.pinned {
             self.dismiss(false, None, cx);
         }
-        (self.host.on_open_diagram)(compiled, window, cx);
+        let cb = self.host.on_open_diagram.clone();
+        window.defer(cx, move |w, cx| cb(compiled, w, cx));
     }
 
     #[cfg(feature = "shot")]
@@ -2203,19 +2205,21 @@ impl NotePeek {
         let on_open = self.on_open.clone();
         let active_path = self.active_path.clone();
         let href = self.href.clone();
+        let anchor = self.current_anchor_str().map(str::to_owned);
         self.dismiss(true, None, cx);
         if let Some(cb) = on_open {
-            cb(window, cx);
+            window.defer(cx, move |w, cx| cb(w, cx));
             return;
         }
         if !href.is_empty() {
             let base = active_path.unwrap_or_default();
-            (self.host.on_open_link)(base, href, window, cx);
+            let cb = self.host.on_open_link.clone();
+            window.defer(cx, move |w, cx| cb(base, href, w, cx));
             return;
         }
         if let Some(path) = active_path {
             let cb = self.host.on_open_note.clone();
-            window.defer(cx, move |w, cx| cb(path, None, w, cx));
+            window.defer(cx, move |w, cx| cb(path, anchor, w, cx));
         }
     }
 

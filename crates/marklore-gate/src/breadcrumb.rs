@@ -779,8 +779,16 @@ impl Editor {
         if focus_menu {
             let focus = self.breadcrumb.menu_focus_handle(cx);
             window.focus(&focus, cx);
-            let blur_sub = cx.on_blur(&focus, window, |ed, _, cx| {
-                ed.close_breadcrumb_menu(cx);
+            let blur_sub = cx.on_blur(&focus, window, |ed, w, cx| {
+                let in_preview = ed.note_peek().is_some_and(|pk| {
+                    let pk = pk.read(cx);
+                    pk.is_card_focused(w)
+                        && pk.is_surface_active(crate::linkpreview::ContentsSurface::BreadcrumbMenu)
+                        && pk.contents_row(cx.entity_id()).is_some()
+                });
+                if !in_preview {
+                    ed.close_breadcrumb_menu(cx);
+                }
             });
             let act_sub = cx.observe_window_activation(window, |ed, w, cx| {
                 if !w.is_window_active() {
@@ -788,6 +796,15 @@ impl Editor {
                 }
             });
             self.breadcrumb.menu_subs = vec![blur_sub, act_sub];
+            if let Some(pk) = self.note_peek() {
+                let card = pk.read(cx).card_focus_handle().clone();
+                let card_blur = cx.on_blur(&card, window, |ed, w, cx| {
+                    if !ed.breadcrumb.is_menu_focused(w) {
+                        ed.close_breadcrumb_menu(cx);
+                    }
+                });
+                self.breadcrumb.menu_subs.push(card_blur);
+            }
         }
         cx.notify();
     }
@@ -2009,6 +2026,7 @@ mod tests {
         let beta_open = beta.clone();
         let (shell, vcx) = cx.add_window_view(move |window, cx| {
             window.set_scroll_layers(false);
+            window.set_script_active(true);
             crate::shell::Shell::new(Some(beta_open), Default::default(), style, "test-breadcrumb-peek", 100, settings_path, window, cx)
         });
         vcx.simulate_resize(size(px(1280.0), px(800.0)));
@@ -2094,8 +2112,18 @@ mod tests {
         assert!(!overlaps(card_b, menu_b));
         assert!(!overlaps(card_b, alpha_row));
 
-        // Escape closes the card first while keeping the menu open.
+        // The menu and its preview keep focus between them until the user leaves both.
         vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_keystrokes("f2");
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            assert!(shell.read(cx).note_peek().read(cx).is_card_focused(w));
+            assert_eq!(ed.read(cx).breadcrumb.open_menu, Some(1));
+        });
+        vcx.simulate_keystrokes("f2");
+        assert!(vcx.update(|w, cx| ed.read(cx).breadcrumb.is_menu_focused(w)));
+
+        // Escape closes the card first while keeping the menu open.
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
         vcx.update(|_, cx| {
@@ -2126,6 +2154,24 @@ mod tests {
         vcx.update(|_, cx| ed.update(cx, |e, cx| e.close_breadcrumb_menu(cx)));
         vcx.run_until_parked();
         assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()));
+
+        // A click outside the focused preview closes the keyboard menu too.
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_breadcrumb_menu(1, true, true, w, cx)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+        vcx.simulate_mouse_move(alpha_row.center(), None, ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_keystrokes("f2");
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            assert!(shell.read(cx).note_peek().read(cx).is_card_focused(w));
+            assert!(ed.read(cx).breadcrumb.has_open_menu());
+        });
+        vcx.simulate_click(point(px(640.0), px(720.0)), Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| ed.read(cx).breadcrumb.has_open_menu()));
 
         // A modal dialog blocks BreadcrumbMenu previews as well.
         vcx.update(|w, cx| {
