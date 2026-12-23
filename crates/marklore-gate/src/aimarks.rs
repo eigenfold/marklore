@@ -1748,8 +1748,6 @@ impl Shell {
         self.ai_marks.proposals.update(cx, |p, cx| p.set_busy(true, cx));
 
         if verdict == marklore_ai::review::Verdict::Accept {
-            // The root is the one holding the destination when the write runs.
-            let roots = self.roots();
             let backups_dir = crate::backups_dir();
             let text = prop.text.clone();
             let note_name = prop.name.clone();
@@ -1757,7 +1755,7 @@ impl Shell {
             // The note write takes the tree write queue's turn, and goes
             // where the store has the note then (a queued move may have
             // moved its folder); the tab opens on that same path.
-            let write = move || {
+            let write = move |roots: Vec<PathBuf>| {
                 let result = (|| -> Result<PathBuf, String> {
                     let dest = proposal_file_now(&store, &pid_bg)?;
                     marklore_core::library::save_new_or_existing_note_with_identity(

@@ -2531,6 +2531,30 @@ impl Shell {
         conflicts
     }
 
+    fn remap_tree_paths(
+        &mut self,
+        moves: &[(PathBuf, PathBuf)],
+        twins: &treeops::CaseTwins,
+        rewritten: &std::collections::HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = queue::move_paths(moves);
+        queue::remap_tabs_for_moves(self, &paths, twins, rewritten, cx);
+        if !paths.is_empty() {
+            queue::remap_queued_paths(self, &paths, twins, cx);
+        }
+    }
+
+    fn remap_after_rollback(&mut self, error: &treeops::BatchError, cx: &mut Context<Self>) {
+        if let treeops::BatchError::Incomplete { moves, case_twins, .. } = error
+            && !moves.is_empty()
+        {
+            self.remap_tree_paths(moves, case_twins, &Default::default(), cx);
+            self.follow_disk(cx);
+            self.schedule_session_save(cx);
+        }
+    }
+
     fn apply_outcome_with_reloads(
         &mut self,
         outcome: treeops::OpOutcome,
@@ -2542,12 +2566,8 @@ impl Shell {
         let mut patched_links = 0usize;
         let mut skipped_conflicts = 0usize;
         self.recent_moved(&outcome.moves);
-        let moves_str = queue::outcome_move_paths(&outcome);
         let rewritten_keys = queue::outcome_rewritten_keys(&outcome);
-        queue::remap_tabs_for_moves(self, &moves_str, &outcome.case_twins, &rewritten_keys, cx);
-        if !moves_str.is_empty() {
-            queue::remap_queued_paths(self, &moves_str, &outcome.case_twins, cx);
-        }
+        self.remap_tree_paths(&outcome.moves, &outcome.case_twins, &rewritten_keys, cx);
         if !outcome.moves.is_empty() {
             let moves_for_peek = outcome.moves.clone();
             self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(&moves_for_peek, cx));
