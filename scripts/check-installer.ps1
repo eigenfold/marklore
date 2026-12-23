@@ -139,6 +139,7 @@ $expectedFiles = @($rawName, $setupName, $zipName, $sumsName) | Sort-Object
 Check "Exactly 4 expected release assets in OutDir" (($actualFiles -join '|') -eq ($expectedFiles -join '|')) ($actualFiles -join ', ')
 Check "Electron zip name not reused" (-not (Test-Path -LiteralPath (Join-Path $OutDir $electronZipName)))
 
+$rawPath = Join-Path $OutDir $rawName
 $setupPath = Join-Path $OutDir $setupName
 if (Test-Path -LiteralPath $setupPath) {
     $setupBytes = [IO.File]::ReadAllBytes($setupPath)
