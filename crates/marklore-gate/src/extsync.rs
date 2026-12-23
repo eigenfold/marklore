@@ -55,6 +55,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
 const FOCUS_CHECK_THROTTLE_MS: u64 = 1000;
 pub(crate) const FOCUS_CHECK_THROTTLE: std::time::Duration =
     std::time::Duration::from_millis(FOCUS_CHECK_THROTTLE_MS);
+pub(crate) const RENAME_HOLD: std::time::Duration = crate::watch::MAX_WAIT;
 
 /// What the window keeps about the disk.
 #[derive(Default)]
@@ -103,6 +104,9 @@ pub struct DiskState {
     reread_seq: u64,
     /// Completed manual disk refreshes (for scripts).
     pub(crate) manual_refreshes: u64,
+    /// A batch containing an open-note rename held for the next batch or timer.
+    held_batch: Option<Batch>,
+    held_rename_timer: Option<Task<()>>,
     #[cfg(test)]
     pub(crate) follow_disk_calls: u64,
     #[cfg(test)]
@@ -776,6 +780,8 @@ impl Shell {
     pub(crate) fn stop_disk_watch(&mut self) {
         self.disk.watcher = None;
         self.disk._task = None;
+        self.disk.held_batch = None;
+        self.disk.held_rename_timer = None;
     }
 
     /// Starts following the library and the open notes' folders.
@@ -950,10 +956,8 @@ impl Shell {
         }
     }
 
-    pub(crate) fn on_disk_batch(&mut self, mut batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
-        let roots = self.roots();
-        let paths: Vec<PathBuf> = self
-            .tabs
+    fn open_disk_paths(&self, cx: &Context<Self>) -> Vec<PathBuf> {
+        self.tabs
             .iter()
             .map(|t| {
                 if !t.is_start() && !t.untitled && !t.is_generated_folder(cx) {
@@ -962,7 +966,40 @@ impl Shell {
                     PathBuf::new()
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    pub(crate) fn on_disk_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut held) = self.disk.held_batch.take() {
+            self.disk.held_rename_timer = None;
+            held.extend(batch);
+            self.apply_disk_batch(held, window, cx);
+            return;
+        }
+        let paths = self.open_disk_paths(cx);
+        if crate::watch::has_open_note_rename(&batch, &paths) {
+            let mut probe = batch.clone();
+            crate::watch::drop_replace_save_renames(&mut probe, &paths);
+            if crate::watch::has_open_note_rename(&probe, &paths) {
+                self.disk.held_batch = Some(batch);
+                self.disk.held_rename_timer = Some(cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(RENAME_HOLD).await;
+                    let _ = this.update_in(cx, |shell, window, cx| {
+                        shell.disk.held_rename_timer = None;
+                        if let Some(held) = shell.disk.held_batch.take() {
+                            shell.apply_disk_batch(held, window, cx);
+                        }
+                    });
+                }));
+                return;
+            }
+        }
+        self.apply_disk_batch(batch, window, cx);
+    }
+
+    fn apply_disk_batch(&mut self, mut batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+        let roots = self.roots();
+        let paths = self.open_disk_paths(cx);
         crate::watch::drop_replace_save_renames(&mut batch, &paths);
         let plan = plan(&batch, &roots, &paths);
         let mut moved_pairs = Vec::new();
@@ -1896,15 +1933,20 @@ mod tests {
         let root = dir.canonicalize().unwrap();
         let mut cx = gpui::TestAppContext::single();
         let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![root.clone()]), false);
-        shell.update(&mut cx, |s, window, cx| {
+        let to = root.join("b.md");
+        let (ed, lib) = shell.update(&mut cx, |s, window, cx| {
             s.sync_library_services(cx);
             let lib = s.library_index.as_ref().unwrap().entity_id();
             let from = root.join("a.diff");
-            let to = root.join("b.md");
             let ed = s.make_editor(from.clone(), "body".into(), Some(root.clone()), cx);
             s.insert_tab(from.clone(), ed.clone(), false, cx);
             assert!(ed.read(cx).library_index.is_none());
             s.on_disk_batch(Batch { renames: vec![(from, to.clone())], ..Batch::default() }, window, cx);
+            (ed, lib)
+        }).unwrap();
+        cx.executor().advance_clock(RENAME_HOLD);
+        cx.run_until_parked();
+        shell.update(&mut cx, |_, _, cx| {
             assert_eq!(ed.read(cx).file, to);
             assert_eq!(ed.read(cx).library_index.as_ref().unwrap().entity_id(), lib);
         }).unwrap();
@@ -3109,6 +3151,172 @@ mod tests {
                 assert!(!saved_paths.contains(&a_bak) && !saved_paths.contains(&b_bak), "{saved_paths:?}");
                 let a_ed = s.hydrate_tab(a_ix, w, cx).unwrap();
                 assert_eq!(a_ed.read(cx).file_text(), "# New A\n");
+            })
+            .unwrap();
+        drop(cx);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn slow_backup_save_across_two_batches_stays_on_note_and_real_rename_still_follows() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-hold-rename", &SEQ);
+        let base = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let a = lib.join("a.md");
+        let a_bak = lib.join("a.md~");
+        let a_tmp = lib.join("a.md.tmp");
+        let b = lib.join("b.md");
+        let b_bak = lib.join("b.md~");
+        let c = lib.join("c.md");
+        let c_moved = lib.join("c_moved.md");
+        let d = lib.join("d.md");
+        let d_moved = lib.join("d_moved.md");
+        std::fs::write(&a, "# Old A\n").unwrap();
+        std::fs::write(&b, "# Old B\n").unwrap();
+        std::fs::write(&c, "# C\n").unwrap();
+        std::fs::write(&d, "# D\n").unwrap();
+
+        let make_batch = |events: Vec<Change>| {
+            let mut pending = None;
+            let (cs, rs) = crate::watch::pair_watcher_renames(events, &mut pending);
+            let mut co = crate::watch::Coalescer::new(crate::watch::QUIET, crate::watch::MAX_WAIT);
+            co.push_events(cs, rs, std::time::Instant::now());
+            co.take().unwrap()
+        };
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let (a_ed, b_ed, c_ed, d_ed) = shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![a.clone(), b.clone(), c.clone(), d.clone()], w, cx);
+                let a_ed = s.tabs[0].editor().cloned().unwrap();
+                let b_ed = s.tabs[1].editor().cloned().unwrap();
+                let c_ed = s.tabs[2].editor().cloned().unwrap();
+                let d_ed = s.tabs[3].editor().cloned().unwrap();
+                b_ed.update(cx, |e, cx| e.replace_text_in_memory("# B\n\nunsaved\n".into(), cx));
+                d_ed.update(cx, |e, cx| e.replace_text_in_memory("# D\n\nunsaved\n".into(), cx));
+                s.stop_disk_watch();
+                (a_ed, b_ed, c_ed, d_ed)
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // 1. Clean note saved through a backup in two batches stays on a.md and reloads.
+        std::fs::rename(&a, &a_bak).unwrap();
+        std::fs::write(&a_tmp, "# New A\n").unwrap();
+        std::fs::rename(&a_tmp, &a).unwrap();
+        std::fs::remove_file(&a_bak).unwrap();
+        let a_b1 = make_batch(vec![
+            Change { path: a.clone(), action: Action::RenamedFrom },
+            Change { path: a_bak.clone(), action: Action::RenamedTo },
+        ]);
+        let a_b2 = make_batch(vec![
+            Change { path: a_tmp.clone(), action: Action::Added },
+            Change { path: a_tmp.clone(), action: Action::Modified },
+            Change { path: a_tmp.clone(), action: Action::RenamedFrom },
+            Change { path: a.clone(), action: Action::RenamedTo },
+            Change { path: a_bak.clone(), action: Action::Removed },
+        ]);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.on_disk_batch(a_b1, w, cx);
+                assert!(s.disk.held_batch.is_some());
+                assert_eq!(s.tabs[0].path, a);
+                s.on_disk_batch(a_b2, w, cx);
+                assert!(s.disk.held_batch.is_none());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, _, cx| {
+                assert_eq!(s.tabs[0].path, a);
+                assert_eq!(a_ed.read(cx).file, a);
+                assert_eq!(a_ed.read(cx).file_text(), "# New A\n");
+            })
+            .unwrap();
+
+        // 2. Dirty note saved through a backup in two batches keeps unsaved text and flags a conflict.
+        std::fs::rename(&b, &b_bak).unwrap();
+        std::fs::write(&b, "# New B\n").unwrap();
+        std::fs::remove_file(&b_bak).unwrap();
+        let b_b1 = make_batch(vec![
+            Change { path: b.clone(), action: Action::RenamedFrom },
+            Change { path: b_bak.clone(), action: Action::RenamedTo },
+        ]);
+        let b_b2 = make_batch(vec![
+            Change { path: b.clone(), action: Action::Added },
+            Change { path: b_bak.clone(), action: Action::Removed },
+        ]);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.on_disk_batch(b_b1, w, cx);
+                assert!(s.disk.held_batch.is_some());
+                s.on_disk_batch(b_b2, w, cx);
+                assert!(s.disk.held_batch.is_none());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, _, cx| {
+                assert_eq!(s.tabs[1].path, b);
+                assert_eq!(b_ed.read(cx).file, b);
+                assert_eq!(b_ed.read(cx).file_text(), "# B\n\nunsaved\n");
+                assert!(s.disk.conflicts.contains_key(&b_ed.entity_id()));
+            })
+            .unwrap();
+
+        // 3. Real rename of a clean open note waits for RENAME_HOLD and then follows.
+        std::fs::rename(&c, &c_moved).unwrap();
+        let c_b = make_batch(vec![
+            Change { path: c.clone(), action: Action::RenamedFrom },
+            Change { path: c_moved.clone(), action: Action::RenamedTo },
+        ]);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.on_disk_batch(c_b, w, cx);
+                assert!(s.disk.held_batch.is_some());
+                assert_eq!(s.tabs[2].path, c);
+            })
+            .unwrap();
+        cx.executor().advance_clock(RENAME_HOLD);
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, _, cx| {
+                assert!(s.disk.held_batch.is_none());
+                assert_eq!(s.tabs[2].path, c_moved);
+                assert_eq!(c_ed.read(cx).file, c_moved);
+            })
+            .unwrap();
+
+        // 4. Real rename of a dirty open note follows after RENAME_HOLD and keeps unsaved text.
+        std::fs::rename(&d, &d_moved).unwrap();
+        let d_b = make_batch(vec![
+            Change { path: d.clone(), action: Action::RenamedFrom },
+            Change { path: d_moved.clone(), action: Action::RenamedTo },
+        ]);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.on_disk_batch(d_b, w, cx);
+                assert!(s.disk.held_batch.is_some());
+                assert_eq!(s.tabs[3].path, d);
+            })
+            .unwrap();
+        cx.executor().advance_clock(RENAME_HOLD);
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, _, cx| {
+                assert!(s.disk.held_batch.is_none());
+                assert_eq!(s.tabs[3].path, d_moved);
+                assert_eq!(d_ed.read(cx).file, d_moved);
+                assert_eq!(d_ed.read(cx).file_text(), "# D\n\nunsaved\n");
+                assert!(!s.disk.conflicts.contains_key(&d_ed.entity_id()));
             })
             .unwrap();
         drop(cx);

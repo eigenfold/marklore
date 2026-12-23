@@ -1313,7 +1313,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     SaveAfter::ConfirmClose(ac) => {
                         this_shell.message = Some(err);
-                        this_shell.pending = Some(crate::shell::Confirmation { ix, after: ac });
+                        this_shell.pending = Some(crate::shell::Confirmation {
+                            id: this_shell.tabs[ix].id,
+                            after: ac,
+                        });
                         cx.notify();
                     }
                     SaveAfter::SaveAsClose(_) => {
@@ -1452,7 +1455,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     SaveAfter::ConfirmClose(ac) => {
                                         shell.message = Some(err);
                                         shell.pending = Some(crate::shell::Confirmation {
-                                            ix: cur_ix,
+                                            id: shell.tabs[cur_ix].id,
                                             after: ac,
                                         });
                                         cx.notify();

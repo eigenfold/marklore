@@ -3768,4 +3768,92 @@ mod suite {
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn close_confirm_follows_tab_id_across_removal_and_move() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-close-confirm-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let first = lib.join("first.md");
+        let target = lib.join("target.md");
+        let keep = lib.join("keep.md");
+        std::fs::write(&first, "# First\n").unwrap();
+        std::fs::write(&target, "# Target\n").unwrap();
+        std::fs::write(&keep, "# Keep\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            dir.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let paths = |s: &Shell| s.tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![first.clone(), target.clone(), keep.clone()], w, cx);
+                let target_ed = s.tabs[1].editor().cloned().unwrap();
+                let keep_ed = s.tabs[2].editor().cloned().unwrap();
+                target_ed.update(cx, |e, cx| e.replace_text_in_memory("# Target\n\ndiscard\n".into(), cx));
+                keep_ed.update(cx, |e, cx| e.replace_text_in_memory("# Keep\n\nkeep edited\n".into(), cx));
+
+                // Another tab closes before the question is answered.
+                s.close(1, w, cx);
+                assert!(s.pending.is_some());
+                s.remove(0, w, cx);
+                assert!(s.pending.is_some());
+                s.answer(crate::shell::Choice::Discard, w, cx);
+                assert_eq!(paths(s), [keep.clone()]);
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+                assert!(s.accepting_input());
+
+                // Tabs swap positions while the question is open.
+                s.open_paths(vec![target.clone()], w, cx);
+                assert_eq!(paths(s), [keep.clone(), target.clone()]);
+                s.tabs[1].editor().cloned().unwrap().update(cx, |e, cx| {
+                    e.replace_text_in_memory("# Target\n\ndiscard 2\n".into(), cx);
+                });
+                s.close(1, w, cx);
+                s.tabs.swap(0, 1);
+                s.answer(crate::shell::Choice::Discard, w, cx);
+                assert_eq!(paths(s), [keep.clone()]);
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+                assert!(s.accepting_input());
+
+                // Removing the confirmed tab itself clears the question.
+                s.open_paths(vec![target.clone()], w, cx);
+                s.tabs[1].editor().cloned().unwrap().update(cx, |e, cx| {
+                    e.replace_text_in_memory("# Target\n\ndiscard 3\n".into(), cx);
+                });
+                s.close(1, w, cx);
+                s.remove(1, w, cx);
+                assert!(s.pending.is_none());
+                assert!(s.accepting_input());
+                assert_eq!(paths(s), [keep.clone()]);
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+
+                // Answering after the confirmed tab is already gone does nothing to other tabs.
+                s.open_paths(vec![target.clone()], w, cx);
+                s.tabs[1].editor().cloned().unwrap().update(cx, |e, cx| {
+                    e.replace_text_in_memory("# Target\n\ndiscard 4\n".into(), cx);
+                });
+                s.close(1, w, cx);
+                s.tabs.swap(0, 1);
+                s.tabs.remove(0);
+                s.active = Some(0);
+                s.answer(crate::shell::Choice::Discard, w, cx);
+                assert!(s.pending.is_none());
+                assert!(s.accepting_input());
+                assert_eq!(paths(s), [keep.clone()]);
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+            })
+            .unwrap();
+
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

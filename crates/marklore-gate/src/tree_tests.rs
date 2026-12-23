@@ -115,6 +115,7 @@ mod suite {
             child_indexes: HashMap::new(),
             listed_folders: HashSet::new(),
             links: FolderLinks::default(),
+            unreadable: Vec::new(),
             cache_gen: 0,
         };
         let mut children = HashMap::new();
@@ -251,6 +252,7 @@ mod suite {
                 child_indexes: HashMap::new(),
                 listed_folders: HashSet::new(),
                 links: FolderLinks::default(),
+                unreadable: Vec::new(),
                 cache_gen: 0,
             },
         );
@@ -266,6 +268,7 @@ mod suite {
                 child_indexes: HashMap::new(),
                 listed_folders: HashSet::new(),
                 links: FolderLinks::default(),
+                unreadable: Vec::new(),
                 cache_gen: 0,
             },
         );
@@ -436,6 +439,7 @@ mod suite {
             child_indexes: HashMap::new(),
             listed_folders: HashSet::new(),
             links: FolderLinks::default(),
+            unreadable: Vec::new(),
             cache_gen: 0,
         };
         let folder_a = PathBuf::from("lib/a");
@@ -564,6 +568,7 @@ mod suite {
                 child_indexes: HashMap::new(),
                 listed_folders: HashSet::new(),
                 links: FolderLinks::default(),
+                unreadable: Vec::new(),
                 cache_gen: 0,
             },
         );
@@ -2276,6 +2281,7 @@ mod suite {
             child_indexes: HashMap::new(),
             listed_folders: HashSet::new(),
             links: FolderLinks::default(),
+            unreadable: Vec::new(),
             cache_gen: 0,
         };
         let folder = PathBuf::from("lib/net");
@@ -2728,6 +2734,7 @@ mod suite {
                 child_indexes: HashMap::new(),
                 listed_folders: HashSet::new(),
                 links: FolderLinks::default(),
+                unreadable: Vec::new(),
                 cache_gen: 0,
             };
             tree.folded_pages.insert(page.clone());
@@ -2745,5 +2752,65 @@ mod suite {
             assert!(tree.folded_pages.is_empty());
             Shell::new(None, Default::default(), style, "test-tree-name-folded", 100, settings_path, window, cx)
         });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn closed_unlisted_group_stays_closed_on_reread_until_another_open_or_reveal() {
+        let dir = std::env::temp_dir().join(format!("marklore-tree-unlisted-closed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let lib = lib.canonicalize().unwrap();
+        let listed = lib.join("listed.md");
+        let u1 = lib.join("u1.md");
+        let u2 = lib.join("u2.md");
+        std::fs::write(lib.join("_目录.md"), "# Lib\n\n- [Listed](listed.md)\n").unwrap();
+        std::fs::write(&listed, "# Listed\n").unwrap();
+        std::fs::write(&u1, "# U1\n").unwrap();
+        std::fs::write(&u2, "# U2\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            dir.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        cx.run_until_parked();
+
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open(&u1, w, cx);
+                assert!(s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
+                s.tree.as_mut().unwrap().toggle_unlisted(&lib, cx);
+                assert!(!s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
+                s.tree.as_mut().unwrap().refresh_all(&[], cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        shell
+            .update(&mut cx, |s, w, cx| {
+                assert!(!s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
+                s.open(&u2, w, cx);
+                assert!(s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
+                s.tree.as_mut().unwrap().toggle_unlisted(&lib, cx);
+                assert!(!s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
+                s.tree.as_mut().unwrap().refresh_all(&[], cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        shell
+            .update(&mut cx, |s, _, cx| {
+                assert!(!s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
+                s.tree.as_mut().unwrap().reveal(&u2, cx);
+                assert!(s.tree.as_ref().unwrap().unlisted_open.contains(&lib));
+            })
+            .unwrap();
+
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

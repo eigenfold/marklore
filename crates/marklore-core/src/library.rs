@@ -21,6 +21,13 @@ pub struct Entry {
     pub page_count: Option<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadableEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub error: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct FolderListing {
     pub entries: Vec<Entry>,
@@ -33,6 +40,8 @@ pub struct FolderListing {
     /// The child folders this folder's own index lists: their rows show a
     /// page count.
     pub listed_folders: HashSet<PathBuf>,
+    /// Entries whose metadata could not be read while listing the folder.
+    pub unreadable: Vec<UnreadableEntry>,
 }
 
 /// An entry of a folder's index as its badge of missing entries checks it:
@@ -1141,6 +1150,15 @@ pub fn list_with_diffs_and_extras(
     folder: &Path,
     other_formats: bool,
 ) -> io::Result<FolderListing> {
+    list_with_diffs_and_extras_with_meta(root, folder, other_formats, |path| fs::symlink_metadata(path))
+}
+
+fn list_with_diffs_and_extras_with_meta(
+    root: &Path,
+    folder: &Path,
+    other_formats: bool,
+    mut stat: impl FnMut(&Path) -> io::Result<fs::Metadata>,
+) -> io::Result<FolderListing> {
     let relative = folder.strip_prefix(root).map_err(io::Error::other)?;
     let folder = resolve(root, relative)?;
     struct PendingItem {
@@ -1151,13 +1169,20 @@ pub fn list_with_diffs_and_extras(
         is_extra_note: bool,
     }
     let mut pending = Vec::new();
+    let mut unreadable = Vec::new();
     let mut dir_names = HashSet::new();
     for item in fs::read_dir(folder)? {
         let item = item?;
         let name = item.file_name().to_string_lossy().into_owned();
         let path = item.path();
         if hidden(&name) { continue; }
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        let meta = match stat(&path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                unreadable.push(UnreadableEntry { name, path, error: err.to_string() });
+                continue;
+            }
+        };
         let is_dir = meta.is_dir();
         let is_file = meta.is_file();
         let is_md = is_file && note(&path);
@@ -1268,7 +1293,7 @@ pub fn list_with_diffs_and_extras(
     }
     order(&mut entries, index.as_ref().map(|(n,s)| (n.as_str(), s.as_str())));
     extra_notes.sort_by(|a, b| name_order(&a.name, &b.name));
-    Ok(FolderListing { entries, extra_notes, child_indexes, child_index_links, listed_folders })
+    Ok(FolderListing { entries, extra_notes, child_indexes, child_index_links, listed_folders, unreadable })
 }
 
 #[cfg(test)]
@@ -2678,6 +2703,34 @@ mod tests {
         assert_eq!(index_page_label(&summary_idx).as_deref(), Some("Plain"));
         assert_eq!(index_page_label(&md_folder_idx).as_deref(), Some("notes.md"));
         assert_eq!(index_page_label(Path::new("Guide/intro.md")), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_metadata_is_reported_instead_of_silently_dropped() {
+        let dir = std::env::temp_dir().join(format!("marklore-unreadable-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let kept = dir.join("kept.md");
+        let blocked = dir.join("blocked.md");
+        fs::write(&kept, "# Kept\n").unwrap();
+        fs::write(&blocked, "# Blocked\n").unwrap();
+
+        let listing = list_with_diffs_and_extras_with_meta(&dir, &dir, false, |path| {
+            if path.file_name().and_then(|n| n.to_str()) == Some("blocked.md") {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+            } else {
+                fs::symlink_metadata(path)
+            }
+        })
+        .unwrap();
+
+        let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["kept.md"]);
+        assert_eq!(listing.unreadable.len(), 1);
+        assert_eq!(listing.unreadable[0].name, "blocked.md");
+        assert!(listing.unreadable[0].error.contains("denied"));
 
         let _ = fs::remove_dir_all(&dir);
     }
