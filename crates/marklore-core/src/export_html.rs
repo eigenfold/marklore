@@ -752,7 +752,7 @@ pub(super) fn render_html_block(
     if ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH
         && let Some(cols) = crate::columns::parse(trimmed)
     {
-        return render_columns(&cols, ctx);
+        return render_columns(&cols, false, ctx);
     }
 
     let ref_defs = std::sync::Arc::clone(&ctx.footnotes.ref_defs);
@@ -971,13 +971,86 @@ impl ColumnEventIndex {
 pub(super) struct ColumnEvents<'a> {
     pub(super) containers: crate::columns::Containers<'a>,
     indexes: std::cell::RefCell<std::collections::HashMap<(usize, usize), ColumnEventIndex>>,
+    /// By the offset of a container opening in a list item: where it ends,
+    /// and its columns without the item's indent.
+    pub(super) list_columns: HashMap<usize, (usize, Vec<crate::columns::Column>)>,
 }
 
 impl<'a> ColumnEvents<'a> {
-    pub(super) fn new(src: &'a str) -> Self {
-        Self {
+    pub(super) fn new(src: &'a str, orig: &str, events: &[(Event<'_>, Range<usize>)]) -> Self {
+        let mut columns = Self {
             containers: crate::columns::Containers::new(src),
             indexes: std::cell::RefCell::new(std::collections::HashMap::new()),
+            list_columns: HashMap::new(),
+        };
+        if src.contains("<div class=\"columns\">") {
+            // Each open item: where it ends, the column its first block
+            // starts at, and the containers opening directly in it.
+            let mut items: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
+            for (event, range) in events {
+                if let Some((_, content @ None, _)) = items.last_mut() {
+                    *content = Some(quote_col_indent(src, range.start));
+                }
+                match event {
+                    Event::Start(Tag::Item) => items.push((range.end, None, Vec::new())),
+                    Event::Start(Tag::HtmlBlock) => {
+                        if let Some((_, _, starts)) = items.last_mut()
+                            && src[range.start..].trim_start_matches(' ').starts_with("<div class=\"columns\">")
+                        {
+                            starts.push(range.start);
+                        }
+                    }
+                    Event::End(TagEnd::Item) => {
+                        if let Some((end, Some(content), starts)) = items.pop()
+                            && !starts.is_empty()
+                        {
+                            columns.index_item(src, orig, &starts, end, content);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        columns
+    }
+
+    // A list item's text continues at the column its first block starts at,
+    // past the indent of every enclosing item. Strip that many columns, and
+    // no more, before scanning: the tags can be four spaces in, and a body
+    // keeps just the indent it has beyond the item's.
+    // Keep the original line ends for the sibling check on the document events.
+    fn index_item(&mut self, src: &str, orig: &str, starts: &[usize], end: usize, content: usize) {
+        let first = starts[0];
+        let indent = content.min(quote_col_indent(src, first));
+        let mut text = String::new();
+        let mut original = String::new();
+        let mut lines = Vec::new();
+        let mut at = first;
+        for line in src[first..end].split_inclusive('\n') {
+            let next = at + line.len();
+            let strip = if at == first { 0 } else { indent };
+            let offset = text.len();
+            let Some(orig_line) = orig.get(at..next) else { return };
+            crate::read::push_stripped_cols(&mut text, line, strip, false);
+            crate::read::push_stripped_cols(&mut original, orig_line, strip, false);
+            lines.push((at, offset, next - usize::from(line.ends_with('\n'))));
+            at = next;
+        }
+        let containers = crate::columns::Containers::new(&text);
+        let mut through = first;
+        for &start in starts {
+            if start < through {
+                continue;
+            }
+            let row = lines.partition_point(|&(at, _, _)| at <= start) - 1;
+            let offset = lines[row].1;
+            if let Some(len) = containers.len_at(offset)
+                && let Some(cols) = containers.parse_at(offset, &original)
+            {
+                let last = lines.partition_point(|&(_, pos, _)| pos < offset + len) - 1;
+                through = lines[last].2;
+                self.list_columns.insert(start, (through, cols));
+            }
         }
     }
 
@@ -1445,7 +1518,7 @@ pub(super) fn try_reparsed_quote(
     let prep = super::prepare_export_source(&inner);
     let _cjk_guard = super::CjkMapGuard(super::EXPORT_CJK_MAP.with(|c| c.replace(prep.cjk_map.clone())));
     let inner_events = super::parse_nested_events(&prep.parse_src, &ctx.footnotes.ref_defs, prep.marker);
-    let columns = ColumnEvents::new(&prep.parse_src);
+    let columns = ColumnEvents::new(&prep.parse_src, &prep.orig_src, &inner_events);
     let (prev_qdepth, prev_rdepth) = (ctx.footnotes.quote_depth, ctx.footnotes.quote_reparse_depth);
     ctx.footnotes.quote_depth = prev_qdepth.saturating_add(layers);
     ctx.footnotes.quote_reparse_depth = prev_rdepth + 1;
@@ -2759,10 +2832,11 @@ mod tests {
     fn label_search(md: &str) -> (usize, usize, usize) {
         use super::super::{ColumnEvents, FootnoteState, markdown_labels, prepare_export_source};
         let prep = prepare_export_source(md);
-        let columns = ColumnEvents::new(&prep.parse_src);
+        let events = prep.events();
+        let columns = ColumnEvents::new(&prep.parse_src, &prep.orig_src, &events);
         super::FOLD_EVENT_VISITS.set(0);
         super::FOLD_READER_BYTES.set(0);
-        let labels = markdown_labels(&prep, &prep.events(), &columns, &FootnoteState::default());
+        let labels = markdown_labels(&prep, &events, &columns, &FootnoteState::default());
         (labels.len(), super::FOLD_EVENT_VISITS.get(), super::FOLD_READER_BYTES.get())
     }
 
@@ -3113,11 +3187,37 @@ mod tests {
             ),
         );
 
-        let rich_line = "  See \\(x\\), \\(|a|\\), ^[脚注 \\(|b|\\)], [^1], 中文，**定义：**其中。";
+        let rich_line = "  See \\(x\\), \\(|a|\\), ^[脚注 \\(|b|\\)], [^1], [^2], 中文，**定义：**其中。";
         let rich_list = format!(
-            "- intro\n\n  <div class=\"columns\">\n  <div class=\"column\">\n\n{rich_line}\n\n  [^1]: 栏内 \\(|d|\\)\n\n  </div>\n  </div>\n",
+            "- intro\n\n  <div class=\"columns\">\n  <div class=\"column\">\n\n{rich_line}\n\n  [^2]: 栏内 \\(|d|\\)\n\n  </div>\n  </div>\n\n[^1]: 栏外 \\(|c|\\)\n",
         );
         let rich_inner_html = concat!(
+            "<div class=\"columns\">\n<div class=\"column\">\n",
+            "<p>See <span class=\"formula\"><span class=\"katex\">x</span></span>, ",
+            "<span class=\"formula\"><span class=\"katex\">|a|</span></span>, ",
+            "<sup class=\"footnote-ref\"><a href=\"#fn1\" id=\"fnref1\">[1]</a></sup>, ",
+            "<sup class=\"footnote-ref\"><a href=\"#fn2\" id=\"fnref2\">[2]</a></sup>, ",
+            "<sup class=\"footnote-ref\"><a href=\"#fn3\" id=\"fnref3\">[3]</a></sup>, ",
+            "中文，<strong>定义：</strong>其中。</p>\n",
+            "</div>\n</div>\n",
+        );
+        let rich_footnotes = concat!(
+            "<hr class=\"footnotes-sep\">\n<section class=\"footnotes\">\n<ol class=\"footnotes-list\">\n",
+            "<li id=\"fn1\" class=\"footnote-item\"><p>脚注 <span class=\"formula\"><span class=\"katex\">|b|</span></span> <a href=\"#fnref1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
+            "<li id=\"fn2\" class=\"footnote-item\"><p>栏外 <span class=\"formula\"><span class=\"katex\">|c|</span></span> <a href=\"#fnref2\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
+            "<li id=\"fn3\" class=\"footnote-item\"><p>栏内 <span class=\"formula\"><span class=\"katex\">|d|</span></span> <a href=\"#fnref3\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
+            "</ol>\n</section>\n",
+        );
+        assert_eq!(
+            crate::read::with_cjk_emphasis(true, || article_of(&rich_list)),
+            format!("<article><ul>\n<li><p>intro</p>\n{rich_inner_html}</li>\n</ul>\n{rich_footnotes}"),
+        );
+
+        let quote_line = "  See \\(x\\), \\(|a|\\), ^[脚注 \\(|b|\\)], [^1], 中文，**定义：**其中。";
+        let rich_quote_list = format!(
+            "> - intro\n>\n>   <div class=\"columns\">\n>   <div class=\"column\">\n>\n> {quote_line}\n>\n>   </div>\n>   </div>\n\n[^1]: 栏外 \\(|c|\\)\n",
+        );
+        let quote_inner_html = concat!(
             "<div class=\"columns\">\n<div class=\"column\">\n",
             "<p>See <span class=\"formula\"><span class=\"katex\">x</span></span>, ",
             "<span class=\"formula\"><span class=\"katex\">|a|</span></span>, ",
@@ -3126,38 +3226,52 @@ mod tests {
             "中文，<strong>定义：</strong>其中。</p>\n",
             "</div>\n</div>\n",
         );
-        let rich_footnotes = concat!(
-            "<hr class=\"footnotes-sep\">\n<section class=\"footnotes\">\n<ol class=\"footnotes-list\">\n",
-            "<li id=\"fn1\" class=\"footnote-item\"><p>脚注 <span class=\"formula\"><span class=\"katex\">|b|</span></span> <a href=\"#fnref1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
-            "<li id=\"fn2\" class=\"footnote-item\"><p>栏内 <span class=\"formula\"><span class=\"katex\">|d|</span></span> <a href=\"#fnref2\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
-            "</ol>\n</section>\n",
-        );
-        assert_eq!(
-            crate::read::with_cjk_emphasis(true, || article_of(&rich_list)),
-            format!("<article><ul>\n<li><p>intro</p>\n{rich_inner_html}</li>\n</ul>\n{rich_footnotes}"),
-        );
-
-        let quote_line = "  See \\(x\\), \\(|a|\\), ^[脚注 \\(|b|\\)], 中文，**定义：**其中。";
-        let rich_quote_list = format!(
-            "> - intro\n>\n>   <div class=\"columns\">\n>   <div class=\"column\">\n>\n> {quote_line}\n>\n>   </div>\n>   </div>\n",
-        );
-        let quote_inner_html = concat!(
-            "<div class=\"columns\">\n<div class=\"column\">\n",
-            "<p>See <span class=\"formula\"><span class=\"katex\">x</span></span>, ",
-            "<span class=\"formula\"><span class=\"katex\">|a|</span></span>, ",
-            "<sup class=\"footnote-ref\"><a href=\"#fn1\" id=\"fnref1\">[1]</a></sup>, ",
-            "中文，<strong>定义：</strong>其中。</p>\n",
-            "</div>\n</div>\n",
-        );
         let quote_footnotes = concat!(
             "<hr class=\"footnotes-sep\">\n<section class=\"footnotes\">\n<ol class=\"footnotes-list\">\n",
             "<li id=\"fn1\" class=\"footnote-item\"><p>脚注 <span class=\"formula\"><span class=\"katex\">|b|</span></span> <a href=\"#fnref1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
+            "<li id=\"fn2\" class=\"footnote-item\"><p>栏外 <span class=\"formula\"><span class=\"katex\">|c|</span></span> <a href=\"#fnref2\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
             "</ol>\n</section>\n",
         );
         assert_eq!(
             crate::read::with_cjk_emphasis(true, || article_of(&rich_quote_list)),
             format!("<article><blockquote>\n<ul>\n<li><p>intro</p>\n{quote_inner_html}</li>\n</ul>\n</blockquote>\n{quote_footnotes}"),
         );
+    }
+
+    #[test]
+    fn list_columns_keep_only_the_body_indent_and_close_their_own_tags() {
+        for (intro, indent) in [("- intro", "  "), ("- outer\n  - intro", "    "), ("10. intro", "    ")] {
+            let md = format!(
+                "{intro}\n\n{indent}<div class=\"columns\">\n{indent}<div class=\"column\">\n\n\
+                 {indent}<section>\n\n{indent}正文 \\(|a|\\)[^1]\n\n{indent}  续 \\(|b|\\)\n\n\
+                 {indent}</div>\n{indent}<div class=\"column\">\n\n\
+                 {indent}    代码 \\(|a|\\)[^1]\n\n{indent}</div>\n{indent}</div>\n\n\
+                 After[^1]\n\n[^1]: 栏外\n"
+            );
+            let article = article_of(&md);
+            assert!(article.contains(concat!(
+                "<div class=\"columns\">\n<div class=\"column\">\n<section>\n",
+                "<p>正文 <span class=\"formula\"><span class=\"katex\">|a|</span></span>",
+                "<sup class=\"footnote-ref\"><a href=\"#fn1\" id=\"fnref1\">[1]</a></sup></p>\n",
+                "<p>续 <span class=\"formula\"><span class=\"katex\">|b|</span></span></p>\n",
+                "</section>\n</div>\n<div class=\"column\">\n",
+                "<pre><code>代码 \\(|a|\\)[^1]\n</code></pre>\n</div>\n</div>\n",
+            )), "{md}\n{article}");
+            assert!(article.contains(concat!(
+                "<li id=\"fn1\" class=\"footnote-item\"><p>栏外 ",
+                "<a href=\"#fnref1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a> ",
+                "<a href=\"#fnref1:1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>",
+            )), "{md}\n{article}");
+        }
+    }
+
+    #[test]
+    fn standalone_columns_keep_their_full_indent() {
+        let md = "  <div class=\"columns\">\n  <div class=\"column\">\n\n    正文 \\(|a|\\)\n\n  </div>\n  </div>\n";
+        assert_eq!(article_of(md), concat!(
+            "<article><div class=\"columns\">\n<div class=\"column\">\n",
+            "<pre><code>正文 \\(|a|\\)\n</code></pre>\n</div>\n</div>\n",
+        ));
     }
 
     #[test]
