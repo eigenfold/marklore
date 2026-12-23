@@ -188,6 +188,9 @@ if (Test-Path -LiteralPath $zipPath) {
             $packedMcp = @(Get-ChildItem -LiteralPath $setupDir -File -Recurse -Force -Filter 'marklore-mcp.exe')
             Check "Setup contains exactly one marklore-mcp.exe matching the portable zip" ($packedMcp.Count -eq 1 -and
                 (Get-FileHash -LiteralPath $packedMcp[0].FullName).Hash -eq (Get-FileHash -LiteralPath $zipMcpPath).Hash)
+            $packedApp = @(Get-ChildItem -LiteralPath $setupDir -File -Recurse -Force -Filter 'Marklore.exe')
+            Check "Setup contains exactly one Marklore.exe matching the portable zip" ($packedApp.Count -eq 1 -and
+                (Get-FileHash -LiteralPath $packedApp[0].FullName).Hash -eq (Get-FileHash -LiteralPath $zipAppPath).Hash)
             $appVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($zipAppPath)
             $mcpVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($zipMcpPath)
             Check "marklore-mcp.exe ProductVersion matches workspace version" ($mcpVer.ProductVersion -eq $version) "got '$($mcpVer.ProductVersion)', want '$version'"

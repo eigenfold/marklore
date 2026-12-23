@@ -103,36 +103,39 @@ Function un.onInit
   SetShellVarContext current
 FunctionEnd
 
-; Keep a copy on the same volume until the last operation on the companion
-; succeeds. An assistant can reopen it at any time after the probes.
-!macro markloreSaveApp TAG
+Var McpBackup
+
+; Keep a copy on the same volume until the last operation succeeds.
+; An assistant can reopen a file at any time after the probes.
+!macro markloreSaveFile SRC DST FAIL
+  StrCpy ${DST} ""
   ClearErrors
-  GetTempFileName $R2 "$INSTDIR"
-  IfErrors denied_${TAG}
-  System::Call 'kernel32::CopyFileW(w "$INSTDIR\Marklore.exe", w "$R2", i 0) i .r0 ?e'
+  GetTempFileName ${DST} "$INSTDIR"
+  IfErrors ${FAIL}
+  System::Call 'kernel32::CopyFileW(w "${SRC}", w "${DST}", i 0) i .r0 ?e'
   Pop $2
   ${If} $0 == 0
-    !insertmacro markloreDeleteChecked "$R2" denied_${TAG}
-    StrCpy $R2 ""
+    !insertmacro markloreDeleteChecked "${DST}" ${FAIL}
+    StrCpy ${DST} ""
     ${If} $2 != 2
     ${AndIf} $2 != 3
-      Goto denied_${TAG}
+      Goto ${FAIL}
     ${EndIf}
   ${EndIf}
 !macroend
 
-!macro markloreRestoreApp TAG
-  ${If} $R2 != ""
+!macro markloreRestoreFile BACKUP TARGET ATTR
+  ${If} ${BACKUP} != ""
     ; If this fails too, keep the copy for recovery.
-    System::Call 'kernel32::MoveFileExW(w "$R2", w "$INSTDIR\Marklore.exe", i 1) i .r0'
+    System::Call 'kernel32::MoveFileExW(w "${BACKUP}", w "${TARGET}", i 1) i .r0'
     ${If} $0 == 0
-      !insertmacro markloreRestoreAttrs "$R2" $AppAttrs
-      DetailPrint "$R2"
+      !insertmacro markloreRestoreAttrs "${BACKUP}" ${ATTR}
+      DetailPrint "${BACKUP}"
     ${EndIf}
   ${Else}
-    !insertmacro markloreDeleteChecked "$INSTDIR\Marklore.exe" denied_${TAG}
+    ClearErrors
+    Delete "${TARGET}"
   ${EndIf}
-  Goto denied_${TAG}
 !macroend
 
 Section "$(SEC_MAIN_NAME)" SecMain
@@ -145,12 +148,17 @@ Section "$(SEC_MAIN_NAME)" SecMain
   ClearErrors
   File "/oname=Marklore.exe" "${APP_EXE}"
   File "/oname=marklore-mcp.exe" "${APP_MCP_EXE}"
+  File "/oname=LICENSE" "${APP_LICENSE}"
+  File "/oname=THIRD-PARTY-NOTICES.txt" "${APP_NOTICES}"
   IfErrors denied_inst
   SetOutPath "$INSTDIR"
   !insertmacro markloreEnsureNotRunning "inst"
-  !insertmacro markloreSaveApp "inst"
+  StrCpy $R2 ""
+  StrCpy $McpBackup ""
   StrCpy $R3 ""
   StrCpy $R4 ""
+  !insertmacro markloreSaveFile "$INSTDIR\Marklore.exe" $R2 stage_failed
+  !insertmacro markloreSaveFile "$INSTDIR\marklore-mcp.exe" $McpBackup stage_failed
   ClearErrors
   GetTempFileName $R3 "$INSTDIR"
   IfErrors stage_failed
@@ -172,12 +180,32 @@ Section "$(SEC_MAIN_NAME)" SecMain
   System::Call 'kernel32::CloseHandle(p r5)'
   ${If} $0 == 0
     Delete "$R4"
-    !insertmacro markloreRestoreApp "inst"
+    ${If} $McpBackup != ""
+      Delete "$McpBackup"
+    ${EndIf}
+    !insertmacro markloreRestoreFile $R2 "$INSTDIR\Marklore.exe" $AppAttrs
+    Goto denied_inst
   ${EndIf}
+  ; Copied, not extracted here: a failed File can end setup without the rollback.
+  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\LICENSE", w "$INSTDIR\LICENSE", i 0) i .r0'
+  StrCmp $0 0 aux_failed
+  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\THIRD-PARTY-NOTICES.txt", w "$INSTDIR\THIRD-PARTY-NOTICES.txt", i 0) i .r0'
+  StrCmp $0 0 aux_failed
+  ClearErrors
+  WriteUninstaller "$INSTDIR\${UNINST_EXE}"
+  IfErrors aux_failed
   ${If} $R2 != ""
     Delete "$R2"
   ${EndIf}
+  ${If} $McpBackup != ""
+    Delete "$McpBackup"
+  ${EndIf}
   Goto installed
+
+  aux_failed:
+  !insertmacro markloreRestoreFile $R2 "$INSTDIR\Marklore.exe" $AppAttrs
+  !insertmacro markloreRestoreFile $McpBackup "$INSTDIR\marklore-mcp.exe" $McpAttrs
+  Goto denied_inst
 
   stage_failed:
   ${If} $R4 != ""
@@ -186,15 +214,15 @@ Section "$(SEC_MAIN_NAME)" SecMain
   ${If} $R3 != ""
     Delete "$R3"
   ${EndIf}
+  ${If} $McpBackup != ""
+    Delete "$McpBackup"
+  ${EndIf}
   ${If} $R2 != ""
     Delete "$R2"
   ${EndIf}
   Goto denied_inst
 
   installed:
-  File "/oname=LICENSE" "${APP_LICENSE}"
-  File "/oname=THIRD-PARTY-NOTICES.txt" "${APP_NOTICES}"
-  WriteUninstaller "$INSTDIR\${UNINST_EXE}"
 
   CreateShortcut "$SMPROGRAMS\Marklore Preview.lnk" "$INSTDIR\Marklore.exe" "" "$INSTDIR\Marklore.exe" 0
 
@@ -211,30 +239,10 @@ Section "$(SEC_MAIN_NAME)" SecMain
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
 SectionEnd
 
-; Files not owned by setup may keep either directory alive.
-!macro markloreRemoveEmpty DIR
-  ClearErrors
-  RMDir "${DIR}"
-  ${If} ${Errors}
-    FindFirst $3 $4 "${DIR}\*"
-    ${While} $4 != ""
-      ${If} $4 != "."
-      ${AndIf} $4 != ".."
-        ${ExitWhile}
-      ${EndIf}
-      FindNext $3 $4
-    ${EndWhile}
-    FindClose $3
-    ${If} $4 == ""
-      !insertmacro markloreRequireGone "${DIR}" denied_un
-    ${EndIf}
-  ${EndIf}
-!macroend
-
 Section "Uninstall"
   SetShellVarContext current
   !insertmacro markloreEnsureNotRunning "un"
-  !insertmacro markloreSaveApp "un"
+  !insertmacro markloreSaveFile "$INSTDIR\Marklore.exe" $R2 denied_un
   !insertmacro markloreDeleteChecked "$INSTDIR\Marklore.exe" app_remains
   !insertmacro markloreDeleteChecked "$INSTDIR\marklore-mcp.exe" mcp_remains
   StrCpy $AppAttrs ""
@@ -251,24 +259,34 @@ Section "Uninstall"
   Goto denied_un
 
   mcp_remains:
-  !insertmacro markloreRestoreApp "un"
+  !insertmacro markloreRestoreFile $R2 "$INSTDIR\Marklore.exe" $AppAttrs
+  Goto denied_un
 
   removed:
   ; Keep the recovery files until both live programs are gone.
   StrCpy $R1 "delete"
   Call un.UpdateFiles
   StrCmp $R0 "ready" 0 denied_un
-  !insertmacro markloreRemoveEmpty "${UPDATE_DIR}"
 
   !insertmacro markloreDeleteChecked "$SMPROGRAMS\Marklore Preview.lnk" denied_un
+  StrCpy $ShortcutAttrs ""
   !insertmacro markloreDeleteChecked "$INSTDIR\LICENSE" denied_un
+  StrCpy $LicenseAttrs ""
   !insertmacro markloreDeleteChecked "$INSTDIR\THIRD-PARTY-NOTICES.txt" denied_un
+  StrCpy $NoticesAttrs ""
   !insertmacro markloreDeleteChecked "$INSTDIR\${UNINST_EXE}" denied_un
+  StrCpy $UninstAttrs ""
   !insertmacro markloreUnregisterIfOurs
-  ; Never use /r: keep any user files or portable data\ folder untouched.
-  !insertmacro markloreRemoveEmpty "$INSTDIR"
 
   ClearErrors
   DeleteRegKey HKCU "${UNINST_KEY}"
   IfErrors denied_un
+
+  ; Best-effort removal of empty folders after registration is gone.
+  ; Never use /r: keep any user files or portable data\ folder untouched.
+  ClearErrors
+  RMDir "${UPDATE_DIR}"
+  ClearErrors
+  RMDir "$INSTDIR"
+  ClearErrors
 SectionEnd

@@ -281,30 +281,33 @@ try {
 
     # 2b. Both targets must be replaceable before setup changes either one.
     Test-InstalledHashes "first install"
-    (Get-Item -LiteralPath $installedExe).IsReadOnly = $true
+    Set-PreviousPrograms
+    $prevAppHash = (Get-FileHash -LiteralPath $installedExe).Hash
+    $prevMcpHash = (Get-FileHash -LiteralPath $installedMcp).Hash
     # Run a copy with _?= so the exit code belongs to the actual uninstaller.
     $uninstallCopy = Join-Path $WorkDir $uninstName
     Copy-Item -LiteralPath $uninstExe -Destination $uninstallCopy
+    (Get-Item -LiteralPath $installedExe).IsReadOnly = $true
+    (Get-Item -LiteralPath $uninstExe).IsReadOnly = $true
     $locked = [IO.File]::Open($installedMcp, 'Open', 'Read', 'None')
     try {
         $blocked = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
         Check "setup stops when marklore-mcp.exe stays locked" ($blocked.ExitCode -ne 0)
-        Check "blocked setup leaves the app intact" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $appHash)
+        Check "blocked setup leaves the app intact" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash)
         Check "blocked setup restores the read-only app" (Get-Item -LiteralPath $installedExe).IsReadOnly
+        Check "blocked setup restores the read-only uninstaller" (Get-Item -LiteralPath $uninstExe).IsReadOnly
         $blocked = Start-Process -FilePath $uninstallCopy -ArgumentList "/S", "_?=$instDir" -PassThru -Wait
         Check "uninstall stops when marklore-mcp.exe stays locked" ($blocked.ExitCode -ne 0)
         Check "blocked uninstall restores the read-only app" (Get-Item -LiteralPath $installedExe).IsReadOnly
+        Check "blocked uninstall restores the read-only uninstaller" (Get-Item -LiteralPath $uninstExe).IsReadOnly
     }
     finally { $locked.Dispose() }
-    Check "blocked setup and uninstall preserve both programs" (((Get-FileHash -LiteralPath $installedExe).Hash -eq $appHash) -and ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $mcpHash))
+    Check "blocked setup and uninstall preserve both programs" (((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash) -and ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $prevMcpHash))
     Check "blocked setup and uninstall keep the uninstall entry" ((Test-Path -LiteralPath $uninstExe) -and ((Get-ItemProperty -LiteralPath $uninstKey).QuietUninstallString -eq $reg.QuietUninstallString))
 
-    (Get-Item -LiteralPath $installedExe).IsReadOnly = $false
-    Set-PreviousPrograms
-    (Get-Item -LiteralPath $installedExe).IsReadOnly = $true
     (Get-Item -LiteralPath $installedMcp).IsReadOnly = $true
     $reinstall = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
-    Check "reinstall replaces read-only programs" ($reinstall.ExitCode -eq 0 -and -not (Get-Item -LiteralPath $installedExe).IsReadOnly -and -not (Get-Item -LiteralPath $installedMcp).IsReadOnly)
+    Check "reinstall replaces read-only programs and uninstaller" ($reinstall.ExitCode -eq 0 -and -not (Get-Item -LiteralPath $installedExe).IsReadOnly -and -not (Get-Item -LiteralPath $installedMcp).IsReadOnly -and -not (Get-Item -LiteralPath $uninstExe).IsReadOnly)
     Test-InstalledHashes "read-only reinstall"
 
     # 2c. Reinstall silently while marklore-mcp.exe is running with open stdin.
@@ -352,11 +355,13 @@ try {
             [IO.File]::WriteAllText((Join-Path $updateDir $file), "staged file")
         }
         (Get-Item -LiteralPath $backup).IsReadOnly = $true
+        (Get-Item -LiteralPath $uninstExe).IsReadOnly = $true
         $locked = [IO.File]::Open($pending, 'Open', 'Read', 'None')
         try {
             $blocked = Start-Process -FilePath $uninstallCopy -ArgumentList "/S", "_?=$instDir" -PassThru -Wait
             Check "locked record stops uninstall" ($blocked.ExitCode -ne 0)
             Check "blocked uninstall keeps the backup read-only" (Get-Item -LiteralPath $backup).IsReadOnly
+            Check "blocked uninstall keeps the uninstaller read-only" (Get-Item -LiteralPath $uninstExe).IsReadOnly
             Check "blocked uninstall keeps registration" ((Test-Path -LiteralPath $uninstKey) -and (Test-Path -LiteralPath $uninstExe))
             Test-InstalledHashes "blocked uninstall"
         }
@@ -398,7 +403,7 @@ try {
         Write-Host ("      uninstall took {0:N1} s" -f $sw.Elapsed.TotalSeconds)
         $left = @(Get-ChildItem -LiteralPath $instDir -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
         Check "uninstall removed the update backups" (-not (Test-Path -LiteralPath $updateDir))
-        Check "uninstall removed both read-only programs" (-not (Test-Path -LiteralPath $installedExe) -and -not (Test-Path -LiteralPath $installedMcp))
+        Check "uninstall removed both read-only programs and uninstaller" (-not (Test-Path -LiteralPath $installedExe) -and -not (Test-Path -LiteralPath $installedMcp) -and -not (Test-Path -LiteralPath $uninstExe))
         Check "install folder removed" (-not (Test-Path -LiteralPath $instDir)) ($left -join ', ')
         Check "HKCU uninstall entry removed" (-not (Test-Path -LiteralPath $uninstKey))
         Check "Start menu shortcut removed" (-not (Test-Path -LiteralPath $shortcut))

@@ -47,6 +47,10 @@
 
 Var AppAttrs
 Var McpAttrs
+Var LicenseAttrs
+Var NoticesAttrs
+Var UninstAttrs
+Var ShortcutAttrs
 Var UpdateAttrs
 Var UpdatePath
 
@@ -65,6 +69,10 @@ Var UpdatePath
 !macro markloreRestorePrograms
   !insertmacro markloreRestoreAttrs "$INSTDIR\Marklore.exe" $AppAttrs
   !insertmacro markloreRestoreAttrs "$INSTDIR\marklore-mcp.exe" $McpAttrs
+  !insertmacro markloreRestoreAttrs "$INSTDIR\LICENSE" $LicenseAttrs
+  !insertmacro markloreRestoreAttrs "$INSTDIR\THIRD-PARTY-NOTICES.txt" $NoticesAttrs
+  !insertmacro markloreRestoreAttrs "$INSTDIR\${UNINST_EXE}" $UninstAttrs
+  !insertmacro markloreRestoreAttrs "$SMPROGRAMS\Marklore Preview.lnk" $ShortcutAttrs
 !macroend
 
 !macro markloreProbeLocked FILE ATTR
@@ -217,7 +225,11 @@ FunctionEnd
   StrCpy $R0 "ready"
   !insertmacro markloreProbeLocked "$INSTDIR\Marklore.exe" $AppAttrs
   !insertmacro markloreProbeLocked "$INSTDIR\marklore-mcp.exe" $McpAttrs
+  !insertmacro markloreProbeLocked "$INSTDIR\LICENSE" $LicenseAttrs
+  !insertmacro markloreProbeLocked "$INSTDIR\THIRD-PARTY-NOTICES.txt" $NoticesAttrs
+  !insertmacro markloreProbeLocked "$INSTDIR\${UNINST_EXE}" $UninstAttrs
   !if "${TAG}" == "un"
+    !insertmacro markloreProbeLocked "$SMPROGRAMS\Marklore Preview.lnk" $ShortcutAttrs
     StrCpy $R1 "probe"
     Call un.UpdateFiles
   !endif
