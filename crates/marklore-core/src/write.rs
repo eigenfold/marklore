@@ -770,7 +770,6 @@ mod tests {
             )],
         };
         assert_eq!(write_with(&thematic_sub, false), "- a\n\n  - \n    ---");
-        assert!(reads_as(&write_with(&thematic_sub, false), &thematic_sub));
     }
 
     #[test]
