@@ -80,6 +80,9 @@ struct Grab {
     moved: Instant,
     /// The button is still down (else the page is settling after it).
     down: bool,
+    /// The glide that follows the thumb ([`SmoothScroller::generation`]):
+    /// another one means that something else scrolls the page now.
+    glide: u64,
 }
 
 struct ScrollbarProps {
@@ -171,6 +174,17 @@ impl Scrollbar {
         }
     }
 
+    /// The button went up: the page settles where the thumb was left.
+    fn let_go(&self, g: Grab, list: &ListState, smooth: &SmoothScroller) {
+        self.rest_task.set(None);
+        if smooth.is_animating() || g.f >= 1.0 {
+            self.held.set(Some(Grab { down: false, ..g }));
+        } else {
+            self.held.set(None);
+            set_overdraw(list, px(OVERDRAW));
+        }
+    }
+
     /// Last computed thumb `(top, height, fraction)` and track center `x`, if overflowing.
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub fn snapshot(&self) -> Option<(Pixels, Pixels, f32, Pixels)> {
@@ -207,7 +221,7 @@ impl gpui::Render for ScrollbarView {
                 // While the page springs after the thumb it is short of the
                 // aim on purpose: check the aim once it has settled.
                 if let Some(g) = grab.filter(|_| !following.is_animating()) {
-                    if let Some(to) = reaim(&g, offset, content, view, Instant::now()) {
+                    if let Some(to) = reaim(&g, offset, content, view, following.generation(), Instant::now()) {
                         sb.held.set(Some(Grab { tries: g.tries - 1, ..g }));
                         scroll_to_estimated(&list, to);
                         let scrolled_view = following.scrolled_view_id();
@@ -332,6 +346,7 @@ impl gpui::Render for ScrollbarView {
                                 tries: TRIES,
                                 moved: Instant::now(),
                                 down: true,
+                                glide: smooth.generation(),
                             }));
                             cx.notify(view_id);
                         } else {
@@ -354,17 +369,18 @@ impl gpui::Render for ScrollbarView {
                                 let travel = (bounds.size.height - px(INSET * 2.0) - g.h).max(px(1.0));
                                 let f = ((ev.position.y - g.dy - bounds.top() - px(INSET)) / travel)
                                     .clamp(0.0, 1.0);
-                                sb.held.set(Some(Grab {
-                                    f,
-                                    tries: TRIES,
-                                    moved: Instant::now(),
-                                    ..g
-                                }));
                                 // The thumb stays under the pointer; the page
                                 // springs after it (Electron's scrollbar motion).
                                 let (offset, content, view) = estimated_metrics(&list);
                                 let to = aim(f, content, view).min(content);
                                 smooth.scroll_to_drag(f32::from(to - offset), window, cx);
+                                sb.held.set(Some(Grab {
+                                    f,
+                                    tries: TRIES,
+                                    moved: Instant::now(),
+                                    glide: smooth.generation(),
+                                    ..g
+                                }));
                                 cx.notify(view_id);
                                 // A frame once the pointer rests, to aim the page again.
                                 let sb_rest = sb.clone();
@@ -381,13 +397,7 @@ impl gpui::Render for ScrollbarView {
                             }
                             // The button went up somewhere we didn't see.
                             Some(g) => {
-                                sb.rest_task.set(None);
-                                if smooth.is_animating() {
-                                    sb.held.set(Some(Grab { down: false, ..g }));
-                                } else {
-                                    sb.held.set(None);
-                                    set_overdraw(&list, px(OVERDRAW));
-                                }
+                                sb.let_go(g, &list, &smooth);
                                 cx.notify(view_id);
                             }
                             None => {
@@ -409,13 +419,7 @@ impl gpui::Render for ScrollbarView {
                             && ev.button == MouseButton::Left
                             && let Some(g) = sb.held.get().filter(|g| g.down)
                         {
-                            sb.rest_task.set(None);
-                            if smooth.is_animating() {
-                                sb.held.set(Some(Grab { down: false, ..g }));
-                            } else {
-                                sb.held.set(None);
-                                set_overdraw(&list, px(OVERDRAW));
-                            }
+                            sb.let_go(g, &list, &smooth);
                             cx.stop_propagation();
                             cx.notify(view_id);
                         }
@@ -542,14 +546,29 @@ fn page_target(offset: Pixels, content: Pixels, view: Pixels, up: bool) -> Pixel
 
 /// Whether the page has drifted from a held thumb (the estimate changed).
 fn drifted(g: &Grab, offset: Pixels, content: Pixels, view: Pixels) -> bool {
-    g.f < 1.0 && g.tries > 0 && (offset - aim(g.f, content, view)).abs() > px(0.5)
+    let to = aim(g.f, content, view).min((content - view).max(px(0.0)));
+    g.tries > 0 && (offset - to).abs() > px(0.5)
 }
 
 /// Where to aim the page again at `now`, if anywhere: not while the pointer
-/// is moving (its moves aim the page).
-fn reaim(g: &Grab, offset: Pixels, content: Pixels, view: Pixels, now: Instant) -> Option<Pixels> {
-    (g.down && drifted(g, offset, content, view) && now.duration_since(g.moved) >= REST)
-        .then(|| aim(g.f, content, view))
+/// is moving (its moves aim the page). Once let go the page stays where it
+/// came to rest, but a thumb left at the end means the end: rows measured on
+/// the way make the page longer than the glide knew. `glide` is the latest
+/// one; a wheel turn or a jump after the thumb has the page to itself.
+fn reaim(
+    g: &Grab,
+    offset: Pixels,
+    content: Pixels,
+    view: Pixels,
+    glide: u64,
+    now: Instant,
+) -> Option<Pixels> {
+    let due = if g.down {
+        now.duration_since(g.moved) >= REST
+    } else {
+        g.f >= 1.0 && glide == g.glide
+    };
+    (due && drifted(g, offset, content, view)).then(|| aim(g.f, content, view))
 }
 
 #[cfg(feature = "fast")]
@@ -687,7 +706,7 @@ mod tests {
     use std::time::Instant;
 
     fn held(f: f32) -> Option<Grab> {
-        Some(Grab { dy: px(0.0), h: px(40.0), f, tries: TRIES, moved: Instant::now(), down: true })
+        Some(Grab { dy: px(0.0), h: px(40.0), f, tries: TRIES, moved: Instant::now(), down: true, glide: 7 })
     }
 
     #[test]
@@ -712,7 +731,8 @@ mod tests {
         let g = held(0.5).unwrap();
         assert!(drifted(&g, px(5_000.0), px(4_600.0), view));
         assert!(!drifted(&g, px(2_000.0), px(4_600.0), view));
-        assert!(!drifted(&held(1.0).unwrap(), px(0.0), px(4_600.0), view));
+        assert!(drifted(&held(1.0).unwrap(), px(3_900.0), px(4_600.0), view), "short of the end");
+        assert!(!drifted(&held(1.0).unwrap(), px(4_000.0), px(4_600.0), view), "at the end");
         assert!(!drifted(&Grab { tries: 0, ..g }, px(5_000.0), px(4_600.0), view));
     }
 
@@ -721,14 +741,29 @@ mod tests {
         let view = px(600.0);
         let g = held(0.5).unwrap();
         let (offset, content) = (px(5_000.0), px(4_600.0));
-        assert_eq!(reaim(&g, offset, content, view, g.moved), None, "moving");
-        assert_eq!(reaim(&g, offset, content, view, g.moved + REST), Some(px(2_000.0)), "resting");
+        assert_eq!(reaim(&g, offset, content, view, 7, g.moved), None, "moving");
+        assert_eq!(reaim(&g, offset, content, view, 7, g.moved + REST), Some(px(2_000.0)), "resting");
         assert_eq!(
-            reaim(&Grab { down: false, ..g }, offset, content, view, g.moved),
+            reaim(&Grab { down: false, ..g }, offset, content, view, 7, g.moved),
             None,
             "let go never re-aims"
         );
-        assert_eq!(reaim(&g, px(2_000.0), content, view, g.moved + REST), None, "already there");
+        assert_eq!(reaim(&g, px(2_000.0), content, view, 7, g.moved + REST), None, "already there");
+    }
+
+    #[test]
+    fn a_thumb_let_go_at_the_end_takes_the_page_to_the_real_end() {
+        let view = px(600.0);
+        let (offset, content) = (px(9_000.0), px(10_000.0));
+        let end = Some(px(f32::MAX));
+        let down = held(1.0).unwrap();
+        let up = Grab { down: false, ..down };
+        assert_eq!(reaim(&down, offset, content, view, 7, down.moved), None, "moving");
+        assert_eq!(reaim(&down, offset, content, view, 7, down.moved + REST), end, "resting");
+        assert_eq!(reaim(&up, offset, content, view, 7, up.moved), end, "let go");
+        assert_eq!(reaim(&up, content - view, content, view, 7, up.moved), None, "already there");
+        assert_eq!(reaim(&up, offset, content, view, 8, up.moved), None, "scrolled on by the wheel");
+        assert_eq!(reaim(&Grab { tries: 0, ..up }, offset, content, view, 7, up.moved), None);
     }
 
     #[test]
