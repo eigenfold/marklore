@@ -526,42 +526,20 @@ pub fn next_target_round(
     }
     let mut out: Vec<((PathBuf, TargetRule), TargetExpect)> = Vec::new();
     let mut paths_taken = 0usize;
-    let mut push_entry = |k: &(PathBuf, TargetRule), v: &TargetExpect| -> bool {
-        let same_as_last = out.last().is_some_and(|(prev, _)| prev.0 == k.0);
-        if !same_as_last {
-            if paths_taken >= limit {
-                return false;
+    let prev = cursor.take();
+    let after = prev.iter().flat_map(|p| {
+        wanted.range((p.clone(), TargetRule::Badge)..).skip_while(move |(k, _)| k.0 == *p)
+    });
+    let from_start = wanted.iter().take_while(|(k, _)| prev.as_ref().is_none_or(|p| k.0 <= *p));
+    for (k, v) in after.chain(from_start) {
+        if out.last().is_none_or(|(last, _)| last.0 != k.0) {
+            if paths_taken == limit {
+                break;
             }
             paths_taken += 1;
         }
         out.push((k.clone(), *v));
-        true
-    };
-    if let Some(prev) = cursor.as_ref() {
-        let start = (prev.clone(), TargetRule::Badge);
-        for (k, v) in wanted.range(start..).skip_while(|(k, _)| k.0 == *prev) {
-            if !push_entry(k, v) {
-                break;
-            }
-        }
-        if paths_taken < limit {
-            for (k, v) in wanted.iter() {
-                if k.0 > *prev {
-                    break;
-                }
-                if !push_entry(k, v) {
-                    break;
-                }
-            }
-        }
-    } else {
-        for (k, v) in wanted.iter() {
-            if !push_entry(k, v) {
-                break;
-            }
-        }
     }
-    drop(push_entry);
     *cursor = out.last().map(|(k, _)| k.0.clone());
     out
 }
@@ -612,6 +590,7 @@ fn sample_target_entries<'a>(
 /// file/directory/link replacement, or a fresh check (even with an unchanged
 /// combined expectation) is reported once (#T358, #T368). Entries no longer
 /// wanted are forgotten.
+#[cfg(test)]
 pub fn target_changes(
     known: &mut HashMap<(PathBuf, TargetRule), (TargetSample, u64)>,
     wanted: &BTreeMap<(PathBuf, TargetRule), TargetExpect>,
