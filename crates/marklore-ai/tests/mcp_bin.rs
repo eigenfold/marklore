@@ -5,13 +5,12 @@ use serde_json::{Value, json};
 
 const MCP_BIN: &str = env!("CARGO_BIN_EXE_marklore-mcp");
 
-fn assert_initialize_and_ping(env_var: &str) {
-    let dir = tempfile::tempdir().unwrap();
+fn command(env_var: &str, folder: &std::path::Path) -> Command {
     let mut cmd = Command::new(MCP_BIN);
     cmd.env_remove("MARKLORE_DATA_DIR")
         .env_remove("FOLIO_DATA_DIR")
         .env_remove("MARKLORE_RUN")
-        .env(env_var, dir.path())
+        .env(env_var, folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -22,7 +21,12 @@ fn assert_initialize_and_ping(env_var: &str) {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut child = cmd.spawn().expect("spawn marklore-mcp");
+    cmd
+}
+
+fn assert_initialize_and_ping(env_var: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = command(env_var, dir.path()).spawn().expect("spawn marklore-mcp");
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut stderr = child.stderr.take().unwrap();
@@ -76,6 +80,37 @@ fn assert_initialize_and_ping(env_var: &str) {
         dir.path().join("marklore-gate.ai/sessions").is_dir(),
         "expected session directory under {env_var}"
     );
+}
+
+#[test]
+fn a_missing_override_reports_the_first_start_in_the_tool_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = command("MARKLORE_DATA_DIR", &dir.path().join("missing/data"))
+        .env("MARKLORE_LANG", "en")
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for message in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_libraries"}}),
+    ] {
+        writeln!(stdin, "{message}").unwrap();
+    }
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<Value> = String::from_utf8(output.stdout).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "marklore");
+    assert_eq!(replies[1]["result"]["isError"], true);
+    assert_eq!(
+        replies[1]["result"]["content"][0]["text"],
+        "Start Marklore once before reconnecting the AI assistant."
+    );
+    assert!(dir.path().read_dir().unwrap().next().is_none());
 }
 
 #[test]

@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 use crate::i18n::{t, tf};
 
+pub const START_MARKLORE: &str = "请先启动一次 Marklore，再重新连接 AI 助手。"; // i18n-key
 pub const DATA_DIR_ENV: &str = "MARKLORE_DATA_DIR";
 pub const LEGACY_DATA_DIR_ENV: &str = "FOLIO_DATA_DIR";
 pub const SESSION_FILE: &str = "marklore-gate.session";
@@ -442,6 +443,7 @@ pub fn decide_normal_data_dir(probe: &DataDirProbe) -> NormalDataAction {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StartupBlock {
+    NeedsDesktop,
     ElectronBackupExists {
         marklore: PathBuf,
         electron: PathBuf,
@@ -470,6 +472,7 @@ impl StartupBlock {
     pub fn dialog_text(&self) -> (String, bool) {
         let plain = |p: &Path| crate::paths::strip_verbatim_prefix(&p.to_string_lossy());
         match self {
+            Self::NeedsDesktop => (t(START_MARKLORE).into(), false),
             Self::ElectronBackupExists { marklore, electron } => (
                 tf!(
                     "检测到旧版 Marklore（Electron）的个人数据目录，但备份目录已存在，无法自动迁移：\n{marklore}\n{electron}\n\n为避免覆盖数据，两个文件夹均未改动。请手动处理后再启动 Marklore。",
@@ -531,7 +534,14 @@ fn probe_folder(candidate: &Path) -> FolderState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResolveMode {
+    Desktop { retire: bool },
+    ReadOnly,
+}
+
 fn resolve_normal_with(
+    mode: ResolveMode,
     exe_dir: &Path,
     installed: bool,
     app_data: &AppDataRoot,
@@ -556,6 +566,8 @@ fn resolve_normal_with(
         electron_backup_exists,
     };
     match decide_normal_data_dir(&probe) {
+        NormalDataAction::CreateAppData | NormalDataAction::MoveElectronProfile
+            if mode == ResolveMode::ReadOnly => Err(StartupBlock::NeedsDesktop),
         NormalDataAction::UseExeDir { foreign_appdata } => {
             Ok((exe_dir.to_path_buf(), DataSource::ExeDir, foreign_appdata))
         }
@@ -572,7 +584,12 @@ fn resolve_normal_with(
         }
         NormalDataAction::AdoptAppData { write_marker: need_marker } => {
             let dir = marklore.expect("roaming available");
-            if need_marker {
+            if mode == ResolveMode::ReadOnly
+                && matches!(&probe.marklore_dir, FolderState::Dir(entries) if entries.is_empty())
+            {
+                return Err(StartupBlock::NeedsDesktop);
+            }
+            if need_marker && mode != ResolveMode::ReadOnly {
                 if let Err(e) = write_marker(&dir.join(DATA_MARKER), DATA_MARKER_BODY) {
                     return if installed {
                         Err(StartupBlock::AppDataUnavailable {
@@ -638,10 +655,6 @@ fn resolve_normal_with(
     }
 }
 
-fn resolve_normal(exe_dir: &Path, installed: bool, app_data: &AppDataRoot) -> Result<(PathBuf, DataSource, bool), StartupBlock> {
-    resolve_normal_with(exe_dir, installed, app_data, rename_path)
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PortableStatus {
     #[default]
@@ -692,6 +705,22 @@ impl DataPaths {
         env_dir: Option<PathBuf>,
         app_data: AppDataRoot,
         install_roots: &[PathBuf],
+        on_block: impl FnMut(&StartupBlock) -> RetryChoice,
+        portable_pipe_active: impl FnMut(&Path) -> bool,
+    ) -> Result<Self, StartupBlock> {
+        Self::resolve_with(
+            executable, allow_portable, ResolveMode::Desktop { retire }, env_dir,
+            app_data, install_roots, on_block, portable_pipe_active,
+        )
+    }
+
+    fn resolve_with(
+        executable: &Path,
+        allow_portable: bool,
+        mode: ResolveMode,
+        env_dir: Option<PathBuf>,
+        app_data: AppDataRoot,
+        install_roots: &[PathBuf],
         mut on_block: impl FnMut(&StartupBlock) -> RetryChoice,
         mut portable_pipe_active: impl FnMut(&Path) -> bool,
     ) -> Result<Self, StartupBlock> {
@@ -702,7 +731,13 @@ impl DataPaths {
             || (allow_portable && is_installed_copy(&exe_dir, has_uninstaller(&exe_dir), install_roots));
 
         if let Some(dir) = env_dir {
-            let _ = ensure_dir(&dir);
+            if mode == ResolveMode::ReadOnly {
+                if !dir.is_dir() {
+                    return Err(StartupBlock::NeedsDesktop);
+                }
+            } else {
+                let _ = ensure_dir(&dir);
+            }
             let state = if installed { PortableStatus::Installed } else { PortableStatus::Unavailable };
             return Ok(Self {
                 exe_dir,
@@ -717,21 +752,11 @@ impl DataPaths {
 
         if allow_portable && !installed {
             let disabled = portable.is_dir() && portable.join(DISABLED_MARK).exists();
-            if disabled && retire {
-                if portable_pipe_active(&portable) {
-                    return Ok(Self {
-                        exe_dir,
-                        portable: portable.clone(),
-                        active: portable,
-                        source: DataSource::Portable,
-                        state: PortableStatus::On,
-                        foreign_appdata: false,
-                        app_data,
-                    });
-                }
+            let in_use = disabled && portable_pipe_active(&portable);
+            if disabled && !in_use && matches!(mode, ResolveMode::Desktop { retire: true }) {
                 retire_disabled(&portable);
             }
-            if portable.is_dir() && !portable.join(DISABLED_MARK).exists() {
+            if in_use || (portable.is_dir() && !portable.join(DISABLED_MARK).exists()) {
                 return Ok(Self {
                     exe_dir,
                     portable: portable.clone(),
@@ -745,7 +770,7 @@ impl DataPaths {
         }
 
         let (active, source, foreign_appdata) = loop {
-            match resolve_normal(&exe_dir, installed, &app_data) {
+            match resolve_normal_with(mode, &exe_dir, installed, &app_data, rename_path) {
                 Ok(res) => break res,
                 Err(block) => {
                     let choice = on_block(&block);
@@ -758,6 +783,9 @@ impl DataPaths {
                 }
             }
         };
+        if mode == ResolveMode::ReadOnly && !active.is_dir() {
+            return Err(StartupBlock::NeedsDesktop);
+        }
         let state = if !allow_portable {
             PortableStatus::Unavailable
         } else if installed {
@@ -780,9 +808,9 @@ impl DataPaths {
             .expect("resolve without block")
     }
 
-    pub fn resolve_current_checked_with(
+    fn resolve_current_checked_with(
         allow_portable: bool,
-        retire: bool,
+        mode: ResolveMode,
         allow_legacy_env: bool,
         app_data: AppDataRoot,
         install_roots: Option<&[PathBuf]>,
@@ -805,10 +833,10 @@ impl DataPaths {
                 &owned_roots
             }
         };
-        Self::resolve_checked_with(
+        Self::resolve_with(
             &exe,
             allow_portable,
-            retire,
+            mode,
             env_dir,
             app_data,
             roots,
@@ -826,7 +854,7 @@ impl DataPaths {
     ) -> Self {
         Self::resolve_current_checked_with(
             allow_portable,
-            retire,
+            ResolveMode::Desktop { retire },
             false,
             app_data,
             install_roots,
@@ -1038,7 +1066,7 @@ pub fn init_with(
 ) -> Result<(), StartupBlock> {
     let paths = DataPaths::resolve_current_checked_with(
         allow_portable,
-        retire,
+        ResolveMode::Desktop { retire },
         allow_legacy_env,
         app_data,
         install_roots,
@@ -1050,15 +1078,58 @@ pub fn init_with(
 }
 
 pub fn init_headless() -> Result<(), StartupBlock> {
-    init_with(
+    let paths = DataPaths::resolve_current_checked_with(
         cfg!(windows),
-        false,
+        ResolveMode::ReadOnly,
         true,
         AppDataRoot::System,
         None,
         |_| RetryChoice::Exit,
-        |_| false,
-    )
+        is_data_dir_pipe_active,
+    )?;
+    let _ = DATA.set(paths);
+    Ok(())
+}
+
+pub fn pipe_name_for_data_dir(data_dir: &Path) -> String {
+    let canon = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
+    let plain = crate::paths::strip_verbatim_prefix(&canon.to_string_lossy());
+    let mut normalized = plain.replace('\\', "/");
+    while normalized.ends_with('/') && normalized.len() > 1 {
+        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' {
+            break;
+        }
+        normalized.pop();
+    }
+    normalized.make_ascii_lowercase();
+    let digest = crate::backups::sha256_hex(normalized.as_bytes());
+    format!("marklore-gate-{}", &digest[..32])
+}
+
+#[cfg(windows)]
+pub fn pipe_path(name: &str) -> String {
+    format!(r"\\.\pipe\{name}")
+}
+
+#[cfg(windows)]
+pub fn is_data_dir_pipe_active(data_dir: &Path) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    }
+    let target = pipe_path(&pipe_name_for_data_dir(data_dir));
+    let wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: the NUL-terminated name stays alive for the call.
+    if unsafe { WaitNamedPipeW(wide.as_ptr(), 1) } != 0 {
+        return true;
+    }
+    // A busy pipe, access denied or a timeout all mean a listener exists.
+    matches!(io::Error::last_os_error().raw_os_error(), Some(231 | 5 | 121))
+}
+
+#[cfg(not(windows))]
+fn is_data_dir_pipe_active(_: &Path) -> bool {
+    false // Portable mode is Windows-only.
 }
 
 pub fn path_with_app_data(
@@ -1113,29 +1184,29 @@ pub fn existing_data_dir_readonly(
     install_roots: Option<&[PathBuf]>,
     portable_pipe_active: impl FnMut(&Path) -> bool,
 ) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let env_dir = resolve_env_dir(
-        std::env::var_os(DATA_DIR_ENV),
-        std::env::var_os(LEGACY_DATA_DIR_ENV),
-        false,
-        &cwd,
-    );
-    let owned_roots;
-    let roots = match install_roots {
-        Some(r) => r,
-        None => {
-            owned_roots = system_install_roots();
-            &owned_roots
-        }
-    };
-    existing_data_dir_readonly_with(
-        &exe,
+    DataPaths::resolve_current_checked_with(
         cfg!(windows),
-        env_dir,
-        &app_data,
-        roots,
+        ResolveMode::ReadOnly,
+        false,
+        app_data,
+        install_roots,
+        |_| RetryChoice::Exit,
         portable_pipe_active,
+    )
+    .ok()
+    .map(|paths| paths.active)
+}
+
+/// The folder a client would use without a data directory override.
+pub fn default_data_dir_readonly() -> Option<PathBuf> {
+    let paths = DATA.get()?;
+    existing_data_dir_readonly_with(
+        &std::env::current_exe().ok()?,
+        cfg!(windows),
+        None,
+        &paths.app_data,
+        &system_install_roots(),
+        is_data_dir_pipe_active,
     )
 }
 
@@ -1145,36 +1216,14 @@ pub fn existing_data_dir_readonly_with(
     env_dir: Option<PathBuf>,
     app_data: &AppDataRoot,
     install_roots: &[PathBuf],
-    mut portable_pipe_active: impl FnMut(&Path) -> bool,
+    portable_pipe_active: impl FnMut(&Path) -> bool,
 ) -> Option<PathBuf> {
-    if let Some(dir) = env_dir {
-        return Some(dir);
-    }
-    let exe_dir = executable.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let portable = exe_dir.join(PORTABLE_FOLDER);
-    let in_bundle = is_macos_app_bundle(&exe_dir);
-    let installed = in_bundle
-        || (allow_portable && is_installed_copy(&exe_dir, has_uninstaller(&exe_dir), install_roots));
-    if allow_portable
-        && !installed
-        && portable.is_dir()
-        && (!portable.join(DISABLED_MARK).exists() || portable_pipe_active(&portable))
-    {
-        return Some(portable);
-    }
-    if !in_bundle && has_exe_dir_data(&exe_dir) {
-        return Some(exe_dir);
-    }
-    if let Some(roaming) = app_data.resolve() {
-        let marklore = roaming.join(APPDATA_SUBDIR);
-        if let FolderState::Dir(entries) = probe_folder(&marklore)
-            && (has_entry(&entries, DATA_MARKER)
-                || own_data_markers().any(|own| has_entry(&entries, own)))
-        {
-            return Some(marklore);
-        }
-    }
-    (!installed).then_some(exe_dir)
+    DataPaths::resolve_with(
+        executable, allow_portable, ResolveMode::ReadOnly, env_dir,
+        app_data.clone(), install_roots, |_| RetryChoice::Exit, portable_pipe_active,
+    )
+    .ok()
+    .map(|paths| paths.active)
 }
 
 fn retire_disabled(portable: &Path) {
@@ -1891,6 +1940,7 @@ mod tests {
         fs::remove_dir_all(&electron).unwrap();
         let mut attempts = 0usize;
         let res_fail = resolve_normal_with(
+            ResolveMode::Desktop { retire: false },
             &exe_dir,
             true,
             &AppDataRoot::Fixed(Some(appdata.clone())),
@@ -1912,6 +1962,7 @@ mod tests {
         let mut retry_calls = 0usize;
         let (dir, src, _) = loop {
             match resolve_normal_with(
+                ResolveMode::Desktop { retire: false },
                 &exe_dir,
                 true,
                 &AppDataRoot::Fixed(Some(appdata.clone())),
@@ -2291,6 +2342,7 @@ mod tests {
 
         // Simulate Instance 1 winning the rename and writing marklore.data before Instance 2's rename runs.
         let (dir, src, foreign) = resolve_normal_with(
+            ResolveMode::Desktop { retire: false },
             &exe_dir,
             true,
             &AppDataRoot::Fixed(Some(appdata.clone())),
@@ -2313,6 +2365,7 @@ mod tests {
         fs::remove_dir_all(&electron).unwrap();
         fs::create_dir_all(marklore.join("Local Storage")).unwrap();
         let (dir2, src2, _) = resolve_normal_with(
+            ResolveMode::Desktop { retire: false },
             &exe_dir,
             true,
             &AppDataRoot::Fixed(Some(appdata.clone())),
@@ -2332,6 +2385,7 @@ mod tests {
         fs::remove_dir_all(&electron).unwrap();
         fs::create_dir_all(marklore.join("Local Storage")).unwrap();
         let err = resolve_normal_with(
+            ResolveMode::Desktop { retire: false },
             &exe_dir,
             true,
             &AppDataRoot::Fixed(Some(appdata)),
@@ -2566,6 +2620,71 @@ mod tests {
     }
 
     #[test]
+    fn headless_resolution_before_desktop_start_leaves_every_name_in_place() {
+        fn names(dir: &Path) -> Vec<PathBuf> {
+            let mut all = Vec::new();
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    all.extend(names(&path));
+                }
+                all.push(path);
+            }
+            all.sort();
+            all
+        }
+
+        let f = Fixture::new();
+        let appdata = f.0.join("appdata");
+        let profile = appdata.join(APPDATA_SUBDIR);
+        let portable = f.0.join(PORTABLE_FOLDER);
+        let resolve = |env_dir, pipe| {
+            let before = names(&f.0);
+            let result = DataPaths::resolve_with(
+                &f.0.join("marklore-mcp.exe"), true, ResolveMode::ReadOnly, env_dir,
+                AppDataRoot::Fixed(Some(appdata.clone())), &[], |_| RetryChoice::Exit,
+                |path| {
+                    assert_eq!(path, portable);
+                    pipe
+                },
+            );
+            assert_eq!(names(&f.0), before);
+            result
+        };
+        assert_eq!(resolve(None, false).unwrap_err(), StartupBlock::NeedsDesktop);
+        let env = resolve_mcp_env_dir(Some("missing/profile".into()), None, &f.0);
+        assert_eq!(resolve(env, false).unwrap_err(), StartupBlock::NeedsDesktop);
+        fs::create_dir_all(&profile).unwrap();
+        assert_eq!(resolve(None, false).unwrap_err(), StartupBlock::NeedsDesktop);
+        fs::create_dir_all(profile.join("Local Storage")).unwrap();
+        fs::write(profile.join("Preferences"), "old").unwrap();
+        assert_eq!(resolve(None, false).unwrap_err(), StartupBlock::NeedsDesktop);
+        fs::create_dir(&portable).unwrap();
+        fs::write(portable.join(DISABLED_MARK), "off").unwrap();
+        assert_eq!(resolve(None, true).unwrap().root(), portable);
+        assert_eq!(resolve(None, false).unwrap_err(), StartupBlock::NeedsDesktop);
+        fs::create_dir(f.0.join("existing")).unwrap();
+        let legacy = resolve_mcp_env_dir(None, Some("existing".into()), &f.0);
+        assert_eq!(resolve(legacy, false).unwrap().root(), f.0.join("existing"));
+    }
+
+    #[test]
+    fn headless_adoption_does_not_write_a_marker() {
+        let f = Fixture::new();
+        let profile = f.0.join(APPDATA_SUBDIR);
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join(SESSION_FILE), "").unwrap();
+        assert_eq!(
+            existing_data_dir_readonly_with(
+                &f.0.join("marklore-mcp.exe"), true, None,
+                &AppDataRoot::Fixed(Some(f.0.clone())), &[], |_| false,
+            ),
+            Some(profile.clone())
+        );
+        assert!(!profile.join(DATA_MARKER).exists());
+    }
+
+    #[test]
     fn headless_mcp_binary_resolves_same_data_folder_and_session_as_app() {
         let resolve_pair = |dir: &Path, env_dir: Option<PathBuf>, appdata: Option<PathBuf>| {
             let app = DataPaths::resolve_checked_with(
@@ -2578,10 +2697,10 @@ mod tests {
                 |_| RetryChoice::Exit,
                 |_| false,
             );
-            let mcp = DataPaths::resolve_checked_with(
+            let mcp = DataPaths::resolve_with(
                 &dir.join("marklore-mcp.exe"),
                 true,
-                false,
+                ResolveMode::ReadOnly,
                 env_dir,
                 AppDataRoot::Fixed(appdata),
                 &[],
@@ -2693,17 +2812,20 @@ mod tests {
         let legacy_dir = f8.0.join("legacy-env");
         let cwd8 = f8.0.join("cwd");
         let resolved_legacy = resolve_mcp_env_dir(None, Some(OsString::from(&legacy_dir)), &cwd8);
-        let mcp = DataPaths::resolve_checked_with(
+        let resolve_legacy = || DataPaths::resolve_with(
             &inst.join("marklore-mcp.exe"),
             true,
-            false,
-            resolved_legacy,
+            ResolveMode::ReadOnly,
+            resolved_legacy.clone(),
             AppDataRoot::Fixed(Some(f8.0.join("appdata"))),
             &[],
             |_| RetryChoice::Exit,
             |_| false,
-        )
-        .unwrap();
+        );
+        assert_eq!(resolve_legacy().unwrap_err(), StartupBlock::NeedsDesktop);
+        assert!(!legacy_dir.exists());
+        fs::create_dir(&legacy_dir).unwrap();
+        let mcp = resolve_legacy().unwrap();
         assert_eq!(mcp.source(), DataSource::Env);
         assert_eq!(mcp.root(), legacy_dir);
         assert_eq!(mcp.root().join(SESSION_FILE), legacy_dir.join(SESSION_FILE));

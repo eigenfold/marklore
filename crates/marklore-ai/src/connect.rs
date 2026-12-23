@@ -14,7 +14,11 @@ use std::{
     time::Duration,
 };
 
-use marklore_core::i18n::tf;
+use marklore_core::{
+    data_dir::{self, DATA_DIR_ENV, LEGACY_DATA_DIR_ENV},
+    i18n::tf,
+    paths::strip_verbatim_prefix,
+};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
@@ -99,11 +103,13 @@ pub struct Connections {
     home: PathBuf,
     claude_dir: Option<PathBuf>,
     codex_dir: PathBuf,
+    default_dir: Option<PathBuf>,
 }
 
 struct Entry {
     command: Option<String>,
     args: Vec<String>,
+    data_dir: Option<PathBuf>,
 }
 
 impl Connections {
@@ -120,6 +126,7 @@ impl Connections {
             home,
             claude_dir: claude_config_dir,
             codex_dir,
+            default_dir: None,
         }
     }
 
@@ -138,7 +145,16 @@ impl Connections {
                 .map(PathBuf::from)
         };
         let home = var("USERPROFILE").or_else(|| var("HOME"))?;
-        Some(Self::new(setup, home, var("CLAUDE_CONFIG_DIR"), var("CODEX_HOME")))
+        let mut connections = Self::new(setup, home, var("CLAUDE_CONFIG_DIR"), var("CODEX_HOME"));
+        connections.default_dir = data_dir::default_data_dir_readonly();
+        if let Some(active) = data_dir::active_root()
+            && !connections.setup.env.iter().any(|(key, _)| key == DATA_DIR_ENV)
+            && !same_dir(Some(&active), connections.default_dir.as_deref())
+        {
+            // The default can change while this instance is still using its old folder.
+            connections.setup.env.push((DATA_DIR_ENV.into(), strip_verbatim_prefix(&active.to_string_lossy())));
+        }
+        Some(connections)
     }
 
     pub fn setup(&self) -> &Setup {
@@ -178,6 +194,7 @@ impl Connections {
                 }
                 data.get("mcpServers").and_then(|s| s.get(NAME)).filter(|e| e.is_object()).map(|e| Entry {
                     command: e["command"].as_str().map(str::to_owned),
+                    data_dir: entry_dir(|key| e["env"].get(key).and_then(Value::as_str)),
                     args: e["args"]
                         .as_array()
                         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
@@ -186,8 +203,7 @@ impl Connections {
             }
             Kind::Codex => {
                 // Codex cannot start from a file that is not TOML; nor is it changed here.
-                text.trim_start_matches('\u{feff}').parse::<toml::Table>().map_err(|_| ())?;
-                toml_entry(&text)
+                toml_entry(&text)?
             }
         };
         Ok((Some(text), entry))
@@ -205,7 +221,12 @@ impl Connections {
                         .aliases
                         .iter()
                         .any(|(command, args)| entry_matches(&entry, command, args));
-                if ours {
+                let current = self.setup.env.iter()
+                    .find(|(key, _)| key == DATA_DIR_ENV)
+                    .map(|(_, value)| Path::new(value))
+                    .or(self.default_dir.as_deref());
+                let target = entry.data_dir.as_deref().or(self.default_dir.as_deref());
+                if ours && same_dir(current, target) {
                     State::Ok
                 } else {
                     let command = entry.command.unwrap_or_default();
@@ -265,6 +286,20 @@ impl Connections {
         };
         write_whole(&self.file(kind), &next)
     }
+}
+
+fn entry_dir<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Option<PathBuf> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    data_dir::resolve_mcp_env_dir(get(DATA_DIR_ENV).map(Into::into), get(LEGACY_DATA_DIR_ENV).map(Into::into), &cwd)
+}
+
+fn same_dir(a: Option<&Path>, b: Option<&Path>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else { return a == b };
+    let plain = |path: &Path| {
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        strip_verbatim_prefix(&path.to_string_lossy())
+    };
+    a == b || same(&plain(a), &plain(b))
 }
 
 fn entry_matches(entry: &Entry, command: &str, args: &[String]) -> bool {
@@ -351,47 +386,17 @@ fn toml_block(lines: &[&str]) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-fn toml_string(value: &str) -> Option<String> {
-    let value = value.trim();
-    if let Some(rest) = value.strip_prefix('\'') {
-        return Some(rest[..rest.find('\'').unwrap_or(rest.len())].to_string());
-    }
-    if value.starts_with('"') {
-        let end = value.rfind('"')?;
-        return serde_json::from_str(&value[..=end]).ok();
-    }
-    None
-}
-
-fn toml_entry(text: &str) -> Option<Entry> {
-    let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let (start, end) = toml_block(&lines)?;
-    let body = &lines[start..end];
-    // On one line ("{ command = ..., args = [...] }"), each key is looked for
-    // within the braces.
-    let within = (body.len() == 1 && !Regex::new(r"^\s*\[").unwrap().is_match(body[0]))
-        .then(|| &body[0][body[0].find('{').map_or(0, |i| i + 1)..]);
-    let value = |key: &str| -> Option<String> {
-        match within {
-            Some(w) => Regex::new(&format!(
-                r#"(?:^|[,\s]){key}\s*=\s*(\[[^\]]*\]|"(?:[^"\\]|\\.)*"|'[^']*')"#
-            ))
-            .unwrap()
-            .captures(w)
-            .map(|c| c[1].to_string()),
-            None => {
-                let re = Regex::new(&format!(r"^\s*{key}\s*=\s*(.*)$")).unwrap();
-                body.iter().find_map(|l| re.captures(l).map(|c| c[1].to_string()))
-            }
-        }
-    };
-    let strings = Regex::new(r#""(?:[^"\\]|\\.)*"|'[^']*'"#).unwrap();
-    Some(Entry {
-        command: value("command").and_then(|v| toml_string(&v)),
-        args: value("args")
-            .map(|a| strings.find_iter(&a).filter_map(|m| toml_string(m.as_str())).collect())
+fn toml_entry(text: &str) -> Result<Option<Entry>, ()> {
+    let data = text.trim_start_matches('\u{feff}').parse::<toml::Table>().map_err(|_| ())?;
+    let entry = data.get("mcp_servers").and_then(|servers| servers.get(NAME));
+    Ok(entry.map(|e| Entry {
+        command: e.get("command").and_then(toml::Value::as_str).map(str::to_owned),
+        args: e.get("args")
+            .and_then(toml::Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
             .unwrap_or_default(),
-    })
+        data_dir: entry_dir(|key| e.get("env")?.get(key)?.as_str()),
+    }))
 }
 
 /// JSON strings are TOML basic strings.
@@ -475,6 +480,34 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let c = Connections::new(setup(), home, None, None);
         (tmp, c)
+    }
+
+    #[test]
+    fn the_same_command_must_use_the_current_data_folder() {
+        let (tmp, mut c) = fixture();
+        let current = tmp.path().join("current");
+        let other = tmp.path().join("other");
+        fs::create_dir(&current).unwrap();
+        fs::create_dir(&other).unwrap();
+        c.default_dir = Some(current.clone());
+        let mut pinned = c.clone();
+        pinned.setup.env.push((DATA_DIR_ENV.into(), other.to_string_lossy().into_owned()));
+        for kind in Kind::ALL {
+            assert_eq!(c.connect(kind).unwrap().state, State::Ok);
+            let original = fs::read_to_string(c.file(kind)).unwrap();
+            assert!(!original.contains(DATA_DIR_ENV));
+            assert!(matches!(pinned.status(kind).state, State::Other { .. }));
+            assert_eq!(fs::read_to_string(c.file(kind)).unwrap(), original);
+
+            let mut same = c.clone();
+            same.setup.env.push((DATA_DIR_ENV.into(), current.to_string_lossy().into_owned()));
+            assert_eq!(same.status(kind).state, State::Ok);
+            assert_eq!(same.connect(kind).unwrap().state, State::Ok);
+            assert_eq!(c.status(kind).state, State::Ok);
+            assert_eq!(pinned.connect(kind).unwrap().state, State::Ok);
+            assert!(matches!(c.status(kind).state, State::Other { .. }));
+            assert!(matches!(same.status(kind).state, State::Other { .. }));
+        }
     }
 
     #[test]
@@ -582,20 +615,20 @@ mod tests {
     #[test]
     fn codex_entry_in_the_middle_and_inline_forms() {
         let text = "a = 1\n\n[mcp_servers.marklore]\ncommand = 'C:\\old\\m.exe'\nargs = [\"--mcp\"]\n\n[mcp_servers.marklore.env]\nX = \"1\"\n\n# keep\n[b]\nc = 2\n";
-        let e = toml_entry(text).unwrap();
+        let e = toml_entry(text).unwrap().unwrap();
         assert_eq!(e.command.as_deref(), Some("C:\\old\\m.exe"));
         assert_eq!(e.args, ["--mcp"]);
         assert_eq!(toml_lines(text, None), "a = 1\n\n# keep\n[b]\nc = 2\n");
 
         let inline = "[mcp_servers]\nmarklore = { command = \"m.exe\", args = [\"--mcp\"] }\nother = { command = \"o\" }\n";
-        let e = toml_entry(inline).unwrap();
+        let e = toml_entry(inline).unwrap().unwrap();
         assert_eq!(e.command.as_deref(), Some("m.exe"));
         assert_eq!(toml_lines(inline, None), "[mcp_servers]\nother = { command = \"o\" }\n");
 
         let dotted = "mcp_servers.marklore = { command = \"m.exe\", args = [] }\n[x]\n";
-        assert_eq!(toml_entry(dotted).unwrap().command.as_deref(), Some("m.exe"));
+        assert_eq!(toml_entry(dotted).unwrap().unwrap().command.as_deref(), Some("m.exe"));
         assert_eq!(toml_lines(dotted, None), "[x]\n");
-        assert!(toml_entry("[mcp_servers.marklorex]\ncommand = \"m\"\n").is_none());
+        assert!(toml_entry("[mcp_servers.marklorex]\ncommand = \"m\"\n").unwrap().is_none());
     }
 
     #[test]
