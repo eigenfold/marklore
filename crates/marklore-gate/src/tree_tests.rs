@@ -2086,10 +2086,20 @@ mod suite {
         });
     }
 
+    #[cfg(feature = "shot")]
     #[test]
     fn hovered_row_at_clears_outside_on_name_box_and_during_drag() {
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| {
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = std::env::temp_dir().join("marklore-tree-hovered-row").join("settings.cfg");
+        // A tree belongs to a shell, so the shell's own context builds it.
+        cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
             let mut tree = Tree::new(LibraryRoots::default(), cx);
             let root = PathBuf::from("vault");
             let r0 = Row::new(mk_entry(&root, "a.md", "A", false, 1), 1);
@@ -2110,6 +2120,7 @@ mod suite {
 
             tree.editing = Some(TreeEditing::Rename(root.join("c.md")));
             assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(2), false), None);
+            Shell::new(None, Default::default(), style, "test-tree-hovered-row", 100, settings_path, window, cx)
         });
     }
 
