@@ -1,5 +1,5 @@
 // Modified by Longbridge for gpui-fast.
-﻿use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use gpui::WindowAppearance;
 use windows::Win32::Foundation::COLORREF;

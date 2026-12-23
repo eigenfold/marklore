@@ -1,5 +1,5 @@
 // Modified by Longbridge for gpui-fast.
-﻿//! marklore patch (vendor/PATCHES.md): which display refresh each present
+//! marklore patch (vendor/PATCHES.md): which display refresh each present
 //! reached, read from the swap chain's frame statistics right after it, so an
 //! app can tell frames shown late or twice from frames drawn late.
 
