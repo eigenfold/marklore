@@ -82,10 +82,9 @@ Check "Marklore.Other uninstall deletes .diff/.patch Capabilities values" $hasOt
 $nsiText = [IO.File]::ReadAllText((Join-Path $root "installer\marklore.nsi"))
 Check "RequestExecutionLevel user" ($nsiText -match '(?m)^RequestExecutionLevel\s+user\r?$')
 
-$unguardedRegDeletes = New-Object System.Collections.Generic.List[string]
-$unsafePaths = New-Object System.Collections.Generic.List[string]
-foreach ($f in $nsiFiles) {
-    $lines = [IO.File]::ReadAllLines($f.FullName)
+function Audit-NsisLines([string]$name, [string[]]$lines) {
+    $unguarded = New-Object System.Collections.Generic.List[string]
+    $unsafe = New-Object System.Collections.Generic.List[string]
     $ifStack = New-Object System.Collections.Generic.Stack[string]
     $armedForget = $false
     for ($idx = 0; $idx -lt $lines.Count; $idx++) {
@@ -93,7 +92,7 @@ foreach ($f in $nsiFiles) {
         if ($line -eq '' -or $line.StartsWith(';')) { continue }
         if ($line -match '^(?:Delete|RMDir)\b') {
             if ($line -match '(?i)\$APPDATA|Marklore-Electron|[/\\]data\b|RMDir\s+/r') {
-                $unsafePaths.Add("$($f.Name):$($idx+1): $line")
+                $unsafe.Add("${name}:$($idx+1): $line")
             }
         }
         if ($line -match '^!insertmacro\s+markloreForgetIfOurs\b') {
@@ -110,20 +109,53 @@ foreach ($f in $nsiFiles) {
             $armedForget = $false
             continue
         }
-        if ($line -match '^\$\{EndIf\}\b') {
+        if ($line -match '^\$\{IfNot\}(?:\s|;|$)') {
+            $ifStack.Push('OTHER')
+            $armedForget = $false
+            continue
+        }
+        if ($line -match '^\$\{(?:Else|ElseIf)\}(?:\s|;|$)') {
             if ($ifStack.Count -gt 0) { [void]$ifStack.Pop() }
+            $ifStack.Push('OTHER')
+            $armedForget = $false
+            continue
+        }
+        if ($line -match '^\$\{EndIf\}(?:\s|;|$)') {
+            if ($ifStack.Count -gt 0) { [void]$ifStack.Pop() }
+            $armedForget = $false
             continue
         }
         if ($line -match '^(?:DeleteRegKey|DeleteRegValue)\b') {
             $isOwnUninstall = ($line -match 'HKCU\s+"\$\{UNINST_KEY\}"')
             $insideOurGuard = ($ifStack.ToArray() -contains 'OUR_GUARD')
             if (-not ($isOwnUninstall -or $insideOurGuard)) {
-                $unguardedRegDeletes.Add("$($f.Name):$($idx+1): $line")
+                $unguarded.Add("${name}:$($idx+1): $line")
             }
         }
         $armedForget = $false
     }
+    return [pscustomobject]@{
+        UnguardedRegDeletes = $unguarded
+        UnsafePaths         = $unsafe
+    }
 }
+
+$unguardedRegDeletes = New-Object System.Collections.Generic.List[string]
+$unsafePaths = New-Object System.Collections.Generic.List[string]
+foreach ($f in $nsiFiles) {
+    $audit = Audit-NsisLines $f.Name ([IO.File]::ReadAllLines($f.FullName))
+    foreach ($item in $audit.UnguardedRegDeletes) { $unguardedRegDeletes.Add($item) }
+    foreach ($item in $audit.UnsafePaths) { $unsafePaths.Add($item) }
+}
+$selfCheckLines = @(
+    '!insertmacro markloreForgetIfOurs $R6'
+    '${If} $R7 == $R8'
+    '  DeleteRegValue HKCU "Software\Classes\.md\OpenWithProgids" "Marklore.Markdown"'
+    '${EndIf}'
+    'DeleteRegValue HKCU "Software\Classes\.md\OpenWithProgids" "Other.App"'
+)
+$selfCheck = Audit-NsisLines "self-check.nsh" $selfCheckLines
+Check 'Static audit detects unguarded DeleteRegValue after ${EndIf}' ($selfCheck.UnguardedRegDeletes.Count -eq 1 -and $selfCheck.UnguardedRegDeletes[0] -like 'self-check.nsh:5:*') ($selfCheck.UnguardedRegDeletes -join "; ")
 Check "Every DeleteRegKey/DeleteRegValue guarded by `"`$INSTDIR\Marklore.exe`" or own Uninstall key" ($unguardedRegDeletes.Count -eq 0) ($unguardedRegDeletes -join "; ")
 Check "No `$APPDATA, Marklore-Electron, data\, or RMDir /r deletions" ($unsafePaths.Count -eq 0) ($unsafePaths -join "; ")
 

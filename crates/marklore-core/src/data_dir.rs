@@ -241,7 +241,7 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<u64> {
     fs::copy(from, to)
 }
 
-fn is_abs_env_path(path: &Path) -> bool {
+pub fn is_abs_env_path(path: &Path) -> bool {
     if path.is_absolute() {
         return true;
     }
@@ -673,6 +673,8 @@ pub struct DataPaths {
     state: PortableStatus,
     foreign_appdata: bool,
     app_data: AppDataRoot,
+    allow_portable: bool,
+    install_roots: Vec<PathBuf>,
 }
 
 impl DataPaths {
@@ -714,6 +716,60 @@ impl DataPaths {
         )
     }
 
+    pub fn resolve_readonly_with(
+        executable: &Path,
+        allow_portable: bool,
+        env_dir: Option<PathBuf>,
+        app_data: AppDataRoot,
+        install_roots: &[PathBuf],
+        portable_pipe_active: impl FnMut(&Path) -> bool,
+    ) -> Result<Self, StartupBlock> {
+        Self::resolve_with(
+            executable,
+            allow_portable,
+            ResolveMode::ReadOnly,
+            env_dir,
+            app_data,
+            install_roots,
+            |_| RetryChoice::Exit,
+            portable_pipe_active,
+        )
+    }
+
+    pub fn is_still_active(&self) -> bool {
+        self.is_still_active_with(is_data_dir_pipe_active)
+    }
+
+    pub fn is_still_active_with(&self, mut portable_pipe_active: impl FnMut(&Path) -> bool) -> bool {
+        if !matches!(
+            fs::symlink_metadata(self.active.join(DISABLED_MARK)),
+            Err(e) if e.kind() == ErrorKind::NotFound
+        ) {
+            return false;
+        }
+        let env_dir = (self.source == DataSource::Env).then(|| self.active.clone());
+        let Ok(now) = Self::resolve_with(
+            &self.exe_dir.join("marklore.exe"),
+            self.allow_portable,
+            ResolveMode::ReadOnly,
+            env_dir,
+            self.app_data.clone(),
+            &self.install_roots,
+            |_| RetryChoice::Exit,
+            |path| self.source != DataSource::Portable && portable_pipe_active(path),
+        ) else {
+            return false;
+        };
+        if now.source != self.source {
+            return false;
+        }
+        if cfg!(windows) {
+            norm_win_path(&now.active) == norm_win_path(&self.active)
+        } else {
+            now.active == self.active
+        }
+    }
+
     fn resolve_with(
         executable: &Path,
         allow_portable: bool,
@@ -747,6 +803,8 @@ impl DataPaths {
                 state,
                 foreign_appdata: false,
                 app_data,
+                allow_portable,
+                install_roots: install_roots.to_vec(),
             });
         }
 
@@ -765,6 +823,8 @@ impl DataPaths {
                     state: PortableStatus::On,
                     foreign_appdata: false,
                     app_data,
+                    allow_portable,
+                    install_roots: install_roots.to_vec(),
                 });
             }
         }
@@ -793,7 +853,17 @@ impl DataPaths {
         } else {
             PortableStatus::Off
         };
-        Ok(Self { exe_dir, portable, active, source, state, foreign_appdata, app_data })
+        Ok(Self {
+            exe_dir,
+            portable,
+            active,
+            source,
+            state,
+            foreign_appdata,
+            app_data,
+            allow_portable,
+            install_roots: install_roots.to_vec(),
+        })
     }
 
     #[cfg(test)]
@@ -869,6 +939,8 @@ impl DataPaths {
             state: PortableStatus::Unavailable,
             foreign_appdata: false,
             app_data: AppDataRoot::Off,
+            allow_portable: false,
+            install_roots: Vec::new(),
         })
     }
 
@@ -1218,9 +1290,13 @@ pub fn existing_data_dir_readonly_with(
     install_roots: &[PathBuf],
     portable_pipe_active: impl FnMut(&Path) -> bool,
 ) -> Option<PathBuf> {
-    DataPaths::resolve_with(
-        executable, allow_portable, ResolveMode::ReadOnly, env_dir,
-        app_data.clone(), install_roots, |_| RetryChoice::Exit, portable_pipe_active,
+    DataPaths::resolve_readonly_with(
+        executable,
+        allow_portable,
+        env_dir,
+        app_data.clone(),
+        install_roots,
+        portable_pipe_active,
     )
     .ok()
     .map(|paths| paths.active)

@@ -106,10 +106,17 @@ pub struct Connections {
     default_dir: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EntryDataDir {
+    Unset,
+    Absolute(PathBuf),
+    Relative,
+}
+
 struct Entry {
     command: Option<String>,
     args: Vec<String>,
-    data_dir: Option<PathBuf>,
+    data_dir: EntryDataDir,
 }
 
 impl Connections {
@@ -148,13 +155,36 @@ impl Connections {
         let mut connections = Self::new(setup, home, var("CLAUDE_CONFIG_DIR"), var("CODEX_HOME"));
         connections.default_dir = data_dir::default_data_dir_readonly();
         if let Some(active) = data_dir::active_root()
-            && !connections.setup.env.iter().any(|(key, _)| key == DATA_DIR_ENV)
-            && !same_dir(Some(&active), connections.default_dir.as_deref())
+            && !connections
+                .setup
+                .env
+                .iter()
+                .any(|(key, value)| key == DATA_DIR_ENV && !value.trim().is_empty())
         {
-            // The default can change while this instance is still using its old folder.
-            connections.setup.env.push((DATA_DIR_ENV.into(), strip_verbatim_prefix(&active.to_string_lossy())));
+            connections.setup.env.retain(|(key, _)| key != DATA_DIR_ENV);
+            connections.setup.env.push((
+                DATA_DIR_ENV.into(),
+                strip_verbatim_prefix(&abs_env_path(&active).to_string_lossy()),
+            ));
         }
         Some(connections)
+    }
+
+    fn effective_setup(&self) -> Setup {
+        let mut setup = self.setup.clone();
+        if let Some(dir) = self.default_dir.as_deref()
+            && !setup
+                .env
+                .iter()
+                .any(|(key, value)| key == DATA_DIR_ENV && !value.trim().is_empty())
+        {
+            setup.env.retain(|(key, _)| key != DATA_DIR_ENV);
+            setup.env.push((
+                DATA_DIR_ENV.into(),
+                strip_verbatim_prefix(&abs_env_path(dir).to_string_lossy()),
+            ));
+        }
+        setup
     }
 
     pub fn setup(&self) -> &Setup {
@@ -221,12 +251,19 @@ impl Connections {
                         .aliases
                         .iter()
                         .any(|(command, args)| entry_matches(&entry, command, args));
-                let current = self.setup.env.iter()
-                    .find(|(key, _)| key == DATA_DIR_ENV)
+                let current = self
+                    .setup
+                    .env
+                    .iter()
+                    .find(|(key, value)| key == DATA_DIR_ENV && !value.trim().is_empty())
                     .map(|(_, value)| Path::new(value))
                     .or(self.default_dir.as_deref());
-                let target = entry.data_dir.as_deref().or(self.default_dir.as_deref());
-                if ours && same_dir(current, target) {
+                let dir_matches = match &entry.data_dir {
+                    EntryDataDir::Unset => same_dir(current, self.default_dir.as_deref()),
+                    EntryDataDir::Absolute(dir) => same_dir(current, Some(dir.as_path())),
+                    EntryDataDir::Relative => false,
+                };
+                if ours && dir_matches {
                     State::Ok
                 } else {
                     let command = entry.command.unwrap_or_default();
@@ -252,6 +289,7 @@ impl Connections {
         let (text, _) = self
             .read(kind)
             .map_err(|()| io::Error::other(tf!("读不了它的设置文件：{}", self.file(kind).display())))?;
+        let setup = self.effective_setup();
         let next = match kind {
             Kind::Claude => {
                 let mut data: Map<String, Value> = match &text {
@@ -266,15 +304,14 @@ impl Connections {
                     _ => Map::new(),
                 };
                 if connect {
-                    let env: Map<String, Value> = self
-                        .setup
+                    let env: Map<String, Value> = setup
                         .env
                         .iter()
                         .map(|(k, v)| (k.clone(), Value::String(v.clone())))
                         .collect();
                     servers.insert(
                         NAME.into(),
-                        json!({ "type": "stdio", "command": self.setup.command, "args": self.setup.args, "env": env }),
+                        json!({ "type": "stdio", "command": setup.command, "args": setup.args, "env": env }),
                     );
                 } else {
                     servers.remove(NAME);
@@ -282,15 +319,34 @@ impl Connections {
                 data.insert("mcpServers".into(), Value::Object(servers));
                 serde_json::to_string_pretty(&Value::Object(data)).map_err(io::Error::other)?
             }
-            Kind::Codex => toml_with(text.as_deref().unwrap_or(""), connect.then_some(&self.setup)),
+            Kind::Codex => toml_with(text.as_deref().unwrap_or(""), connect.then_some(&setup)),
         };
         write_whole(&self.file(kind), &next)
     }
 }
 
-fn entry_dir<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Option<PathBuf> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    data_dir::resolve_mcp_env_dir(get(DATA_DIR_ENV).map(Into::into), get(LEGACY_DATA_DIR_ENV).map(Into::into), &cwd)
+fn non_blank(val: Option<&str>) -> Option<&str> {
+    val.filter(|s| !s.trim().is_empty())
+}
+
+fn abs_env_path(path: &Path) -> PathBuf {
+    if path.is_absolute() || !data_dir::is_abs_env_path(path) {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn entry_dir<'a>(get: impl Fn(&str) -> Option<&'a str>) -> EntryDataDir {
+    let Some(raw) = non_blank(get(DATA_DIR_ENV)).or_else(|| non_blank(get(LEGACY_DATA_DIR_ENV))) else {
+        return EntryDataDir::Unset;
+    };
+    let path = PathBuf::from(raw);
+    if data_dir::is_abs_env_path(&path) {
+        EntryDataDir::Absolute(path)
+    } else {
+        EntryDataDir::Relative
+    }
 }
 
 fn same_dir(a: Option<&Path>, b: Option<&Path>) -> bool {
@@ -490,14 +546,25 @@ mod tests {
         fs::create_dir(&current).unwrap();
         fs::create_dir(&other).unwrap();
         c.default_dir = Some(current.clone());
+        let expected_current = strip_verbatim_prefix(&abs_env_path(&current).to_string_lossy());
         let mut pinned = c.clone();
         pinned.setup.env.push((DATA_DIR_ENV.into(), other.to_string_lossy().into_owned()));
         for kind in Kind::ALL {
             assert_eq!(c.connect(kind).unwrap().state, State::Ok);
-            let original = fs::read_to_string(c.file(kind)).unwrap();
-            assert!(!original.contains(DATA_DIR_ENV));
+            let written = fs::read_to_string(c.file(kind)).unwrap();
+            let written_dir = match kind {
+                Kind::Claude => {
+                    let v: Value = serde_json::from_str(&written).unwrap();
+                    v["mcpServers"][NAME]["env"][DATA_DIR_ENV].as_str().unwrap().to_owned()
+                }
+                Kind::Codex => {
+                    let t: toml::Table = written.parse().unwrap();
+                    t["mcp_servers"][NAME]["env"][DATA_DIR_ENV].as_str().unwrap().to_owned()
+                }
+            };
+            assert_eq!(written_dir, expected_current);
             assert!(matches!(pinned.status(kind).state, State::Other { .. }));
-            assert_eq!(fs::read_to_string(c.file(kind)).unwrap(), original);
+            assert_eq!(fs::read_to_string(c.file(kind)).unwrap(), written);
 
             let mut same = c.clone();
             same.setup.env.push((DATA_DIR_ENV.into(), current.to_string_lossy().into_owned()));
@@ -507,6 +574,156 @@ mod tests {
             assert_eq!(pinned.connect(kind).unwrap().state, State::Ok);
             assert!(matches!(c.status(kind).state, State::Other { .. }));
             assert!(matches!(same.status(kind).state, State::Other { .. }));
+
+            // Existing entries without the env var stay connected only for the default folder.
+            let without_env = match kind {
+                Kind::Claude => serde_json::to_string_pretty(&json!({
+                    "mcpServers": { NAME: { "type": "stdio", "command": c.setup.command, "args": c.setup.args, "env": {} } }
+                })).unwrap(),
+                Kind::Codex => format!(
+                    "[mcp_servers.{NAME}]\ncommand = {}\nargs = [\"--mcp\"]\nenv = {{  }}\n",
+                    toml(&c.setup.command)
+                ),
+            };
+            fs::write(c.file(kind), &without_env).unwrap();
+            assert_eq!(c.status(kind).state, State::Ok);
+            assert_eq!(fs::read_to_string(c.file(kind)).unwrap(), without_env);
+            assert!(matches!(pinned.status(kind).state, State::Other { .. }));
+        }
+    }
+
+    #[test]
+    fn relative_data_dir_needs_reconnect_in_json_and_toml() {
+        let (_tmp, mut c) = fixture();
+        let cwd = std::env::current_dir().unwrap();
+        let abs_cwd = strip_verbatim_prefix(&abs_env_path(&cwd).to_string_lossy());
+        c.default_dir = Some(cwd);
+
+        let write_env = |kind: Kind, pairs: &[(&str, &str)]| {
+            let text = match kind {
+                Kind::Claude => {
+                    let env: Map<String, Value> = pairs
+                        .iter()
+                        .map(|(k, v)| ((*k).into(), Value::String((*v).into())))
+                        .collect();
+                    serde_json::to_string_pretty(&json!({
+                        "mcpServers": { NAME: { "type": "stdio", "command": c.setup.command, "args": c.setup.args, "env": env } }
+                    }))
+                    .unwrap()
+                }
+                Kind::Codex => {
+                    let env = pairs
+                        .iter()
+                        .map(|(k, v)| format!("{k} = {}", toml(v)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "[mcp_servers.{NAME}]\ncommand = {}\nargs = [\"--mcp\"]\nenv = {{ {env} }}\n",
+                        toml(&c.setup.command)
+                    )
+                }
+            };
+            fs::write(c.file(kind), &text).unwrap();
+            text
+        };
+
+        for kind in Kind::ALL {
+            if let Some(parent) = c.file(kind).parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            for env in [
+                &[(DATA_DIR_ENV, ".")][..],
+                &[(DATA_DIR_ENV, "relative/data")][..],
+                &[(LEGACY_DATA_DIR_ENV, ".")][..],
+                &[(DATA_DIR_ENV, "  "), (LEGACY_DATA_DIR_ENV, ".")][..],
+                &[(DATA_DIR_ENV, "."), (LEGACY_DATA_DIR_ENV, abs_cwd.as_str())][..],
+            ] {
+                let raw = write_env(kind, env);
+                assert!(
+                    matches!(c.status(kind).state, State::Other { .. }),
+                    "expected Other for {kind:?} env {env:?}"
+                );
+                assert_eq!(fs::read_to_string(c.file(kind)).unwrap(), raw);
+            }
+
+            // Absolute MARKLORE_DATA_DIR overrides a relative legacy FOLIO_DATA_DIR.
+            write_env(kind, &[(DATA_DIR_ENV, abs_cwd.as_str()), (LEGACY_DATA_DIR_ENV, ".")]);
+            assert_eq!(c.status(kind).state, State::Ok);
+
+            // Reconnecting replaces a relative entry with the absolute path.
+            write_env(kind, &[(DATA_DIR_ENV, ".")]);
+            assert!(matches!(c.status(kind).state, State::Other { .. }));
+            assert_eq!(c.connect(kind).unwrap().state, State::Ok);
+            let updated = fs::read_to_string(c.file(kind)).unwrap();
+            let written_dir = match kind {
+                Kind::Claude => {
+                    let v: Value = serde_json::from_str(&updated).unwrap();
+                    v["mcpServers"][NAME]["env"][DATA_DIR_ENV].as_str().unwrap().to_owned()
+                }
+                Kind::Codex => {
+                    let t: toml::Table = updated.parse().unwrap();
+                    t["mcp_servers"][NAME]["env"][DATA_DIR_ENV].as_str().unwrap().to_owned()
+                }
+            };
+            assert_eq!(written_dir, abs_cwd);
+        }
+    }
+
+    #[test]
+    fn moving_app_or_switching_portable_folder_renews_written_path() {
+        let (tmp, mut c) = fixture();
+        let default_dir = tmp.path().join("appdata");
+        let portable_dir = tmp.path().join("portable");
+        fs::create_dir(&default_dir).unwrap();
+        fs::create_dir(&portable_dir).unwrap();
+        c.default_dir = Some(default_dir.clone());
+
+        let moved_cmd = tmp.path().join("moved").join("marklore-mcp.exe");
+        let mut portable = c.clone();
+        portable.setup.env.push((DATA_DIR_ENV.into(), portable_dir.to_string_lossy().into_owned()));
+        let mut moved = c.clone();
+        moved.setup.command = moved_cmd.to_string_lossy().into_owned();
+        moved.setup.args = Vec::new();
+        moved.setup.env.push((DATA_DIR_ENV.into(), portable_dir.to_string_lossy().into_owned()));
+
+        let read_entry = |kind: Kind, path: &Path| {
+            let text = fs::read_to_string(path).unwrap();
+            match kind {
+                Kind::Claude => {
+                    let v: Value = serde_json::from_str(&text).unwrap();
+                    let e = &v["mcpServers"][NAME];
+                    (
+                        e["command"].as_str().unwrap().to_owned(),
+                        e["env"][DATA_DIR_ENV].as_str().unwrap().to_owned(),
+                    )
+                }
+                Kind::Codex => {
+                    let t: toml::Table = text.parse().unwrap();
+                    let e = &t["mcp_servers"][NAME];
+                    (
+                        e["command"].as_str().unwrap().to_owned(),
+                        e["env"][DATA_DIR_ENV].as_str().unwrap().to_owned(),
+                    )
+                }
+            }
+        };
+
+        let expected_default = strip_verbatim_prefix(&abs_env_path(&default_dir).to_string_lossy());
+        let expected_portable = strip_verbatim_prefix(&abs_env_path(&portable_dir).to_string_lossy());
+        for kind in Kind::ALL {
+            assert_eq!(c.connect(kind).unwrap().state, State::Ok);
+            assert_eq!(read_entry(kind, &c.file(kind)).1, expected_default);
+
+            assert!(matches!(portable.status(kind).state, State::Other { .. }));
+            assert_eq!(portable.connect(kind).unwrap().state, State::Ok);
+            assert_eq!(read_entry(kind, &c.file(kind)).1, expected_portable);
+
+            assert!(matches!(moved.status(kind).state, State::Other { .. }));
+            assert_eq!(moved.connect(kind).unwrap().state, State::Ok);
+            assert_eq!(
+                read_entry(kind, &c.file(kind)),
+                (moved.setup.command.clone(), expected_portable.clone())
+            );
         }
     }
 
