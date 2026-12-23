@@ -1868,4 +1868,221 @@ mod suite {
         vcx.run_until_parked();
         assert_eq!(vcx.update(|_, cx| shell.read(cx).tree.as_ref().unwrap().selected_row.clone()), Some(lib));
     }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn tree_refresh_keeps_name_prompt_across_refresh_and_move_and_cancels_when_gone() {
+        use gpui::EntityInputHandler as _;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = TempDir(
+            marklore_core::paths::canonical_temp_dir()
+                .join(format!("marklore-tree-editing-refresh-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&base.0);
+        let lib = base.0.join("lib");
+        let sub = lib.join("sub");
+        let sub2 = lib.join("sub2");
+        let sub3 = lib.join("sub3");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.md"), "# A\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::find::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            crate::treedialogs::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = base.0.join("settings.cfg");
+        let lib_for_view = lib.clone();
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-edit", 100, settings_path, window, cx);
+            s.sidebar_visible = true;
+            let mut roots = LibraryRoots::default();
+            roots.add(lib_for_view);
+            let mut tree = Tree::new(roots, cx);
+            tree.refresh_all(&[], cx);
+            s.tree = Some(tree);
+            s
+        });
+        vcx.simulate_resize(gpui::size(px(1280.0), px(360.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.tree.as_mut().unwrap().toggle_child(sub.clone(), cx);
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+
+        // Case A: CreateNote box survives refresh_all, follows external folder rename, and cancels when deleted.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_name_prompt(crate::treedialogs::NamePromptKind::CreateNote, sub.clone(), "", w, cx);
+                let inp = s.tree_input.clone();
+                inp.update(cx, |f, cx| f.replace_text_in_range(None, "hello", w, cx));
+                assert!(s.tree_input.read(cx).is_focused(w));
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.toast = None;
+                s.tree.as_mut().unwrap().refresh_all(&[], cx);
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let s = shell.read(cx);
+            assert_eq!(
+                s.tree.as_ref().unwrap().editing,
+                Some(TreeEditing::New { parent: sub.clone(), child: false })
+            );
+            assert!(matches!(
+                &s.tree_dialog,
+                Some(crate::treedialogs::TreeDialog::NamePrompt { folder, .. }) if *folder == sub
+            ));
+            assert_eq!(s.tree_input.read(cx).text, "hello");
+            assert!(s.tree_input.read(cx).is_focused(w));
+        });
+
+        std::fs::rename(&sub, &sub2).unwrap();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.on_disk_batch(
+                    crate::watch::Batch {
+                        renames: vec![(sub.clone(), sub2.clone())],
+                        ..crate::watch::Batch::default()
+                    },
+                    w,
+                    cx,
+                );
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let s = shell.read(cx);
+            assert_eq!(
+                s.tree.as_ref().unwrap().editing,
+                Some(TreeEditing::New { parent: sub2.clone(), child: false })
+            );
+            assert!(matches!(
+                &s.tree_dialog,
+                Some(crate::treedialogs::TreeDialog::NamePrompt { folder, .. }) if *folder == sub2
+            ));
+            assert_eq!(s.tree_input.read(cx).text, "hello");
+            assert!(s.tree_input.read(cx).is_focused(w));
+        });
+
+        std::fs::remove_dir_all(&sub2).unwrap();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.toast = None;
+                s.tree.as_mut().unwrap().refresh_all(&[], cx);
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert!(s.tree.as_ref().unwrap().editing.is_none());
+            assert!(s.tree_dialog.is_none());
+            assert!(s.toast.is_none());
+            assert!(!s.tree_input.read(cx).is_focused(w));
+        });
+
+        // Case B: Rename box survives refresh_all, follows folder move in refresh_all, and cancels when deleted.
+        std::fs::create_dir_all(&sub).unwrap();
+        let note_b = sub.join("b.md");
+        std::fs::write(&note_b, "# B\n").unwrap();
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| {
+                let tree = s.tree.as_mut().unwrap();
+                tree.refresh_all(&[], cx);
+                tree.toggle_child(sub.clone(), cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_name_prompt(
+                    crate::treedialogs::NamePromptKind::Rename { old_name: "b.md".into(), is_dir: false },
+                    sub.clone(),
+                    "b.md",
+                    w,
+                    cx,
+                );
+                let inp = s.tree_input.clone();
+                inp.update(cx, |f, cx| f.set_text("draft-name", cx));
+                s.toast = None;
+                s.tree.as_mut().unwrap().refresh_all(&[], cx);
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let s = shell.read(cx);
+            assert_eq!(s.tree.as_ref().unwrap().editing, Some(TreeEditing::Rename(note_b.clone())));
+            assert_eq!(s.tree_input.read(cx).text, "draft-name");
+            assert!(s.tree_input.read(cx).is_focused(w));
+        });
+
+        std::fs::rename(&sub, &sub3).unwrap();
+        let note_b3 = sub3.join("b.md");
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.tree.as_mut().unwrap().refresh_all(&[(sub.clone(), sub3.clone())], cx);
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let s = shell.read(cx);
+            assert_eq!(s.tree.as_ref().unwrap().editing, Some(TreeEditing::Rename(note_b3.clone())));
+            assert!(matches!(
+                &s.tree_dialog,
+                Some(crate::treedialogs::TreeDialog::NamePrompt {
+                    kind: crate::treedialogs::NamePromptKind::Rename { old_name, .. },
+                    folder,
+                    ..
+                }) if *folder == sub3 && old_name == "b.md"
+            ));
+            assert_eq!(s.tree_input.read(cx).text, "draft-name");
+            assert!(s.tree_input.read(cx).is_focused(w));
+        });
+
+        std::fs::remove_file(&note_b3).unwrap();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.toast = None;
+                s.tree.as_mut().unwrap().refresh_all(&[], cx);
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert!(s.tree.as_ref().unwrap().editing.is_none());
+            assert!(s.tree_dialog.is_none());
+            assert!(s.toast.is_none());
+            assert!(!s.tree_input.read(cx).is_focused(w));
+        });
+    }
 }

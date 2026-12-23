@@ -851,19 +851,23 @@ impl Shell {
         let tabs: Vec<(PathBuf, bool, Vec<PathBuf>)> = self
             .tabs
             .iter()
-            .filter(|t| !t.untitled)
-            .filter_map(|t| {
-                let ed = t.editor()?.read(cx);
-                let watch_path = if ed.is_generated_index() {
-                    t.path.join("_")
+            .filter(|t| !t.untitled && !t.is_start())
+            .map(|t| {
+                if let Some(ed) = t.editor().map(|e| e.read(cx)) {
+                    let watch_path = if ed.is_generated_index() {
+                        t.path.join("_")
+                    } else {
+                        t.path.clone()
+                    };
+                    (watch_path, ed.is_index_view(), ed.loaded_index_subfolders())
                 } else {
-                    t.path.clone()
-                };
-                Some((
-                    watch_path,
-                    ed.is_index_view(),
-                    ed.loaded_index_subfolders(),
-                ))
+                    let watch_path = if t.is_generated_folder(cx) {
+                        t.path.join("_")
+                    } else {
+                        t.path.clone()
+                    };
+                    (watch_path, false, Vec::new())
+                }
             })
             .collect();
         let mut want = desired_disk_watches(&roots, &tabs);
@@ -945,7 +949,7 @@ impl Shell {
             .tabs
             .iter()
             .map(|t| {
-                if t.editor().is_some() && !t.is_generated_folder(cx) {
+                if !t.is_start() && !t.untitled && !t.is_generated_folder(cx) {
                     t.path.clone()
                 } else {
                     PathBuf::new()
@@ -953,8 +957,8 @@ impl Shell {
             })
             .collect();
         let plan = plan(&batch, &roots, &paths);
-        self.reread_lazy_headings(&batch, cx);
         let mut moved_pairs = Vec::new();
+        let mut moved_lazy_index_ids = Vec::new();
         let mut root_changed = false;
         for (ix, to) in &plan.moved {
             let next_root = self.library_root_for(to).map(Path::to_owned);
@@ -972,8 +976,25 @@ impl Shell {
                 tab.invalidate_index_heading();
                 tab.sync_index_heading(cx);
                 self.attach_missing_library_index(&ed, cx);
+            } else if tab.is_lazy() {
+                let was_index = tab.is_index_page();
+                moved_pairs.push((tab.path.clone(), to.clone()));
+                tab.remap_lazy_path(to.clone());
+                let is_index = tab.is_index_page();
+                if was_index || is_index {
+                    if let Some(fd) = tab.lazy_state().and_then(|st| st.file_draft.as_ref()) {
+                        tab.index_heading = is_index
+                            .then(|| marklore_core::treeops::leading_heading(&fd.text).map(|h| h.title))
+                            .flatten();
+                    } else if !is_index {
+                        tab.index_heading = None;
+                    } else {
+                        moved_lazy_index_ids.push(tab.id);
+                    }
+                }
             }
         }
+        self.reread_lazy_headings(&batch, &moved_lazy_index_ids, cx);
         // One at a time: a second rename may start where the first one ended.
         for (from, to) in &plan.followed {
             let step = [(from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned())];
@@ -987,14 +1008,29 @@ impl Shell {
             self.follow_active_tree(cx);
             self.recent_moved(&moved_pairs);
             self.follow_disk(cx);
+            self.schedule_session_save(cx);
+            cx.notify();
         } else if batch.rescan {
             // A folder may now be watched another way than before.
             self.follow_disk(cx);
         }
         let mut extra_folders = BTreeSet::new();
         let mut parent_rows = Vec::new();
+        let mut moved_tree_dirs = Vec::new();
+        if !batch.renames.is_empty() {
+            let moves_str: Vec<(String, String)> = batch
+                .renames
+                .iter()
+                .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
+                .collect();
+            crate::tree::remap_name_prompt(&mut self.tree_dialog, &moves_str);
+            if let Some(tree) = self.tree.as_mut() {
+                moved_tree_dirs = tree.follow_moves(&batch.renames);
+            }
+        }
         if !plan.relist_all && let Some(tree) = self.tree.as_ref() {
             extra_folders = plan.relist.clone();
+            extra_folders.extend(moved_tree_dirs);
             if let Some(outside) = &tree.outside {
                 extra_folders.extend(outside_relist(outside, &roots, &batch.changes));
             }
@@ -1108,7 +1144,7 @@ impl Shell {
 
     /// Reads the headings of the index pages `batch` touched again, off the
     /// UI thread, for tabs that have not loaded their page yet.
-    fn reread_lazy_headings(&self, batch: &Batch, cx: &mut Context<Self>) {
+    fn reread_lazy_headings(&self, batch: &Batch, moved_ids: &[crate::tabs::TabId], cx: &mut Context<Self>) {
         let touched = |path: &Path| {
             batch.rescan
                 || batch.changes.iter().any(|c| {
@@ -1119,7 +1155,7 @@ impl Shell {
             .tabs
             .iter()
             .filter(|t| t.is_index_page() && t.lazy_state().is_some_and(|st| st.file_draft.is_none()))
-            .filter(|t| touched(&t.path))
+            .filter(|t| moved_ids.contains(&t.id) || touched(&t.path))
             .map(|t| (t.id, t.path.clone(), self.library_root_for(&t.path).map(Path::to_path_buf)))
             .collect();
         if pages.is_empty() {
@@ -2814,5 +2850,148 @@ mod tests {
         let _ = std::fs::remove_dir(&shared);
         #[cfg(not(windows))]
         let _ = std::fs::remove_file(&shared);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn external_folder_rename_moves_loaded_unloaded_and_draft_tabs_and_missing_draft_keeps_text() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-lazy-rename", &SEQ);
+        let base = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
+        let lib = base.join("lib");
+        let old_dir = lib.join("old_dir");
+        let new_dir = lib.join("new_dir");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let loaded = old_dir.join("loaded.md");
+        let clean_lazy = old_dir.join("clean_lazy.md");
+        let draft_lazy = old_dir.join("draft_lazy.md");
+        std::fs::write(&loaded, "# Loaded\n").unwrap();
+        std::fs::write(&clean_lazy, "# Clean\n").unwrap();
+        std::fs::write(&draft_lazy, "# Disk\n").unwrap();
+
+        let make_state = |path: PathBuf, file_draft| crate::session::TabState {
+            path,
+            mode: crate::modes::Mode::Read,
+            block: 0,
+            offset_y: 0.0,
+            caret: None,
+            source_top: None,
+            folds: Vec::new(),
+            details: None,
+            generated: false,
+            group_id: None,
+            draft: None,
+            file_draft,
+        };
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let (loaded_id, clean_id, draft_id) = shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![loaded.clone()], w, cx);
+                let loaded_id = s.tabs.last().unwrap().id;
+                let clean_tab = s.make_lazy_tab(clean_lazy.clone(), make_state(clean_lazy.clone(), None), cx);
+                let clean_id = clean_tab.id;
+                let draft_tab = s.make_lazy_tab(
+                    draft_lazy.clone(),
+                    make_state(
+                        draft_lazy.clone(),
+                        Some(crate::session::FileDraftState {
+                            text: "# Draft\n\nunsaved\n".into(),
+                            base: "# Disk\n".into(),
+                        }),
+                    ),
+                    cx,
+                );
+                let draft_id = draft_tab.id;
+                s.tabs.push(clean_tab);
+                s.tabs.push(draft_tab);
+                (loaded_id, clean_id, draft_id)
+            })
+            .unwrap();
+
+        std::fs::rename(&old_dir, &new_dir).unwrap();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.on_disk_batch(
+                    Batch {
+                        renames: vec![(old_dir.clone(), new_dir.clone())],
+                        ..Batch::default()
+                    },
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        shell
+            .update(&mut cx, |s, w, cx| {
+                let l_ix = s.tabs.iter().position(|t| t.id == loaded_id).unwrap();
+                let c_ix = s.tabs.iter().position(|t| t.id == clean_id).unwrap();
+                let d_ix = s.tabs.iter().position(|t| t.id == draft_id).unwrap();
+                assert_eq!(s.tabs[l_ix].path, new_dir.join("loaded.md"));
+                assert_eq!(s.tabs[l_ix].editor().unwrap().read(cx).file, new_dir.join("loaded.md"));
+                assert!(s.tabs[c_ix].is_lazy());
+                assert_eq!(s.tabs[c_ix].path, new_dir.join("clean_lazy.md"));
+                assert_eq!(s.tabs[c_ix].lazy_state().unwrap().path, new_dir.join("clean_lazy.md"));
+                assert!(s.tabs[d_ix].is_lazy());
+                assert_eq!(s.tabs[d_ix].path, new_dir.join("draft_lazy.md"));
+                assert_eq!(s.tabs[d_ix].lazy_state().unwrap().path, new_dir.join("draft_lazy.md"));
+                assert_eq!(
+                    s.tabs[d_ix].lazy_state().unwrap().file_draft.as_ref().unwrap().text,
+                    "# Draft\n\nunsaved\n"
+                );
+
+                let c_ed = s.hydrate_tab(c_ix, w, cx).unwrap();
+                assert_eq!(c_ed.read(cx).file_text(), "# Clean\n");
+                let d_ed = s.hydrate_tab(d_ix, w, cx).unwrap();
+                assert_eq!(d_ed.read(cx).file_text(), "# Draft\n\nunsaved\n");
+                assert!(s.tabs[d_ix].dirty);
+                assert!(!s.disk.conflicts.contains_key(&d_ed.entity_id()));
+
+                // Missing file: a lazy draft tab keeps its text; a clean lazy tab is removed.
+                let gone_draft = new_dir.join("gone_draft.md");
+                let gone_clean = new_dir.join("gone_clean.md");
+                let gd_tab = s.make_lazy_tab(
+                    gone_draft.clone(),
+                    make_state(
+                        gone_draft,
+                        Some(crate::session::FileDraftState {
+                            text: "# Gone Draft\n\nkeep me\n".into(),
+                            base: "# Disk\n".into(),
+                        }),
+                    ),
+                    cx,
+                );
+                let gd_id = gd_tab.id;
+                let gc_tab = s.make_lazy_tab(gone_clean.clone(), make_state(gone_clean, None), cx);
+                let gc_id = gc_tab.id;
+                let gd_ix = s.tabs.len();
+                s.tabs.push(gd_tab);
+                let gc_ix = s.tabs.len();
+                s.tabs.push(gc_tab);
+
+                assert_eq!(s.ensure_tab_hydrated_for_activate(gd_ix, w, cx), Some(gd_ix));
+                let gd_pos = s.tabs.iter().position(|t| t.id == gd_id).unwrap();
+                assert!(s.tabs[gd_pos].untitled);
+                assert!(s.tabs[gd_pos].dirty);
+                assert_eq!(
+                    s.tabs[gd_pos].editor().unwrap().read(cx).file_text(),
+                    "# Gone Draft\n\nkeep me\n"
+                );
+
+                s.toast = None;
+                let _ = s.ensure_tab_hydrated_for_activate(gc_ix, w, cx);
+                assert!(s.tabs.iter().all(|t| t.id != gc_id));
+                assert!(s.toast.is_some());
+            })
+            .unwrap();
+        drop(cx);
     }
 }

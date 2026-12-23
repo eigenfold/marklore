@@ -16,6 +16,100 @@ use crate::motion;
 use crate::shell::Shell;
 use crate::theme::Palette;
 
+impl TreeEditing {
+    pub(crate) fn target_path(&self) -> &Path {
+        match self {
+            Self::Rename(p) => p,
+            Self::New { parent, .. } => parent,
+        }
+    }
+
+    pub(crate) fn remap(&mut self, moves: &[(String, String)]) {
+        match self {
+            Self::Rename(p) => {
+                *p = PathBuf::from(marklore_core::treeops::moved_path_of(&p.to_string_lossy(), moves));
+            }
+            Self::New { parent, .. } => {
+                *parent = PathBuf::from(marklore_core::treeops::moved_path_of(&parent.to_string_lossy(), moves));
+            }
+        }
+    }
+}
+
+pub(crate) fn remap_name_prompt(
+    dlg: &mut Option<crate::treedialogs::TreeDialog>,
+    moves: &[(String, String)],
+) {
+    if moves.is_empty() {
+        return;
+    }
+    let Some(crate::treedialogs::TreeDialog::NamePrompt { kind, folder, .. }) = dlg.as_mut() else {
+        return;
+    };
+    let old_folder = folder.clone();
+    *folder = PathBuf::from(marklore_core::treeops::moved_path_of(&old_folder.to_string_lossy(), moves));
+    match kind {
+        crate::treedialogs::NamePromptKind::Rename { old_name, .. } => {
+            let next = PathBuf::from(marklore_core::treeops::moved_path_of(
+                &old_folder.join(&*old_name).to_string_lossy(),
+                moves,
+            ));
+            if let Some(name) = next.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                *old_name = name;
+            }
+        }
+        crate::treedialogs::NamePromptKind::CreateChildPage { under_name } => {
+            let next = PathBuf::from(marklore_core::treeops::moved_path_of(
+                &old_folder.join(&*under_name).to_string_lossy(),
+                moves,
+            ));
+            if let Some(name) = next.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                *under_name = name;
+            }
+        }
+        crate::treedialogs::NamePromptKind::CreateNote
+        | crate::treedialogs::NamePromptKind::CreateFolder => {}
+    }
+}
+
+pub(super) fn sync_name_prompt_with_editing(
+    dlg: &mut Option<crate::treedialogs::TreeDialog>,
+    editing: &TreeEditing,
+) {
+    let Some(crate::treedialogs::TreeDialog::NamePrompt { kind, folder, .. }) = dlg.as_mut() else {
+        return;
+    };
+    match (editing, kind) {
+        (TreeEditing::Rename(path), crate::treedialogs::NamePromptKind::Rename { old_name, .. }) => {
+            if let Some(parent) = path.parent() {
+                *folder = parent.to_path_buf();
+            }
+            if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                *old_name = name;
+            }
+        }
+        (
+            TreeEditing::New { parent, child: true },
+            crate::treedialogs::NamePromptKind::CreateChildPage { under_name },
+        ) => {
+            if let Some(dir) = parent.parent() {
+                *folder = dir.to_path_buf();
+            }
+            if let Some(name) = parent.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                *under_name = name;
+            }
+        }
+        (
+            TreeEditing::New { parent, child: false },
+            crate::treedialogs::NamePromptKind::CreateNote
+            | crate::treedialogs::NamePromptKind::CreateFolder,
+        ) => {
+            *folder = parent.clone();
+        }
+        _ => {}
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum TreePressTarget {
     Unlisted(PathBuf),
@@ -229,7 +323,7 @@ fn populate_visible_row_bounds(state: &Shell, list_bounds: Bounds<Pixels>) {
     unlisted_bounds.clear();
     for ix in first..end.min(tree.rows.len()) {
         let row = &tree.rows[ix];
-        let renaming = matches!(&tree.editing, Some(TreeEditing::Rename(p)) if *p == row.entry.path);
+        let renaming = matches!(&tree.editing, Some(TreeEditing::Rename(p)) if marklore_core::backlinks::same_path(p, &row.entry.path));
         if row.input || renaming {
             continue;
         }
@@ -258,7 +352,7 @@ fn tree_row_press_target(
 ) -> Option<TreePressTarget> {
     let tree = state.tree.as_ref()?;
     let row = tree.rows.get(ix)?;
-    let renaming = matches!(&tree.editing, Some(TreeEditing::Rename(p)) if *p == row.entry.path);
+    let renaming = matches!(&tree.editing, Some(TreeEditing::Rename(p)) if marklore_core::backlinks::same_path(p, &row.entry.path));
     if row.input || renaming || pos.x < list_bounds.origin.x + row_indent(tree, ix) {
         return None;
     }
@@ -341,7 +435,7 @@ fn handle_tree_row_right_click(
     shell.update(cx, |shell, cx| {
         let Some((rpath, top)) = shell.tree.as_ref().and_then(|t| {
             let row = t.rows.get(ix)?;
-            let renaming = matches!(&t.editing, Some(TreeEditing::Rename(p)) if *p == row.entry.path);
+            let renaming = matches!(&t.editing, Some(TreeEditing::Rename(p)) if marklore_core::backlinks::same_path(p, &row.entry.path));
             if row.separator || row.input || renaming {
                 return None;
             }
