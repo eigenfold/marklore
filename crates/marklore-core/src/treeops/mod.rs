@@ -3,6 +3,7 @@
 //! `desktop/files.mjs`, `desktop/note-names.mjs`, `desktop/folder-index.mjs`,
 //! `desktop/link-rewrite.mjs`, and `desktop/note-moves.mjs`.
 
+mod dir_io;
 mod fs_io;
 mod index_text;
 mod link_rewrite;
@@ -14,6 +15,10 @@ mod unify_repair;
 #[cfg(test)]
 mod tests;
 
+pub use dir_io::{
+    RemoveDirCheckedError, RenameCheckedError, mark_hidden, remove_dir_all_matching_identity,
+    rename_no_replace_matching_identity,
+};
 pub use fs_io::{
     AffectedNote, AppliedDraftPatch, CreatedFolderWithIndex, DraftPatch, DraftUndoRecord, ParentIndexChange,
     FileIdentity, FileRewriteRecord, FolderCreateError, FolderOption, LinkScope, OpOutcome,

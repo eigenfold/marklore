@@ -58,7 +58,6 @@ pub mod refdefs;
 pub mod rules;
 pub mod select;
 pub mod selfupdate;
-#[cfg_attr(windows, allow(unsafe_code))]
 pub mod showcase;
 pub mod slug;
 pub mod system_fonts;
