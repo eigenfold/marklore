@@ -194,7 +194,11 @@ pub(super) fn roll_back_writes(
             drift.remaining_writes.push(rec.clone());
             continue;
         };
-        match restore_written(&w.now_path, expected_after_id, &w.after_bytes, &w.before_bytes) {
+        let result = restore_written(&w.now_path, expected_after_id, &w.after_bytes, &w.before_bytes);
+        if result.is_err() {
+            drift.report.unrestored_ids.insert(w.now_path.clone(), expected_after_id.clone());
+        }
+        match result {
             Ok(restored) => {
                 drift.rolled_back_ids.push((w.now_path.clone(), restored.id));
                 drift.report.kept_asides.extend(restored.kept_aside);
@@ -233,7 +237,7 @@ pub(super) fn roll_back_moves(
             .map(|(_, id)| id.as_ref())
             .unwrap_or(id.as_ref());
         if relocate_path_checked(dst, src, expected).is_err() {
-            drift.report.failed_moves.push(file_label(dst));
+            drift.report.failed_move(src, dst, expected);
             remaining_moves.push((src.clone(), dst.clone()));
             remaining_ids.push(expected.cloned());
         } else {
@@ -256,7 +260,13 @@ pub(super) fn roll_back_moves(
 #[derive(Debug)]
 pub enum BatchError {
     Failed(String),
-    Incomplete { message: String, undo: Option<Box<UndoBatch>> },
+    Incomplete {
+        message: String,
+        undo: Option<Box<UndoBatch>>,
+        /// Confirmed at their destinations even if the undo record could not be saved.
+        moves: Vec<(PathBuf, PathBuf)>,
+        case_twins: CaseTwins,
+    },
 }
 
 impl From<String> for BatchError {
@@ -322,15 +332,10 @@ fn batch_error(
         && let Err(e) = batch.save_locked(lmp)
     {
         let msg = drift.report.format_unsaved_error(&drift.file, reason, &e.to_string());
-        return BatchError::Incomplete {
-            message: UndoBatch::invalidate_preflight(lmp, msg),
-            undo: None,
-        };
+        return drift.report.incomplete(UndoBatch::invalidate_preflight(lmp, msg), None);
     }
-    BatchError::Incomplete {
-        message: drift.report.format_kept_error(&drift.file, reason),
-        undo: Some(Box::new(batch)),
-    }
+    let message = drift.report.format_kept_error(&drift.file, reason);
+    drift.report.incomplete(message, Some(Box::new(batch)))
 }
 
 /// Writes `disk_writes` in order. A file found changed by another program
@@ -1000,12 +1005,37 @@ pub(super) struct RollbackReport {
     pub(super) skipped_modified: Vec<String>,
     pub(super) failed_files: Vec<String>,
     pub(super) failed_moves: Vec<String>,
+    /// An atomic rewrite replaced the moved file and could not be put back.
+    pub(super) unrestored_ids: HashMap<PathBuf, FileIdentity>,
+    pub(super) stayed_moved: Vec<(PathBuf, PathBuf)>,
     /// Full paths of files moved aside that could not go back, where they
     /// are now: a folder moved back takes them along.
     pub(super) kept_asides: Vec<PathBuf>,
 }
 
 impl RollbackReport {
+    fn failed_move(&mut self, from: &Path, to: &Path, expected: Option<&FileIdentity>) {
+        self.failed_moves.push(file_label(to));
+        // An in-place edit can prevent a move back. A missing or replaced
+        // destination can too, but only the edited file is still ours.
+        let expected = self.unrestored_ids.get(to).or(expected);
+        if let Some(actual) = path_identity(to)
+            && expected.is_some_and(|id| id.same_entry(&actual))
+        {
+            self.stayed_moved.push((from.to_owned(), to.to_owned()));
+        }
+    }
+
+    fn incomplete(mut self, message: String, undo: Option<Box<UndoBatch>>) -> BatchError {
+        self.stayed_moved.reverse();
+        BatchError::Incomplete {
+            message,
+            undo,
+            case_twins: CaseTwins::read(self.stayed_moved.iter().map(|(from, _)| from)),
+            moves: self.stayed_moved,
+        }
+    }
+
     pub(super) fn is_clean(&self) -> bool {
         self.skipped_modified.is_empty()
             && self.failed_files.is_empty()
@@ -1021,6 +1051,16 @@ impl RollbackReport {
             {
                 *aside = to.join(rest);
             }
+        }
+    }
+
+    fn undo_error(self, path: &Path, err: &str) -> BatchError {
+        let message = self.format_undo_error(&file_label(path), err);
+        if self.is_clean() {
+            BatchError::Failed(message)
+        } else {
+            // The caller already owns the batch to retry.
+            self.incomplete(message, None)
         }
     }
 
@@ -1114,7 +1154,11 @@ pub(super) fn rollback_undo(
             report.failed_files.push(file_label(&entry.path));
             continue;
         };
-        match restore_written(&entry.path, expected_id, &entry.undo_output_bytes, &entry.pre_undo_bytes) {
+        let result = restore_written(&entry.path, expected_id, &entry.undo_output_bytes, &entry.pre_undo_bytes);
+        if result.is_err() {
+            report.unrestored_ids.insert(entry.path.clone(), expected_id.clone());
+        }
+        match result {
             Ok(restored) => {
                 rolled_back_ids.push((entry.path.clone(), restored.id));
                 report.kept_asides.extend(restored.kept_aside);
@@ -1136,7 +1180,7 @@ pub(super) fn rollback_undo(
             .map(|(_, id)| id.as_ref())
             .unwrap_or(mv.moved_id.as_ref());
         if relocate_path_checked(&mv.to, &mv.from, expected_mv_id).is_err() {
-            report.failed_moves.push(file_label(&mv.to));
+            report.failed_move(&mv.from, &mv.to, expected_mv_id);
         } else {
             report.follow_move(&mv.to, &mv.from);
         }
@@ -1168,7 +1212,7 @@ pub fn undo_last_move_recoverable(
     batch: &mut UndoBatch,
     drafts: &HashMap<String, String>,
     backups: &Path,
-) -> Result<(OpOutcome, Vec<String>), String> {
+) -> Result<(OpOutcome, Vec<String>), BatchError> {
     let _lock = lock_tree_writes();
     undo_last_move_with_replacer(
         batch, drafts, backups,
@@ -1183,7 +1227,7 @@ pub(super) fn undo_last_move_with_replacer(
     backups: &Path,
     mut write_disk_draft: impl FnMut(&Path, &[u8], Option<&FileIdentity>, &[u8]) -> Result<Option<FileIdentity>, String>,
     lookup_rewrite_identity: impl Fn(&File) -> std::io::Result<Option<FileIdentity>>,
-) -> Result<(OpOutcome, Vec<String>), String> {
+) -> Result<(OpOutcome, Vec<String>), BatchError> {
     if !batch.writes.is_empty() || !batch.draft_undos.is_empty() {
         prepare_backups(backups)?;
     }
@@ -1203,12 +1247,12 @@ pub(super) fn undo_last_move_with_replacer(
                 continue;
             }
             let name = from.file_name().unwrap_or_default().to_string_lossy();
-            return Err(tf!("无法撤销：“{name}”已被修改或替换", name => name));
+            return Err(tf!("无法撤销：“{name}”已被修改或替换", name => name).into());
         }
         if !there || !free {
             let which = if there { from } else { to };
             let name = which.file_name().unwrap_or_default().to_string_lossy();
-            return Err(tf!("无法撤销：“{name}”已被移动、改名或占用", name => name));
+            return Err(tf!("无法撤销：“{name}”已被移动、改名或占用", name => name).into());
         }
         if let Some(exp) = expected {
             let actual = path_identity(to);
@@ -1233,14 +1277,14 @@ pub(super) fn undo_last_move_with_replacer(
                 });
                 if !marklore_saved_draft && !marklore_pre_undo_rewrite {
                     let name = to.file_name().unwrap_or_default().to_string_lossy();
-                    return Err(tf!("无法撤销：“{name}”已被修改或替换", name => name));
+                    return Err(tf!("无法撤销：“{name}”已被修改或替换", name => name).into());
                 }
                 move_steps.push((to.clone(), from.clone(), actual, true));
             } else {
                 move_steps.push((to.clone(), from.clone(), Some(exp.clone()), true));
             }
         } else {
-            move_steps.push((to.clone(), from.clone(), None, true));
+            move_steps.push((to.clone(), from.clone(), path_identity(to), true));
         }
     }
 
@@ -1274,7 +1318,7 @@ pub(super) fn undo_last_move_with_replacer(
         let saved_bytes = fs::read(&rec.backup)
             .map_err(|_| tf!("无法撤销：“{name}”的备份已丢失，未改动任何文件", name => name))?;
         if backups::sha256_hex(&saved_bytes) != rec.before {
-            return Err(tf!("无法撤销：“{name}”的备份内容不一致，未改动任何文件", name => name));
+            return Err(tf!("无法撤销：“{name}”的备份内容不一致，未改动任何文件", name => name).into());
         }
         let now_str = moved_path_of(&rec.path.to_string_lossy(), &all_back_str);
         let now_path = PathBuf::from(&now_str);
@@ -1314,7 +1358,7 @@ pub(super) fn undo_last_move_with_replacer(
             ) {
                 planned_draft_undos.push(PlannedDraftUndo::Draft(patch));
             } else {
-                return Err(tf!("无法撤销：“{name}”在改名后又有修改，未改动任何文件", name => name));
+                return Err(tf!("无法撤销：“{name}”在改名后又有修改，未改动任何文件", name => name).into());
             }
         } else {
             let current_bytes = fs::read(&rec.path)
@@ -1323,7 +1367,7 @@ pub(super) fn undo_last_move_with_replacer(
             let cur_hash = backups::sha256_hex(&current_bytes);
             if cur_hash == rec.after {
                 if rec.saved_id.is_none() || actual_id != rec.saved_id {
-                    return Err(tf!("无法撤销：“{name}”已被修改或替换，未改动任何文件", name => name));
+                    return Err(tf!("无法撤销：“{name}”已被修改或替换，未改动任何文件", name => name).into());
                 }
                 planned_draft_undos.push(PlannedDraftUndo::Disk {
                     now_path,
@@ -1339,7 +1383,7 @@ pub(super) fn undo_last_move_with_replacer(
             {
                 planned_draft_undos.push(PlannedDraftUndo::AlreadyReverted);
             } else {
-                return Err(tf!("无法撤销：“{name}”在改名后又有修改，未改动任何文件", name => name));
+                return Err(tf!("无法撤销：“{name}”在改名后又有修改，未改动任何文件", name => name).into());
             }
         }
     }
@@ -1350,10 +1394,8 @@ pub(super) fn undo_last_move_with_replacer(
             continue;
         }
         if let Err(e) = relocate_path_checked(from, to, exp_id.as_ref()) {
-            for mv in done.into_iter().rev() {
-                let _ = relocate_path_checked(&mv.to, &mv.from, mv.moved_id.as_ref());
-            }
-            return Err(e);
+            let rb = rollback_undo(&done, &[], &all_back_str, batch);
+            return Err(if rb.is_clean() { e.into() } else { rb.undo_error(from, &e) });
         }
         done.push(DoneMoveEntry {
             from: from.clone(),
@@ -1456,7 +1498,7 @@ pub(super) fn undo_last_move_with_replacer(
             }
             RestoreFileResult::Failed(err) => {
                 let rb = rollback_undo(&done, &restored_disk, &all_back_str, batch);
-                return Err(rb.format_undo_error(&file_label(&now_path), &err));
+                return Err(rb.undo_error(&now_path, &err));
             }
         }
     }
@@ -1500,7 +1542,7 @@ pub(super) fn undo_last_move_with_replacer(
                     }
                     Err(err) => {
                         let rb = rollback_undo(&done, &restored_disk, &all_back_str, batch);
-                        return Err(rb.format_undo_error(&file_label(&now_path), &err));
+                        return Err(rb.undo_error(&now_path, &err));
                     }
                 }
             }

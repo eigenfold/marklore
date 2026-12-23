@@ -1128,9 +1128,11 @@ pub(super) fn execute_library_rename_with_hooks(
         } else {
             base.to_string()
         };
-        // The entry's own destination changed in step1, before reference rewriting.
-        let rewritten = final_s != base;
-        (final_s != t).then_some((final_s, rewritten))
+        // The index rename already updates plain references as well as the entry.
+        (final_s != t).then(|| {
+            let rewritten = index_text::index_references(t) != index_text::index_references(&final_s);
+            (final_s, rewritten)
+        })
     };
 
     let mut index_draft_links = false;

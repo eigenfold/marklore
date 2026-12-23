@@ -99,7 +99,7 @@ impl TreeWriteQueue {
     pub(super) fn apply_batch_error(&mut self, error: treeops::BatchError) -> (String, bool) {
         match error {
             treeops::BatchError::Failed(message) => (message, false),
-            treeops::BatchError::Incomplete { message, undo } => {
+            treeops::BatchError::Incomplete { message, undo, .. } => {
                 self.last_move = undo.map(|batch| *batch);
                 self.bump_move_id();
                 (message, self.last_move.is_some())
@@ -308,8 +308,8 @@ pub(super) fn open_note_identity_changed(
     now != tab_path || rewritten_keys.contains(&treeops::path_key(now))
 }
 
-pub(super) fn outcome_move_paths(outcome: &treeops::OpOutcome) -> Vec<(String, String)> {
-    outcome.moves.iter()
+pub(super) fn move_paths(moves: &[(PathBuf, PathBuf)]) -> Vec<(String, String)> {
+    moves.iter()
         .map(|(from, to)| (from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned()))
         .collect()
 }
@@ -338,7 +338,7 @@ fn read_outcome_reloads(
         return HashMap::new();
     }
     let rewritten = outcome_rewritten_keys(outcome);
-    let moves = outcome_move_paths(outcome);
+    let moves = move_paths(&outcome.moves);
     editors.into_iter().filter_map(|(id, original)| {
         let old = original.to_string_lossy();
         let next = outcome.case_twins.moved_path(&old, &moves);
@@ -604,7 +604,8 @@ fn with_ai_err(mut msg: String, ai_err: Option<&str>) -> String {
     msg
 }
 
-fn show_batch_error(shell: &mut Shell, error: treeops::BatchError, cx: &mut Context<Shell>) {
+pub(super) fn show_batch_error(shell: &mut Shell, error: treeops::BatchError, cx: &mut Context<Shell>) {
+    shell.remap_after_rollback(&error, cx);
     let (message, can_undo) = shell.tree_queue.apply_batch_error(error);
     shell.show_toast(message, can_undo, cx);
 }
@@ -931,9 +932,8 @@ pub(crate) fn not_linked_notice(open: bool, unlinked: Option<String>) -> Option<
     unlinked.filter(|_| !open).map(|name| tf!("“{name}”已创建，但未加入目录", name => name))
 }
 pub(crate) type IndexWrite = Box<dyn FnOnce(&MovedSince) -> IndexWritten + Send>;
-/// The same for a Shell-side write: the apply runs on Shell before the queue
-/// moves on.
-pub(crate) type ShellWrite = Box<dyn FnOnce() -> ShellApply + Send>;
+/// A new note uses the library roots current at the start of its turn.
+pub(crate) type ShellWrite = Box<dyn FnOnce(Vec<PathBuf>) -> ShellApply + Send>;
 pub(crate) type ShellApply = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) + Send>;
 /// An accepted AI edit: the background check, then the apply on Shell that
 /// applies the edit and returns the report its save must make, or None when
@@ -2728,6 +2728,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             shell.show_toast(with_ai_err(applied.report(msg), ai_err.as_deref()), false, cx);
                         }
                         Err((batch, e)) => {
+                            shell.remap_after_rollback(&e, cx);
                             shell.tree_queue.restore_last_move(batch);
                             if let Some((ed_id, pending)) = index_origin
                                 && let Some(ed) =
@@ -2741,7 +2742,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     }
                                 });
                             }
-                            shell.show_toast(e, false, cx);
+                            shell.show_toast(e.to_string(), false, cx);
                         }
                     }
                     pump_tree_op_queue(shell, window, cx);
@@ -2853,7 +2854,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
         }
         TreeOpJob::AiNewNote { write } => {
             let task = cx.spawn_in(window, async move |this, cx| {
-                let apply = cx.background_executor().spawn(async move { write() }).await;
+                let apply = cx.background_executor().spawn(async move { write(ai_roots) }).await;
                 let _ = this.update_in(cx, |shell, window, cx| {
                     clear_active_task(shell, false);
                     apply(shell, window, cx);

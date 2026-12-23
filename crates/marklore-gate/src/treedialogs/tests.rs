@@ -1724,7 +1724,7 @@ mod suite {
             let outcome = treeops::execute_library_move_with_undo(
                 scope, &plan, false, true, &drafts, &root.join("backups"), None,
             ).unwrap();
-            let new_path = PathBuf::from(outcome.case_twins.moved_path(&old_path_str, &outcome_move_paths(&outcome)));
+            let new_path = PathBuf::from(outcome.case_twins.moved_path(&old_path_str, &move_paths(&outcome.moves)));
             assert_eq!(new_path, archive.join("Area").join("Note.md"));
             let (path, before, after) = outcome.disk_rewrites.iter()
                 .find(|(path, _, _)| path == &new_path).unwrap();
@@ -2194,7 +2194,7 @@ mod suite {
             report: Some(Box::new(|_: bool, _: &mut gpui::Window, _: &mut gpui::Context<crate::shell::Shell>| {})),
         });
         q.push_back(TreeOpJob::AiNewNote {
-            write: Box::new(|| {
+            write: Box::new(|_| {
                 Box::new(|_: &mut crate::shell::Shell, _: &mut gpui::Window, _: &mut gpui::Context<crate::shell::Shell>| {})
                     as crate::treedialogs::ShellApply
             }),
@@ -2206,6 +2206,35 @@ mod suite {
         assert!(!save.unwrap().is_save_close());
         assert!(matches!(q.pop_front(), Some(TreeOpJob::AiNewNote { .. })));
         assert!(!q.is_busy());
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn queued_ai_note_uses_the_nested_library_added_before_its_turn() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-ai-roots-{}", std::process::id()));
+        let outer = dir.join("Library");
+        let inner = outer.join("Nested");
+        std::fs::create_dir_all(&inner).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![outer.clone()]), false);
+        let (send, recv) = std::sync::mpsc::channel();
+        shell.update(&mut cx, |s, window, cx| {
+            let dest = inner.join("New.md");
+            assert_eq!(crate::aimarks::root_for_dest(&s.roots(), &dest), Some(outer));
+            s.tree_queue.push_back(TreeOpJob::AiNewNote {
+                write: Box::new(move |roots| {
+                    send.send(crate::aimarks::root_for_dest(&roots, &dest)).unwrap();
+                    Box::new(|_: &mut Shell, _: &mut Window, _: &mut Context<Shell>| {}) as ShellApply
+                }),
+            });
+            assert!(s.tree.as_mut().unwrap().roots.add(inner.clone()));
+            pump_tree_op_queue(s, window, cx);
+        }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(recv.try_recv().unwrap(), Some(inner));
+        drop(cx);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Image import copies into `assets` without the tree write lock: only
@@ -2363,7 +2392,9 @@ mod suite {
         assert_eq!(q.last_move_token(), Some(previous));
         let mut remaining = batch;
         remaining.links = true;
-        let incomplete = |undo| treeops::BatchError::Incomplete { message: "rollback".into(), undo };
+        let incomplete = |undo| treeops::BatchError::Incomplete {
+            message: "rollback".into(), undo, moves: Vec::new(), case_twins: Default::default(),
+        };
         assert!(q.apply_batch_error(incomplete(Some(Box::new(remaining.clone())))).1);
         assert_eq!(q.last_move(), Some(&remaining));
         assert_eq!(q.last_move_token(), Some(previous + 1));
@@ -2371,6 +2402,41 @@ mod suite {
         assert!(!q.apply_batch_error(incomplete(None)).1);
         assert_eq!(q.last_move_token(), None);
         assert_eq!(q.last_move_id(), previous + 2);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn tabs_follow_only_moves_left_after_rollback_even_without_an_undo_record() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-tab-rollback-{}", std::process::id()));
+        let from = dir.join("Folder");
+        let to = dir.join("Moved");
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, _, cx| {
+            let tabs = [
+                (from.join("A.md"), to.join("A.md")),
+                (dir.join("folder/B.md"), dir.join("folder/B.md")),
+                (dir.join("Restored.md"), dir.join("Restored.md")),
+            ].map(|(path, expected)| {
+                let ed = reload_test_editor(path.clone(), "draft\n", cx);
+                s.insert_tab(path, ed.clone(), false, cx);
+                (ed, expected)
+            });
+            show_batch_error(s, treeops::BatchError::Incomplete {
+                message: "rollback".into(),
+                undo: None,
+                moves: vec![(from, to)],
+                case_twins: treeops::CaseTwins::default().with(&dir, "folder"),
+            }, cx);
+            for (ed, expected) in tabs {
+                assert_eq!(s.tabs[s.index_of(ed.entity_id()).unwrap()].path, expected);
+                assert_eq!(ed.read(cx).file, expected);
+            }
+            assert!(s.tree_queue.last_move().is_none());
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -685,6 +685,20 @@ pub(crate) fn splice_byte_edits(text: &str, edits: Vec<(usize, usize, String)>) 
     Some(out)
 }
 
+/// Destinations outside the links that list the folder's children. A second
+/// link on an entry line is still a reference.
+pub(super) fn index_references(text: &str) -> Vec<&str> {
+    let scan = crate::index_list::scan_index(text);
+    let labels: HashSet<usize> = scan.entries.iter()
+        .filter(|entry| entry.name.is_some())
+        .map(|entry| scan.lines[entry.line].start + entry.label_from)
+        .collect();
+    find_destinations(text).into_iter()
+        .filter(|d| d.inline.as_ref().is_none_or(|span| !labels.contains(&span.label_from)))
+        .map(|d| &text[d.from..d.to])
+        .collect()
+}
+
 pub fn rename_in_index(text: &str, from: &str, to: &str, title: Option<&str>) -> Option<String> {
     rename_in_index_inner(text, from, to, None, title)
 }
