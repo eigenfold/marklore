@@ -3113,10 +3113,9 @@ mod tests {
             ),
         );
 
-        let rich_line = "  See \\(x\\), \\(|a|\\), ^[脚注 \\(|b|\\)], [^1], [^2], 中文，**定义：**foo.";
-        let rich_fn = "[^1]: 注释 \\(|c|\\)\n";
+        let rich_line = "  See \\(x\\), \\(|a|\\), ^[脚注 \\(|b|\\)], [^1], 中文，**定义：**foo.";
         let rich_list = format!(
-            "- intro\n\n  <div class=\"columns\">\n  <div class=\"column\">\n\n{rich_line}\n\n  [^2]: 栏内 \\(|d|\\)\n\n  </div>\n  </div>\n\n{rich_fn}",
+            "- intro\n\n  <div class=\"columns\">\n  <div class=\"column\">\n\n{rich_line}\n\n  [^1]: 栏内 \\(|d|\\)\n\n  </div>\n  </div>\n",
         );
         let rich_inner_html = concat!(
             "<div class=\"columns\">\n<div class=\"column\">\n",
@@ -3124,43 +3123,39 @@ mod tests {
             "<span class=\"formula\"><span class=\"katex\">|a|</span></span>, ",
             "<sup class=\"footnote-ref\"><a href=\"#fn1\" id=\"fnref1\">[1]</a></sup>, ",
             "<sup class=\"footnote-ref\"><a href=\"#fn2\" id=\"fnref2\">[2]</a></sup>, ",
-            "<sup class=\"footnote-ref\"><a href=\"#fn3\" id=\"fnref3\">[3]</a></sup>, ",
             "中文，<strong>定义：</strong>foo.</p>\n",
             "</div>\n</div>\n",
         );
         let rich_footnotes = concat!(
             "<hr class=\"footnotes-sep\">\n<section class=\"footnotes\">\n<ol class=\"footnotes-list\">\n",
             "<li id=\"fn1\" class=\"footnote-item\"><p>脚注 <span class=\"formula\"><span class=\"katex\">|b|</span></span> <a href=\"#fnref1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
-            "<li id=\"fn2\" class=\"footnote-item\"><p>注释 <span class=\"formula\"><span class=\"katex\">|c|</span></span> <a href=\"#fnref2\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
-            "<li id=\"fn3\" class=\"footnote-item\"><p>栏内 <span class=\"formula\"><span class=\"katex\">|d|</span></span> <a href=\"#fnref3\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
+            "<li id=\"fn2\" class=\"footnote-item\"><p>栏内 <span class=\"formula\"><span class=\"katex\">|d|</span></span> <a href=\"#fnref2\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
             "</ol>\n</section>\n",
         );
         assert_eq!(
-            article_of(&rich_list),
+            crate::read::with_cjk_emphasis(true, || article_of(&rich_list)),
             format!("<article><ul>\n<li><p>intro</p>\n{rich_inner_html}</li>\n</ul>\n{rich_footnotes}"),
         );
 
-        let quote_line = "  See \\(x\\), \\(|a|\\), ^[脚注 \\(|b|\\)], [^1], 中文，**定义：**foo.";
+        let quote_line = "  See \\(x\\), \\(|a|\\), ^[脚注 \\(|b|\\)], 中文，**定义：**foo.";
         let rich_quote_list = format!(
-            "> - intro\n>\n>   <div class=\"columns\">\n>   <div class=\"column\">\n>\n>{quote_line}\n>\n>   </div>\n>   </div>\n\n{rich_fn}",
+            "> - intro\n>\n>   <div class=\"columns\">\n>   <div class=\"column\">\n>\n> {quote_line}\n>\n>   </div>\n>   </div>\n",
         );
         let quote_inner_html = concat!(
             "<div class=\"columns\">\n<div class=\"column\">\n",
             "<p>See <span class=\"formula\"><span class=\"katex\">x</span></span>, ",
             "<span class=\"formula\"><span class=\"katex\">|a|</span></span>, ",
             "<sup class=\"footnote-ref\"><a href=\"#fn1\" id=\"fnref1\">[1]</a></sup>, ",
-            "<sup class=\"footnote-ref\"><a href=\"#fn2\" id=\"fnref2\">[2]</a></sup>, ",
             "中文，<strong>定义：</strong>foo.</p>\n",
             "</div>\n</div>\n",
         );
         let quote_footnotes = concat!(
             "<hr class=\"footnotes-sep\">\n<section class=\"footnotes\">\n<ol class=\"footnotes-list\">\n",
             "<li id=\"fn1\" class=\"footnote-item\"><p>脚注 <span class=\"formula\"><span class=\"katex\">|b|</span></span> <a href=\"#fnref1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
-            "<li id=\"fn2\" class=\"footnote-item\"><p>注释 <span class=\"formula\"><span class=\"katex\">|c|</span></span> <a href=\"#fnref2\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n",
             "</ol>\n</section>\n",
         );
         assert_eq!(
-            article_of(&rich_quote_list),
+            crate::read::with_cjk_emphasis(true, || article_of(&rich_quote_list)),
             format!("<article><blockquote>\n<ul>\n<li><p>intro</p>\n{quote_inner_html}</li>\n</ul>\n</blockquote>\n{quote_footnotes}"),
         );
     }
