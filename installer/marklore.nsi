@@ -169,6 +169,7 @@ Section "$(SEC_MAIN_NAME)" SecMain
   StrCpy $R6 ""
   StrCpy $R7 ""
   !insertmacro markloreSaveFile "$INSTDIR\Marklore.exe" $R2 stage_failed
+  StrCpy $R8 "$R2" ; empty: there was no app here
   ; Write every file in full before any live name changes.
   !insertmacro markloreStageFile "Marklore.exe" $R3 stage_failed
   !insertmacro markloreStageFile "marklore-mcp.exe" $R4 stage_failed
@@ -182,6 +183,12 @@ Section "$(SEC_MAIN_NAME)" SecMain
   ; Allow rename but prevent the new app from starting before the pair is ready.
   System::Call 'kernel32::CreateFileW(w "$R3", i 0x40000000, i 4, p 0, i 3, i 0, p 0) p .r5'
   StrCmp $5 -1 stage_failed
+  ; An installed copy gets its uninstaller first: one from before the
+  ; companion would leave that behind if this setup stops halfway.
+  ${If} ${FileExists} "$INSTDIR\${UNINST_EXE}"
+    !insertmacro marklorePublishFile "$R7" "${UNINST_EXE}" publish_failed
+    StrCpy $R7 ""
+  ${EndIf}
   !insertmacro marklorePublishFile "$R3" "Marklore.exe" publish_failed
   !insertmacro marklorePublishFile "$R4" "marklore-mcp.exe" mcp_failed
   System::Call 'kernel32::CloseHandle(p r5)'
@@ -189,13 +196,32 @@ Section "$(SEC_MAIN_NAME)" SecMain
     Delete "$R2"
     StrCpy $R2 ""
   ${EndIf}
-  ; The pair is complete and stays, whatever happens to the rest. The
-  ; uninstaller marks an installed copy: it goes last, so that a setup that
-  ; stops cannot turn a portable folder into one.
-  !insertmacro marklorePublishFile "$R5" "LICENSE" stage_failed
-  !insertmacro marklorePublishFile "$R6" "THIRD-PARTY-NOTICES.txt" stage_failed
-  !insertmacro marklorePublishFile "$R7" "${UNINST_EXE}" stage_failed
+  ; The pair is complete and stays, whatever happens to the rest, unless
+  ; there was no app before. The uninstaller marks an installed copy: a new
+  ; one goes last, so that a setup that stops cannot turn a portable folder
+  ; into one.
+  !insertmacro marklorePublishFile "$R5" "LICENSE" text_failed
+  StrCpy $R5 ""
+  !insertmacro marklorePublishFile "$R6" "THIRD-PARTY-NOTICES.txt" text_failed
+  StrCpy $R6 ""
+  ${If} $R7 != ""
+    !insertmacro marklorePublishFile "$R7" "${UNINST_EXE}" text_failed
+  ${EndIf}
   Goto installed
+
+  text_failed:
+  ${If} $R8 == ""
+    ; A first setup that stops leaves nothing that has no uninstall entry.
+    Delete "$INSTDIR\Marklore.exe"
+    Delete "$INSTDIR\marklore-mcp.exe"
+    ${If} $R5 == ""
+      Delete "$INSTDIR\LICENSE"
+    ${EndIf}
+    ${If} $R6 == ""
+      Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
+    ${EndIf}
+  ${EndIf}
+  Goto stage_failed
 
   mcp_failed:
   ; The old companion is still there. Move the new app, which cannot start
