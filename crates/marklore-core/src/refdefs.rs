@@ -2,7 +2,7 @@
 //! resolution for reference links/images across blocks, and standalone
 //! definition detection so Read hides them and Edit keeps them editable.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use pulldown_cmark::Parser;
@@ -27,12 +27,6 @@ impl RefDefs {
     pub fn get(&self, label: &str) -> Option<(&str, &str)> {
         let key = normalize_label(label);
         self.map.get(&key).map(|(d, t)| (d.as_str(), t.as_str()))
-    }
-
-    pub(crate) fn extend_from(&mut self, other: &RefDefs) {
-        for (k, v) in &other.map {
-            self.map.entry(k.clone()).or_insert_with(|| v.clone());
-        }
     }
 }
 
@@ -89,48 +83,143 @@ pub fn extract(src: &str) -> RefDefs {
     }
 }
 
-fn editable_labels(origin: &Block) -> HashSet<String> {
+type Target = (String, String, Option<String>);
+
+struct Definition {
+    label: String,
+    target: Target,
+    span: std::ops::Range<usize>,
+}
+
+/// The resolver only exposes the first definition of each label. Rename
+/// those in a parsing copy to expose shadowed definitions, keeping the list,
+/// quote and code context. Spans always refer to the original source.
+fn definitions(source: &str) -> Vec<Definition> {
+    let mut found: Vec<Definition> = Vec::new();
+    let limit = source.matches("]:").count();
+    let mut text = std::borrow::Cow::Borrowed(source);
+    let mut prefix = String::from("_");
+    while found.len() < limit {
+        let parser = Parser::new_ext(&text, crate::read::options());
+        let defs = parser.reference_definitions();
+        if found.is_empty() {
+            while defs.iter().any(|(label, _)| label.starts_with(&prefix)) {
+                prefix.push('_');
+            }
+        }
+        let mut starts = found.iter().enumerate()
+            .map(|(i, d)| d.span.start + i * prefix.len()).peekable();
+        let mut shift = 0;
+        let mut more = Vec::new();
+        let mut entries: Vec<_> = defs.iter().collect();
+        entries.sort_by_key(|(_, d)| d.span.start);
+        for (label, def) in entries {
+            while starts.next_if(|&s| s < def.span.start).is_some() {
+                shift += prefix.len();
+            }
+            if starts.peek() == Some(&def.span.start) {
+                continue;
+            }
+            more.push(Definition {
+                label: label.to_string(),
+                target: (normalize_label(label), def.dest.to_string(), def.title.as_deref().map(str::to_owned)),
+                span: def.span.start - shift..def.span.end - shift,
+            });
+        }
+        drop(parser);
+        if more.is_empty() {
+            break;
+        }
+        found.extend(more);
+        found.sort_by_key(|d| d.span.start);
+        if found.len() < limit {
+            let mut copy = String::new();
+            let mut from = 0;
+            for d in &found {
+                let at = d.span.start + 1;
+                copy.push_str(&source[from..at]);
+                copy.push_str(&prefix);
+                from = at;
+            }
+            copy.push_str(&source[from..]);
+            text = std::borrow::Cow::Owned(copy);
+        }
+    }
+    found
+}
+
+fn counts(defs: impl IntoIterator<Item = Definition>) -> HashMap<Target, usize> {
+    let mut counts = HashMap::new();
+    for def in defs {
+        *counts.entry(def.target).or_default() += 1;
+    }
+    counts
+}
+
+fn take(counts: &mut HashMap<Target, usize>, target: &Target) -> bool {
+    if let Some(n) = counts.get_mut(target) && *n > 0 {
+        *n -= 1;
+        return true;
+    }
+    false
+}
+
+fn hidden_defs(source: &str, origin: &Block) -> Vec<Definition> {
+    let mut defs = definitions(source);
+    if defs.is_empty() {
+        return defs;
+    }
     // A definition with its own block can be deleted or renamed in the editor.
-    let mut editable = HashSet::new();
+    let mut editable = Vec::new();
     crate::slug::walk_block::<()>(origin, 0, |_, block, _| {
         if let Block::Raw { source, kind: RawKind::Other | RawKind::Quote } = block {
-            editable.extend(extract(source).map.into_keys());
+            editable.extend(definitions(source));
         }
         None
     });
-    editable
+    let mut editable = counts(editable);
+    defs.retain(|d| !take(&mut editable, &d.target));
+    defs
 }
 
-/// Whether `source` carries any link reference definition that has no
-/// editable block of its own in `origin`.
 pub(crate) fn has_hidden_defs(source: &str, origin: &Block) -> bool {
-    if !source.contains("]:") {
-        return false;
-    }
-    let parser = Parser::new_ext(source, crate::read::options());
-    let editable = editable_labels(origin);
-    parser
-        .reference_definitions()
-        .iter()
-        .any(|(label, _)| !editable.contains(&normalize_label(label)))
+    source.contains("]:") && !hidden_defs(source, origin).is_empty()
 }
 
-fn format_missing_defs(source: &str, origin: &Block, present: &RefDefs, gap: &str) -> String {
-    let parser = Parser::new_ext(source, crate::read::options());
-    let mut missing: Vec<_> = parser.reference_definitions().iter()
-        .filter(|(label, _)| present.get(label).is_none())
-        .collect();
-    if missing.is_empty() {
-        return String::new();
+pub(crate) fn same_definitions(source: &str, written: &str) -> bool {
+    definitions(source).into_iter().map(|d| d.target)
+        .eq(definitions(written).into_iter().map(|d| d.target))
+}
+
+fn format_missing_defs(
+    source: &str, origin: &Block, present: Vec<Definition>, gap: &str, prefer_before: bool,
+) -> [String; 2] {
+    let mut first = HashMap::new();
+    for d in &present {
+        first.entry(d.target.0.clone()).or_insert_with(|| d.target.clone());
     }
-    let editable = editable_labels(origin);
-    missing.sort_by_key(|(_, def)| def.span.start);
-    let mut defs = String::new();
-    for (label, def) in missing {
-        let key = normalize_label(label);
-        if editable.contains(&key) {
+    let mut available = counts(present);
+    let hidden = hidden_defs(source, origin);
+    let mut original = HashMap::new();
+    for d in &hidden {
+        original.entry(d.target.0.clone()).or_insert_with(|| d.target.clone());
+    }
+    let known: std::collections::HashSet<_> = hidden.iter().map(|d| d.target.clone()).collect();
+    let mut result = [String::new(), String::new()];
+    for Definition { label, target, span } in hidden {
+        if take(&mut available, &target) {
             continue;
         }
+        let before = match first.get(&target.0) {
+            // A replacement block can supply its own explicitly edited target.
+            Some(current) if !known.contains(current) => continue,
+            // A lifted item's definitions precede its text, even when
+            // another item has an identical definition.
+            Some(current) => prefer_before || original.get(&target.0) != Some(current),
+            None => prefer_before,
+        };
+        let defs = &mut result[usize::from(!before)];
+        let (key, dest, title) = target;
         // A span can include quote markers and item indentation on later lines.
         let exact = |text: &str| {
             let mut check = Parser::new_ext(text, crate::read::options());
@@ -139,14 +228,15 @@ fn format_missing_defs(source: &str, origin: &Block, present: &RefDefs, gap: &st
             }
             let mut defs = check.reference_definitions().iter();
             let Some((name, back)) = defs.next() else { return false };
-            defs.next().is_none() && normalize_label(name) == key && back.dest == def.dest && back.title == def.title
+            defs.next().is_none() && normalize_label(name) == key
+                && &*back.dest == dest.as_str() && back.title.as_deref() == title.as_deref()
         };
-        let raw = source[def.span.clone()].trim_end_matches(['\r', '\n']);
+        let raw = source[span].trim_end_matches(['\r', '\n']);
         let mut text = raw.to_owned();
         if !exact(raw) {
             text = format!("[{label}]: ");
-            crate::write::write_link_target(&mut text, &def.dest, def.title.as_deref().unwrap_or(""));
-            if def.title.as_deref() == Some("") {
+            crate::write::write_link_target(&mut text, &dest, title.as_deref().unwrap_or(""));
+            if title.as_deref() == Some("") {
                 text.push_str(" \"\"");
             }
             text = crate::match_crlf(source, &text);
@@ -159,7 +249,7 @@ fn format_missing_defs(source: &str, origin: &Block, present: &RefDefs, gap: &st
         }
         defs.push_str(&text);
     }
-    defs
+    result
 }
 
 /// Standalone text of all link definitions in `source` that have no editable
@@ -169,7 +259,7 @@ pub(crate) fn hidden_defs_block(source: &str, origin: &Block) -> Option<String> 
         return None;
     }
     let gap = if source.contains("\r\n") { "\r\n\r\n" } else { "\n\n" };
-    let defs = format_missing_defs(source, origin, &RefDefs::default(), gap);
+    let [_, defs] = format_missing_defs(source, origin, Vec::new(), gap, false);
     (!defs.is_empty()).then_some(defs)
 }
 
@@ -186,28 +276,37 @@ pub(crate) fn keep_missing_with(
     source: &str,
     origin: &Block,
     written: &mut String,
-    extra_present: Option<&RefDefs>,
+    extra_present: Option<&[String]>,
     prefer_before: bool,
 ) {
     if !source.contains("]:") {
         return;
     }
-    let present_here = extract(written);
-    let mut lookup = present_here.clone();
+    let mut present = definitions(written);
     if let Some(extra) = extra_present {
-        lookup.extend_from(extra);
+        present.extend(extra.iter().flat_map(|s| definitions(s)));
     }
     let gap = if source.contains("\r\n") || written.contains("\r\n") { "\r\n\r\n" } else { "\n\n" };
-    let defs = format_missing_defs(source, origin, &lookup, gap);
-    if defs.is_empty() {
-        return;
+    let [before, after] = format_missing_defs(source, origin, present, gap, prefer_before);
+    for (defs, prepend) in [(before, true), (after, false)] {
+        if !defs.is_empty() {
+            place_defs(written, defs, gap, prepend);
+        }
     }
-    let added = extract(&defs);
+}
+
+fn place_defs(written: &mut String, defs: String, gap: &str, before: bool) {
+    let (mut expected, other) = if before {
+        (extract(&defs), extract(written))
+    } else {
+        (extract(written), extract(&defs))
+    };
+    for (k, v) in other.map {
+        expected.map.entry(k).or_insert(v);
+    }
+    let required = counts(definitions(written).into_iter().chain(definitions(&defs)));
     let defs_preserved = |text: &str| {
-        let saved = extract(text);
-        added.map.iter().all(|(k, v)| saved.map.get(k) == Some(v))
-            && present_here.map.iter().all(|(k, v)| saved.map.get(k) == Some(v))
-            && saved.map.len() == present_here.map.len() + added.map.len()
+        extract(text).map == expected.map && counts(definitions(text)) == required
     };
     if written.is_empty() {
         if defs_preserved(&defs) {
@@ -236,7 +335,7 @@ pub(crate) fn keep_missing_with(
             false
         }
     };
-    if prefer_before {
+    if before {
         if !try_before(written) {
             let _ = try_after(written);
         }
