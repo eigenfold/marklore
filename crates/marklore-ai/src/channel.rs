@@ -2,7 +2,6 @@
 
 use std::{
     collections::HashSet,
-    fs,
     path::PathBuf,
     sync::{
         Arc,
@@ -181,7 +180,7 @@ impl Session {
 
     fn watch(&self) -> Result<RecommendedWatcher> {
         let folder = self.store.proposals_folder();
-        fs::create_dir_all(&folder)?;
+        self.store.ensure_dir(&folder)?;
         let changed = Arc::clone(&self.changed);
         let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
             if let Ok(event) = event
@@ -218,6 +217,11 @@ impl Session {
         })
     }
 
+    pub fn ready(&self) -> bool {
+        self.heartbeat.is_some_and(|next| Instant::now() >= next)
+            || (self.push && self.changed.load(Relaxed))
+    }
+
     pub fn poll(&mut self) -> Vec<Value> {
         let instant = Instant::now();
         if self.heartbeat.is_some_and(|next| instant >= next) {
@@ -246,7 +250,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.store.remove_session(&self.id);
+        if self.store.root_available() {
+            let _ = self.store.remove_session(&self.id);
+        }
     }
 }
 

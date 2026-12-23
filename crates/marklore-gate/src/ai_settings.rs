@@ -14,6 +14,7 @@ use marklore_ai::store::{Store, now};
 use marklore_core::excluded::excluded_key;
 use marklore_core::i18n::{t, tf};
 use marklore_core::paths::strip_verbatim_prefix;
+use marklore_core::selfupdate::MCP_EXE_NAME;
 use serde_json::{Value, json};
 
 use crate::settings::Settings;
@@ -87,6 +88,12 @@ pub(crate) fn sync_access_for(roots: &[PathBuf], s: &Settings) {
     }
 }
 
+/// Returns `marklore-mcp.exe` beside `exe` when that file exists.
+pub(crate) fn sibling_mcp_exe(exe: &Path) -> Option<PathBuf> {
+    let candidate = exe.parent().filter(|p| !p.as_os_str().is_empty())?.join(MCP_EXE_NAME);
+    candidate.is_file().then_some(candidate)
+}
+
 /// How an assistant starts this copy's server.
 pub(crate) fn setup_with(exe: &Path, env_data_dir: Option<&Path>) -> Setup {
     let mut env = Vec::new();
@@ -94,11 +101,11 @@ pub(crate) fn setup_with(exe: &Path, env_data_dir: Option<&Path>) -> Setup {
         let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
         env.push((crate::desktop::DATA_DIR_ENV.into(), plain(&abs)));
     }
-    Setup {
-        command: plain(exe),
-        args: vec!["--mcp".into()],
-        env,
-    }
+    let (command, args) = match sibling_mcp_exe(exe) {
+        Some(mcp) => (plain(&mcp), Vec::new()),
+        None => (plain(exe), vec!["--mcp".into()]),
+    };
+    Setup { command, args, env }
 }
 
 pub(crate) fn setup_for_info(
@@ -124,6 +131,14 @@ pub(crate) fn setup() -> Option<Setup> {
     ))
 }
 
+fn with_legacy_alias(conns: Connections, exe: &Path) -> Connections {
+    if sibling_mcp_exe(exe).is_some() {
+        conns.with_alias(plain(exe), vec!["--mcp".into()])
+    } else {
+        conns
+    }
+}
+
 /// The assistants' settings files. A scripted run touches them only when both
 /// places are given (CLAUDE_CONFIG_DIR, CODEX_HOME), never the owner's own;
 /// unit tests never (settings search reads the snapshot).
@@ -134,7 +149,9 @@ fn connections() -> Option<Connections> {
     {
         return None;
     }
-    Connections::from_env(setup()?)
+    let exe = std::env::current_exe().ok()?;
+    let conns = Connections::from_env(setup()?)?;
+    Some(with_legacy_alias(conns, &exe))
 }
 
 #[derive(Clone, Debug)]
@@ -523,5 +540,97 @@ mod tests {
             setup_for_info(exe, &env_info, None).env,
             vec![("MARKLORE_DATA_DIR".into(), plain(&std::path::absolute(r"D:\custom-data").unwrap()))]
         );
+    }
+
+    #[test]
+    fn setup_uses_sibling_marklore_mcp_exe_without_args_when_present() {
+        use crate::desktop::{DataDirInfo, DataSource};
+        use std::ffi::OsStr;
+
+        let dir = std::env::temp_dir().join(format!("marklore-ai-setup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("Marklore.exe");
+        std::fs::write(&exe, b"").unwrap();
+
+        // Without sibling marklore-mcp.exe, falls back to exe + --mcp.
+        let fallback = setup_with(&exe, None);
+        assert_eq!(fallback.command, plain(&exe));
+        assert_eq!(fallback.args, vec!["--mcp"]);
+        assert!(fallback.env.is_empty());
+
+        // With sibling marklore-mcp.exe, uses it with no args and still pins env when needed.
+        let mcp = dir.join(MCP_EXE_NAME);
+        std::fs::write(&mcp, b"").unwrap();
+        let sibling = setup_with(&exe, None);
+        assert_eq!(sibling.command, plain(&mcp));
+        assert!(sibling.args.is_empty());
+        assert!(sibling.env.is_empty());
+
+        let info_appdata = DataDirInfo {
+            path: r"D:\data".into(),
+            source: DataSource::AppData,
+            foreign_appdata_notice: None,
+        };
+        let pinned = setup_for_info(&exe, &info_appdata, Some(OsStr::new(r"D:\legacy")));
+        assert_eq!(pinned.command, plain(&mcp));
+        assert!(pinned.args.is_empty());
+        assert_eq!(
+            pinned.env,
+            vec![("MARKLORE_DATA_DIR".into(), plain(&std::path::absolute(r"D:\data").unwrap()))]
+        );
+
+        let info_env = DataDirInfo {
+            path: r"D:\env-data".into(),
+            source: DataSource::Env,
+            foreign_appdata_notice: None,
+        };
+        let env_setup = setup_for_info(&exe, &info_env, None);
+        assert_eq!(env_setup.command, plain(&mcp));
+        assert!(env_setup.args.is_empty());
+        assert_eq!(
+            env_setup.env,
+            vec![("MARKLORE_DATA_DIR".into(), plain(&std::path::absolute(r"D:\env-data").unwrap()))]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connections_recognizes_old_exe_command_when_sibling_mcp_exists_and_renews_only_on_connect() {
+        let dir = std::env::temp_dir().join(format!("marklore-ai-conn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app_dir = dir.join("app");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let exe = app_dir.join("Marklore.exe");
+        let mcp = app_dir.join(MCP_EXE_NAME);
+        std::fs::write(&exe, b"").unwrap();
+        std::fs::write(&mcp, b"").unwrap();
+
+        let conns = with_legacy_alias(Connections::new(setup_with(&exe, None), home, None, None), &exe);
+        let claude_file = conns.file(Kind::Claude);
+        let old_raw = serde_json::to_string_pretty(&json!({
+            "keep": true,
+            "mcpServers": {
+                "marklore": { "type": "stdio", "command": plain(&exe), "args": ["--mcp"], "env": {} }
+            }
+        }))
+        .unwrap();
+        std::fs::write(&claude_file, &old_raw).unwrap();
+
+        // Status recognizes the old command without modifying the file.
+        assert_eq!(conns.status(Kind::Claude).state, State::Ok);
+        assert_eq!(std::fs::read_to_string(&claude_file).unwrap(), old_raw);
+
+        // Renewing updates the entry to marklore-mcp.exe with no args.
+        assert_eq!(conns.connect(Kind::Claude).unwrap().state, State::Ok);
+        let updated: Value = serde_json::from_str(&std::fs::read_to_string(&claude_file).unwrap()).unwrap();
+        assert_eq!(updated["keep"], true);
+        assert_eq!(updated["mcpServers"]["marklore"]["command"], plain(&mcp));
+        assert_eq!(updated["mcpServers"]["marklore"]["args"], json!([]));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

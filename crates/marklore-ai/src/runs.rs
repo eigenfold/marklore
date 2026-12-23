@@ -83,7 +83,7 @@ impl Runs {
     pub fn start(&self) -> Result<String> {
         let mut state = self.state.lock().unwrap();
         let mut changed = false;
-        let result = locked(&self.store.runs_folder().join("control"), || {
+        let result = locked(&self.store, &self.store.runs_folder().join("control"), || {
             if state.closed {
                 return Err(t(INTERRUPTED).into());
             }
@@ -147,8 +147,9 @@ impl Runs {
                 Ok(())
             })?;
         }
-        let folder = std::path::absolute(self.store.runs_folder().join(id))?;
-        fs::create_dir_all(&folder)?;
+        let folder = self.store.runs_folder().join(id);
+        self.store.ensure_dir(&folder)?;
+        let folder = std::path::absolute(folder)?;
         let config = folder.join("mcp.json");
         let env = self.mcp_env(id)?;
         fs::write(
@@ -212,7 +213,7 @@ impl Runs {
                     return;
                 };
                 let end = wait(child, cancelled, timeout, out, err);
-                let _ = locked(&store.runs_folder().join("control"), || {
+                let _ = locked(&store, &store.runs_folder().join("control"), || {
                     finish(&store, &run_id, end)
                 });
                 notify();
@@ -246,7 +247,7 @@ impl Runs {
             let _ = worker.stop.send(());
             return Ok(());
         }
-        locked(&self.store.runs_folder().join("control"), || {
+        locked(&self.store, &self.store.runs_folder().join("control"), || {
             finish(&self.store, id, End::Stopped)
         })?;
         drop(state);
@@ -278,7 +279,7 @@ impl Runs {
             .collect();
         let mut result = Ok(());
         for run in &stale {
-            if let Err(error) = locked(&self.store.runs_folder().join("control"), || {
+            if let Err(error) = locked(&self.store, &self.store.runs_folder().join("control"), || {
                 finish(
                     &self.store,
                     string(&run["id"]),

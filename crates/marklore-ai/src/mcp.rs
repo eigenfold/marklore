@@ -2,11 +2,11 @@
 
 use std::{
     io::{self, BufRead, BufReader, Write},
-    path::Path,
     sync::{LazyLock, mpsc},
     thread,
 };
 
+use marklore_core::{data_dir, i18n::t};
 use serde_json::{Value, json};
 
 use crate::{
@@ -21,8 +21,10 @@ static CATALOG: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("mcp-catalog.json")).expect("valid MCP tool catalog")
 });
 
+const RESTART: &str = "数据目录已更改，请重新启动 AI 连接。"; // i18n-key
+
 pub struct Server {
-    store: Store,
+    store: Result<Store, &'static str>,
     version: String,
     client: String,
     session: Option<Session>,
@@ -31,8 +33,12 @@ pub struct Server {
 
 impl Server {
     pub fn new(store: Store, version: impl Into<String>, run: Option<String>) -> Self {
+        Self::from_store(Some(store), version, run)
+    }
+
+    fn from_store(store: Option<Store>, version: impl Into<String>, run: Option<String>) -> Self {
         Self {
-            store,
+            store: store.map(Store::bind_root).ok_or(data_dir::START_MARKLORE),
             version: version.into(),
             client: "unknown".into(),
             session: None,
@@ -60,8 +66,31 @@ impl Server {
         out
     }
 
+    fn check_root(&mut self) {
+        if self.store.as_ref().is_ok_and(|store| !store.root_available()) {
+            self.store = Err(RESTART);
+            self.session = None;
+        }
+    }
+
     fn poll(&mut self) -> Vec<Value> {
+        if self.session.as_ref().is_some_and(Session::ready) {
+            self.check_root();
+        }
         self.session.as_mut().map_or_else(Vec::new, Session::poll)
+    }
+
+    fn call(&mut self, name: &str, args: &Value) -> crate::store::Result<Value> {
+        self.check_root();
+        let store = self.store.as_ref().map_err(|&key| t(key))?;
+        let author = Author {
+            client: &self.client,
+            session: self.session.as_ref().map(|session| session.id.as_str()),
+        };
+        let result = tools::call(name, store, args, author, self.run.as_deref());
+        self.check_root();
+        self.store.as_ref().map_err(|&key| t(key))?;
+        result
     }
 
     fn handle(&mut self, message: &Value) -> Option<Value> {
@@ -82,8 +111,11 @@ impl Server {
                             .collect::<Vec<_>>(),
                     )
                 };
-                if self.run.is_none() && self.session.is_none() {
-                    self.session = Session::new(self.store.clone(), self.client.clone()).ok();
+                self.check_root();
+                if self.run.is_none() && self.session.is_none()
+                    && let Ok(store) = &self.store
+                {
+                    self.session = Session::new(store.clone(), self.client.clone()).ok();
                 }
                 let protocol = params["protocolVersion"]
                     .as_str()
@@ -106,6 +138,7 @@ impl Server {
                 result
             }
             Some("notifications/initialized") => {
+                self.check_root();
                 if let Some(session) = &mut self.session {
                     session.start();
                 }
@@ -128,17 +161,7 @@ impl Server {
                         format!("Unknown tool: {}", js_string(name)),
                     ));
                 };
-                let author = Author {
-                    client: &self.client,
-                    session: self.session.as_ref().map(|session| session.id.as_str()),
-                };
-                match tools::call(
-                    name,
-                    &self.store,
-                    &params["arguments"],
-                    author,
-                    self.run.as_deref(),
-                ) {
+                match self.call(name, &params["arguments"]) {
                     Ok(value) => {
                         if let Some(session) = &mut self.session {
                             session.touch();
@@ -248,17 +271,12 @@ pub fn serve(
     result
 }
 
-pub fn run_stdio(session_path: &Path, version: &str) {
+pub fn run_headless(version: &str) {
+    #[cfg(not(test))]
+    marklore_core::i18n::set_lang(marklore_core::i18n::resolve_startup_lang("auto"));
+    let store = data_dir::init_headless().ok().map(|()| Store::beside_session(&data_dir::session_path()));
     let run = std::env::var("MARKLORE_RUN").ok().filter(|id| !id.is_empty());
-    // The launched MCP server uses the same profile as the app that claimed
-    // the marks, including when that app was started with --script.
-    let run_session = run
-        .as_ref()
-        .and_then(|_| std::env::var_os("FOLIO_DATA_DIR"))
-        .filter(|dir| !dir.is_empty() && Path::new(dir).is_absolute())
-        .map(|dir| Path::new(&dir).join("marklore-gate.session"));
-    let store = Store::beside_session(run_session.as_deref().unwrap_or(session_path));
-    let mut server = Server::new(store, version, run);
+    let mut server = Server::from_store(store, version, run);
     if let Err(error) = serve(
         &mut server,
         BufReader::new(io::stdin()),
@@ -336,6 +354,46 @@ mod tests {
         } else {
             serde_json::from_str(text).unwrap()
         }
+    }
+
+    #[test]
+    fn missing_data_keeps_the_protocol_available_without_starting_a_session() {
+        let mut ai = Server::from_store(None, "1", None);
+        let init = request(&mut ai, "initialize", json!({"clientInfo":{"name":"claude-code"}}));
+        assert_eq!(init["result"]["serverInfo"]["name"], "marklore");
+        ai.receive(r#"{"method":"notifications/initialized"}"#);
+        assert!(ai.session.is_none());
+        assert_eq!(request(&mut ai, "ping", json!({}))["result"], json!({}));
+        assert_eq!(request(&mut ai, "tools/list", json!({}))["result"]["tools"], CATALOG["tools"]);
+        assert_eq!(call(&mut ai, "list_libraries", json!({}))["error"], t(data_dir::START_MARKLORE));
+    }
+
+    #[test]
+    fn retired_data_stops_the_session_even_if_the_name_is_reused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("data");
+        fs::create_dir(&root)?;
+        let store = Store::beside_session(&root.join(data_dir::SESSION_FILE));
+        let mut ai = Server::new(store.clone(), "1", None);
+        request(&mut ai, "initialize", json!({}));
+        ai.receive(r#"{"method":"notifications/initialized"}"#);
+        let session = ai.session.as_mut().unwrap();
+        assert_eq!(store.live_sessions(now(), |_| true)?.len(), 1);
+        fs::rename(&root, dir.path().join("data-disabled"))?;
+        session.touch();
+        assert!(store.write_session(&session.id, &json!({})).is_err());
+        assert!(store.create_proposal(json!({}), now()).is_err());
+        assert!(store.change_marks(&dir.path().join("A.md"), |_| Ok(())).is_err());
+        assert!(!root.exists());
+        assert_eq!(call(&mut ai, "list_libraries", json!({}))["error"], t(RESTART));
+        assert!(ai.session.is_none());
+        assert!(!root.exists());
+        fs::create_dir(&root)?;
+        request(&mut ai, "initialize", json!({}));
+        ai.receive(r#"{"method":"notifications/initialized"}"#);
+        assert_eq!(call(&mut ai, "list_libraries", json!({}))["error"], t(RESTART));
+        assert!(root.read_dir()?.next().is_none());
+        Ok(())
     }
 
     #[test]

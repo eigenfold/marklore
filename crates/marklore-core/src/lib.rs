@@ -17,6 +17,8 @@ pub mod columns;
 mod collate_data;
 #[allow(unsafe_code)]
 pub mod ctxanchor;
+#[cfg_attr(windows, allow(unsafe_code))]
+pub mod data_dir;
 pub mod details;
 pub mod diffview;
 pub mod doc;
