@@ -10,7 +10,8 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${1:-$HERE/arch-check.sh}"
-work="$(mktemp -d)"
+# As a POSIX path: a TMPDIR like C:/x would put a colon into PATH below.
+work="$(cd "$(mktemp -d)" && pwd)"
 trap 'rm -rf "$work"' EXIT
 
 bad=0
