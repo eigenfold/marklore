@@ -16,8 +16,8 @@ use marklore_core::Inline;
 use marklore_core::edit::Flat;
 use marklore_core::tablesort::cell_text;
 use marklore_core::tablewidths::{
-    WidthOption, auto_layout, choose_column_widths, readable_cell_min, reading_step, sample_rows,
-    width_choices,
+    WidthOption, auto_layout, choose_column_widths, costs_by_width, readable_cell_min, reading_step,
+    sample_rows, width_choices,
 };
 
 use crate::images::ImageContext;
@@ -294,18 +294,21 @@ pub(crate) fn columns(
     let line = |r: usize| f32::from(style_of(r).size) * style_of(r).line_height;
     let mut options: Vec<Vec<WidthOption>> = Vec::with_capacity(ncols);
     for c in 0..ncols {
-        let bases: Vec<f32> = samples[c].iter().map(|&r| height(&contents[r][c], style_of(r), 0.0, formulas, window)).collect();
-        let mut list = Vec::with_capacity(choices[c].len());
-        for &w in &choices[c] {
-            let cost: u32 = samples[c]
-                .iter()
-                .zip(&bases)
-                .map(|(&r, &base)| {
-                    let h = height(&contents[r][c], style_of(r), w as f32 - pads(r, c), formulas, window);
-                    ((h - base) / line(r)).round().max(0.0) as u32
-                })
-                .sum();
-            list.push(WidthOption { width: w, cost });
+        let mut list: Vec<WidthOption> = choices[c].iter().map(|&width| WidthOption { width, cost: 0 }).collect();
+        for &r in &samples[c] {
+            // Laying a cell out is what costs here (key caps, formulas).
+            let base = height(&contents[r][c], style_of(r), 0.0, formulas, window);
+            let costs = costs_by_width(&choices[c], |w| {
+                let width = w as f32 - pads(r, c);
+                if width > measures[r][c].natural + 1.0 {
+                    return 0;
+                }
+                let h = height(&contents[r][c], style_of(r), width, formulas, window);
+                ((h - base) / line(r)).round().max(0.0) as u32
+            });
+            for (option, cost) in list.iter_mut().zip(costs) {
+                option.cost += cost;
+            }
         }
         options.push(list);
     }
