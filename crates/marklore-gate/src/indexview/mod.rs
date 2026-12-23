@@ -1867,7 +1867,7 @@ impl Editor {
             div()
                 .absolute()
                 .inset_0()
-                .child(hover::render_hover_overlay(hover, self.list.clone(), list_gen, fold_moving))
+                .child(hover::render_hover_overlay(hover, self.list.clone(), list_gen, fold_moving, self.toolbar_cover()))
                 .children(popover)
                 .into_any_element(),
         )

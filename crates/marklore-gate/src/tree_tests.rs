@@ -2085,4 +2085,171 @@ mod suite {
             assert!(!s.tree_input.read(cx).is_focused(w));
         });
     }
+
+    #[test]
+    fn hovered_row_at_clears_outside_on_name_box_and_during_drag() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            let mut tree = Tree::new(LibraryRoots::default(), cx);
+            let root = PathBuf::from("vault");
+            let r0 = Row::new(mk_entry(&root, "a.md", "A", false, 1), 1);
+            let mut r1 = Row::new(mk_entry(&root, "b.md", "B", false, 1), 1);
+            r1.input = true;
+            let r2 = Row::new(mk_entry(&root, "c.md", "C", false, 1), 1);
+            tree.rows = vec![r0, r1, r2];
+            let bounds = gpui::Bounds::new(gpui::point(px(0.0), px(0.0)), gpui::size(px(200.0), px(css::ROW * 4.0)));
+            let row_pt = |ix: usize| gpui::point(px(20.0), px((ix as f32 + 0.5) * css::ROW));
+
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(0), false), Some(0));
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(1), false), None);
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(2), false), Some(2));
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(3), false), None);
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(-css::ROW), row_pt(0), false), None);
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), gpui::point(px(250.0), row_pt(0).y), false), None);
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(0), true), None);
+
+            tree.editing = Some(TreeEditing::Rename(root.join("c.md")));
+            assert_eq!(tree_view::hovered_row_at(&tree, bounds, px(0.0), row_pt(2), false), None);
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn wheel_scroll_and_folder_toggle_recompute_hovered_row_under_resting_pointer() {
+        use gpui::{Modifiers, PlatformInput, ScrollDelta, TouchPhase, point, size};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!("marklore-tree-hover-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let lib = dir.0.join("Vault");
+        let alpha = lib.join("Alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        for i in 0..5 {
+            std::fs::write(alpha.join(format!("a{i:02}.md")), "# A\n").unwrap();
+        }
+        for i in 0..20 {
+            std::fs::write(lib.join(format!("n{i:02}.md")), "# N\n").unwrap();
+        }
+        let lib = lib.canonicalize().unwrap_or(lib);
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = dir.0.join("settings.cfg");
+        let lib_for_shell = lib.clone();
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-hover", 100, settings_path, window, cx);
+            s.sidebar_visible = true;
+            let mut roots = LibraryRoots::default();
+            roots.add(lib_for_shell);
+            let mut tree = Tree::new(roots, cx);
+            tree.refresh_all(&[], cx);
+            window.focus(&tree.focus, cx);
+            s.tree = Some(tree);
+            s
+        });
+        vcx.simulate_resize(size(px(1280.0), px(360.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+
+        let hovered = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let tree = shell.read(cx).tree.as_ref().unwrap();
+                tree_view::shot_hovered_ix(&tree.list_view, cx)
+            })
+        };
+
+        let first_note = lib.join("n00.md");
+        let (pos, ix0) = vcx.update(|_, cx| {
+            let tree = shell.read(cx).tree.as_ref().unwrap();
+            let b = tree.row_bounds.borrow()[&first_note];
+            let ix = tree.rows.iter().position(|r| r.entry.path == first_note).unwrap();
+            (b.center(), ix)
+        });
+        vcx.simulate_mouse_move(pos, None, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(hovered(vcx), Some(ix0), "pointer on n00.md lights its row");
+
+        // Wheel scroll down with pointer at rest: hovered row must follow the new row under pos.
+        vcx.update(|w, cx| {
+            w.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: pos,
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(-css::ROW * 3.0))),
+                    modifiers: Modifiers::default(),
+                    touch_phase: TouchPhase::Moved,
+                    source: Default::default(),
+                }),
+                cx,
+            );
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let (scroll_y, expected_after_scroll) = vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            let tree = s.tree.as_ref().unwrap();
+            let bounds = s.sidebar_list_bounds().expect("sidebar list bounds");
+            let sy = tree.scroll.0.borrow().base_handle.offset().y;
+            let expected = tree_view::row_ix_at(bounds, sy, pos, tree.rows.len());
+            (sy, expected)
+        });
+        assert!(scroll_y < px(0.0), "expected wheel scroll to move offset: {scroll_y:?}");
+        assert_eq!(hovered(vcx), expected_after_scroll);
+        assert_ne!(hovered(vcx), Some(ix0), "old row index must not stay lit after wheel scroll");
+
+        // Scroll back to top, collapse Vault so only row 0 remains below pos -> hover clears.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let tree = s.tree.as_mut().unwrap();
+                tree.scroll.0.borrow().base_handle.set_offset(point(px(0.0), px(0.0)));
+                s.toggle_tree_folder(&lib, cx);
+            });
+            w.refresh();
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        assert_eq!(hovered(vcx), None, "collapsed folder leaves no row under resting pointer");
+
+        // Re-open Vault with pointer still resting at pos -> hover recomputes to the row now there.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| s.toggle_tree_folder(&lib, cx));
+            w.refresh();
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let expected_after_open = vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            let tree = s.tree.as_ref().unwrap();
+            let bounds = s.sidebar_list_bounds().expect("sidebar list bounds");
+            let sy = tree.scroll.0.borrow().base_handle.offset().y;
+            tree_view::row_ix_at(bounds, sy, pos, tree.rows.len())
+        });
+        assert!(expected_after_open.is_some());
+        assert_eq!(hovered(vcx), expected_after_open, "opening folder lights the row under resting pointer");
+
+        // Opening the rename name box on the hovered row clears hover.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let tree = s.tree.as_mut().unwrap();
+                tree.editing = Some(TreeEditing::Rename(first_note.clone()));
+                tree.rows_rev = tree.rows_rev.wrapping_add(1);
+                cx.notify();
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(hovered(vcx), None, "name box under pointer must not stay hovered");
+    }
 }

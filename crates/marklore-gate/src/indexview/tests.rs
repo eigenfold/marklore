@@ -3461,6 +3461,194 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn row_half_under_toolbar_is_not_hovered_above_cover_and_clips_overlay_below_it() {
+        use gpui::prelude::*;
+        use gpui::{Modifiers, size};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct RestoreExcerpt(IndexExcerptMode);
+        impl Drop for RestoreExcerpt {
+            fn drop(&mut self) {
+                let mut s = crate::settings::current();
+                s.index_excerpt = self.0;
+                crate::settings::set(s);
+            }
+        }
+        struct Host(Entity<Editor>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui::div().size_full().child(self.0.clone())
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "marklore-ix-hover-cover-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let folder = dir.0.join("LibraryRoot");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut text = String::from("# LibraryRoot\n\n");
+        for i in 0..20 {
+            let name = format!("N{i:02}");
+            std::fs::write(
+                folder.join(format!("{name}.md")),
+                format!("# {name}\n\nExcerpt text for note {name}.\n"),
+            )
+            .unwrap();
+            text.push_str(&format!("- [{name}]({name}.md)\n"));
+        }
+        let index_path = folder.join("_目录.md");
+        std::fs::write(&index_path, &text).unwrap();
+
+        let prev_mode = crate::settings::current().index_excerpt;
+        let _restore = RestoreExcerpt(prev_mode);
+        let mut cfg = crate::settings::current();
+        cfg.index_excerpt = IndexExcerptMode::Hover;
+        crate::settings::set(cfg);
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            super::super::bind_keys(cx);
+        });
+        let (host, vcx) = cx.add_window_view(move |_, cx| {
+            let ed = crate::editor::state_tests::test_editor(index_path, &text, cx);
+            ed.update(cx, |e, cx| {
+                e.index_view = Some(IndexViewState::new());
+                sync_index_view(e, cx);
+            });
+            cx.observe(&ed, |_, _, cx| cx.notify()).detach();
+            Host(ed)
+        });
+        vcx.simulate_resize(size(px(1100.0), px(400.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| host.read(cx).0.clone());
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx));
+        });
+        vcx.run_until_parked();
+
+        // Scroll so row N02 straddles the bottom edge of toolbar_cover().
+        let (target_id, row_bounds, raw_vp, cover) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let cover = e.toolbar_cover();
+            assert!(cover > px(0.0), "edit mode toolbar_cover must be positive");
+            let ix = e.index_view.as_ref().expect("index view");
+            let id = ix
+                .slots
+                .iter()
+                .find_map(|s| match s {
+                    IndexSlot::Entry(r) if r.title == "N02" => Some(r.ix_id.clone()),
+                    _ => None,
+                })
+                .expect("N02 row");
+            let bounds = ix.shot_bounds.borrow().rows.get(&id).copied().expect("N02 painted");
+            (id, bounds, e.list.viewport_bounds(), cover)
+        });
+        let uncovered_top = raw_vp.top() + cover;
+        let shift = row_bounds.center().y - uncovered_top;
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.list.scroll_by(shift);
+                cx.notify();
+            });
+            w.refresh();
+        });
+        vcx.run_until_parked();
+
+        let (row_bounds, raw_vp, cover) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let ix = e.index_view.as_ref().expect("index view");
+            let bounds = ix
+                .shot_bounds
+                .borrow()
+                .rows
+                .get(&target_id)
+                .copied()
+                .expect("N02 painted after scroll");
+            (bounds, e.list.viewport_bounds(), e.toolbar_cover())
+        });
+        let uncovered_top = raw_vp.top() + cover;
+        assert!(
+            row_bounds.top() < uncovered_top && row_bounds.bottom() > uncovered_top,
+            "expected N02 straddling toolbar cover: row={row_bounds:?} uncovered_top={uncovered_top:?}"
+        );
+
+        // Pointer in the covered top half (near the left edge, beside the centered toolbar pill).
+        let covered_pt = point(row_bounds.left() + px(4.0), (row_bounds.top() + uncovered_top) * 0.5);
+        vcx.simulate_mouse_move(covered_pt, None, Modifiers::default());
+        vcx.executor().advance_clock(
+            crate::shell_style::motion::INDEX_EXCERPT_HOVER + crate::shell_style::motion::FAST,
+        );
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert_eq!(ix.hover.borrow().hover_row_ix_id, None, "covered half must not hover row");
+            assert_eq!(
+                ix.hover.borrow().hover_excerpt_ix_id,
+                None,
+                "covered half must not arm excerpt"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("ix-hover-excerpt").is_none(),
+            "covered half must not paint excerpt"
+        );
+
+        // Pointer in the visible bottom half below the toolbar cover.
+        let visible_pt = point(row_bounds.left() + px(4.0), (uncovered_top + row_bounds.bottom()) * 0.5);
+        vcx.simulate_mouse_move(visible_pt, None, Modifiers::default());
+        vcx.executor().advance_clock(
+            crate::shell_style::motion::INDEX_EXCERPT_HOVER + crate::shell_style::motion::FAST,
+        );
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert_eq!(
+                ix.hover.borrow().hover_excerpt_ix_id.as_deref(),
+                Some(target_id.as_str()),
+                "visible half must arm excerpt"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("ix-hover-excerpt").is_some(),
+            "visible half must paint excerpt"
+        );
+        let clip_bounds = vcx
+            .debug_bounds("ix-hover-clip")
+            .expect("index hover overlay clip bounds");
+        assert!(
+            f32::from(clip_bounds.top() - uncovered_top).abs() <= 1.0,
+            "index hover clip top must exclude toolbar cover: clip={clip_bounds:?} uncovered_top={uncovered_top:?}"
+        );
+
+        // Moving back up into the covered half of the same row clears hover and excerpt.
+        vcx.simulate_mouse_move(covered_pt, None, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert_eq!(ix.hover.borrow().hover_row_ix_id, None, "re-entering cover clears hover");
+            assert_eq!(
+                ix.hover.borrow().hover_excerpt_ix_id,
+                None,
+                "re-entering cover clears excerpt"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("ix-hover-excerpt").is_none(),
+            "excerpt must disappear when pointer moves under toolbar cover"
+        );
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn other_mouse_buttons_end_index_row_drag_without_dropping() {
         use gpui::prelude::*;
         use gpui::{Modifiers, MouseButton, size};
