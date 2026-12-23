@@ -32,7 +32,7 @@ use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, ROW_H, SEP_H, step_list_cu
 use crate::find::SearchEvent;
 use crate::shell::Shell;
 
-pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveReport, ShellApply, TreeOpJob, TreeWriteQueue, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, remap_queued_paths, remap_tabs_for_moves, sync_ai_moves};
+pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveReport, ShellApply, TreeOpJob, TreeWriteQueue, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, reload_clean_editor, remap_queued_paths, remap_tabs_for_moves, sync_ai_moves};
 
 pub(crate) fn should_stamp_save_as_target(target: &Path) -> bool {
     !crate::diffview::is_diff(target)
@@ -2649,12 +2649,13 @@ impl Shell {
                     queue::RewrittenOpenNoteAction::ReloadAndClearId => {
                         if let Some((path, before, text)) = rewrite.filter(|(path, _, _)| *path == &tab.path) {
                             if ed_ent.update(cx, |ed, cx| queue::reload_clean_editor(ed, path, Some(before), text, cx)) {
-                                self.disk.conflicts.remove(&ed_id);
+                                self.disk.clear_conflict_and_reread(ed_id);
                             } else if ed_ent.read(cx).saved_text() != text {
                                 skipped_conflicts += 1;
                             }
                         } else {
-                            queue::reread_rewritten_editor(ed_id, tab.path.clone(), ed_ent.read(cx).file_text(), cx);
+                            let expected = ed_ent.read(cx).file_text();
+                            queue::reread_rewritten_editor(&mut self.disk, ed_id, tab.path.clone(), expected, cx);
                         }
                     }
                     queue::RewrittenOpenNoteAction::MarkSavedExternal => {

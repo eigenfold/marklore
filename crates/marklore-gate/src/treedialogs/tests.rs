@@ -1101,6 +1101,119 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn two_tree_edits_on_an_outdated_tab_keep_the_latest_reread_and_respect_user_edits() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-two-rereads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("SUMMARY.md");
+        let stale = "- [A](a.md)\n- [B](b.md)\n- [C](c.md)\n";
+        let external = "- [Edited](a.md)\n- [B](b.md)\n- [C](c.md)\n";
+        std::fs::write(&path, external).unwrap();
+        std::fs::write(dir.join("a.md"), "a\n").unwrap();
+        std::fs::write(dir.join("b.md"), "b\n").unwrap();
+        std::fs::write(dir.join("c.md"), "c\n").unwrap();
+        treeops::edit_tree_index(
+            &dir, &dir, "b.md", &treeops::IndexEdit::Indent, &Default::default(), &dir.join("backups"),
+        ).unwrap().unwrap();
+        let written1 = std::fs::read_to_string(&path).unwrap();
+        treeops::edit_tree_index(
+            &dir, &dir, "c.md", &treeops::IndexEdit::Indent, &Default::default(), &dir.join("backups"),
+        ).unwrap().unwrap();
+        let written2 = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(written1, external);
+        assert_ne!(written2, written1);
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        let ed = shell.update(&mut cx, |s, _, cx| {
+            let ed = reload_test_editor(path.clone(), stale, cx);
+            let id = ed.entity_id();
+            s.insert_tab(path.clone(), ed.clone(), false, cx);
+
+            let read1 = gpui::Task::ready(Some(written1.clone()));
+            crate::extsync::reread_rewritten_editor_from(&mut s.disk, id, path.clone(), stale.to_string(), read1, cx);
+            let timer = cx.background_executor().timer(crate::shell_style::motion::FAST);
+            let w2 = written2.clone();
+            let read2 = cx.background_executor().spawn(async move {
+                timer.await;
+                Some(w2)
+            });
+            crate::extsync::reread_rewritten_editor_from(&mut s.disk, id, path.clone(), stale.to_string(), read2, cx);
+            ed
+        }).unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(crate::shell_style::motion::FAST);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(ed.read(cx).file_text(), written2);
+            assert_eq!(ed.read(cx).saved_text(), &written2);
+        });
+
+        let user_edit = "- [User](a.md)\n- [B](b.md)\n- [C](c.md)\n";
+        shell.update(&mut cx, |s, _, cx| {
+            let id = ed.entity_id();
+            let timer = cx.background_executor().timer(crate::shell_style::motion::FAST);
+            let w1 = written1.clone();
+            let read3 = cx.background_executor().spawn(async move {
+                timer.await;
+                Some(w1)
+            });
+            crate::extsync::reread_rewritten_editor_from(&mut s.disk, id, path.clone(), written2.clone(), read3, cx);
+            ed.update(cx, |e, cx| {
+                e.apply_document_text(user_edit.to_string(), true, cx);
+            });
+        }).unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(crate::shell_style::motion::FAST);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(ed.read(cx).file_text(), user_edit);
+            assert!(ed.read(cx).has_changes());
+        });
+        drop(cx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn immediate_tree_index_reload_clears_conflict_notice() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-clear-conflict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("SUMMARY.md");
+        let before = "- [A](a.md)\n- [B](b.md)\n";
+        std::fs::write(&path, before).unwrap();
+        std::fs::write(dir.join("a.md"), "a\n").unwrap();
+        std::fs::write(dir.join("b.md"), "b\n").unwrap();
+        let (index, text) = treeops::edit_tree_index(
+            &dir, &dir, "b.md", &treeops::IndexEdit::Indent, &Default::default(), &dir.join("backups"),
+        ).unwrap().unwrap();
+        let twins = treeops::CaseTwins::read([&index]);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(written, before);
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, _, cx| {
+            let ed = reload_test_editor(path.clone(), before, cx);
+            let id = ed.entity_id();
+            s.insert_tab(path, ed.clone(), false, cx);
+            s.disk.conflicts.insert(
+                id,
+                crate::extsync::Conflict { disk: before.to_string(), hidden: false },
+            );
+            apply_tree_index_rewrite(s, &index, text, &twins, cx);
+            assert_eq!(ed.read(cx).file_text(), written);
+            assert!(!s.disk.conflicts.contains_key(&id));
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn index_edit_completion_keeps_a_newer_clean_reload() {
         gpui::TestAppContext::single().update(|cx| {
             let path = PathBuf::from("SUMMARY.md");

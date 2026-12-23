@@ -365,6 +365,11 @@ pub(crate) fn changed_sections(map: &Sections, before: &HashSet<String>, after: 
         .collect()
 }
 
+/// Total sections whose fold state differs between `before` and `after`, inner ones included.
+pub(crate) fn changed_section_count(map: &Sections, before: &HashSet<String>, after: &HashSet<String>) -> usize {
+    map.list.iter().filter(|sec| before.contains(&sec.key) != after.contains(&sec.key)).count()
+}
+
 /// Read-mode heading hover wash, drawn on `NoteHoverOverlay` when motion is enabled.
 #[derive(gpui::IntoElement)]
 struct SectionHeading {
@@ -991,7 +996,8 @@ impl Editor {
             return;
         }
         let in_index = self.is_index_view();
-        if !motion::fold_is_bulk(changed.len()) && motion::enabled(cx) {
+        let changed_count = changed_section_count(map, before, &self.modes.folds.folded);
+        if !motion::fold_is_bulk(changed_count) && motion::enabled(cx) {
             let viewport_h = self
                 .viewport_h
                 .max(f32::from(self.list.viewport_bounds().size.height))
@@ -3081,6 +3087,61 @@ mod tests {
         assert!(apply_level(&m, &mut f, Level::Collapse));
         assert!(motion::fold_is_bulk(changed_sections(&m, &HashSet::new(), &f).len()));
         assert!(!motion::fold_is_bulk(motion::FOLD_BULK_LIMIT));
+    }
+
+    #[test]
+    fn fold_all_counts_inner_sections_against_the_bulk_limit() {
+        let build = |children: usize| {
+            let mut spec = vec![(0usize, 1u8)];
+            for k in 0..children {
+                spec.push((k + 1, 2));
+            }
+            Sections::build(&heads(&spec), spec.len() + 1, |_| true)
+        };
+
+        let at_limit = build(motion::FOLD_BULK_LIMIT - 1);
+        let before = HashSet::new();
+        let mut f = before.clone();
+        assert!(apply_level(&at_limit, &mut f, Level::CollapseAll));
+        assert_eq!(changed_sections(&at_limit, &before, &f), vec![(0, false)]);
+        let at_limit_count = changed_section_count(&at_limit, &before, &f);
+        assert_eq!(at_limit_count, motion::FOLD_BULK_LIMIT);
+        assert!(!motion::fold_is_bulk(at_limit_count));
+
+        let over_limit = build(motion::FOLD_BULK_LIMIT);
+        let mut f = before.clone();
+        assert!(apply_level(&over_limit, &mut f, Level::CollapseAll));
+        assert_eq!(changed_sections(&over_limit, &before, &f), vec![(0, false)]);
+        let over_limit_count = changed_section_count(&over_limit, &before, &f);
+        assert_eq!(over_limit_count, motion::FOLD_BULK_LIMIT + 1);
+        assert!(motion::fold_is_bulk(over_limit_count));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn fold_all_skips_animation_when_one_parent_has_many_children() {
+        let mut src = String::from("## Top\n\n");
+        for k in 0..motion::FOLD_BULK_LIMIT {
+            src.push_str(&format!("### Child {k}\n\np{k}\n\n"));
+        }
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(false);
+            let ed = crate::editor::state_tests::test_editor("Note.md".into(), &src, cx);
+            ed.update(cx, |ed, cx| {
+                let owner = cx.entity_id();
+                assert_eq!(ed.sections().list.len(), motion::FOLD_BULK_LIMIT + 1);
+                motion::fold_record_open_height(
+                    owner,
+                    ed.doc_rev(),
+                    motion::FoldKey::Section("top".to_string()),
+                    120.0,
+                );
+                assert!(ed.fold_level(Level::CollapseAll, cx));
+                assert!(!motion::fold_has_active(owner));
+                motion::fold_finish_all(owner, false);
+            });
+        });
     }
 
     #[test]

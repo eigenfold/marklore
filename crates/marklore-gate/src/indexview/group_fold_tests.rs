@@ -108,3 +108,36 @@ fn a_level_of_group_folds_keeps_the_view_on_the_rebuilt_row() {
         });
     });
 }
+
+#[test]
+fn fold_all_on_one_parent_with_many_child_groups_is_bulk() {
+    let mut index = String::from("- [Parent](p.md)\n");
+    for k in 0..motion::FOLD_BULK_LIMIT {
+        index.push_str(&format!("  - [Child {k}](c{k}.md)\n    - [Leaf {k}](l{k}.md)\n"));
+    }
+    gpui::TestAppContext::single().update(|cx| {
+        cx.set_reduce_motion(false);
+        let folder = PathBuf::from("Folder");
+        let ed = test_editor(folder.join("_目录.md"), &index, cx);
+        ed.update(cx, |ed, cx| {
+            ed.index_view = Some(read_index_view(folder.clone()));
+            super::load::sync_index_view(ed, cx);
+            let owner = cx.entity_id();
+            assert!(ed.index_fold_level(Level::Expand, cx));
+            super::load::sync_index_view(ed, cx);
+            motion::fold_finish_all(owner, false);
+            let open_groups = ed
+                .index_view
+                .as_ref()
+                .unwrap()
+                .slots
+                .iter()
+                .filter(|s| matches!(s, IndexSlot::Entry(r) if r.expandable && !r.closed))
+                .count();
+            assert_eq!(open_groups, motion::FOLD_BULK_LIMIT + 1);
+            assert!(ed.index_fold_level(Level::CollapseAll, cx));
+            assert!(!motion::fold_has_active(owner));
+            motion::fold_finish_all(owner, false);
+        });
+    });
+}

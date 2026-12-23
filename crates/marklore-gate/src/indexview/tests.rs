@@ -2295,12 +2295,25 @@ mod suite {
         ];
         let keys = |ids: &[&str]| ids.iter().map(|id| (format!("ix:{id}"), false)).collect::<Vec<_>>();
         // Fold a level: the deepest open groups.
-        assert_eq!(level_fold_moving(&slots, &keys(&["b"]), true), vec!["ix:b".to_string()]);
-        // Fold all: b goes inside a's clip; c is already closed.
-        assert_eq!(level_fold_moving(&slots, &keys(&["a", "b", "c"]), true), vec!["ix:a".to_string()]);
+        assert_eq!(level_fold_moving(&slots, &keys(&["b"]), true), (vec!["ix:b".to_string()], 1));
+        // Fold all: b goes inside a's clip; c is already closed, so 2 groups changed.
+        assert_eq!(level_fold_moving(&slots, &keys(&["a", "b", "c"]), true), (vec!["ix:a".to_string()], 2));
         // Unfold a level: the shallowest closed groups, each with its own motion.
-        assert_eq!(level_fold_moving(&slots, &keys(&["c"]), false), vec!["ix:c".to_string()]);
-        assert!(level_fold_moving(&slots, &keys(&["a"]), false).is_empty());
+        assert_eq!(level_fold_moving(&slots, &keys(&["c"]), false), (vec!["ix:c".to_string()], 1));
+        assert_eq!(level_fold_moving(&slots, &keys(&["a"]), false), (Vec::new(), 0));
+        // One open parent with FOLD_BULK_LIMIT open child groups counts every changed group.
+        let mut bulk_slots = vec![group("p", 1, false, &[])];
+        let mut bulk_ids = vec!["p".to_string()];
+        for k in 0..crate::motion::FOLD_BULK_LIMIT {
+            let id = format!("c{k}");
+            bulk_slots.push(group(&id, 2, false, &["p"]));
+            bulk_ids.push(id);
+        }
+        let bulk_targets: Vec<(String, bool)> = bulk_ids.iter().map(|id| (format!("ix:{id}"), false)).collect();
+        let (bulk_moving, bulk_count) = level_fold_moving(&bulk_slots, &bulk_targets, true);
+        assert_eq!(bulk_moving, vec!["ix:p".to_string()]);
+        assert_eq!(bulk_count, crate::motion::FOLD_BULK_LIMIT + 1);
+        assert!(crate::motion::fold_is_bulk(bulk_count));
         // More than eight groups at once is a bulk fold, shown at once.
         assert!(!crate::motion::fold_is_bulk(crate::motion::FOLD_BULK_LIMIT));
         assert!(crate::motion::fold_is_bulk(crate::motion::FOLD_BULK_LIMIT + 1));

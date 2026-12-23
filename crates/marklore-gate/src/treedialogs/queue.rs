@@ -351,7 +351,7 @@ fn read_outcome_reloads(
     }).collect()
 }
 
-pub(super) fn reload_clean_editor(
+pub(crate) fn reload_clean_editor(
     ed: &mut crate::editor::Editor,
     expected_path: &Path,
     expected_text: Option<&str>,
@@ -464,42 +464,35 @@ pub(super) fn apply_tree_index_rewrite(
     let index_str = index.to_string_lossy();
     for tab in shell.tabs.iter().filter(|tab| twins.under(&tab.path.to_string_lossy(), &index_str)) {
         let Some(ed) = tab.editor() else { continue };
+        let id = ed.entity_id();
         if let Some((before, after)) = &text
             && ed.update(cx, |e, cx| reload_clean_editor(e, &tab.path, Some(before), after, cx))
         {
+            shell.disk.clear_conflict_and_reread(id);
             continue;
         }
         // The watcher may be behind or ahead of this edit. Only a fresh
         // read can tell which text a still-clean tab should take.
         let e = ed.read(cx);
         if !crate::extsync::editor_dirty_for_sync(e, cx) && !e.has_changes() {
-            reread_rewritten_editor(ed.entity_id(), tab.path.clone(), e.file_text(), cx);
+            reread_rewritten_editor(&mut shell.disk, id, tab.path.clone(), e.file_text(), cx);
         }
     }
 }
 
 /// Rereads a rewrite using the editor's text at dispatch as the baseline.
 pub(super) fn reread_rewritten_editor(
+    disk: &mut crate::extsync::DiskState,
     id: gpui::EntityId,
     path: PathBuf,
     expected_text: String,
     cx: &mut Context<Shell>,
 ) {
     let read_path = path.clone();
-    let read = cx.background_executor().spawn(async move { std::fs::read_to_string(read_path).ok() });
-    cx.spawn(async move |shell, cx| {
-        let Some(text) = read.await else { return };
-        let _ = shell.update(cx, |shell, cx| {
-            if let Some(ix) = shell.index_of(id)
-                && shell.tabs[ix].path == path
-                && let Some(ed) = shell.tabs[ix].editor()
-                && ed.update(cx, |ed, cx| reload_clean_editor(ed, &path, Some(&expected_text), &text, cx))
-            {
-                shell.disk.conflicts.remove(&id);
-                cx.notify();
-            }
-        });
-    }).detach();
+    let read = cx.background_executor().spawn(async move {
+        marklore_core::library::read_text_capped(&read_path).ok()
+    });
+    crate::extsync::reread_rewritten_editor_from(disk, id, path, expected_text, read, cx);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
