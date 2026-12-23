@@ -1355,7 +1355,7 @@ mod tests {
                 ),
                 (
                     ">\t1. xy\n>\t2. [r]: /url\n>\t   _b_\n\n[go][r]\n",
-                    ">\t1. x\n> 2. y\n> 3. [r]: /url\n>    _b_\n\n[go][r]\n",
+                    ">\t1. x\n>\t2. y\n> 3. [r]: /url\n>    _b_\n\n[go][r]\n",
                     vec![Step::Quote(0), Step::List(0, 0)],
                 ),
             ] {
