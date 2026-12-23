@@ -593,9 +593,9 @@ fn flatten_subtree(
     let nested = count_descendants(&node.children);
     let count = match node.kind {
         Kind::Group => node.children.len(),
-        Kind::Folder(_) => {
+        Kind::Folder(ref folder) => {
             let own = merged.as_ref().map(|rows| count_descendants(rows) - nested);
-            indexrow::closed_count(nested, own, node.page_count, &listed)
+            indexrow::closed_count(nested, own, node.page_count, &lower(folder), &listed)
         }
         Kind::Note(_) => nested,
         Kind::Missing => 0,

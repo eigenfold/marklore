@@ -230,7 +230,8 @@ pub(super) fn subfolder_count_and_empty(
     child: Option<&FolderChild>,
     listed: &HashSet<String>,
 ) -> (usize, bool) {
-    let count = indexrow::closed_count(nested, own, child.and_then(|c| c.page_count), listed);
+    let folder = child.map(|c| path_lower(&c.path)).unwrap_or_default();
+    let count = indexrow::closed_count(nested, own, child.and_then(|c| c.page_count), &folder, listed);
     (count, own == Some(0) && !sub_is_stale)
 }
 

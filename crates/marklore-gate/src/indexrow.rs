@@ -747,19 +747,27 @@ pub(crate) fn count_not_listed<T: Copy>(
 
 /// The number a closed folder shows: the `nested` pages listed under it and its `own`, once they
 /// are read. Before that the `counted` ones stand in, unless some of them may be `listed` above
-/// the folder's contents as well. Zero: no number is known.
+/// the folder's contents as well: some target listed above lies inside the `folder` (a lowercase path
+/// with forward slashes). Zero: no number is known.
 pub(crate) fn closed_count(
     nested: usize,
     own: Option<usize>,
     counted: Option<usize>,
+    folder: &str,
     listed: &HashSet<String>,
 ) -> usize {
     match (own, counted) {
         (Some(own), _) => nested + own,
         (None, Some(0)) => nested,
-        (None, Some(n)) if nested == 0 && listed.is_empty() => n,
+        (None, Some(n)) if nested == 0 && !listed_inside(folder, listed) => n,
         _ => 0,
     }
+}
+
+/// Whether some target in `listed` lies strictly inside `folder`; both in the same lowercase form.
+fn listed_inside(folder: &str, listed: &HashSet<String>) -> bool {
+    let folder = folder.trim_end_matches('/');
+    listed.iter().any(|t| t.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/')))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1186,15 +1194,23 @@ mod tests {
     #[test]
     fn a_closed_folder_counts_what_was_read_before_what_was_counted() {
         let none = HashSet::new();
-        let above = HashSet::from(["a".to_string()]);
-        assert_eq!(closed_count(1, Some(2), Some(9), &above), 3);
-        assert_eq!(closed_count(0, Some(0), Some(9), &none), 0);
-        assert_eq!(closed_count(0, None, Some(4), &none), 4);
-        // Some of the four may be nested here, or listed further up: no number.
-        assert_eq!(closed_count(1, None, Some(4), &above), 0);
-        assert_eq!(closed_count(0, None, Some(4), &above), 0);
-        assert_eq!(closed_count(1, None, None, &above), 0);
-        assert_eq!(closed_count(1, None, Some(0), &above), 1);
+        let above = HashSet::from(["lib/a/b/x.md".to_string()]);
+        let f = "lib/a/b";
+        assert_eq!(closed_count(1, Some(2), Some(9), f, &above), 3);
+        assert_eq!(closed_count(0, Some(0), Some(9), f, &none), 0);
+        assert_eq!(closed_count(0, None, Some(4), f, &none), 4);
+        // Some of the four may be nested here, or listed further up inside the folder: no number.
+        assert_eq!(closed_count(1, None, Some(4), f, &above), 0);
+        assert_eq!(closed_count(0, None, Some(4), f, &above), 0);
+        assert_eq!(closed_count(1, None, None, f, &above), 0);
+        assert_eq!(closed_count(1, None, Some(0), f, &above), 1);
+        // What is listed above outside the folder, the folder itself or a sibling with the same
+        // start included, leaves the stored number alone.
+        let outside = HashSet::from(
+            ["lib/a/b".to_string(), "lib/a/guide.md".to_string(), "lib/a/bc/x.md".to_string()],
+        );
+        assert_eq!(closed_count(0, None, Some(4), f, &outside), 4);
+        assert_eq!(closed_count(0, None, Some(4), "lib/a/b/", &above), 0);
     }
 
     #[test]
