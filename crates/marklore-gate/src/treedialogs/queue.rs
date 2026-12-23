@@ -2185,6 +2185,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             set_active_task(this_shell, task);
         }
         TreeOpJob::TrashEntry { root, target_path } => {
+            // Typed since the question was answered.
+            if this_shell.changes_keep_from_trash(&target_path, cx) {
+                return pump_tree_op_queue(this_shell, window, cx);
+            }
             let task = cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()

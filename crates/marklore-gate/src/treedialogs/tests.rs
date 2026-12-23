@@ -3634,6 +3634,55 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn text_typed_while_a_note_goes_to_the_recycle_bin_is_kept() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-typed-during-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        let folder = lib.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (kept, closed) = (folder.join("kept.md"), folder.join("closed.md"));
+        std::fs::write(&kept, "# Kept\n\nbody\n").unwrap();
+        std::fs::write(&closed, "# Closed\n\nbody\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            dir.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let open = |s: &Shell| s.tabs.iter().filter(|t| !t.is_start()).map(|t| t.path.clone()).collect::<Vec<_>>();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![closed.clone(), kept.clone()], w, cx);
+                let ed = s.editor().cloned().unwrap();
+                ed.update(cx, |e, cx| e.replace_text_in_memory("# Kept\n\nedited\n".into(), cx));
+                // Typed after the question was answered, before the move began: nothing goes.
+                enqueue_tree_op(s, TreeOpJob::TrashEntry { root: lib.clone(), target_path: folder.clone() }, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(kept.is_file() && closed.is_file());
+        shell
+            .update(&mut cx, |s, w, cx| {
+                assert!(!s.tree_ops_busy());
+                assert!(s.toast.as_ref().unwrap().message.contains("kept.md"));
+                assert_eq!(open(s), [closed.clone(), kept.clone()]);
+                // Typed during the move: the text stays open, the unchanged note closes.
+                s.close_trashed_tabs(&folder, w, cx);
+                assert_eq!(open(s), [kept.clone()]);
+                assert!(s.editor().unwrap().read(cx).file_text().contains("edited"));
+            })
+            .unwrap();
+
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn save_before_close_waiting_behind_trash_clears_closing_state() {
         let _guard = tree_write_test_guard();
         let dir = marklore_core::paths::canonical_temp_dir()
@@ -3672,7 +3721,8 @@ mod suite {
                         write: Box::new(move |_| {
                             let _ = std::fs::remove_file(&note_bg);
                             Box::new(move |s, w, cx| {
-                                s.close_trashed_tabs(&note_apply, w, cx);
+                                let ix = s.tabs.iter().position(|t| t.path == note_apply).unwrap();
+                                s.remove(ix, w, cx);
                             })
                         }),
                     },
