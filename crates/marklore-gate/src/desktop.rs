@@ -29,7 +29,7 @@ pub(crate) use login::{BACKGROUND_ARG, LoginStatus};
 #[path = "desktop_portable.rs"]
 mod portable;
 #[cfg(test)]
-pub(crate) use portable::{FOREIGN_APPDATA_NOTICE, RetryChoice, resolve_mcp_env_dir};
+pub(crate) use portable::{FOREIGN_APPDATA_NOTICE, resolve_mcp_env_dir};
 pub(crate) use portable::{
     DATA_DIR_ENV, DataDirInfo, DataSource, LEGACY_DATA_DIR_ENV, PortableStatus, RetryChoice,
     StartupBlock, documents_dir, exe_dir, info as data_dir_info, init as init_data,
