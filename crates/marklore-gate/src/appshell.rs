@@ -352,6 +352,43 @@ impl Shell {
         }
     }
 
+    /// Whether a tab at or under `target` has unsaved changes, said in a
+    /// toast: such a note does not go to the Recycle Bin.
+    pub(crate) fn changes_keep_from_trash(&mut self, target: &Path, cx: &mut Context<Self>) -> bool {
+        let target = target.to_string_lossy();
+        let changed =
+            self.tabs.iter().find(|tab| treeops::is_under(&tab.path.to_string_lossy(), &target) && tab.has_changes(cx));
+        let Some(tab) = changed else { return false };
+        let tab_name = tab.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.show_toast(tf!("{tab_name} 有未保存的修改，请先保存或关闭", tab_name => tab_name), false, cx);
+        true
+    }
+
+    /// `target` went to the Recycle Bin: its tabs close, except one changed
+    /// while it was moved, whose text is nowhere else.
+    pub(crate) fn close_trashed_tabs(&mut self, target: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_peek().clone().update(cx, |pk, cx| pk.on_path_deleted(target, cx));
+        let target_str = target.to_string_lossy();
+        let gone = |tab: &&crate::tabs::Tab| {
+            !tab.is_start() && treeops::is_under(&tab.path.to_string_lossy(), &target_str)
+        };
+        let ids: Vec<_> = self.tabs.iter().rev().filter(gone).map(|tab| tab.id).collect();
+        for id in ids {
+            // Closing the last note takes the start page with it.
+            let Some(ix) = self.index_of_tab(id) else { continue };
+            if let Some(ed) = self.tabs[ix].editor().cloned() {
+                ed.update(cx, |ed, cx| if ed.can_save() { ed.commit_edits_quiet(cx) });
+            }
+            let tab = &self.tabs[ix];
+            if tab.has_changes(cx) {
+                let file_name = crate::tabbar_ext::tab_display_name(tab);
+                self.show_toast(tf!("保留当前内容：{file_name} 已不在磁盘上", file_name => file_name), false, cx);
+            } else {
+                self.remove(ix, window, cx);
+            }
+        }
+    }
+
     pub(crate) fn refresh_jump_list(&mut self) {
         if let Err(e) = self.desktop.refresh_jump_list(&self.recent.entries) {
             crate::log(&format!("jump list not updated: {e}"));

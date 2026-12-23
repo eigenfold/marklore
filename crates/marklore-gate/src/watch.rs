@@ -57,6 +57,22 @@ pub struct Batch {
     pub rescan: bool,
 }
 
+impl Batch {
+    pub(crate) fn extend(&mut self, other: Batch) {
+        self.changes.extend(other.changes);
+        self.renames.extend(other.renames);
+        self.rescan |= other.rescan;
+    }
+}
+
+/// Whether `batch` reports a rename whose source is one of the `open` notes.
+pub(crate) fn has_open_note_rename(batch: &Batch, open: &[PathBuf]) -> bool {
+    batch.renames.iter().any(|(from, to)| {
+        !marklore_core::backlinks::same_path(from, to)
+            && open.iter().any(|p| !p.as_os_str().is_empty() && marklore_core::backlinks::same_path(p, from))
+    })
+}
+
 enum Raw {
     Change(Change),
     #[cfg_attr(not(windows), allow(dead_code))]

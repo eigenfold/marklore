@@ -133,6 +133,7 @@ struct FolderRows {
     listed_folders: HashSet<PathBuf>,
     /// What its badges checked (#T335).
     links: FolderLinks,
+    unreadable: Vec<library::UnreadableEntry>,
     cache_gen: u64,
 }
 
@@ -180,7 +181,7 @@ impl FolderRows {
             child_index_dirs: Vec::new(),
         };
         Ok((
-            Self { entries, extra_notes, listed, index_name, index_missing, heading, child_indexes, listed_folders, links, cache_gen: 0 },
+            Self { entries, extra_notes, listed, index_name, index_missing, heading, child_indexes, listed_folders, links, unreadable: listing.unreadable, cache_gen: 0 },
             treeops::CaseRecoveryReport::default(),
         ))
     }
@@ -342,6 +343,7 @@ pub(super) struct Tree {
     expanded: HashSet<PathBuf>,
     folded_pages: HashSet<PathBuf>,
     unlisted_open: HashSet<PathBuf>,
+    unlisted_closed: HashSet<PathBuf>,
     loading: HashSet<PathBuf>,
     unread: HashMap<PathBuf, tree_badges::Unread>,
     rows: Vec<Row>,
@@ -518,6 +520,7 @@ impl Tree {
             expanded: HashSet::new(),
             folded_pages: HashSet::new(),
             unlisted_open: HashSet::new(),
+            unlisted_closed: HashSet::new(),
             children: HashMap::new(),
             folded: FoldedProbes::default(),
             badges: BadgeDeps::default(),
@@ -664,11 +667,7 @@ impl Tree {
             .iter()
             .map(|p| PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), moves_str)))
             .collect();
-        self.unlisted_open = self
-            .unlisted_open
-            .iter()
-            .map(|p| PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), moves_str)))
-            .collect();
+        self.remap_unlisted(moves_str);
         if let Some(sel) = self.selected_row.take() {
             self.selected_row = Some(PathBuf::from(treeops::moved_path_of(
                 &sel.to_string_lossy(),
@@ -800,10 +799,10 @@ impl Tree {
                 .collect();
             self.remap_paths(&moves_str);
         }
+        self.retain_unlisted();
         let roots = &self.roots;
         let outside = self.outside.as_deref();
         self.expanded.retain(|p| roots.root_for(p).is_some() || outside.is_some_and(|r| p.starts_with(r)));
-        self.unlisted_open.retain(|p| roots.root_for(p).is_some() || outside.is_some_and(|r| p.starts_with(r)));
         if self.selected_unlisted.as_ref().is_some_and(|p| roots.root_for(p).is_none() && !outside.is_some_and(|r| p.starts_with(r))) {
             self.selected_unlisted = None;
         }
@@ -1100,7 +1099,7 @@ impl Tree {
                             let reveal = selected.as_deref().filter(|p| p.starts_with(&folder));
                             if let Some(p) = reveal {
                                 tree.unfold_page_ancestors(p);
-                                tree.reveal_unlisted_in_folder(&folder, p);
+                                tree.reveal_unlisted_on_fetch(&folder, p);
                             }
                             if has_case_temps {
                                 recover_folder = Some(folder.clone());
@@ -1244,7 +1243,7 @@ impl Tree {
         let stop = self.focused_folder.clone().unwrap_or(root);
         for item in path.ancestors().take_while(|p| *p != stop && p.starts_with(&stop)) {
             if let Some(parent) = item.parent()
-                && self.reveal_unlisted_in_folder(parent, item)
+                && self.unlisted_revealed(parent, item)
             {
                 changed = true;
             }
@@ -1347,9 +1346,7 @@ impl Tree {
     }
 
     pub fn toggle_unlisted(&mut self, folder: &Path, cx: &mut Context<Shell>) {
-        if !self.unlisted_open.remove(folder) {
-            self.unlisted_open.insert(folder.to_path_buf());
-        }
+        self.toggle_unlisted_state(folder);
         self.kb_tip = false;
         self.rebuild();
         self.notify_rows(cx);
@@ -1363,6 +1360,7 @@ impl Tree {
 
     pub fn set_unlisted_open_paths(&mut self, paths: Vec<PathBuf>) {
         self.unlisted_open = paths.into_iter().collect();
+        self.unlisted_closed.clear();
         self.rebuild();
     }
 
@@ -2971,6 +2969,7 @@ fn apply_folder_listing(
         Some(Ok((mut entries, recovery))) => {
             applied_gen.insert(folder.clone(), req_gen);
             entries.cache_gen = req_gen;
+            tree_badges::keep_previous_unreadable(find_folder_rows_in(children, &folder), &mut entries);
             children.insert(folder.clone(), entries);
             Some((folder, Some(req_gen), recovery))
         }

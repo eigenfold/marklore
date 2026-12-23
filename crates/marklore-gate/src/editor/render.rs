@@ -427,12 +427,16 @@ impl Editor {
                         div()
                             .w_full()
                             .relative()
-                            .when(first_prompt.is_some(), |d| d.flex().flex_col())
                             .pt(px(place.space_above))
-                            .pl(px(place.indent))
                             .children(decor)
-                            .children(first_prompt)
-                            .child(body)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .when(first_prompt.is_some(), |d| d.flex().flex_col())
+                                    .pl(px(place.indent))
+                                    .children(first_prompt)
+                                    .child(body),
+                            )
                             .children(self.section_summary(this, ix)),
                     )
                     .when(show_footnotes, |d| d.child(self.render_footnotes_section(this, ix, eff_col_w, window))),

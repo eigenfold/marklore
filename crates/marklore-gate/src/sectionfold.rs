@@ -2492,7 +2492,6 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                 .clip_folded
                 .get(&self.key)
                 .map_or(&ed.modes.folds.folded, |rc| &**rc);
-            let head_place = ed.places.get(self.head).copied().unwrap_or_default();
             let size = f32::from(ed.style.size);
             let layout = ed.index_layout();
             let col_w = px(layout.col_w);
@@ -2513,7 +2512,6 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                 if place.anchor || ed.footnotes.is_def_block(j) {
                     return None;
                 }
-                let rel_indent = (place.indent - head_place.indent).max(0.0);
                 let block_w = (eff_col_w - px(place.indent)).max(px(120.0));
                 let (decor, join) = render_clip_section_decor(
                     map,
@@ -2521,7 +2519,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                     clip_folded,
                     self.sec_ix,
                     j,
-                    head_place.indent,
+                    0.0,
                     place,
                     &ed.style,
                     true,
@@ -2568,7 +2566,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                     .w_full()
                     .relative()
                     .pt(px(place.space_above))
-                    .pl(px(rel_indent))
+                    .pl(px(place.indent))
                     .children(decor)
                     .child(block_el)
                     .children(nested_summary)
@@ -2610,7 +2608,7 @@ impl gpui::RenderOnce for SectionFoldMotionElement {
                                     clip_folded,
                                     self.sec_ix,
                                     j,
-                                    head_place.indent,
+                                    0.0,
                                     place,
                                     &ed.style,
                                     false,
