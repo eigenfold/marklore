@@ -18,6 +18,7 @@ const PROMPT: &str = "The owner of a Marklore notebook handed you the marks they
 
 fn seed(data: &Path, notes: &Path) -> Result<()> {
     let note = notes.join("Plan.md");
+    fs::create_dir_all(data)?;
     fs::create_dir_all(notes)?;
     fs::write(&note, NOTE)?;
     let store = Store::beside_session(&data.join("marklore-gate.session"));
@@ -234,7 +235,7 @@ fn main() -> Result<()> {
             assert!(
                 env::var_os("MARKLORE_RUN").is_some() && env::var_os("FOLIO_DATA_DIR").is_some()
             );
-            marklore_ai::mcp::run_stdio(Path::new("unused.session"), "fake");
+            marklore_ai::mcp::run_headless("fake");
             Ok(())
         }
         _ => fake(&args),

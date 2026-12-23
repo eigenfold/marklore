@@ -1222,6 +1222,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 请先保存当前笔记，链接需要它的位置	Save this note first: a link needs its location
 请先保存笔记，再插入本地图片。	Save the note first, then insert local images.
 请先保存笔记，再标记	Save the note first, then mark it
+请先启动一次 Marklore，再重新连接 AI 助手。	Start Marklore once before reconnecting the AI assistant.
+数据目录已更改，请重新启动 AI 连接。	The data folder has changed, so please restart the AI connection.
 请先关闭旧版 Marklore（Electron），然后重试	Close the older Marklore (Electron) first, then try again
 请将笔记文件和图片分开拖入，以免插入到错误的笔记。	Drop note files and images separately so images are not inserted into the wrong note.
 请至少勾选一篇笔记	Select at least one note

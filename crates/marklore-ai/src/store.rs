@@ -14,7 +14,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use marklore_core::{
     excluded::is_absolute_path,
     paths::strip_verbatim_prefix,
-    treeops::{is_under, moved_path_of},
+    treeops::{FileIdentity, is_under, moved_path_of, path_identity},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -100,9 +100,9 @@ fn read_json(path: &Path) -> Result<Option<Value>> {
     }
 }
 
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn atomic_write(store: &Store, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let folder = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(folder)?;
+    store.ensure_dir(folder)?;
     let mut temp = tempfile::Builder::new()
         .suffix(".tmp")
         .tempfile_in(folder)?;
@@ -129,8 +129,8 @@ pub(crate) fn persist(mut temp: tempfile::NamedTempFile, path: &Path) -> io::Res
     }
 }
 
-fn write_json(path: &Path, value: &Value) -> Result<()> {
-    Ok(atomic_write(path, &serde_json::to_vec_pretty(value)?)?)
+fn write_json(store: &Store, path: &Path, value: &Value) -> Result<()> {
+    Ok(atomic_write(store, path, &serde_json::to_vec_pretty(value)?)?)
 }
 
 fn remove(path: &Path) -> io::Result<()> {
@@ -148,11 +148,11 @@ impl Drop for LockGuard {
     }
 }
 
-fn acquire_lock(file: &Path) -> Result<LockGuard> {
+fn acquire_lock(store: &Store, file: &Path) -> Result<LockGuard> {
     let mut name = file.as_os_str().to_owned();
     name.push(".lock");
     let lock = PathBuf::from(name);
-    fs::create_dir_all(file.parent().expect("store file has a parent"))?;
+    store.ensure_dir(file.parent().expect("store file has a parent"))?;
     for attempt in 0.. {
         match fs::create_dir(&lock) {
             Ok(()) => return Ok(LockGuard(lock)),
@@ -174,8 +174,8 @@ fn acquire_lock(file: &Path) -> Result<LockGuard> {
     unreachable!()
 }
 
-pub(crate) fn locked<T>(file: &Path, change: impl FnOnce() -> Result<T>) -> Result<T> {
-    let _lock = acquire_lock(file)?;
+pub(crate) fn locked<T>(store: &Store, file: &Path, change: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _lock = acquire_lock(store, file)?;
     change()
 }
 
@@ -382,12 +382,14 @@ fn merge_marks_into(there: &mut Value, old: &Value, next: &str) {
 #[derive(Clone, Debug)]
 pub struct Store {
     folder: PathBuf,
+    root_id: Option<FileIdentity>,
 }
 
 impl Store {
     pub fn new(folder: impl Into<PathBuf>) -> Self {
         Self {
             folder: folder.into(),
+            root_id: None,
         }
     }
 
@@ -395,8 +397,43 @@ impl Store {
         Self::new(session.with_file_name("marklore-gate.ai"))
     }
 
+    fn data_root(&self) -> &Path {
+        self.folder.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+    }
+
+    pub(crate) fn bind_root(mut self) -> Self {
+        self.root_id = path_identity(self.data_root());
+        self
+    }
+
+    pub(crate) fn root_available(&self) -> bool {
+        let root = self.data_root();
+        root.is_dir() && self.root_id.as_ref().is_none_or(|id| path_identity(root).as_ref() == Some(id))
+    }
+
+    /// Create only descendants. Even if the app retires the root during a
+    /// write, no mkdir here can bring it back.
+    pub(crate) fn ensure_dir(&self, dir: &Path) -> io::Result<()> {
+        fn create(path: &Path) -> io::Result<()> {
+            match fs::create_dir(path) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+                result => result,
+            }
+        }
+        if !self.root_available() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let mut path = self.folder.clone();
+        create(&path)?;
+        for part in dir.strip_prefix(&self.folder).map_err(io::Error::other)? {
+            path.push(part);
+            create(&path)?;
+        }
+        Ok(())
+    }
+
     pub fn ensure_folder(&self) -> io::Result<PathBuf> {
-        fs::create_dir_all(&self.folder)?;
+        self.ensure_dir(&self.folder)?;
         Ok(self.folder.clone())
     }
 
@@ -413,7 +450,7 @@ impl Store {
     }
 
     pub fn write_access(&self, value: &Value) -> Result<()> {
-        write_json(&self.folder.join("access.json"), value)
+        write_json(self, &self.folder.join("access.json"), value)
     }
 
     pub fn read_context(&self) -> Result<Option<Value>> {
@@ -421,7 +458,7 @@ impl Store {
     }
 
     pub fn write_context(&self, value: &Value) -> Result<()> {
-        write_json(&self.folder.join("context.json"), value)
+        write_json(self, &self.folder.join("context.json"), value)
     }
 
     fn marks_file(&self, file: &Path) -> Result<PathBuf> {
@@ -459,7 +496,7 @@ impl Store {
 
     pub fn carry_comments(&self) -> Result<usize> {
         let done = self.folder.join("marks/from-comments");
-        locked(&done, || {
+        locked(self, &done, || {
             if done.exists() {
                 return Ok(0);
             }
@@ -506,7 +543,7 @@ impl Store {
                     Ok(())
                 })?;
             }
-            atomic_write(&done, b"")?;
+            atomic_write(self, &done, b"")?;
             Ok(count)
         })
     }
@@ -517,12 +554,12 @@ impl Store {
         change: impl FnOnce(&mut Vec<Value>) -> Result<T>,
     ) -> Result<T> {
         let target = self.marks_file(file)?;
-        locked(&target, || {
+        locked(self, &target, || {
             let mut value = self.marks_of(file)?;
             value["file"] = json!(file);
             let marks = value["marks"].as_array_mut().ok_or("Invalid marks file.")?;
             let result = change(marks)?;
-            write_json(&target, &value)?;
+            write_json(self, &target, &value)?;
             Ok(result)
         })
     }
@@ -557,7 +594,7 @@ impl Store {
             }
             let mut guards = Vec::with_capacity(involved.len());
             for path in &involved {
-                guards.push(acquire_lock(path)?);
+                guards.push(acquire_lock(self, path)?);
             }
             let mut snapshot = BTreeMap::new();
             for path in &involved {
@@ -596,7 +633,7 @@ impl Store {
             }
             let mut failed_targets = HashSet::new();
             for (to_file, doc) in &staged {
-                if let Err(e) = write_json(to_file, doc) {
+                if let Err(e) = write_json(self, to_file, doc) {
                     failed_targets.insert(to_file.clone());
                     record_err(&mut first_err, e);
                 }
@@ -714,13 +751,13 @@ impl Store {
                 continue;
             };
             let dest = self.folder.join("marks").join("trashed").join(name);
-            if let Err(e) = locked(&from_file, || {
+            if let Err(e) = locked(self, &from_file, || {
                 let bytes = match fs::read(&from_file) {
                     Ok(b) => b,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
                     Err(e) => return Err(e.into()),
                 };
-                atomic_write(&dest, &bytes)?;
+                atomic_write(self, &dest, &bytes)?;
                 remove(&from_file)?;
                 Ok(())
             }) {
@@ -760,6 +797,7 @@ impl Store {
         proposal["created"] = json!(timestamp(now));
         proposal["status"] = json!("pending");
         write_json(
+            self,
             &named(&self.proposals_folder(), "proposal", &id)?,
             &proposal,
         )?;
@@ -795,7 +833,7 @@ impl Store {
         change: impl FnOnce(&mut Value) -> Result<()>,
     ) -> Result<Value> {
         let file = named(&self.proposals_folder(), "proposal", id)?;
-        locked(&file, || {
+        locked(self, &file, || {
             let mut value =
                 read_json(&file)?.ok_or_else(|| format!("There is no proposal {id}."))?;
             let status = if is_lapsed(&value, now) {
@@ -810,7 +848,7 @@ impl Store {
             if value["status"] != "pending" {
                 value["decided"] = json!(timestamp(now));
             }
-            write_json(&file, &value)?;
+            write_json(self, &file, &value)?;
             Ok(value)
         })
     }
@@ -828,7 +866,7 @@ impl Store {
         run["id"] = json!(id);
         run["started"] = json!(timestamp(now));
         run["status"] = json!("running");
-        write_json(&self.run_file(&id)?, &run)?;
+        write_json(self, &self.run_file(&id)?, &run)?;
         Ok(run)
     }
 
@@ -842,10 +880,10 @@ impl Store {
         change: impl FnOnce(&mut Value) -> Result<T>,
     ) -> Result<T> {
         let path = self.run_file(id)?;
-        locked(&path, || {
+        locked(self, &path, || {
             let mut value = read_json(&path)?.ok_or_else(|| format!("There is no run {id}."))?;
             let result = change(&mut value)?;
-            write_json(&path, &value)?;
+            write_json(self, &path, &value)?;
             Ok(result)
         })
     }
@@ -868,7 +906,7 @@ impl Store {
     }
 
     pub fn write_session(&self, id: &str, session: &Value) -> Result<()> {
-        write_json(&self.session_file(id)?, session)
+        write_json(self, &self.session_file(id)?, session)
     }
 
     pub fn remove_session(&self, id: &str) -> Result<()> {
@@ -1139,6 +1177,7 @@ mod tests {
             .join("marks")
             .join(format!("{}.json", &hash[..16]));
         write_json(
+            &store,
             &mark_path,
             &json!({"file": plain, "marks": [{"id": "m1", "quote": "q", "text": "t"}]}),
         )?;
