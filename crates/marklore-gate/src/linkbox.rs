@@ -559,7 +559,7 @@ impl Editor {
                 e.close_link_box(true, w, cx);
             }))
             .on_action(|_: &LinkBoxSwallow, _, cx| cx.stop_propagation())
-            .on_key_down(|_, _, cx| cx.stop_propagation())
+            .on_key_down(crate::dialog::keep_commands_inside)
             .flex()
             .flex_row()
             .items_center()

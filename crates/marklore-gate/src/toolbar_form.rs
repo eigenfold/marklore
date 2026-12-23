@@ -967,7 +967,7 @@ fn attach_form_keys(card: Dialog, focus: &FocusHandle, cx: &mut Context<Editor>)
             e.close_editing_tools(w, cx);
         }))
         .on_action(|_: &FormSwallow, _, cx| cx.stop_propagation())
-        .on_key_down(|_, _, cx| cx.stop_propagation())
+        .on_key_down(crate::dialog::keep_commands_inside)
 }
 
 #[cfg(test)]

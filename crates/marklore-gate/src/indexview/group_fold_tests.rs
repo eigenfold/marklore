@@ -116,16 +116,20 @@ fn fold_all_on_one_parent_with_many_child_groups_is_bulk() {
         index.push_str(&format!("  - [Child {k}](c{k}.md)\n    - [Leaf {k}](l{k}.md)\n"));
     }
     gpui::TestAppContext::single().update(|cx| {
-        cx.set_reduce_motion(false);
         let folder = PathBuf::from("Folder");
         let ed = test_editor(folder.join("_目录.md"), &index, cx);
         ed.update(cx, |ed, cx| {
             ed.index_view = Some(read_index_view(folder.clone()));
             super::load::sync_index_view(ed, cx);
             let owner = cx.entity_id();
-            assert!(ed.index_fold_level(Level::Expand, cx));
-            super::load::sync_index_view(ed, cx);
-            motion::fold_finish_all(owner, false);
+            // A page this long starts folded: one step opens the parent, the
+            // next its groups.
+            cx.set_reduce_motion(true);
+            for _ in 0..2 {
+                assert!(ed.index_fold_level(Level::Expand, cx));
+                super::load::sync_index_view(ed, cx);
+            }
+            cx.set_reduce_motion(false);
             let open_groups = ed
                 .index_view
                 .as_ref()

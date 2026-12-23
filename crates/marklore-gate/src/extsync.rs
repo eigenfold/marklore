@@ -2762,17 +2762,25 @@ mod tests {
             Some(vec![lib.clone()]),
             true,
         );
-        shell
+        let ed = shell
             .update(&mut cx, |s, w, cx| {
                 s.open_paths(vec![idx_path.clone()], w, cx);
-                if let Some(ed) = s.editor().cloned() {
+                s.editor().cloned().expect("the index page is open")
+            })
+            .unwrap();
+        // Preparing the page reads the Shell, so not from within its update.
+        // The first time loads the folder, the second checks the links.
+        let window: gpui::AnyWindowHandle = shell.into();
+        for _ in 0..2 {
+            window
+                .update(&mut cx, |_, w, cx| {
                     ed.update(cx, |e, cx| {
                         let _ = e.prepare_index_view_render(w, cx);
                     });
-                }
-            })
-            .unwrap();
-        cx.run_until_parked();
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
 
         shell
             .update(&mut cx, |s, _, cx| {

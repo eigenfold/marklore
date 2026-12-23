@@ -32,7 +32,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, CursorStyle, Div, ElementId, FocusHandle, Hsla, KeyBinding,
-    Bounds, GlobalElementId, InspectorElementId, LayoutId, MouseButton, Pixels, SharedString,
+    Bounds, GlobalElementId, InspectorElementId, KeyDownEvent, Keystroke, LayoutId, MouseButton, Pixels, SharedString,
     Stateful, Window, actions, deferred, div, px,
 };
 
@@ -733,11 +733,28 @@ impl RenderOnce for Dialog {
                         accept(window, cx);
                     }
                 })
-                .on_key_down(|_, _, cx| cx.stop_propagation());
+                .on_key_down(keep_commands_inside);
         }
 
         card.style().refine(&caller);
         card
+    }
+}
+
+/// Whether pressing `key` types text into a focused field.
+fn types_text(key: &Keystroke) -> bool {
+    let m = &key.modifiers;
+    // Ctrl with Alt is AltGr on Windows.
+    let command = m.platform || m.function || (m.control && !m.alt);
+    !command && key.key_char.as_ref().is_some_and(|c| !c.is_empty() && !c.chars().any(char::is_control))
+}
+
+/// Key listener of a surface over the page: keys do not reach the page below,
+/// except those that type. macOS hands a key to the focused text field only
+/// after every listener let it pass, so stopping those would lose the text.
+pub(crate) fn keep_commands_inside(ev: &KeyDownEvent, _: &mut Window, cx: &mut App) {
+    if !types_text(&ev.keystroke) {
+        cx.stop_propagation();
     }
 }
 
@@ -996,6 +1013,25 @@ pub(crate) fn render_dialog_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_keys_that_type_pass_a_surface() {
+        let key = |text: &str, key_char: Option<&str>| {
+            let mut k = Keystroke::parse(text).unwrap();
+            k.key_char = key_char.map(str::to_string);
+            types_text(&k)
+        };
+        assert!(key("a", Some("a")));
+        assert!(key("shift-a", Some("A")));
+        assert!(key("space", Some(" ")));
+        assert!(key("alt-e", Some("é")));
+        assert!(key("ctrl-alt-q", Some("@")));
+        assert!(!key("down", None));
+        assert!(!key("enter", Some("\n")));
+        assert!(!key("tab", Some("\t")));
+        assert!(!key("ctrl-b", Some("b")));
+        assert!(!key("cmd-b", Some("b")));
+    }
 
     fn sample_dialog() -> ModalDialog {
         ModalDialog {

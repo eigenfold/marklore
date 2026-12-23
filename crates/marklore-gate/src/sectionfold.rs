@@ -3672,21 +3672,28 @@ mod tests {
         let ed = win.root(&mut cx).unwrap();
         let mut vcx = gpui::VisualTestContext::from_window(win.into(), &cx);
         vcx.simulate_resize(size(px(900.0), px(300.0)));
-        let slot_count = vcx.update(|_, cx| {
+        let (loaded_gen, slot_count) = vcx.update(|_, cx| {
             let ix = ed.read(cx).index_view.as_ref().expect("index view");
-            assert_eq!(ix.list_gen, 1);
-            assert!(matches!(ix.slots.last(), Some(IndexSlot::Loading)));
-            ix.slots.len()
-        });
-        vcx.run_until_parked();
-        vcx.update(|_, cx| {
-            let ix = ed.read(cx).index_view.as_ref().expect("index view");
-            assert_eq!(ix.list_gen, 2);
-            assert_eq!(ix.slots.len(), slot_count);
             assert!(matches!(
                 ix.slots.last(),
                 Some(IndexSlot::UnlistedHeader { count: 1, open: false })
             ));
+            (ix.list_gen, ix.slots.len())
+        });
+        // A new list of the same rows: the painted rails must not keep the
+        // scroller of the old one.
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                let ix = e.index_view.as_mut().expect("index view");
+                ix.list_initialized = false;
+                ix.mark_dirty();
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert_eq!((ix.list_gen, ix.slots.len()), (loaded_gen + 1, slot_count));
         });
 
         vcx.update(|_, cx| {

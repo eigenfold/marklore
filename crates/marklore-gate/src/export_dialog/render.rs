@@ -1368,7 +1368,7 @@ impl Render for MultiExportDialog {
                     cx.notify();
                 }
             }))
-            .capture_key_down(|_, _, cx| cx.stop_propagation())
+            .capture_key_down(crate::dialog::keep_commands_inside)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::dismiss_popups));
 
         let viewport = window.viewport_size();
