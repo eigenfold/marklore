@@ -356,26 +356,48 @@ try {
     Check "stopped setup of an installed copy had written the new uninstaller" ((Get-FileHash -LiteralPath $uninstExe).Hash -eq $uninstHash)
 
     # A folder in the place of LICENSE, made after the probes, stops setup once
-    # both programs are there. They go again where nothing could uninstall them.
+    # both programs are there. They go again where nothing could uninstall them,
+    # so a watcher keeps note that they had their names.
     foreach ($copy in 'new', 'installed') {
         $otherDir = Join-Path $WorkDir "stopped-$copy"
+        $blocker = Join-Path $otherDir 'LICENSE'
+        $programs = 'Marklore.exe', 'marklore-mcp.exe'
         $stopped = $false
         for ($try = 1; $try -le 5 -and -not $stopped; $try++) {
             if (Test-Path -LiteralPath $otherDir) { Remove-Item -LiteralPath $otherDir -Recurse -Force }
             [void][IO.Directory]::CreateDirectory($otherDir)
             if ($copy -eq 'installed') { [IO.File]::WriteAllText((Join-Path $otherDir $uninstName), 'previous file') }
-            $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$otherDir" -PassThru
-            $null = $setup.Handle
-            $clock = [Diagnostics.Stopwatch]::StartNew()
-            while (-not $setup.HasExited -and $clock.Elapsed.TotalSeconds -lt 120 -and [IO.Directory]::GetFiles($otherDir, '*.tmp').Count -eq 0) { Start-Sleep -Milliseconds 1 }
-            try { [void][IO.Directory]::CreateDirectory((Join-Path $otherDir 'LICENSE')) } catch {}
-            if (-not $setup.WaitForExit(120000)) {
-                $setup.Kill()
-                throw "setup with a folder named LICENSE did not end"
+            $named = @()
+            $watcher = New-Object IO.FileSystemWatcher $otherDir
+            $watcher.NotifyFilter = [IO.NotifyFilters]::FileName
+            Register-ObjectEvent -InputObject $watcher -EventName Renamed -SourceIdentifier smoke-named
+            try {
+                $watcher.EnableRaisingEvents = $true
+                $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$otherDir" -PassThru
+                $null = $setup.Handle
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                while (-not $setup.HasExited -and $clock.Elapsed.TotalSeconds -lt 120 -and [IO.Directory]::GetFiles($otherDir, '*.tmp').Count -eq 0) { Start-Sleep -Milliseconds 1 }
+                try { [void][IO.Directory]::CreateDirectory($blocker) } catch {}
+                if (-not $setup.WaitForExit(120000)) {
+                    $setup.Kill()
+                    throw "setup with a folder named LICENSE did not end"
+                }
+                # The notes can come a moment after the end of setup.
+                $clock.Restart()
+                do {
+                    Start-Sleep -Milliseconds 50
+                    $named = @(Get-Event -SourceIdentifier smoke-named -ErrorAction SilentlyContinue | ForEach-Object { $_.SourceEventArgs.Name })
+                    $missing = @($programs | Where-Object { $named -notcontains $_ })
+                } while ($missing.Count -gt 0 -and $clock.Elapsed.TotalSeconds -lt 5)
             }
-            $stopped = $setup.ExitCode -ne 0
+            finally {
+                Unregister-Event -SourceIdentifier smoke-named
+                Get-Event -SourceIdentifier smoke-named -ErrorAction SilentlyContinue | Remove-Event
+                $watcher.Dispose()
+            }
+            $stopped = $setup.ExitCode -ne 0 -and $missing.Count -eq 0 -and (Test-Path -LiteralPath $blocker -PathType Container)
         }
-        Check "setup of a $copy copy reports that LICENSE could not be written" $stopped "code $($setup.ExitCode) after $($try - 1) tries"
+        Check "setup of a $copy copy writes both programs and reports that LICENSE could not be written" $stopped "code $($setup.ExitCode) after $($try - 1) tries, named: $($named -join ', ')"
         $left = @(Get-ChildItem -LiteralPath $otherDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
         $wantLeft = @(if ($copy -eq 'installed') { @('LICENSE', 'Marklore.exe', 'marklore-mcp.exe', $uninstName) | Sort-Object } else { 'LICENSE' })
         Check "setup of a $copy copy stopped at LICENSE leaves the right files" (($left -join '|') -eq ($wantLeft -join '|')) ($left -join ', ')
