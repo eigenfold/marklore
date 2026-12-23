@@ -842,6 +842,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 无法撤销：“{name}”的备份已丢失，未改动任何文件	Cannot undo: the backup for “{name}” is missing; no files were changed
 无法撤销：还原“{failed_name}”失败（{err}），已回滚，请重试	Cannot undo: failed to restore “{failed_name}” ({err}); rolled back, please try again
 无法撤销：还原“{failed_name}”失败（{err}）；回滚未完成（{details}），已保留撤销记录	Cannot undo: failed to restore “{failed_name}” ({err}); rollback incomplete ({details}), undo record kept
+无法更改程序文件。请关闭 Marklore 和 AI 连接，检查文件夹权限后重试。	Cannot change the program files. Close Marklore and the AI connection, check folder permissions and try again.
 无法新建：{}	Cannot create: {}
 无法检查导出文件：{}	Cannot inspect export file: {}
 无法检查导出目标：{}	Cannot inspect export target: {}
