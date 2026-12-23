@@ -398,8 +398,7 @@ mod tests {
         let row = ContentsRow {
             peek: WeakEntity::new_invalid(),
             source: PeekSourceKind::ContentsRow { list: EntityId::from(1u64), key: "a".into() },
-            path: "a.md".into(),
-            library_root: None,
+            note: Rc::new(RefCell::new(("a.md".into(), None))),
             place: Rc::default(),
         };
         let first = Bounds::new(point(px(8.0), px(8.0)), size(px(80.0), px(24.0)));
