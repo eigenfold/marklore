@@ -14,6 +14,7 @@ use marklore_ai::store::{Store, now};
 use marklore_core::excluded::excluded_key;
 use marklore_core::i18n::{t, tf};
 use marklore_core::paths::strip_verbatim_prefix;
+use marklore_core::selfupdate::MCP_EXE_NAME;
 use serde_json::{Value, json};
 
 use crate::settings::Settings;
@@ -86,8 +87,6 @@ pub(crate) fn sync_access_for(roots: &[PathBuf], s: &Settings) {
         Err(e) => crate::log(&format!("ai access: {e}")),
     }
 }
-
-pub(crate) const MCP_EXE_NAME: &str = "marklore-mcp.exe";
 
 /// Returns `marklore-mcp.exe` beside `exe` when that file exists.
 pub(crate) fn sibling_mcp_exe(exe: &Path) -> Option<PathBuf> {

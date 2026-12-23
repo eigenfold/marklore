@@ -8,7 +8,7 @@
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use flate2::Crc;
 use flate2::read::DeflateDecoder;
@@ -19,10 +19,13 @@ use crate::export_multi::export_zip::{
 };
 
 const NEW: &str = "new.exe";
+const NEW_MCP: &str = "new-mcp.exe";
 const PENDING: &str = "pending";
 
 /// Executable entry inside the portable Windows release archive.
 pub const PROGRAM_ENTRY: &str = "Marklore.exe";
+/// Companion headless MCP executable inside the portable archive and install folder.
+pub const MCP_EXE_NAME: &str = "marklore-mcp.exe";
 /// Hard cap on the uncompressed size of an extracted archive entry (256 MiB).
 pub const MAX_ARCHIVE_ENTRY_BYTES: usize = 256 * 1024 * 1024;
 
@@ -390,17 +393,46 @@ pub fn dir_writable(dir: &Path) -> bool {
     }
 }
 
-/// Puts `program` (release `version`, already checked against its
-/// published sum) in place of `exe`, through `dir` beside it. The program
-/// that was running stays in `dir` until `settle` after the next start.
-pub fn install(dir: &Path, exe: &Path, program: &[u8], version: &str) -> io::Result<()> {
-    install_with(dir, exe, program, version, |from, to| fs::rename(from, to))
+fn write_staged(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut out = fs::File::create(path)?;
+    out.write_all(bytes)?;
+    out.sync_all()
+}
+
+fn previous_mcp_path(dir: &Path) -> PathBuf {
+    let pid = std::process::id();
+    let first = dir.join(format!("previous-mcp-{pid}.exe"));
+    if fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    for n in 1u32.. {
+        let candidate = dir.join(format!("previous-mcp-{pid}-{n}.exe"));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    unreachable!("exhausted u32 backup suffixes")
+}
+
+/// Puts `program` (and optional `mcp` companion executable for release
+/// `version`, already checked against its published sum) in place of `exe`
+/// (and `MCP_EXE_NAME` beside it), through `dir` beside it. Any program that
+/// was running stays in `dir` until `settle` after the next start.
+pub fn install(
+    dir: &Path,
+    exe: &Path,
+    program: &[u8],
+    mcp: Option<&[u8]>,
+    version: &str,
+) -> io::Result<()> {
+    install_with(dir, exe, program, mcp, version, |from, to| fs::rename(from, to))
 }
 
 fn install_with(
     dir: &Path,
     exe: &Path,
     program: &[u8],
+    mcp: Option<&[u8]>,
     version: &str,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -409,24 +441,62 @@ fn install_with(
     fs::create_dir_all(dir)?;
     let new = dir.join(NEW);
     let old = dir.join(format!("previous-{}.exe", std::process::id()));
+    let mcp_exe = exe.with_file_name(MCP_EXE_NAME);
+    let mcp_new = dir.join(NEW_MCP);
+    let mcp_old = previous_mcp_path(dir);
     let mut stranded = false;
+    let rollback = |error: io::Error, app_moved: bool, mcp_moved: bool, stranded: &mut bool| {
+        let mut kind = error.kind();
+        let mut notes = Vec::new();
+        if app_moved && let Err(back) = rename(&old, exe) {
+            *stranded = true;
+            kind = back.kind();
+            notes.push(format!("{back}: {}", old.display()));
+        }
+        if mcp_moved && let Err(back) = rename(&mcp_old, &mcp_exe) {
+            *stranded = true;
+            kind = back.kind();
+            notes.push(format!("{back}: {}", mcp_old.display()));
+        }
+        if notes.is_empty() {
+            error
+        } else {
+            io::Error::new(kind, format!("{error}; {}", notes.join("; ")))
+        }
+    };
     let result = (|| {
-        let mut out = fs::File::create(&new)?;
-        out.write_all(program)?;
-        out.sync_all()?;
-        drop(out);
-        fs::write(dir.join(PENDING), format!("{version}\n{}\n", sha256_hex(program)))?;
-        rename(exe, &old)?;
-        if let Err(error) = rename(&new, exe) {
-            if let Err(back) = rename(&old, exe) {
-                stranded = true;
-                return Err(io::Error::new(back.kind(), format!("{error}; {back}: {}", old.display())));
+        write_staged(&new, program)?;
+        let mcp_existed = if let Some(mcp_bytes) = mcp {
+            let existed = match fs::symlink_metadata(&mcp_exe) {
+                Ok(_) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            };
+            write_staged(&mcp_new, mcp_bytes)?;
+            existed
+        } else {
+            false
+        };
+        let pending = match mcp {
+            Some(mcp_bytes) => {
+                format!("{version}\n{}\n{}\n", sha256_hex(program), sha256_hex(mcp_bytes))
             }
-            return Err(error);
+            None => format!("{version}\n{}\n", sha256_hex(program)),
+        };
+        fs::write(dir.join(PENDING), pending)?;
+        rename(exe, &old)?;
+        if mcp_existed && let Err(error) = rename(&mcp_exe, &mcp_old) {
+            return Err(rollback(error, true, false, &mut stranded));
+        }
+        if let Err(error) = rename(&new, exe) {
+            return Err(rollback(error, true, mcp_existed, &mut stranded));
+        }
+        if mcp.is_some() && let Err(error) = rename(&mcp_new, &mcp_exe) {
+            return Err(rollback(error, true, mcp_existed, &mut stranded));
         }
         Ok(())
     })();
-    // Nothing of a failed update stays behind, unless the program itself
+    // Nothing of a failed update stays behind, unless a program itself
     // could not go back (the error names where it is).
     if result.is_err() && !stranded {
         let _ = fs::remove_dir_all(dir);
@@ -443,8 +513,13 @@ pub fn settle(dir: &Path, exe: &Path) -> Option<Settled> {
     let settled = pending.and_then(|text| {
         let mut lines = text.lines();
         let (version, sum) = (lines.next()?, lines.next()?);
-        let updated = fs::read(exe).is_ok_and(|bytes| sha256_hex(&bytes) == sum);
-        Some(Settled { version: version.to_string(), updated })
+        let mcp_sum = lines.next().filter(|line| !line.is_empty());
+        let app_ok = fs::read(exe).is_ok_and(|bytes| sha256_hex(&bytes) == sum);
+        let mcp_ok = mcp_sum.is_none_or(|expected| {
+            fs::read(exe.with_file_name(MCP_EXE_NAME))
+                .is_ok_and(|bytes| sha256_hex(&bytes) == expected)
+        });
+        Some(Settled { version: version.to_string(), updated: app_ok && mcp_ok })
     });
     let _ = fs::remove_dir_all(dir);
     settled
@@ -453,7 +528,6 @@ pub fn settle(dir: &Path, exe: &Path) -> Option<Settled> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -471,6 +545,9 @@ mod tests {
         fn exe(&self) -> PathBuf {
             self.0.join("app.exe")
         }
+        fn mcp(&self) -> PathBuf {
+            self.0.join(MCP_EXE_NAME)
+        }
         fn dir(&self) -> PathBuf {
             self.0.join("app-update")
         }
@@ -485,7 +562,7 @@ mod tests {
     #[test]
     fn install_swaps_and_the_next_start_reports_and_clears() {
         let f = Fixture::new();
-        install(&f.dir(), &f.exe(), b"new program", "1.2.3").unwrap();
+        install(&f.dir(), &f.exe(), b"new program", None, "1.2.3").unwrap();
         assert_eq!(fs::read(f.exe()).unwrap(), b"new program");
         let kept = fs::read_dir(f.dir()).unwrap().filter_map(Result::ok)
             .find(|e| e.file_name().to_string_lossy().starts_with("previous-")).unwrap();
@@ -498,7 +575,7 @@ mod tests {
     #[test]
     fn settle_says_when_another_program_is_running() {
         let f = Fixture::new();
-        install(&f.dir(), &f.exe(), b"new program", "1.2.3").unwrap();
+        install(&f.dir(), &f.exe(), b"new program", None, "1.2.3").unwrap();
         fs::write(f.exe(), b"something else").unwrap();
         assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.3".into(), updated: false }));
         // A folder without a pending update (cut short) is cleared silently.
@@ -516,20 +593,195 @@ mod tests {
             calls.set(calls.get() + 1);
             if calls.get() == 2 { Err(io::Error::other("in use")) } else { fs::rename(from, to) }
         };
-        assert!(install_with(&f.dir(), &f.exe(), b"new program", "1.2.3", second_fails).is_err());
+        assert!(install_with(&f.dir(), &f.exe(), b"new program", None, "1.2.3", second_fails).is_err());
         assert_eq!(calls.get(), 3);
         assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
         assert!(!f.dir().exists());
         // The program missing from its path: nothing is moved, the folder goes.
-        assert!(install(&f.dir(), &f.0.join("missing.exe"), b"new program", "1.2.3").is_err());
+        assert!(install(&f.dir(), &f.0.join("missing.exe"), b"new program", None, "1.2.3").is_err());
         assert!(!f.dir().exists());
         // Neither step can be undone: the error says where the program is.
         let only_first = |from: &Path, to: &Path| {
             if from == f.exe() { fs::rename(from, to) } else { Err(io::Error::other("in use")) }
         };
-        let error = install_with(&f.dir(), &f.exe(), b"new program", "1.2.3", only_first).unwrap_err();
+        let error = install_with(&f.dir(), &f.exe(), b"new program", None, "1.2.3", only_first).unwrap_err();
         assert!(error.to_string().contains("previous-"));
         assert!(f.dir().exists());
+    }
+
+    #[test]
+    fn install_swaps_both_programs_and_settle_checks_both() {
+        let f = Fixture::new();
+        fs::write(f.mcp(), b"old mcp").unwrap();
+        install(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3").unwrap();
+        assert_eq!(fs::read(f.exe()).unwrap(), b"new program");
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"new mcp");
+        let pid = std::process::id();
+        assert_eq!(fs::read(f.dir().join(format!("previous-{pid}.exe"))).unwrap(), b"old program");
+        assert_eq!(fs::read(f.dir().join(format!("previous-mcp-{pid}.exe"))).unwrap(), b"old mcp");
+        assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.3".into(), updated: true }));
+        assert!(!f.dir().exists());
+        assert_eq!(settle(&f.dir(), &f.exe()), None);
+
+        // Only marklore-mcp.exe differs -> not landed.
+        install(&f.dir(), &f.exe(), b"new program", Some(b"new mcp 2"), "1.2.4").unwrap();
+        fs::write(f.mcp(), b"stale mcp").unwrap();
+        assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.4".into(), updated: false }));
+        assert!(!f.dir().exists());
+
+        // marklore-mcp.exe missing -> not landed.
+        install(&f.dir(), &f.exe(), b"new program", Some(b"new mcp 3"), "1.2.5").unwrap();
+        fs::remove_file(f.mcp()).unwrap();
+        assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.5".into(), updated: false }));
+        assert!(!f.dir().exists());
+
+        // Only the app differs -> not landed.
+        install(&f.dir(), &f.exe(), b"new program 4", Some(b"new mcp 4"), "1.2.6").unwrap();
+        fs::write(f.exe(), b"stale app").unwrap();
+        assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.6".into(), updated: false }));
+        assert!(!f.dir().exists());
+    }
+
+    #[test]
+    fn install_adds_missing_mcp_and_leaves_existing_mcp_when_absent_from_update() {
+        let f = Fixture::new();
+        assert!(!f.mcp().exists());
+        install(&f.dir(), &f.exe(), b"new program", Some(b"added mcp"), "1.2.3").unwrap();
+        assert_eq!(fs::read(f.exe()).unwrap(), b"new program");
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"added mcp");
+        let names: Vec<_> = fs::read_dir(f.dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n.starts_with("previous-") && !n.starts_with("previous-mcp-")));
+        assert!(!names.iter().any(|n| n.starts_with("previous-mcp-")));
+        assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.3".into(), updated: true }));
+
+        // Updating without marklore-mcp.exe leaves the existing one alone.
+        install(&f.dir(), &f.exe(), b"newer program", None, "1.2.4").unwrap();
+        assert_eq!(fs::read(f.exe()).unwrap(), b"newer program");
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"added mcp");
+        assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.4".into(), updated: true }));
+    }
+
+    #[test]
+    fn each_failed_rename_restores_both_programs_or_names_stranded_backups() {
+        // Both exist: each of the 4 renames failing restores both and clears dir.
+        for fail_at in 1..=4 {
+            let f = Fixture::new();
+            fs::write(f.mcp(), b"old mcp").unwrap();
+            let calls = std::cell::Cell::new(0);
+            let fail_step = |from: &Path, to: &Path| {
+                calls.set(calls.get() + 1);
+                if calls.get() == fail_at {
+                    Err(io::Error::other("in use"))
+                } else {
+                    fs::rename(from, to)
+                }
+            };
+            assert!(
+                install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", fail_step).is_err(),
+                "expected failure at rename {fail_at}"
+            );
+            assert_eq!(fs::read(f.exe()).unwrap(), b"old program", "app at fail_at={fail_at}");
+            assert_eq!(fs::read(f.mcp()).unwrap(), b"old mcp", "mcp at fail_at={fail_at}");
+            assert!(!f.dir().exists(), "dir kept at fail_at={fail_at}");
+        }
+
+        // Companion absent (being added): each of the 3 renames failing restores app and leaves companion absent.
+        for fail_at in 1..=3 {
+            let f = Fixture::new();
+            let calls = std::cell::Cell::new(0);
+            let fail_step = |from: &Path, to: &Path| {
+                calls.set(calls.get() + 1);
+                if calls.get() == fail_at {
+                    Err(io::Error::other("in use"))
+                } else {
+                    fs::rename(from, to)
+                }
+            };
+            assert!(
+                install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", fail_step).is_err(),
+                "expected failure at add rename {fail_at}"
+            );
+            assert_eq!(fs::read(f.exe()).unwrap(), b"old program", "app at add fail_at={fail_at}");
+            assert!(!f.mcp().exists(), "mcp created at add fail_at={fail_at}");
+            assert!(!f.dir().exists(), "dir kept at add fail_at={fail_at}");
+        }
+
+        // Companion cannot roll back: app is restored, error names previous-mcp-, dir is kept.
+        let f = Fixture::new();
+        fs::write(f.mcp(), b"old mcp").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let strand_mcp = |from: &Path, to: &Path| {
+            calls.set(calls.get() + 1);
+            let is_mcp_restore = from
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("previous-mcp-"));
+            if calls.get() == 3 || is_mcp_restore {
+                Err(io::Error::other("in use"))
+            } else {
+                fs::rename(from, to)
+            }
+        };
+        let err = install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", strand_mcp).unwrap_err();
+        assert!(err.to_string().contains("previous-mcp-"), "{err}");
+        assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
+        assert!(f.dir().exists());
+
+        // Neither can roll back: error names both backups and dir is kept.
+        let f = Fixture::new();
+        fs::write(f.mcp(), b"old mcp").unwrap();
+        let calls = std::cell::Cell::new(0);
+        let strand_both = |from: &Path, to: &Path| {
+            calls.set(calls.get() + 1);
+            if calls.get() >= 3 {
+                Err(io::Error::other("in use"))
+            } else {
+                fs::rename(from, to)
+            }
+        };
+        let err = install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", strand_both).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(&format!("previous-{}.exe", std::process::id())), "{msg}");
+        assert!(msg.contains(&format!("previous-mcp-{}.exe", std::process::id())), "{msg}");
+        assert!(f.dir().exists());
+    }
+
+    #[test]
+    fn settle_reads_legacy_two_line_pending_file() {
+        let f = Fixture::new();
+        fs::create_dir_all(f.dir()).unwrap();
+        fs::write(f.exe(), b"new program").unwrap();
+        fs::write(f.mcp(), b"different mcp").unwrap();
+        fs::write(
+            f.dir().join(PENDING),
+            format!("1.2.3\n{}\n", sha256_hex(b"new program")),
+        )
+        .unwrap();
+        assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.3".into(), updated: true }));
+        assert!(!f.dir().exists());
+
+        fs::create_dir_all(f.dir()).unwrap();
+        fs::write(f.exe(), b"old program").unwrap();
+        fs::write(
+            f.dir().join(PENDING),
+            format!("1.2.3\n{}\n", sha256_hex(b"new program")),
+        )
+        .unwrap();
+        assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.3".into(), updated: false }));
+        assert!(!f.dir().exists());
+    }
+
+    #[test]
+    fn previous_mcp_path_skips_occupied_backup_name() {
+        let f = Fixture::new();
+        fs::create_dir_all(f.dir()).unwrap();
+        let pid = std::process::id();
+        let first = f.dir().join(format!("previous-mcp-{pid}.exe"));
+        fs::write(&first, b"still running").unwrap();
+        assert_eq!(previous_mcp_path(&f.dir()), f.dir().join(format!("previous-mcp-{pid}-1.exe")));
     }
 
     #[test]
@@ -564,6 +816,7 @@ mod tests {
     #[test]
     fn release_assets_match_portable_zip_and_sums() {
         assert_eq!(PROGRAM_ENTRY, "Marklore.exe");
+        assert_eq!(MCP_EXE_NAME, "marklore-mcp.exe");
         assert_eq!(MAX_ARCHIVE_ENTRY_BYTES, 256 * 1024 * 1024);
 
         let plain = release_assets("0.7.0");
@@ -824,7 +1077,7 @@ mod tests {
         let f = Fixture::new();
         let exe = f.0.join("Marklore.exe");
         fs::write(&exe, b"old program").unwrap();
-        install(&f.dir(), &exe, b"new program", "0.7.0-preview.2").unwrap();
+        install(&f.dir(), &exe, b"new program", None, "0.7.0-preview.2").unwrap();
         assert_eq!(fs::read(&exe).unwrap(), b"new program");
         assert_eq!(
             settle(&f.dir(), &exe),
