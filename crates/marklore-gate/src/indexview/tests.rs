@@ -988,20 +988,16 @@ mod suite {
             excerpt: None,
             page_count: Some(3),
         };
-        assert_eq!(subfolder_count_and_empty(None, false, Some(&dir_with_pages)), (3, false));
+        let none = HashSet::new();
+        assert_eq!(subfolder_count_and_empty(0, None, false, Some(&dir_with_pages), &none), (3, false));
 
         let empty_dir = FolderChild {
             page_count: Some(0),
             ..dir_with_pages
         };
-        assert_eq!(subfolder_count_and_empty(None, false, Some(&empty_dir)), (0, false));
-        let empty_res = ResolvedSub {
-            items: Some(Vec::new()),
-            scan: None,
-            roots: Vec::new(),
-        };
-        assert_eq!(subfolder_count_and_empty(Some(&empty_res), false, Some(&empty_dir)), (0, true));
-        assert_eq!(subfolder_count_and_empty(Some(&empty_res), true, Some(&empty_dir)), (0, false));
+        assert_eq!(subfolder_count_and_empty(0, None, false, Some(&empty_dir), &none), (0, false));
+        assert_eq!(subfolder_count_and_empty(0, Some(0), false, Some(&empty_dir), &none), (0, true));
+        assert_eq!(subfolder_count_and_empty(0, Some(0), true, Some(&empty_dir), &none), (0, false));
 
         assert_eq!(row_modality_flags(true, false, false), (true, false));
         assert_eq!(row_modality_flags(false, false, false), (false, true));
@@ -1538,20 +1534,20 @@ mod suite {
     #[test]
     fn index_zoom_scales_row_look_and_slot_heights() {
         let p = crate::theme::palette();
-        let l1_base = row_look(1, false, 1.0, p);
-        assert_eq!(l1_base.size, crate::shell_style::index_page::L1_SIZE);
-        assert_eq!(l1_base.line_height, crate::shell_style::index_page::L1_LH);
-        let l2_base = row_look(2, false, 1.0, p);
-        assert_eq!(l2_base.size, crate::shell_style::index_page::L2_SIZE);
-        assert_eq!(l2_base.line_height, crate::shell_style::index_page::L2_LH);
+        let folder_base = crate::indexrow::row_look(crate::indexrow::RowKind::Folder, false, 1.0, p);
+        assert_eq!(folder_base.size, crate::shell_style::index_page::FOLDER_SIZE);
+        assert_eq!(folder_base.line_height, crate::shell_style::index_page::FOLDER_LH);
+        let note_base = crate::indexrow::row_look(crate::indexrow::RowKind::Note, false, 1.0, p);
+        assert_eq!(note_base.size, crate::shell_style::index_page::NOTE_SIZE);
+        assert_eq!(note_base.line_height, crate::shell_style::index_page::NOTE_LH);
 
-        let l1_zoomed = row_look(1, false, 1.5, p);
-        assert!((l1_zoomed.size - l1_base.size * 1.5).abs() < 1e-4);
-        assert!((l1_zoomed.line_height - l1_base.line_height * 1.5).abs() < 1e-4);
+        let folder_zoomed = crate::indexrow::row_look(crate::indexrow::RowKind::Folder, false, 1.5, p);
+        assert!((folder_zoomed.size - folder_base.size * 1.5).abs() < 1e-4);
+        assert!((folder_zoomed.line_height - folder_base.line_height * 1.5).abs() < 1e-4);
 
-        let l2_small = row_look(2, false, 0.8, p);
-        assert!((l2_small.size - l2_base.size * 0.8).abs() < 1e-4);
-        assert!((l2_small.line_height - l2_base.line_height * 0.8).abs() < 1e-4);
+        let note_small = crate::indexrow::row_look(crate::indexrow::RowKind::Note, false, 0.8, p);
+        assert!((note_small.size - note_base.size * 0.8).abs() < 1e-4);
+        assert!((note_small.line_height - note_base.line_height * 0.8).abs() < 1e-4);
 
         let slots = vec![
             IndexSlot::Loading,
@@ -2380,6 +2376,39 @@ mod suite {
     }
 
     #[test]
+    fn a_row_is_estimated_from_the_parts_it_is_drawn_from() {
+        let note = |rest: &str| make_entry_slot("a", 2, false, false, rest, None);
+        let folder = make_entry_slot("sub", 2, true, false, "", None);
+        let slots = [note(""), folder, note("short")];
+        let heights = |zoom: f32, mode: IndexExcerptMode| -> Vec<f32> {
+            estimate_slot_heights(&slots, None, 16.0 * zoom, 1.7, zoom, 680.0 * zoom, mode, None)
+                .into_iter()
+                .map(f32::from)
+                .collect()
+        };
+        assert_eq!(heights(1.0, IndexExcerptMode::Hover), [32.0, 32.0, 32.0]);
+        assert_eq!(heights(1.5, IndexExcerptMode::Hover), [48.0, 48.0, 48.0]);
+        // A row without an excerpt has the padding of the rows with one.
+        assert_eq!(heights(1.0, IndexExcerptMode::Below), [36.0, 36.0, 58.0]);
+        assert_eq!(heights(1.5, IndexExcerptMode::Below), [53.0, 53.0, 86.0]);
+    }
+
+    #[test]
+    fn a_link_to_a_folder_or_its_index_is_the_folder() {
+        let scan = marklore_core::index_list::scan_index(
+            "- [A](Sub/_目录.md)\n- [B](Sub/)\n- [C](Sub/Deep/_目录.md)\n- [D](Sub/Page.md)\n- [E](https://example.com/)\n",
+        );
+        let owner = Path::new("/kb");
+        let target = |i: usize| entry_target(owner, &scan.entries[i]);
+        let at = |rel: &str| Some(path_lower(&owner.join(rel)));
+        assert_eq!(target(0), at("Sub"));
+        assert_eq!(target(1), at("Sub"));
+        assert_eq!(target(2), at("Sub/Deep"));
+        assert_eq!(target(3), at("Sub/Page.md"));
+        assert_eq!(target(4), None);
+    }
+
+    #[test]
     fn estimate_slot_heights_wraps_excerpts_and_prose_by_column_width() {
         let doc = Document::open_index(
             "# 标题\n\n\
@@ -2500,8 +2529,8 @@ mod suite {
         st.sync_geometry_sig((1, 0, 5), |_| None);
         st.record_slot_origin(3, point(px(0.0), px(90.0)));
         st.record_slot_origin(4, point(px(0.0), px(120.0)));
-        st.record_excerpt(3, "ix-g1".into(), bounds, "EXCERPT".into(), 1.0);
-        st.record_excerpt(4, "ix-g2".into(), bounds, "EXCERPT 2".into(), 1.0);
+        st.record_excerpt(3, "ix-g1".into(), bounds, "EXCERPT".into(), 1.0, gpui::Font::default());
+        st.record_excerpt(4, "ix-g2".into(), bounds, "EXCERPT 2".into(), 1.0, gpui::Font::default());
         st.hover_row_ix_id = Some("ix-g1".into());
         st.hover_excerpt_ix_id = Some("ix-g1".into());
 
@@ -2515,7 +2544,7 @@ mod suite {
         st.sync_geometry_sig((1, 2, 3), |_| None);
         assert_eq!(st.excerpt_slot("ix-g1"), None);
         st.record_slot_origin(2, point(px(0.0), px(90.0)));
-        st.record_excerpt(2, "ix-g1".into(), bounds, "EXCERPT".into(), 1.0);
+        st.record_excerpt(2, "ix-g1".into(), bounds, "EXCERPT".into(), 1.0, gpui::Font::default());
         st.clear_row_hover_quiet();
         st.sync_geometry_sig((1, 3, 3), |_| Some(2));
         assert_eq!(st.excerpt_slot("ix-g1"), None);

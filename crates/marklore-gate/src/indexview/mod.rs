@@ -20,6 +20,8 @@ mod section_fold_tests;
 #[cfg(all(test, feature = "shot"))]
 mod group_fold_tests;
 #[cfg(all(test, feature = "shot"))]
+mod layout_tests;
+#[cfg(all(test, feature = "shot"))]
 mod peek_tests;
 #[cfg(test)]
 mod status_tests;
@@ -50,7 +52,6 @@ pub(crate) use create::{NewPageError, created_dest, new_page_write};
 pub(crate) use actions::{MissingCreated, MissingMake, missing_entry_write};
 use actions::{explicit_folder_index_name, parse_missing_create_target};
 use load::{folder_display_name, folder_entry_row_title, status_check_key};
-use render::row_look;
 use slots::resolve_subfolder;
 pub(crate) const AUTO_COLLAPSE_THRESHOLD: usize = 12;
 pub(super) const READ_BYTES_LIMIT: u64 = 4 * 1024;
@@ -361,6 +362,50 @@ pub(crate) enum NewEntryKind {
     Folder,
 }
 
+impl NewEntryKind {
+    /// The row the entry stands in once it is made.
+    pub(super) fn row_kind(self) -> crate::indexrow::RowKind {
+        match self {
+            Self::Page => crate::indexrow::RowKind::Note,
+            Self::Folder => crate::indexrow::RowKind::Folder,
+        }
+    }
+}
+
+/// What the rows of an index page are laid out for, read once for each drawing of the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct IndexLayout {
+    pub(crate) excerpt_mode: crate::settings::IndexExcerptMode,
+    pub(crate) note_px: f32,
+    pub(crate) zoom: f32,
+    pub(crate) col_w: f32,
+}
+
+#[cfg(all(test, feature = "shot"))]
+thread_local! {
+    /// How often this thread read the layout from the settings.
+    static LAYOUT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl IndexLayout {
+    fn read(note_px: f32) -> Self {
+        #[cfg(all(test, feature = "shot"))]
+        LAYOUT_READS.with(|n| n.set(n.get() + 1));
+        crate::settings::with_current(|s| Self {
+            excerpt_mode: s.index_excerpt,
+            note_px,
+            zoom: crate::indexrow::reading_scale(s.typeface, note_px),
+            col_w: s.column_width_px(note_px),
+        })
+    }
+
+    /// The height of a row without an excerpt, before it is measured.
+    pub(crate) fn row_height(self) -> f32 {
+        let below = self.excerpt_mode == crate::settings::IndexExcerptMode::Below;
+        crate::indexrow::row_height(0.0, below, self.zoom)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum IndexSlot {
     Loading,
@@ -405,6 +450,8 @@ pub(crate) struct TitleEditState {
     pub(crate) line: usize,
     pub(crate) orig_title: String,
     pub(crate) draft: String,
+    /// The kind of row the title is in.
+    pub(crate) kind: crate::indexrow::RowKind,
     pub(crate) input: Entity<FindInput>,
     pub(crate) _blur_sub: Subscription,
 }
@@ -546,7 +593,10 @@ pub(crate) struct IndexViewState {
     pub(crate) list_rev: u64,
     pub(crate) list_gen: u64,
     pub(crate) list_initialized: bool,
-    pub(crate) last_list_layout_sig: (u8, u32, u32),
+    /// The layout the page is drawn with.
+    pub(crate) layout: Option<IndexLayout>,
+    /// The layout the list's row heights were made for.
+    pub(crate) list_layout: Option<IndexLayout>,
     pub(crate) last_fold_rev: (u64, bool),
     pub(crate) last_lib_change_seq: u64,
     pub(crate) tray_open: bool,
@@ -633,7 +683,8 @@ impl IndexViewState {
             list_rev: u64::MAX,
             list_gen: 0,
             list_initialized: false,
-            last_list_layout_sig: (u8::MAX, 0, 0),
+            layout: None,
+            list_layout: None,
             last_fold_rev: (u64::MAX, false),
             last_lib_change_seq: 0,
             tray_open: false,
@@ -1454,6 +1505,17 @@ impl Editor {
 
     pub(crate) fn is_index_view(&self) -> bool {
         self.index_view.is_some() && !self.is_diff() && !self.modes.is_source()
+    }
+
+    /// The layout of this page's index rows.
+    pub(crate) fn index_layout(&self) -> IndexLayout {
+        let note_px = f32::from(self.style.size);
+        self.index_view
+            .as_ref()
+            .filter(|_| self.is_index_view())
+            .and_then(|ix| ix.layout)
+            .filter(|layout| layout.note_px == note_px)
+            .unwrap_or_else(|| IndexLayout::read(note_px))
     }
 
     pub(crate) fn index_row_focused(&self) -> bool {
