@@ -237,11 +237,23 @@ pub(crate) fn drop_replace_save_renames(batch: &mut Batch) {
                 f.iter().find(|(at, by)| *at > when && !past.iter().any(|(_, own)| Some(*own) == *by))
             });
             let Some(&(_, by)) = fill else { continue };
-            // Notes that changed places are no save: another one went where this one had been.
+            // Notes that changed places are no save: from the one that came here, each to
+            // the one that took a place it left, the way leads back to this one.
             let swapped = by.is_some_and(|by| {
-                moved[by].iter().any(|(left, ix)| {
-                    fills.get(&ends[*ix].0).is_some_and(|f| f.iter().any(|(at, by)| at > left && by.is_some()))
-                })
+                let (mut seen, mut next) = (vec![false; ends.len()], vec![by]);
+                while let Some(file) = next.pop() {
+                    if past.iter().any(|(_, own)| *own == file) {
+                        return true;
+                    }
+                    if std::mem::replace(&mut seen[file], true) {
+                        continue;
+                    }
+                    for (left, ix) in &moved[file] {
+                        let came = fills.get(&ends[*ix].0).into_iter().flatten();
+                        next.extend(came.filter(|(at, _)| at > left).filter_map(|(_, by)| *by));
+                    }
+                }
+                false
             });
             if swapped {
                 continue;
@@ -1581,6 +1593,9 @@ mod tests {
         assert_eq!(followed(&["a>bak", "tmp>a", "-bak", "a>bak", "tmp>a", "-bak"]), none);
         assert_eq!(followed(&["a>bak", "tmp>a", "-bak", "a>bak", "tmp>a", "-bak", "+x"]), none);
         assert_eq!(followed(&["a>bak", "+a", "-bak", "a>bak", "+a", "-bak"]), none);
+        // The new file's earlier name is used again, by a file that has nothing to do with it.
+        let staged = ["stage>ready", "a>bak", "ready>a", "-bak", "next>stage"];
+        assert_eq!(followed(&staged), ["stage>ready", "next>stage"]);
     }
 
     #[test]

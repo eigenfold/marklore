@@ -2536,32 +2536,41 @@ mod suite {
             w.draw(cx).clear(cx);
         });
 
-        // The answer to a request for `sub`: what is read now, or a timeout.
-        let answer = |s: &mut Shell, generation: u64, read: bool, cx: &mut Context<Shell>| {
+        // The answer to a request for a folder: what is read now, that it is gone, or a timeout.
+        enum Answer {
+            Read,
+            Gone,
+            Timeout,
+        }
+        let answer = |s: &mut Shell, folder: &Path, generation: u64, answer: Answer, cx: &mut Context<Shell>| {
             let tree = s.tree.as_mut().unwrap();
             tree.relisting += 1;
-            *tree.relisting_folders.entry(sub.clone()).or_default() += 1;
+            *tree.relisting_folders.entry(folder.to_path_buf()).or_default() += 1;
             let epoch = tree.listing_epoch;
             let other_formats = crate::settings::current().other_formats;
-            let result = if read {
-                tree_badges::load_folder_rows(&lib, &sub, other_formats, false, &[])
-            } else {
-                Some(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "network timeout")))
+            let result = match answer {
+                Answer::Read => tree_badges::load_folder_rows(&lib, folder, other_formats, false, &[]),
+                Answer::Gone => None,
+                Answer::Timeout => Some(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "network timeout"))),
             };
-            s.apply_relist_results(epoch, generation, other_formats, vec![(sub.clone(), result, false)], cx);
+            s.apply_relist_results(epoch, generation, other_formats, vec![(folder.to_path_buf(), result, false)], cx);
         };
         let retries = |s: &Shell| s.tree.as_ref().unwrap().unread.get(&sub).map(|u| u.made);
 
         // First relist fails with a transient timeout: cache and name prompt stay.
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| {
-                let [older, newer, newest] = [(); 3].map(|_| s.tree.as_mut().unwrap().next_cache_gen());
-                answer(s, newer, false, cx);
+                let [oldest, older, newer, newest] = [(); 4].map(|_| s.tree.as_mut().unwrap().next_cache_gen());
+                answer(s, &sub, newer, Answer::Timeout, cx);
                 assert_eq!(retries(s), Some(1));
                 // A late older answer does not stand for the one that failed, and a retry is
                 // set once at a time.
-                answer(s, older, true, cx);
-                answer(s, newest, false, cx);
+                answer(s, &sub, oldest, Answer::Read, cx);
+                assert_eq!(retries(s), Some(1));
+                answer(s, &sub, older, Answer::Gone, cx);
+                assert_eq!(retries(s), Some(1));
+                assert!(s.tree.as_ref().unwrap().children.contains_key(&sub));
+                answer(s, &sub, newest, Answer::Timeout, cx);
                 assert_eq!(retries(s), Some(1));
             });
             w.draw(cx).clear(cx);
@@ -2604,7 +2613,7 @@ mod suite {
         vcx.update(|w, cx| {
             shell.update(cx, |s, cx| {
                 let generation = s.tree.as_mut().unwrap().next_cache_gen();
-                answer(s, generation, false, cx);
+                answer(s, &sub, generation, Answer::Timeout, cx);
             });
             w.draw(cx).clear(cx);
         });
@@ -2619,6 +2628,49 @@ mod suite {
             assert!(s.tree.as_ref().unwrap().find_folder_rows(&lib).unwrap().entries.iter().all(|e| e.name != "sub"));
             assert!(retries(s).is_none());
         });
+
+        // Folders that fail one after the other are read again together, and a folder that
+        // went away with all it held leaves the list it was in.
+        let top = lib.join("top");
+        let inner = [top.join("x"), top.join("y")];
+        for folder in &inner {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, cx| s.tree.as_mut().unwrap().relist(Some(vec![lib.clone()]), cx));
+        });
+        vcx.run_until_parked();
+        for folder in std::iter::once(&top).chain(&inner) {
+            vcx.update(|_, cx| {
+                shell.update(cx, |s, cx| s.tree.as_mut().unwrap().toggle_child(folder.clone(), cx));
+            });
+            vcx.run_until_parked();
+        }
+        let shows_top = |s: &Shell| {
+            s.tree.as_ref().unwrap().find_folder_rows(&lib).unwrap().entries.iter().any(|e| e.name == "top")
+        };
+        let fail_both = |s: &mut Shell, cx: &mut Context<Shell>| {
+            for folder in &inner {
+                let generation = s.tree.as_mut().unwrap().next_cache_gen();
+                answer(s, folder, generation, Answer::Timeout, cx);
+            }
+            s.tree.as_ref().unwrap().cache_gen_seq
+        };
+        let failed = vcx.update(|_, cx| shell.update(cx, |s, cx| fail_both(s, cx)));
+        vcx.executor().advance_clock(std::time::Duration::from_secs(2));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            let tree = s.tree.as_ref().unwrap();
+            assert!(tree.unread.is_empty());
+            assert_eq!(tree.cache_gen_seq, failed + 1, "one request for both");
+            assert!(shows_top(s));
+        });
+        vcx.update(|_, cx| shell.update(cx, |s, cx| fail_both(s, cx)));
+        std::fs::remove_dir_all(&top).unwrap();
+        vcx.executor().advance_clock(std::time::Duration::from_secs(2));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert!(!shows_top(shell.read(cx))));
     }
 
     #[cfg(feature = "shot")]

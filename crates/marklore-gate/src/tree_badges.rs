@@ -27,8 +27,10 @@ pub(super) struct Unread {
     failed: u64,
     /// The retries made.
     pub(super) made: usize,
-    /// The request after which the retry under way was set, one at a time.
-    waiting: Option<u64>,
+    /// The round of retries it waits for: the folders of a round are read together.
+    waiting: Option<usize>,
+    /// The last retry's request: one before it that fails sets no other.
+    asked: u64,
 }
 
 /// The entries a listed folder's badges checked: its own index's and each
@@ -630,33 +632,69 @@ impl Tree {
 
     /// The request `generation` could not read `folder`, which keeps its old
     /// rows: reads it again after a while, a few times, since nothing may
-    /// report that it is back. Its parent too, which shows it if it is gone.
+    /// report that it is back.
     pub(super) fn retry_listing(&mut self, folder: &Path, generation: u64, cx: &mut Context<Shell>) {
         if !self.children.contains_key(folder) || self.applied_cache_gen.get(folder).is_some_and(|&g| g > generation) {
             return;
         }
         let unread = self.unread.entry(folder.to_path_buf()).or_default();
         unread.failed = unread.failed.max(generation);
-        if unread.waiting.is_some() {
+        if unread.waiting.is_some() || generation < unread.asked {
             return;
         }
-        let Some(wait) = RETRY_AFTER.get(unread.made).copied() else { return };
+        let round = unread.made;
+        let Some(wait) = RETRY_AFTER.get(round).copied() else { return };
         unread.made += 1;
-        unread.waiting = Some(generation);
-        let (epoch, folder) = (self.listing_epoch, folder.to_path_buf());
+        let under_way = self.unread.values().any(|u| u.waiting == Some(round));
+        if let Some(unread) = self.unread.get_mut(folder) {
+            unread.waiting = Some(round);
+        }
+        if under_way {
+            return;
+        }
+        let epoch = self.listing_epoch;
         cx.spawn(async move |shell, cx| {
             cx.background_executor().timer(wait).await;
             let _ = shell.update(cx, |shell, cx| {
-                if let Some(tree) = shell.tree.as_mut().filter(|t| t.listing_epoch == epoch)
-                    && let Some(unread) = tree.unread.get_mut(&folder).filter(|u| u.waiting == Some(generation))
-                {
-                    unread.waiting = None;
-                    let parent = folder.parent().filter(|p| tree.find_folder_rows(p).is_some()).map(Path::to_path_buf);
-                    tree.relist(Some(parent.into_iter().chain([folder]).collect()), cx);
+                let Some(tree) = shell.tree.as_mut().filter(|t| t.listing_epoch == epoch) else { return };
+                let waiting = tree.unread.iter().filter(|(_, u)| u.waiting == Some(round));
+                let folders: Vec<PathBuf> = waiting.map(|(p, _)| p.clone()).collect();
+                if folders.is_empty() {
+                    return;
+                }
+                tree.relist(Some(folders.clone()), cx);
+                let asked = tree.cache_gen_seq;
+                for folder in &folders {
+                    if let Some(unread) = tree.unread.get_mut(folder) {
+                        (unread.waiting, unread.asked) = (None, asked);
+                    }
                 }
             });
         })
         .detach();
+    }
+
+    /// Whether a newer request for `folder` than `generation` was answered or
+    /// failed: that this one found the folder gone counts no more.
+    pub(super) fn asked_again(&self, folder: &Path, generation: u64) -> bool {
+        self.unread.get(folder).is_some_and(|u| u.failed > generation)
+            || self.applied_cache_gen.get(folder).is_some_and(|&g| g > generation)
+    }
+
+    /// The listed folders that still show one of these folders found gone
+    /// (landed without a generation), or a folder it was in.
+    pub(super) fn showing_gone(&self, landed: &[(PathBuf, Option<u64>)]) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for (gone, _) in landed.iter().filter(|(_, generation)| generation.is_none()) {
+            let above = gone.ancestors().skip(1).find_map(|a| Some((a, self.find_folder_rows(a)?)));
+            if let Some((above, rows)) = above
+                && rows.entries.iter().any(|e| e.directory && is_within(gone, &e.path))
+                && !out.iter().any(|p| same_path(p, above))
+            {
+                out.push(above.to_path_buf());
+            }
+        }
+        out
     }
 
     /// Lists a folder the user opens, again if its rows may be out of date.
