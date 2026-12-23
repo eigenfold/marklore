@@ -296,7 +296,7 @@ pub fn run_headless(version: &str) {
 mod tests {
     use super::*;
     use crate::store::{Result, now};
-    use std::{fs, path::PathBuf};
+    use std::{fs, path::{Path, PathBuf}};
 
     const PLAN_CRLF: &str = "# Plan\r\n\r\nWrite the draft.\r\n\r\nSend it on Friday.\r\n";
 
@@ -469,6 +469,18 @@ mod tests {
         Ok(())
     }
 
+    /// A dropped watcher closes its folder on its own thread, a moment after the
+    /// session is gone; until then Windows refuses to rename the folder.
+    fn rename_once_released(from: &Path, to: &Path) -> std::io::Result<()> {
+        for _ in 0..100 {
+            if fs::rename(from, to).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        fs::rename(from, to)
+    }
+
     #[test]
     fn portable_mode_switched_off_without_rename_stops_session_and_releases_watch() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -515,7 +527,7 @@ mod tests {
         assert!(ai_a.poll().is_empty());
         assert!(ai_a.session.is_none());
         let disabled_dir = exe_dir.join("data-disabled");
-        fs::rename(&portable, &disabled_dir)?;
+        rename_once_released(&portable, &disabled_dir)?;
         assert!(disabled_dir.is_dir());
         assert_eq!(call(&mut ai_a, "list_libraries", json!({}))["error"], t(RESTART));
         assert!(!disabled_dir.join("marklore-gate.ai/context.json").exists());
@@ -541,7 +553,7 @@ mod tests {
         fs::write(portable.join(data_dir::DISABLED_MARK), "off\n")?;
         assert_eq!(call(&mut ai_b, "list_libraries", json!({}))["error"], t(RESTART));
         assert!(ai_b.session.is_none());
-        fs::rename(&portable, &disabled_dir)?;
+        rename_once_released(&portable, &disabled_dir)?;
         assert!(disabled_dir.is_dir());
         assert!(!disabled_dir.join("marklore-gate.ai/context.json").exists());
         Ok(())
