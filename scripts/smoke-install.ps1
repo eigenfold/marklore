@@ -216,6 +216,13 @@ function Set-PreviousPrograms {
     Check "previous MCP differs from the package" ((Get-FileHash -LiteralPath $installedMcp).Hash -ne $mcpHash)
 }
 
+# Another file at the same path has another id, even with the same content.
+function Get-FileId([string]$path) {
+    $text = (& fsutil file queryFileID $path) -join ' '
+    if ($LASTEXITCODE -ne 0) { throw "fsutil queryFileID failed: $text" }
+    return [regex]::Match($text, '0x[0-9a-fA-F]+').Value
+}
+
 try {
     $portDir = Join-Path $WorkDir "portable"
     Expand-Archive -LiteralPath $zipPath -DestinationPath $portDir
@@ -306,20 +313,40 @@ try {
     Check "blocked setup and uninstall keep the uninstall entry" ((Test-Path -LiteralPath $uninstExe) -and ((Get-ItemProperty -LiteralPath $uninstKey).QuietUninstallString -eq $reg.QuietUninstallString))
 
     # Once setup has passed its probes and copies files beside the live names,
-    # keep marklore-mcp.exe from being replaced. It comes after the app.
-    $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru
-    while (-not $setup.HasExited -and [IO.Directory]::GetFiles($instDir, '*.tmp').Count -eq 0) { Start-Sleep -Milliseconds 1 }
-    $locked = [IO.File]::Open($installedMcp, 'Open', 'Read', 'Read')
-    try { $setup.WaitForExit() } finally { $locked.Dispose() }
-    Check "setup reports that marklore-mcp.exe could not be replaced" ($setup.ExitCode -ne 0) "code $($setup.ExitCode)"
-    Check "stopped setup puts the app back" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash)
-    Check "stopped setup leaves marklore-mcp.exe intact" ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $prevMcpHash)
-    $afterStop = @(Get-ChildItem -LiteralPath $instDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
-    Check "stopped setup leaves no temporary files" (($afterStop -join '|') -eq ($expectedFiles -join '|')) ($afterStop -join ', ')
-
-    $uninstHash = (Get-FileHash -LiteralPath $uninstallCopy).Hash
+    # keep marklore-mcp.exe from being replaced. It comes after the app. A setup
+    # that was faster than the lock succeeds: start again from the old programs.
+    # Without an uninstaller the folder looks like a portable copy.
     $texts = @('LICENSE', 'THIRD-PARTY-NOTICES.txt') | ForEach-Object { Join-Path $instDir $_ }
     $textHashes = @($texts | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash })
+    $stopped = $false
+    for ($try = 1; $try -le 5 -and -not $stopped; $try++) {
+        if ($try -gt 1) { Set-PreviousPrograms }
+        Remove-Item -LiteralPath $uninstExe -Force
+        $prevAppId = Get-FileId $installedExe
+        $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru
+        $null = $setup.Handle
+        $locked = $null
+        try {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $setup.HasExited -and $clock.Elapsed.TotalSeconds -lt 120 -and [IO.Directory]::GetFiles($instDir, '*.tmp').Count -eq 0) { Start-Sleep -Milliseconds 1 }
+            try { $locked = [IO.File]::Open($installedMcp, 'Open', 'Read', 'Read') } catch {}
+            if (-not $setup.WaitForExit(120000)) {
+                $setup.Kill()
+                throw "setup with a locked marklore-mcp.exe did not end"
+            }
+        }
+        finally { if ($locked) { $locked.Dispose() } }
+        $stopped = $setup.ExitCode -ne 0
+    }
+    Check "setup reports that marklore-mcp.exe could not be replaced" $stopped "code $($setup.ExitCode) after $($try - 1) tries"
+    Check "stopped setup had replaced the app and puts it back" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash -and (Get-FileId $installedExe) -ne $prevAppId)
+    Check "stopped setup leaves marklore-mcp.exe intact" ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $prevMcpHash)
+    Check "stopped setup leaves the license texts intact" ((@($texts | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash }) -join '|') -eq ($textHashes -join '|'))
+    $afterStop = @(Get-ChildItem -LiteralPath $instDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
+    Check "stopped setup leaves no uninstaller and no temporary files" (($afterStop -join '|') -eq (@($expectedFiles | Where-Object { $_ -ne $uninstName }) -join '|')) ($afterStop -join ', ')
+    Copy-Item -LiteralPath $uninstallCopy -Destination $uninstExe
+
+    $uninstHash = (Get-FileHash -LiteralPath $uninstallCopy).Hash
     foreach ($path in @($uninstExe) + $texts) {
         (Get-Item -LiteralPath $path).IsReadOnly = $false
         [IO.File]::WriteAllText($path, 'previous file')
@@ -331,7 +358,7 @@ try {
     Check "reinstall replaces read-only programs and uninstaller" ($reinstall.ExitCode -eq 0 -and -not (Get-Item -LiteralPath $installedExe).IsReadOnly -and -not (Get-Item -LiteralPath $installedMcp).IsReadOnly -and -not (Get-Item -LiteralPath $uninstExe).IsReadOnly)
     Test-InstalledHashes "read-only reinstall"
     Check "read-only reinstall writes a new uninstaller" ((Get-FileHash -LiteralPath $uninstExe).Hash -eq $uninstHash)
-    Check "read-only reinstall writes new license texts" ((@($texts | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash }) -join '|') -eq ($textHashes -join '|'))
+    Check "read-only reinstall writes new license texts" ((@($texts | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash }) -join '|') -eq ($textHashes -join '|') -and @($texts | Where-Object { (Get-Item -LiteralPath $_).IsReadOnly }).Count -eq 0)
     $afterReinstall = @(Get-ChildItem -LiteralPath $instDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
     Check "reinstall leaves no temporary files" (($afterReinstall -join '|') -eq ($expectedFiles -join '|')) ($afterReinstall -join ', ')
 

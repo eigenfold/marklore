@@ -77,9 +77,6 @@ LangString MSG_STILL_RUNNING ${LANG_SIMPCHINESE} "${APP_NAME} 仍在此文件夹
 LangString MSG_CANNOT_CHANGE ${LANG_ENGLISH} "Cannot change the program files. Close Marklore and the AI connection, check folder permissions and try again."
 LangString MSG_CANNOT_CHANGE ${LANG_SIMPCHINESE} "无法更改程序文件。请关闭 Marklore 和 AI 连接，检查文件夹权限后重试。"
 
-LangString MSG_NOT_RESTORED ${LANG_ENGLISH} "The previous ${APP_NAME} could not be put back. To use it, rename this file to Marklore.exe:"
-LangString MSG_NOT_RESTORED ${LANG_SIMPCHINESE} "无法放回原来的 ${APP_NAME}。要继续使用，请把这个文件改名为 Marklore.exe："
-
 LangString SEC_MAIN_NAME ${LANG_ENGLISH} "${APP_NAME}"
 LangString SEC_MAIN_NAME ${LANG_SIMPCHINESE} "${APP_NAME}"
 
@@ -185,31 +182,46 @@ Section "$(SEC_MAIN_NAME)" SecMain
   ; Allow rename but prevent the new app from starting before the pair is ready.
   System::Call 'kernel32::CreateFileW(w "$R3", i 0x40000000, i 4, p 0, i 3, i 0, p 0) p .r5'
   StrCmp $5 -1 stage_failed
-  ; These serve the old programs as well, so they go first: nothing can fail
-  ; once both programs are in place, and the companion never has to go back.
-  !insertmacro marklorePublishFile "$R5" "LICENSE" publish_failed
-  !insertmacro marklorePublishFile "$R6" "THIRD-PARTY-NOTICES.txt" publish_failed
-  !insertmacro marklorePublishFile "$R7" "${UNINST_EXE}" publish_failed
   !insertmacro marklorePublishFile "$R3" "Marklore.exe" publish_failed
   !insertmacro marklorePublishFile "$R4" "marklore-mcp.exe" mcp_failed
   System::Call 'kernel32::CloseHandle(p r5)'
   ${If} $R2 != ""
     Delete "$R2"
+    StrCpy $R2 ""
   ${EndIf}
+  ; The pair is complete and stays, whatever happens to the rest. The
+  ; uninstaller marks an installed copy: it goes last, so that a setup that
+  ; stops cannot turn a portable folder into one.
+  !insertmacro marklorePublishFile "$R5" "LICENSE" stage_failed
+  !insertmacro marklorePublishFile "$R6" "THIRD-PARTY-NOTICES.txt" stage_failed
+  !insertmacro marklorePublishFile "$R7" "${UNINST_EXE}" stage_failed
   Goto installed
 
   mcp_failed:
   ; The old companion is still there. Move the new app, which cannot start
-  ; yet, out of the way and put the old one back.
+  ; yet, out of the way and put the old one back. A scanner may hold either
+  ; file for a moment.
+  StrCpy $R1 20
+  restore_app:
   System::Call 'kernel32::MoveFileExW(w "$INSTDIR\Marklore.exe", w "$R3", i 1) i .r0'
   ${If} $R2 != ""
     System::Call 'kernel32::MoveFileExW(w "$R2", w "$INSTDIR\Marklore.exe", i 1) i .r0'
-    ${If} $0 == 0
-      ; Keep the copy for recovery.
-      DetailPrint "$R2"
-      MessageBox MB_OK|MB_ICONSTOP "$(MSG_NOT_RESTORED)$\r$\n$R2" /SD IDOK
+  ${EndIf}
+  ${If} $0 == 0
+    IntOp $R1 $R1 - 1
+    ${If} $R1 > 0
+      Sleep 250
+      Goto restore_app
     ${EndIf}
-    StrCpy $R2 ""
+    ; An app beside an older companion is better than none.
+    System::Call 'kernel32::MoveFileExW(w "$R3", w "$INSTDIR\Marklore.exe", i 0) i .r0'
+    ${IfNot} ${FileExists} "$INSTDIR\Marklore.exe"
+      ; Keep both copies for recovery.
+      DetailPrint "$R2"
+      DetailPrint "$R3"
+      StrCpy $R2 ""
+      StrCpy $R3 ""
+    ${EndIf}
   ${EndIf}
 
   publish_failed:

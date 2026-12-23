@@ -537,7 +537,8 @@ fn same_app(recorded: &str, exe: &Path) -> io::Result<bool> {
     Ok(recorded == current
         || (cfg!(windows)
             && recorded.eq_ignore_ascii_case(current)
-            && path_identity(&exe.with_file_name(recorded)) == path_identity(exe)))
+            && path_identity(exe)
+                .is_some_and(|id| path_identity(&exe.with_file_name(recorded)) == Some(id))))
 }
 
 // The staging directory fixes the parent. Compare the leaf only. Older
@@ -681,8 +682,9 @@ fn install_with(
     } else {
         String::new()
     };
+    let old_app_sum = if mcp_old.is_some() { sha256_hex(&fs::read(exe)?) } else { String::new() };
     let pending = format!(
-        "{version}\n{app_sum}\n{mcp_sum}\n{}\n{mcp_backup}\n{name}\n{old_mcp_sum}\n",
+        "{version}\n{app_sum}\n{mcp_sum}\n{}\n{mcp_backup}\n{name}\n{old_mcp_sum}\n{old_app_sum}\n",
         old.file_name().unwrap().to_string_lossy(),
     );
     write_staged(&new, program)?;
@@ -814,6 +816,7 @@ fn settle_with(
     let mcp_backup = lines.next();
     let named = lines.next().is_some();
     let old_mcp_sum = lines.next().filter(|sum| !sum.is_empty());
+    let old_app_sum = lines.next().filter(|sum| !sum.is_empty());
     if !plain_file(exe).ok()? {
         let old = backup_for(dir, app_backup, APP_PREFIX).ok()??;
         restore(&old, exe, &rename).ok()?;
@@ -832,12 +835,16 @@ fn settle_with(
             }
         } else {
             // This update's companion, or the one it found: an earlier update that was not
-            // undone left that one when the backup is the earlier update's. Any other program
-            // at this path was put there since then and stays.
+            // undone left that one when the backup is the earlier update's. It is undone only
+            // beside the app this update found: a full setup of the earlier version since then
+            // brings the same companion with its own app. Any other program at this path was
+            // put there since then and stays.
             let ours = !app_ok && (matches_sum(&mcp, expected).ok()?
-                || match old_mcp_sum {
-                    Some(found) => matches_sum(&mcp, found).ok()?,
-                    None => false,
+                || match (old_mcp_sum, old_app_sum) {
+                    (Some(found), Some(app)) => {
+                        matches_sum(&mcp, found).ok()? && matches_sum(exe, app).ok()?
+                    }
+                    _ => false,
                 });
             if mcp_backup == Some("added") {
                 if ours {
@@ -1361,6 +1368,38 @@ mod tests {
             }
             assert!(!f.dir().exists());
         }
+    }
+
+    #[test]
+    fn a_full_setup_after_an_interrupted_second_update_stays() {
+        for existed in [true, false] {
+            let f = Fixture::new();
+            if existed {
+                fs::write(f.mcp(), b"old mcp").unwrap();
+            }
+            stop_after(&f, if existed { 2 } else { 1 });
+            let stopped = std::panic::catch_unwind(|| {
+                install_with(&f.dir(), &f.exe(), b"next app", Some(b"next mcp"), "1.2.4", |_, _| {
+                    panic!("process exit")
+                })
+            });
+            assert!(stopped.is_err());
+            // The first update's version, installed in full.
+            fs::write(f.exe(), b"new program").unwrap();
+            fs::write(f.mcp(), b"new mcp").unwrap();
+            assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.4".into(), updated: false }));
+            assert_eq!(fs::read(f.exe()).unwrap(), b"new program");
+            assert_eq!(fs::read(f.mcp()).unwrap(), b"new mcp");
+            assert!(!f.dir().exists());
+        }
+    }
+
+    #[test]
+    fn names_without_a_readable_identity_are_not_one_app() {
+        let f = Fixture::new();
+        let missing = f.0.join("Missing.exe");
+        assert!(same_app("Missing.exe", &missing).unwrap());
+        assert!(!same_app("MISSING.exe", &missing).unwrap());
     }
 
     #[test]
