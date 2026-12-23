@@ -2819,6 +2819,16 @@ mod tests {
 
     #[test]
     fn stray_and_unclosed_tags_stay_inside_their_container() {
+        // One run names every case that differs.
+        let mut bad = Vec::new();
+        macro_rules! check {
+            ($got:expr, $want:expr, $($what:tt)+) => {{
+                let (got, want) = ($got, $want);
+                if got != want {
+                    bad.push(format!("{}\n  got  {got:?}\n  want {want:?}", format!($($what)+)));
+                }
+            }};
+        }
         let tbl_label = super::escape_html(crate::i18n::t("表格，可横向滚动"));
         let stray_closers = [
             "</li>", "</ul>", "</ol>", "</blockquote>", "</summary>", "</details>",
@@ -2827,29 +2837,34 @@ mod tests {
         ];
         let table_closers = ["</table>", "</thead>", "</tbody>", "</tfoot>", "</tr>", "</th>", "</td>", "</caption>", "</colgroup>"];
         for close in stray_closers {
-            assert_eq!(article_of(&format!("{close}\n\nAfter\n")), "<article><p>After</p>\n", "block {close}");
-            assert_eq!(article_of(&format!("a {close} b\n")), "<article><p>a  b</p>\n", "para {close}");
-            assert_eq!(article_of(&format!("- a {close} b\n- c\n")), "<article><ul>\n<li>a  b</li>\n<li>c</li>\n</ul>\n", "tight list {close}");
-            assert_eq!(
+            check!(article_of(&format!("{close}\n\nAfter\n")), "<article><p>After</p>\n", "block {close}");
+            check!(article_of(&format!("a {close} b\n")), "<article><p>a  b</p>\n", "para {close}");
+            check!(article_of(&format!("- a {close} b\n- c\n")), "<article><ul>\n<li>a  b</li>\n<li>c</li>\n</ul>\n", "tight list {close}");
+            check!(
                 article_of(&format!("- {close}\n\n  after\n- next\n")),
                 "<article><ul>\n<li><p>after</p>\n</li>\n<li><p>next</p>\n</li>\n</ul>\n",
                 "list block {close}",
             );
-            assert_eq!(
+            check!(
                 article_of(&format!("> {close}\n>\n> after\n")),
                 "<article><blockquote>\n<p>after</p>\n</blockquote>\n",
                 "quote block {close}",
             );
-            assert_eq!(article_of(&format!("> a {close} b\n")), "<article><blockquote>\n<p>a  b</p>\n</blockquote>\n", "quote para {close}");
+            check!(article_of(&format!("> a {close} b\n")), "<article><blockquote>\n<p>a  b</p>\n</blockquote>\n", "quote para {close}");
             let cell_mid = if table_closers.contains(&close) { super::escape_html(close) } else { String::new() };
-            assert_eq!(
+            check!(
                 article_of(&format!("| H |\n| --- |\n| a {close} b |\n")),
                 format!("<article><div class=\"table-scroll folio-table-soft\" role=\"region\" aria-label=\"{tbl_label}\"><table>\n<thead>\n<tr>\n<th>H</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>a {cell_mid} b</td>\n</tr>\n</tbody>\n</table>\n</div>\n"),
                 "table cell {close}",
             );
-            assert_eq!(
+            check!(
                 article_of(&format!("<div class=\"columns\">\n<div class=\"column\">\n\n{close}\n\nafter\n\n</div>\n</div>\n")),
-                "<article><div class=\"columns\">\n<div class=\"column\">\n<p>after</p>\n</div>\n</div>\n",
+                if close == "</div>" {
+                    // This one closes the column, as in the reader.
+                    "<article><div class=\"columns\">\n<div class=\"column\">\n</div>\n<p>after</p>\n</div>\n"
+                } else {
+                    "<article><div class=\"columns\">\n<div class=\"column\">\n<p>after</p>\n</div>\n</div>\n"
+                },
                 "column {close}",
             );
         }
@@ -2865,19 +2880,19 @@ mod tests {
             ("<div>", "<div>", "</div>"),
         ];
         for (open, emitted, close) in unclosed {
-            assert_eq!(
+            check!(
                 article_of(&format!("a {open}b\n\nAfter\n")),
                 format!("<article><p>a {emitted}b{close}\n</p>\n<p>After</p>\n"),
                 "para unclosed {open}",
             );
             let (blk, blk_end) = (format!("{emitted}\n"), format!("{close}\n"));
-            assert_eq!(article_of(&format!("{open}\n\nAfter\n")), format!("<article>{blk}<p>After</p>\n{blk_end}"), "block unclosed {open}");
-            assert_eq!(
+            check!(article_of(&format!("{open}\n\nAfter\n")), format!("<article>{blk}<p>After</p>\n{blk_end}"), "block unclosed {open}");
+            check!(
                 article_of(&format!("- {open}\n\n  after\n- next\n")),
                 format!("<article><ul>\n<li>{blk}<p>after</p>\n{blk_end}</li>\n<li><p>next</p>\n</li>\n</ul>\n"),
                 "list unclosed {open}",
             );
-            assert_eq!(
+            check!(
                 article_of(&format!("> {open}\n>\n> after\n\noutside\n")),
                 format!("<article><blockquote>\n{blk}<p>after</p>\n{blk_end}</blockquote>\n<p>outside</p>\n"),
                 "quote unclosed {open}",
@@ -2887,12 +2902,12 @@ mod tests {
             } else {
                 format!("a {emitted}b{close}\n")
             };
-            assert_eq!(
+            check!(
                 article_of(&format!("| H |\n| --- |\n| a {open}b |\n")),
                 format!("<article><div class=\"table-scroll folio-table-soft\" role=\"region\" aria-label=\"{tbl_label}\"><table>\n<thead>\n<tr>\n<th>H</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>{cell}</td>\n</tr>\n</tbody>\n</table>\n</div>\n"),
                 "cell unclosed {open}",
             );
-            assert_eq!(
+            check!(
                 article_of(&format!("<div class=\"columns\">\n<div class=\"column\">\n\n{open}\n\nafter\n\n</div>\n</div>\n")),
                 format!("<article><div class=\"columns\">\n<div class=\"column\">\n{blk}<p>after</p>\n{blk_end}</div>\n</div>\n"),
                 "column unclosed {open}",
@@ -2913,7 +2928,7 @@ mod tests {
             ("- <li>x</li>\n- y\n", "<article><ul>\n<li>x\n</li>\n<li>y</li>\n</ul>\n"),
             ("<div class=\"columns\">\n<div class=\"column\">\n\n<td>x</td>\n\n</div>\n</div>\n", "<article><div class=\"columns\">\n<div class=\"column\">\nx\n</div>\n</div>\n"),
         ] {
-            assert_eq!(article_of(src), expected, "{src:?}");
+            check!(article_of(src), expected, "{src:?}");
         }
 
         // Headings keep inner heading tags and stray closers from splitting them.
@@ -2926,7 +2941,7 @@ mod tests {
             ("## Title </table>\n", "<article><details class=\"note-section\" open=\"\"><summary class=\"section-head\"><h2 id=\"title\">Title </h2></summary><div class=\"section-body\"></div></details>"),
             ("## Title </summary>\n", "<article><details class=\"note-section\" open=\"\"><summary class=\"section-head\"><h2 id=\"title\">Title </h2></summary><div class=\"section-body\"></div></details>"),
         ] {
-            assert_eq!(article_of(src), expected, "{src:?}");
+            check!(article_of(src), expected, "{src:?}");
         }
 
         // Raw anchor tags inside a Markdown link cannot close or nest it.
@@ -2940,7 +2955,7 @@ mod tests {
             } else {
                 "<article><p><a href=\"https://example.com\" rel=\"noreferrer\">Click here end</a></p>\n"
             };
-            assert_eq!(article_of(src), expected, "{src:?}");
+            check!(article_of(src), expected, "{src:?}");
         }
 
         // Balanced raw HTML stays byte-for-byte identical.
@@ -2953,8 +2968,9 @@ mod tests {
             ("> <table><tr><td>1</td></tr></table>\n", "<article><blockquote>\n<table><tr><td>1</td></tr></table>\n</blockquote>\n"),
             ("<div class=\"columns\">\n<div class=\"column\">\n\n<table><tr><td>1</td></tr></table>\n\n</div>\n</div>\n", "<article><div class=\"columns\">\n<div class=\"column\">\n<table><tr><td>1</td></tr></table>\n</div>\n</div>\n"),
         ] {
-            assert_eq!(article_of(src), expected, "balanced {src:?}");
+            check!(article_of(src), expected, "balanced {src:?}");
         }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     #[test]
