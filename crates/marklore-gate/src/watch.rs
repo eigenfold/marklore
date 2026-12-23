@@ -172,6 +172,93 @@ impl Coalescer {
     }
 }
 
+/// Drops the renames with which another program saves a note: it moves `a.md`
+/// to a backup, puts a new file at `a.md` and deletes the backup. The note is
+/// still at `a.md`, so nothing may follow the backup. Judged by the order of
+/// the events alone, so a real rename before or after the save is kept, and a
+/// folder that cannot be reached holds nothing up.
+pub(crate) fn drop_replace_save_renames(batch: &mut Batch) {
+    use marklore_core::backlinks::path_key;
+    if batch.renames.is_empty() {
+        return;
+    }
+    let ends: Vec<(String, String)> = batch.renames.iter().map(|(f, t)| (path_key(f), path_key(t))).collect();
+    let mut arriving: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (ix, (_, to)) in ends.iter().enumerate() {
+        arriving.entry(to).or_default().push_back(ix);
+    }
+    // The renames, with their times, that brought what is now at a path (more
+    // than one row of them where a file was written over another).
+    type Past = Vec<(usize, usize)>;
+    let mut at: HashMap<String, Vec<Past>> = HashMap::new();
+    // When something new came to a path, and by which rename.
+    let mut fills: HashMap<String, Vec<(usize, Option<usize>)>> = HashMap::new();
+    let mut gone: Vec<Past> = Vec::new();
+    // The renames, up to each one, of the file it moved.
+    let mut moved: Vec<Past> = vec![Past::new(); ends.len()];
+    for (when, c) in batch.changes.iter().enumerate() {
+        let key = path_key(&c.path);
+        match c.action {
+            Action::Modified | Action::RenamedFrom => {}
+            Action::Added => fills.entry(key).or_default().push((when, None)),
+            Action::Removed => {
+                // A file moved over another is reported as this one's removal first.
+                let replaced = batch.changes[when + 1..]
+                    .iter()
+                    .find(|n| !matches!(n.action, Action::Modified | Action::RenamedFrom))
+                    .is_some_and(|n| n.action != Action::Removed && path_key(&n.path) == key);
+                if !replaced {
+                    gone.extend(at.remove(&key).into_iter().flatten());
+                }
+            }
+            Action::RenamedTo => {
+                let ix = arriving.get_mut(key.as_str()).and_then(VecDeque::pop_front);
+                if let Some(ix) = ix {
+                    let from = &ends[ix].0;
+                    if *from == key {
+                        continue;
+                    }
+                    let mut pasts = at.remove(from).unwrap_or_else(|| vec![Past::new()]);
+                    for past in &mut pasts {
+                        past.push((when, ix));
+                    }
+                    moved[ix] = pasts.concat();
+                    at.entry(key.clone()).or_default().extend(pasts);
+                }
+                fills.entry(key).or_default().push((when, ix));
+            }
+        }
+    }
+    let mut dropped = vec![false; ends.len()];
+    for past in &gone {
+        // The last place it was moved from that got a new file since is where the note is.
+        for (step, &(when, ix)) in past.iter().enumerate().rev() {
+            let fill = fills.get(&ends[ix].0).and_then(|f| {
+                f.iter().find(|(at, by)| *at > when && !past.iter().any(|(_, own)| Some(*own) == *by))
+            });
+            let Some(&(_, by)) = fill else { continue };
+            // Notes that changed places are no save: another one went where this one had been.
+            let swapped = by.is_some_and(|by| {
+                moved[by].iter().any(|(left, ix)| {
+                    fills.get(&ends[*ix].0).is_some_and(|f| f.iter().any(|(at, by)| at > left && by.is_some()))
+                })
+            });
+            if swapped {
+                continue;
+            }
+            for (_, ix) in &past[step..] {
+                dropped[*ix] = true;
+            }
+            if let Some(by) = by {
+                dropped[by] = true;
+            }
+            break;
+        }
+    }
+    let mut dropped = dropped.into_iter();
+    batch.renames.retain(|_| !dropped.next().unwrap_or(false));
+}
+
 #[derive(Default)]
 struct InboxState {
     queue: VecDeque<Batch>,
@@ -1451,5 +1538,97 @@ mod tests {
         assert_eq!(seen_first_pass.len(), total);
         assert_eq!(last_change_round, Some(4));
         assert_eq!(seen_second_pass.len(), total);
+    }
+
+    /// The events of one watcher for these steps: `a>b` renames, `+a` adds, `-a` removes.
+    fn steps(steps: &[&str]) -> Batch {
+        let path = |name: &str| PathBuf::from("/lib").join(name);
+        let mut changes = Vec::new();
+        for step in steps {
+            if let Some((from, to)) = step.split_once('>') {
+                changes.push(Change { path: path(from), action: Action::RenamedFrom });
+                changes.push(Change { path: path(to), action: Action::RenamedTo });
+            } else {
+                let action = if step.starts_with('+') { Action::Added } else { Action::Removed };
+                changes.push(Change { path: path(&step[1..]), action });
+            }
+        }
+        let (changes, renames) = pair_watcher_renames(changes, &mut None);
+        let mut co = Coalescer::new(QUIET, MAX_WAIT);
+        co.push_events(changes, renames, Instant::now());
+        co.take().unwrap()
+    }
+
+    /// The renames left of these steps, spelled the same way.
+    fn followed(names: &[&str]) -> Vec<String> {
+        let mut batch = steps(names);
+        let changes = batch.changes.clone();
+        drop_replace_save_renames(&mut batch);
+        assert_eq!(batch.changes, changes, "the note is still read again");
+        let name = |p: &Path| p.strip_prefix("/lib").unwrap().to_string_lossy().replace('\\', "/");
+        batch.renames.iter().map(|(f, t)| format!("{}>{}", name(f), name(t))).collect()
+    }
+
+    #[test]
+    fn a_save_through_a_backup_moves_nothing() {
+        let none: [&str; 0] = [];
+        assert_eq!(followed(&["a>bak", "+tmp", "tmp>a", "-bak"]), none);
+        assert_eq!(followed(&["+tmp", "a>bak", "tmp>a", "-bak"]), none);
+        assert_eq!(followed(&["a>bak", "+a", "-bak"]), none);
+        assert_eq!(followed(&["a>bak", "-bak", "tmp>a"]), none);
+        // Two backups in a row, two saves, and two saves over one backup.
+        assert_eq!(followed(&["a>b1", "b1>b2", "tmp>a", "-b2"]), none);
+        assert_eq!(followed(&["a>bak", "tmp>a", "-bak", "a>bak", "tmp>a", "-bak"]), none);
+        assert_eq!(followed(&["a>bak", "tmp>a", "-bak", "a>bak", "tmp>a", "-bak", "+x"]), none);
+        assert_eq!(followed(&["a>bak", "+a", "-bak", "a>bak", "+a", "-bak"]), none);
+    }
+
+    #[test]
+    fn real_renames_around_a_save_are_kept() {
+        let save = |name: &str| [format!("{name}>bak"), "+tmp".into(), format!("tmp>{name}"), "-bak".into()];
+        let with = |before: &[&str], name: &str, after: &[&str]| {
+            let save = save(name);
+            let all: Vec<&str> =
+                before.iter().copied().chain(save.iter().map(String::as_str)).chain(after.iter().copied()).collect();
+            followed(&all)
+        };
+        assert_eq!(with(&["a>b"], "b", &[]), ["a>b"]);
+        assert_eq!(with(&["one/a>two/a"], "two/a", &[]), ["one/a>two/a"]);
+        assert_eq!(with(&[], "a", &["a>b"]), ["a>b"]);
+        let swap = ["a>t", "b>a", "t>b"];
+        assert_eq!(with(&swap, "b", &[]), swap);
+        assert_eq!(with(&swap, "a", &[]), swap);
+        assert_eq!(with(&[], "a", &swap), swap);
+    }
+
+    #[test]
+    fn renames_that_are_no_save_are_kept() {
+        for real in [
+            &["a>b"][..],
+            &["a>b", "b>c", "d>b"],
+            &["a>t", "b>a", "t>b"],
+            &["a>t", "b>a", "t>b", "-b"],
+            &["a>t", "b>a", "t>b", "-a"],
+            &["a>t", "b>a", "c>b", "t>c", "-a"],
+            // The old note is still there under its new name.
+            &["a>b", "c>a"],
+            // A backup that is kept, and a note deleted after its rename.
+            &["a>b", "+a"],
+            &["a>b", "-b"],
+            // Marklore's own save of a note that was just renamed.
+            &["b>a", "+b", "+tmp", "-a", "tmp>a"],
+        ] {
+            let all: Vec<&str> = real.iter().copied().filter(|s| s.contains('>')).collect();
+            assert_eq!(followed(real), all, "{real:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_of_case_is_no_place_change() {
+        if marklore_core::backlinks::path_key(Path::new("/lib/a")) != marklore_core::backlinks::path_key(Path::new("/lib/A")) {
+            return;
+        }
+        assert_eq!(followed(&["a>A"]), ["a>A"]);
+        assert_eq!(followed(&["a>A", "A>bak", "tmp>A", "-bak"]), ["a>A"]);
     }
 }

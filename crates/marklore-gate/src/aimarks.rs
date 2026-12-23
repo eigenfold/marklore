@@ -1197,7 +1197,10 @@ impl Shell {
             }));
         let bounds = self.ai_marks.bounds.clone();
         let overlay = if panel {
-            popup
+            // Beside the panel, not in it: every child counts as content to scroll,
+            // and a panel that shows all its marks would still move by its padding.
+            div()
+                .child(popup)
                 .child(record_scroll_bounds(bounds, self.ai_marks.panel_scroll.clone()))
                 .child(crate::smooth_scroll::wheel_for_handle(
                     "ai-marks-smooth",

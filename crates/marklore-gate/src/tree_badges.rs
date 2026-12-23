@@ -8,6 +8,7 @@
 //! looked at again when they land, against the changes since they started.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui::Context;
 use marklore_core::backlinks::{is_within, path_key, same_path};
@@ -15,6 +16,20 @@ use marklore_core::library::{self, IndexLink};
 
 use super::{FolderRows, Tree, find_folder_rows_in};
 use crate::shell::Shell;
+
+/// When a folder that could not be read is read again.
+const RETRY_AFTER: [Duration; 3] = [Duration::from_secs(2), Duration::from_secs(10), Duration::from_secs(60)];
+
+/// A listed folder the last read of which failed.
+#[derive(Default)]
+pub(super) struct Unread {
+    /// The newest request that failed: only the answer to a later one counts.
+    failed: u64,
+    /// The retries made.
+    pub(super) made: usize,
+    /// The request after which the retry under way was set, one at a time.
+    waiting: Option<u64>,
+}
 
 /// The entries a listed folder's badges checked: its own index's and each
 /// closed child's, target keys whose path traverses a symlinked directory
@@ -591,6 +606,9 @@ impl Tree {
     /// the folder gone): its badges are filed, and a change received since
     /// the request is looked at (#T352).
     pub(super) fn listing_landed(&mut self, folder: &Path, generation: u64, out: &mut Rechecks) {
+        if self.unread.get(folder).is_some_and(|u| u.failed < generation) {
+            self.unread.remove(folder);
+        }
         // Gone: its parent's listing shows that.
         let Some(rows) = self.children.get(folder) else {
             let links_changed = self.badges.listed(folder, None);
@@ -608,6 +626,55 @@ impl Tree {
                 .flat_map(|(_, l)| l),
         );
         out.push(folder, self.badges.recheck(generation, folder, links));
+    }
+
+    /// The request `generation` could not read `folder`, which keeps its old
+    /// rows: reads it again after a while, a few times, since nothing may
+    /// report that it is back. Its parent too, which shows it if it is gone.
+    pub(super) fn retry_listing(&mut self, folder: &Path, generation: u64, cx: &mut Context<Shell>) {
+        if !self.children.contains_key(folder) || self.applied_cache_gen.get(folder).is_some_and(|&g| g > generation) {
+            return;
+        }
+        let unread = self.unread.entry(folder.to_path_buf()).or_default();
+        unread.failed = unread.failed.max(generation);
+        if unread.waiting.is_some() {
+            return;
+        }
+        let Some(wait) = RETRY_AFTER.get(unread.made).copied() else { return };
+        unread.made += 1;
+        unread.waiting = Some(generation);
+        let (epoch, folder) = (self.listing_epoch, folder.to_path_buf());
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = shell.update(cx, |shell, cx| {
+                if let Some(tree) = shell.tree.as_mut().filter(|t| t.listing_epoch == epoch)
+                    && let Some(unread) = tree.unread.get_mut(&folder).filter(|u| u.waiting == Some(generation))
+                {
+                    unread.waiting = None;
+                    let parent = folder.parent().filter(|p| tree.find_folder_rows(p).is_some()).map(Path::to_path_buf);
+                    tree.relist(Some(parent.into_iter().chain([folder]).collect()), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Lists a folder the user opens, again if its rows may be out of date.
+    pub(super) fn fetch_opened(&mut self, folder: PathBuf, cx: &mut Context<Shell>) {
+        let again = self.unread.contains_key(&folder);
+        self.fetch_listing(folder, false, again, cx);
+    }
+
+    /// Opens the folded pages and the group of unlisted entries that a new
+    /// listing puts the row being named in, so that the name typed so far stays.
+    pub(super) fn show_edited_row(&mut self) {
+        let Some(path) = self.editing_target() else { return };
+        self.unfold_page_ancestors(&path);
+        for item in path.ancestors() {
+            if let Some(parent) = item.parent() {
+                self.reveal_unlisted_in_folder(parent, item);
+            }
+        }
     }
 
     /// A listing of `folder` was dropped from the cache.

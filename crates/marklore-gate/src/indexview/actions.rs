@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{Bounds, Context, Focusable, FontWeight, Pixels, Point, Window, point, px};
+use gpui::{Bounds, Context, Entity, Focusable, FontWeight, Pixels, Point, Window, point, px};
 use marklore_core::index_list::{self, IndexScan, Place as IndexPlace};
 use marklore_core::treeops;
 
 use crate::editor::Editor;
 use crate::find::{FindInput, FindInputEvent};
+use crate::indexrow::RowKind;
 use crate::shell_style::{space, ui_font};
 use crate::theme;
 use super::*;
@@ -1128,9 +1129,7 @@ pub(super) fn start_focused_title_edit(this_ed: &mut Editor, window: &mut Window
     let (Some(ei), Some(ln)) = (row.entry_index, row.line) else {
         return;
     };
-    let p = theme::palette();
-    let z = render::index_zoom(this_ed);
-    let look = row_look(row.level, row.missing, z, p);
+    let kind = render::entry_row_kind(&row);
     let target = ClickedRowTarget {
         ix_id: row.ix_id,
         entry_index: ei,
@@ -1139,20 +1138,29 @@ pub(super) fn start_focused_title_edit(this_ed: &mut Editor, window: &mut Window
         href: row.href,
         doc_rev: this_ed.doc_rev(),
     };
-    actions::start_index_title_edit(this_ed, 
-        target,
-        look.size,
-        look.weight,
-        window,
-        cx,
-    );
+    actions::start_index_title_edit(this_ed, target, kind, window, cx);
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Gives a name being typed the size and weight its row draws names in.
+pub(super) fn size_name_input(input: &Entity<FindInput>, kind: RowKind, zoom: f32, cx: &mut Context<Editor>) {
+    let look = crate::indexrow::row_look(kind, false, zoom, theme::palette());
+    let bold = look.weight >= FontWeight::SEMIBOLD;
+    input.update(cx, |inp, cx| inp.set_text_style(Some(look.size), bold, cx));
+}
+
+pub(super) fn size_name_inputs(ix: &IndexViewState, zoom: f32, cx: &mut Context<Editor>) {
+    if let Some(te) = &ix.title_edit {
+        actions::size_name_input(&te.input, te.kind, zoom, cx);
+    }
+    if let Some(np) = &ix.new_page {
+        actions::size_name_input(&np.input, np.kind.row_kind(), zoom, cx);
+    }
+}
+
+/// `kind`: the row the title is in.
 pub(super) fn start_index_title_edit(this_ed: &mut Editor,
     mut target: ClickedRowTarget,
-    title_px: f32,
-    weight: FontWeight,
+    kind: RowKind,
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) {
@@ -1215,11 +1223,10 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
             cx,
         )
     });
-    let bold = weight >= FontWeight::SEMIBOLD;
+    actions::size_name_input(&input, kind, render::index_zoom(this_ed), cx);
     input.update(cx, |inp, cx| {
         inp.set_text(&start_text, cx);
         inp.select_all_text(cx);
-        inp.set_text_style(Some(title_px), bold, cx);
     });
     let fh = input.read(cx).focus_handle(cx);
     window.focus(&fh, cx);
@@ -1234,6 +1241,7 @@ pub(super) fn start_index_title_edit(this_ed: &mut Editor,
             line,
             orig_title: start_text.clone(),
             draft: start_text,
+            kind,
             input,
             _blur_sub: blur_sub,
         });

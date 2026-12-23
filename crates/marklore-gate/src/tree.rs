@@ -343,6 +343,7 @@ pub(super) struct Tree {
     folded_pages: HashSet<PathBuf>,
     unlisted_open: HashSet<PathBuf>,
     loading: HashSet<PathBuf>,
+    unread: HashMap<PathBuf, tree_badges::Unread>,
     rows: Vec<Row>,
     hierarchy: HierarchyList,
     scroll: UniformListScrollHandle,
@@ -521,6 +522,7 @@ impl Tree {
             folded: FoldedProbes::default(),
             badges: BadgeDeps::default(),
             loading: HashSet::new(),
+            unread: HashMap::new(),
             rows: Vec::new(),
             hierarchy: HierarchyList::default(),
             scroll: Default::default(),
@@ -721,11 +723,11 @@ impl Tree {
         if moves.is_empty() {
             return Vec::new();
         }
-        let moves_str: Vec<(String, String)> = moves
-            .iter()
-            .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
-            .collect();
-        self.remap_paths(&moves_str);
+        for (f, t) in moves {
+            let step = [(f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned())];
+            self.remap_paths(&step);
+        }
+        self.show_edited_row();
         self.rebuild();
         let mut relist = Vec::new();
         for (from, to) in moves {
@@ -819,6 +821,7 @@ impl Tree {
         self.folded = FoldedProbes::default();
         self.badges = BadgeDeps::default();
         self.loading.clear();
+        self.unread.clear();
         self.focus_index_btn = false;
         let mut folders: Vec<PathBuf> = Vec::new();
         for p in self
@@ -1089,7 +1092,7 @@ impl Tree {
                             &mut tree.focused_folder,
                             path.clone(),
                             fetch_gen,
-                            Ok((entries, recovery)),
+                            Some(Ok((entries, recovery))),
                         ) {
                             tree.listing_landed(&folder, fetch_gen, &mut again);
                             let reveal = selected.as_deref().filter(|p| p.starts_with(&folder));
@@ -1101,13 +1104,17 @@ impl Tree {
                                 recover_folder = Some(folder.clone());
                             }
                             cache_updates.push((folder, gen_opt));
+                            tree.show_edited_row();
                             tree.rebuild();
                             if let Some(p) = tree.editing_target().or_else(|| tree.keep_relisted_focus()).or(selected) {
                                 tree.follow(&p);
                             }
                         }
                     }
-                    Err(e) => shell.show_toast(format!("{}: {e}", marklore_core::paths::display_path(&path)), false, cx),
+                    Err(e) => {
+                        tree.retry_listing(&path, fetch_gen, cx);
+                        shell.show_toast(format!("{}: {e}", marklore_core::paths::display_path(&path)), false, cx);
+                    }
                 }
                 if !cache_updates.is_empty() {
                     shell.notify_index_views_tree_cache_updated(&cache_updates, cx);
@@ -1389,7 +1396,7 @@ impl Tree {
         } else {
             self.roots.toggle(path);
         }
-        if !self.top_folded(path) { self.fetch(path.to_owned(), cx); }
+        if !self.top_folded(path) { self.fetch_opened(path.to_owned(), cx); }
         self.rebuild();
         self.notify_rows(cx);
     }
@@ -1397,7 +1404,7 @@ impl Tree {
     fn toggle_child(&mut self, folder: PathBuf, cx: &mut Context<Shell>) {
         if !self.expanded.remove(&folder) {
             self.expanded.insert(folder.clone());
-            self.fetch(folder, cx);
+            self.fetch_opened(folder, cx);
         }
         self.rebuild();
         self.notify_rows(cx);
@@ -1459,61 +1466,16 @@ impl Tree {
         let watch_roots: Vec<PathBuf> = self.roots.paths().map(Path::to_owned).collect();
         let job = cx.background_executor().spawn(async move {
             requests.into_iter().map(|(root, folder)| {
-                let has_case_temps = treeops::folder_has_case_rename_temps(&folder);
-                let rows = tree_badges::load_folder_rows(&root, &folder, other_formats, false, &watch_roots).unwrap();
+                let rows = tree_badges::load_folder_rows(&root, &folder, other_formats, true, &watch_roots);
+                let has_case_temps = rows.as_ref().is_some_and(Result::is_ok)
+                    && treeops::folder_has_case_rename_temps(&folder);
                 (folder, rows, has_case_temps)
             }).collect::<Vec<_>>()
         });
         cx.spawn(async move |shell, cx| {
             let results = job.await;
             let _ = shell.update(cx, |shell, cx| {
-                let Some(tree) = shell.tree.as_mut().filter(|t| t.listing_epoch == epoch) else { return };
-                tree.relisting -= 1;
-                for (folder, _, _) in &results {
-                    if let Some(n) = tree.relisting_folders.get_mut(folder) {
-                        *n = n.saturating_sub(1);
-                        if *n == 0 {
-                            tree.relisting_folders.remove(folder);
-                        }
-                    }
-                }
-                if other_formats != crate::settings::current().other_formats { return; }
-                let mut recovery_folders = Vec::new();
-                let mut cache_updates = Vec::with_capacity(results.len());
-                let mut again = Rechecks::default();
-                for (folder, result, has_case_temps) in results {
-                    if let Some((folder, gen_opt, _)) = apply_folder_listing(
-                        &mut tree.children,
-                        &mut tree.applied_cache_gen,
-                        &mut tree.focused_folder,
-                        folder,
-                        relist_gen,
-                        result.map_err(|_| ()),
-                    ) {
-                        tree.listing_landed(&folder, relist_gen, &mut again);
-                        if has_case_temps && gen_opt.is_some() {
-                            recovery_folders.push(folder.clone());
-                        }
-                        cache_updates.push((folder, gen_opt));
-                    }
-                }
-                if !cache_updates.is_empty() {
-                    tree.rebuild();
-                    if let Some(path) = tree.editing_target().or_else(|| tree.keep_relisted_focus()) {
-                        tree.follow(&path);
-                    }
-                    shell.notify_index_views_tree_cache_updated(&cache_updates, cx);
-                    if !recovery_folders.is_empty() {
-                        crate::treedialogs::TreeOpJob::enqueue_case_temp_recovery(
-                            shell,
-                            recovery_folders,
-                            cx,
-                        );
-                    }
-                }
-                shell.reconcile_tree_editing(cx);
-                cx.notify();
-                shell.recheck_badges(again, cx);
+                shell.apply_relist_results(epoch, relist_gen, other_formats, results, cx);
             });
         }).detach();
     }
@@ -1657,6 +1619,37 @@ impl Tree {
 }
 
 impl Shell {
+    fn apply_relist_results(&mut self, epoch: u64, relist_gen: u64, other_formats: bool, results: Vec<(PathBuf, Option<std::io::Result<(FolderRows, treeops::CaseRecoveryReport)>>, bool)>, cx: &mut Context<Self>) {
+        let Some(tree) = self.tree.as_mut().filter(|t| t.listing_epoch == epoch) else { return };
+        tree.relisting -= 1;
+        for (folder, _, _) in &results {
+            if let Some(n) = tree.relisting_folders.get_mut(folder) {
+                *n = n.saturating_sub(1);
+                if *n == 0 { tree.relisting_folders.remove(folder); }
+            }
+        }
+        if other_formats != crate::settings::current().other_formats { return; }
+        let (mut recovery_folders, mut cache_updates, mut again) = (Vec::new(), Vec::with_capacity(results.len()), Rechecks::default());
+        for (folder, result, has_case_temps) in results {
+            if matches!(result, Some(Err(_))) { tree.retry_listing(&folder, relist_gen, cx); }
+            if let Some((folder, gen_opt, _)) = apply_folder_listing(&mut tree.children, &mut tree.applied_cache_gen, &mut tree.focused_folder, folder, relist_gen, result) {
+                tree.listing_landed(&folder, relist_gen, &mut again);
+                if has_case_temps && gen_opt.is_some() { recovery_folders.push(folder.clone()); }
+                cache_updates.push((folder, gen_opt));
+            }
+        }
+        if !cache_updates.is_empty() {
+            tree.show_edited_row();
+            tree.rebuild();
+            if let Some(path) = tree.editing_target().or_else(|| tree.keep_relisted_focus()) { tree.follow(&path); }
+            self.notify_index_views_tree_cache_updated(&cache_updates, cx);
+            if !recovery_folders.is_empty() { crate::treedialogs::TreeOpJob::enqueue_case_temp_recovery(self, recovery_folders, cx); }
+        }
+        self.reconcile_tree_editing(cx);
+        cx.notify();
+        self.recheck_badges(again, cx);
+    }
+
     fn reconcile_tree_editing(&mut self, cx: &mut Context<Self>) {
         let Some(tree) = self.tree.as_mut() else { return };
         if tree.editing.is_none() || !tree.loading.is_empty() || tree.relisting > 0 {
@@ -2964,25 +2957,28 @@ fn apply_folder_listing(
     focused_folder: &mut Option<PathBuf>,
     folder: PathBuf,
     req_gen: u64,
-    result: Result<(FolderRows, treeops::CaseRecoveryReport), ()>,
+    result: Option<std::io::Result<(FolderRows, treeops::CaseRecoveryReport)>>,
 ) -> Option<(PathBuf, Option<u64>, treeops::CaseRecoveryReport)> {
     if applied_gen.get(&folder).is_some_and(|&cur| req_gen <= cur) {
         return None;
     }
-    applied_gen.insert(folder.clone(), req_gen);
     match result {
-        Ok((mut entries, recovery)) => {
+        Some(Ok((mut entries, recovery))) => {
+            applied_gen.insert(folder.clone(), req_gen);
             entries.cache_gen = req_gen;
             children.insert(folder.clone(), entries);
             Some((folder, Some(req_gen), recovery))
         }
-        // Gone: its parent's listing no longer shows it.
-        Err(()) => {
+        // Confirmed gone: its parent's listing no longer shows it.
+        None => {
+            applied_gen.insert(folder.clone(), req_gen);
             if focused_folder.as_ref() == Some(&folder) {
                 *focused_folder = None;
             }
             children.remove(&folder);
             Some((folder, None, treeops::CaseRecoveryReport::default()))
         }
+        // Transient error (e.g. timeout): keep cached rows and editing state.
+        Some(Err(_)) => None,
     }
 }

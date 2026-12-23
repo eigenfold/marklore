@@ -451,7 +451,7 @@ mod suite {
             &mut focused_folder,
             folder_a.clone(),
             2,
-            Ok((mk_rows(&folder_a, &["old.md", "new.md"]), treeops::CaseRecoveryReport::default())),
+            Some(Ok((mk_rows(&folder_a, &["old.md", "new.md"]), treeops::CaseRecoveryReport::default()))),
         );
         assert!(u2.is_some());
         assert_eq!(u2.as_ref().unwrap().1, Some(2));
@@ -461,21 +461,21 @@ mod suite {
             &mut focused_folder,
             folder_a.clone(),
             1,
-            Ok((mk_rows(&folder_a, &["old.md"]), treeops::CaseRecoveryReport::default())),
+            Some(Ok((mk_rows(&folder_a, &["old.md"]), treeops::CaseRecoveryReport::default()))),
         );
         assert!(u1.is_none());
         let names_a: Vec<&str> = children[&folder_a].entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names_a, vec!["old.md", "new.md"]);
         assert_eq!(children[&folder_a].cache_gen, 2);
 
-        // Newer Err (folder deleted, gen 4) is not resurrected by older Ok (gen 3).
+        // Newer confirmed absence (folder deleted, gen 4) is not resurrected by older Ok (gen 3).
         let u4 = apply_folder_listing(
             &mut children,
             &mut applied_gen,
             &mut focused_folder,
             folder_a.clone(),
             4,
-            Err(()),
+            None,
         );
         assert_eq!(u4.as_ref().map(|u| u.1), Some(None));
         assert!(focused_folder.is_none());
@@ -486,12 +486,12 @@ mod suite {
             &mut focused_folder,
             folder_a.clone(),
             3,
-            Ok((mk_rows(&folder_a, &["stale.md"]), treeops::CaseRecoveryReport::default())),
+            Some(Ok((mk_rows(&folder_a, &["stale.md"]), treeops::CaseRecoveryReport::default()))),
         );
         assert!(u3.is_none());
         assert!(!children.contains_key(&folder_a));
 
-        // Newer Ok (gen 6) is not wiped by older Err (gen 5).
+        // Newer Ok (gen 6) is not wiped by older confirmed absence (gen 5).
         focused_folder = Some(folder_a.clone());
         let u6 = apply_folder_listing(
             &mut children,
@@ -499,7 +499,7 @@ mod suite {
             &mut focused_folder,
             folder_a.clone(),
             6,
-            Ok((mk_rows(&folder_a, &["fresh.md"]), treeops::CaseRecoveryReport::default())),
+            Some(Ok((mk_rows(&folder_a, &["fresh.md"]), treeops::CaseRecoveryReport::default()))),
         );
         assert_eq!(u6.as_ref().map(|u| u.1), Some(Some(6)));
         let u5 = apply_folder_listing(
@@ -508,7 +508,7 @@ mod suite {
             &mut focused_folder,
             folder_a.clone(),
             5,
-            Err(()),
+            None,
         );
         assert!(u5.is_none());
         assert_eq!(focused_folder.as_ref(), Some(&folder_a));
@@ -521,7 +521,7 @@ mod suite {
             &mut focused_folder,
             folder_a.clone(),
             8,
-            Ok((mk_rows(&folder_a, &["a_new.md"]), treeops::CaseRecoveryReport::default())),
+            Some(Ok((mk_rows(&folder_a, &["a_new.md"]), treeops::CaseRecoveryReport::default()))),
         );
         let u7_a = apply_folder_listing(
             &mut children,
@@ -529,7 +529,7 @@ mod suite {
             &mut focused_folder,
             folder_a.clone(),
             7,
-            Ok((mk_rows(&folder_a, &["a_old.md"]), treeops::CaseRecoveryReport::default())),
+            Some(Ok((mk_rows(&folder_a, &["a_old.md"]), treeops::CaseRecoveryReport::default()))),
         );
         let u7_b = apply_folder_listing(
             &mut children,
@@ -537,7 +537,7 @@ mod suite {
             &mut focused_folder,
             folder_b.clone(),
             7,
-            Ok((mk_rows(&folder_b, &["b.md"]), treeops::CaseRecoveryReport::default())),
+            Some(Ok((mk_rows(&folder_b, &["b.md"]), treeops::CaseRecoveryReport::default()))),
         );
         assert_eq!(u8_a.as_ref().map(|u| u.1), Some(Some(8)));
         assert!(u7_a.is_none());
@@ -2262,5 +2262,410 @@ mod suite {
         });
         vcx.run_until_parked();
         assert_eq!(hovered(vcx), None, "name box under pointer must not stay hovered");
+    }
+
+    #[test]
+    fn transient_listing_error_keeps_cached_rows_and_focus() {
+        let mk_rows = |folder: &Path, names: &[&str]| FolderRows {
+            entries: names.iter().map(|n| mk_entry(folder, n, n, false, 0)).collect(),
+            extra_notes: Vec::new(),
+            listed: None,
+            index_name: None,
+            index_missing: 0,
+            heading: None,
+            child_indexes: HashMap::new(),
+            listed_folders: HashSet::new(),
+            links: FolderLinks::default(),
+            cache_gen: 0,
+        };
+        let folder = PathBuf::from("lib/net");
+        let mut children = HashMap::new();
+        let mut applied_gen = HashMap::new();
+        let mut focused_folder = Some(folder.clone());
+
+        let init = apply_folder_listing(
+            &mut children,
+            &mut applied_gen,
+            &mut focused_folder,
+            folder.clone(),
+            1,
+            Some(Ok((mk_rows(&folder, &["a.md"]), treeops::CaseRecoveryReport::default()))),
+        );
+        assert!(init.is_some());
+
+        let err = std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout");
+        let timed_out = apply_folder_listing(
+            &mut children,
+            &mut applied_gen,
+            &mut focused_folder,
+            folder.clone(),
+            2,
+            Some(Err(err)),
+        );
+        assert!(timed_out.is_none());
+        assert_eq!(children[&folder].entries[0].name, "a.md");
+        assert_eq!(focused_folder.as_ref(), Some(&folder));
+        assert_eq!(applied_gen[&folder], 1);
+
+        let recovered = apply_folder_listing(
+            &mut children,
+            &mut applied_gen,
+            &mut focused_folder,
+            folder.clone(),
+            3,
+            Some(Ok((mk_rows(&folder, &["a.md", "b.md"]), treeops::CaseRecoveryReport::default()))),
+        );
+        assert_eq!(recovered.as_ref().map(|u| u.1), Some(Some(3)));
+        assert_eq!(children[&folder].entries.len(), 2);
+
+        let gone = apply_folder_listing(
+            &mut children,
+            &mut applied_gen,
+            &mut focused_folder,
+            folder.clone(),
+            4,
+            None,
+        );
+        assert_eq!(gone.as_ref().map(|u| u.1), Some(None));
+        assert!(!children.contains_key(&folder));
+        assert!(focused_folder.is_none());
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn chained_external_renames_keep_tab_tree_and_name_prompt_on_final_folder() {
+        chained_renames("plain", None);
+    }
+
+    /// The library's index still names the old folder, so the new one falls
+    /// into the closed group of entries it does not list.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_name_box_stays_when_its_renamed_folder_is_no_longer_listed() {
+        chained_renames("indexed", Some("- [A](A/)\n- [D](D/)\n"));
+    }
+
+    #[cfg(feature = "shot")]
+    fn chained_renames(tag: &str, index: Option<&str>) {
+        use gpui::EntityInputHandler as _;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = TempDir(
+            marklore_core::paths::canonical_temp_dir()
+                .join(format!("marklore-tree-chained-rename-{tag}-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&base.0);
+        let lib = base.0.join("lib");
+        let dir_a = lib.join("A");
+        let dir_b = lib.join("B");
+        let dir_c = lib.join("C");
+        let dir_d = lib.join("D");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_d).unwrap();
+        let note_a = dir_a.join("note.md");
+        std::fs::write(&note_a, "# Note A\n").unwrap();
+        std::fs::write(dir_d.join("other.md"), "# Other D\n").unwrap();
+        if let Some(index) = index {
+            std::fs::write(lib.join("_目录.md"), index).unwrap();
+        }
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::find::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            crate::treedialogs::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = base.0.join("settings.cfg");
+        let lib_for_view = lib.clone();
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-chain", 100, settings_path, window, cx);
+            s.sidebar_visible = true;
+            let mut roots = LibraryRoots::default();
+            roots.add(lib_for_view);
+            let mut tree = Tree::new(roots, cx);
+            tree.refresh_all(&[], cx);
+            s.tree = Some(tree);
+            s
+        });
+        vcx.simulate_resize(gpui::size(px(1280.0), px(360.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_paths(vec![note_a.clone()], w, cx);
+                let tree = s.tree.as_mut().unwrap();
+                tree.toggle_child(dir_a.clone(), cx);
+                tree.toggle_child(dir_d.clone(), cx);
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_name_prompt(crate::treedialogs::NamePromptKind::CreateNote, dir_a.clone(), "", w, cx);
+                let inp = s.tree_input.clone();
+                inp.update(cx, |f, cx| f.replace_text_in_range(None, "new-note", w, cx));
+                assert!(s.tree_input.read(cx).is_focused(w));
+                assert!(s.tree.as_ref().unwrap().unlisted_open.is_empty());
+                s.stop_disk_watch();
+            });
+            w.draw(cx).clear(cx);
+        });
+
+        std::fs::rename(&dir_a, &dir_b).unwrap();
+        std::fs::rename(&dir_b, &dir_c).unwrap();
+        std::fs::rename(&dir_d, &dir_b).unwrap();
+        let batch = crate::watch::Batch {
+            changes: vec![
+                crate::watch::Change { path: dir_a.clone(), action: crate::watch::Action::RenamedFrom },
+                crate::watch::Change { path: dir_b.clone(), action: crate::watch::Action::RenamedTo },
+                crate::watch::Change { path: dir_b.clone(), action: crate::watch::Action::RenamedFrom },
+                crate::watch::Change { path: dir_c.clone(), action: crate::watch::Action::RenamedTo },
+                crate::watch::Change { path: dir_d.clone(), action: crate::watch::Action::RenamedFrom },
+                crate::watch::Change { path: dir_b.clone(), action: crate::watch::Action::RenamedTo },
+            ],
+            renames: vec![
+                (dir_a.clone(), dir_b.clone()),
+                (dir_b.clone(), dir_c.clone()),
+                (dir_d.clone(), dir_b.clone()),
+            ],
+            rescan: false,
+        };
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| s.on_disk_batch(batch, w, cx));
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let s = shell.read(cx);
+            assert!(s.tabs.iter().any(|t| t.path == dir_c.join("note.md")));
+            assert_eq!(s.tree.as_ref().unwrap().unlisted_open.contains(&lib), index.is_some());
+            assert_eq!(
+                s.tree.as_ref().unwrap().editing,
+                Some(TreeEditing::New { parent: dir_c.clone(), child: false })
+            );
+            assert!(matches!(
+                &s.tree_dialog,
+                Some(crate::treedialogs::TreeDialog::NamePrompt { folder, .. }) if *folder == dir_c
+            ));
+            assert_eq!(s.tree_input.read(cx).text, "new-note");
+            assert!(s.tree_input.read(cx).is_focused(w));
+        });
+
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| s.submit_tree_dialog(w, cx));
+        });
+        vcx.run_until_parked();
+        assert!(dir_c.join("new-note.md").is_file());
+        assert!(!dir_b.join("new-note.md").exists());
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn transient_relist_timeout_keeps_name_prompt_until_confirmed_absent() {
+        use gpui::EntityInputHandler as _;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = TempDir(
+            marklore_core::paths::canonical_temp_dir()
+                .join(format!("marklore-tree-relist-timeout-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&base.0);
+        let lib = base.0.join("lib");
+        let sub = lib.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.md"), "# A\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::find::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            crate::treedialogs::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = base.0.join("settings.cfg");
+        let lib_for_view = lib.clone();
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            let mut s = Shell::new(None, Default::default(), style, "test-tree-timeout", 100, settings_path, window, cx);
+            s.stop_disk_watch();
+            s.sidebar_visible = true;
+            let mut roots = LibraryRoots::default();
+            roots.add(lib_for_view);
+            let mut tree = Tree::new(roots, cx);
+            tree.refresh_all(&[], cx);
+            s.tree = Some(tree);
+            s
+        });
+        vcx.simulate_resize(gpui::size(px(1280.0), px(360.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.tree.as_mut().unwrap().toggle_child(sub.clone(), cx);
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_name_prompt(crate::treedialogs::NamePromptKind::CreateNote, sub.clone(), "", w, cx);
+                let inp = s.tree_input.clone();
+                inp.update(cx, |f, cx| f.replace_text_in_range(None, "draft", w, cx));
+                assert!(s.tree_input.read(cx).is_focused(w));
+            });
+            w.draw(cx).clear(cx);
+        });
+
+        // The answer to a request for `sub`: what is read now, or a timeout.
+        let answer = |s: &mut Shell, generation: u64, read: bool, cx: &mut Context<Shell>| {
+            let tree = s.tree.as_mut().unwrap();
+            tree.relisting += 1;
+            *tree.relisting_folders.entry(sub.clone()).or_default() += 1;
+            let epoch = tree.listing_epoch;
+            let other_formats = crate::settings::current().other_formats;
+            let result = if read {
+                tree_badges::load_folder_rows(&lib, &sub, other_formats, false, &[])
+            } else {
+                Some(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "network timeout")))
+            };
+            s.apply_relist_results(epoch, generation, other_formats, vec![(sub.clone(), result, false)], cx);
+        };
+        let retries = |s: &Shell| s.tree.as_ref().unwrap().unread.get(&sub).map(|u| u.made);
+
+        // First relist fails with a transient timeout: cache and name prompt stay.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let [older, newer, newest] = [(); 3].map(|_| s.tree.as_mut().unwrap().next_cache_gen());
+                answer(s, newer, false, cx);
+                assert_eq!(retries(s), Some(1));
+                // A late older answer does not stand for the one that failed, and a retry is
+                // set once at a time.
+                answer(s, older, true, cx);
+                answer(s, newest, false, cx);
+                assert_eq!(retries(s), Some(1));
+            });
+            w.draw(cx).clear(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            assert!(s.tree.as_ref().unwrap().children.contains_key(&sub));
+            assert_eq!(
+                s.tree.as_ref().unwrap().editing,
+                Some(TreeEditing::New { parent: sub.clone(), child: false })
+            );
+            assert!(matches!(
+                &s.tree_dialog,
+                Some(crate::treedialogs::TreeDialog::NamePrompt { folder, .. }) if *folder == sub
+            ));
+            assert_eq!(s.tree_input.read(cx).text, "draft");
+            assert!(s.tree_input.read(cx).is_focused(w));
+        });
+
+        // The folder is read again by itself: the rows are new, the typed name stays.
+        std::fs::write(sub.join("b.md"), "# B\n").unwrap();
+        vcx.executor().advance_clock(std::time::Duration::from_secs(2));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let s = shell.read(cx);
+            assert!(s.tree.as_ref().unwrap().unread.is_empty());
+            assert!(s.tree.as_ref().unwrap().children[&sub].entries.iter().any(|e| e.name == "b.md"));
+            assert_eq!(
+                s.tree.as_ref().unwrap().editing,
+                Some(TreeEditing::New { parent: sub.clone(), child: false })
+            );
+            assert_eq!(s.tree_input.read(cx).text, "draft");
+            assert!(s.tree_input.read(cx).is_focused(w));
+        });
+
+        // Once the folder is actually gone, the retry cancels the name prompt and takes the
+        // folder's row away.
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let generation = s.tree.as_mut().unwrap().next_cache_gen();
+                answer(s, generation, false, cx);
+            });
+            w.draw(cx).clear(cx);
+        });
+        std::fs::remove_dir_all(&sub).unwrap();
+        vcx.executor().advance_clock(std::time::Duration::from_secs(2));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(s.tree.as_ref().unwrap().editing.is_none());
+            assert!(s.tree_dialog.is_none());
+            assert!(!s.tree.as_ref().unwrap().children.contains_key(&sub));
+            assert!(s.tree.as_ref().unwrap().find_folder_rows(&lib).unwrap().entries.iter().all(|e| e.name != "sub"));
+            assert!(retries(s).is_none());
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_name_box_stays_when_its_note_goes_under_a_folded_page() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = std::env::temp_dir().join("marklore-tree-name-folded").join("settings.cfg");
+        // A tree belongs to a shell, so the shell's own context builds it.
+        cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            let lib = PathBuf::from("vault");
+            let mut roots = LibraryRoots::default();
+            roots.add(lib.clone());
+            let mut tree = Tree::new(roots, cx);
+            let (page, note) = (lib.join("a.md"), lib.join("b.md"));
+            let listing = |depth: usize| FolderRows {
+                entries: vec![mk_entry(&lib, "a.md", "A", false, 0), mk_entry(&lib, "b.md", "B", false, depth)],
+                extra_notes: Vec::new(),
+                listed: None,
+                index_name: None,
+                index_missing: 0,
+                heading: None,
+                child_indexes: HashMap::new(),
+                listed_folders: HashSet::new(),
+                links: FolderLinks::default(),
+                cache_gen: 0,
+            };
+            tree.folded_pages.insert(page.clone());
+            tree.children.insert(lib.clone(), listing(0));
+            tree.editing = Some(TreeEditing::Rename(note));
+            tree.show_edited_row();
+            tree.rebuild();
+            assert!(tree.editing_target_present());
+            assert!(tree.folded_pages.contains(&page));
+
+            tree.children.insert(lib.clone(), listing(1));
+            tree.show_edited_row();
+            tree.rebuild();
+            assert!(tree.editing_target_present());
+            assert!(tree.folded_pages.is_empty());
+            Shell::new(None, Default::default(), style, "test-tree-name-folded", 100, settings_path, window, cx)
+        });
     }
 }

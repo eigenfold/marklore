@@ -47,13 +47,15 @@ pub(crate) fn remap_name_prompt(
         return;
     };
     let old_folder = folder.clone();
-    *folder = PathBuf::from(marklore_core::treeops::moved_path_of(&old_folder.to_string_lossy(), moves));
     match kind {
         crate::treedialogs::NamePromptKind::Rename { old_name, .. } => {
             let next = PathBuf::from(marklore_core::treeops::moved_path_of(
                 &old_folder.join(&*old_name).to_string_lossy(),
                 moves,
             ));
+            if let Some(parent) = next.parent() {
+                *folder = parent.to_path_buf();
+            }
             if let Some(name) = next.file_name().map(|n| n.to_string_lossy().into_owned()) {
                 *old_name = name;
             }
@@ -63,12 +65,20 @@ pub(crate) fn remap_name_prompt(
                 &old_folder.join(&*under_name).to_string_lossy(),
                 moves,
             ));
+            if let Some(parent) = next.parent() {
+                *folder = parent.to_path_buf();
+            }
             if let Some(name) = next.file_name().map(|n| n.to_string_lossy().into_owned()) {
                 *under_name = name;
             }
         }
         crate::treedialogs::NamePromptKind::CreateNote
-        | crate::treedialogs::NamePromptKind::CreateFolder => {}
+        | crate::treedialogs::NamePromptKind::CreateFolder => {
+            *folder = PathBuf::from(marklore_core::treeops::moved_path_of(
+                &old_folder.to_string_lossy(),
+                moves,
+            ));
+        }
     }
 }
 

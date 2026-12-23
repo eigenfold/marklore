@@ -486,9 +486,12 @@ pub(crate) fn backups_dir() -> PathBuf {
 
 /// The last rename or move, for its undo after a restart (Electron's
 /// `last-move.json`).
+#[cfg(not(test))]
 pub(crate) fn last_move_path() -> PathBuf {
     desktop::data_path("marklore-gate.last-move")
 }
+#[cfg(test)]
+pub(crate) use tests::last_move_path;
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_zoom_setting(contents: &str) -> u16 {
@@ -1571,6 +1574,30 @@ mod tests {
     use crate::settings::SavedWindowBounds;
     use crate::theme::Theme;
     use gpui::{Bounds, WindowBounds, point, px, size};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Tests run side by side, each on a thread of its own: a move in one must
+    // not become the undo entry of another's window.
+    struct LastMoveDir(PathBuf);
+    impl Drop for LastMoveDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static LAST_MOVE_DIRS: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static LAST_MOVE_DIR: LastMoveDir = {
+            let n = LAST_MOVE_DIRS.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("marklore-last-move-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            LastMoveDir(dir)
+        };
+    }
+
+    pub(crate) fn last_move_path() -> PathBuf {
+        LAST_MOVE_DIR.with(|dir| dir.0.join("marklore-gate.last-move"))
+    }
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<gpui::Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
