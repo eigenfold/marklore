@@ -15,6 +15,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod common;
+use common::rust_lex::{K_IDENT, K_STR, K_STR_ESC, Tok, lex};
+
 const SCAN_CRATES: &[&str] = &[
     "crates/marklore-gate/src",
     "crates/marklore-core/src",
@@ -177,87 +180,6 @@ fn parse_en_tsv(content: &str) -> (HashMap<String, String>, Vec<String>) {
     (table, errors)
 }
 
-fn unescape_rust_string(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'\\' || i + 1 >= bytes.len() {
-            let ch = raw[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        i += 1;
-        match bytes[i] {
-            b'n' => {
-                out.push('\n');
-                i += 1;
-            }
-            b'r' => {
-                out.push('\r');
-                i += 1;
-            }
-            b't' => {
-                out.push('\t');
-                i += 1;
-            }
-            b'\\' => {
-                out.push('\\');
-                i += 1;
-            }
-            b'"' => {
-                out.push('"');
-                i += 1;
-            }
-            b'\'' => {
-                out.push('\'');
-                i += 1;
-            }
-            b'0' => {
-                out.push('\0');
-                i += 1;
-            }
-            b'\n' | b'\r' => {
-                i += 1;
-                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-                    i += 1;
-                }
-            }
-            b'u' if i + 1 < bytes.len() && bytes[i + 1] == b'{' => {
-                if let Some(rel_end) = raw[i + 2..].find('}') {
-                    let hx = raw[i + 2..i + 2 + rel_end].replace('_', "");
-                    if let Ok(cp) = u32::from_str_radix(&hx, 16)
-                        && let Some(ch) = char::from_u32(cp)
-                    {
-                        out.push(ch);
-                        i += 2 + rel_end + 1;
-                        continue;
-                    }
-                }
-                out.push_str("\\u");
-                i += 1;
-            }
-            b'x' if i + 2 < bytes.len() => {
-                if let Ok(cp) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
-                    out.push(cp as char);
-                    i += 3;
-                } else {
-                    out.push_str("\\x");
-                    i += 1;
-                }
-            }
-            _ => {
-                out.push('\\');
-                let ch = raw[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    out
-}
-
 fn should_skip_file(rel: &str) -> bool {
     rel.ends_with("_tests.rs")
         || rel.ends_with("/tests.rs")
@@ -410,124 +332,82 @@ fn split_top_level_args(body: &str) -> Vec<&str> {
     args
 }
 
+fn is_cfg_test_attr(src: &str, toks: &[Tok], i: usize) -> bool {
+    i + 6 < toks.len()
+        && toks[i].kind == b'#'
+        && toks[i + 1].kind == b'['
+        && toks[i + 2].kind == K_IDENT
+        && toks[i + 2].is_ident(src, "cfg")
+        && toks[i + 3].kind == b'('
+        && toks[i + 4].kind == K_IDENT
+        && toks[i + 4].is_ident(src, "test")
+        && toks[i + 5].kind == b')'
+        && toks[i + 6].kind == b']'
+}
+
 fn scan_rust_source(
     rel_path: &str,
     src: &str,
     en_table: &HashMap<String, String>,
 ) -> (Vec<(usize, String)>, Vec<String>) {
     let lines: Vec<&str> = src.lines().collect();
-    let bytes = src.as_bytes();
-    let n = bytes.len();
     let mut unwrapped = Vec::new();
     let mut errors = Vec::new();
     let mut checked_t_plural = HashSet::new();
 
+    let mut toks = Vec::new();
+    lex(src, &mut toks);
+
     let mut i = 0usize;
     let mut line = 1usize;
+    let mut line_pos = 0usize;
     let mut brace_depth = 0usize;
     let mut pending_cfg_test = false;
     let mut cfg_test_depth: Option<usize> = None;
 
-    while i < n {
-        let c = bytes[i];
-        if c == b'\n' {
-            line += 1;
-            i += 1;
+    while i < toks.len() {
+        let tok = toks[i];
+        let pos = tok.pos as usize;
+        if pos > line_pos {
+            line += src.as_bytes()[line_pos..pos]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count();
+            line_pos = pos;
+        }
+
+        if is_cfg_test_attr(src, &toks, i) {
+            pending_cfg_test = true;
+            i += 7;
             continue;
         }
-        // Line comment
-        if c == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
-            match src[i..].find('\n') {
-                Some(rel) => i += rel,
-                None => break,
+        match tok.kind {
+            b'{' => {
+                if pending_cfg_test && cfg_test_depth.is_none() {
+                    cfg_test_depth = Some(brace_depth);
+                    pending_cfg_test = false;
+                }
+                brace_depth += 1;
             }
-            continue;
-        }
-        // Nested block comment
-        if c == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
-            let mut depth = 1usize;
-            i += 2;
-            while i < n && depth > 0 {
-                if bytes[i] == b'\n' {
-                    line += 1;
-                    i += 1;
-                } else if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if let Some(d) = cfg_test_depth
+                    && brace_depth <= d
+                {
+                    cfg_test_depth = None;
                 }
             }
-            continue;
-        }
-        // #[cfg(test)]
-        if c == b'#' && src[i..].starts_with("#[cfg(test)]") {
-            pending_cfg_test = true;
-            i += 12;
-            continue;
-        }
-        if c == b'{' {
-            if pending_cfg_test && cfg_test_depth.is_none() {
-                cfg_test_depth = Some(brace_depth);
+            b';' if pending_cfg_test && cfg_test_depth.is_none() => {
                 pending_cfg_test = false;
             }
-            brace_depth += 1;
-            i += 1;
-            continue;
-        }
-        if c == b'}' {
-            brace_depth = brace_depth.saturating_sub(1);
-            if let Some(d) = cfg_test_depth
-                && brace_depth <= d
-            {
-                cfg_test_depth = None;
-            }
-            i += 1;
-            continue;
-        }
-        if c == b';' && pending_cfg_test && cfg_test_depth.is_none() {
-            pending_cfg_test = false;
-            i += 1;
-            continue;
-        }
-
-        let prev_ident = i > 0
-            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] >= 0x80);
-
-        // Raw string literal: r#"..."# / br#"..."# / cr#"..."#
-        if !prev_ident
-            && (c == b'r' || (matches!(c, b'b' | b'c') && i + 1 < n && bytes[i + 1] == b'r'))
-        {
-            let k = if c == b'r' { i + 1 } else { i + 2 };
-            let mut hashes = 0usize;
-            while k + hashes < n && bytes[k + hashes] == b'#' {
-                hashes += 1;
-            }
-            if k + hashes < n && bytes[k + hashes] == b'"' {
-                let str_start = i;
-                let start_line = line;
-                let p = k + hashes + 1;
-                let mut end_tok = String::with_capacity(hashes + 1);
-                end_tok.push('"');
-                for _ in 0..hashes {
-                    end_tok.push('#');
-                }
-                let Some(rel_end) = src[p..].find(&end_tok) else {
-                    break;
-                };
-                let content = &src[p..p + rel_end];
-                line += content.bytes().filter(|&b| b == b'\n').count();
-                i = p + rel_end + end_tok.len();
-                if cfg_test_depth.is_none() {
+            K_STR | K_STR_ESC if cfg_test_depth.is_none() => {
+                if let Some(val) = tok.str_val(src) {
                     handle_literal(
                         rel_path,
-                        start_line,
+                        line,
                         src,
-                        str_start,
-                        content,
+                        pos,
+                        &val,
                         &lines,
                         en_table,
                         &mut unwrapped,
@@ -535,78 +415,9 @@ fn scan_rust_source(
                         &mut checked_t_plural,
                     );
                 }
-                continue;
             }
+            _ => {}
         }
-
-        // Normal string literal: "..." / b"..." / c"..."
-        if c == b'"'
-            || (!prev_ident && matches!(c, b'b' | b'c') && i + 1 < n && bytes[i + 1] == b'"')
-        {
-            let str_start = i;
-            let start_line = line;
-            let q = if c == b'"' { i } else { i + 1 };
-            let mut p = q + 1;
-            let mut closed = false;
-            while p < n {
-                if bytes[p] == b'\n' {
-                    line += 1;
-                }
-                if bytes[p] == b'\\' {
-                    if p + 1 < n && bytes[p + 1] == b'\n' {
-                        line += 1;
-                    }
-                    p += 2;
-                    continue;
-                }
-                if bytes[p] == b'"' {
-                    let content = unescape_rust_string(&src[q + 1..p]);
-                    i = p + 1;
-                    closed = true;
-                    if cfg_test_depth.is_none() {
-                        handle_literal(
-                            rel_path,
-                            start_line,
-                            src,
-                            str_start,
-                            &content,
-                            &lines,
-                            en_table,
-                            &mut unwrapped,
-                            &mut errors,
-                            &mut checked_t_plural,
-                        );
-                    }
-                    break;
-                }
-                p += 1;
-            }
-            if !closed {
-                break;
-            }
-            continue;
-        }
-
-        // Char literal vs lifetime
-        if c == b'\'' && i + 1 < n {
-            if bytes[i + 1] == b'\\' {
-                let mut p = i + 2;
-                while p < n && bytes[p] != b'\'' && bytes[p] != b'\n' {
-                    p += 1;
-                }
-                if p < n && bytes[p] == b'\'' {
-                    i = p + 1;
-                    continue;
-                }
-            } else if let Some(ch) = src[i + 1..].chars().next() {
-                let after = i + 1 + ch.len_utf8();
-                if after < n && bytes[after] == b'\'' {
-                    i = after + 1;
-                    continue;
-                }
-            }
-        }
-
         i += 1;
     }
 
@@ -740,21 +551,25 @@ fn handle_literal(
     }
 }
 
-fn parse_baseline(content: &str) -> BTreeMap<String, usize> {
+fn parse_baseline(path: &str, content: &str) -> Result<BTreeMap<String, usize>, String> {
     let mut map = BTreeMap::new();
-    for line in content.lines() {
+    for (idx, line) in content.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        if let (Some(k), Some(v), None) = (parts.next(), parts.next(), parts.next())
-            && let Ok(n) = v.parse::<usize>()
-        {
-            map.insert(k.to_string(), n);
+        let (Some(k), Some(v), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(format!("{path}:{}: invalid baseline line {trimmed:?}", idx + 1));
+        };
+        let n = v
+            .parse::<usize>()
+            .map_err(|e| format!("{path}:{}: invalid count {v:?} for key '{k}': {e}", idx + 1))?;
+        if map.insert(k.to_string(), n).is_some() {
+            return Err(format!("{path}:{}: duplicate baseline key '{k}'", idx + 1));
         }
     }
-    map
+    Ok(map)
 }
 
 fn format_baseline(counts: &BTreeMap<String, usize>) -> String {
@@ -872,6 +687,16 @@ fn i18n_check_repository() {
         }
     }
 
+    let baseline_content = fs::read_to_string(&baseline_path)
+        .unwrap_or_else(|e| panic!("missing baseline {}: {e}", baseline_path.display()));
+    let baseline = match parse_baseline("scripts/i18n-baseline.txt", &baseline_content) {
+        Ok(b) => b,
+        Err(e) => {
+            errors.push(e);
+            BTreeMap::new()
+        }
+    };
+
     // Strict since T24 finished (every UI literal wrapped); I18N_CHECK_LENIENT=1 falls back to the baseline ratchet.
     let strict = !std::env::var_os("I18N_CHECK_LENIENT").is_some_and(|v| v == "1");
     let update = std::env::var_os("I18N_CHECK_UPDATE").is_some_and(|v| v == "1");
@@ -892,9 +717,6 @@ fn i18n_check_repository() {
         return;
     }
 
-    let baseline_content = fs::read_to_string(&baseline_path)
-        .unwrap_or_else(|e| panic!("missing baseline {}: {e}", baseline_path.display()));
-    let baseline = parse_baseline(&baseline_content);
     let (ratchet_errs, shrunk, next_baseline) = check_ratchet(&file_counts, &file_hits, &baseline);
     errors.extend(ratchet_errs);
 
@@ -1018,7 +840,7 @@ mod tests {
 
 #[test]
 fn ratchet_allows_shrink_and_rejects_growth_or_new_file() {
-    let baseline = parse_baseline("crates/marklore-gate/src/a.rs 2\n");
+    let baseline = parse_baseline("baseline.txt", "crates/marklore-gate/src/a.rs 2\n").unwrap();
 
     let mut shrunk_counts = BTreeMap::new();
     shrunk_counts.insert("crates/marklore-gate/src/a.rs".to_string(), 1);
@@ -1034,4 +856,34 @@ fn ratchet_allows_shrink_and_rejects_growth_or_new_file() {
     assert_eq!(errs.len(), 2, "{errs:?}");
     assert!(errs[0].contains("grew 2 -> 3"));
     assert!(errs[1].contains("new unwrapped UI literal"));
+}
+
+#[test]
+fn rejects_duplicate_baseline_key() {
+    let err = parse_baseline(
+        "scripts/i18n-baseline.txt",
+        "crates/marklore-gate/src/a.rs 2\ncrates/marklore-gate/src/a.rs 1\n",
+    )
+    .expect_err("duplicate baseline key must fail");
+    assert!(err.contains("scripts/i18n-baseline.txt"), "{err}");
+    assert!(err.contains("duplicate baseline key 'crates/marklore-gate/src/a.rs'"), "{err}");
+}
+
+#[test]
+fn shared_lexer_handles_escaped_char_and_byte_strings() {
+    let (table, errs) = parse_en_tsv("保存\tSave\n");
+    assert!(errs.is_empty());
+
+    let src = r##"
+fn sample() {
+    let _ = '\'';
+    let _ = b"hello";
+    let _ = r#"带 \" 引号的原始文本"#;
+    let _ = t("保存");
+}
+"##;
+    let (unwrapped, scan_errs) = scan_rust_source("crates/marklore-gate/src/a.rs", src, &table);
+    assert!(scan_errs.is_empty(), "{scan_errs:?}");
+    assert_eq!(unwrapped.len(), 1, "{unwrapped:?}");
+    assert_eq!(unwrapped[0].1, r#"带 \" 引号的原始文本"#);
 }

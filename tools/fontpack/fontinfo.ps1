@@ -4,6 +4,7 @@ function Get-U32([byte[]]$b, [int]$o) { return [uint32](([uint32]$b[$o] -shl 24)
 function Get-Fixed([byte[]]$b, [int]$o) { $v = [int64](Get-U32 $b $o); if ($v -ge [int64]2147483648) { $v -= [int64]4294967296 }; return [math]::Round($v / 65536.0, 3) }
 
 function Read-FontInfo([string]$path) {
+  $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
   $b = [System.IO.File]::ReadAllBytes($path)
   $sfnt = Get-U32 $b 0
   if ($sfnt -ne 0x00010000 -and $sfnt -ne 0x4F54544F) { throw "not a TTF/OTF: $path (0x{0:X8})" -f $sfnt }

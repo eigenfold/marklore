@@ -189,18 +189,35 @@ if [[ "$BASELINE_FILE" != "none" && -n "$BASELINE_FILE" ]]; then
     echo "Baseline file not found: $BASELINE_FILE" >&2
     exit 1
   fi
-  BASELINE="$(tr -d '\r' < "$BASELINE_FILE" | awk '
+  BASELINE="$(tr -d '\r' < "$BASELINE_FILE" | awk -v file="$BASELINE_FILE" '
     /^[ \t]*($|#)/ { next }
-    NF != 2 || $2 !~ /^[0-9]+$/ || ($1 in seen) { bad = 1; exit }
-    { seen[$1] = $2 }
-    END { if (!bad && ("total" in seen)) print seen["total"] }
-  ')"
-  if [[ -z "$BASELINE" ]]; then
-    echo "Invalid baseline file (expected 'total <N>'): $BASELINE_FILE" >&2
-    exit 1
-  fi
+    NF != 2 || $2 !~ /^[0-9]+$/ {
+      printf "ERROR: %s:%d: invalid baseline line (expected '\''total <N>'\'')\n", file, FNR > "/dev/stderr"
+      bad = 1
+      next
+    }
+    ($1 in seen) {
+      printf "ERROR: %s:%d: duplicate baseline key '\''%s'\''\n", file, FNR, $1 > "/dev/stderr"
+      bad = 1
+      next
+    }
+    {
+      val = $2
+      sub(/^0+/, "", val)
+      if (val == "") val = "0"
+      seen[$1] = val
+    }
+    END {
+      if (bad) exit 1
+      if (!("total" in seen)) {
+        printf "ERROR: %s: missing baseline key '\''total'\''\n", file > "/dev/stderr"
+        exit 1
+      }
+      print seen["total"]
+    }
+  ')" || exit 1
   echo "BASELINE: $BASELINE"
-  if [[ "$TOTAL" -gt "$BASELINE" ]]; then
+  if (( 10#$TOTAL > 10#$BASELINE )); then
     echo "FAIL: design lint count ($TOTAL) rose above baseline ($BASELINE)" >&2
     exit 1
   fi

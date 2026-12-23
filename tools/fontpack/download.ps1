@@ -4,6 +4,7 @@ param(
   [string]$Root
 )
 $ErrorActionPreference = 'Stop'
+$Root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
 $root = Join-Path $Root 'upstream'
 $gf = 'https://raw.githubusercontent.com/google/fonts/4662aa00aa3cbe69de11428b65ead922c2ab9683/ofl'
 $items = @(

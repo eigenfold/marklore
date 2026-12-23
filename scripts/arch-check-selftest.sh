@@ -10,7 +10,8 @@ set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="${1:-$HERE/arch-check.sh}"
-work="$(mktemp -d)"
+# As a POSIX path: a TMPDIR like C:/x would put a colon into PATH below.
+work="$(cd "$(mktemp -d)" && pwd)"
 trap 'rm -rf "$work"' EXIT
 
 bad=0
@@ -128,6 +129,204 @@ else
     diff <([[ -n "$want" ]] && echo "$want") <([[ -n "$got" ]] && echo "$got") | sed -n 's/^</  expected /p; s/^>/  found    /p'
   fi
   bad=1
+fi
+
+# Duplicate baseline key must fail both check and --update, naming file and key.
+name="duplicate-baseline-key"
+root="$work/$name"
+src="$root/crates/marklore-gate/src"
+mkdir -p "$root/scripts" "$src" "$root/crates/marklore-core"
+cp "$SCRIPT" "$root/scripts/arch-check.sh"
+: > "$root/crates/marklore-core/Cargo.toml"
+printf 'pub struct Editor {\n}\n' > "$src/editor.rs"
+printf 'pub struct Shell {\n}\n' > "$src/shell.rs"
+cat > "$root/scripts/arch-baseline.txt" << 'EOF'
+# arch-check baseline
+impl-files:Editor 0
+impl-files:Editor 1
+EOF
+dup_chk_out="$(bash "$root/scripts/arch-check.sh" 2>&1)"
+dup_chk_rc=$?
+dup_upd_out="$(bash "$root/scripts/arch-check.sh" --update 2>&1)"
+dup_upd_rc=$?
+if (( dup_chk_rc != 0 && dup_upd_rc != 0 )) \
+  && [[ "$dup_chk_out" == *"arch-baseline.txt"* && "$dup_chk_out" == *"duplicate baseline key 'impl-files:Editor'"* ]] \
+  && [[ "$dup_upd_out" == *"arch-baseline.txt"* && "$dup_upd_out" == *"duplicate baseline key 'impl-files:Editor'"* ]]; then
+  echo "ok   $name"
+else
+  echo "FAIL $name"
+  echo "  check rc=$dup_chk_rc out=$dup_chk_out"
+  echo "  update rc=$dup_upd_rc out=$dup_upd_out"
+  bad=1
+fi
+
+# Write/body scan error during body() must fail arch-check.sh rather than passing silently.
+name="body-write-error"
+root="$work/$name"
+src="$root/crates/marklore-gate/src"
+shim="$work/awk-shim"
+mkdir -p "$root/scripts" "$src" "$root/crates/marklore-core" "$shim"
+cp "$SCRIPT" "$root/scripts/arch-check.sh"
+: > "$root/crates/marklore-core/Cargo.toml"
+printf 'pub struct Editor {\n}\n' > "$src/editor.rs"
+printf 'pub struct Shell {\n}\n' > "$src/shell.rs"
+cat > "$root/scripts/arch-baseline.txt" << 'EOF'
+# arch-check baseline
+impl-files:Editor 0
+impl-files:Shell 0
+pub-fields:Editor 0
+pub-fields:Shell 0
+EOF
+real_awk="$(command -v awk)"
+cat > "$shim/awk" << EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [[ "\$a" == *"function scan_mod"* ]]; then
+    exit 2
+  fi
+done
+exec "$real_awk" "\$@"
+EOF
+chmod +x "$shim/awk"
+body_err_out="$(PATH="$shim:$PATH" bash "$root/scripts/arch-check.sh" 2>&1)"
+body_err_rc=$?
+if (( body_err_rc != 0 )) && [[ "$body_err_out" == *"body scan failed"* ]]; then
+  echo "ok   $name"
+else
+  echo "FAIL $name"
+  echo "  rc=$body_err_rc out=$body_err_out"
+  bad=1
+fi
+
+# Leading zeros in arch-baseline.txt must be read as decimal (010 == 10, 08 == 8), not octal.
+name="leading-zero-baseline"
+root="$work/$name"
+src="$root/crates/marklore-gate/src"
+mkdir -p "$root/scripts" "$src" "$root/crates/marklore-core"
+cp "$SCRIPT" "$root/scripts/arch-check.sh"
+: > "$root/crates/marklore-core/Cargo.toml"
+printf 'pub struct Editor {\n}\n' > "$src/editor.rs"
+printf 'pub struct Shell {\n}\n' > "$src/shell.rs"
+cat > "$src/fx.rs" << 'EOF'
+fn writes() {
+    let _ = std::fs::write("a", b"1");
+    let _ = std::fs::write("a", b"2");
+    let _ = std::fs::write("a", b"3");
+    let _ = std::fs::write("a", b"4");
+    let _ = std::fs::write("a", b"5");
+    let _ = std::fs::write("a", b"6");
+    let _ = std::fs::write("a", b"7");
+    let _ = std::fs::write("a", b"8");
+    let _ = std::fs::write("a", b"9");
+}
+EOF
+cat > "$root/scripts/arch-baseline.txt" << 'EOF'
+# arch-check baseline
+disk:crates/marklore-gate/src/fx.rs 010
+impl-files:Editor 0
+impl-files:Shell 0
+pub-fields:Editor 0
+pub-fields:Shell 0
+EOF
+lz_ok_out="$(bash "$root/scripts/arch-check.sh" 2>&1)"
+lz_ok_rc=$?
+cat > "$root/scripts/arch-baseline.txt" << 'EOF'
+# arch-check baseline
+disk:crates/marklore-gate/src/fx.rs 08
+impl-files:Editor 0
+impl-files:Shell 0
+pub-fields:Editor 0
+pub-fields:Shell 0
+EOF
+lz_fail_out="$(bash "$root/scripts/arch-check.sh" 2>&1)"
+lz_fail_rc=$?
+if (( lz_ok_rc == 0 && lz_fail_rc != 0 )) && [[ "$lz_fail_out" == *"grew 8 -> 9"* ]]; then
+  echo "ok   $name"
+else
+  echo "FAIL $name"
+  echo "  010 rc=$lz_ok_rc out=$lz_ok_out"
+  echo "  08 rc=$lz_fail_rc out=$lz_fail_out"
+  bad=1
+fi
+
+# When testing the repository's own scripts, also exercise design-lint.sh, check.sh baselines, and merge-fixup.sh.
+if [[ "$SCRIPT" == "$HERE/arch-check.sh" ]]; then
+  # design-lint.sh: duplicate key names file & key; leading zero 010 and 08 parsed as decimal.
+  dl_src="$work/dl-src"
+  mkdir -p "$dl_src"
+  cat > "$dl_src/sample.rs" << 'EOF'
+fn paint() {
+    let _ = px(3);
+    let _ = px(5);
+    let _ = px(6);
+    let _ = px(7);
+    let _ = px(9);
+    let _ = px(10);
+    let _ = px(11);
+    let _ = px(13);
+    let _ = px(14);
+}
+EOF
+  printf 'total 1\ntotal 2\n' > "$work/dl-dup.txt"
+  dl_dup_out="$(bash "$HERE/design-lint.sh" --dir "$dl_src" --baseline "$work/dl-dup.txt" --quiet 2>&1)"
+  dl_dup_rc=$?
+  printf 'total 010\n' > "$work/dl-010.txt"
+  dl_010_out="$(bash "$HERE/design-lint.sh" --dir "$dl_src" --baseline "$work/dl-010.txt" --quiet 2>&1)"
+  dl_010_rc=$?
+  printf 'total 08\n' > "$work/dl-08.txt"
+  dl_08_out="$(bash "$HERE/design-lint.sh" --dir "$dl_src" --baseline "$work/dl-08.txt" --quiet 2>&1)"
+  dl_08_rc=$?
+  if (( dl_dup_rc != 0 && dl_010_rc == 0 && dl_08_rc != 0 )) \
+    && [[ "$dl_dup_out" == *"dl-dup.txt"* && "$dl_dup_out" == *"duplicate baseline key 'total'"* ]] \
+    && [[ "$dl_08_out" == *"rose above baseline (8)"* ]]; then
+    echo "ok   design-lint-baseline-checks"
+  else
+    echo "FAIL design-lint-baseline-checks"
+    echo "  dup rc=$dl_dup_rc out=$dl_dup_out"
+    echo "  010 rc=$dl_010_rc out=$dl_010_out"
+    echo "  08 rc=$dl_08_rc out=$dl_08_out"
+    bad=1
+  fi
+
+  # check.sh baselines_shrink_only: duplicate baseline key must fail naming file and key.
+  ck_repo="$work/ck-repo"
+  mkdir -p "$ck_repo/scripts"
+  cp "$HERE/check.sh" "$ck_repo/scripts/check.sh"
+  printf '# b\nfoo 2\n' > "$ck_repo/scripts/sample-baseline.txt"
+  git -C "$ck_repo" init -q
+  git -C "$ck_repo" config user.name "selftest"
+  git -C "$ck_repo" config user.email "selftest@example.invalid"
+  git -C "$ck_repo" config core.autocrlf false
+  git -C "$ck_repo" add -- scripts/check.sh scripts/sample-baseline.txt
+  git -C "$ck_repo" commit -q --no-verify -m "base"
+  printf '# b\nfoo 2\nfoo 1\n' > "$ck_repo/scripts/sample-baseline.txt"
+  ck_out="$(cd "$ck_repo" && bash -c '
+    set -u
+    logs="$(mktemp -d)"
+    trap "rm -rf \"$logs\"" EXIT
+    base_ref=HEAD
+    eval "$(sed -n "/^baselines_shrink_only()/,/^}/p" scripts/check.sh)"
+    baselines_shrink_only
+  ' 2>&1)"
+  ck_rc=$?
+  if (( ck_rc != 0 )) && [[ "$ck_out" == *"scripts/sample-baseline.txt"* && "$ck_out" == *"duplicate key 'foo'"* ]]; then
+    echo "ok   check-sh-duplicate-baseline"
+  else
+    echo "FAIL check-sh-duplicate-baseline"
+    echo "  rc=$ck_rc out=$ck_out"
+    bad=1
+  fi
+
+  # merge-fixup.sh: backslash in TMPDIR must not corrupt awk path.
+  mf_tmp="$work/mf\\tdir"
+  mkdir -p "$mf_tmp"
+  if TMPDIR="$mf_tmp" bash "$HERE/merge-fixup-smoke.sh" > "$work/mf.out" 2>&1; then
+    echo "ok   merge-fixup-tmpdir-backslash"
+  else
+    echo "FAIL merge-fixup-tmpdir-backslash"
+    sed 's/^/  /' "$work/mf.out"
+    bad=1
+  fi
 fi
 
 if (( bad )); then echo "arch-check-selftest: FAILED"; exit 1; fi

@@ -45,18 +45,39 @@ esac
 
 # A baseline line is "<key> <count>". A key that is new, or a count that grew, since the merge base fails.
 baselines_shrink_only() {
-    local mb f
+    local mb f old_bl="$logs/old.bl" cur_bl="$logs/cur.bl"
     mb=$(git merge-base HEAD "$base_ref") || { echo "ERROR baselines: no merge base with $base_ref"; return 1; }
     local bad=0
     for f in scripts/*-baseline.txt; do
         git cat-file -e "$mb:$f" 2>/dev/null || { echo "ERROR baselines: $f is new since $base_ref"; bad=1; continue; }
+        git show "$mb:$f" | tr -d '\r' > "$old_bl" || { echo "ERROR baselines: failed to read $mb:$f"; bad=1; continue; }
+        tr -d '\r' < "$f" > "$cur_bl" || { echo "ERROR baselines: failed to read $f"; bad=1; continue; }
         if ! awk -v file="$f" '
             /^[[:space:]]*(#|$)/ { next }
-            NR == FNR { old[$1] = $2; next }
+            NF != 2 || $2 !~ /^[0-9]+$/ {
+                printf "ERROR baselines: %s:%d: invalid baseline line (expected KEY COUNT)\n", file, FNR
+                bad = 1
+                next
+            }
+            NR == FNR {
+                if ($1 in old) {
+                    printf "ERROR baselines: %s:%d: duplicate key '\''%s'\'' in base\n", file, FNR, $1
+                    bad = 1
+                    next
+                }
+                old[$1] = $2 + 0
+                next
+            }
+            ($1 in seen) {
+                printf "ERROR baselines: %s:%d: duplicate key '\''%s'\''\n", file, FNR, $1
+                bad = 1
+                next
+            }
+            { seen[$1] = 1 }
             !($1 in old) { print "ERROR baselines: " file ": new entry " $1 " " $2; bad = 1; next }
             $2 + 0 > old[$1] + 0 { print "ERROR baselines: " file ": " $1 " grew from " old[$1] " to " $2; bad = 1 }
             END { exit bad }
-        ' <(git show "$mb:$f" | tr -d '\r') <(tr -d '\r' < "$f"); then
+        ' "$old_bl" "$cur_bl"; then
             bad=1
         fi
     done
