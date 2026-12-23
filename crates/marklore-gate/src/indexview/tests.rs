@@ -2348,9 +2348,16 @@ mod suite {
         // The same name from the background check, and the outline takes it.
         let b_index = dir.join("a").join("b").join("_目录.md");
         let linked = |name: &str, page_count| Some(LinkedFolder { name: name.into(), page_count });
-        assert_eq!(checked_folder(&b_index, true), linked("Own Heading", Some(1)));
-        assert_eq!(checked_folder(&dir.join("a").join("c"), false), linked("c", None));
-        assert_eq!(checked_folder(&dir.join("a").join("n.md"), false), None);
+        let key = status_check_key(&dir, "a/b/_目录.md");
+        assert_eq!(checked_folder(&key, &b_index, true), linked("Own Heading", Some(1)));
+        assert_eq!(checked_folder(&key, &dir.join("a").join("c"), false), linked("c", None));
+        assert_eq!(checked_folder(&key, &dir.join("a").join("n.md"), false), None);
+        // The listing of the folder above counts the pages, and a large index is not read whole.
+        let above = status_check_key(&dir.join("a"), "b/_目录.md");
+        assert_eq!(checked_folder(&above, &b_index, true), linked("Own Heading", None));
+        let large = format!("# Own Heading\n\n{}", "- [P](p.md)\n".repeat(6000));
+        fs::write(&b_index, large).unwrap();
+        assert_eq!(checked_folder(&key, &b_index, true), linked("Own Heading", None));
         let mut row = make_entry_slot("alias", 1, true, false, "", None);
         if let IndexSlot::Entry(r) = &mut row {
             r.title = "Alias".into();
@@ -2359,9 +2366,17 @@ mod suite {
         let labels: Vec<String> = index_outline_entries(&[row], 100).into_iter().map(|e| e.label).collect();
         assert_eq!(labels, vec!["Own Heading".to_string()]);
 
-        // Re-invalidating the view forgets the names; they reload with the checks.
+        // A save of that index has its link checked again, one of a note does not.
         let mut ix = IndexViewState::new();
         ix.folder = Some(info);
+        let mut asks = |path: PathBuf| {
+            ix.apply_library_changes(&dir.join("_目录.md"), &[LibraryChange::Notes(vec![path])]);
+            !ix.folder.as_ref().unwrap().checking.contains(&key)
+        };
+        assert!(!asks(dir.join("a").join("b").join("p.md")));
+        assert!(asks(b_index));
+
+        // Re-invalidating the view forgets the names; they reload with the checks.
         ix.invalidate_folder();
         assert!(ix.folder.as_ref().unwrap().linked_folders.is_empty());
         let _ = fs::remove_dir_all(&dir);

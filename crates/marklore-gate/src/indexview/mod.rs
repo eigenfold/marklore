@@ -1022,6 +1022,12 @@ impl IndexViewState {
                     }
                 }
                 LibraryChange::Notes(paths) => {
+                    // A folder linked deeper than a direct child shows its index's heading and count.
+                    let is_index = |p: &&PathBuf| {
+                        p.file_name().and_then(|n| n.to_str()).is_some_and(marklore_core::treeops::is_index_name)
+                    };
+                    let indexes: Vec<PathBuf> = paths.iter().filter(is_index).cloned().collect();
+                    touched |= self.recheck_link_targets(&indexes);
                     for p in paths {
                         let p_low = path_lower(p);
                         if p_low == self_lower {
