@@ -2924,6 +2924,7 @@ impl Render for Shell {
         } else if let Some(peek_dlg) = self.note_peek.read(cx).render_modal() {
             shell = shell.child(peek_dlg);
         }
+        shell = shell.child(crate::dialog::modal_scrim_exit(window, cx));
         if self.file_drop_over && !self.has_l3_modal(cx) {
             shell = shell.child(
                 gpui::deferred(

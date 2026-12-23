@@ -571,9 +571,10 @@ pub(super) fn viewer_reset(ed: &mut Editor, window: &Window, cx: &mut Context<Ed
 /// The full-window viewer (an `L3` layer over a scrim).
 pub(super) fn render_diagram_viewer(ed: &mut Editor, _window: &mut Window, _cx: &mut Context<Editor>) -> Option<AnyElement> {
     ed.diagram_viewer.as_ref().map(|v| {
-        v.entity
-            .clone()
-            .cached(gpui::StyleRefinement::default().absolute().size_0())
+        div()
+            .absolute()
+            .size_0()
+            .child(v.entity.clone())
             .into_any_element()
     })
 }

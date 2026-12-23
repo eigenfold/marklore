@@ -24,16 +24,19 @@
 //! buttons with default (Enter) and cancel (Escape) actions, and focus trap
 //! restoration.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, CursorStyle, Div, ElementId, FocusHandle, Hsla, KeyBinding,
-    Bounds, GlobalElementId, InspectorElementId, KeyDownEvent, Keystroke, LayoutId, MouseButton, Pixels, SharedString,
-    Stateful, Window, actions, deferred, div, px,
+    AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, Div, ElementId, Entity, EntityId,
+    FocusHandle, GlobalElementId, Hsla, InspectorElementId, KeyBinding, KeyDownEvent, Keystroke,
+    LayoutId, MouseButton, Pixels, Point, SharedString, Stateful, WeakEntity, Window, WindowId,
+    actions, deferred, div, fill, px,
 };
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
@@ -134,7 +137,431 @@ pub(crate) fn modal_frame_opacity(t: f32) -> Option<f32> {
 #[cfg(test)]
 thread_local! {
     /// Every opacity a frame applied, in draw order (tests only).
-    static FRAME_OPACITY: std::cell::RefCell<Vec<Option<f32>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FRAME_OPACITY: RefCell<Vec<Option<f32>>> = const { RefCell::new(Vec::new()) };
+    /// Every opacity the exit scrim painted, in draw order (`None` when nothing was drawn, tests only).
+    static EXIT_SCRIM_OPACITY: RefCell<Vec<Option<f32>>> = const { RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    static MODAL_SCRIMS: RefCell<HashMap<WindowId, Weak<RefCell<ModalScrimState>>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn window_scrim(window_id: WindowId) -> Option<Rc<RefCell<ModalScrimState>>> {
+    MODAL_SCRIMS.with(|map| map.borrow().get(&window_id).and_then(Weak::upgrade))
+}
+
+#[derive(Clone, Copy)]
+struct LiveModal {
+    owner_view: EntityId,
+    opacity: f32,
+    bounds: Bounds<Pixels>,
+    full_window: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ExitFade {
+    tween: crate::motion::Tween<f32>,
+    opacity: f32,
+    bounds: Bounds<Pixels>,
+    full_window: bool,
+    started_wall: Instant,
+    first_seq: Option<u64>,
+}
+
+impl ExitFade {
+    fn new(start_opacity: f32, bounds: Bounds<Pixels>, full_window: bool, now: Instant) -> Self {
+        let start = start_opacity.clamp(0.0, 1.0);
+        Self {
+            tween: crate::motion::Tween::new(start),
+            opacity: start,
+            bounds,
+            full_window,
+            started_wall: now,
+            first_seq: None,
+        }
+    }
+
+    fn step(&mut self, tick: crate::motion::FrameTick, now: Instant) -> Option<f32> {
+        if self.first_seq.is_some_and(|s| tick.seq > s)
+            && now.saturating_duration_since(self.started_wall) >= MODAL_MOTION
+        {
+            self.opacity = 0.0;
+            return None;
+        }
+        let (value, running) = self.tween.sample(
+            0.0,
+            tick,
+            modal_motion_timing(),
+            crate::motion::mix_number,
+            || "modal-scrim-exit".to_string(),
+        );
+        self.first_seq.get_or_insert(tick.seq);
+        if value <= 0.0 || !running {
+            self.opacity = 0.0;
+            None
+        } else {
+            self.opacity = value;
+            Some(value)
+        }
+    }
+
+    fn live_opacity(&self, now: Instant) -> f32 {
+        if now.saturating_duration_since(self.started_wall) >= MODAL_MOTION {
+            0.0
+        } else {
+            self.opacity
+        }
+    }
+}
+
+struct ModalScrimState {
+    view: WeakEntity<ModalScrimExitView>,
+    pulse: Entity<u64>,
+    root_gen: u64,
+    last_eval_root_gen: u64,
+    eval_gen: u64,
+    seen_gen: u64,
+    armed: bool,
+    expect_modal: bool,
+    live: Option<LiveModal>,
+    exit: Option<ExitFade>,
+}
+
+impl ModalScrimState {
+    fn new(pulse: Entity<u64>) -> Self {
+        Self {
+            view: WeakEntity::new_invalid(),
+            pulse,
+            root_gen: 0,
+            last_eval_root_gen: 0,
+            eval_gen: 0,
+            seen_gen: 0,
+            armed: false,
+            expect_modal: false,
+            live: None,
+            exit: None,
+        }
+    }
+
+    fn handoff_opacity(&self, now: Instant) -> f32 {
+        if let Some(live) = self.live {
+            live.opacity.clamp(0.0, 1.0)
+        } else if let Some(exit) = self.exit {
+            exit.live_opacity(now).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn note_modal_frame(
+        &mut self,
+        owner_view: EntityId,
+        opacity: f32,
+        bounds: Bounds<Pixels>,
+        full_window: bool,
+    ) {
+        let already_seen = self.seen_gen == self.eval_gen;
+        self.seen_gen = self.eval_gen;
+        self.armed = true;
+        self.expect_modal = false;
+        self.exit = None;
+        self.live = Some(match (already_seen, self.live) {
+            (true, Some(prev)) => LiveModal {
+                owner_view,
+                opacity: prev.opacity.max(opacity),
+                bounds: if full_window { bounds } else { prev.bounds },
+                full_window: prev.full_window || full_window,
+            },
+            _ => LiveModal {
+                owner_view,
+                opacity,
+                bounds,
+                full_window,
+            },
+        });
+    }
+}
+
+struct ModalScrimHost {
+    window_id: WindowId,
+    view: Entity<ModalScrimExitView>,
+    state: Rc<RefCell<ModalScrimState>>,
+}
+
+impl Drop for ModalScrimHost {
+    fn drop(&mut self) {
+        let ours = Rc::downgrade(&self.state);
+        MODAL_SCRIMS.with(|map| {
+            let mut map = map.borrow_mut();
+            if map.get(&self.window_id).is_some_and(|cur| Weak::ptr_eq(cur, &ours)) {
+                map.remove(&self.window_id);
+            }
+        });
+    }
+}
+
+struct ModalScrimExitView {
+    wakes: u64,
+    state: Rc<RefCell<ModalScrimState>>,
+}
+
+impl gpui::Render for ModalScrimExitView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
+        let should_defer = {
+            let mut st = self.state.borrow_mut();
+            let expect_modal = std::mem::replace(&mut st.expect_modal, false);
+            if expect_modal {
+                st.last_eval_root_gen = st.root_gen;
+                st.eval_gen = st.eval_gen.wrapping_add(1);
+                st.armed = true;
+                true
+            } else if st.live.is_some() {
+                // Only test for modal absence when the root rebuilt; ignore a
+                // stale `on_next_frame` firing after a new dialog opened.
+                if st.root_gen != st.last_eval_root_gen {
+                    st.last_eval_root_gen = st.root_gen;
+                    st.eval_gen = st.eval_gen.wrapping_add(1);
+                }
+                st.armed = true;
+                true
+            } else if let Some(exit) = st.exit {
+                if !crate::motion::enabled(cx) {
+                    st.exit = None;
+                    st.armed = false;
+                    #[cfg(test)]
+                    EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().push(None));
+                    false
+                } else {
+                    let tick = crate::motion::frame_tick(window, cx);
+                    let mut probe = exit;
+                    if probe.step(tick, now).is_none() {
+                        st.exit = None;
+                        st.armed = false;
+                        #[cfg(test)]
+                        EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().push(None));
+                        false
+                    } else {
+                        st.eval_gen = st.eval_gen.wrapping_add(1);
+                        st.armed = true;
+                        true
+                    }
+                }
+            } else {
+                st.armed = false;
+                false
+            }
+        };
+        if should_defer {
+            deferred(ModalScrimExitElement { state: self.state.clone() })
+                .with_priority(crate::shell_style::elevation::z::MODAL)
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        }
+    }
+}
+
+struct ModalFramePresence {
+    child: AnyElement,
+    window_scrim: Option<Rc<RefCell<ModalScrimState>>>,
+    opacity: f32,
+    full_window_hint: bool,
+}
+
+impl Element for ModalFramePresence {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> { None }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(scrim) = &self.window_scrim {
+            let viewport = window.viewport_size();
+            let full_window = self.full_window_hint
+                || (bounds.origin == Point::default() && bounds.size == viewport);
+            scrim
+                .borrow_mut()
+                .note_modal_frame(window.current_view(), self.opacity, bounds, full_window);
+        }
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+struct ModalScrimExitElement {
+    state: Rc<RefCell<ModalScrimState>>,
+}
+
+impl Element for ModalScrimExitElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> { None }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = gpui::Style::default();
+        style.refine(&gpui::StyleRefinement::default().absolute().size_0());
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+        // Inert: no hitbox, occlusion, focus or event listener.
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let mut st = self.state.borrow_mut();
+        if st.seen_gen == st.eval_gen {
+            #[cfg(test)]
+            EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().push(None));
+            return;
+        }
+        let now = Instant::now();
+        if let Some(live) = st.live.take() {
+            st.exit = if crate::motion::enabled(cx) && live.opacity > 0.0 {
+                Some(ExitFade::new(live.opacity, live.bounds, live.full_window, now))
+            } else {
+                None
+            };
+        }
+        if !crate::motion::enabled(cx) {
+            st.exit = None;
+            st.armed = false;
+            #[cfg(test)]
+            EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().push(None));
+            return;
+        }
+        let painted = if let Some(exit) = st.exit.as_mut() {
+            let tick = crate::motion::frame_tick(window, cx);
+            exit.step(tick, now).map(|alpha| {
+                let paint_bounds = if exit.full_window {
+                    Bounds::new(Point::default(), window.viewport_size())
+                } else {
+                    exit.bounds
+                };
+                (alpha, paint_bounds)
+            })
+        } else {
+            None
+        };
+        if let Some((alpha, paint_bounds)) = painted {
+            window.paint_quad(fill(paint_bounds, crate::theme::palette().scrim.opacity(alpha)));
+            #[cfg(test)]
+            EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().push(Some(alpha)));
+            window.request_animation_frame();
+        } else {
+            st.exit = None;
+            st.armed = false;
+            #[cfg(test)]
+            EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().push(None));
+        }
+    }
+}
+
+/// Mounts the per-window inert scrim that fades out when the last `ModalFrame` closes.
+pub(crate) fn modal_scrim_exit(window: &mut Window, cx: &mut App) -> AnyElement {
+    let (view, state) = window.with_global_id(
+        ElementId::from("modal-scrim-exit-state"),
+        |global_id, window| {
+            window.with_element_state(global_id, |prev: Option<ModalScrimHost>, window| {
+                let host = prev.unwrap_or_else(|| {
+                    let window_id = window.window_handle().window_id();
+                    let pulse = cx.new(|_| 0u64);
+                    let state = Rc::new(RefCell::new(ModalScrimState::new(pulse)));
+                    let view = cx.new(|_| ModalScrimExitView {
+                        wakes: 0,
+                        state: state.clone(),
+                    });
+                    state.borrow_mut().view = view.downgrade();
+                    MODAL_SCRIMS.with(|map| {
+                        map.borrow_mut().insert(window_id, Rc::downgrade(&state));
+                    });
+                    ModalScrimHost {
+                        window_id,
+                        view,
+                        state,
+                    }
+                });
+                let out = (host.view.clone(), host.state.clone());
+                (out, host)
+            })
+        },
+    );
+    let root_view = window.current_view();
+    let (wake_view, bump_pulse) = {
+        let mut st = state.borrow_mut();
+        st.root_gen = st.root_gen.wrapping_add(1);
+        let wake = st.live.is_some() || st.exit.is_some() || st.armed;
+        let pulse = st
+            .live
+            .as_ref()
+            .is_some_and(|live| live.owner_view != root_view)
+            .then(|| st.pulse.clone());
+        (wake, pulse)
+    };
+    if wake_view {
+        view.update(cx, |v, _| v.wakes = v.wakes.wrapping_add(1));
+    }
+    if let Some(pulse) = bump_pulse {
+        pulse.update(cx, |n, _| *n = n.wrapping_add(1));
+    }
+    div().absolute().size_0().child(view).into_any_element()
 }
 
 /// The one modal frame: scrim (occluding, swallowing presses unless the owner
@@ -180,7 +607,34 @@ impl ModalFrame {
 
 impl RenderOnce for ModalFrame {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (t, _) = crate::motion::enter_progress((self.id, 0usize), modal_motion_timing(), window, cx);
+        let window_scrim = window_scrim(window.window_handle().window_id());
+        let (seed, pulse, wake_view) = if let Some(scrim) = &window_scrim {
+            let mut st = scrim.borrow_mut();
+            let seed = st.handoff_opacity(Instant::now());
+            let need_wake = !st.armed || st.exit.is_some();
+            st.expect_modal = true;
+            st.armed = true;
+            (
+                seed,
+                Some(st.pulse.clone()),
+                need_wake.then(|| st.view.upgrade()).flatten(),
+            )
+        } else {
+            (0.0, None, None)
+        };
+        if let Some(pulse) = pulse {
+            let _ = pulse.read(cx);
+        }
+        if let Some(view) = wake_view {
+            view.update(cx, |v, _| v.wakes = v.wakes.wrapping_add(1));
+        }
+        let (t, _) = crate::motion::enter_progress_from(
+            (self.id, 0usize),
+            seed,
+            modal_motion_timing(),
+            window,
+            cx,
+        );
         let opacity = modal_frame_opacity(t);
         #[cfg(test)]
         FRAME_OPACITY.with(|seen| seen.borrow_mut().push(opacity));
@@ -199,7 +653,12 @@ impl RenderOnce for ModalFrame {
                 self.scrim.items_start().pt(px(top))
             }
         };
-        let layer = fade(scrim).child(self.card).children(self.overlays);
+        let layer = ModalFramePresence {
+            child: fade(scrim).child(self.card).children(self.overlays).into_any_element(),
+            window_scrim,
+            opacity: opacity.unwrap_or(1.0),
+            full_window_hint: !matches!(self.placement, ModalPlacement::Centered),
+        };
         match self.placement {
             ModalPlacement::Centered => deferred(layer).with_priority(z),
             ModalPlacement::Window | ModalPlacement::Pinned => deferred(
@@ -1226,6 +1685,47 @@ mod tests {
     }
 
     #[test]
+    fn exit_scrim_fade_runs_for_180_ms_and_finishes_after_missed_frames() {
+        use crate::motion::FrameTick;
+        use std::time::Duration;
+
+        let period = Duration::from_secs_f64(1.0 / 60.0);
+        let tick = |n: u64| FrameTick { seq: n, time: period.mul_f64(n as f64), period };
+        let start = Instant::now();
+
+        for initial in [1.0f32, 0.6] {
+            let mut fade = ExitFade::new(initial, Bounds::default(), true, start);
+            let first = fade.step(tick(1), start).expect("starts visible");
+            assert_eq!(first, initial);
+            let mut last = first;
+            let mut ended_at = None;
+            for n in 2..40u64 {
+                let elapsed = period.mul_f64((n - 1) as f64);
+                let now = start + elapsed;
+                match fade.step(tick(n), now) {
+                    Some(alpha) => {
+                        assert!(alpha < last && alpha > 0.0, "initial={initial} alpha={alpha} at {elapsed:?}");
+                        last = alpha;
+                    }
+                    None => {
+                        ended_at = Some(elapsed);
+                        break;
+                    }
+                }
+            }
+            let ended_at = ended_at.expect("exit fade ends");
+            assert!(ended_at >= MODAL_MOTION, "ended after {ended_at:?}");
+            assert!(ended_at < MODAL_MOTION + period, "ended after {ended_at:?}");
+        }
+
+        // A stalled or minimised window past the duration clears the scrim at once.
+        let mut stalled = ExitFade::new(1.0, Bounds::default(), true, start);
+        assert_eq!(stalled.step(tick(1), start), Some(1.0));
+        assert_eq!(stalled.step(tick(2), start + MODAL_MOTION), None);
+        assert_eq!(stalled.live_opacity(start + MODAL_MOTION), 0.0);
+    }
+
+    #[test]
     fn modal_frame_opacity_is_dropped_once_in_place() {
         assert_eq!(modal_frame_opacity(0.0), Some(0.0));
         assert_eq!(modal_frame_opacity(0.5), Some(0.5));
@@ -1411,5 +1911,347 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "shot")]
+    struct ExitFadeHost {
+        focus: DialogFocus,
+        dialog: Option<(&'static str, ModalDialog)>,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    #[cfg(feature = "shot")]
+    impl gpui::Render for ExitFadeHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .id("under-scrim-target")
+                        .absolute()
+                        .inset_0()
+                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            clicks.set(clicks.get() + 1);
+                        }),
+                )
+                .children(
+                    self.dialog
+                        .as_ref()
+                        .map(|(id, d)| ModalFrame::new(*id, ModalPlacement::Centered, d.card(&self.focus))),
+                )
+                .child(modal_scrim_exit(window, cx))
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    fn drive_frames_until(
+        vcx: &mut gpui::VisualTestContext,
+        mut done: impl FnMut() -> bool,
+    ) -> usize {
+        let mut ticks = 0usize;
+        for _ in 0..40 {
+            if done() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let ran = vcx.update(|w, cx| w.simulate_next_frame(cx));
+            vcx.run_until_parked();
+            if ran == 0 {
+                break;
+            }
+            ticks += ran;
+        }
+        ticks
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn modal_exit_scrim_fades_out_over_several_frames_then_stops_requesting_frames() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let clicks = Rc::new(Cell::new(0));
+        FRAME_OPACITY.with(|seen| seen.borrow_mut().clear());
+        EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().clear());
+        let (host, vcx) = cx.add_window_view(|_, cx| ExitFadeHost {
+            focus: DialogFocus::new(cx),
+            dialog: None,
+            clicks,
+        });
+        vcx.run_until_parked();
+        let window_id = vcx.update(|w, _| w.window_handle().window_id());
+        assert_eq!(
+            vcx.update(|w, cx| w.simulate_next_frame(cx)),
+            0,
+            "no frame requested before any dialog opened"
+        );
+
+        vcx.update(|_, cx| {
+            host.update(cx, |h, cx| {
+                h.dialog = Some(("exit-test-dialog", sample_dialog()));
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        drive_frames_until(vcx, || {
+            FRAME_OPACITY.with(|seen| seen.borrow().last().is_some_and(Option::is_none))
+        });
+
+        EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().clear());
+        vcx.update(|_, cx| {
+            host.update(cx, |h, cx| {
+                h.dialog = None;
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        drive_frames_until(vcx, || {
+            EXIT_SCRIM_OPACITY.with(|seen| seen.borrow().last().is_some_and(Option::is_none))
+        });
+        let exit_seen = EXIT_SCRIM_OPACITY.with(|seen| seen.borrow().clone());
+        assert_eq!(exit_seen.first(), Some(&Some(1.0)), "starts from open opacity: {exit_seen:?}");
+        assert_eq!(exit_seen.last(), Some(&None), "ends drawing nothing: {exit_seen:?}");
+        let moving: Vec<f32> = exit_seen.iter().flatten().copied().collect();
+        assert!(moving.len() >= 2, "fades over several frames: {exit_seen:?}");
+        assert!(moving.windows(2).all(|w| w[0] > w[1]), "opacity falls monotonically: {exit_seen:?}");
+        assert_eq!(
+            vcx.update(|w, cx| w.simulate_next_frame(cx)),
+            0,
+            "no frame requested after exit fade ends"
+        );
+
+        assert!(window_scrim(window_id).is_some());
+        vcx.update(|w, _| w.remove_window());
+        assert!(window_scrim(window_id).is_none(), "window-close removes scrim state");
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn click_during_exit_scrim_fade_reaches_underlying_content() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let clicks = Rc::new(Cell::new(0));
+        FRAME_OPACITY.with(|seen| seen.borrow_mut().clear());
+        EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().clear());
+        let (host, vcx) = cx.add_window_view({
+            let clicks = clicks.clone();
+            move |_, cx| ExitFadeHost {
+                focus: DialogFocus::new(cx),
+                dialog: Some(("click-through-dialog", sample_dialog())),
+                clicks,
+            }
+        });
+        vcx.simulate_resize(gpui::size(px(800.0), px(600.0)));
+        vcx.run_until_parked();
+        drive_frames_until(vcx, || {
+            FRAME_OPACITY.with(|seen| seen.borrow().last().is_some_and(Option::is_none))
+        });
+
+        let pt = gpui::point(px(40.0), px(40.0));
+        vcx.simulate_click(pt, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(clicks.get(), 0, "open scrim blocks clicks");
+
+        EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().clear());
+        vcx.update(|_, cx| {
+            host.update(cx, |h, cx| {
+                h.dialog = None;
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        assert!(
+            EXIT_SCRIM_OPACITY.with(|seen| seen.borrow().last().is_some_and(|o| o.is_some_and(|v| v > 0.0))),
+            "exit scrim is actively fading"
+        );
+        vcx.simulate_click(pt, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(clicks.get(), 1, "click during exit fade reaches underlying content");
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn reduced_motion_skips_exit_scrim_fade() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let clicks = Rc::new(Cell::new(0));
+        EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().clear());
+        let (host, vcx) = cx.add_window_view(|_, cx| ExitFadeHost {
+            focus: DialogFocus::new(cx),
+            dialog: Some(("reduced-exit-dialog", sample_dialog())),
+            clicks,
+        });
+        vcx.run_until_parked();
+        EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().clear());
+        vcx.update(|_, cx| {
+            host.update(cx, |h, cx| {
+                h.dialog = None;
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let exit_seen = EXIT_SCRIM_OPACITY.with(|seen| seen.borrow().clone());
+        assert!(
+            exit_seen.iter().all(Option::is_none),
+            "reduced motion draws no exit scrim: {exit_seen:?}"
+        );
+        assert_eq!(
+            vcx.update(|w, cx| w.simulate_next_frame(cx)),
+            0,
+            "reduced motion requests no frame"
+        );
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn second_dialog_during_exit_fade_and_same_frame_replacement_keep_scrim_without_flash() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let clicks = Rc::new(Cell::new(0));
+        FRAME_OPACITY.with(|seen| seen.borrow_mut().clear());
+        EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().clear());
+        let (host, vcx) = cx.add_window_view(|_, cx| ExitFadeHost {
+            focus: DialogFocus::new(cx),
+            dialog: Some(("first-dialog", sample_dialog())),
+            clicks,
+        });
+        vcx.run_until_parked();
+        drive_frames_until(vcx, || {
+            FRAME_OPACITY.with(|seen| seen.borrow().last().is_some_and(Option::is_none))
+        });
+
+        EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().clear());
+        vcx.update(|_, cx| {
+            host.update(cx, |h, cx| {
+                h.dialog = None;
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        drive_frames_until(vcx, || {
+            EXIT_SCRIM_OPACITY.with(|seen| {
+                seen.borrow()
+                    .last()
+                    .is_some_and(|o| o.is_some_and(|v| v > 0.0 && v < 1.0))
+            })
+        });
+        let mid = EXIT_SCRIM_OPACITY
+            .with(|seen| seen.borrow().last().copied().flatten())
+            .expect("exit fade in progress");
+        assert!(mid > 0.0 && mid < 1.0, "mid={mid}");
+
+        // Opening a second dialog while the scrim fades continues from `mid`.
+        FRAME_OPACITY.with(|seen| seen.borrow_mut().clear());
+        EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().clear());
+        vcx.update(|_, cx| {
+            host.update(cx, |h, cx| {
+                h.dialog = Some(("second-dialog", sample_dialog()));
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let first_enter = FRAME_OPACITY
+            .with(|seen| seen.borrow().first().copied().flatten())
+            .expect("second dialog starts partially visible");
+        assert!(
+            (first_enter - mid).abs() < 0.05,
+            "second dialog continues from exit opacity: first_enter={first_enter} mid={mid}"
+        );
+        assert!(
+            EXIT_SCRIM_OPACITY.with(|seen| seen.borrow().iter().all(Option::is_none)),
+            "exit scrim yields immediately to second dialog"
+        );
+        drive_frames_until(vcx, || {
+            FRAME_OPACITY.with(|seen| seen.borrow().last().is_some_and(Option::is_none))
+        });
+        let enter_seen = FRAME_OPACITY.with(|seen| seen.borrow().clone());
+        let rising: Vec<f32> = enter_seen.iter().flatten().copied().collect();
+        assert!(rising.windows(2).all(|w| w[0] <= w[1]), "opacity rises: {enter_seen:?}");
+        assert_eq!(enter_seen.last(), Some(&None), "second dialog settles: {enter_seen:?}");
+
+        // Replacing a settled dialog in the same frame keeps opacity at 1.0 with no flash.
+        FRAME_OPACITY.with(|seen| seen.borrow_mut().clear());
+        EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().clear());
+        vcx.update(|_, cx| {
+            host.update(cx, |h, cx| {
+                h.dialog = Some(("third-dialog", sample_dialog()));
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(FRAME_OPACITY.with(|seen| seen.borrow().clone()), vec![None]);
+        assert!(EXIT_SCRIM_OPACITY.with(|seen| seen.borrow().iter().all(Option::is_none)));
+        assert_eq!(vcx.update(|w, cx| w.simulate_next_frame(cx)), 0);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn shell_child_modal_close_fades_exit_scrim() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        };
+        let settings_path = std::env::temp_dir().join(format!(
+            "marklore-modal-exit-shell-{}.cfg",
+            std::process::id()
+        ));
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            crate::shell::Shell::new(
+                None,
+                Default::default(),
+                style,
+                "test",
+                100,
+                settings_path,
+                window,
+                cx,
+            )
+        });
+        let ed = vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.new_note(w, cx);
+                s.tabs[0].editor().cloned().unwrap()
+            })
+        });
+        vcx.run_until_parked();
+
+        FRAME_OPACITY.with(|seen| seen.borrow_mut().clear());
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.open_dialog(sample_dialog(), w, cx));
+        });
+        vcx.run_until_parked();
+        drive_frames_until(vcx, || {
+            FRAME_OPACITY.with(|seen| seen.borrow().last().is_some_and(Option::is_none))
+        });
+
+        EXIT_SCRIM_OPACITY.with(|seen| seen.borrow_mut().clear());
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.close_dialog(w, cx));
+        });
+        vcx.run_until_parked();
+        drive_frames_until(vcx, || {
+            EXIT_SCRIM_OPACITY.with(|seen| seen.borrow().last().is_some_and(Option::is_none))
+        });
+        let exit_seen = EXIT_SCRIM_OPACITY.with(|seen| seen.borrow().clone());
+        assert_eq!(exit_seen.first(), Some(&Some(1.0)), "starts from open opacity: {exit_seen:?}");
+        assert_eq!(exit_seen.last(), Some(&None), "ends drawing nothing: {exit_seen:?}");
+        let moving: Vec<f32> = exit_seen.iter().flatten().copied().collect();
+        assert!(moving.len() >= 2, "fades over several frames: {exit_seen:?}");
+        assert!(moving.windows(2).all(|w| w[0] > w[1]), "opacity falls monotonically: {exit_seen:?}");
+        assert_eq!(vcx.update(|w, cx| w.simulate_next_frame(cx)), 0);
     }
 }

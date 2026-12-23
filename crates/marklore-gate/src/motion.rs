@@ -498,6 +498,20 @@ pub fn enter_progress(
     }
 }
 
+pub fn enter_progress_from(
+    id: impl Into<ElementId>,
+    initial: f32,
+    timing: (Duration, Easing),
+    window: &mut Window,
+    cx: &mut App,
+) -> (f32, bool) {
+    if enabled(cx) {
+        sample(id.into(), 1.0, Some(initial.clamp(0.0, 1.0)), timing, mix_number, window, cx)
+    } else {
+        (1.0, false)
+    }
+}
+
 pub fn mix_color(a: Hsla, b: Hsla, t: f32) -> Hsla {
     if t == 0.0 { return a; }
     if t == 1.0 { return b; }
