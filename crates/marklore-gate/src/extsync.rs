@@ -951,7 +951,6 @@ impl Shell {
     }
 
     pub(crate) fn on_disk_batch(&mut self, mut batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
-        crate::watch::drop_replace_save_renames(&mut batch);
         let roots = self.roots();
         let paths: Vec<PathBuf> = self
             .tabs
@@ -964,6 +963,7 @@ impl Shell {
                 }
             })
             .collect();
+        crate::watch::drop_replace_save_renames(&mut batch, &paths);
         let plan = plan(&batch, &roots, &paths);
         let mut moved_pairs = Vec::new();
         let mut moved_lazy_index_ids = Vec::new();
