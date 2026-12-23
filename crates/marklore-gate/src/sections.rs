@@ -390,7 +390,7 @@ fn margins_for_shape(shape: BlockShape, e: &Entry, n: f32) -> (f32, f32) {
     (mt, if e.sec_last { 0.0 } else { mb })
 }
 
-/// Gap between consecutive blocks inside one list item (`editor.rs` & `linkpreview.rs`).
+/// Gap between consecutive blocks inside one list item (`editor/render.rs` & `linkpreview.rs`).
 pub fn list_child_gap(prev: &Block, cur: &Block, rs: crate::settings::ReadingStyle, n: f32) -> f32 {
     let base = if matches!(cur, Block::List { .. }) {
         rs.list_item_gap_em() * n
@@ -408,7 +408,7 @@ pub fn list_child_gap(prev: &Block, cur: &Block, rs: crate::settings::ReadingSty
     }
 }
 
-/// Gap between adjacent list items (`editor.rs` & `linkpreview.rs`), giving
+/// Gap between adjacent list items (`editor/render.rs` & `linkpreview.rs`), giving
 /// display formulas at item edges the same breathing room as top-level math.
 pub fn list_item_gap(
     prev: &marklore_core::model::ListItem,

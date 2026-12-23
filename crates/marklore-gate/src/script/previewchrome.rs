@@ -185,7 +185,7 @@ pub(super) fn try_step(
                 .0
                 .read(cx)
                 .ok()
-                .and_then(|s| s.editor().map(|ed| ed.read(cx).dirty))
+                .and_then(|s| s.editor().map(|ed| ed.read(cx).is_dirty()))
                 .unwrap_or(false);
             let col_w = cfg.column_width_px(note_size);
             Ok(format!(

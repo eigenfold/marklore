@@ -54,14 +54,14 @@ fn test_style() -> crate::textblock::TextStyle {
 }
 
 #[test]
-fn swap_document_leaves_a_note_draft_alone() {
+fn swap_generated_index_document_leaves_a_note_draft_alone() {
     gpui::TestAppContext::single().update(|cx| {
         let ed = test_editor(PathBuf::from("Note.md"), "# Saved\n", cx);
         ed.update(cx, |ed, cx| {
             ed.apply_document_text("# Draft\n".into(), true, cx);
             let rev = ed.doc_rev;
             assert!(ed.has_changes());
-            ed.swap_document(Document::open("# Folder\n"), "# Folder\n".into());
+            ed.swap_generated_index_document(Document::open("# Folder\n"), "# Folder\n".into());
             assert_eq!(ed.file_text(), "# Draft\n");
             assert_eq!(ed.saved_text().as_str(), "# Saved\n");
             assert!(ed.has_changes());
@@ -71,14 +71,14 @@ fn swap_document_leaves_a_note_draft_alone() {
 }
 
 #[test]
-fn swap_document_retitles_a_generated_folder_index() {
+fn swap_generated_index_document_retitles_a_generated_folder_index() {
     gpui::TestAppContext::single().update(|cx| {
         let ed = test_editor(PathBuf::new(), "", cx);
         ed.update(cx, |ed, _| {
             ed.index_view = Some(crate::indexview::IndexViewState::new_generated(PathBuf::from("Folder")));
             assert!(ed.is_generated_index());
             let rev = ed.doc_rev;
-            ed.swap_document(Document::open("# Folder\n"), "# Folder\n".into());
+            ed.swap_generated_index_document(Document::open("# Folder\n"), "# Folder\n".into());
             assert_eq!(ed.doc.save(), "# Folder\n");
             assert_eq!(ed.saved_text().as_str(), "# Folder\n");
             assert_eq!(ed.doc_rev, rev.wrapping_add(1));

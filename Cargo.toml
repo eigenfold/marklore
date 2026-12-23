@@ -8,6 +8,11 @@ version = "0.7.0-preview.3"
 publish = false
 license = "MIT"
 
+# A module that needs `unsafe` is allowed by name where the crate root declares it;
+# crates/marklore-core/tests/arch_audit.rs refuses an `allow` anywhere else.
+[workspace.lints.rust]
+unsafe_code = "deny"
+
 [workspace.dependencies]
 # 0.13.6 on crates.io lacks ENABLE_CJK_FRIENDLY_EMPHASIS (L7); pinned to a main commit.
 # The pin reports version 0.13.1 but holds the fixes for RUSTSEC-2026-0414 (PR #1102)

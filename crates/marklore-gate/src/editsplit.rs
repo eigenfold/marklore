@@ -20,7 +20,6 @@ use marklore_core::{Block, Document, Inline, RawKind};
 use pulldown_cmark::{Event, LinkType, Parser, Tag};
 
 use crate::editor::Editor;
-use crate::editor::hitmap::PaintRev;
 use crate::modes::{Mode, slot_offsets};
 use crate::settings::{SPLIT_DEFAULT, SPLIT_MAX, SPLIT_MIN};
 use crate::shell::Shell;
@@ -1757,19 +1756,19 @@ impl Editor {
     }
 
     pub(crate) fn preview_paint_is_stale(&self) -> bool {
-        PaintRev::at(self.painted_doc_rev).is_stale(self.modes.source_pending(), self.doc_rev)
+        self.paint_is_stale(self.doc_rev())
     }
 
     pub(crate) fn preview_hit_is_stale(&self, paint_rev: u64) -> bool {
-        PaintRev::at(self.painted_doc_rev).hit_is_stale(self.modes.source_pending(), self.doc_rev, paint_rev)
+        self.hit_is_stale(self.doc_rev(), paint_rev)
     }
 
     /// Caret placement alone may use the paint current when the press arrived,
     /// across that press's own commit, while `path` still names the painted text.
     pub(crate) fn preview_caret_hit_is_stale(&self, paint_rev: u64, path: &TextPath, text: &str) -> bool {
-        let rev = self.modes.preview_press_rev(self.doc_rev);
-        PaintRev::at(self.painted_doc_rev).hit_is_stale(self.modes.source_pending(), rev, paint_rev)
-            || (rev != self.doc_rev
+        let rev = self.modes.preview_press_rev(self.doc_rev());
+        self.hit_is_stale(rev, paint_rev)
+            || (rev != self.doc_rev()
                 && !crate::editor::caret_path_kept(&self.doc, self.modes.press_change.as_ref(), path, text))
     }
 }
@@ -2344,10 +2343,7 @@ impl Shell {
                                         (
                                             e.editable,
                                             e.has_l3_modal(),
-                                            PaintRev::at(e.painted_doc_rev).is_stale(
-                                                e.modes.source_pending(),
-                                                e.modes.preview_press_rev(e.doc_rev),
-                                            ),
+                                            e.paint_is_stale(e.modes.preview_press_rev(e.doc_rev())),
                                             e.preview_overlay_contains(ev.position, cx),
                                         )
                                     };

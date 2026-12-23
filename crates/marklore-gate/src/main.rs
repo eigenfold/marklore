@@ -14,6 +14,7 @@ extern crate gpui_pre as gpui;
 extern crate gpui_pre_platform as gpui_platform;
 
 mod ai_runs;
+#[allow(unsafe_code)]
 mod ai_settings;
 mod aimarks;
 #[cfg(test)]
@@ -29,6 +30,7 @@ mod ctxmenu;
 mod ctxprops;
 // Disk-write channel named in ARCHITECTURE.md ("Side effects").
 #[allow(clippy::disallowed_methods)]
+#[cfg_attr(windows, allow(unsafe_code))]
 mod desktop;
 mod diagram;
 mod diagram_view;
@@ -47,10 +49,13 @@ mod fonts;
 mod formula;
 mod highlight;
 mod history;
+#[cfg_attr(windows, allow(unsafe_code))]
 mod htmlclip;
 mod htmlstyle;
 mod icons;
 mod images;
+#[cfg_attr(windows, allow(unsafe_code))]
+mod imgdecode;
 mod imgedit;
 mod imginsert;
 mod indexrow;
@@ -61,19 +66,30 @@ mod linkbox;
 mod linkpicker;
 mod linkpreview;
 mod libsearch;
+#[cfg_attr(windows, allow(unsafe_code))]
 mod links;
 mod mathedit;
 mod mathpop;
+#[cfg_attr(feature = "shot", allow(unsafe_code))]
 mod memprof;
 mod menu_bar;
 mod modes;
 mod outline;
+#[cfg(unix)]
+#[allow(unsafe_code)]
+mod pdf_print_unix;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod pdf_print_windows;
+#[cfg_attr(windows, allow(unsafe_code))]
+mod pdf_save_dialog;
 mod pickers;
 mod propcard;
 mod quoteedit;
 mod rawdraw;
 #[cfg(windows)]
 #[cfg_attr(feature = "fast", allow(dead_code))]
+#[allow(unsafe_code)]
 mod save_dialog_pre;
 mod scroll_prefetch;
 mod scroll_trace;
@@ -106,6 +122,7 @@ mod treedialogs;
 // Disk-write channel named in ARCHITECTURE.md ("Side effects").
 #[allow(clippy::disallowed_methods)]
 #[cfg(feature = "shot")]
+#[cfg_attr(windows, allow(unsafe_code))]
 mod script;
 mod smooth_scroll;
 mod startup_tabs;
@@ -115,9 +132,11 @@ mod sourcebuf;
 mod sourceedit;
 mod startcontents;
 mod textblock;
+#[cfg_attr(windows, allow(unsafe_code))]
 mod watch;
 mod winchrome;
 #[cfg(windows)]
+#[allow(unsafe_code)]
 mod win_ime;
 mod winresize;
 mod words;

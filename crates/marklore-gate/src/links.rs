@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, Context, ModifiersChangedEvent, MouseMoveEvent, Pixels, Point,
+    AnyElement, App, Bounds, Context, MouseMoveEvent, Pixels, Point,
     Subscription, Task, Window, px,
 };
 use marklore_core::edit::{Step, TextPath, block_at};
@@ -884,7 +884,7 @@ pub(crate) fn dispatch_editor_pointer_move(
             e.dragging
                 || e.math_edit.pressed.is_some()
                 || e.backlinks.has_close_timer()
-                || e.prose_peek.has_pending()
+                || e.has_peek_wait()
                 || e.note_peek().is_some_and(|pk| pk.read(cx).has_leave_timer())
         } else {
             e.dragging
@@ -904,12 +904,13 @@ pub(crate) fn dispatch_editor_pointer_move(
         }
     };
     if needs_update {
+        let allowed = crate::linkpreview::page_allows_peek(window, ev.position, cx);
         ed.update(cx, |e, cx| {
             e.drag_move(ev, window, cx);
-            e.on_link_pointer_move(ev, over, cx);
+            e.on_link_pointer_move(ev, over && allowed, window, cx);
             e.on_backlinks_pointer_move(
                 ev.position,
-                ev.modifiers.control || ev.modifiers.platform,
+                allowed && crate::keys::primary_or_ctrl(&ev.modifiers),
                 ev.pressed_button.is_some(),
                 window,
                 cx,
@@ -920,7 +921,7 @@ pub(crate) fn dispatch_editor_pointer_move(
 
 impl Editor {
     pub(crate) fn needs_post_paint(&self, window: &Window) -> bool {
-        self.painted_doc_rev != self.doc_rev
+        !self.paint_shows_doc()
             || (!self.bubble.is_shown() && self.bubble.focus.is_focused(window))
             || (!self.dragging && self.sel().is_some())
             || self.bubble.anchor.is_some()
@@ -1067,9 +1068,10 @@ impl Editor {
         &mut self,
         ev: &MouseMoveEvent,
         over_editor: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.on_preview_pointer_move(ev, over_editor, cx) {
+        if self.on_preview_pointer_move(ev, over_editor, window, cx) {
             return;
         }
         if !over_editor {
@@ -1091,7 +1093,7 @@ impl Editor {
             return;
         }
 
-        let ctrl = ev.modifiers.control || ev.modifiers.platform;
+        let ctrl = crate::keys::primary_or_ctrl(&ev.modifiers);
         if matches!(preview_mode, crate::settings::LinkPreviewMode::Ctrl) && !ctrl {
             self.link_hover.dismissed_key = None;
             self.dismiss_link_tooltip(false, cx);
@@ -1137,18 +1139,22 @@ impl Editor {
         self.arm_link_tooltip(hit, ev.position, ctrl, cx);
     }
 
+    /// Ctrl went down or up with the pointer resting at `pointer` (`None`:
+    /// outside the window).
     pub(crate) fn on_link_modifiers_changed(
         &mut self,
-        ev: &ModifiersChangedEvent,
+        ctrl: bool,
+        pointer: Option<Point<Pixels>>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.on_preview_modifiers_changed(ev, cx);
-        self.on_backlinks_peek_modifiers(ev, cx);
+        self.on_preview_modifiers_changed(ctrl, pointer, window, cx);
+        self.on_backlinks_ctrl_changed(ctrl, pointer, window, cx);
         let preview_mode = crate::settings::current().link_preview;
         if matches!(preview_mode, crate::settings::LinkPreviewMode::Off) {
             return;
         }
-        if !(ev.modifiers.control || ev.modifiers.platform) {
+        if !ctrl {
             if matches!(preview_mode, crate::settings::LinkPreviewMode::Ctrl) {
                 self.dismiss_link_tooltip(false, cx);
             }
@@ -1160,6 +1166,31 @@ impl Editor {
         if let (Some(hit), Some(pos)) = (self.link_hover.hovered.clone(), self.link_hover.rest_from) {
             self.arm_link_tooltip(hit, pos, true, cx);
         }
+    }
+
+    pub(crate) fn blocks_hover_peek(&self) -> bool {
+        self.dragging || self.has_l3_modal() || self.ctx_menu.is_some() || self.link_box.is_some()
+            || self.index_view.as_ref().is_some_and(|ix| ix.drag.is_some() || ix.relocate.is_some())
+    }
+
+    pub(crate) fn preview_link_at(&self, pos: Point<Pixels>, cx: &App) -> Option<HoveredLink> {
+        if self.blocks_hover_peek() || !self.list.viewport_bounds().contains(&pos)
+            || self.preview_overlay_contains(pos, cx)
+        {
+            return None;
+        }
+        self.link_at_point(pos)
+    }
+
+    /// Whether a link or a row of the backlinks card waits for its preview.
+    pub(crate) fn has_peek_wait(&self) -> bool {
+        self.prose_peek.has_pending() || self.backlinks.card.as_ref().is_some_and(|open| open.peek.is_waiting())
+    }
+
+    /// A shortcut with Ctrl or a press: Ctrl was not held to see a preview.
+    pub(crate) fn stop_peek_waits(&mut self, cx: &mut Context<Self>) {
+        self.stop_backlinks_wait();
+        self.stop_hover_link_wait(cx);
     }
 
     pub(crate) fn dismiss_link_tooltip(&mut self, remember_dismissed: bool, cx: &mut Context<Self>) {
@@ -1212,6 +1243,7 @@ impl Editor {
 
     pub(crate) fn open_link(&mut self, dest: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_link_tooltip(true, cx);
+        self.stop_link_preview_wait(cx);
         let resolved = resolve_link(&self.file, dest);
         self.open_resolved_link(resolved, window, cx);
     }

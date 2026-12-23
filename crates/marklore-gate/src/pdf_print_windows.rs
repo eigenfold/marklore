@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 use marklore_core::export::ExportError;
 use marklore_core::i18n::{t, tf};
 
+use crate::export::pdf_print::print_error;
+
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const STARTF_USESHOWWINDOW: u32 = 0x0000_0001;
@@ -135,7 +137,7 @@ pub(super) fn run_with_timeout(
     let mut info: ProcessInfo = unsafe { zeroed() };
     let job = unsafe { CreateJobObjectW(null(), null()) };
     if job.is_null() {
-        return Err(super::print_error(io::Error::last_os_error()));
+        return Err(print_error(io::Error::last_os_error()));
     }
     let job = unsafe { OwnedHandle::from_raw_handle(job) };
     let job_handle = job.as_raw_handle();
@@ -152,17 +154,17 @@ pub(super) fn run_with_timeout(
             )
         } == 0
     {
-        return Err(super::print_error(io::Error::last_os_error()));
+        return Err(print_error(io::Error::last_os_error()));
     }
     let process = unsafe { OwnedHandle::from_raw_handle(info.process) };
     let thread = unsafe { OwnedHandle::from_raw_handle(info.thread) };
     if unsafe { AssignProcessToJobObject(job_handle, process.as_raw_handle()) } == 0 {
         let error = io::Error::last_os_error();
         unsafe { TerminateProcess(process.as_raw_handle(), 1) };
-        return Err(super::print_error(error));
+        return Err(print_error(error));
     }
     if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
-        return Err(super::print_error(io::Error::last_os_error()));
+        return Err(print_error(io::Error::last_os_error()));
     }
 
     let timeout_ms = timeout_ms.max(PRINT_TIMEOUT_MS);
@@ -183,7 +185,7 @@ pub(super) fn run_with_timeout(
             WAIT_OBJECT_0 => {
                 let mut code = 0;
                 if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } == 0 {
-                    break Err(super::print_error(io::Error::last_os_error()));
+                    break Err(print_error(io::Error::last_os_error()));
                 } else if code != 0 {
                     break Err(ExportError::new(t("无效的 PDF 导出结果")));
                 } else {
@@ -191,12 +193,12 @@ pub(super) fn run_with_timeout(
                 }
             }
             WAIT_TIMEOUT => continue,
-            _ => break Err(super::print_error(io::Error::last_os_error())),
+            _ => break Err(print_error(io::Error::last_os_error())),
         }
     };
     // Wait for the children to release the profile before the temp dir drops.
     let drained = drain_job(job_handle);
-    result.and(drained.map_err(super::print_error))
+    result.and(drained.map_err(print_error))
 }
 
 fn drain_job(job: RawHandle) -> io::Result<()> {

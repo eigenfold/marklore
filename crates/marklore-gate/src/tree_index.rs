@@ -8,7 +8,7 @@ use std::{cell::Cell, rc::Rc};
 use gpui::prelude::*;
 #[cfg(feature = "shot")]
 use gpui::canvas;
-use gpui::{AnyElement, Bounds, ElementId, Entity, Keystroke, MouseButton, MouseDownEvent, Pixels, Task, div, px};
+use gpui::{AnyElement, Bounds, ElementId, Entity, Keystroke, MouseButton, MouseDownEvent, Pixels, div, px};
 use marklore_core::library::Entry;
 use marklore_core::treeops;
 
@@ -164,7 +164,7 @@ fn open_index_icon_button(
     .on_click(move |_, window, cx| {
         cx.stop_propagation();
         shell.update(cx, |s, cx| {
-            s.dismiss_sidebar_preview(cx);
+            s.dismiss_list_peek(cx);
             s.open_folder_page(folder.clone(), false, window, cx);
         });
     })
@@ -258,7 +258,7 @@ pub(super) fn render_focus_bar(
         .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, w, cx| {
             cx.stop_propagation();
             menu_owner.update(cx, |s, cx| {
-                s.dismiss_sidebar_preview(cx);
+                s.dismiss_list_peek(cx);
                 if let Some(target) = s.tree_target_for_path(&focus_path, cx) {
                     s.open_tree_menu(target, ev.position, w, cx);
                 }
@@ -349,19 +349,6 @@ pub(super) struct ResizeDrag {
     pub start_x: f32,
     pub start_w: f32,
     pub before: Option<f32>,
-}
-
-#[derive(Default)]
-pub(super) struct SidebarHoverPreview {
-    pub hovered: Option<(PathBuf, Bounds<Pixels>)>,
-    pub active_note: Option<PathBuf>,
-    pub pending: Option<Task<()>>,
-    pub leave_timer: Option<Task<()>>,
-    pub ctrl: bool,
-}
-
-pub(super) fn sidebar_preview_allowed(mode: crate::settings::LinkPreviewMode) -> bool {
-    mode != crate::settings::LinkPreviewMode::Off
 }
 
 const TITLE_WIDTH_CACHE_MAX: usize = 2048;

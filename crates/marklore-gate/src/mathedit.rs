@@ -88,7 +88,7 @@ impl Editor {
         let pal = math_editor_palette_for(crate::theme::current());
         let hits = self.math_edit.hits.clone();
         let hit_path = path.clone();
-        let paint_rev = self.doc_rev;
+        let paint_rev = self.doc_rev();
 
         if self.is_math_open(path) {
             let mut math_style = s.clone();

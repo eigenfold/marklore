@@ -148,7 +148,7 @@ impl Editor {
         let cb = self.doc.code_at(path)?;
         let highlights = highlight_code(cb.lang(), &cb.text);
         let flat = Flat::from_code(&cb.text);
-        let paint_rev = self.doc_rev;
+        let paint_rev = self.doc_rev();
         let editable = self.editable;
         let (editor, path) = (this.clone(), path.clone());
         Some(Box::new(move |style| {
@@ -208,7 +208,7 @@ impl Editor {
     /// Only code cards record a clip, so one of this revision is a code block's.
     pub(crate) fn code_clip(&self, path: &TextPath) -> Option<CodeClip> {
         let found = self.drag_state().code_clips.borrow().get(path).copied();
-        found.filter(|&(rev, _)| rev == self.doc_rev).map(|(_, clip)| clip)
+        found.filter(|&(rev, _)| rev == self.doc_rev()).map(|(_, clip)| clip)
     }
 
     /// The painted text blocks a pointer over, beside or between them may
@@ -221,7 +221,7 @@ impl Editor {
         let clips = self.drag_state().code_clips.borrow();
         self.painted.iter().filter_map(move |(path, (text, lay))| {
             let mut shown = *text;
-            match clips.get(path).filter(|(rev, _)| *rev == self.doc_rev).map(|&(_, clip)| clip) {
+            match clips.get(path).filter(|(rev, _)| *rev == self.doc_rev()).map(|&(_, clip)| clip) {
                 Some(CodeClip::Scroll(frame)) => {
                     let folded = text.top() + lay.height > frame.bottom();
                     if folded && pos.y >= frame.bottom() && (!keep_folded_below || frame.bottom() <= text.top()) {

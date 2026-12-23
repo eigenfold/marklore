@@ -2,8 +2,10 @@
 //! note into top-level blocks, the editable tree, byte-exact writing and
 //! merging (L1, L2, L7).
 
+#[cfg_attr(windows, allow(unsafe_code))]
 pub mod breadcrumb;
 pub mod backlinks;
+#[cfg_attr(windows, allow(unsafe_code))]
 pub mod backups;
 pub mod block_edit;
 pub mod cell;
@@ -13,7 +15,9 @@ pub mod codeblock;
 pub mod collate;
 pub mod columns;
 mod collate_data;
+#[allow(unsafe_code)]
 pub mod ctxanchor;
+#[cfg_attr(windows, allow(unsafe_code))]
 pub mod data_dir;
 pub mod details;
 pub mod diffview;
@@ -30,12 +34,15 @@ pub mod font_subset;
 pub mod footnotes;
 pub mod formula;
 pub mod htmlmark;
+#[allow(unsafe_code)]
 pub mod http;
+#[cfg_attr(windows, allow(unsafe_code))]
 pub mod i18n;
 pub mod images;
 pub mod imglayout;
 pub mod imginsert;
 pub mod index_list;
+#[cfg_attr(windows, allow(unsafe_code))]
 pub mod library;
 pub mod mathblock;
 pub mod mathdelim;
@@ -44,6 +51,7 @@ pub mod model;
 pub mod outline;
 pub mod paths;
 pub mod preview_scan;
+#[allow(unsafe_code)]
 pub mod properties;
 pub mod quote;
 pub mod rawview;
@@ -52,12 +60,14 @@ pub mod refdefs;
 pub mod rules;
 pub mod select;
 pub mod selfupdate;
+#[cfg_attr(windows, allow(unsafe_code))]
 pub mod showcase;
 pub mod slug;
 pub mod system_fonts;
 pub mod table;
 pub mod tablesort;
 pub mod tablewidths;
+#[allow(unsafe_code)]
 pub mod treeops;
 pub mod write;
 

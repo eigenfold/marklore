@@ -7,12 +7,17 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Bounds, Context, CursorStyle, DispatchPhase, Empty, Entity, FocusHandle, Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ScrollStrategy, UniformListScrollHandle, Window, canvas, div, px};
+use gpui::{AnyElement, Bounds, Context, CursorStyle, DispatchPhase, Empty, Entity, FocusHandle, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, UniformListScrollHandle, Window, canvas, div, px};
 use marklore_core::i18n::{is_en, t, tf};
 use marklore_core::library::{self, Entry};
 use marklore_core::treeops::{self, DropPlace, IndexEdit};
 
 use crate::icons::{self, Icon};
+use crate::indexrow::{Disclosure, HierarchyList, HierarchyRow, HorizontalStep, RowRole, VerticalStep};
+use crate::linkpreview::{
+    ListPeek, PeekLocation, PeekPlacement, PeekRequest, PeekSourceKind, PeekTrigger, list_peek_hover_blocked,
+    wait_to_peek,
+};
 use crate::settings::LibraryRoots;
 use crate::shell::Shell;
 use crate::shell_style::{focus, sidebar as css, space, tabular_nums, typography, ui_font};
@@ -52,6 +57,40 @@ struct Row {
     separator: bool,
     unlisted_count: usize,
     unlisted_open: bool,
+}
+
+impl Row {
+    fn is_note(&self) -> bool {
+        !self.separator && !self.input && !self.entry.directory
+    }
+
+    fn new(entry: Entry, depth: usize) -> Self {
+        Self {
+            entry, depth, has_pages: false, sortable: false, input: false, index_name: None,
+            missing_count: 0, closed_count: None, separator: false, unlisted_count: 0, unlisted_open: false,
+        }
+    }
+
+    fn synthetic(path: PathBuf, name: String, label: String, directory: bool, depth: usize) -> Self {
+        Self::new(Entry { path, name, label, directory, depth: 0, excerpt: None, page_count: None }, depth)
+    }
+}
+
+fn project_rows(rows: &[Row], is_expanded: impl Fn(&Row) -> bool) -> Vec<HierarchyRow> {
+    rows.iter().map(|r| {
+        let path = r.entry.path.to_string_lossy();
+        let (id, role) = if r.input {
+            ("input".into(), RowRole::InlineInput)
+        } else if r.separator {
+            (format!("unlisted:{path}"), RowRole::Group)
+        } else {
+            (path.into_owned(), RowRole::Item)
+        };
+        let expandable = !r.input && (r.separator || r.entry.directory || r.has_pages);
+        let disclosure = Disclosure::from_state(expandable, !is_expanded(r));
+        let fold_key = expandable.then(|| id.clone());
+        HierarchyRow::node(id.clone(), id, r.depth, disclosure, fold_key, role)
+    }).collect()
 }
 
 fn find_folder_rows_in<'a>(
@@ -146,6 +185,14 @@ impl FolderRows {
         ))
     }
 
+    fn child_index(&self, folder: &Path) -> Option<&(String, usize)> {
+        self.child_indexes.get(folder).or_else(|| {
+            self.child_indexes.iter()
+                .find(|(p, _)| marklore_core::backlinks::same_path(p, folder))
+                .map(|(_, info)| info)
+        })
+    }
+
     fn sortable(&self, entry: &Entry) -> bool {
         !treeops::is_index_name(&entry.name)
             && self.listed.as_ref().is_none_or(|names| names.contains(&entry.name.to_lowercase()))
@@ -227,58 +274,38 @@ enum NavOutcome {
     None,
 }
 
-fn plan_nav_key(rows: &[Row], cur: Option<usize>, key: NavKey, is_expanded: impl Fn(&Row) -> bool) -> NavOutcome {
-    let nav = |r: &Row| !r.input;
-    match key {
-        NavKey::Up => match cur {
-            Some(ix) => rows[..ix].iter().rposition(nav).map_or(NavOutcome::None, NavOutcome::MoveTo),
-            None => rows.iter().rposition(nav).map_or(NavOutcome::None, NavOutcome::MoveTo),
-        },
-        NavKey::Down => match cur {
-            Some(ix) => rows[ix + 1..].iter().position(nav).map_or(NavOutcome::None, |d| NavOutcome::MoveTo(ix + 1 + d)),
-            None => rows.iter().position(nav).map_or(NavOutcome::None, NavOutcome::MoveTo),
-        },
-        NavKey::Right => {
-            let Some(ix) = cur else { return NavOutcome::None };
-            let row = &rows[ix];
-            if !(row.separator || row.entry.directory || row.has_pages) {
-                return NavOutcome::None;
-            }
-            if !is_expanded(row) {
-                return NavOutcome::Expand(ix);
-            }
-            let Some(next) = rows.get(ix + 1) else { return NavOutcome::None };
-            if !nav(next) {
-                return NavOutcome::None;
-            }
-            let is_child = if row.separator {
-                !next.separator && next.depth >= row.depth
-            } else {
-                next.depth > row.depth
-            };
-            if is_child { NavOutcome::MoveTo(ix + 1) } else { NavOutcome::None }
-        }
-        NavKey::Left => {
-            let Some(ix) = cur else { return NavOutcome::None };
-            let row = &rows[ix];
-            if (row.separator || row.entry.directory || row.has_pages) && is_expanded(row) {
-                return NavOutcome::Collapse(ix);
-            }
-            rows[..ix].iter().rposition(|r| nav(r) && r.depth < row.depth)
-                .map_or(NavOutcome::None, NavOutcome::MoveTo)
-        }
-        NavKey::Enter => {
-            let Some(ix) = cur else { return NavOutcome::None };
-            let row = &rows[ix];
-            if !nav(row) {
-                NavOutcome::None
-            } else if row.separator || row.entry.directory {
-                NavOutcome::Toggle(ix)
-            } else {
-                NavOutcome::OpenNote(ix)
-            }
-        }
+fn nav_step(list: &HierarchyList, rows: &[Row], cur: Option<usize>, key: NavKey) -> NavOutcome {
+    if matches!(key, NavKey::Up | NavKey::Down) {
+        return match list.step_vertical_with_prose(cur, if key == NavKey::Up { -1 } else { 1 }, false) {
+            VerticalStep::Row(i) => NavOutcome::MoveTo(i),
+            _ => NavOutcome::None,
+        };
     }
+    let Some(ix) = cur else { return NavOutcome::None };
+    let row = &rows[ix];
+    if key == NavKey::Enter {
+        return if row.input { NavOutcome::None }
+            else if row.separator || row.entry.directory { NavOutcome::Toggle(ix) }
+            else { NavOutcome::OpenNote(ix) };
+    }
+    // Right enters the adjacent row only. Unlisted items align with their
+    // separator, so Left from one still returns to the enclosing folder.
+    match list.step_horizontal_with(ix, key == NavKey::Right, false, || {
+        let next = list.row(ix + 1)?;
+        let child = if row.separator { next.role != RowRole::Group && next.depth >= row.depth }
+            else { next.parent == Some(ix) };
+        (child && next.role.is_navigable()).then_some(ix + 1)
+    }) {
+        HorizontalStep::Open(i) => NavOutcome::Expand(i),
+        HorizontalStep::Close(i) => NavOutcome::Collapse(i),
+        HorizontalStep::Focus(i) => NavOutcome::MoveTo(i),
+        _ => NavOutcome::None,
+    }
+}
+
+#[cfg(test)]
+fn plan_nav_key(rows: &[Row], cur: Option<usize>, key: NavKey, is_expanded: impl Fn(&Row) -> bool) -> NavOutcome {
+    nav_step(&HierarchyList::from_rows(project_rows(rows, is_expanded)), rows, cur, key)
 }
 
 fn closed_parent_note_count(folded: bool, entries: &[Entry], ix: usize) -> Option<usize> {
@@ -314,6 +341,7 @@ pub(super) struct Tree {
     unlisted_open: HashSet<PathBuf>,
     loading: HashSet<PathBuf>,
     rows: Vec<Row>,
+    hierarchy: HierarchyList,
     scroll: UniformListScrollHandle,
     drag: Option<TreeDrag>,
     rebuild_after_drag: bool,
@@ -349,7 +377,8 @@ pub(super) struct Tree {
     resize_editor: Option<Entity<crate::editor::Editor>>,
     pub resize_focus: FocusHandle,
     dock: DockGeometry,
-    preview: SidebarHoverPreview,
+    /// The wait for the preview of a row, of the tree or of the search results in its place.
+    preview: ListPeek,
     rows_rev: u64,
     list_view: Rc<RefCell<Option<gpui::WeakEntity<tree_view::TreeListView>>>>,
     #[cfg(feature = "shot")]
@@ -425,12 +454,7 @@ impl Tree {
         }
         if let Some(parent) = folder.parent()
             && let Some(rows) = self.find_folder_rows(parent)
-            && let Some((name, missing)) = rows.child_indexes.get(folder).or_else(|| {
-                rows.child_indexes
-                    .iter()
-                    .find(|(p, _)| marklore_core::backlinks::same_path(p, folder))
-                    .map(|(_, info)| info)
-            })
+            && let Some((name, missing)) = rows.child_index(folder)
         {
             return Some((name.as_str(), *missing));
         }
@@ -495,6 +519,7 @@ impl Tree {
             badges: BadgeDeps::default(),
             loading: HashSet::new(),
             rows: Vec::new(),
+            hierarchy: HierarchyList::default(),
             scroll: Default::default(),
             drag: None,
             rebuild_after_drag: false,
@@ -530,7 +555,7 @@ impl Tree {
             resize_editor: None,
             resize_focus: cx.focus_handle(),
             dock: DockGeometry::default(),
-            preview: SidebarHoverPreview::default(),
+            preview: ListPeek::default(),
             rows_rev: 0,
             list_view: Rc::new(RefCell::new(None)),
             #[cfg(feature = "shot")]
@@ -566,6 +591,14 @@ impl Tree {
             )
         };
         (pane_bounds, !right_side)
+    }
+
+    fn note_at(&self, pos: Point<Pixels>) -> Option<PathBuf> {
+        let bounds = self.row_bounds.borrow();
+        let (path, _) = bounds.iter().find(|(path, b)| {
+            b.contains(&pos) && self.rows.iter().any(|r| r.is_note() && r.entry.path == **path)
+        })?;
+        Some(path.clone())
     }
 
     pub(crate) fn is_dragging_or_resizing(&self) -> bool {
@@ -741,10 +774,13 @@ impl Tree {
         let entries = &listing.entries;
         let unlisted_count = entries.iter().filter(|e| listing.is_unlisted(e)).count();
         let show_unlisted = unlisted_open.contains(folder);
-        let mut hidden_below = None;
         let mut separated = false;
-        for (ix, entry) in entries.iter().enumerate() {
-            if hidden_below.is_some_and(|depth| entry.depth > depth) { continue; }
+        let visible = HierarchyList::visible_rows(entries, |ix, entry| {
+            let closed = !entry.directory && folded.contains(&entry.path)
+                && !treeops::is_index_name(&entry.name) && (show_unlisted || !listing.is_unlisted(entry));
+            closed_parent_note_count(closed, entries, ix)
+        });
+        for (ix, entry, hidden) in visible {
             if !entry.directory && treeops::is_index_name(&entry.name) {
                 continue;
             }
@@ -752,71 +788,35 @@ impl Tree {
             if !separated && unlisted {
                 separated = true;
                 rows.push(Row {
-                    entry: Entry {
-                        name: String::new(),
-                        label: t("未列入目录").into(),
-                        path: folder.to_path_buf(),
-                        directory: false,
-                        depth: 0,
-                        excerpt: None,
-                        page_count: None,
-                    },
-                    depth: level,
-                    has_pages: false,
-                    sortable: false,
-                    input: false,
-                    index_name: None,
-                    missing_count: 0,
-                    closed_count: None,
                     separator: true,
                     unlisted_count,
                     unlisted_open: show_unlisted,
+                    ..Row::synthetic(folder.to_owned(), String::new(), t("未列入目录").into(), false, level)
                 });
             }
             if unlisted && !show_unlisted {
                 continue;
             }
-            let has_pages = !entry.directory && entries.get(ix + 1).is_some_and(|next| next.depth > entry.depth);
-            hidden_below = (has_pages && folded.contains(&entry.path)).then_some(entry.depth);
             let depth = level + entry.depth;
-            let (index_name, missing_count) = if entry.directory {
-                if let Some(sub) = find_folder_rows_in(children, &entry.path) {
-                    (sub.index_name.clone(), sub.index_missing)
-                } else if let Some((name, missing)) = listing.child_indexes.get(&entry.path).or_else(|| {
-                    listing
-                        .child_indexes
-                        .iter()
-                        .find(|(p, _)| marklore_core::backlinks::same_path(p, &entry.path))
-                        .map(|(_, info)| info)
-                }) {
-                    (Some(name.clone()), *missing)
-                } else {
-                    (None, 0)
+            let mut row = Row::new(entry.clone(), depth);
+            row.sortable = listing.sortable(entry);
+            if entry.directory {
+                let sub = find_folder_rows_in(children, &entry.path);
+                if let Some(sub) = sub {
+                    row.index_name = sub.index_name.clone();
+                    row.missing_count = sub.index_missing;
+                } else if let Some((name, missing)) = listing.child_index(&entry.path) {
+                    row.index_name = Some(name.clone());
+                    row.missing_count = *missing;
                 }
+                row.closed_count = closed_folder_count(
+                    expanded.contains(&entry.path), sub.map(|f| f.entries.as_slice()), entry.page_count,
+                );
             } else {
-                (None, 0)
-            };
-            let closed_count = if entry.directory {
-                let cached = find_folder_rows_in(children, &entry.path).map(|f| f.entries.as_slice());
-                closed_folder_count(expanded.contains(&entry.path), cached, entry.page_count)
-            } else if has_pages {
-                closed_parent_note_count(folded.contains(&entry.path), entries, ix)
-            } else {
-                None
-            };
-            rows.push(Row {
-                entry: entry.clone(),
-                depth,
-                has_pages,
-                sortable: listing.sortable(entry),
-                input: false,
-                index_name,
-                missing_count,
-                closed_count,
-                separator: false,
-                unlisted_count: 0,
-                unlisted_open: false,
-            });
+                row.has_pages = entries.get(ix + 1).is_some_and(|next| next.depth > entry.depth);
+                row.closed_count = hidden;
+            }
+            rows.push(row);
             if entry.directory && expanded.contains(&entry.path) {
                 Self::visit_folder(&entry.path, depth + 1, expanded, folded, unlisted_open, children, rows);
             }
@@ -848,25 +848,8 @@ impl Tree {
                     .folder_index_info(&path)
                     .map_or((None, 0), |(n, m)| (Some(n.to_string()), m));
                 self.rows.push(Row {
-                    entry: Entry {
-                        name,
-                        label,
-                        path: path.clone(),
-                        directory: true,
-                        depth: 0,
-                        excerpt: None,
-                        page_count: None,
-                    },
-                    depth: 0,
-                    has_pages: false,
-                    sortable: false,
-                    input: false,
-                    index_name,
-                    missing_count,
-                    closed_count,
-                    separator: false,
-                    unlisted_count: 0,
-                    unlisted_open: false,
+                    index_name, missing_count, closed_count,
+                    ..Row::synthetic(path.clone(), name, label, true, 0)
                 });
                 if !folded {
                     Self::visit_folder(&path, 1, &self.expanded, &self.folded_pages, &self.unlisted_open, &self.children, &mut self.rows);
@@ -889,30 +872,14 @@ impl Tree {
                 None
             };
             if let Some((at, depth)) = insert_at {
-                let entry = Entry {
-                    name: String::new(),
-                    label: String::new(),
-                    path: PathBuf::new(),
-                    directory: false,
-                    depth: 0,
-                    excerpt: None,
-                    page_count: None,
-                };
                 self.rows.insert(at, Row {
-                    entry,
-                    depth,
-                    has_pages: false,
-                    sortable: false,
                     input: true,
-                    index_name: None,
-                    missing_count: 0,
-                    closed_count: None,
-                    separator: false,
-                    unlisted_count: 0,
-                    unlisted_open: false,
+                    ..Row::synthetic(PathBuf::new(), String::new(), String::new(), false, depth)
                 });
             }
         }
+        let rows = project_rows(&self.rows, |r| self.is_row_expanded(r));
+        self.hierarchy = HierarchyList::uniform(self.scroll.clone(), rows);
     }
 
     /// Starts or ends a name typed in place; a new entry's folder is opened.
@@ -1017,13 +984,14 @@ impl Tree {
         }).detach();
     }
 
-    fn follow(&self, path: &Path) {
-        if self.drag.is_some() { return; }
+    fn active_index(&self, path: &Path) -> Option<usize> {
         let path = tree_row_path(path);
-        if let Some(ix) = self.rows.iter().position(|r| {
-            !r.separator && marklore_core::backlinks::same_path(&r.entry.path, path)
-        }) {
-            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        self.rows.iter().position(|r| !r.separator && !r.input && marklore_core::backlinks::same_path(&r.entry.path, path))
+    }
+
+    fn follow(&self, path: &Path) {
+        if self.drag.is_none() && let Some(ix) = self.active_index(path) {
+            self.hierarchy.reveal_index(ix);
         }
     }
 
@@ -1176,11 +1144,7 @@ impl Tree {
         if let Some(p) = &self.selected_unlisted {
             return self.rows.iter().position(|r| r.separator && r.entry.path == *p);
         }
-        active.map(tree_row_path).and_then(|p| {
-            self.rows
-                .iter()
-                .position(|r| !r.separator && !r.input && marklore_core::backlinks::same_path(&r.entry.path, p))
-        })
+        active.and_then(|p| self.active_index(p))
     }
 
     fn selected_index_btn_folder(&self, active: Option<&Path>) -> Option<PathBuf> {
@@ -1211,10 +1175,8 @@ impl Tree {
             !self.top_folded(&row.entry.path)
         } else if row.entry.directory {
             self.expanded.contains(&row.entry.path)
-        } else if row.has_pages {
-            !self.folded_pages.contains(&row.entry.path)
         } else {
-            false
+            row.has_pages && !self.folded_pages.contains(&row.entry.path)
         }
     }
 
@@ -1621,7 +1583,7 @@ impl Shell {
         let active = self.active_path().map(Path::to_owned);
         let Some(tree) = self.tree.as_mut().filter(|t| t.drag.is_none() && t.editing.is_none()) else { return false };
         let cur = tree.focused_index(active.as_deref());
-        let outcome = plan_nav_key(&tree.rows, cur, key, |r| tree.is_row_expanded(r));
+        let outcome = nav_step(&tree.hierarchy, &tree.rows, cur, key);
         match outcome {
             NavOutcome::None => {
                 if tree.focus_index_btn {
@@ -1632,7 +1594,7 @@ impl Shell {
             NavOutcome::MoveTo(ix) => {
                 tree.set_focus_index(ix);
                 tree.kb_tip = true;
-                tree.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+                tree.hierarchy.reveal_index(ix);
                 let note_path = (!tree.rows[ix].separator && !tree.rows[ix].input && !tree.rows[ix].entry.directory)
                     .then(|| tree.rows[ix].entry.path.clone());
                 cx.notify();
@@ -1768,58 +1730,49 @@ impl Shell {
         true
     }
 
-    fn is_sidebar_preview_open(&self, cx: &gpui::App) -> bool {
-        let pk = self.note_peek().read(cx);
-        pk.is_visible() && pk.is_tree_active()
-    }
-
-    pub(crate) fn sidebar_preview_bounds(&self, cx: &gpui::App) -> Option<Bounds<Pixels>> {
-        let pk = self.note_peek().read(cx);
-        pk.is_visible().then(|| pk.card_bounds()).flatten()
-    }
-
-    pub(crate) fn dismiss_sidebar_preview(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut had = false;
-        if let Some(tree) = self.tree.as_mut() {
-            had |= tree.preview.pending.take().is_some();
-            had |= tree.preview.leave_timer.take().is_some();
-            had |= tree.preview.active_note.take().is_some();
-        }
+    /// Ends the wait for a row's preview and closes the card of a tree or
+    /// search row, unless it is pinned; whether there was one of them.
+    pub(crate) fn dismiss_list_peek(&mut self, cx: &mut Context<Self>) -> bool {
+        let waited = self.stop_sidebar_wait();
         let pk = self.note_peek().clone();
-        had |= pk.update(cx, |p, cx| p.is_tree_active() && p.dismiss(false, None, cx));
-        had
+        waited | pk.update(cx, |p, cx| p.is_sidebar_active() && p.dismiss(false, None, cx))
+    }
+
+    /// The search results go or change: nothing opens for their rows any more.
+    pub(crate) fn dismiss_search_peek(&mut self, cx: &mut Context<Self>) {
+        self.stop_sidebar_wait();
+        let pk = self.note_peek().clone();
+        pk.update(cx, |p, cx| p.is_search_active() && p.dismiss(false, None, cx));
+    }
+
+    pub(crate) fn stop_sidebar_wait(&mut self) -> bool {
+        self.tree.as_mut().is_some_and(|tree| tree.preview.stop_waiting())
     }
 
     fn build_tree_peek_request(
         &self,
         path: PathBuf,
-        row_bounds: Bounds<Pixels>,
         viewport_w: f32,
-        trigger: crate::linkpreview::PeekTrigger,
+        trigger: PeekTrigger,
         cx: &gpui::App,
-    ) -> Option<crate::linkpreview::PeekRequest> {
+    ) -> Option<PeekRequest> {
         let tree = self.tree.as_ref()?;
-        let width = if viewport_w <= css::OVERLAY_MAX { css::width(viewport_w) } else { tree.dock.shown };
-        let right_side = tree.dock.right_side;
-        let pane_bounds = if right_side {
-            gpui::Bounds::new(gpui::point(px(viewport_w - width), row_bounds.origin.y), gpui::size(px(width), row_bounds.size.height))
-        } else {
-            gpui::Bounds::new(gpui::point(px(0.0), row_bounds.origin.y), gpui::size(px(width), row_bounds.size.height))
-        };
-        let library_root = tree.root_for(&path).map(Path::to_owned);
+        let row_bounds = tree
+            .row_bounds
+            .borrow()
+            .get(&path)
+            .copied()
+            .unwrap_or_else(|| tree.scroll.0.borrow().base_handle.bounds());
+        let (pane_bounds, prefer_right) = tree.pane_bounds(row_bounds, viewport_w);
         let live_doc = self.open_tab_live_doc(&path, false, cx);
-        Some(crate::linkpreview::PeekRequest {
-            path,
-            library_root,
-            location: crate::linkpreview::PeekLocation::Top,
-            placement: crate::linkpreview::PeekPlacement::BesidePane {
-                row_bounds,
-                pane_bounds,
-                prefer_right: !right_side,
-            },
+        Some(PeekRequest {
+            library_root: tree.root_for(&path).map(Path::to_owned),
+            location: PeekLocation::Top,
+            placement: PeekPlacement::BesidePane { row_bounds, pane_bounds, prefer_right },
             trigger,
-            source: crate::linkpreview::PeekSourceKind::TreeRow,
-            return_focus: (trigger == crate::linkpreview::PeekTrigger::Explicit).then(|| tree.focus.clone()),
+            source: PeekSourceKind::TreeRow { path: path.clone() },
+            path,
+            return_focus: (trigger == PeekTrigger::Explicit).then(|| tree.focus.clone()),
             step: None,
             on_open: None,
             above_modal: false,
@@ -1831,289 +1784,164 @@ impl Shell {
         let active = self.active_path().map(Path::to_owned);
         let Some(tree) = self.tree.as_ref().filter(|t| t.drag.is_none() && t.editing.is_none()) else { return false };
         let Some(ix) = tree.focused_index(active.as_deref()) else { return false };
-        let Some(row) = tree.rows.get(ix).filter(|r| !r.separator && !r.input && !r.entry.directory) else {
+        let Some(path) = tree.rows.get(ix).filter(|r| r.is_note()).map(|r| r.entry.path.clone()) else {
             return false;
         };
-        let path = row.entry.path.clone();
-        let bounds = tree
-            .row_bounds
-            .borrow()
-            .get(&path)
-            .copied()
-            .unwrap_or_else(|| tree.scroll.0.borrow().base_handle.bounds());
         let vp_w = f32::from(window.viewport_size().width);
-        let Some(req) = self.build_tree_peek_request(path.clone(), bounds, vp_w, crate::linkpreview::PeekTrigger::Explicit, cx) else {
+        let Some(req) = self.build_tree_peek_request(path, vp_w, PeekTrigger::Explicit, cx) else {
             return false;
         };
-        if let Some(tree) = self.tree.as_mut() {
-            tree.preview.active_note = Some(path);
-        }
         let pk = self.note_peek().clone();
         pk.update(cx, |p, cx| p.toggle(req, window, cx));
         true
     }
 
     fn retarget_tree_peek(&mut self, path: &Path, viewport_w: f32, cx: &mut Context<Self>) {
-        if !self.is_sidebar_preview_open(cx) {
-            return;
-        }
-        let Some(tree) = self.tree.as_ref() else { return };
-        let bounds = tree
-            .row_bounds
-            .borrow()
-            .get(path)
-            .copied()
-            .unwrap_or_else(|| tree.scroll.0.borrow().base_handle.bounds());
-        let trigger = if self.note_peek().read(cx).source() == Some(&crate::linkpreview::PeekSourceKind::TreeRow) {
-            crate::linkpreview::PeekTrigger::Explicit
-        } else {
-            crate::linkpreview::PeekTrigger::ListCtrlHover
-        };
-        let Some(req) = self.build_tree_peek_request(path.to_path_buf(), bounds, viewport_w, trigger, cx) else {
-            return;
-        };
-        if let Some(tree) = self.tree.as_mut() {
-            tree.preview.active_note = Some(path.to_path_buf());
-        }
         let pk = self.note_peek().clone();
-        pk.update(cx, |p, cx| p.retarget_if_open(req, crate::shell_style::motion::PEEK_RETARGET_KEY, cx));
+        if !pk.read(cx).is_tree_active() {
+            return;
+        }
+        if let Some(req) = self.build_tree_peek_request(path.to_path_buf(), viewport_w, PeekTrigger::Explicit, cx) {
+            pk.update(cx, |p, cx| p.retarget_if_open(req, crate::shell_style::motion::PEEK_RETARGET_KEY, cx));
+        }
     }
 
-    fn arm_sidebar_preview(&mut self, path: PathBuf, bounds: Bounds<Pixels>, viewport_w: f32, cx: &mut Context<Self>) {
-        if !sidebar_preview_allowed(crate::settings::current().link_preview) {
-            return;
+    /// Where the list the sidebar shows was drawn: the search results or the tree.
+    fn sidebar_list_bounds(&self) -> Option<Bounds<Pixels>> {
+        if self.is_search_results_shown() {
+            return self.search.as_ref()?.list_bounds.get();
         }
-        let card_open = self.is_sidebar_preview_open(cx);
-        let pk = self.note_peek().clone();
-        pk.update(cx, |p, _| p.cancel_leave());
-        let Some(tree) = self.tree.as_mut() else { return };
-        tree.preview.leave_timer = None;
-        let delay = if card_open {
-            crate::shell_style::motion::PEEK_RETARGET_HOVER
-        } else {
-            crate::shell_style::motion::LINK_PREVIEW_CTRL
-        };
-        let target_path = path.clone();
-        tree.preview.pending = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            let ready = this
-                .update(cx, |shell, cx| {
-                    let cfg = crate::settings::current();
-                    if !sidebar_preview_allowed(cfg.link_preview) {
-                        return None;
-                    }
-                    let blocked = shell.has_l3_modal(cx) || shell.tree_menu.is_some();
-                    let still_ok = {
-                        let tree = shell.tree.as_mut()?;
-                        tree.preview.pending = None;
-                        let still_same = tree.preview.hovered.as_ref().is_some_and(|(p, _)| *p == target_path);
-                        tree.preview.ctrl && still_same && !blocked && tree.drag.is_none() && tree.resize.is_none()
-                    };
-                    if !still_ok {
-                        return None;
-                    }
-                    let req = shell.build_tree_peek_request(
-                        target_path.clone(),
-                        bounds,
-                        viewport_w,
-                        crate::linkpreview::PeekTrigger::ListCtrlHover,
-                        cx,
-                    )?;
-                    if let Some(tree) = shell.tree.as_mut() {
-                        tree.preview.active_note = Some(target_path);
-                    }
-                    Some((shell.note_peek().clone(), req))
-                })
-                .ok()
-                .flatten();
-            if let Some((pk, req)) = ready {
-                pk.update(cx, |p, cx| p.request(req, cx));
-            }
-        }));
+        Some(self.tree.as_ref()?.scroll.0.borrow().base_handle.bounds())
     }
 
-    fn schedule_sidebar_preview_leave(&mut self, cx: &mut Context<Self>) {
-        let card_open = self.is_sidebar_preview_open(cx);
-        if let Some(tree) = self.tree.as_mut() {
-            tree.preview.pending = None;
-            tree.preview.leave_timer = None;
-            if !card_open {
-                tree.preview.active_note = None;
-            }
+    pub(crate) fn is_over_sidebar_list(&self, pos: Point<Pixels>) -> bool {
+        self.sidebar_visible && self.sidebar_list_bounds().is_some_and(|b| b.contains(&pos))
+    }
+
+    /// Menus and dialogs block hover previews throughout the window.
+    pub(crate) fn is_peek_blocked(&self, cx: &gpui::App) -> bool {
+        self.has_l3_modal(cx) || self.tree_menu.is_some() || self.tab_ext.menu.is_some()
+            || self.editor().is_some_and(|ed| ed.read(cx).blocks_hover_peek())
+    }
+
+    /// The row at `pos` that can show its note in a card.
+    fn sidebar_note_at(&self, pos: Point<Pixels>) -> Option<PeekSourceKind> {
+        if self.is_search_results_shown() {
+            let row = self.search.as_ref()?.note_row_at(pos)?;
+            return Some(PeekSourceKind::SearchResult { row });
         }
-        if card_open {
-            let pk = self.note_peek().clone();
-            pk.update(cx, |p, cx| {
-                if p.is_tree_active() {
-                    p.schedule_leave(cx);
+        let path = self.tree.as_ref()?.note_at(pos)?;
+        Some(PeekSourceKind::TreeRow { path })
+    }
+
+    pub(crate) fn sidebar_waiting(&self) -> bool {
+        self.tree.as_ref().is_some_and(|tree| tree.preview.is_waiting())
+    }
+
+    /// Whether a move, or a change of Ctrl, at `pos` can matter to the
+    /// previews of the sidebar's rows.
+    fn list_peek_wants(&self, pos: Point<Pixels>, ctrl: bool, cx: &gpui::App) -> bool {
+        let pk = self.note_peek().read(cx);
+        self.sidebar_waiting()
+            || pk.is_sidebar_active()
+            || (ctrl && self.is_over_sidebar_list(pos))
+            || (pk.has_leave_timer() && pk.card_bounds().is_some_and(|b| b.contains(&pos)))
+    }
+
+    /// Follows the pointer over the tree or the search results: with Ctrl
+    /// held, the note of the row it rests on opens in a card, which closes
+    /// again soon after the pointer has left both.
+    fn hover_list_peek(&mut self, pos: Point<Pixels>, ctrl: bool, pressed: bool, window: &Window, cx: &mut Context<Self>) {
+        let pk = self.note_peek().clone();
+        if pk.read(cx).holds_grant_dialog() {
+            self.stop_sidebar_wait();
+            pk.update(cx, |p, _| p.cancel_leave());
+            return;
+        }
+        let (over_card, card_open, is_explicit) = {
+            let p = pk.read(cx);
+            let open = p.is_sidebar_active();
+            (p.card_bounds().is_some_and(|b| b.contains(&pos)), open, open && p.is_explicit())
+        };
+        let mode_off = crate::settings::current().link_preview == crate::settings::LinkPreviewMode::Off;
+        let modal_or_menu = self.is_peek_blocked(cx);
+        let dragging_pane = self.tree.as_ref().is_some_and(Tree::is_dragging_or_resizing);
+        if list_peek_hover_blocked(is_explicit, mode_off, modal_or_menu, dragging_pane, pressed, over_card) {
+            self.dismiss_list_peek(cx);
+            return;
+        }
+        let over_list = !over_card && self.is_over_sidebar_list(pos);
+        if over_card || (card_open && over_list) {
+            pk.update(cx, |p, _| p.cancel_leave());
+        } else if card_open {
+            pk.update(cx, |p, cx| p.schedule_leave(cx));
+        }
+        let row = (over_list && !pressed).then(|| self.sidebar_note_at(pos)).flatten();
+        let open = pk.read(cx).source().cloned();
+        let Some(row) = self.tree.as_mut().and_then(|tree| tree.preview.hover(row, ctrl, open.as_ref())) else {
+            return;
+        };
+        let rested = row.clone();
+        let viewport_w = f32::from(window.viewport_size().width);
+        let task = wait_to_peek(&pk, &row, window, cx, move |shell: &mut Self, pointer, cx| {
+            let tree = shell.tree.as_mut()?;
+            if !tree.preview.finish_wait(&rested) || tree.is_dragging_or_resizing() {
+                return None;
+            }
+            let pos = pointer?;
+            // The rows may have changed under the pointer meanwhile.
+            if shell.is_peek_blocked(cx)
+                || shell.note_peek().read(cx).contains_pointer(pos)
+                || !shell.is_over_sidebar_list(pos)
+                || shell.sidebar_note_at(pos).as_ref() != Some(&rested)
+            {
+                return None;
+            }
+            match rested {
+                PeekSourceKind::TreeRow { path } => {
+                    shell.build_tree_peek_request(path, viewport_w, PeekTrigger::ListCtrlHover, cx)
                 }
-            });
+                PeekSourceKind::SearchResult { row } => {
+                    shell.build_search_peek_request(row, PeekTrigger::ListCtrlHover, None, viewport_w, cx)
+                }
+                _ => None,
+            }
+        });
+        if let Some(tree) = self.tree.as_mut() {
+            tree.preview.wait(row, task);
         }
     }
 
-    pub(crate) fn update_sidebar_preview_hover(
+    /// Ctrl, or another modifier, went down or up with the pointer resting at
+    /// `pointer` (`None`: outside the window): the previews that wait for it
+    /// start or stop, as they do when the pointer moves.
+    pub(crate) fn on_peek_modifiers(
         &mut self,
-        pos: Point<Pixels>,
-        ctrl: bool,
-        pressed: bool,
-        viewport_w: f32,
+        ev: &gpui::ModifiersChangedEvent,
+        pointer: Option<Point<Pixels>>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let over_peek = self.sidebar_preview_bounds(cx).is_some_and(|b| b.contains(&pos));
-        let is_explicit = {
-            let pk = self.note_peek().read(cx);
-            pk.is_tree_active() && pk.is_explicit()
-        };
-        let mode_off = !sidebar_preview_allowed(crate::settings::current().link_preview);
-        let modal_or_menu = self.has_l3_modal(cx) || self.tree_menu.is_some();
-        let dragging_pane = self.tree.as_ref().is_some_and(|t| t.drag.is_some() || t.resize.is_some());
-        if crate::linkpreview::list_peek_hover_blocked(
-            is_explicit,
-            mode_off,
-            modal_or_menu,
-            dragging_pane,
-            pressed,
-            over_peek,
-        ) {
-            if let Some(tree) = self.tree.as_mut() {
-                tree.preview.hovered = None;
-                tree.preview.ctrl = ctrl;
-            }
-            self.dismiss_sidebar_preview(cx);
-            return;
+        let ctrl = crate::keys::primary_or_ctrl(&ev.modifiers);
+        let pos = pointer.unwrap_or_else(|| window.mouse_position());
+        if self.sidebar_visible && (pointer.is_some() || !ctrl) && self.list_peek_wants(pos, ctrl, cx) {
+            self.hover_list_peek(pos, ctrl, false, window, cx);
         }
-        if over_peek {
-            if let Some(tree) = self.tree.as_mut() {
-                tree.preview.leave_timer = None;
-                tree.preview.ctrl = ctrl;
-            }
-            self.note_peek().clone().update(cx, |p, _| p.cancel_leave());
-            return;
-        }
-        if pressed || mode_off {
-            if let Some(tree) = self.tree.as_mut() {
-                tree.preview.hovered = None;
-                tree.preview.pending = None;
-                tree.preview.ctrl = ctrl;
-            }
-            return;
-        }
-        let card_open = self.is_sidebar_preview_open(cx);
-        if !ctrl && !card_open && self.tree.as_ref().is_none_or(|t| t.preview.pending.is_none() && t.preview.hovered.is_none()) {
-            if let Some(tree) = self.tree.as_mut() {
-                tree.preview.ctrl = false;
-            }
-            return;
-        }
-        let (in_list, hit) = {
-            let Some(tree) = self.tree.as_ref() else { return };
-            let list_bounds = tree.scroll.0.borrow().base_handle.bounds();
-            if !list_bounds.contains(&pos) {
-                (false, None)
-            } else {
-                let hit = tree.row_bounds.borrow().iter().find_map(|(p, b)| {
-                    if !b.contains(&pos) {
-                        return None;
-                    }
-                    let is_note = tree.rows.iter().any(|r| {
-                        !r.separator && !r.input && !r.entry.directory && r.entry.path == *p
-                    });
-                    is_note.then(|| (p.clone(), *b))
-                });
-                (true, hit)
-            }
-        };
-        let keep_open = crate::linkpreview::list_peek_pointer_inside(in_list, over_peek);
-        let mut arm = None;
-        let mut leave = false;
-        let mut cancel_peek_leave = card_open && keep_open;
-        {
-            let Some(tree) = self.tree.as_mut() else { return };
-            tree.preview.ctrl = ctrl;
-            if let Some((path, bounds)) = hit {
-                let same_hover = tree.preview.hovered.as_ref().is_some_and(|(p, _)| *p == path);
-                tree.preview.hovered = Some((path.clone(), bounds));
-                if !ctrl {
-                    tree.preview.pending = None;
-                    if !card_open {
-                        tree.preview.active_note = None;
-                    }
-                } else {
-                    tree.preview.leave_timer = None;
-                    cancel_peek_leave = true;
-                    if !(card_open && tree.preview.active_note.as_ref() == Some(&path))
-                        && !(same_hover && tree.preview.pending.is_some())
-                    {
-                        arm = Some((path, bounds));
-                    }
-                }
-            } else {
-                tree.preview.hovered = None;
-                tree.preview.pending = None;
-                if card_open && !keep_open {
-                    leave = true;
-                } else if !card_open {
-                    tree.preview.active_note = None;
-                }
-            }
-        }
-        if cancel_peek_leave {
-            self.note_peek().clone().update(cx, |p, _| p.cancel_leave());
-        }
-        if leave {
-            self.schedule_sidebar_preview_leave(cx);
-        } else if let Some((path, bounds)) = arm {
-            self.arm_sidebar_preview(path, bounds, viewport_w, cx);
+        // What lies above the page keeps Ctrl from it.
+        let pointer = pointer.filter(|&pos| !ctrl || self.allows_page_peek(pos, cx));
+        let ctrl_on_page = ctrl && pointer.is_some();
+        self.note_peek().clone().update(cx, |p, cx| p.follow_contents(ctrl_on_page, pos, window, cx));
+        if let Some(ed) = self.editor().cloned() {
+            ed.update(cx, |ed, cx| ed.on_link_modifiers_changed(ctrl, pointer, window, cx));
         }
     }
 
-    pub(crate) fn on_sidebar_preview_modifiers(
-        &mut self,
-        ev: &ModifiersChangedEvent,
-        viewport_w: f32,
-        cx: &mut Context<Self>,
-    ) {
-        let ctrl = ev.modifiers.control || ev.modifiers.platform;
-        if !sidebar_preview_allowed(crate::settings::current().link_preview) {
-            if let Some(tree) = self.tree.as_mut() {
-                tree.preview.ctrl = ctrl;
-                tree.preview.pending = None;
-            }
-            if !self.note_peek().read(cx).is_explicit() {
-                self.dismiss_sidebar_preview(cx);
-            }
-            return;
-        }
-        let card_open = self.is_sidebar_preview_open(cx);
-        let blocked = self.has_l3_modal(cx) || self.tree_menu.is_some();
-        let arm = {
-            let Some(tree) = self.tree.as_mut() else { return };
-            tree.preview.ctrl = ctrl;
-            if !ctrl {
-                tree.preview.pending = None;
-                if !card_open {
-                    tree.preview.active_note = None;
-                }
-                None
-            } else if let Some((path, bounds)) = tree.preview.hovered.clone() {
-                if card_open && tree.preview.active_note.as_ref() == Some(&path) {
-                    tree.preview.leave_timer = None;
-                    None
-                } else if tree.preview.pending.is_none()
-                    && !blocked
-                    && tree.drag.is_none()
-                    && tree.resize.is_none()
-                {
-                    Some((path, bounds))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some((path, bounds)) = arm {
-            self.arm_sidebar_preview(path, bounds, viewport_w, cx);
+    /// A shortcut with Ctrl was pressed: Ctrl was not held to see a preview.
+    pub(crate) fn stop_peek_waits(&mut self, cx: &mut Context<Self>) {
+        self.stop_sidebar_wait();
+        self.note_peek().clone().update(cx, |p, _| p.stop_contents_wait());
+        if let Some(ed) = self.editor().cloned() {
+            ed.update(cx, |ed, cx| ed.stop_peek_waits(cx));
         }
     }
 }
@@ -2174,12 +2002,15 @@ fn render_tree_row(
     ctx: &tree_view::TreeRowRenderCtx,
 ) -> AnyElement {
     let Some(row) = tree.rows.get(ix) else { return Empty.into_any_element(); };
+    let Some(node) = tree.hierarchy.row(ix) else { return Empty.into_any_element(); };
+    let expanded = node.disclosure == Disclosure::Open;
     let p = ctx.palette;
+    let frame = div().w_full().h(px(css::ROW)).flex().overflow_hidden()
+        .children((0..node.depth).map(|_| div().flex_none().ml(px(css::STEP)).w(px(css::GUIDE)).h_full().bg(p.line)));
     let row_hovered = ctx.hovered_ix == Some(ix) || ctx.preview_row.as_ref() == Some(&row.entry.path);
     if row.separator {
         let xs = typography::CHROME_XS;
         let folder = &row.entry.path;
-        let open = row.unlisted_open;
         let selected = tree.selected_unlisted.as_ref() == Some(folder);
         let focused = selected && ctx.tree_focused;
         let (edge, ring) = tree_view::row_focus_look(selected, false, focused, ctx.keyboard);
@@ -2194,7 +2025,7 @@ fn render_tree_row(
             .child(div().flex_none().w(px(css::ARROW_COL)).h(px(css::ARROW_HEIGHT)).flex().items_center().justify_center()
                 .child(crate::motion::disclosure(
                     (gpui::ElementId::from("unlisted-chevron"), folder.to_string_lossy().into_owned()),
-                    open,
+                    expanded,
                     move |turn| icons::icon(Icon::ChevronRight, css::ARROW_SIZE, chevron_color)
                         .relative().top(px(-turn * css::ARROW_SIZE / 24.0)),
                 )))
@@ -2204,14 +2035,12 @@ fn render_tree_row(
             .child(div().flex_none().ml(px(space::S1))
                 .text_size(px(xs.size)).line_height(px(xs.line_height)).font_weight(xs.weight)
                 .font_features(tabular_nums()).text_color(p.muted).child(row.unlisted_count.to_string()));
-        return div().w_full().h(px(css::ROW)).flex().items_center().overflow_hidden()
-            .children((0..row.depth).map(|_| div().flex_none().ml(px(css::STEP)).w(px(css::GUIDE)).h_full().bg(p.line)))
-            .child(btn).into_any_element();
+        return frame.items_center().child(btn).into_any_element();
     }
     let entry = &row.entry;
     let renaming = matches!(&tree.editing, Some(TreeEditing::Rename(p)) if *p == entry.path);
     if row.input || renaming {
-        return name_box_row(state, row, renaming, ix);
+        return name_box_row(frame, state, row, renaming, ix);
     }
     let current = ctx.active_row_path.as_deref().is_some_and(|p| {
         marklore_core::backlinks::same_path(p, &entry.path)
@@ -2240,14 +2069,11 @@ fn render_tree_row(
     let drop = tree.drag.as_ref().and_then(|drag| drag.drop.as_ref())
         .filter(|drop| drop.target == entry.path).map(|drop| drop.place);
     let drop_into = drop == Some(DropPlace::Into);
-    let expanded = if top { !tree.top_folded(&path) }
-        else if directory { tree.expanded.contains(&path) }
-        else { !tree.folded_pages.contains(&path) };
 
     let needs_group = has_idx_btn;
     let group = needs_group.then(|| format!("library-row-{ix}"));
     let page_group = has_pages.then(|| format!("page-twisty-{ix}"));
-    let needs_arrow = directory || has_pages;
+    let needs_arrow = node.disclosure != Disclosure::None;
     let chevron_color = if row_hovered { p.ink } else { p.muted };
     let page_group_glyph = page_group.clone();
     let arrow = needs_arrow.then(|| {
@@ -2299,7 +2125,7 @@ fn render_tree_row(
         .when(current || drop_into || row_hovered, |d| d.bg(p.hover))
         .when(hover_expands_pad && row_hovered, |d| d.pr(px(hover_pad)))
         .when_some(leading, |d, el| d.child(el))
-        .child(title_cell(tree, entry, ix, row.depth, row_focused && tree.kb_tip, ctx))
+        .child(title_cell(tree, entry, ix, row_focused && tree.kb_tip, ctx))
         .when(outside, |d| d.child(div().flex_none().ml(px(space::S1))
             .text_size(px(typography::CHROME_XS.size)).text_color(p.muted).child(t("不在笔记库中"))))
         .when(row.missing_count > 0, |d| {
@@ -2372,9 +2198,7 @@ fn render_tree_row(
             )
         });
 
-    div().w_full().h(px(css::ROW)).flex().overflow_hidden()
-        .children((0..row.depth).map(|_| div().flex_none().ml(px(css::STEP)).w(px(css::GUIDE)).h_full().bg(p.line)))
-        .child(button).into_any_element()
+    frame.child(button).into_any_element()
 }
 
 /// Whether a one-line label `text_w` wide is cut off in a box `box_w` wide.
@@ -2384,7 +2208,7 @@ fn is_clipped(text_w: f32, box_w: f32) -> bool {
 
 /// `path` as the library names it: its root folder and the path below it,
 /// never a drive path.
-fn library_path(root: Option<&Path>, path: &Path) -> String {
+pub(crate) fn library_path(root: Option<&Path>, path: &Path) -> String {
     let name = |p: &Path| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned();
     match root.and_then(|r| Some((r, path.strip_prefix(r).ok()?))) {
         Some((r, rel)) if !rel.as_os_str().is_empty() => {
@@ -2402,7 +2226,6 @@ fn title_cell(
     tree: &Tree,
     entry: &Entry,
     ix: usize,
-    row_depth: usize,
     focus_tip: bool,
     ctx: &tree_view::TreeRowRenderCtx,
 ) -> AnyElement {
@@ -2415,7 +2238,7 @@ fn title_cell(
         .sum::<f32>()
         * ctx.nav_size;
     let min_box_w = tree.dock.shown
-        - (row_depth as f32 * css::STEP)
+        - tree.hierarchy.row_indent_px(ix, 0.0, css::STEP + css::GUIDE, None)
         - css::ROW_LEFT
         - css::ARROW_COL
         - css::ARROW_GAP
@@ -2489,7 +2312,7 @@ fn title_cell(
 
 // library-index.css #tree .tree-name (with .tree-new and summary > .tree-name):
 // a 1px accent border on the paper, 4px 6px padding, 5px radius.
-fn name_box_row(state: &Shell, row: &Row, renaming: bool, ix: usize) -> AnyElement {
+fn name_box_row(frame: gpui::Div, state: &Shell, row: &Row, renaming: bool, ix: usize) -> AnyElement {
     let p = crate::theme::palette();
     // A row's name starts after its 1 px border, the left pad, the chevron
     // column and its gap; the box's border and 4 px padding come out of that,
@@ -2524,16 +2347,7 @@ fn name_box_row(state: &Shell, row: &Row, renaming: bool, ix: usize) -> AnyEleme
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(state.tree_input.clone());
-    div()
-        .w_full()
-        .h(px(css::ROW))
-        .flex()
-        .items_center()
-        .overflow_hidden()
-        .children((0..row.depth).map(|_| div().flex_none().ml(px(css::STEP)).w(px(css::GUIDE)).h_full().bg(p.line)))
-        .child(lead)
-        .child(input)
-        .into_any_element()
+    frame.items_center().child(lead).child(input).into_any_element()
 }
 
 /// `search`: the library search box, and its results in the rows' place while
@@ -2554,32 +2368,10 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bo
         let owner = drag_owner.clone();
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
             if phase != DispatchPhase::Capture { return; }
-            let ctrl = ev.modifiers.control || ev.modifiers.platform;
+            let ctrl = crate::keys::primary_or_ctrl(&ev.modifiers);
             let need = owner.upgrade().is_some_and(|shell| {
                 let s = shell.read(cx);
-                let drag = s.tree.as_ref().is_some_and(|t| t.drag.is_some());
-                let over_peek = s.sidebar_preview_bounds(cx).is_some_and(|b| b.contains(&ev.position));
-                if s.is_search_results_shown() {
-                    let over_list = s.search.as_ref().is_some_and(|sr| {
-                        sr.hover_row.is_some()
-                            || sr.peek_pending.is_some()
-                            || sr.list_bounds.get().is_some_and(|b| b.contains(&ev.position))
-                    });
-                    drag || over_list
-                        || s.note_peek().read(cx).is_search_active()
-                        || (ctrl && s.sidebar_preview_bounds(cx).is_some())
-                        || over_peek
-                } else {
-                    s.tree.as_ref().is_some_and(|t| {
-                        t.drag.is_some()
-                            || t.preview.hovered.is_some()
-                            || t.preview.pending.is_some()
-                            || t.preview.active_note.is_some()
-                            || t.preview.leave_timer.is_some()
-                            || t.scroll.0.borrow().base_handle.bounds().contains(&ev.position)
-                    }) || (ctrl && s.sidebar_preview_bounds(cx).is_some())
-                        || over_peek
-                }
+                s.tree.as_ref().is_some_and(|t| t.drag.is_some()) || s.list_peek_wants(ev.position, ctrl, cx)
             });
             if !need {
                 return;
@@ -2594,19 +2386,15 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bo
                         s.tree_drag_end(None, window, cx);
                     }
                 }
-                let vw = f32::from(window.viewport_size().width);
-                if s.is_search_results_shown() {
-                    s.update_search_peek_hover(ev.position, ctrl, ev.pressed_button.is_some(), vw, cx);
-                } else {
-                    s.update_sidebar_preview_hover(
-                        ev.position,
-                        ctrl,
-                        ev.pressed_button.is_some(),
-                        vw,
-                        cx,
-                    );
-                }
+                s.hover_list_peek(ev.position, ctrl, ev.pressed_button.is_some(), window, cx);
             });
+        });
+        // A Ctrl+click opens the row's note; its preview must not follow.
+        let owner = drag_owner.clone();
+        window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture {
+                let _ = owner.update(cx, |s, _| s.stop_sidebar_wait());
+            }
         });
         let owner = drag_owner.clone();
         window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
@@ -2625,73 +2413,20 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bo
             if phase != DispatchPhase::Capture { return; }
             let need = owner.upgrade().is_some_and(|shell| {
                 let s = shell.read(cx);
-                if s.sidebar_preview_bounds(cx).is_some_and(|b| b.contains(&ev.position)) {
-                    return false;
-                }
-                if s.is_search_results_shown() {
-                    s.search.as_ref().is_some_and(|sr| {
-                        let in_list = sr.list_bounds.get().is_some_and(|b| b.contains(&ev.position));
-                        in_list
-                            && (sr.peek_pending.is_some()
-                                || s.note_peek().read(cx).is_search_active())
-                    })
-                } else {
-                    s.tree.as_ref().is_some_and(|t| {
-                        t.scroll.0.borrow().base_handle.bounds().contains(&ev.position)
-                            && (t.kb_tip
-                                || t.preview.pending.is_some()
-                                || t.preview.leave_timer.is_some()
-                                || t.preview.active_note.is_some()
-                                || s.is_sidebar_preview_open(cx))
-                    })
-                }
+                let pk = s.note_peek().read(cx);
+                !pk.card_bounds().is_some_and(|b| b.contains(&ev.position))
+                    && s.is_over_sidebar_list(ev.position)
+                    && (pk.is_sidebar_active()
+                        || s.tree.as_ref().is_some_and(|t| t.kb_tip || t.preview.is_waiting()))
             });
             if !need {
                 return;
             }
             let _ = owner.update(cx, |s, cx| {
-                if s.is_search_results_shown() {
-                    s.dismiss_search_peek(cx);
-                } else {
-                    s.dismiss_sidebar_preview(cx);
-                    if let Some(tree) = s.tree.as_mut() && tree.kb_tip {
-                        tree.kb_tip = false;
-                        cx.notify();
-                    }
-                }
-            });
-        });
-        let owner = drag_owner.clone();
-        window.on_modifiers_changed(move |ev: &ModifiersChangedEvent, window, cx| {
-            let ctrl = ev.modifiers.control || ev.modifiers.platform;
-            let need = owner.upgrade().is_some_and(|shell| {
-                let s = shell.read(cx);
-                if s.is_search_results_shown() {
-                    s.search.as_ref().is_some_and(|sr| {
-                        sr.hover_ctrl != ctrl
-                            && (sr.hover_row.is_some()
-                                || sr.peek_pending.is_some()
-                                || s.note_peek().read(cx).is_search_active())
-                    })
-                } else {
-                    s.tree.as_ref().is_some_and(|t| {
-                        t.preview.ctrl != ctrl
-                            && (t.preview.hovered.is_some()
-                                || t.preview.pending.is_some()
-                                || t.preview.active_note.is_some()
-                                || s.is_sidebar_preview_open(cx))
-                    })
-                }
-            });
-            if !need {
-                return;
-            }
-            let _ = owner.update(cx, |s, cx| {
-                let vw = f32::from(window.viewport_size().width);
-                if s.is_search_results_shown() {
-                    s.on_search_peek_modifiers(ev, vw, cx);
-                } else {
-                    s.on_sidebar_preview_modifiers(ev, vw, cx);
+                s.dismiss_list_peek(cx);
+                if let Some(tree) = s.tree.as_mut() && tree.kb_tip {
+                    tree.kb_tip = false;
+                    cx.notify();
                 }
             });
         });
@@ -2772,7 +2507,7 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bo
                 return;
             }
             if !m.control && !m.shift && !m.alt && !m.platform && ev.keystroke.key == "escape"
-                && (s.tree_drag_end(None, w, cx) || s.dismiss_sidebar_preview(cx) || s.exit_tree_focus_folder(cx))
+                && (s.tree_drag_end(None, w, cx) || s.dismiss_list_peek(cx) || s.exit_tree_focus_folder(cx))
             {
                 if let Some(tree) = s.tree.as_mut() { tree.kb_tip = false; }
                 cx.stop_propagation();

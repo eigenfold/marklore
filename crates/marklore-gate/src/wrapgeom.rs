@@ -1,6 +1,6 @@
 //! Geometry of wrapped text lines: where each shown row starts, where a
 //! place sits on it, and which place lies under a point. Used by the source
-//! view and the math box's input, on lines as they were last painted.
+//! view, math box and template input, on lines as they were last painted.
 
 use std::rc::Rc;
 
@@ -175,5 +175,23 @@ mod tests {
         // After repainting the 1-line buffer at rev 1, hit-testing succeeds.
         *painted.begin(1) = rows(1);
         assert_eq!(index_at(&buf, 1, 10.0), Some(0));
+    }
+
+    #[test]
+    fn painted_index_at_adds_line_start_and_clamps_to_current_line_length() {
+        use std::sync::Arc;
+
+        let buf = Buffer::new("line0\nline1".into());
+        // A longer layout exercises the final buffer clamp independently of row_end.
+        let text = "a".repeat(99);
+        let system = gpui::WindowTextSystem::new(Arc::new(gpui::TextSystem::new(Arc::new(gpui::NoopTextSystem))));
+        let run = gpui::TextRun { len: text.len(), ..Default::default() };
+        let w = Rc::new(system.shape_text(text.into(), px(16.0), &[run], None, None).unwrap().remove(0));
+        let line_h = px(20.0);
+        let bounds = Bounds::new(point(px(0.0), line_h), w.size(line_h));
+        let painted = [None, Some((bounds, w.clone()))];
+        let hit = |i| painted_index_at(&buf, line_h, &painted, point(w.unwrapped_layout.x_for_index(i), line_h));
+        assert_eq!(hit(3), Some(9));
+        assert_eq!(hit(99), Some(11));
     }
 }

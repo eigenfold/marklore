@@ -364,13 +364,13 @@ pub(crate) fn is_sync_dirty(
 /// editors are preserved as conflicts instead of being wiped.
 pub(crate) fn editor_dirty_for_sync(e: &Editor, cx: &App) -> bool {
     is_sync_dirty(
-        e.dirty,
+        e.is_dirty(),
         e.marked.is_some(),
         e.prop_card.editing.is_some(),
         e.math_pop.is_some(),
         e.index_view.as_ref().is_some_and(|ix| ix.title_edit.is_some()),
         e.modes.source.as_ref().is_some_and(|src| src.read(cx).marked.is_some()),
-        e.modes.source_pending,
+        e.modes.source_pending(),
     ) || e.image_box_typed(cx)
 }
 
@@ -868,6 +868,7 @@ impl Shell {
             })
             .collect();
         let plan = plan(&batch, &roots, &paths);
+        self.reread_lazy_headings(&batch, cx);
         let mut moved_pairs = Vec::new();
         let mut root_changed = false;
         for (ix, to) in &plan.moved {
@@ -883,6 +884,8 @@ impl Shell {
                     }
                     e.set_file_path_with_root(to, next_root, cx);
                 });
+                tab.invalidate_index_heading();
+                tab.sync_index_heading(cx);
                 self.attach_missing_library_index(&ed, cx);
             }
         }
@@ -1015,6 +1018,50 @@ impl Shell {
         .detach();
     }
 
+    /// Reads the headings of the index pages `batch` touched again, off the
+    /// UI thread, for tabs that have not loaded their page yet.
+    fn reread_lazy_headings(&self, batch: &Batch, cx: &mut Context<Self>) {
+        let touched = |path: &Path| {
+            batch.rescan
+                || batch.changes.iter().any(|c| {
+                    same_path(path, &c.path) || c.action != Action::Modified && is_within(&c.path, path)
+                })
+        };
+        let pages: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|t| t.is_index_page() && t.lazy_state().is_some_and(|st| st.file_draft.is_none()))
+            .filter(|t| touched(&t.path))
+            .map(|t| (t.id, t.path.clone(), self.library_root_for(&t.path).map(Path::to_path_buf)))
+            .collect();
+        if pages.is_empty() {
+            return;
+        }
+        let read = cx.background_executor().spawn(async move {
+            pages
+                .into_iter()
+                .map(|(id, path, root)| {
+                    let heading = marklore_core::library::leading_heading_in(root.as_deref(), &path);
+                    (id, path, heading)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let headings = read.await;
+            let _ = this.update(cx, |shell, cx| {
+                for (id, path, heading) in headings {
+                    if let Some(tab) = shell.tabs.iter_mut().find(|t| t.id == id && t.is_lazy() && t.path == path)
+                        && tab.index_heading != heading
+                    {
+                        tab.index_heading = heading;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Checks external changes on disk for all open notes when the window gains
     /// focus, throttled by `FOCUS_CHECK_THROTTLE` (`src/app.js:3577`).
     pub(crate) fn check_disk_on_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1118,7 +1165,7 @@ impl Shell {
             self.disk.missing.remove(&id);
         }
         let decision = decide(&disk, &base, changed);
-        let name = self.tabs[ix].path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let name = crate::tabbar_ext::tab_display_name(&self.tabs[ix]);
         let first_missing = matches!(decision, Decision::Missing) && !manual && self.disk.missing.insert(id);
         let toast = disk_refresh_toast(&decision, &name, manual, active, first_missing);
         match decision {
@@ -1128,6 +1175,7 @@ impl Shell {
             Decision::Reload => {
                 let Disk::Text(text) = disk else { return };
                 reload_keeping_place(&ed, text, window, cx);
+                self.tabs[ix].sync_index_heading(cx);
                 self.disk.conflicts.remove(&id);
                 if active {
                     // The outline follows the note's new headings.
@@ -2411,6 +2459,34 @@ mod tests {
             .unwrap();
         assert!(watched_after.is_empty(), "outside dir watches should stop after closing last tab: {watched_after:?}");
         assert!(polled_after.is_empty(), "outside badge polling should stop after closing last tab: {polled_after:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn missing_disk_toast_names_index_page_by_its_folder_display_name() {
+        let dir = std::env::temp_dir().join(format!("marklore-extsync-index-toast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("titled");
+        std::fs::create_dir_all(&folder).unwrap();
+        let idx = folder.join("_目录.md");
+        std::fs::write(&idx, "# Own heading\n\n- [A](a.md)\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell
+            .update(&mut cx, |s, window, cx| {
+                let ed = crate::editor::state_tests::test_editor(idx.clone(), "# Own heading\n\n- [A](a.md)\n", cx);
+                let ix = s.insert_tab(idx.clone(), ed.clone(), false, cx);
+                s.activate(ix, window, cx);
+                s.apply_disk_inner(ed.entity_id(), Disk::Missing, true, window, cx);
+                assert_eq!(
+                    s.toast.as_ref().map(|t| t.message.as_str()),
+                    Some("保留当前内容：Own heading 已不在磁盘上")
+                );
+            })
+            .unwrap();
+        drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

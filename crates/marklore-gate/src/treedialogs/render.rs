@@ -1,19 +1,19 @@
 use gpui::prelude::*;
 use gpui::{
-    Anchor, AnchoredPositionMode, AnyElement, Context, KeyDownEvent, MouseButton, Window, anchored,
-    canvas, deferred, div, px,
+    AnyElement, Context, KeyDownEvent, MouseButton, Window, deferred, div, px,
 };
 use marklore_core::i18n::{is_en, t, t_plural, tf};
 use marklore_core::treeops;
 
-use crate::ctxmenu::{EDGE, MenuRow, PAD, edge_menu_index, menu_separator, place_menu, step_menu_index};
+use crate::ctxmenu::{MenuRow, edge_menu_index, menu_panel, menu_separator, place_menu, step_menu_index};
 use crate::dialog::{
     ButtonTone, Dialog, ModalDialog, ModalFrame, ModalPlacement, modal_button,
     modal_danger_text_button, modal_footer, modal_split_footer,
 };
 use crate::find::SearchField;
+use crate::floating::{mount_in_window, record_bounds};
 use crate::shell::Shell;
-use crate::shell_style::ui_font;
+use crate::shell_style::elevation;
 
 use super::*;
 
@@ -22,31 +22,9 @@ pub(super) fn render_tree_menu(this_shell: &Shell,
     cx: &mut Context<Shell>,
 ) -> Option<AnyElement> {
     let menu = this_shell.tree_menu.as_ref()?;
-    let p = crate::theme::palette();
     let (menu_w, sz) = tree_menu_size(&menu.items);
     let origin = place_menu(menu.pos, sz, window.viewport_size());
-    let bounds_cell = menu.bounds.clone();
-
-    let md = crate::shell_style::typography::CHROME_MD;
-    let mut panel = crate::shell_style::elevation::apply_depth(
-        div()
-            .id("tree-ctx-menu")
-            .occlude()
-            .w(px(menu_w))
-            .py(px(PAD))
-            .bg(p.paper)
-            .rounded(px(crate::shell_style::radius::MD))
-            .font(ui_font(cx))
-            .text_size(px(md.size))
-            .line_height(px(md.line_height))
-            .text_color(p.ink),
-        crate::shell_style::elevation::Elevation::L2,
-        crate::theme::current(),
-    )
-    .flex()
-    .flex_col()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+    let mut panel = menu_panel("tree-ctx-menu", cx).w(px(menu_w));
 
     for (ix, entry) in menu.items.iter().enumerate() {
         match entry {
@@ -98,24 +76,7 @@ pub(super) fn render_tree_menu(this_shell: &Shell,
         }
     }
 
-    panel = panel.child(
-        canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                bounds_cell.set(Some(bounds));
-                #[cfg(feature = "shot")]
-                crate::chromefont::record(
-                    "tree-menu",
-                    window.text_style().font_family.as_ref(),
-                    false,
-                );
-                #[cfg(not(feature = "shot"))]
-                let _ = window;
-            },
-        )
-        .absolute()
-        .size_full(),
-    );
+    panel = panel.child(record_bounds(menu.bounds.clone(), Some("tree-menu")));
 
     let el = div()
         .absolute()
@@ -162,17 +123,7 @@ pub(super) fn render_tree_menu(this_shell: &Shell,
             s.close_tree_menu(true, w, cx);
         }))
         .on_key_down(|_, _, cx| cx.stop_propagation())
-        .child(
-            deferred(
-                anchored()
-                    .position_mode(AnchoredPositionMode::Window)
-                    .position(origin)
-                    .anchor(Anchor::TopLeft)
-                    .snap_to_window_with_margin(px(EDGE))
-                    .child(panel),
-            )
-            .with_priority(2),
-        );
+        .child(mount_in_window(origin, elevation::z::FLOAT_MENU, panel));
 
     Some(el.into_any_element())
 }

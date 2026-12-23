@@ -4,7 +4,7 @@ use std::ops::Range;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, CursorStyle, Entity, Focusable as _, MouseButton, Render,
-    Subscription, WeakEntity, Window, canvas, div, px,
+    Subscription, WeakEntity, Window, div, px,
 };
 use marklore_core::edit::TextPath;
 
@@ -858,16 +858,7 @@ fn render_find_bar_in_editor(
             #[cfg(not(feature = "shot"))]
             d
         })
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, _, _| {
-                    bar_bounds_cell.set(Some(bounds));
-                },
-            )
-            .absolute()
-            .size_full(),
-        );
+        .child(crate::floating::record_bounds(bar_bounds_cell, None));
 
     Some(
         gpui::deferred(bar)

@@ -22,7 +22,7 @@ use marklore_core::i18n::{Lang, lang, t, tf};
 
 use super::keys::{
     self, BarBtnTone, ReviewFocus, ReviewScrollDir, action_shell, bar_btn, bar_btn_styled,
-    bar_color_for, bar_icon_btn, click_shell, key_shell, measure, more_btn, note_pill, seg_btn,
+    bar_color_for, bar_icon_btn, click_shell, key_shell, more_btn, note_pill, seg_btn,
     state_pill, with_shot_probe,
 };
 use super::{
@@ -42,7 +42,7 @@ use super::review_doc::{
 };
 use crate::ctxmenu::{ListEdge, ListStep, MenuRow, step_list_cursor};
 use crate::editor::Editor;
-use crate::floating::{Align, FloatSpec, Side, mount_in_window, place_floating};
+use crate::floating::{Align, FloatSpec, Side, mount_in_window, place_floating, record_bounds};
 use crate::history::NavAnchor;
 use crate::icons::{self, Icon};
 use crate::linkpreview::{
@@ -1201,7 +1201,7 @@ impl Proposals {
                 }
             }))
             .on_click(click_shell(&weak, |s, window, cx| s.toggle_proposals_menu(window, cx)))
-            .child(measure(anchor))
+            .child(record_bounds(anchor, None))
             .child(
                 div()
                     .absolute()
@@ -1283,7 +1283,7 @@ impl Proposals {
                 let _ = weak.update(cx, |s, cx| on_dismiss(s, w, cx));
             }
         })
-        .child(measure(bounds_cell));
+        .child(record_bounds(bounds_cell, None));
         mount_in_window(origin, elevation::z::FLOAT_MENU, popup)
     }
 
@@ -1834,7 +1834,7 @@ impl Proposals {
                 .child(reject_one)
                 .child(
                     more_btn("proposal-reject-one-more", t("拒绝这处的选项"), single || self.busy, !single && !self.busy && bf == Some(ReviewFocus::RejectOneMore))
-                        .child(measure(self.reject_one_bounds.clone()))
+                        .child(record_bounds(self.reject_one_bounds.clone(), None))
                         .when(!single && !self.busy, |d| {
                             d.on_click(click_shell(&weak, |s, window, cx| {
                                 s.toggle_proposal_reject_menu(RejectScope::One, window, cx);
@@ -1885,7 +1885,7 @@ impl Proposals {
                 )
                 .child(
                     more_btn("proposal-reject-all-more", t("全部拒绝的选项"), self.busy, !self.busy && bf == Some(ReviewFocus::RejectAllMore))
-                        .child(measure(self.reject_all_bounds.clone()))
+                        .child(record_bounds(self.reject_all_bounds.clone(), None))
                         .when(!self.busy, |d| {
                             d.on_click(click_shell(&weak, |s, window, cx| {
                                 s.toggle_proposal_reject_menu(RejectScope::All, window, cx);

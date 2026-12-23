@@ -32,7 +32,7 @@ use marklore_core::edit::{Caret, TextPath};
 use marklore_core::i18n::{t, t_plural, tf};
 
 use crate::editor::Editor;
-use crate::floating::{Align, FloatSpec, Side, place_floating};
+use crate::floating::{Align, FloatSpec, Side, place_floating, record_bounds};
 use crate::icons::{self, Icon};
 use crate::settings_ui::TemplateInput;
 use crate::shell::Shell;
@@ -40,7 +40,7 @@ use crate::shell_style::{elevation, layout, radius, space, typography, ui_font};
 use crate::tooltip::Tooltip;
 use crate::watch::Watcher;
 
-use keys::{CardFocus, PanelFocus, ReviewScrollDir, measure};
+use keys::{CardFocus, PanelFocus, ReviewScrollDir};
 use positions::Positions;
 
 actions!(
@@ -415,8 +415,8 @@ impl AiMarks {
     }
 
     fn positions<'a>(&'a mut self, id: EntityId, ed: &Editor) -> &'a mut Positions {
-        if self.positions.as_ref().is_none_or(|(old, rev, _)| *old != id || *rev != ed.doc_rev) {
-            self.positions = Some((id, ed.doc_rev, Positions::new(&ed.doc)));
+        if self.positions.as_ref().is_none_or(|(old, rev, _)| *old != id || *rev != ed.doc_rev()) {
+            self.positions = Some((id, ed.doc_rev(), Positions::new(&ed.doc)));
         }
         &mut self.positions.as_mut().unwrap().2
     }
@@ -496,7 +496,7 @@ impl Shell {
         let info = editor.as_ref().map(|editor| {
             let ed = editor.read(cx);
             let reviewing = self.ai_marks.proposals.read(cx).is_reviewing(editor.entity_id());
-            (editor.entity_id(), ed.doc_rev, ed.is_diff() || ed.modes.is_source() || reviewing)
+            (editor.entity_id(), ed.doc_rev(), ed.is_diff() || ed.modes.is_source() || reviewing)
         });
         let placed = info.map(|(id, rev, hidden)| (id, rev, self.ai_marks.generation, hidden));
         if placed != self.ai_marks.placed || file_changed {
@@ -607,7 +607,7 @@ impl Shell {
         let selection = target.selection.clone().and_then(|(rev, a, b)| {
             let editor = self.editor()?.clone();
             let ed = editor.read(cx);
-            if ed.doc_rev != rev {
+            if ed.doc_rev() != rev {
                 return None;
             }
             let p = self.ai_marks.positions(editor.entity_id(), ed);
@@ -1064,7 +1064,7 @@ impl Shell {
                     s.open_ai_marks_panel(window, cx);
                 }
             }))
-            .child(measure(self.ai_marks.button_bounds.clone()))
+            .child(record_bounds(self.ai_marks.button_bounds.clone(), None))
             .when(count > 0 || answered || working, |d| {
                 let size = if count > 0 { BADGE_SIZE } else { space::S2 };
                 d.child(div().absolute().right_0().top_0()
@@ -1126,7 +1126,7 @@ impl Shell {
                     s.close_ai_marks(false, window, cx);
                 }
             }))
-            .child(measure(self.ai_marks.bounds.clone()));
+            .child(record_bounds(self.ai_marks.bounds.clone(), None));
         let overlay = if panel {
             popup
                 .child(crate::smooth_scroll::wheel_for_handle(

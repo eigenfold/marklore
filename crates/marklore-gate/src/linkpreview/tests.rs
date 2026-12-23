@@ -656,8 +656,8 @@ mod suite {
     }
 
     #[test]
-    fn list_peek_hover_policy_preserves_card_clicks_explicit_mode_and_list_or_card_rule() {
-        use super::super::{list_peek_hover_blocked, list_peek_pointer_inside};
+    fn list_peek_hover_policy_preserves_card_clicks_and_explicit_mode() {
+        use super::super::list_peek_hover_blocked;
 
         // Pressing/dragging inside the preview card never dismisses Explicit or Ctrl-hover previews.
         assert!(!list_peek_hover_blocked(true, false, false, false, true, true));
@@ -674,25 +674,22 @@ mod suite {
         // Modal/menu or sidebar drag/resize always blocks both.
         assert!(list_peek_hover_blocked(true, false, true, false, false, true));
         assert!(list_peek_hover_blocked(true, false, false, true, false, true));
-
-        // Pointer over list OR card stays inside; outside both starts leave grace.
-        assert!(list_peek_pointer_inside(true, false));
-        assert!(list_peek_pointer_inside(false, true));
-        assert!(list_peek_pointer_inside(true, true));
-        assert!(!list_peek_pointer_inside(false, false));
     }
 
     #[test]
     fn list_rows_keep_their_hover_while_their_card_is_open() {
         use super::super::{PeekListRow, PeekSourceKind, peek_list_row, row_lit};
 
-        let tree = PeekSourceKind::TreeRow;
+        let tree = PeekSourceKind::TreeRow { path: "a.md".into() };
         let search = PeekSourceKind::SearchResult { row: 3 };
         let backlink = PeekSourceKind::BacklinkEntry { block_ix: 2, entry_ix: 1 };
         let prose = PeekSourceKind::ProseLink { href: "a.md".into() };
-        assert_eq!(peek_list_row(true, Some(&tree)), Some(PeekListRow::Tree));
+        // The tree asks for the note's path instead (`NotePeek::tree_row`).
+        assert_eq!(peek_list_row(true, Some(&tree)), None);
         assert_eq!(peek_list_row(true, Some(&search)), Some(PeekListRow::Search(3)));
         assert_eq!(peek_list_row(true, Some(&backlink)), Some(PeekListRow::Backlink(2, 1)));
+        let contents = PeekSourceKind::ContentsRow { list: gpui::EntityId::from(1u64), key: "a".into() };
+        assert_eq!(peek_list_row(true, Some(&contents)), None);
         // Body links mark their source in the text, not as a row; a closed card marks nothing.
         assert_eq!(peek_list_row(true, Some(&prose)), None);
         assert_eq!(peek_list_row(false, Some(&search)), None);
@@ -702,10 +699,83 @@ mod suite {
         let open = peek_list_row(true, Some(&search));
         assert!(row_lit(false, open, PeekListRow::Search(3)));
         assert!(!row_lit(false, open, PeekListRow::Search(4)));
-        assert!(!row_lit(false, open, PeekListRow::Tree));
         assert!(row_lit(true, None, PeekListRow::Search(4)));
         // The card closed: only the pointer lights a row.
         assert!(!row_lit(false, None, PeekListRow::Search(3)));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_press_a_menu_or_a_shortcut_ends_the_normal_link_hover_wait() {
+        use gpui::{Modifiers, MouseButton, VisualTestContext};
+
+        let dir = std::env::temp_dir().join(format!("marklore-prose-hover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("here.md");
+        std::fs::write(&path, "# Here\n\nSee [this note](here.md).\n").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            crate::find::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |w, cx| {
+            w.set_scroll_layers(false);
+            crate::shell::Shell::new(Some(path), Default::default(), style, "test-hover", 100, settings, w, cx)
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
+        vcx.run_until_parked();
+        let pending = |vcx: &mut VisualTestContext| vcx.update(|_, cx| ed.read(cx).prose_peek.has_pending());
+        let hover = |vcx: &mut VisualTestContext| {
+            vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+            let pos = vcx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                let (bounds, layout) = &ed.read(cx).painted[&TextPath::top(1)];
+                bounds.origin + layout.rects(layout.links[0].0.clone())[0].center()
+            });
+            vcx.simulate_mouse_move(pos, None, Modifiers::default());
+            assert!(pending(vcx));
+            pos
+        };
+        let stays_closed = |vcx: &mut VisualTestContext| {
+            vcx.executor().advance_clock(DEFAULT_DELAY * 2);
+            vcx.run_until_parked();
+            assert!(!pending(vcx));
+            assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()));
+        };
+
+        hover(vcx);
+        vcx.executor().advance_clock(DEFAULT_DELAY * 2);
+        vcx.run_until_parked();
+        assert!(vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_prose_active()));
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.dismiss_link_preview(false, cx)));
+
+        for button in [MouseButton::Left, MouseButton::Right] {
+            let pos = hover(vcx);
+            vcx.simulate_mouse_down(pos, button, Modifiers::default());
+            assert!(!pending(vcx));
+            vcx.simulate_mouse_up(pos, button, Modifiers::default());
+            stays_closed(vcx);
+        }
+        assert!(vcx.update(|_, cx| ed.read(cx).ctx_menu.is_some()));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_ctx_menu(true, w, cx)));
+        hover(vcx);
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_ctx_menu(point(px(40.0), px(500.0)), w, cx)));
+        stays_closed(vcx);
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_ctx_menu(true, w, cx)));
+        hover(vcx);
+        vcx.simulate_modifiers_change(Modifiers { control: true, ..Default::default() });
+        assert!(pending(vcx));
+        vcx.simulate_keystrokes("ctrl-f");
+        assert!(!pending(vcx));
+        stays_closed(vcx);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(feature = "shot")]
@@ -716,7 +786,7 @@ mod suite {
             ed.update(cx, |ed, cx| {
                 ed.apply_document_text("a[^x]\n\n[^x]: note\n".into(), false, cx);
                 let live = super::super::LivePreviewDoc::of(ed, false);
-                assert_eq!((live.doc.blocks.len(), live.doc_rev), (2, ed.doc_rev));
+                assert_eq!((live.doc.blocks.len(), live.doc_rev), (2, ed.doc_rev()));
                 assert!(live.footnotes.is_def_block(1), "the definition of the new text is known");
             });
         });

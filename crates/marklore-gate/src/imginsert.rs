@@ -830,7 +830,7 @@ impl Editor {
         }
         self.img_insert.picking = true;
         self.img_insert.refresh_busy();
-        let expected_rev = self.doc_rev;
+        let expected_rev = self.doc_rev();
         let expected_source = src_target.as_ref().map(|src| {
             let view = src.read(cx);
             (src.entity_id(), view.edit_revision(), view.buf.sel())
@@ -886,7 +886,7 @@ impl Editor {
                         let view = src.read(cx);
                         src.entity_id() == *id && view.edit_revision() == *rev && view.buf.sel() == *range
                     }
-                    (None, None) => e.editable && e.doc_rev == expected_rev && e.caret == expected_caret.0 && e.anchor == expected_caret.1,
+                    (None, None) => e.editable && e.doc_rev() == expected_rev && e.caret == expected_caret.0 && e.anchor == expected_caret.1,
                     _ => false,
                 };
                 if !same_target || e.file != note_path {
@@ -1253,7 +1253,7 @@ mod tests {
             let to = root.join("New").join("b.md");
             let ed = s.make_editor(from.clone(), "body".into(), Some(root.clone()), cx);
             s.insert_tab(from.clone(), ed.clone(), false, cx);
-            s.tree_op_queue.push_back(TreeOpJob::ImportAssets {
+            s.tree_queue.push_back(TreeOpJob::ImportAssets {
                 editor: ed.downgrade(),
                 note: from.clone(),
                 start: Box::new(|_, _, _| unreachable!("only its note is looked at")),
@@ -1270,7 +1270,7 @@ mod tests {
             ];
             s.on_disk_batch(crate::watch::Batch { renames, ..Default::default() }, window, cx);
             assert_eq!(ed.read(cx).file, to);
-            let Some(TreeOpJob::ImportAssets { note, .. }) = s.tree_op_queue.pop_front() else {
+            let Some(TreeOpJob::ImportAssets { note, .. }) = s.tree_queue.pop_front() else {
                 panic!("the insert still waits");
             };
             assert_eq!(image_job_target(&note, &ed.read(cx).file, true), ImageTarget::Note(to.clone()));

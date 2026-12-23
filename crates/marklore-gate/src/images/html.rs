@@ -8,7 +8,7 @@ use marklore_core::rawview::Align;
 
 use crate::textblock::TextStyle;
 
-use super::imgdecode::{DecodeTarget, ImageProblem};
+use crate::imgdecode::{DecodeTarget, ImageProblem};
 use super::{
     IMG_GAP_Y, ImageContext, ImageKey, ImageLookup, ImagePaint, LoadSource, LocalProblemCard,
     PaintImage, placeholder_size, render_local_problem_card, resolve_for_display,
