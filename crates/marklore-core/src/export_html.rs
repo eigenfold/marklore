@@ -816,7 +816,7 @@ pub(super) fn render_html_block(
             continue;
         }
         i += 1;
-        state.emit_tag(part, at, never_closed, false, &mut out, None, ctx);
+        state.emit_tag(part, at, never_closed, false, &mut out, false, ctx);
     }
     out.push_str(&escape_html(&decode_entities(&trimmed[text_start..])));
     if out.trim().is_empty() {
@@ -2067,7 +2067,7 @@ impl HtmlBlockState {
         force_open: bool,
         in_link: bool,
         out: &mut String,
-        left_out: Option<&mut Vec<String>>,
+        note_left_out: bool,
         ctx: &mut ExportContext<'_>,
     ) {
         let trimmed = raw.trim();
@@ -2078,6 +2078,7 @@ impl HtmlBlockState {
             out.push_str(&escape_html(&decode_entities(raw)));
             return;
         };
+        let left_out = note_left_out.then_some(&mut ctx.left_out_closers);
         if !self.step_tag(closing, name.clone(), self_close, at, in_link, out, left_out) {
             return;
         }

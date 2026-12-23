@@ -2556,7 +2556,7 @@ fn render_inlines_with(
                         closed_folds.binary_search(&i).is_err(),
                         link_depth > 0,
                         &mut out,
-                        Some(&mut ctx.left_out_closers),
+                        true,
                         ctx,
                     );
                 }
