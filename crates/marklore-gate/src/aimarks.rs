@@ -32,8 +32,9 @@ use marklore_core::edit::{Caret, TextPath};
 use marklore_core::i18n::{t, t_plural, tf};
 
 use crate::editor::Editor;
-use crate::floating::{Align, FloatSpec, Side, place_floating, record_bounds};
+use crate::floating::{Align, BoundsCell, FloatSpec, Side, place_floating, record_bounds, record_scroll_bounds};
 use crate::icons::{self, Icon};
+use crate::linkpreview::{ContentsRow, ContentsSurface};
 use crate::settings_ui::TemplateInput;
 use crate::shell::Shell;
 use crate::shell_style::{elevation, layout, radius, space, typography, ui_font};
@@ -255,6 +256,8 @@ struct Card {
 pub(crate) struct AiMarks {
     store: Store,
     records: Vec<Mark>,
+    /// The marked notes that were not on the disk at the last refresh.
+    missing: HashSet<PathBuf>,
     /// The active document and store revisions used to install its spans.
     generation: u64,
     placed: Option<(EntityId, u64, u64, bool)>,
@@ -300,6 +303,12 @@ fn store_file(file: &Path) -> PathBuf {
 
 fn same_note(a: &Path, b: &Path) -> bool {
     marklore_core::backlinks::same_path(&store_file(a), &store_file(b))
+}
+
+/// Which of `files` are not there. Asks the disk, so it belongs on a
+/// background thread.
+fn missing_notes<'a>(files: impl Iterator<Item = &'a PathBuf>) -> HashSet<PathBuf> {
+    files.collect::<HashSet<_>>().into_iter().filter(|file| !file.is_file()).cloned().collect()
 }
 
 impl AiMarks {
@@ -363,10 +372,16 @@ impl AiMarks {
 
         let shell = cx.weak_entity();
         let proposals = cx.new(|cx| review::Proposals::new(store.clone(), shell, cx));
-        cx.observe(&proposals, |_, _, cx| cx.notify()).detach();
+        cx.observe(&proposals, |s, proposals, cx| {
+            if !s.ai_marks.panel && !proposals.read(cx).is_menu_open() {
+                s.close_marks_peek(cx);
+            }
+            cx.notify();
+        }).detach();
         Self {
             store,
             records: Vec::new(),
+            missing: HashSet::new(),
             generation: 0,
             placed: None,
             positions: None,
@@ -402,6 +417,11 @@ impl AiMarks {
         &self.store
     }
 
+    /// Whether the panel, a mark's card or a popup of the proposals is open.
+    pub(crate) fn has_popup(&self, cx: &App) -> bool {
+        self.panel || self.card.is_some() || self.proposals.read(cx).has_popup()
+    }
+
     fn count(&self) -> usize {
         self.records.iter().filter(|m| m.state == State::Open).count()
     }
@@ -431,9 +451,21 @@ impl Shell {
         self.ai_marks.proposals.update(cx, |p, cx| p.refresh(cx));
         let store = self.ai_marks.store.clone();
         self.ai_marks.refresh_task = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { marks::snapshot(&store) }).await;
+            let result = cx.background_executor().spawn(async move {
+                marks::snapshot(&store).map(|snapshot| {
+                    let missing = missing_notes(snapshot.marks.iter().map(|mark| &mark.file));
+                    (snapshot, missing)
+                })
+            }).await;
             let _ = this.update_in(cx, |s, window, cx| match result {
-                Ok(snapshot) => s.take_ai_marks(snapshot, window, cx),
+                Ok((snapshot, missing)) => {
+                    if s.ai_marks.missing != missing {
+                        s.ai_marks.missing = missing;
+                        s.close_marks_peek(cx);
+                        cx.notify();
+                    }
+                    s.take_ai_marks(snapshot, window, cx);
+                }
                 Err(error) => crate::log(&format!("AI marks: {error}")),
             });
         }));
@@ -466,10 +498,42 @@ impl Shell {
         if changed && self.ai_marks.panel {
             let order = self.ai_marks_panel_order();
             self.ai_marks.panel_focus = keys::reconcile_focus(&order, self.ai_marks.panel_focus.as_ref(), true);
+            self.close_marks_peek(cx);
         }
         if changed {
             cx.notify();
         }
+    }
+
+    /// The preview of the note at `path`, which the row `key` of the marks
+    /// popup painted at `popup` names, and whether its card is open.
+    fn marks_note_peek(&self, key: &str, path: &Path, popup: &BoundsCell, cx: &App) -> Option<(ContentsRow, bool)> {
+        let (peek, list) = (self.note_peek(), self.ai_marks.proposals.entity_id());
+        let root = self.library_root_for(path).map(Path::to_path_buf);
+        let row = ContentsRow::new(peek, list, key, path, root, cx)?
+            .in_popup(ContentsSurface::AiMarks, popup.clone(), None, false);
+        Some((row, peek.read(cx).contents_row(list) == Some(key)))
+    }
+
+    /// Whether `pos` is on the card opened from a marks popup: a press there
+    /// is not outside the popup.
+    fn is_over_marks_peek(&self, pos: Point<Pixels>, cx: &App) -> bool {
+        let peek = self.note_peek().read(cx);
+        peek.is_surface_active(ContentsSurface::AiMarks) && peek.contains_pointer(pos)
+    }
+
+    /// Closes the card opened from a marks popup, once this update is over: a
+    /// popup is also dropped while the window is drawn. A dialog of the card
+    /// itself drops the popup too, and keeps the card until it is answered.
+    fn close_marks_peek(&self, cx: &mut Context<Self>) {
+        let peek = self.note_peek().clone();
+        cx.defer(move |cx| {
+            peek.update(cx, |p, cx| {
+                if !p.has_modal() {
+                    p.close_contents_surface(ContentsSurface::AiMarks, cx);
+                }
+            });
+        });
     }
 
     /// Called on active editor notifications and tab changes. Anchor
@@ -661,6 +725,7 @@ impl Shell {
     }
 
     fn show_ai_card(&mut self, card: Card, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_marks_peek(cx);
         self.ai_marks.panel = false;
         self.ai_marks.panel_focus = None;
         self.ai_marks.bounds.set(None);
@@ -800,6 +865,7 @@ impl Shell {
         }
         self.close_tree_menu(false, window, cx);
         self.close_tab_menu(false, window, cx);
+        self.close_marks_peek(cx);
         self.ai_marks.proposals.update(cx, |p, cx| p.set_menu_open(false, cx));
         self.ai_marks.card = None;
         self.ai_marks.card_focus = None;
@@ -867,6 +933,7 @@ impl Shell {
         self.ai_marks.card_focus = None;
         self.ai_marks.bounds.set(None);
         if open {
+            self.close_marks_peek(cx);
             if restore {
                 self.restore_focus(window, cx);
             }
@@ -1086,6 +1153,7 @@ impl Shell {
             self.ai_marks.card = None;
             self.ai_marks.panel = false;
             self.ai_marks.bounds.set(None);
+            self.close_marks_peek(cx);
             return None;
         }
         let view = window.viewport_size();
@@ -1122,13 +1190,15 @@ impl Shell {
         let trigger = self.ai_marks.button_bounds.clone();
         popup = popup
             .on_mouse_down_out(cx.listener(move |s, event: &gpui::MouseDownEvent, window, cx| {
-                if !panel || trigger.get().is_none_or(|b| !b.contains(&event.position)) {
+                let on_trigger = panel && trigger.get().is_some_and(|b| b.contains(&event.position));
+                if !on_trigger && !s.is_over_marks_peek(event.position, cx) {
                     s.close_ai_marks(false, window, cx);
                 }
-            }))
-            .child(record_bounds(self.ai_marks.bounds.clone(), None));
+            }));
+        let bounds = self.ai_marks.bounds.clone();
         let overlay = if panel {
             popup
+                .child(record_scroll_bounds(bounds, self.ai_marks.panel_scroll.clone()))
                 .child(crate::smooth_scroll::wheel_for_handle(
                     "ai-marks-smooth",
                     self.ai_marks.panel_scroll.clone(),
@@ -1136,7 +1206,8 @@ impl Shell {
                 ))
                 .into_any_element()
         } else {
-            crate::smooth_scroll::smooth_div("ai-marks-smooth", popup).into_any_element()
+            crate::smooth_scroll::smooth_div("ai-marks-smooth", popup.child(record_bounds(bounds, None)))
+                .into_any_element()
         };
         Some(deferred(anchored()
             .position_mode(AnchoredPositionMode::Window)
@@ -1307,7 +1378,7 @@ impl Shell {
             });
             return None;
         }
-        self.ai_marks.proposals.read(cx).render_overlay(window, cx)
+        self.ai_marks.proposals.read(cx).render_overlay(self, window, cx)
     }
 
     pub(crate) fn has_proposal_bar(&self, cx: &App) -> bool {
@@ -2128,9 +2199,20 @@ impl Shell {
         }
         for (file, marks) in groups {
             let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let key = format!("ai-marks-note:{}", file.display());
+            let (peek, peek_open) = (!self.ai_marks.missing.contains(file))
+                .then(|| self.marks_note_peek(&key, file, &self.ai_marks.bounds, cx))
+                .flatten()
+                .map_or((None, false), |(row, open)| (Some(row), open));
             items.push(
                 div()
+                    .id(SharedString::from(key))
+                    .debug_selector(|| format!("ai-marks-note:{name}"))
+                    .relative()
                     .flex_none()
+                    .rounded(px(radius::SM))
+                    .when(peek_open, |d| d.bg(p.hover))
+                    .when_some(peek, |d, row| row.follow(d))
                     .pt(px(space::S1))
                     .px(px(space::S1))
                     .text_size(px(xs.size))
@@ -2899,5 +2981,198 @@ mod tests {
         assert!(vcx.update(|_, cx| shell.read(cx).ai_marks.lost.is_empty()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The panel's heading of a note previews it; a mark, and the heading of a
+    /// note that is gone, do not, nor does a page behind the panel.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn panel_note_headings_preview_and_the_page_behind_does_not() {
+        use super::{Bounds, HashSet, MouseButton, Pixels, Shell, bind_keys, point, px, store_file};
+        use crate::indexview::IndexSlot;
+        use crate::linkpreview::ContentsSurface;
+        use crate::shell_style::motion;
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, TouchPhase, VisualTestContext, size};
+        use std::path::PathBuf;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(
+            marklore_core::paths::canonical_temp_dir().join(format!("marklore-aimarks-peek-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let lib = dir.0.join("Notes");
+        std::fs::create_dir_all(&lib).unwrap();
+        let index = lib.join("_目录.md");
+        std::fs::write(&index, "# Notes\n\n- [A](a.md)\n- [B](b.md)\n").unwrap();
+        std::fs::write(lib.join("a.md"), "# Alpha\n\nAlpha text.\n").unwrap();
+        std::fs::write(lib.join("b.md"), "# Beta\n\nBeta text.\n").unwrap();
+        let marked = store_file(&lib.join("b.md"));
+        let gone = store_file(&lib.join("gone.md"));
+
+        let store = Store::new(dir.0.join("ai"));
+        store.write_access(&serde_json::json!({"libraries": [{"path": lib}]})).unwrap();
+        for (file, id) in [(&marked, "m1"), (&gone, "m2")] {
+            store
+                .change_marks(file, |list| {
+                    list.push(serde_json::json!({"id": id, "quote": "Beta text.", "text": "Explain this"}));
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = dir.0.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            Shell::new(Some(index), Default::default(), style, "test-aimarks-peek", 100, settings_path, window, cx)
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.ai_marks.watcher = None;
+                s.ai_marks.store = store.clone();
+                s.ai_marks.proposals.update(cx, |p, cx| p.set_store(store.clone(), cx));
+                s.refresh_ai_marks(w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+
+        let ctrl = Modifiers { control: true, ..Default::default() };
+        let beside = point(px(2.0), px(2.0));
+        let rest = |vcx: &mut VisualTestContext, time| {
+            vcx.executor().advance_clock(time);
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+        };
+        let hover = |vcx: &mut VisualTestContext, at| {
+            vcx.simulate_mouse_move(beside, None, Modifiers::default());
+            vcx.simulate_mouse_move(at, None, ctrl);
+            rest(vcx, motion::LINK_PREVIEW_CTRL);
+        };
+        let shown = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| {
+                let pk = shell.read(cx).note_peek().read(cx);
+                pk.is_visible().then(|| pk.contents_surface())
+            })
+        };
+        let has_panel = |vcx: &mut VisualTestContext| vcx.update(|_, cx| shell.read(cx).ai_marks.panel);
+        let open_panel = |vcx: &mut VisualTestContext| {
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_ai_marks_panel(w, cx)));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+        };
+        let overlaps = |a: Bounds<Pixels>, b: Bounds<Pixels>| {
+            a.left() < b.right() && a.right() > b.left() && a.top() < b.bottom() && a.bottom() > b.top()
+        };
+
+        // With nothing over it, a row of the index page opens its note.
+        let on_page = vcx.update(|_, cx| {
+            let ed = shell.read(cx).editor().expect("the index page is open").read(cx);
+            let ix = ed.index_view.as_ref().unwrap();
+            let id = ix
+                .slots
+                .iter()
+                .find_map(|slot| match slot {
+                    IndexSlot::Entry(row) if row.href == "a.md" => Some(row.ix_id.clone()),
+                    _ => None,
+                })
+                .expect("a row for the note");
+            let row = ix.shot_bounds.borrow().rows[&id];
+            point(row.left() + row.size.width * 0.25, row.center().y)
+        });
+        hover(vcx, on_page);
+        assert_eq!(shown(vcx), Some(Some(ContentsSurface::Page)));
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_keystrokes("escape");
+        assert_eq!(shown(vcx), None);
+
+        // The panel is open: the same row opens nothing.
+        open_panel(vcx);
+        let panel_b = vcx.update(|_, cx| {
+            let s = shell.read(cx);
+            assert_eq!(s.ai_marks.missing, HashSet::from([gone.clone()]));
+            assert!(s.is_peek_blocked(cx));
+            assert!(!s.allows_contents_peek(ContentsSurface::Page, on_page, cx));
+            assert!(!s.allows_contents_peek(ContentsSurface::BreadcrumbMenu, on_page, cx));
+            s.ai_marks.bounds.get().expect("the panel was painted")
+        });
+        assert!(!panel_b.contains(&on_page));
+        hover(vcx, on_page);
+        assert_eq!(shown(vcx), None);
+
+        // Nor does a mark, or the heading of a note that is gone.
+        let heading = vcx.debug_bounds("ai-marks-note:b.md").expect("the heading of the marked note");
+        let gone_heading = vcx.debug_bounds("ai-marks-note:gone.md").expect("the heading of the missing note");
+        for at in [point(heading.left() + px(20.0), heading.bottom() + px(20.0)), gone_heading.center()] {
+            assert!(panel_b.contains(&at));
+            hover(vcx, at);
+            assert_eq!(shown(vcx), None);
+        }
+
+        // The heading opens its note beside the panel, only with Ctrl held.
+        vcx.simulate_mouse_move(heading.center(), None, Modifiers::default());
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert_eq!(shown(vcx), None);
+        vcx.simulate_modifiers_change(ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        assert_eq!(shown(vcx), Some(Some(ContentsSurface::AiMarks)));
+        let card_b = vcx.update(|_, cx| {
+            let pk = shell.read(cx).note_peek().read(cx);
+            assert_eq!(pk.active_path(), Some(marked.as_path()));
+            pk.card_bounds().expect("the card was painted")
+        });
+        assert!(!overlaps(card_b, panel_b));
+
+        // Escape closes the card first, then the panel.
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert_eq!((shown(vcx), has_panel(vcx)), (None, true));
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(!has_panel(vcx));
+
+        // Scrolling over the panel closes the card.
+        open_panel(vcx);
+        hover(vcx, heading.center());
+        assert_eq!(shown(vcx), Some(Some(ContentsSurface::AiMarks)));
+        vcx.simulate_event(ScrollEvent {
+            position: heading.center(),
+            delta: ScrollDelta::Lines(point(0.0, -1.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        vcx.run_until_parked();
+        assert_eq!((shown(vcx), has_panel(vcx)), (None, true));
+
+        // A press on the card leaves the panel open; the card closes with it.
+        hover(vcx, heading.center());
+        let on_card = vcx
+            .update(|_, cx| shell.read(cx).note_peek().read(cx).card_bounds())
+            .expect("the card was painted")
+            .center();
+        vcx.simulate_mouse_move(on_card, None, Modifiers::default());
+        vcx.simulate_mouse_down(on_card, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!((shown(vcx), has_panel(vcx)), (Some(Some(ContentsSurface::AiMarks)), true));
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.close_ai_marks(true, w, cx)));
+        vcx.run_until_parked();
+        assert_eq!((shown(vcx), has_panel(vcx)), (None, false));
     }
 }

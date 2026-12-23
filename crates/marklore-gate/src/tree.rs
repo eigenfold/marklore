@@ -2000,6 +2000,7 @@ impl Shell {
     /// Menus and dialogs block hover previews throughout the window.
     pub(crate) fn is_peek_blocked(&self, cx: &gpui::App) -> bool {
         self.has_l3_modal(cx) || self.tree_menu.is_some() || self.tab_ext.menu.is_some()
+            || self.ai_marks.has_popup(cx)
             || self.editor().is_some_and(|ed| ed.read(cx).blocks_hover_peek())
     }
 
@@ -2012,8 +2013,20 @@ impl Shell {
         cx: &gpui::App,
     ) -> bool {
         use crate::linkpreview::ContentsSurface;
+        if surface != ContentsSurface::AiMarks && self.ai_marks.has_popup(cx) {
+            return false;
+        }
         match surface {
             ContentsSurface::Page => self.allows_page_peek(pos, cx),
+            ContentsSurface::AiMarks => {
+                !self.has_l3_modal(cx)
+                    && self.tree_menu.is_none()
+                    && self.tab_ext.menu.is_none()
+                    && !self.editor().is_some_and(|ed| {
+                        let e = ed.read(cx);
+                        e.dragging || e.ctx_menu.is_some()
+                    })
+            }
             ContentsSurface::LinkPicker => {
                 !self.has_shell_modal(cx)
                     && self.tree_menu.is_none()
