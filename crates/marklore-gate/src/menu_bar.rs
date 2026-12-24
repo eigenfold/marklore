@@ -230,7 +230,7 @@ pub(crate) fn register_global_actions(cx: &mut App) {
 mod tests {
     use super::*;
     use gpui::{MenuItem, OsAction, SystemMenuType};
-    use marklore_core::i18n::lookup_en;
+    use marklore_core::i18n::{lookup_en, t};
 
     #[cfg(feature = "shot")]
     #[test]
