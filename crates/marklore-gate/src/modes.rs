@@ -995,6 +995,7 @@ impl Editor {
             self.modes.last_pane = crate::editsplit::ActivePane::Preview;
         }
         self.list.remeasure_items(0..self.list.item_count());
+        self.find_follows_view(false, window, cx);
         cx.notify();
     }
 
@@ -1091,6 +1092,7 @@ impl Editor {
         }
         let from = self.modes.mode;
         if from == want { return; }
+        let in_find_bar = self.find_bar_focused(window, cx);
         self.leave_image_box(cx);
         self.locate = None;
         self.commit_source_composition_to_undo(cx);
@@ -1297,6 +1299,7 @@ impl Editor {
                     });
                     self.install_mode_reading_pin(pin, was_split != self.is_split_shown());
                 }
+                self.find_follows_view(in_find_bar, window, cx);
             }
         }
         cx.notify();

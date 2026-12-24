@@ -1607,11 +1607,46 @@ impl Editor {
             return false;
         }
         if let Some(f) = &self.find
-            && (self.find_focused_input(window, cx).is_some() || f.bar_focus.is_focused(window))
+            && self.find_bar_focused(window, cx)
         {
             return f.source_target;
         }
         self.modes.last_pane() == crate::editsplit::ActivePane::Source
+    }
+
+    /// Whether a field or button of the open find bar has the keyboard.
+    pub(crate) fn find_bar_focused(&self, window: &Window, cx: &App) -> bool {
+        self.find_focused_input(window, cx).is_some()
+            || self.find.as_ref().is_some_and(|f| f.bar_focus.is_focused(window))
+    }
+
+    /// The note is shown in another view (reading, editing, with or without the
+    /// source pane): the open bar keeps its text and counts, marks and steps
+    /// through the matches of that view. The caret and the page stay.
+    /// `in_bar`: the bar had the keyboard before the change, and keeps it.
+    pub(crate) fn find_follows_view(&mut self, in_bar: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let target_source = self.find_targets_source(window, cx);
+        let Some(f) = &mut self.find else { return };
+        let other_text = f.source_target != target_source;
+        f.source_target = target_source;
+        let navigated = f.navigated;
+        // A match keeps its place only within the text it was found in.
+        self.refresh_find(other_text, cx);
+        if let Some(f) = &mut self.find {
+            f.navigated &= navigated;
+        }
+        self.show_find_placeholder(cx);
+        if in_bar && self.find_focused_input(window, cx).is_none() {
+            // The button or field that had it may not be part of the bar here.
+            self.focus_find_stop(FindBarFocus::Query, window, cx);
+        }
+        self.notify_find_bar(cx);
+        self.notify_source_view(cx);
+    }
+
+    fn show_find_placeholder(&self, cx: &mut Context<Self>) {
+        let ph = if self.modes.is_read() { marklore_core::i18n::t("在笔记中查找") } else { marklore_core::i18n::t("查找") };
+        self.find_input.update(cx, |input, cx| input.set_placeholder(ph, cx));
     }
 
     fn notify_source_view(&self, cx: &mut Context<Self>) {
@@ -1642,8 +1677,7 @@ impl Editor {
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Seed the query with a single-line visible selection (<= 200 chars),
         // matching Electron `find-bar.js` and `rich/editor.js`.
-        let ph = if self.modes.is_read() { marklore_core::i18n::t("在笔记中查找") } else { marklore_core::i18n::t("查找") };
-        self.find_input.update(cx, |input, cx| input.set_placeholder(ph, cx));
+        self.show_find_placeholder(cx);
         let target_source = self.find_targets_source(window, cx);
         if target_source && self.is_split_shown() {
             self.modes.set_last_pane(crate::editsplit::ActivePane::Source);
