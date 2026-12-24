@@ -182,7 +182,7 @@ impl Document {
         if p.steps.is_empty() && self.blocks.len() == 1 {
             self.blocks[0] = Entry { block: Block::empty_paragraph(), origin: None };
         } else {
-            self.remove_text_block(p);
+            self.remove_preserving_defs(p);
         }
         true
     }
@@ -196,11 +196,7 @@ impl Document {
         if let Some(node) = self.node_mut(p) {
             *node = Block::empty_paragraph();
         }
-        if p.steps.is_empty() {
-            if let Some(entry) = self.blocks.get_mut(p.block) {
-                entry.origin = None;
-            }
-        }
+        self.drop_origin(p);
         true
     }
 

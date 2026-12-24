@@ -323,24 +323,37 @@ try {
     # keep marklore-mcp.exe from being replaced. It comes after the app. A setup
     # that was faster than the lock succeeds: start again from the old programs.
     # Without an uninstaller the folder looks like a portable copy. An installed
-    # copy gets its new uninstaller before anything else.
+    # copy gets its new uninstaller before anything else. A killed copy starts
+    # from what a setup killed between the two programs leaves: the new app, and
+    # the old one in the copy that setup keeps.
     $texts = @('LICENSE', 'THIRD-PARTY-NOTICES.txt') | ForEach-Object { Join-Path $instDir $_ }
     $textHashes = @($texts | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash })
     $uninstHash = (Get-FileHash -LiteralPath $uninstallCopy).Hash
-    foreach ($copy in 'portable', 'installed') {
+    $setupFile = Join-Path $instDir 'marklore-setup'
+    foreach ($copy in 'portable', 'installed', 'killed') {
         $stopped = $false
         for ($try = 1; $try -le 5 -and -not $stopped; $try++) {
             if ($try -gt 1) { Set-PreviousPrograms }
             Remove-Item -LiteralPath $uninstExe -Force -ErrorAction SilentlyContinue
-            if ($copy -eq 'installed') { [IO.File]::WriteAllText($uninstExe, 'previous file') }
+            if ($copy -ne 'portable') { [IO.File]::WriteAllText($uninstExe, 'previous file') }
             foreach ($path in $texts) { [IO.File]::WriteAllText($path, 'previous file') }
-            $prevAppId = Get-FileId $installedExe
+            if ($copy -eq 'killed') {
+                $prevAppHash = (Get-FileHash -LiteralPath $installedExe).Hash
+                $prevMcpHash = (Get-FileHash -LiteralPath $installedMcp).Hash
+                [IO.File]::Move($installedExe, "$setupFile-old-app.tmp")
+                Copy-Item -LiteralPath $portExe -Destination $installedExe
+                Copy-Item -LiteralPath $portMcp -Destination "$setupFile-new-mcp.tmp"
+                foreach ($name in 'part', 'new-license', 'new-notices') { [IO.File]::WriteAllText("$setupFile-$name.tmp", 'killed setup') }
+                foreach ($name in 'old-app', 'part') { (Get-Item -LiteralPath "$setupFile-$name.tmp").IsReadOnly = $true }
+            }
+            # The file that setup finds, and the copy that it puts back first.
+            $prevAppIds = @($installedExe, "$setupFile-old-app.tmp") | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { Get-FileId $_ }
             $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru
             $null = $setup.Handle
             $locked = $null
             try {
                 $clock = [Diagnostics.Stopwatch]::StartNew()
-                while (-not $setup.HasExited -and $clock.Elapsed.TotalSeconds -lt 120 -and [IO.Directory]::GetFiles($instDir, '*.tmp').Count -eq 0) { Start-Sleep -Milliseconds 1 }
+                while (-not $setup.HasExited -and $clock.Elapsed.TotalSeconds -lt 120 -and -not [IO.File]::Exists("$setupFile-new-app.tmp")) { Start-Sleep -Milliseconds 1 }
                 try { $locked = [IO.File]::Open($installedMcp, 'Open', 'Read', 'Read') } catch {}
                 if (-not $setup.WaitForExit(120000)) {
                     $setup.Kill()
@@ -351,18 +364,19 @@ try {
             $stopped = $setup.ExitCode -ne 0
         }
         Check "setup of a $copy copy reports that marklore-mcp.exe could not be replaced" $stopped "code $($setup.ExitCode) after $($try - 1) tries"
-        Check "stopped setup of a $copy copy had replaced the app and puts it back" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash -and (Get-FileId $installedExe) -ne $prevAppId)
+        Check "stopped setup of a $copy copy had replaced the app and puts it back" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash -and $prevAppIds -notcontains (Get-FileId $installedExe))
         Check "stopped setup of a $copy copy leaves marklore-mcp.exe intact" ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $prevMcpHash)
         Check "stopped setup of a $copy copy leaves the license texts intact" (@($texts | Where-Object { [IO.File]::ReadAllText($_) -ne 'previous file' }).Count -eq 0)
         $afterStop = @(Get-ChildItem -LiteralPath $instDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
-        $wantFiles = @($expectedFiles | Where-Object { $copy -eq 'installed' -or $_ -ne $uninstName })
+        $wantFiles = @($expectedFiles | Where-Object { $copy -ne 'portable' -or $_ -ne $uninstName })
         Check "stopped setup of a $copy copy leaves no temporary files" (($afterStop -join '|') -eq ($wantFiles -join '|')) ($afterStop -join ', ')
     }
     Check "stopped setup of an installed copy had written the new uninstaller" ((Get-FileHash -LiteralPath $uninstExe).Hash -eq $uninstHash)
 
     # A folder in the place of LICENSE, made after the probes, stops setup once
     # both programs are there. They go again where nothing could uninstall them,
-    # so a watcher keeps note that they had their names.
+    # so a watcher keeps note that they had their names. A file that was there
+    # before a first setup comes back.
     foreach ($copy in 'new', 'installed') {
         $otherDir = Join-Path $runDir "stopped-$copy"
         $blocker = Join-Path $otherDir 'LICENSE'
@@ -371,7 +385,8 @@ try {
         for ($try = 1; $try -le 5 -and -not $stopped; $try++) {
             if (Test-Path -LiteralPath $otherDir) { Remove-Item -LiteralPath $otherDir -Recurse -Force }
             [void][IO.Directory]::CreateDirectory($otherDir)
-            if ($copy -eq 'installed') { [IO.File]::WriteAllText((Join-Path $otherDir $uninstName), 'previous file') }
+            $before = Join-Path $otherDir $(if ($copy -eq 'installed') { $uninstName } else { 'marklore-mcp.exe' })
+            [IO.File]::WriteAllText($before, 'previous file')
             $named = @()
             $watcher = New-Object IO.FileSystemWatcher $otherDir
             $watcher.NotifyFilter = [IO.NotifyFilters]::FileName
@@ -381,7 +396,7 @@ try {
                 $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$otherDir" -PassThru
                 $null = $setup.Handle
                 $clock = [Diagnostics.Stopwatch]::StartNew()
-                while (-not $setup.HasExited -and $clock.Elapsed.TotalSeconds -lt 120 -and [IO.Directory]::GetFiles($otherDir, '*.tmp').Count -eq 0) { Start-Sleep -Milliseconds 1 }
+                while (-not $setup.HasExited -and $clock.Elapsed.TotalSeconds -lt 120 -and -not [IO.File]::Exists((Join-Path $otherDir 'marklore-setup-new-app.tmp'))) { Start-Sleep -Milliseconds 1 }
                 try { [void][IO.Directory]::CreateDirectory($blocker) } catch {}
                 if (-not $setup.WaitForExit(120000)) {
                     $setup.Kill()
@@ -404,8 +419,9 @@ try {
         }
         Check "setup of a $copy copy writes both programs and reports that LICENSE could not be written" $stopped "code $($setup.ExitCode) after $($try - 1) tries, named: $($named -join ', ')"
         $left = @(Get-ChildItem -LiteralPath $otherDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
-        $wantLeft = @(if ($copy -eq 'installed') { @('LICENSE', 'Marklore.exe', 'marklore-mcp.exe', $uninstName) | Sort-Object } else { 'LICENSE' })
+        $wantLeft = @(if ($copy -eq 'installed') { @('LICENSE', 'Marklore.exe', 'marklore-mcp.exe', $uninstName) | Sort-Object } else { 'LICENSE', 'marklore-mcp.exe' })
         Check "setup of a $copy copy stopped at LICENSE leaves the right files" (($left -join '|') -eq ($wantLeft -join '|')) ($left -join ', ')
+        if ($copy -eq 'new') { Check "stopped first setup puts back the file it replaced" ([IO.File]::ReadAllText($before) -eq 'previous file') }
     }
 
     foreach ($path in @($uninstExe) + $texts) {
@@ -463,10 +479,14 @@ try {
         Copy-Item -LiteralPath $installedMcp -Destination $backup
         [IO.File]::WriteAllText((Join-Path $updateDir 'previous-123.exe'), "old program")
         $pending = Join-Path $updateDir 'pending'
-        [IO.File]::WriteAllText($pending, "pending update")
-        foreach ($file in @('new.exe', 'new-mcp.exe', 'pending.next', 'update.lock')) {
+        # The list names all but previous-123.exe, which only the record names.
+        [IO.File]::WriteAllText($pending, "$version`n$('0' * 64)`n`nprevious-123.exe`nunchanged`nMarklore.exe`n`n`n")
+        $updateList = Join-Path $updateDir 'marklore-update-files.txt'
+        [IO.File]::WriteAllText($updateList, "previous-mcp-123-1.exe`nnew.exe`nnew-mcp.exe`npending.next`n")
+        foreach ($file in @('new.exe', 'new-mcp.exe', 'pending.next')) {
             [IO.File]::WriteAllText((Join-Path $updateDir $file), "staged file")
         }
+        [IO.File]::WriteAllText((Join-Path $updateDir 'update.lock'), "")
         (Get-Item -LiteralPath $backup).IsReadOnly = $true
         (Get-Item -LiteralPath $uninstExe).IsReadOnly = $true
         $locked = [IO.File]::Open($pending, 'Open', 'Read', 'None')
@@ -487,11 +507,15 @@ try {
             $renamedProc = Start-McpProcess $installedMcp (Join-Path $runDir "mcp-renamed")
             Send-McpInitialize $renamedProc "before rename"
             $renamedBackup = Join-Path $updateDir "previous-mcp-$($renamedProc.Id).exe"
+            [IO.File]::AppendAllText($updateList, "previous-mcp-$($renamedProc.Id).exe`n")
             [IO.File]::Move($installedMcp, $renamedBackup)
             Copy-Item -LiteralPath $portMcp -Destination $installedMcp
             foreach ($path in @($installedExe, $installedMcp, $uninstExe) + $texts) {
                 (Get-Item -LiteralPath $path).IsReadOnly = $true
             }
+            # What a setup killed after both programs leaves goes with the rest.
+            foreach ($name in 'old-app', 'new-license', 'new-notices') { [IO.File]::WriteAllText("$setupFile-$name.tmp", 'killed setup') }
+            (Get-Item -LiteralPath "$setupFile-old-app.tmp").IsReadOnly = $true
             Check "renamed MCP still running before uninstall" (-not $renamedProc.HasExited -and (Test-Path -LiteralPath $renamedBackup))
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $un = Start-Process -FilePath $quiet.Groups[1].Value -ArgumentList "/S" -PassThru -Wait
@@ -522,6 +546,20 @@ try {
         Check "HKCU uninstall entry removed" (-not (Test-Path -LiteralPath $uninstKey))
         Check "Start menu shortcut removed" (-not (Test-Path -LiteralPath $shortcut))
         if (-not $gone) { Write-Host "      uninstall did not finish within 60 s" }
+
+        # 5. Files that no update made stay, whatever their names. The exit code
+        # says nothing here: the uninstall entry is gone already.
+        $otherUpdate = Join-Path $runDir 'other files\marklore-gate-update'
+        [void][IO.Directory]::CreateDirectory($otherUpdate)
+        $others = @('new.exe', 'pending', 'previous-7.exe', 'previous-mcp-9.exe', 'update.lock')
+        foreach ($file in $others + 'previous-8.exe') {
+            [IO.File]::WriteAllText((Join-Path $otherUpdate $file), "other file")
+        }
+        # The last line was cut short, so no update made that file.
+        [IO.File]::WriteAllText((Join-Path $otherUpdate 'marklore-update-files.txt'), "previous-8.exe`nprevious-mcp-9.exe")
+        [void](Start-Process -FilePath $uninstallCopy -ArgumentList "/S", "_?=$(Split-Path $otherUpdate -Parent)" -PassThru -Wait)
+        $kept = @(Get-ChildItem -LiteralPath $otherUpdate -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Sort-Object)
+        Check "uninstall keeps files that no update made" (($kept -join '|') -eq ($others -join '|')) ($kept -join ', ')
     } else {
         Check "registered quiet uninstaller found" $false "$($reg.QuietUninstallString)"
     }

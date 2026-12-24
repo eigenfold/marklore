@@ -1277,10 +1277,14 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
         )
     };
     if rebuilt {
+        // Its glide would go on among the old rows.
+        this_ed.smooth_scroll.cancel();
         this_ed.smooth_scroll = Rc::new(crate::smooth_scroll::SmoothScroller::new(
             this_ed.list.clone(),
             cx.weak_entity(),
         ));
+        // A thumb still held would aim the new rows at a place among the old ones.
+        this_ed.scrollbar.cancel(&this_ed.list);
     } else if resized {
         this_ed.smooth_scroll.cancel();
     }

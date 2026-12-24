@@ -226,7 +226,7 @@ impl Document {
     pub fn place_toolbar_block(
         &mut self,
         caret: &Caret,
-        block: Block,
+        mut block: Block,
         split: bool,
     ) -> Option<TextPath> {
         let path = &caret.path;
@@ -239,6 +239,7 @@ impl Document {
             _ => return None,
         };
         let mut left = self.flat(path)?;
+        self.match_container_crlf(path, &mut block);
         let original = matches!(block, Block::Raw { kind: RawKind::Table, .. }).then(|| self.clone());
         let mut carried = None;
         let placed = if level.is_none()
@@ -282,16 +283,28 @@ impl Document {
     /// for a path in one of its cells), in that block's own container,
     /// replacing nothing. Refuses missing paths and insertions that cannot
     /// round-trip or that would change a fenced code body.
-    pub fn place_block_after(&mut self, path: &TextPath, block: Block) -> Option<TextPath> {
+    pub fn place_block_after(&mut self, path: &TextPath, mut block: Block) -> Option<TextPath> {
         let path = TextPath { cell: None, ..path.clone() };
         if matches!(self.node(&path)?, Block::Raw { source, kind: RawKind::Code }
             if crate::codeblock::fence_markup(source).is_some())
         {
             return self.place_after_fence(&path, block);
         }
+        self.match_container_crlf(&path, &mut block);
         let original = matches!(block, Block::Raw { kind: RawKind::Table, .. }).then(|| self.clone());
         let placed = self.insert_blocks_at(&path, false, vec![block]);
         self.finish_table_placement(placed, original, None)
+    }
+
+    /// A table inside a container reads back with the note's line ends: gives
+    /// a new one going in beside `path` the same.
+    fn match_container_crlf(&self, path: &TextPath, block: &mut Block) {
+        if !path.steps.is_empty()
+            && let Block::Raw { source, kind: RawKind::Table } = block
+            && let Some(slot) = self.blocks[path.block].origin.and_then(|origin| self.slots().get(origin))
+        {
+            *source = crate::match_crlf(slot.text.as_deref().unwrap_or_default(), source);
+        }
     }
 
     fn finish_table_placement(
@@ -728,6 +741,22 @@ mod tests {
         assert_eq!(toolbar.save(), expected);
         let reopened = Document::open(&expected);
         assert_eq!(reopened.node(&suffix), toolbar.node(&suffix));
+    }
+
+    #[test]
+    fn toolbar_table_goes_into_an_edited_list_with_either_line_ends() {
+        for eol in ["\n", "\r\n"] {
+            for split in [false, true] {
+                let mut doc = Document::open(&"- A\n\n  B\n\n- see [](/u) here\n\n- C\n".replace('\n', eol));
+                let path = TextPath { steps: vec![Step::List(0, 0)], ..TextPath::top(0) };
+                let caret = doc.insert_text(&Caret { path, at: 1 }, "!");
+                let table = Block::Raw { source: "| H |\n| --- |".into(), kind: RawKind::Table };
+                let placed = doc.place_toolbar_block(&caret, table, split);
+                assert_eq!(placed, Some(TextPath { steps: vec![Step::List(0, 1)], ..TextPath::top(0) }));
+                let want = "- A!\n\n  | H |\n  | --- |\n\n  B\n\n- see [](/u) here\n\n- C\n";
+                assert_eq!(doc.save(), want.replace('\n', eol));
+            }
+        }
     }
 
     #[test]

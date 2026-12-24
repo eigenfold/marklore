@@ -110,6 +110,35 @@ pub fn width_choices(minimum: &[f64], natural: &[f64], native: &[f64], available
         .collect()
 }
 
+/// The lines one cell wraps onto beyond its own (`cost`) at each of `widths`
+/// (ascending). A wider cell never takes more lines, so widths between two
+/// that cost the same are not laid out. Not for a cell with lines of different
+/// heights, whose cost can go up with its width.
+pub fn costs_by_width(widths: &[f64], mut cost: impl FnMut(f64) -> u32) -> Vec<u32> {
+    let mut costs = vec![0; widths.len()];
+    let Some(last) = widths.len().checked_sub(1) else { return costs };
+    costs[last] = cost(widths[last]);
+    if last > 0 {
+        costs[0] = cost(widths[0]);
+    }
+    let mut spans = vec![(0, last)];
+    while let Some((lo, hi)) = spans.pop() {
+        if hi - lo < 2 {
+            continue;
+        }
+        if costs[lo] == costs[hi] {
+            let same = costs[lo];
+            costs[lo + 1..hi].fill(same);
+            continue;
+        }
+        let mid = lo + (hi - lo) / 2;
+        costs[mid] = cost(widths[mid]);
+        spans.push((lo, mid));
+        spans.push((mid, hi));
+    }
+    costs
+}
+
 /// The rows measured in a column of `lengths.len()` cells (`lengths`: each
 /// cell's text length): all of 16 or fewer, else the first, the 7 longest
 /// and 8 evenly spaced.
@@ -446,6 +475,38 @@ mod tests {
         assert_eq!(c[1], vec![60.0, 64.0, 68.0, 72.0, 76.0, 80.0]);
         assert_eq!(reading_step(600.0), 5.0);
         assert_eq!(reading_step(100.0), 4.0);
+    }
+
+    #[test]
+    fn widths_between_two_of_the_same_cost_are_not_laid_out() {
+        // Words filled into lines greedily, as text wraps.
+        let lines = |words: &[f64], width: f64| -> u32 {
+            let (mut lines, mut x) = (1, 0.0);
+            for &w in words {
+                if x > 0.0 && x + 1.0 + w > width {
+                    (lines, x) = (lines + 1, w);
+                } else {
+                    x += w + if x > 0.0 { 1.0 } else { 0.0 };
+                }
+            }
+            lines
+        };
+        let widths: Vec<f64> = (0..18).map(|i| 10.0 + 4.0 * f64::from(i)).collect();
+        let cells: [&[f64]; 5] =
+            [&[], &[7.0], &[5.0, 9.0, 3.0], &[8.0, 2.0, 6.0, 10.0, 4.0, 7.0, 3.0, 9.0], &[10.0; 30]];
+        let mut laid_out = 0;
+        for words in cells {
+            let direct: Vec<u32> = widths.iter().map(|&w| lines(words, w)).collect();
+            let costs = costs_by_width(&widths, |w| {
+                laid_out += 1;
+                lines(words, w)
+            });
+            assert_eq!(costs, direct, "{words:?}");
+        }
+        assert!(laid_out < 50, "{laid_out} of 90 layouts");
+        assert_eq!(costs_by_width(&[], |_| 1), Vec::<u32>::new());
+        assert_eq!(costs_by_width(&[4.0], |_| 3), vec![3]);
+        assert_eq!(costs_by_width(&[4.0, 8.0], |w| if w > 4.0 { 1 } else { 2 }), vec![2, 1]);
     }
 
     #[test]
