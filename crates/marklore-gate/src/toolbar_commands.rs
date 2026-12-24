@@ -503,6 +503,9 @@ impl Editor {
         {
             return;
         }
+        if self.toggle_format_in_cells(marklore_core::rules::FormatMark::Code, cx) {
+            return;
+        }
         let sel = if whole {
             self.whole_note_text_range()
         } else {

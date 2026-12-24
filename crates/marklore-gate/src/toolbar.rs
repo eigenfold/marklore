@@ -1047,6 +1047,9 @@ impl Editor {
         {
             return;
         }
+        if self.toggle_format_in_cells(kind, cx) {
+            return;
+        }
         let sel = if whole { self.whole_note_text_range() } else { self.sel() };
         if let Some((s, e)) = sel {
             self.stored_marks = None;
