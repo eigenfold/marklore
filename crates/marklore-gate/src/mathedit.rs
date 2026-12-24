@@ -390,6 +390,7 @@ impl Editor {
         if let Some(open) = &self.math_edit.open {
             if uses_pop || *open != self.caret.path || !self.doc.is_math_display(open) {
                 let old = self.math_edit.open.take().unwrap();
+                self.drop_blank_math_lines(&old);
                 self.remeasure_block_keeping_reading_line(old.block);
                 self.active = None;
             }
@@ -426,6 +427,15 @@ impl Editor {
     }
 
     pub(crate) fn close_math_quiet(&mut self) {
+        if let Some(old) = self.math_edit.open.clone() {
+            self.drop_blank_math_lines(&old);
+        }
+        self.close_math_as_it_is();
+    }
+
+    /// Closes the source without a change to its text: undo and redo put a
+    /// note back whole.
+    pub(crate) fn close_math_as_it_is(&mut self) {
         self.math_edit.pressed = None;
         if let Some(old) = self.math_edit.open.take() {
             self.remeasure_block_keeping_reading_line(old.block);
@@ -433,10 +443,35 @@ impl Editor {
         }
     }
 
+    /// The formula at `path` closes: its blank lines go, outside history as
+    /// the redrawing of an inline formula, so that it reads back as a formula.
+    fn drop_blank_math_lines(&mut self, path: &TextPath) {
+        if !self.doc.close_math_display(path) {
+            return;
+        }
+        self.caret = crate::editor::sanitize_caret(&self.doc, self.caret.clone());
+        self.anchor = self.anchor.take().map(|a| crate::editor::sanitize_caret(&self.doc, a));
+        self.bump_rev_keep_redo();
+        self.undo.sync_block(&self.doc, path.block, self.doc_rev());
+    }
+
+    /// The note's text as it is once the formula open in its place has
+    /// closed; `None` when that changes nothing.
+    pub(crate) fn pending_open_math_text(&self) -> Option<String> {
+        let open = self.math_edit.open.as_ref()?;
+        let tex = self.doc.math_display_tex(open)?;
+        if marklore_core::mathblock::without_blank_lines(tex) == tex {
+            return None;
+        }
+        let mut closed = self.doc.clone();
+        closed.close_math_display(open).then(|| closed.save())
+    }
+
     pub(crate) fn close_math_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.math_edit.open.take() else {
             return;
         };
+        self.drop_blank_math_lines(&open);
         self.remeasure_block_keeping_reading_line(open.block);
         self.anchor = None;
         self.stored_marks = None;
@@ -605,4 +640,56 @@ mod tests {
         assert_ne!(l.delim_muted, d.delim_muted);
         assert_ne!(l.err_ink, d.err_ink);
     }
+
+    /// Typed in its place or in its box: blank lines stay while the formula
+    /// is open, are not in the text saved meanwhile and go when it closes.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn blank_lines_of_a_formula_go_when_it_closes_or_is_saved() {
+        use crate::settings::FormulaEditMode;
+        use gpui::EntityInputHandler as _;
+
+        let source = "Before.\n\n$$\na\n$$\n\nAfter.\n";
+        let saved = "Before.\n\n$$\na\nb\n$$\n\nAfter.\n";
+        let path = TextPath::top(1);
+        let settings = crate::settings::current();
+        for mode in [FormulaEditMode::Inline, FormulaEditMode::Popover] {
+            let in_place = mode == FormulaEditMode::Inline;
+            let mut next = settings.clone();
+            next.formula_edit = mode;
+            crate::settings::set(next);
+            let mut cx = gpui::TestAppContext::single();
+            let (ed, vcx) = cx.add_window_view(|_, cx| {
+                let style = crate::editor::state_tests::test_style();
+                Editor::from_text("blank-lines.md".into(), source.to_string(), None, style, "test", 100, Default::default(), cx)
+            });
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                e.set_mode(crate::modes::Mode::Edit, w, cx);
+                if in_place {
+                    e.move_to(Caret { path: path.clone(), at: 1 }, false, cx);
+                    assert!(e.is_math_open(&path));
+                    e.paste_text("\n\nb", cx);
+                    assert_eq!(e.doc.math_display_tex(&path), Some("a\n\nb"));
+                } else {
+                    assert!(e.open_math_display(path.clone(), None, cx));
+                }
+            }));
+            if !in_place {
+                let input = vcx.update(|_, cx| ed.read(cx).math_pop_input()).expect("the box is open");
+                vcx.update(|w, cx| input.update(cx, |v, cx| v.replace_text_in_range(Some(0..1), "a\n\nb", w, cx)));
+            }
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                assert_eq!(e.note_text(), saved, "saved while it is open");
+                e.move_to(Caret { path: TextPath::top(0), at: 0 }, false, cx);
+                assert_eq!(e.doc.save(), saved);
+                assert!(e.has_changes());
+                e.undo(&crate::editor::Undo, w, cx);
+                assert_eq!(e.doc.save(), source);
+                e.redo(&crate::editor::Redo, w, cx);
+                assert_eq!(e.doc.save(), saved);
+            }));
+        }
+        crate::settings::set(settings);
+    }
+
 }

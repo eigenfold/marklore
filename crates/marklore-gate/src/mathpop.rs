@@ -29,6 +29,7 @@ use gpui::{
 };
 use marklore_core::Inline;
 use marklore_core::edit::{ATOM, Caret, Flat, TextPath};
+use marklore_core::mathblock::without_blank_lines;
 
 use crate::editor::{
     Backspace, Copy, Cut, Delete, DeleteWordLeft, DeleteWordRight, DocEnd, DocStart, Down, EditLink, Editor, End, Enter,
@@ -195,7 +196,9 @@ impl Editor {
     }
 
     pub(crate) fn pending_math_note_text(&self) -> Option<String> {
-        let pop = self.math_pop.as_ref()?;
+        let Some(pop) = self.math_pop.as_ref() else {
+            return self.pending_open_math_text();
+        };
         let typed = pop.draft.borrow();
         // Left empty, the formula goes again: the note is as it was before it.
         if pop.fresh && pop.empty_restores_made && typed.trim().is_empty() {
@@ -493,7 +496,7 @@ impl Editor {
                         };
                     }
                 } else {
-                    self.doc.set_math_display_tex(path, &tex);
+                    self.doc.set_math_display_tex(path, &without_blank_lines(&tex));
                     self.caret = Caret { path: path.clone(), at: 0 };
                     if fresh {
                         if let Some((sib_path, b)) = self.doc.sibling_block(path, true)
@@ -1639,7 +1642,7 @@ pub(crate) fn apply_pending_math_to_doc(
                 } else if !next_doc.remove_math_display(path) {
                     return None;
                 }
-            } else if !next_doc.set_math_display_tex(path, &tex) {
+            } else if !next_doc.set_math_display_tex(path, &without_blank_lines(&tex)) {
                 return None;
             }
         }
@@ -1776,5 +1779,8 @@ mod tests {
         let edited_display =
             apply_pending_math_to_doc(&doc, &display_target, "z^3", "y^2", false, false).unwrap();
         assert!(edited_display.contains("$$\nz^3\n$$"), "got {edited_display:?}");
+        // Neither blank lines nor blanks at the ends keep a formula from being read again.
+        let blank_line = apply_pending_math_to_doc(&doc, &display_target, "a\n\nb", "y^2", false, false).unwrap();
+        assert!(blank_line.contains("$$\na\nb\n$$"), "got {blank_line:?}");
     }
 }
