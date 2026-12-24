@@ -2024,8 +2024,9 @@ impl Shell {
                 }
                 shell.leave_proposal_review(window, cx);
                 ed.update(cx, |e, cx| e.apply_proposal_text(after_raw, cx));
-                let then: crate::treedialogs::SaveReport = Box::new(move |saved, window, cx| {
-                    let toast_msg = proposal_edit_toast(saved, own, accepted, rejected);
+                let then: crate::treedialogs::SaveReport = Box::new(move |outcome, window, cx| {
+                    let saved = outcome == crate::treedialogs::SaveOutcome::Written;
+                    let toast_msg = proposal_edit_toast(outcome, own, accepted, rejected);
                     cx.spawn_in(window, async move |this, cx| {
                         commit_proposal_edit_decision(
                             &this,
@@ -2046,7 +2047,7 @@ impl Shell {
                 if own {
                     // Unsaved changes of the owner's: the edit joins them as
                     // a draft, nothing is saved.
-                    then(false, window, cx);
+                    then(crate::treedialogs::SaveOutcome::Failed, window, cx);
                     return None;
                 }
                 Some(then)
@@ -2345,11 +2346,14 @@ impl Shell {
     }
 }
 
-fn proposal_edit_toast(saved: bool, own: bool, accepted: usize, rejected: usize) -> String {
-    if saved {
+fn proposal_edit_toast(outcome: crate::treedialogs::SaveOutcome, own: bool, accepted: usize, rejected: usize) -> String {
+    use crate::treedialogs::SaveOutcome;
+    if outcome == SaveOutcome::Written {
         tf!("已接受 {accepted} 处并保存，拒绝 {rejected} 处", accepted => accepted, rejected => rejected)
     } else if own {
         tf!("已接受 {accepted} 处，写入草稿，按 Ctrl+S 保存", accepted => accepted)
+    } else if outcome == SaveOutcome::Unchanged {
+        tf!("已接受 {accepted} 处，拒绝 {rejected} 处，内容无变化，未保存", accepted => accepted, rejected => rejected)
     } else {
         t("已写入草稿，但未能保存").to_string()
     }
@@ -2584,16 +2588,59 @@ mod tests {
     /// was from the synchronous save.
     #[test]
     fn accepted_edit_toast_follows_the_queued_save_result() {
+        use crate::treedialogs::SaveOutcome;
         use marklore_core::i18n::{t, tf};
         assert_eq!(
-            super::proposal_edit_toast(true, false, 2, 1),
+            super::proposal_edit_toast(SaveOutcome::Written, false, 2, 1),
             tf!("已接受 {accepted} 处并保存，拒绝 {rejected} 处", accepted => 2, rejected => 1)
         );
         assert_eq!(
-            super::proposal_edit_toast(false, true, 3, 0),
+            super::proposal_edit_toast(SaveOutcome::Failed, true, 3, 0),
             tf!("已接受 {accepted} 处，写入草稿，按 Ctrl+S 保存", accepted => 3)
         );
-        assert_eq!(super::proposal_edit_toast(false, false, 1, 0), t("已写入草稿，但未能保存"));
+        assert_eq!(
+            super::proposal_edit_toast(SaveOutcome::Unchanged, false, 2, 0),
+            tf!("已接受 {accepted} 处，拒绝 {rejected} 处，内容无变化，未保存", accepted => 2, rejected => 0)
+        );
+        assert_eq!(super::proposal_edit_toast(SaveOutcome::Failed, false, 1, 0), t("已写入草稿，但未能保存"));
+    }
+
+    #[test]
+    fn cancelling_ai_edits_end_accepted_and_unsaved() {
+        let dir = std::env::temp_dir().join(format!("marklore-aimarks-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("Notes");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("Note.md");
+        let original = "hello world\n";
+        std::fs::write(&note, original).unwrap();
+        let store = Store::new(dir.join("ai"));
+        let author = Author { client: "test", session: Some("s1") };
+        store.write_access(&serde_json::json!({"libraries": [{"path": lib}]})).unwrap();
+
+        let edits = vec![
+            marklore_ai::edits::Edit { old_text: "hello ".into(), new_text: "hello".into() },
+            marklore_ai::edits::Edit { old_text: "world".into(), new_text: " world".into() },
+        ];
+        let changes = marklore_ai::edits::locate(original, &edits).unwrap();
+        assert_eq!(marklore_ai::edits::apply(original, &changes), original);
+
+        let prop = review::propose_edit(&store, author, "Notes/Note.md", "cancel", &edits, &[], None).unwrap();
+        let pid = prop["id"].as_str().unwrap();
+        let mut draft = original.to_string();
+        let res = review::decide(
+            &store,
+            pid,
+            review::Decision::Finished(&[review::Verdict::Accept, review::Verdict::Accept]),
+            review::Feedback { saved: false, ..review::Feedback::default() },
+            Some(&mut draft),
+        )
+        .unwrap();
+        assert_eq!(res["status"], "accepted");
+        assert_eq!(res["saved"], false);
+        assert_eq!(draft, original);
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An accepted new note's library root is the one holding where the note

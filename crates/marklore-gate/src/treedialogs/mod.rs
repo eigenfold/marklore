@@ -32,7 +32,7 @@ use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, ROW_H, SEP_H, step_list_cu
 use crate::find::SearchEvent;
 use crate::shell::Shell;
 
-pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveReport, ShellApply, TreeOpJob, TreeWriteQueue, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, reload_clean_editor, remap_queued_paths, remap_tabs_for_moves, sync_ai_moves};
+pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveOutcome, SaveReport, ShellApply, TreeOpJob, TreeWriteQueue, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, reload_clean_editor, remap_queued_paths, remap_tabs_for_moves, save_report_outcome, sync_ai_moves};
 
 pub(crate) fn should_stamp_save_as_target(target: &Path) -> bool {
     !crate::diffview::is_diff(target)

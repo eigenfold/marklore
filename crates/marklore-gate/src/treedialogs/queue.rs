@@ -931,9 +931,11 @@ pub(crate) type ShellApply = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Contex
 pub(crate) type AiEditWrite = Box<dyn FnOnce() -> AiEditApply + Send>;
 pub(crate) type AiEditApply =
     Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) -> Option<SaveReport> + Send>;
-/// Gets whether a `SaveNote` wrote the note (its own result: a refusal, a
-/// failed write or a closed or untitled tab before the write is false).
-pub(crate) type SaveReport = Box<dyn FnOnce(bool, &mut Window, &mut Context<Shell>)>;
+/// Gets whether a `SaveNote` wrote the note, saw no change, or failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveOutcome { Written, Unchanged, Failed }
+pub(crate) fn save_report_outcome<T, E>(r: &Result<Option<T>, E>) -> SaveOutcome { match r { Ok(Some(_)) => SaveOutcome::Written, Ok(None) => SaveOutcome::Unchanged, Err(_) => SaveOutcome::Failed } }
+pub(crate) type SaveReport = Box<dyn FnOnce(SaveOutcome, &mut Window, &mut Context<Shell>)>;
 
 /// Enqueues the job `make` returns once the caller's leases have ended. An
 /// editor asking for a write cannot update Shell from its own update, and the
@@ -1296,7 +1298,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             let Some((ix, ed)) = tab_ed else {
                 this_shell.abort_save_close(matches!(after, SaveAfter::ConfirmClose(_)), after.is_closing(), window, cx);
                 if let Some(report) = report {
-                    report(false, window, cx);
+                    report(SaveOutcome::Failed, window, cx);
                 }
                 pump_tree_op_queue(this_shell, window, cx);
                 return;
@@ -1326,7 +1328,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                 }
                 if let Some(report) = report {
-                    report(false, window, cx);
+                    report(SaveOutcome::Failed, window, cx);
                 }
                 pump_tree_op_queue(this_shell, window, cx);
                 return;
@@ -1371,7 +1373,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     // The write's own result, told whether or not the tab
                     // is still open.
                     if let Some(report) = report {
-                        report(res.is_ok(), window, cx);
+                        report(save_report_outcome(&res.as_ref().map(|(_, _, _, s, _)| s.as_ref())), window, cx);
                     }
                     match res {
                         Ok((path, baseline, text, saved_opt, updated_undo)) => {

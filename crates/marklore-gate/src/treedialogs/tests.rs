@@ -3859,4 +3859,62 @@ mod suite {
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn save_report_outcome_distinguishes_written_unchanged_and_failed() {
+        assert_eq!(save_report_outcome::<(), &str>(&Ok(Some(()))), SaveOutcome::Written);
+        assert_eq!(save_report_outcome::<(), &str>(&Ok(None)), SaveOutcome::Unchanged);
+        assert_eq!(save_report_outcome::<(), &str>(&Err("io")), SaveOutcome::Failed);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn save_note_reports_unchanged_when_edits_cancel_out() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-save-unchanged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("note.md");
+        std::fs::write(&note, "hello world\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            dir.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let got = std::rc::Rc::new(std::cell::Cell::new(None));
+        let got_cb = got.clone();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![note.clone()], w, cx);
+                let ed = s.editor().cloned().unwrap();
+                let ed_id = ed.entity_id();
+                ed.update(cx, |e, cx| {
+                    e.apply_proposal_text("hello world\n".into(), cx);
+                });
+                enqueue_tree_op(
+                    s,
+                    TreeOpJob::SaveNote {
+                        editor_id: ed_id,
+                        rename_heading: false,
+                        after: SaveAfter::None,
+                        report: Some(Box::new(move |outcome, _, _| {
+                            got_cb.set(Some(outcome));
+                        })),
+                    },
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(got.get(), Some(SaveOutcome::Unchanged));
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "hello world\n");
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
