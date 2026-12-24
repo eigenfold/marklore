@@ -279,7 +279,6 @@ pub(super) struct Store {
     pub(super) inline_zooms: HashMap<(EntityId, TextPath), f32>,
     pub(super) inline_zoom_gen: u64,
     pub(super) inline_scrolls: HashMap<(EntityId, TextPath), gpui::ScrollHandle>,
-    pub(super) inline_scroll_bounds: HashMap<(EntityId, TextPath), Bounds<Pixels>>,
     #[cfg(any(feature = "shot", test))]
     evicted_compiles: HashMap<CompileKey, (u64, u64)>,
     #[cfg(any(feature = "shot", test))]
@@ -310,7 +309,6 @@ impl Default for Store {
             inline_zooms: HashMap::new(),
             inline_zoom_gen: 0,
             inline_scrolls: HashMap::new(),
-            inline_scroll_bounds: HashMap::new(),
             #[cfg(any(feature = "shot", test))]
             evicted_compiles: HashMap::new(),
             #[cfg(any(feature = "shot", test))]
@@ -884,7 +882,6 @@ pub(crate) fn clear_editor_diagrams(editor_id: EntityId) {
         s.inline_zooms.retain(|(ed, _), _| *ed != editor_id);
         s.inline_zoom_gen = s.inline_zoom_gen.wrapping_add(1);
         s.inline_scrolls.retain(|(ed, _), _| *ed != editor_id);
-        s.inline_scroll_bounds.retain(|(ed, _), _| *ed != editor_id);
     });
 }
 
@@ -2496,25 +2493,84 @@ mod tests {
         clear_editor_diagrams(ed2);
 
         let b1 = Bounds::new(point(px(40.0), px(100.0)), size(px(300.0), px(200.0)));
+        let bodies = [(p1.clone(), b1)];
         STORE.with(|s| {
             let mut st = s.borrow_mut();
             st.inline_zooms.insert((ed1, p1.clone()), 1.5);
             st.inline_zooms.insert((ed2, p1.clone()), 0.75);
-            st.inline_scroll_bounds.insert((ed1, p1.clone()), b1);
         });
         assert_eq!(inline_zoom(ed1, &p1), Some(1.5));
         assert_eq!(inline_zoom(ed1, &p2), None);
         assert_eq!(inline_zoom(ed2, &p1), Some(0.75));
-        assert!(diagram_takes_scroll(ed1, point(px(100.0), px(150.0)), true));
-        assert!(!diagram_takes_scroll(ed1, point(px(100.0), px(150.0)), false));
-        assert!(!diagram_takes_scroll(ed1, point(px(10.0), px(150.0)), true));
-        assert!(!diagram_takes_scroll(ed2, point(px(100.0), px(150.0)), true));
+        assert!(diagram_takes_scroll(&bodies, point(px(100.0), px(150.0)), true));
+        assert!(!diagram_takes_scroll(&bodies, point(px(100.0), px(150.0)), false));
+        assert!(!diagram_takes_scroll(&bodies, point(px(10.0), px(150.0)), true));
+        assert!(!diagram_takes_scroll(&[], point(px(100.0), px(150.0)), true));
 
         clear_editor_diagrams(ed1);
         assert_eq!(inline_zoom(ed1, &p1), None);
-        assert!(!diagram_takes_scroll(ed1, point(px(100.0), px(150.0)), true));
         assert_eq!(inline_zoom(ed2, &p1), Some(0.75));
         clear_editor_diagrams(ed2);
+    }
+
+    /// The wheel is turned at the same place all along; what is drawn there changes.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn ctrl_wheel_zooms_the_note_where_no_diagram_is_drawn_now() {
+        use gpui::{ListOffset, Modifiers, PlatformInput, ScrollDelta, ScrollEvent, TouchPhase, VisualTestContext};
+        let text = format!("```mermaid\ngraph TD\nA-->B\n```\n\n{}", "a paragraph\n\n".repeat(80));
+        let style = crate::editor::state_tests::test_style();
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text("Diagram.md".into(), text.into(), None, style, "test", 100, std::path::PathBuf::new(), cx)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
+        vcx.run_until_parked();
+        let body = |vcx: &mut VisualTestContext| {
+            ed.read_with(vcx, |e, _| e.drag_state().diagram_bodies.borrow().first().map(|(_, b)| *b))
+        };
+        // The note's zoom after one notch up with Ctrl held at `at`.
+        let wheel = |at: Point<Pixels>, vcx: &mut VisualTestContext| {
+            vcx.update(|w, cx| {
+                w.dispatch_event(PlatformInput::Scroll(ScrollEvent {
+                    position: at,
+                    delta: ScrollDelta::Lines(point(0.0, 1.0)),
+                    modifiers: Modifiers { control: true, ..Default::default() },
+                    touch_phase: TouchPhase::Moved,
+                    source: Default::default(),
+                }), cx);
+            });
+            vcx.run_until_parked();
+            ed.read_with(vcx, |e, _| e.zoom_pct)
+        };
+
+        let drawn = body(vcx).expect("the diagram is drawn");
+        // Scrolled a little, it is still there, higher up.
+        ed.update(vcx, |e, cx| {
+            e.list.scroll_by(px(30.0));
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let moved = body(vcx).expect("the diagram is still drawn");
+        assert!((moved.top() - drawn.top() + px(30.0)).abs() < px(1.5), "{drawn:?} to {moved:?}");
+        let spot = moved.center();
+        assert_eq!(wheel(spot, vcx), 100, "over the diagram");
+
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_diagram_source(&TextPath::top(0), w, cx)));
+        vcx.run_until_parked();
+        assert_eq!(wheel(spot, vcx), 110, "over the diagram's source");
+
+        vcx.update(|w, cx| ed.update(cx, |e, cx| assert!(e.close_diagram_escape(w, cx))));
+        vcx.run_until_parked();
+        assert!(body(vcx).is_some(), "the diagram is drawn again");
+        ed.update(vcx, |e, cx| {
+            e.note_manual_scroll(cx);
+            e.list.scroll_to(ListOffset { item_ix: 40, offset_in_item: px(0.0) });
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert_eq!(wheel(spot, vcx), 120, "over the text the page was scrolled to");
     }
 
     #[test]

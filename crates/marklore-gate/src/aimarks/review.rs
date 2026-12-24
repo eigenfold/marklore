@@ -791,6 +791,20 @@ impl Proposals {
         self.active.as_ref().is_some_and(|a| a.tab_id == tab_id)
     }
 
+    /// Whether the proposal under review still applies to `note_text`.
+    pub(crate) fn review_fits(&self, note_text: &str) -> bool {
+        self.active.as_ref().and_then(|a| self.proposal(&a.proposal_id)).is_none_or(|p| {
+            p.kind == ProposalKind::Note || proposals::locate_proposal(note_text, p).is_ok()
+        })
+    }
+
+    /// Whether `focus` belongs to something that closes with the review.
+    pub(crate) fn review_holds(&self, focus: &FocusHandle, cx: &App) -> bool {
+        self.active.as_ref().is_some_and(|a| a.focus == *focus)
+            || self.reject_menu_focus == *focus
+            || self.reason_popup.as_ref().is_some_and(|r| r.input.read(cx).focus == *focus)
+    }
+
     pub(crate) fn active_tab_id(&self) -> Option<EntityId> {
         self.active.as_ref().map(|a| a.tab_id)
     }
@@ -2277,6 +2291,188 @@ mod tests {
             assert!(p.reason_popup.is_none());
             assert!(p.active.as_ref().unwrap().focus.is_focused(w));
             assert_eq!(p.state.reason_for(&p1, 0), Some("needs citation"));
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A window with a note open that holds `text` and has one waiting proposal
+    /// for each of `proposals`: the old and the new text of its edits.
+    #[cfg(feature = "shot")]
+    fn note_with_proposals<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        dir: &Path,
+        text: &str,
+        proposals: &[&[(&str, &str)]],
+    ) -> (Entity<Shell>, &'a mut gpui::VisualTestContext, PathBuf) {
+        let _ = std::fs::remove_dir_all(dir);
+        let lib = dir.join("Notes");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("Note.md");
+        std::fs::write(&note, text).unwrap();
+        let store = Store::new(dir.join("ai"));
+        store.write_access(&serde_json::json!({"libraries": [{"path": lib}]})).unwrap();
+        for edits in proposals {
+            let edits: Vec<serde_json::Value> = edits
+                .iter()
+                .map(|(old, new)| serde_json::json!({"old_text": old, "new_text": new}))
+                .collect();
+            let proposal = serde_json::json!({
+                "kind": "edit",
+                "client": "claude-code",
+                "summary": "a change",
+                "file": note,
+                "note": "Notes/Note.md",
+                "edits": edits,
+            });
+            store.create_proposal(proposal, now()).unwrap();
+        }
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::aimarks::bind_keys(cx);
+        });
+        let style = crate::editor::state_tests::test_style();
+        let settings_path = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(800.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_note_link(note.clone(), None, w, cx);
+                s.ai_marks.watcher = None;
+                s.ai_marks.store = store.clone();
+                s.ai_marks.proposals.update(cx, |p, cx| p.set_store(store, cx));
+            });
+        });
+        vcx.run_until_parked();
+        (shell, vcx, note)
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_arrows_of_the_bar_open_a_review_only_from_a_review() {
+        use crate::modes::Mode;
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-arrows-{}", std::process::id()));
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            "# Title\n\nAlpha line.\n\nBeta line.\n",
+            &[&[("Alpha line.", "Alpha revised.")], &[("Beta line.", "Beta revised.")]],
+        );
+        // The proposal the bar shows, the one under review, and whether the note is in Source mode.
+        let state = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let s = shell.read(cx);
+                let editor = s.editor().unwrap();
+                let ed = editor.read(cx);
+                let p = s.ai_marks.proposals.read(cx);
+                let mine: Vec<&str> =
+                    p.for_tab(editor.entity_id(), Some(&ed.file)).into_iter().map(|p| p.id.as_str()).collect();
+                let place = |id: &str| mine.iter().position(|x| *x == id);
+                assert_eq!(mine.len(), 2);
+                let shown = p.chosen_for_tab(editor.entity_id(), Some(&ed.file)).and_then(|p| place(&p.id));
+                let reviewed = p.active.as_ref().and_then(|a| place(&a.proposal_id));
+                (shown, reviewed, ed.modes.is_source())
+            })
+        };
+        let switch = |vcx: &mut gpui::VisualTestContext, delta: isize| {
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.switch_review_proposal(delta, None, w, cx)));
+            vcx.run_until_parked();
+        };
+
+        vcx.update(|w, cx| {
+            let editor = shell.read(cx).editor().unwrap().clone();
+            editor.update(cx, |ed, cx| ed.set_mode(Mode::Source, w, cx));
+        });
+        vcx.run_until_parked();
+        assert_eq!(state(vcx), (Some(0), None, true));
+        switch(vcx, 1);
+        assert_eq!(state(vcx), (Some(1), None, true));
+        switch(vcx, -1);
+        assert_eq!(state(vcx), (Some(0), None, true));
+
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let editor = s.editor().unwrap().clone();
+                let file = editor.read(cx).file.clone();
+                let id = {
+                    let p = s.ai_marks.proposals.read(cx);
+                    p.chosen_for_tab(editor.entity_id(), Some(&file)).unwrap().id.clone()
+                };
+                s.enter_proposal_review(&id, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(state(vcx), (Some(0), Some(0), false));
+        switch(vcx, 1);
+        assert_eq!(state(vcx), (Some(1), Some(1), false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_review_ends_once_the_note_on_disk_no_longer_fits_the_proposal() {
+        use crate::watch::{Action, Batch, Change};
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-outdated-{}", std::process::id()));
+        let filler: String = (0..60).map(|i| format!("Filler {i}.\n\n")).collect();
+        let text = format!("Alpha line.\n\n{filler}Beta line.\n");
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, note) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &text,
+            &[&[("Alpha line.", "Alpha revised."), ("Beta line.", "Beta revised.")]],
+        );
+        vcx.update(|_, cx| {
+            let editor = shell.read(cx).editor().unwrap().clone();
+            editor.update(cx, |ed, cx| {
+                ed.list.scroll_to(ListOffset { item_ix: 20, offset_in_item: px(0.0) });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let id = vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let id = s.ai_marks.proposals.read(cx).list()[0].id.clone();
+                s.enter_proposal_review(&id, w, cx);
+                s.ai_marks.proposals.update(cx, |p, cx| p.stage_one(Verdict::Accept, None, false, cx));
+                id
+            })
+        });
+        vcx.run_until_parked();
+
+        // Another program writes the note, and the watcher reports it: whether the review is still
+        // open, and the note's text.
+        let change = |vcx: &mut gpui::VisualTestContext, text: &str| {
+            std::fs::write(&note, text).unwrap();
+            let changes = vec![Change { path: note.clone(), action: Action::Modified }];
+            vcx.update(|w, cx| {
+                shell.update(cx, |s, cx| s.on_disk_batch(Batch { changes, ..Default::default() }, w, cx));
+            });
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let s = shell.read(cx);
+                (s.ai_marks.proposals.read(cx).active.is_some(), s.editor().unwrap().read(cx).file_text())
+            })
+        };
+        let fits = format!("{text}\nLast line.\n");
+        assert_eq!(change(vcx, &fits), (true, fits));
+        let changed = text.replace("Beta line.", "Gamma line.");
+        assert_eq!(change(vcx, &changed), (false, changed));
+
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            let editor = s.editor().unwrap();
+            let ed = editor.read(cx);
+            assert_eq!(ed.list.logical_scroll_top().item_ix, 20, "the note is where it was before the review");
+            assert!(s.note_focus_handles(cx)[0].is_focused(w));
+            let p = s.ai_marks.proposals.read(cx);
+            assert!(p.has_bar_for_tab(editor.entity_id(), Some(&ed.file)));
+            assert!(p.note_decision(&id) == Some(Verdict::Accept), "the decision made is kept");
         });
 
         let _ = std::fs::remove_dir_all(&dir);

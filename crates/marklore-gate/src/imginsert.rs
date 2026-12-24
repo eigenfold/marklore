@@ -18,7 +18,8 @@ use gpui::{
     AnyElement, App, ClipboardEntry, ClipboardItem, Context, DragMoveEvent, ExternalPaths, Image,
     ImageFormat, Pixels, Point, Task, Window, deferred, div, point, px,
 };
-use marklore_core::edit::Caret;
+use marklore_core::Block;
+use marklore_core::edit::{Caret, TextPath};
 use marklore_core::i18n::{t, tf};
 use marklore_core::imginsert::{
     ImportedImage, MAX_CLIPBOARD_PIXELS, MAX_DROPPED_FILES, MAX_IMAGE_BYTES, import_image_bytes,
@@ -937,11 +938,14 @@ impl Editor {
             return;
         }
         self.stored_marks = None;
-        if let Some((block, after)) = self.quote_gap.take() {
-            self.checkpoint_isolated();
-            self.caret = self.doc.insert_paragraph_beside_quote(block, after);
-            self.anchor = None;
-            self.active = None;
+        // Without text at the caret there is no place to split: a gap gets a
+        // paragraph of its own, and a rule or another block without text that
+        // is selected stays, with the images after it.
+        let own_paragraph = self
+            .materialize_quote_gap()
+            .or_else(|| self.materialize_block_gap())
+            .or_else(|| self.paragraph_after_textless_block());
+        if let Some(block) = own_paragraph {
             self.caret = self.doc.insert_images(&self.caret, images);
             self.edited_span(block, block + 1, cx);
             return;
@@ -951,6 +955,27 @@ impl Editor {
         let (lo, hi) = self.take_selection().unwrap_or((block, block + 1));
         self.caret = self.doc.insert_images(&self.caret, images);
         self.edited_span(lo, hi, cx);
+    }
+
+    /// With a block that has no text to type in (a rule, HTML, a formula or a
+    /// drawn diagram) selected whole or under the caret: an empty paragraph
+    /// after it, the caret there, in one undo step with what goes into it.
+    /// Gives the top-level block it is in.
+    fn paragraph_after_textless_block(&mut self) -> Option<usize> {
+        let textless = |path: &TextPath| {
+            matches!(self.doc.node(path), Some(Block::Raw { .. } | Block::MathDisplay { .. }))
+                && (!self.doc.is_code(path) || self.is_diagram_atom(path))
+        };
+        let path = match self.node_selection() {
+            Some(Some(path)) if textless(path) => path.clone(),
+            None if self.anchor.is_none() && self.doc.flat(&self.caret.path).is_none() => self.caret.path.clone(),
+            _ => return None,
+        };
+        self.checkpoint_isolated();
+        self.clear_node_sel();
+        self.caret = self.doc.insert_paragraph_beside_block(&path, true);
+        self.active = None;
+        Some(path.block)
     }
 }
 
@@ -1278,6 +1303,49 @@ mod tests {
         }).unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The two places without text a caret can be in: the gap below a table,
+    /// and a rule or HTML block selected whole. The images get a line of
+    /// their own there, and one undo takes them back.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn images_go_into_a_gap_and_after_a_selected_block() {
+        let two = [
+            ImportedImage { url: "assets/image-1.png".into(), label: "p1".into() },
+            ImportedImage { url: "assets/image-2.jpg".into(), label: "p2".into() },
+        ];
+        let lines = "![p1](assets/image-1.png)\n\n![p2](assets/image-2.jpg)\n";
+        let table = "| A | B |\n| --- | --- |\n| 1 | 2 |\n";
+        let rule = "Before.\n\n---\n\nAfter.\n";
+        let html = "Before.\n\n<div>one</div>\n\nAfter.\n";
+        let mut cx = gpui::TestAppContext::single();
+        for (source, want) in [
+            (table, format!("{table}\n{lines}")),
+            (rule, format!("Before.\n\n---\n\n{lines}\nAfter.\n")),
+            (html, format!("Before.\n\n<div>one</div>\n\n{lines}\nAfter.\n")),
+        ] {
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        if source == table {
+                            e.caret = Caret { path: TextPath { cell: Some((1, 1)), ..TextPath::top(0) }, at: 0 };
+                            assert!(e.leave_table(true, cx), "a gap cursor sits below the table");
+                        } else {
+                            e.apply_node_landing(TextPath::top(1), cx);
+                            assert_eq!(e.node_selected(), Some(&TextPath::top(1)));
+                        }
+                        e.commit_inserted_images_at(&two, None, cx);
+                        assert_eq!(e.doc.save(), want);
+                        e.undo(&crate::editor::Undo, w, cx);
+                        assert_eq!(e.doc.save(), source);
+                    });
+                })
+                .unwrap();
+        }
     }
 
     #[test]

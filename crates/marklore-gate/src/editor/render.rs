@@ -1016,7 +1016,16 @@ impl Render for Editor {
                                 || zoomer.read(cx).link_picker_bounds().is_some_and(|b| b.contains(&ev.position))
                                 || zoomer.read(cx).math_pop_bounds().is_some_and(|b| b.contains(&ev.position))
                                 || zoomer.read(cx).breadcrumb.menu_bounds.get().is_some_and(|b| b.contains(&ev.position))
-                                || crate::diagram_view::diagram_takes_scroll(zoomer.entity_id(), ev.position, crate::keys::primary_or_ctrl(&ev.modifiers))
+                            {
+                                return;
+                            }
+                            let ctrl = crate::keys::primary_or_ctrl(&ev.modifiers);
+                            if ctrl
+                                && zoomer.update(cx, |e, _| {
+                                    e.sync_cached_hit_positions();
+                                    let bodies = e.drag_state().diagram_bodies.borrow();
+                                    crate::diagram_view::diagram_takes_scroll(&bodies, ev.position, ctrl)
+                                })
                             {
                                 return;
                             }

@@ -23,7 +23,9 @@ mod suite {
             owner: ImageOwner::Editor(WeakEntity::new_invalid()),
             rev: 0,
             raster_queue: RasterQueue::default(),
+            outdated_rasters: HashSet::new(),
             upgrading: HashMap::new(),
+            rereading: HashMap::new(),
             cache: RefCell::new(ImageCache::new(target, max_parsed_svgs, VARIANT_BUDGET_BYTES)),
             defer_svg_raster: std::cell::Cell::new(false),
             svg_raster_deferred: std::cell::Cell::new(false),
@@ -122,6 +124,158 @@ mod suite {
         let mut granted = ImageGrants::default();
         granted.files.insert(ext_info.path.clone());
         assert!(ext_local.info(&granted).expect("granted info").authorized);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The rows are not drawn here, so the test asks for the images as a row does.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn images_changed_on_disk_are_loaded_again_and_the_others_are_kept() {
+        use crate::watch::{Action, Batch, Change};
+        let base = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-changed-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let write = |name: &str, width: u32| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} 20"><rect width="{width}" height="20" fill="red"/></svg>"#
+            );
+            std::fs::write(lib.join(name), svg).unwrap();
+        };
+        write("new.svg", 40);
+        write("same.svg", 40);
+        write("gone.svg", 40);
+        let note = lib.join("note.md");
+        std::fs::write(&note, "![](new.svg)\n\n![](same.svg)\n\n![](gone.svg)\n").unwrap();
+        std::fs::write(lib.join("other.md"), "other\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        shell.update(&mut cx, |s, w, cx| s.open_paths(vec![note.clone()], w, cx)).unwrap();
+        cx.run_until_parked();
+        let store = shell.update(&mut cx, |s, _, cx| s.editor().unwrap().read(cx).images.clone()).unwrap();
+        let sources: Vec<Arc<LocalImage>> = ["new.svg", "same.svg", "gone.svg"]
+            .into_iter()
+            .map(|name| {
+                let local = resolve_local_for_note(&note, Some(&lib), name);
+                Arc::new(local.unwrap_or_else(|_| panic!("a local image")))
+            })
+            .collect();
+        let ask = |cx: &mut gpui::TestAppContext| {
+            store.update(cx, |s, cx| {
+                for (row, source) in sources.iter().enumerate() {
+                    s.request_load(
+                        ImageKey::Local(source.clone()),
+                        LoadSource::Local(source.clone()),
+                        row,
+                        DecodeTarget::DeviceDim(MAX_GPU_TEXTURE_DIM),
+                        cx,
+                    );
+                }
+            });
+        };
+        // What is known of each image, with the width it is laid out with.
+        let look = |cx: &mut gpui::TestAppContext| -> Vec<(&'static str, f32)> {
+            store.update(cx, |s, _| {
+                let c = s.cache.borrow();
+                sources
+                    .iter()
+                    .map(|source| match c.entries.get(&ImageKey::Local(source.clone())) {
+                        Some(Entry::Loaded { image: ImageContent::Svg { natural, .. }, .. }) => {
+                            ("loaded", f32::from(natural.width))
+                        }
+                        Some(Entry::Evicted { meta: ImageMeta::Svg(natural, _) }) => {
+                            ("unloaded", f32::from(natural.width))
+                        }
+                        Some(Entry::Failed { .. }) => ("failed", 0.0),
+                        _ => ("other", 0.0),
+                    })
+                    .collect()
+            })
+        };
+        let report = |cx: &mut gpui::TestAppContext, changes: &[(&str, Action)], rescan: bool| {
+            let changes =
+                changes.iter().map(|&(name, action)| Change { path: lib.join(name), action }).collect();
+            let batch = Batch { changes, renames: Vec::new(), rescan };
+            shell.update(cx, |s, w, cx| s.on_disk_batch(batch, w, cx)).unwrap();
+        };
+
+        ask(&mut cx);
+        cx.run_until_parked();
+        assert_eq!(look(&mut cx), [("loaded", 40.0); 3]);
+
+        // One file is replaced while its picture is being drawn, one is deleted.
+        let changed = ImageKey::Local(sources[0].clone());
+        store.update(&mut cx, |s, cx| {
+            let source = LoadSource::Local(sources[0].clone());
+            assert!(s.svg_bitmap(&changed, (80, 40), 0, &source, cx).is_none());
+        });
+        write("new.svg", 60);
+        std::fs::remove_file(lib.join("gone.svg")).unwrap();
+        ask(&mut cx);
+        report(&mut cx, &[("new.svg", Action::Modified), ("gone.svg", Action::Removed)], false);
+        assert_eq!(look(&mut cx), [("loaded", 40.0); 3], "the pictures stay until the files are read");
+        cx.run_until_parked();
+        assert_eq!(look(&mut cx), [("loaded", 60.0), ("loaded", 40.0), ("loaded", 40.0)]);
+        store.update(&mut cx, |s, _| {
+            assert!(!s.cache.borrow().bitmaps.has_picture(&VariantPicture::Svg(changed.clone())));
+        });
+        cx.executor().advance_clock(REREAD_PAUSE);
+        cx.run_until_parked();
+        assert_eq!(look(&mut cx), [("loaded", 60.0), ("loaded", 40.0), ("failed", 0.0)]);
+
+        // A file written in two steps, and one that was only touched.
+        let kept = ImageKey::Local(sources[1].clone());
+        let bitmap = |cx: &mut gpui::TestAppContext| {
+            store.update(cx, |s, cx| s.svg_bitmap(&kept, (80, 40), 1, &LoadSource::Local(sources[1].clone()), cx))
+        };
+        assert!(bitmap(&mut cx).is_none());
+        cx.run_until_parked();
+        let drawn = bitmap(&mut cx).expect("a drawn picture").id;
+        ask(&mut cx);
+        std::fs::write(lib.join("new.svg"), "").unwrap();
+        report(&mut cx, &[("new.svg", Action::Modified), ("same.svg", Action::Modified)], false);
+        cx.run_until_parked();
+        assert_eq!(look(&mut cx)[..2], [("loaded", 60.0), ("loaded", 40.0)]);
+        assert!(bitmap(&mut cx).is_some_and(|image| image.id == drawn));
+        write("new.svg", 60);
+        cx.executor().advance_clock(REREAD_PAUSE);
+        cx.run_until_parked();
+        assert_eq!(look(&mut cx)[0], ("loaded", 60.0));
+
+        // Another picture of the same size is drawn before it is shown.
+        let svg = std::fs::read_to_string(lib.join("same.svg")).unwrap();
+        std::fs::write(lib.join("same.svg"), svg.replace("red", "blue")).unwrap();
+        ask(&mut cx);
+        report(&mut cx, &[("same.svg", Action::Modified)], false);
+        assert!(bitmap(&mut cx).is_some_and(|image| image.id == drawn));
+        cx.run_until_parked();
+        assert!(bitmap(&mut cx).is_some_and(|image| image.id != drawn));
+
+        // The note is in the background when the deleted file comes back.
+        shell.update(&mut cx, |s, w, cx| s.open_paths(vec![lib.join("other.md")], w, cx)).unwrap();
+        cx.run_until_parked();
+        write("gone.svg", 50);
+        report(&mut cx, &[("gone.svg", Action::Added)], false);
+        cx.run_until_parked();
+        ask(&mut cx);
+        cx.run_until_parked();
+        assert_eq!(look(&mut cx), [("loaded", 60.0), ("loaded", 40.0), ("loaded", 50.0)]);
+
+        // Changes were lost: every local image is looked at again.
+        write("new.svg", 70);
+        report(&mut cx, &[], true);
+        cx.run_until_parked();
+        ask(&mut cx);
+        cx.run_until_parked();
+        assert_eq!(look(&mut cx), [("loaded", 70.0), ("loaded", 40.0), ("loaded", 50.0)]);
 
         let _ = std::fs::remove_dir_all(&base);
     }
