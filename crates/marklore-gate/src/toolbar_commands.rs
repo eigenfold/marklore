@@ -440,7 +440,9 @@ impl Editor {
         self.reset_toolbar_edit();
         let cell = self.doc.table_at(&path).is_some().then_some((0, 0));
         self.caret = if is_rule {
+            // Typing goes on below the rule, in a new paragraph after the last text.
             self.caret_next_to(&path)
+                .filter(|c| c.path > path)
                 .unwrap_or_else(|| self.doc.insert_paragraph_beside_block(&path, true))
         } else {
             Caret {

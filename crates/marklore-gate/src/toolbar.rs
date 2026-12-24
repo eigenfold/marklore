@@ -1653,6 +1653,38 @@ mod tests {
             .unwrap();
     }
 
+    /// After the Rule button what is typed goes below the rule, also at the
+    /// end of the note, of a list item and of a quote.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_goes_on_below_a_new_rule() {
+        use marklore_core::edit::Caret;
+        for (source, indent) in [("one\n", ""), ("one\n\nthree\n", ""), ("- one\n", "  "), ("> one\n", "> ")] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        let first = e.doc.text_paths()[0].clone();
+                        e.move_to(Caret { path: first.clone(), at: 3 }, false, cx);
+                        Action::Rule.run(e, w, cx);
+                        assert!(e.caret.path > first, "{source}");
+                        let mut typed = e.doc.clone();
+                        typed.insert_text(&e.caret, "two");
+                        let saved = typed.save();
+                        let lines: Vec<_> = saved.lines().filter(|l| l.contains("---") || l.contains("two")).collect();
+                        assert_eq!(lines[0], format!("{indent}---"), "{saved}");
+                        assert!(lines[1].starts_with(&format!("{indent}two")), "{saved}");
+                        e.undo(&crate::editor::Undo, w, cx);
+                        assert_eq!(e.doc.save(), source);
+                    });
+                })
+                .unwrap();
+        }
+    }
+
     /// The Code form keeps the whole note selected until its block is really
     /// put in: closed, or refused for a picture, it leaves all as it was.
     #[cfg(feature = "shot")]
