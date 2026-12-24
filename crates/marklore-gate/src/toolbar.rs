@@ -1623,6 +1623,36 @@ mod tests {
         }
     }
 
+    /// The inline formula button opens the formula box without a selection too.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn inline_math_at_the_caret_opens_the_box() {
+        use marklore_core::edit::{Caret, TextPath};
+        let source = "one two\n";
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    for (typed, commit) in [("x", true), ("x", false), ("", true), ("", false)] {
+                        e.move_to(Caret { path: TextPath::top(0), at: 3 }, false, cx);
+                        Inline(BubbleAction::InlineMath).run(e, w, cx);
+                        let input = e.math_pop.as_ref().expect("the box is open").input.clone();
+                        input.update(cx, |input, _| input.buf.text = typed.into());
+                        assert!(e.finish_math_pop(commit, cx));
+                        if commit && !typed.is_empty() {
+                            assert_eq!(e.doc.save(), "one$x$ two\n");
+                            e.undo(&crate::editor::Undo, w, cx);
+                        }
+                        assert_eq!(e.doc.save(), source, "{typed:?} {commit}");
+                    }
+                });
+            })
+            .unwrap();
+    }
+
     /// The Code form keeps the whole note selected until its block is really
     /// put in: closed, or refused for a picture, it leaves all as it was.
     #[cfg(feature = "shot")]

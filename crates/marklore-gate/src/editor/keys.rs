@@ -29,7 +29,7 @@ impl Editor {
         }
         self.stored_marks = None;
         let snap = self.snapshot();
-        if s != e && crate::settings::current().formula_edit.inline_uses_popover() {
+        if crate::settings::current().formula_edit.inline_uses_popover() {
             if let Some(c) = marklore_core::rules::insert_inline_formula(&mut self.doc, &s, &e) {
                 self.edited_span(s.path.block, e.path.block + 1, cx);
                 self.open_math_inline(c.path, c.at, Some(snap), cx);
