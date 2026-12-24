@@ -195,21 +195,41 @@ impl Coalescer {
 /// folder that cannot be reached holds nothing up. Except that a file which
 /// is one of the `open` notes is no save's new file: it was really renamed.
 pub(crate) fn drop_replace_save_renames(batch: &mut Batch, open: &[PathBuf]) {
-    use marklore_core::backlinks::path_key;
+    let _ = filter_replace_save_renames(batch, open);
+}
+
+fn move_path_under(p: &Path, from: &Path, to: &Path) -> PathBuf {
+    if marklore_core::backlinks::same_path(p, from) {
+        return to.to_path_buf();
+    }
+    let depth = p.components().count().saturating_sub(from.components().count());
+    let parts: Vec<_> = p.components().collect();
+    parts[parts.len() - depth..].iter().fold(to.to_path_buf(), |acc, c| acc.join(c))
+}
+
+/// Drops replace-save renames from `batch` and returns indices into `open`
+/// whose final location cannot be determined with certainty from the batch.
+pub(crate) fn filter_replace_save_renames(batch: &mut Batch, open: &[PathBuf]) -> BTreeSet<usize> {
+    use marklore_core::backlinks::{is_within, path_key, same_path};
     if batch.renames.is_empty() {
-        return;
+        return BTreeSet::new();
     }
     let ends: Vec<(String, String)> = batch.renames.iter().map(|(f, t)| (path_key(f), path_key(t))).collect();
     let mut arriving: HashMap<&str, VecDeque<usize>> = HashMap::new();
     for (ix, (_, to)) in ends.iter().enumerate() {
         arriving.entry(to).or_default().push_back(ix);
     }
-    // The renames, with their times, that brought what is now at a path (more
-    // than one row of them where a file was written over another).
+    // The renames, with their times, that brought the single live file at a path.
+    // Earlier overwritten chains are kept separate so unrelated histories never merge.
     type Past = Vec<(usize, usize)>;
-    let mut at: HashMap<String, Vec<Past>> = HashMap::new();
+    let mut active: HashMap<String, Past> = HashMap::new();
+    let mut overwritten: HashMap<String, Vec<Past>> = HashMap::new();
+    let mut fresh: HashSet<String> = HashSet::new();
+    let mut fresh_rename: Vec<bool> = vec![false; ends.len()];
     // When something new came to a path, and by which rename.
     let mut fills: HashMap<String, Vec<(usize, Option<usize>)>> = HashMap::new();
+    // When something left a path by rename, and which rename took it away.
+    let mut left_at: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     let mut gone: Vec<Past> = Vec::new();
     // The renames, up to each one, of the file it moved.
     let mut moved: Vec<Past> = vec![Past::new(); ends.len()];
@@ -217,15 +237,29 @@ pub(crate) fn drop_replace_save_renames(batch: &mut Batch, open: &[PathBuf]) {
         let key = path_key(&c.path);
         match c.action {
             Action::Modified | Action::RenamedFrom => {}
-            Action::Added => fills.entry(key).or_default().push((when, None)),
+            Action::Added => {
+                fills.entry(key.clone()).or_default().push((when, None));
+                fresh.insert(key.clone());
+                if let Some(old) = active.remove(&key) {
+                    overwritten.entry(key).or_default().push(old);
+                }
+            }
             Action::Removed => {
+                fresh.remove(&key);
                 // A file moved over another is reported as this one's removal first.
                 let replaced = batch.changes[when + 1..]
                     .iter()
                     .find(|n| !matches!(n.action, Action::Modified | Action::RenamedFrom))
                     .is_some_and(|n| n.action != Action::Removed && path_key(&n.path) == key);
                 if !replaced {
-                    gone.extend(at.remove(&key).into_iter().flatten());
+                    if let Some(past) = active.remove(&key) {
+                        gone.push(past);
+                    }
+                    if let Some(olds) = overwritten.remove(&key) {
+                        for old in olds {
+                            gone.push(old);
+                        }
+                    }
                 }
             }
             Action::RenamedTo => {
@@ -235,25 +269,43 @@ pub(crate) fn drop_replace_save_renames(batch: &mut Batch, open: &[PathBuf]) {
                     if *from == key {
                         continue;
                     }
-                    let mut pasts = at.remove(from).unwrap_or_else(|| vec![Past::new()]);
-                    for past in &mut pasts {
-                        past.push((when, ix));
+                    left_at.entry(from.clone()).or_default().push((when, ix));
+                    let was_fresh = fresh.remove(from);
+                    fresh_rename[ix] = was_fresh;
+                    if was_fresh {
+                        fresh.insert(key.clone());
+                    } else {
+                        fresh.remove(&key);
                     }
-                    moved[ix] = pasts.concat();
-                    at.entry(key.clone()).or_default().extend(pasts);
+                    let mut past = active.remove(from).unwrap_or_default();
+                    past.push((when, ix));
+                    moved[ix] = past.clone();
+                    if let Some(old) = active.insert(key.clone(), past) {
+                        overwritten.entry(key.clone()).or_default().push(old);
+                    }
                 }
                 fills.entry(key).or_default().push((when, ix));
             }
         }
     }
+    let in_gone_ix: HashSet<usize> = gone.iter().flat_map(|past| past.iter().map(|&(_, ix)| ix)).collect();
     let mut dropped = vec![false; ends.len()];
+    let mut used_fill = vec![false; ends.len()];
     for past in &gone {
         // The last place it was moved from that got a new file since is where the note is.
         for (step, &(when, ix)) in past.iter().enumerate().rev() {
-            let fill = fills.get(&ends[ix].0).and_then(|f| {
-                f.iter().find(|(at, by)| *at > when && !past.iter().any(|(_, own)| Some(*own) == *by))
+            if dropped[ix] {
+                continue;
+            }
+            let src = &ends[ix].0;
+            let fill = fills.get(src).and_then(|f| {
+                f.iter().find(|(at, by)| {
+                    *at > when
+                        && !past.iter().any(|(_, own)| Some(*own) == *by)
+                        && by.is_none_or(|b| !used_fill[b] && !dropped[b])
+                })
             });
-            let Some(&(_, by)) = fill else { continue };
+            let Some(&(fill_when, by)) = fill else { continue };
             // Notes that changed places are no save: from the one that came here, each to
             // the one that took a place it left, the way leads back to this one.
             let swapped = by.is_some_and(|by| {
@@ -274,9 +326,22 @@ pub(crate) fn drop_replace_save_renames(batch: &mut Batch, open: &[PathBuf]) {
             });
             let was_open = by.and_then(|by| moved[by].first()).is_some_and(|(_, first)| {
                 let from = &batch.renames[*first].0;
-                open.iter().any(|p| marklore_core::backlinks::same_path(p, from))
+                open.iter().any(|p| !p.as_os_str().is_empty() && (same_path(p, from) || is_within(from, p)))
             });
-            if swapped || was_open {
+            let non_fresh_ambiguous = by.is_some_and(|by_ix| {
+                if fresh_rename[by_ix] {
+                    return false;
+                }
+                let Some(leaves) = left_at.get(src) else {
+                    return false;
+                };
+                if leaves.iter().any(|(lw, lix)| *lw > fill_when && !in_gone_ix.contains(lix)) {
+                    return true;
+                }
+                step + 1 < past.len()
+                    && leaves.iter().any(|(lw, _)| *lw > fill_when && *lw < past[step + 1].0)
+            });
+            if swapped || was_open || non_fresh_ambiguous {
                 continue;
             }
             for (_, ix) in &past[step..] {
@@ -284,12 +349,175 @@ pub(crate) fn drop_replace_save_renames(batch: &mut Batch, open: &[PathBuf]) {
             }
             if let Some(by) = by {
                 dropped[by] = true;
+                used_fill[by] = true;
             }
             break;
         }
     }
-    let mut dropped = dropped.into_iter();
-    batch.renames.retain(|_| !dropped.next().unwrap_or(false));
+
+    // Chronological certainty trace for each open note.
+    let mut cur: Vec<Option<PathBuf>> = open
+        .iter()
+        .map(|p| (!p.as_os_str().is_empty()).then(|| p.clone()))
+        .collect();
+    let mut was_moved = vec![false; cur.len()];
+    let mut uncertain: BTreeSet<usize> = BTreeSet::new();
+    if batch.changes.is_empty() {
+        for (ix, (from, to)) in batch.renames.iter().enumerate() {
+            if dropped[ix] {
+                continue;
+            }
+            let same_place = ends[ix].0 == ends[ix].1;
+            if same_place {
+                for slot in &mut cur {
+                    let next = slot
+                        .as_ref()
+                        .filter(|p| same_path(p, from) || is_within(from, p))
+                        .map(|p| move_path_under(p, from, to));
+                    if let Some(next) = next {
+                        *slot = Some(next);
+                    }
+                }
+                continue;
+            }
+            for (j, slot) in cur.iter_mut().enumerate() {
+                if slot.as_ref().is_some_and(|p| same_path(p, to) || is_within(to, p)) {
+                    *slot = None;
+                    uncertain.insert(j);
+                }
+            }
+            for (i, slot) in cur.iter_mut().enumerate() {
+                let next = slot
+                    .as_ref()
+                    .filter(|p| same_path(p, from) || is_within(from, p))
+                    .map(|p| move_path_under(p, from, to));
+                if let Some(next) = next {
+                    *slot = Some(next);
+                    was_moved[i] = true;
+                }
+            }
+        }
+    } else {
+        let mut arriving2: HashMap<&str, VecDeque<usize>> = HashMap::new();
+        for (ix, (_, to)) in ends.iter().enumerate() {
+            arriving2.entry(to).or_default().push_back(ix);
+        }
+        let mut live_fresh: HashSet<String> = HashSet::new();
+        let mut vacated_by_save: HashSet<String> = HashSet::new();
+        for (when, c) in batch.changes.iter().enumerate() {
+            let key = path_key(&c.path);
+            match c.action {
+                Action::Modified | Action::RenamedFrom => {}
+                Action::Added => {
+                    vacated_by_save.remove(&key);
+                    live_fresh.insert(key);
+                }
+                Action::Removed => {
+                    let clean_replace = batch.changes[when + 1..]
+                        .iter()
+                        .find(|n| !matches!(n.action, Action::Modified | Action::RenamedFrom))
+                        .is_some_and(|n| {
+                            if n.action != Action::RenamedTo || path_key(&n.path) != key {
+                                return false;
+                            }
+                            arriving2.get(key.as_str()).and_then(VecDeque::front).is_some_and(|&next_ix| {
+                                dropped[next_ix] || {
+                                    let from_key = &ends[next_ix].0;
+                                    let from_path = &batch.renames[next_ix].0;
+                                    live_fresh.contains(from_key)
+                                        && !cur.iter().flatten().any(|p| same_path(p, from_path) || is_within(from_path, p))
+                                }
+                            })
+                        });
+                    live_fresh.remove(&key);
+                    if !clean_replace {
+                        for (i, slot) in cur.iter_mut().enumerate() {
+                            if let Some(p) = slot.as_ref().cloned() {
+                                if same_path(p.as_path(), &c.path) || is_within(&c.path, p.as_path()) {
+                                    *slot = None;
+                                    let touched_by_rename = batch.renames.iter().enumerate().any(|(rix, (f, t))| {
+                                        !dropped[rix]
+                                            && (same_path(&p, f)
+                                                || is_within(f, &p)
+                                                || same_path(&p, t)
+                                                || is_within(t, &p))
+                                    });
+                                    if was_moved[i] || touched_by_rename {
+                                        uncertain.insert(i);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Action::RenamedTo => {
+                    let Some(ix) = arriving2.get_mut(key.as_str()).and_then(VecDeque::pop_front) else {
+                        continue;
+                    };
+                    let (from_path, to_path) = &batch.renames[ix];
+                    let from = &ends[ix].0;
+                    if *from == key {
+                        for slot in &mut cur {
+                            let next = slot
+                                .as_ref()
+                                .filter(|p| same_path(p, from_path) || is_within(from_path, p))
+                                .map(|p| move_path_under(p, from_path, to_path));
+                            if let Some(next) = next {
+                                *slot = Some(next);
+                            }
+                        }
+                        continue;
+                    }
+                    if dropped[ix] {
+                        if cur.iter().flatten().any(|p| same_path(p, from_path)) {
+                            vacated_by_save.insert(from.clone());
+                        }
+                        if vacated_by_save.remove(&key) && !fresh_rename[ix] {
+                            for (i, slot) in cur.iter_mut().enumerate() {
+                                if was_moved[i] && slot.as_ref().is_some_and(|p| same_path(p, to_path)) {
+                                    *slot = None;
+                                    uncertain.insert(i);
+                                }
+                            }
+                        }
+                        live_fresh.remove(from);
+                        continue;
+                    }
+                    let fresh_temp = live_fresh.contains(from)
+                        && !cur.iter().flatten().any(|p| same_path(p, from_path) || is_within(from_path, p));
+                    if fresh_temp {
+                        live_fresh.remove(from);
+                    } else {
+                        for (j, slot) in cur.iter_mut().enumerate() {
+                            if slot.as_ref().is_some_and(|p| same_path(p, to_path) || is_within(to_path, p)) {
+                                *slot = None;
+                                uncertain.insert(j);
+                            }
+                        }
+                        for (i, slot) in cur.iter_mut().enumerate() {
+                            let next = slot
+                                .as_ref()
+                                .filter(|p| same_path(p, from_path) || is_within(from_path, p))
+                                .map(|p| move_path_under(p, from_path, to_path));
+                            if let Some(next) = next {
+                                *slot = Some(next);
+                                was_moved[i] = true;
+                            }
+                        }
+                        if live_fresh.remove(from) {
+                            live_fresh.insert(key);
+                        } else {
+                            live_fresh.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut dropped_iter = dropped.into_iter();
+    batch.renames.retain(|_| !dropped_iter.next().unwrap_or(false));
+    uncertain
 }
 
 #[derive(Default)]
@@ -1672,6 +1900,46 @@ mod tests {
         let stepwise = ["b>t", "a>old", "t>a", "-old"];
         assert_eq!(followed_with(&stepwise, &["b"]), &stepwise[..3]);
         assert_eq!(followed_with(&stepwise, &["a"]), ["b>t"]);
+    }
+
+    #[test]
+    fn chained_renames_and_saves_mark_ambiguous_open_tabs_uncertain() {
+        let trace = |names: &[&str], open: &[&str]| {
+            let mut batch = steps(names);
+            let open: Vec<PathBuf> = open.iter().map(|name| PathBuf::from("/lib").join(name)).collect();
+            let uncertain = filter_replace_save_renames(&mut batch, &open);
+            let name = |p: &Path| p.strip_prefix("/lib").unwrap().to_string_lossy().replace('\\', "/");
+            let kept: Vec<String> =
+                batch.renames.iter().map(|(f, t)| format!("{}>{}", name(f), name(t))).collect();
+            (kept, uncertain)
+        };
+
+        let (_, u1) = trace(&["a>b", "c>a", "a>bak", "tmp>a", "-bak", "a>d", "-b"], &["a"]);
+        assert_eq!(u1, BTreeSet::from([0]));
+
+        let (_, u2) = trace(&["a>b", "c>a", "a>bak", "tmp>a", "-bak", "b>bak2", "-bak2"], &["a"]);
+        assert_eq!(u2, BTreeSet::from([0]));
+
+        let (k3, u3) = trace(&["x>t", "-t", "o>t", "t>d", "a>bak", "d>a", "-bak"], &["a", "x"]);
+        assert_eq!(k3, ["x>t", "o>t", "t>d"]);
+        assert_eq!(u3, BTreeSet::from([1]));
+
+        let (_, u4) = trace(&["a>t", "b>a", "t>b", "b>old", "c>b", "-old"], &["a"]);
+        assert_eq!(u4, BTreeSet::from([0]));
+
+        let (_, u5) = trace(&["a>b", "-b", "c>b", "b>d"], &["a"]);
+        assert_eq!(u5, BTreeSet::from([0]));
+
+        let (_, u6) = trace(&["-a", "b>a", "a>c"], &["a"]);
+        assert_eq!(u6, BTreeSet::from([0]));
+
+        // Legitimate atomic replace save and direct rename remain certain.
+        let (ok_save, ok_u) = trace(&["a>bak", "+tmp", "tmp>a", "-bak"], &["a"]);
+        assert!(ok_save.is_empty());
+        assert!(ok_u.is_empty());
+        let (ok_move, ok_mu) = trace(&["a>b"], &["a"]);
+        assert_eq!(ok_move, ["a>b"]);
+        assert!(ok_mu.is_empty());
     }
 
     #[test]
