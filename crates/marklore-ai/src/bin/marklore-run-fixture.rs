@@ -73,6 +73,22 @@ fn fake(args: &[String]) -> Result<()> {
             "--hang" => loop {
                 thread::sleep(Duration::from_secs(1));
             },
+            "--family" => {
+                Command::new(env::current_exe()?)
+                    .arg("--child")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                loop {
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
+            "--child" => {
+                fs::write("child", "")?;
+                thread::sleep(Duration::from_secs(60));
+                return Ok(());
+            }
             "--fail-auth" => {
                 println!(
                     "{}",

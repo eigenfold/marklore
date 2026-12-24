@@ -511,6 +511,13 @@ pub(crate) fn call(
     run: Option<&str>,
 ) -> Result<Value> {
     let client = author.client;
+    if matches!(name, "propose_edit" | "propose_note")
+        && let Some(run) = run
+        && let Ok(Some(run)) = store.get_run(run)
+        && run["status"] != "running"
+    {
+        return Err("The owner's Marklore has ended this background run. Nothing was proposed.".into());
+    }
     match name {
         "list_libraries" => {
             let access = Access::load(store)?;

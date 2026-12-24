@@ -898,6 +898,37 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_has_ended_proposes_nothing_more() -> Result<()> {
+        let fixture = setup()?;
+        let store = fixture.store;
+        let run = store.create_run(json!({}), now())?;
+        let id = run["id"].as_str().unwrap();
+        let edit = json!({"note":"Notes/Plan.md","summary":"x","edits":[{"old_text":"on Friday","new_text":"on Thursday"}]});
+        let note = json!({"note":"Notes/New.md","summary":"x","text":"# New\n"});
+        let mut background = Server::new(store.clone(), "1", Some(id.into()));
+        request(&mut background, "initialize", json!({}));
+        assert_eq!(call(&mut background, "propose_edit", edit.clone())["status"], "pending");
+        store.change_run(id, |run| {
+            run["status"] = json!("stopped");
+            Ok(())
+        })?;
+        for (tool, args) in [("propose_edit", edit.clone()), ("propose_note", note)] {
+            assert_eq!(
+                call(&mut background, tool, args)["error"],
+                "The owner's Marklore has ended this background run. Nothing was proposed."
+            );
+        }
+        assert_eq!(store.list_proposals(now())?.len(), 1);
+        // An assistant the owner started, and one whose run is not known, may propose.
+        for run in [None, Some("abcdefgh-ababab".to_owned())] {
+            let mut other = Server::new(store.clone(), "1", run);
+            request(&mut other, "initialize", json!({}));
+            assert_eq!(call(&mut other, "propose_edit", edit.clone())["status"], "pending");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn serves_context_and_mark_replies_and_isolates_background_runs() -> Result<()> {
         let fixture = setup()?;
         let store = fixture.store;
