@@ -102,6 +102,10 @@ gpui-fast crates goes with them.
   SWP_NOZORDER` to `SWP_NOMOVE`, so resizing never activates or raises the
   window. Upstream's call activated it: a hidden `--script` window that ran
   `resize` became the foreground window and took the user's keystrokes.
+- `src/events.rs` `handle_move_msg` (marklore): every move asks Windows which
+  monitor the window is on. Upstream asks only when the window's centre leaves
+  the logical area of the known monitor; with two monitors of different scales
+  these areas can overlap, and the window kept the wrong one.
 - `src/fast/frame_schedule.rs`, `src/platform.rs`, `src/events.rs` (marklore):
   when a frame request wakes the `VSyncProvider` worker from idle (no paint
   in flight and a DWM VBlank has already elapsed since the last present), it
