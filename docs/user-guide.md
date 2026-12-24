@@ -46,7 +46,7 @@ For the portable `.zip` build, turn on `Settings → System & updates → Portab
 2. Open **System Settings → Privacy & Security**, scroll down to the Security section, and click **Open Anyway**.
 3. To verify the download against `SHA256SUMS-v0.7.0-preview.4.txt`, run `shasum -a 256 Marklore-v0.7.0-preview.4-macos-arm64.dmg`.
 
-User data is stored in `~/Library/Application Support/Marklore` unless overridden by `MARKLORE_DATA_DIR`. Intel Macs are not included in this native build and can continue using the unsigned `.dmg` builds on the **`0.6.x` (Electron) release line**.
+User data is stored in `~/Library/Application Support/Marklore` unless overridden by `MARKLORE_DATA_DIR`. Intel Macs are not included in this native build and can continue using the experimental unsigned `.dmg` builds on the **`0.6.x` (Electron) release line**.
 
 ### Updates, System Integration, and Uninstalling
 

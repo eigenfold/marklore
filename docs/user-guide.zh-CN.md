@@ -46,7 +46,7 @@ Get-FileHash .\Marklore-Setup-v0.7.0-preview.4-x64.exe -Algorithm SHA256
 2. 打开**系统设置 → 隐私与安全性**，向下滚动到“安全性”一栏，点击**仍要打开**。
 3. 如需对照 `SHA256SUMS-v0.7.0-preview.4.txt` 校验安装包，可运行 `shasum -a 256 Marklore-v0.7.0-preview.4-macos-arm64.dmg`。
 
-用户数据默认保存在 `~/Library/Application Support/Marklore`（除非由 `MARKLORE_DATA_DIR` 指定）。**Intel Mac** 暂不包含在本原生构建中，可继续使用 **`0.6.x`（Electron）发布线**的未签名 `.dmg` 安装包。
+用户数据默认保存在 `~/Library/Application Support/Marklore`（除非由 `MARKLORE_DATA_DIR` 指定）。**Intel Mac** 暂不包含在本原生构建中，可继续使用 **`0.6.x`（Electron）发布线**的实验性未签名 `.dmg` 安装包。
 
 ### 更新、系统集成与卸载
 
