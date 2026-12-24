@@ -1136,7 +1136,10 @@ impl Tree {
     }
 
     fn follow(&self, path: &Path) {
-        if self.drag.is_none() && let Some(ix) = self.active_index(path) {
+        // Of a folder given a new entry, the box for its name is shown.
+        let naming = matches!(&self.editing, Some(TreeEditing::New { parent, .. }) if parent == path);
+        let ix = self.rows.iter().position(|r| naming && r.input).or_else(|| self.active_index(path));
+        if self.drag.is_none() && let Some(ix) = ix {
             self.hierarchy.reveal_index(ix);
         }
     }
