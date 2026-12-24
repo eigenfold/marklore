@@ -1396,7 +1396,6 @@ pub fn export_multi_html_document_with_assets(
     let mut embedded_images = 0usize;
     let mut unique_image_reads = 0usize;
     let mut out_of_set_links = 0usize;
-    let mut total_html_bytes = 0usize;
     let mut image_cache: HashMap<PathBuf, CachedExportImage> = HashMap::new();
     let mut emitted_top_unit = false;
     let mut done_notes = 0usize;
@@ -1534,7 +1533,7 @@ pub fn export_multi_html_document_with_assets(
                     left_out_images,
                     embedded_images,
                     unique_image_reads,
-                    total_html_bytes,
+                    total_html_bytes: article_html.len(),
                     seen_first_non_anchor: false,
                     single_h1: false,
                     starts_with_h1: false,
@@ -1569,7 +1568,6 @@ pub fn export_multi_html_document_with_assets(
 
                 embedded_images = ctx.embedded_images;
                 unique_image_reads = ctx.unique_image_reads;
-                total_html_bytes = ctx.total_html_bytes;
                 out_of_set_links += ctx.out_of_set_links;
                 warnings = ctx.warnings;
                 left_out_images = ctx.left_out_images;
@@ -1642,11 +1640,10 @@ pub fn export_multi_html_document_with_assets(
                     "<section class=\"export-note depth-{}{first_cls}{break_cls}\" id=\"{prefix}\">\n{crumb_html}{fm_html}{synthesized_heading_html}{body_html}{pager_html}</section>\n",
                     n.depth
                 );
-                total_html_bytes = total_html_bytes.saturating_add(section.len());
-                if total_html_bytes > MULTI_MAX_BYTES {
+                article_html.push_str(&section);
+                if article_html.len() > MULTI_MAX_BYTES {
                     return Err(html_too_large(false));
                 }
-                article_html.push_str(&section);
 
                 done_notes += 1;
                 on_progress(done_notes, plan.note_count);
@@ -2485,6 +2482,34 @@ mod tests {
                 "B：r（远程图片默认禁用）",
             ]
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_counts_once_against_the_size_limit() {
+        let dir = std::env::temp_dir().join(format!("marklore-multi-size-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // About 26 MB each in the page, which may hold 96 MB.
+        let picture = fs::File::create(dir.join("near.png")).unwrap();
+        picture.set_len(crate::export::MAX_IMAGE_BYTES as u64 - 1).unwrap();
+        let export = |pictures: usize| {
+            let notes = (0..pictures).map(|i| {
+                (Some(dir.join(format!("{i}.md"))), i.to_string(), "![N](near.png)\n".to_string())
+            });
+            export_multi_html_document_with_assets(
+                &plan_tab_group_export(notes.collect()),
+                &HashMap::new(),
+                &test_multi_opts("合集", &dir),
+                &mut PlainFormulaRenderer,
+                &NoopHighlighter,
+                &mut (),
+                None,
+                |_, _| {},
+            )
+        };
+        assert_eq!(export(3).unwrap().embedded_images, 3);
+        assert_eq!(export(4).unwrap_err().0, html_too_large(false).0);
         let _ = fs::remove_dir_all(&dir);
     }
 
