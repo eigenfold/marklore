@@ -494,8 +494,10 @@ impl Editor {
         else {
             return;
         };
-        if form.first.read(cx).text.is_empty() {
+        let text = &form.first.read(cx).text;
+        if text.is_empty() || self.link_picker.filled_label.as_ref() == Some(text) {
             form.first.update(cx, |input, cx| input.set_text(label, cx));
+            self.link_picker.filled_label = Some(label.to_string());
         }
     }
 
@@ -523,7 +525,7 @@ impl Editor {
                     _ => Err(t("表格范围：1–12 列，1–30 行")),
                 }
             }
-            FormKind::Link => markdown::destination(b.as_ref())
+            FormKind::Link => markdown::destination(&self.link_field_target(cx))
                 .map(|dest| Insert::Link {
                     label: a.chars().take(2000).collect(),
                     dest,
