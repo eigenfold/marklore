@@ -1,8 +1,8 @@
 # Marklore User Guide
 
-English · [简体中文](user-guide.zh-CN.md) · [Back to README](../README.md) · [0.7.0-preview.3 Release Notes](release-notes-0.7.0-preview.3.md)
+English · [简体中文](user-guide.zh-CN.md) · [Back to README](../README.md) · [0.7.0-preview.4 Release Notes](release-notes-0.7.0-preview.4.md)
 
-This guide covers daily reading, editing, library organization, AI collaboration, export, installation, and troubleshooting in Marklore (`0.7.0-preview.3` native desktop edition).
+This guide covers daily reading, editing, library organization, AI collaboration, export, installation, and troubleshooting in Marklore (`0.7.0-preview.4` native desktop edition).
 
 ---
 
@@ -18,7 +18,7 @@ Download from [GitHub Releases](https://github.com/eigenfold/marklore/releases).
 Because preview releases are not code-signed, Windows SmartScreen may show an unknown-publisher warning on first launch: choose **More info → Run anyway**. To verify a download against `SHA256SUMS-vX.Y.Z.txt`:
 
 ```powershell
-Get-FileHash .\Marklore-Setup-v0.7.0-preview.3-x64.exe -Algorithm SHA256
+Get-FileHash .\Marklore-Setup-v0.7.0-preview.4-x64.exe -Algorithm SHA256
 ```
 
 Want an interactive tour first? Open `Settings → System & updates → Open sample library` at any time to browse sample notes with equations, sortable tables, diagrams, backlinks, and AI review demos.
@@ -40,11 +40,11 @@ For the portable `.zip` build, turn on `Settings → System & updates → Portab
 
 ### macOS
 
-`0.7.0-preview.3` adds the first native macOS build (`Marklore-v0.7.0-preview.3-macos-arm64.dmg`) for **Apple Silicon (M1 or later)** on **macOS 13 or newer** (early preview: built and started on GitHub's Macs, with little use by hand yet). Because it has no Apple signature, macOS refuses the first launch:
+`0.7.0-preview.4` includes a native macOS build (`Marklore-v0.7.0-preview.4-macos-arm64.dmg`) for **Apple Silicon (M1 or later)** on **macOS 13 or newer** (early preview: built and started on GitHub's Macs, with little use by hand yet). Because it has no Apple signature, macOS refuses the first launch:
 
-1. Open `Marklore-v0.7.0-preview.3-macos-arm64.dmg`, drag **Marklore.app** to **Applications**, and try opening it once.
+1. Open `Marklore-v0.7.0-preview.4-macos-arm64.dmg`, drag **Marklore.app** to **Applications**, and try opening it once.
 2. Open **System Settings → Privacy & Security**, scroll down to the Security section, and click **Open Anyway**.
-3. To verify the download against `SHA256SUMS-v0.7.0-preview.3.txt`, run `shasum -a 256 Marklore-v0.7.0-preview.3-macos-arm64.dmg`.
+3. To verify the download against `SHA256SUMS-v0.7.0-preview.4.txt`, run `shasum -a 256 Marklore-v0.7.0-preview.4-macos-arm64.dmg`.
 
 User data is stored in `~/Library/Application Support/Marklore` unless overridden by `MARKLORE_DATA_DIR`. Intel Macs are not included in this native build and can continue using the unsigned `.dmg` builds on the **`0.6.x` (Electron) release line**.
 

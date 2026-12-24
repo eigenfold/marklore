@@ -20,7 +20,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-285e50)](LICENSE)
 [![Awesome GPUI](https://img.shields.io/badge/Awesome-GPUI-285e50)](https://zed-industries.github.io/awesome-gpui/)
 
-[与 AI 一起创作](#与-ai-一起创作笔记) · [主要特点](#主要特点) · [定位对比](#与常见工具的定位对比) · [安装和上手](#安装和上手) · [使用指南](docs/user-guide.zh-CN.md) · [0.7.0-preview.3 发布说明](docs/release-notes-0.7.0-preview.3.md)
+[与 AI 一起创作](#与-ai-一起创作笔记) · [主要特点](#主要特点) · [定位对比](#与常见工具的定位对比) · [安装和上手](#安装和上手) · [使用指南](docs/user-guide.zh-CN.md) · [0.7.0-preview.4 发布说明](docs/release-notes-0.7.0-preview.4.md)
 
 </div>
 
@@ -134,16 +134,16 @@ Marklore `0.7` 用 Rust 写成，界面基于 [`gpui-fast`](https://github.com/l
 
 前往 [GitHub Releases](https://github.com/eigenfold/marklore/releases) 下载（均无需管理员权限）：
 
-- **安装包**（`Marklore-Setup-v0.7.0-preview.3-x64.exe`）：按当前用户安装到 `%LOCALAPPDATA%\Programs\Marklore Preview`，创建开始菜单快捷方式与 `设置 → 应用` 卸载项，可与 Marklore 0.6.8 并存。
-- **便携压缩包**（`Marklore-v0.7.0-preview.3-win-x64-portable.zip`）：解压到任意目录运行 `Marklore.exe`（在 `Marklore.exe` 同级新建 `data` 文件夹，或在 `设置 → 系统与更新 → 便携模式` 中开启，即可将数据全部留在程序旁边）。
+- **安装包**（`Marklore-Setup-v0.7.0-preview.4-x64.exe`）：按当前用户安装到 `%LOCALAPPDATA%\Programs\Marklore Preview`，创建开始菜单快捷方式与 `设置 → 应用` 卸载项，可与 Marklore 0.6.8 并存。
+- **便携压缩包**（`Marklore-v0.7.0-preview.4-win-x64-portable.zip`）：解压到任意目录运行 `Marklore.exe`（在 `Marklore.exe` 同级新建 `data` 文件夹，或在 `设置 → 系统与更新 → 便携模式` 中开启，即可将数据全部留在程序旁边）。
 
-程序目前未做代码签名：首次启动若遇到 Windows SmartScreen 提示，请选择**更多信息 → 仍要运行**（发布页提供 `SHA256SUMS-v0.7.0-preview.3.txt` 供校验）。
+程序目前未做代码签名：首次启动若遇到 Windows SmartScreen 提示，请选择**更多信息 → 仍要运行**（发布页提供 `SHA256SUMS-v0.7.0-preview.4.txt` 供校验）。
 
-> **从 Marklore 0.6.8（Electron 版）升级？** 安装并首次启动 `0.7.0-preview.3` 预览版会把原有的 Electron 配置移至 `%APPDATA%\Marklore-Electron`，而 0.6.8 默认不会去那里读取。并存运行与退回旧版的方法详见 **[0.7.0-preview.1 发布说明](docs/release-notes-0.7.0-preview.1.md)**。
+> **从 Marklore 0.6.8（Electron 版）升级？** 安装并首次启动 `0.7.0-preview.4` 预览版会把原有的 Electron 配置移至 `%APPDATA%\Marklore-Electron`，而 0.6.8 默认不会去那里读取。并存运行与退回旧版的方法详见 **[0.7.0-preview.1 发布说明](docs/release-notes-0.7.0-preview.1.md)**。
 
 ### macOS
 
-`0.7.0-preview.3` 首次提供面向 **Apple Silicon（M1 及以上）** 与 **macOS 13 及以上**的原生安装包（`Marklore-v0.7.0-preview.3-macos-arm64.dmg`；早期预览版，已在 GitHub 的 Mac 上完成编译与启动检查，但还没有经过充分的手动试用，校验值见 `SHA256SUMS-v0.7.0-preview.3.txt`）。由于目前尚未做 Apple 签名，**首次启动会被系统拦截**：
+`0.7.0-preview.4` 提供面向 **Apple Silicon（M1 及以上）** 与 **macOS 13 及以上**的原生安装包（`Marklore-v0.7.0-preview.4-macos-arm64.dmg`；早期预览版，已在 GitHub 的 Mac 上完成编译与启动检查，但还没有经过充分的手动试用，校验值见 `SHA256SUMS-v0.7.0-preview.4.txt`）。由于目前尚未做 Apple 签名，**首次启动会被系统拦截**：
 
 1. 打开 `.dmg`，将 **Marklore.app** 拖入**应用程序**并尝试打开一次。
 2. 打开**系统设置 → 隐私与安全性**，向下滚动到“安全性”一栏，点击**仍要打开**。
