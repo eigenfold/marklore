@@ -2,9 +2,7 @@
 
 use std::borrow::Cow;
 
-use gpui::{App, KeyBinding, Modifiers};
-#[cfg(all(test, feature = "shot"))]
-use gpui::OperatingSystem;
+use gpui::{App, KeyBinding, Keystroke, Modifiers, OperatingSystem};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyOs {
@@ -215,6 +213,60 @@ fn translate_mac_keystrokes(mods: Modifiers, key: &str, action_name: &str) -> Op
         return Some(vec![format_keystroke_spec(cmd_mods, key)]);
     }
     None
+}
+
+/// The keystrokes `spec` ends up registered as for `action_name` on `os`.
+pub(crate) fn binding_strokes(spec: &str, action_name: &str, os: KeyOs) -> Vec<Keystroke> {
+    let parse = |s: &str| Keystroke::parse_with_os(s, OperatingSystem::Windows).ok();
+    let Some(stroke) = parse(spec) else { return Vec::new() };
+    if os == KeyOs::Mac
+        && let Some(specs) = translate_mac_keystrokes(stroke.modifiers, &stroke.key, action_name)
+    {
+        return specs.iter().filter_map(|s| parse(s)).collect();
+    }
+    vec![stroke]
+}
+
+/// Labels of a registered shortcut as `os` writes them (`Ctrl+Shift+S`, `⇧⌘S`).
+pub(crate) fn binding_labels(spec: &str, action_name: &str, os: KeyOs) -> Vec<String> {
+    binding_strokes(spec, action_name, os).iter().map(|k| stroke_label(k, os)).collect()
+}
+
+fn stroke_label(stroke: &Keystroke, os: KeyOs) -> String {
+    let mac = os == KeyOs::Mac;
+    let m = stroke.modifiers;
+    let mut out = String::new();
+    for (on, win, sym) in [
+        (m.control, "Ctrl+", "⌃"),
+        (m.alt, "Alt+", "⌥"),
+        (m.shift, "Shift+", "⇧"),
+        (m.platform, "Win+", "⌘"),
+    ] {
+        if on {
+            out.push_str(if mac { sym } else { win });
+        }
+    }
+    let named = match stroke.key.as_str() {
+        "left" => "←",
+        "right" => "→",
+        "up" => "↑",
+        "down" => "↓",
+        "enter" if mac => "↵",
+        "backspace" if mac => "⌫",
+        "delete" if mac => "⌦",
+        "escape" => "Esc",
+        "pageup" => "Page Up",
+        "pagedown" => "Page Down",
+        _ => "",
+    };
+    if !named.is_empty() {
+        out.push_str(named);
+        return out;
+    }
+    let mut chars = stroke.key.chars();
+    out.extend(chars.next().into_iter().flat_map(char::to_uppercase));
+    out.push_str(chars.as_str());
+    out
 }
 
 fn translate_mac_binding(binding: KeyBinding, cx: &App) -> Vec<KeyBinding> {

@@ -784,12 +784,12 @@ impl AskIndexRepairFocus {
 
 pub enum TreeDialog {
     /// A name typed in place in the tree (Electron library.js askName):
-    /// Enter or leaving the box takes it, Esc cancels.
+    /// Enter or a click elsewhere takes it, Esc cancels; another window leaves it open.
     NamePrompt {
         kind: NamePromptKind,
         folder: PathBuf,
         initial: String,
-        _blur: Subscription,
+        _left: [Subscription; 2],
     },
     AskCreateIndex {
         folder: PathBuf,
@@ -1145,6 +1145,7 @@ impl Shell {
         }
         let excluded = crate::settings::current().search_exclude;
         let items = build_tree_menu_entries(&target, self.tree_queue.last_move(), &excluded);
+        self.capture_focus_origin(window, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
@@ -1258,7 +1259,19 @@ impl Shell {
         }) else {
             return false;
         };
+        // An entry that opens no dialog, note or renaming gives the keys back to where they went before the menu.
+        let give_back = matches!(action, TreeMenuAction::CopyLink | TreeMenuAction::CopyIndexLink | TreeMenuAction::RevealInExplorer
+            | TreeMenuAction::RevealIndexInExplorer | TreeMenuAction::ToggleExclude | TreeMenuAction::UndoLastMove);
+        let menu_focus = self.tree_menu.as_ref().filter(|_| give_back).map(|m| m.focus.clone());
         self.close_tree_menu(false, window, cx);
+        self.run_tree_menu_action(action, target, window, cx);
+        if menu_focus.is_some_and(|f| f.is_focused(window)) {
+            self.restore_focus_origin(window, cx);
+        }
+        true
+    }
+
+    fn run_tree_menu_action(&mut self, action: TreeMenuAction, target: TreeMenuTarget, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             TreeMenuAction::Open => {
                 if !target.is_dir {
@@ -1404,7 +1417,6 @@ impl Shell {
                 self.start_trash(&target.path, &target.name, target.is_dir, window, cx);
             }
         }
-        true
     }
 
     pub(crate) fn trigger_tree_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1448,6 +1460,7 @@ impl Shell {
 
     pub(in crate::treedialogs) fn sync_dialog_modal_flag(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open {
+            self.capture_focus_origin(window, cx);
             self.tree_menu = None;
             self.tab_ext.menu = None;
             self.hide_tab_preview(None, cx);
@@ -1468,7 +1481,7 @@ impl Shell {
         if self.tree_dialog.take().is_some() {
             self.tree_dialog_focus.sync(false, &self.focus, window, cx);
             self.sync_dialog_modal_flag(false, window, cx);
-            self.restore_focus(window, cx);
+            self.restore_focus_origin(window, cx);
             cx.notify();
         }
     }
@@ -1508,7 +1521,7 @@ impl Shell {
             f.select_range(0..select_to, cx);
         });
         let fh = self.tree_input.read(cx).focus_handle(cx);
-        let blur = cx.on_blur(&fh, window, |s, w, cx| {
+        let left = crate::find::input_drag::on_leave(&fh, window, cx, |s: &mut Self, w, cx| {
             if matches!(s.tree_dialog, Some(TreeDialog::NamePrompt { .. })) {
                 s.submit_tree_dialog(w, cx);
             }
@@ -1517,11 +1530,12 @@ impl Shell {
             kind,
             folder,
             initial: initial.to_string(),
-            _blur: blur,
+            _left: left,
         });
         if let Some(tree) = &mut self.tree {
             tree.set_editing(Some(editing), cx);
         }
+        self.capture_focus_origin(window, cx);
         window.focus(&fh, cx);
         cx.notify();
     }
@@ -2261,7 +2275,10 @@ impl Shell {
             TreeDialog::NamePrompt { kind, folder, initial, .. } => {
                 let typed = self.tree_input.read(cx).text.trim().to_string();
                 self.end_name_prompt(cx);
-                self.restore_focus(window, cx);
+                // A click elsewhere that ended the name has put the keys at their place.
+                if self.tree_input.read(cx).is_focused(window) || window.focused(cx).is_none() {
+                    self.restore_focus_origin(window, cx);
+                }
                 // Nothing typed, or a rename to the same name: nothing done.
                 if typed.is_empty()
                     || (matches!(kind, NamePromptKind::Rename { .. }) && typed == initial)
@@ -2380,6 +2397,7 @@ impl Shell {
             TreeDialog::ConfirmTrash { target_path, .. } => {
                 self.tree_dialog_focus.sync(false, &self.focus, window, cx);
                 self.sync_dialog_modal_flag(false, window, cx);
+                self.restore_focus_origin(window, cx);
                 let Some(root) = self.tree_root_for(&target_path).map(Path::to_owned) else { return };
                 queue::enqueue_tree_op(self, TreeOpJob::TrashEntry { root, target_path }, window, cx);
             }

@@ -395,6 +395,12 @@ pub struct Store {
     guard: RootGuard,
 }
 
+/// The folder that `root` leads to: the data folder itself may be a link to
+/// another drive. A link pointed elsewhere later gives another identity.
+fn root_identity(root: &Path) -> Option<FileIdentity> {
+    path_identity(&fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()))
+}
+
 impl Store {
     pub fn new(folder: impl Into<PathBuf>) -> Self {
         Self {
@@ -414,7 +420,7 @@ impl Store {
     pub(crate) fn bind_root(mut self) -> Self {
         if matches!(self.guard, RootGuard::Unbound) {
             self.guard = RootGuard::Bound {
-                id: path_identity(self.data_root()),
+                id: root_identity(self.data_root()),
                 paths: None,
             };
         }
@@ -423,7 +429,7 @@ impl Store {
 
     pub(crate) fn bind_paths(mut self, paths: DataPaths) -> Self {
         self.guard = RootGuard::Bound {
-            id: path_identity(self.data_root()),
+            id: root_identity(self.data_root()),
             paths: Some(paths),
         };
         self
@@ -446,7 +452,7 @@ impl Store {
                 let Some(expected_id) = id.as_ref() else {
                     return false;
                 };
-                path_identity(root).as_ref() == Some(expected_id)
+                root_identity(root).as_ref() == Some(expected_id)
                     && paths.as_ref().is_none_or(DataPaths::is_still_active)
             }
         }

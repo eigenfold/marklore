@@ -516,11 +516,15 @@ pub struct SourceView {
     following_scroll: bool,
     /// Counts presses: `follow_scroll` ends with the drag it was asked for in.
     press_no: u64,
+    /// A drag held at or past the top or bottom edge: where, and whether its next frame is asked for.
+    edge_drag: Option<Point<Pixels>>,
+    edge_frame: bool,
     reveal: bool,
     reveal_center: bool,
     reveal_tries: u8,
     sync: Option<Task<()>>,
-    blur_sub: Option<gpui::Subscription>,
+    /// The view losing the keys, and the window going inactive.
+    leave_subs: Option<[gpui::Subscription; 2]>,
     pub(crate) scrollbar: Rc<crate::scrollbar::Scrollbar>,
     pub(crate) smooth: Rc<crate::smooth_scroll::SmoothScroller>,
     /// The find bar's matches and the current one, as the editor last had them.
@@ -580,11 +584,13 @@ impl SourceView {
             drag_pos: Point::default(),
             following_scroll: false,
             press_no: 0,
+            edge_drag: None,
+            edge_frame: false,
             reveal: false,
             reveal_center: false,
             reveal_tries: 0,
             sync: None,
-            blur_sub: None,
+            leave_subs: None,
             scrollbar: Rc::new(crate::scrollbar::Scrollbar::default()),
             smooth,
             find_hits: None,
@@ -1328,8 +1334,7 @@ impl SourceView {
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_drag = None;
-        self.dragging = false;
+        self.end_drag();
         self.following_scroll = false;
         self.press_no += 1;
         self.drag_pos = ev.position;
@@ -1421,6 +1426,67 @@ impl SourceView {
         }
     }
 
+    /// Every move in the window during a drag, also outside the view and the
+    /// window, where no element of the view sees it: the selection's end follows,
+    /// and held at or past the top or bottom edge the page scrolls that way.
+    fn drag_edge(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dragging {
+            return;
+        }
+        self.mouse_move(ev, window, cx);
+        let view = self.list.viewport_bounds();
+        let top = (view.top() + self.toolbar_cover).min(view.bottom());
+        let y = ev.position.y;
+        let held = self.dragging && view.size.height > px(0.0) && (y < top + px(1.0) || y >= view.bottom() - px(1.0));
+        self.edge_drag = held.then_some(ev.position);
+        self.edge_scroll(0.0, window, cx);
+    }
+
+    /// A held edge drag, frame by frame until the pointer comes back, the button
+    /// is let go or the note ends: the editing view's pace (`input_drag::step`)
+    /// for the time since the last frame; the selection's end follows after the paint.
+    fn edge_scroll(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pos) = self.edge_drag.filter(|_| self.dragging) else { return };
+        let view = self.list.viewport_bounds();
+        let top = (view.top() + self.toolbar_cover).min(view.bottom());
+        let up = pos.y < top + px(1.0);
+        let out = if up { (pos.y - top).min(px(-1.0)) } else { (pos.y - view.bottom()).max(px(1.0)) };
+        let step = crate::find::input_drag::step(out, seconds);
+        let (_, content, shown) = self.list.estimated_scroll_metrics();
+        let at_end = |list: &ListState| {
+            let t = list.logical_scroll_top();
+            if up { t.item_ix == 0 && t.offset_in_item <= px(0.0) } else {
+                content <= shown || list.is_scrolled_to_end() == Some(true) || t.item_ix >= list.item_count()
+            }
+        };
+        if at_end(&self.list) {
+            self.edge_drag = None;
+        } else if step != px(0.0) {
+            let before = self.list.logical_scroll_top();
+            self.stop_scrolling();
+            self.list.scroll_by(step);
+            if self.list.logical_scroll_top() == before || at_end(&self.list) {
+                self.edge_drag = None;
+            }
+            if !self.following_scroll {
+                self.follow_scroll(None, window, cx);
+            }
+            cx.notify();
+        }
+        if self.edge_drag.is_none() || self.edge_frame {
+            return;
+        }
+        self.edge_frame = true;
+        let (this, since) = (cx.weak_entity(), cx.background_executor().now());
+        window.on_next_frame(move |window, cx| {
+            let _ = this.update(cx, |v, cx| {
+                v.edge_frame = false;
+                let seconds = (cx.background_executor().now() - since).as_secs_f32();
+                v.edge_scroll(seconds, window, cx);
+            });
+        });
+    }
+
     fn mouse_up(&mut self, ev: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         // A press may scroll its line clear of the edge: the text under a
         // pointer that did not move is then another line, which is not selected.
@@ -1429,7 +1495,14 @@ impl SourceView {
         if self.dragging && moved && queued.is_none_or(|(rev, ..)| rev == self.rev) {
             self.drag_to(ev.position, cx);
         }
+        self.end_drag();
+    }
+
+    /// Lets go of a held selection and its edge scroll; what is selected stays.
+    pub(crate) fn end_drag(&mut self) {
         self.dragging = false;
+        self.pending_drag = None;
+        self.edge_drag = None;
     }
 
     /// Keeps the selection's end at the pointer while the page glides under a
@@ -1480,13 +1553,24 @@ impl SourceView {
         });
     }
 
-    fn drag_to(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    /// The selection's end to the pointer; past the top or bottom edge, to the
+    /// line shown there. While the page scrolls at an edge, only that moves it.
+    fn drag_to(&mut self, mut pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let view = self.list.viewport_bounds();
+        if view.size.height > px(0.0) {
+            let top = (view.top() + self.toolbar_cover).min(view.bottom());
+            pos.y = pos.y.max(top + px(2.0)).min((view.bottom() - px(2.0)).max(top));
+        }
         let hit = self.index_at(pos);
         self.commit_composition(cx);
         if let Some(at) = hit {
             if at != self.buf.head {
+                let reveal = self.reveal;
                 self.buf.move_to(at, true);
                 self.moved(cx);
+                if self.edge_drag.is_some() {
+                    self.reveal = reveal;
+                }
             }
         }
     }
@@ -1621,7 +1705,7 @@ impl SourceView {
         let Some(ed) = self.editor.upgrade() else { return };
         let (item, note_path) = ed.update(cx, |e, cx| (Editor::read_clipboard_item(cx), e.file.clone()));
         let Some(item) = item else { return };
-        match crate::imginsert::classify_clipboard(&item) {
+        match crate::imginsert::classify_clipboard(&item, crate::htmlclip::read_clipboard_html().as_deref()) {
             crate::imginsert::ClipboardAction::ImageFiles(paths) => {
                 cx.defer(move |cx| {
                     let _ = ed.update(cx, |e, cx| {
@@ -1645,12 +1729,27 @@ impl SourceView {
             }
             crate::imginsert::ClipboardAction::Text => {
                 let Some(text) = item.text() else { return };
-                let rewritten = marklore_core::ctxanchor::pasted_link(&text, &note_path);
-                let pasted = rewritten.as_deref().unwrap_or(&text);
-                self.insert_recorded(pasted, cx);
+                self.paste_text(&text, &note_path, cx);
             }
             crate::imginsert::ClipboardAction::Empty => {}
         }
+    }
+
+    /// Ctrl+Shift+V: the clipboard's text goes in as Ctrl+V puts it; a picture alone pastes nothing.
+    pub(crate) fn paste_plain(&mut self, cx: &mut Context<Self>) {
+        if self.read_only || self.marked.is_some() {
+            return;
+        }
+        let Some(ed) = self.editor.upgrade() else { return };
+        let (item, note_path) = ed.update(cx, |e, cx| (Editor::read_clipboard_item(cx), e.file.clone()));
+        let Some(text) = item.and_then(|item| item.text()) else { return };
+        self.paste_text(&text, &note_path, cx);
+    }
+
+    fn paste_text(&mut self, text: &str, note_path: &std::path::Path, cx: &mut Context<Self>) {
+        let rewritten = marklore_core::ctxanchor::pasted_link(text, note_path);
+        let pasted = rewritten.as_deref().unwrap_or(text);
+        self.insert_recorded(pasted, cx);
     }
 
     // --- Painting ---------------------------------------------------------------
@@ -1916,9 +2015,10 @@ impl Element for SourceLine {
 
 impl Render for SourceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.blur_sub.is_none() {
+        if self.leave_subs.is_none() {
             let focus = self.focus.clone();
-            self.blur_sub = Some(cx.on_blur(&focus, window, |v, window, cx| {
+            let blur = cx.on_blur(&focus, window, |v, window, cx| {
+                v.end_drag();
                 let committed = v.commit_composition(cx);
                 if v.sync.take().is_some() || committed {
                     let ed = v.editor.clone();
@@ -1928,7 +2028,13 @@ impl Render for SourceView {
                         });
                     });
                 }
-            }));
+            });
+            let activation = cx.observe_window_activation(window, |v, window, _| {
+                if !window.is_window_active() {
+                    v.end_drag();
+                }
+            });
+            self.leave_subs = Some([blur, activation]);
         }
         if let Some((style, inset, cover)) = self
             .editor
@@ -1975,8 +2081,11 @@ impl Render for SourceView {
                 }
             }))
             .on_action(cx.listener(|v, _: &Enter, _, cx| {
-                if v.plain_text || v.buf.has_sel() || !v.markdown_key(|b| crate::sourceedit::continue_markup(&b.text, b.head, b.eol), cx) {
+                if v.plain_text || v.buf.has_sel() {
                     v.insert_recorded("\n", cx);
+                } else if !v.markdown_key(|b| crate::sourceedit::continue_markup(&b.text, b.head, b.eol), cx) {
+                    let line_break = format!("\n{}", crate::sourceedit::leading_blanks(&v.buf.text, v.buf.head));
+                    v.insert_recorded(&line_break, cx);
                 }
             }))
             .on_action(cx.listener(|v, _: &ShiftEnter, _, cx| v.insert_recorded("\n", cx)))
@@ -2067,6 +2176,7 @@ impl Render for SourceView {
             .on_action(cx.listener(|v, _: &Copy, _, cx| { v.copy(false, cx); }))
             .on_action(cx.listener(|v, _: &Cut, _, cx| { v.copy(true, cx); }))
             .on_action(cx.listener(|v, _: &Paste, _, cx| v.paste(cx)))
+            .on_action(cx.listener(|v, _: &crate::htmlclip::PastePlain, _, cx| v.paste_plain(cx)))
             .on_action(cx.listener(|v, _: &Undo, _, cx| v.edit_history(false, cx)))
             .on_action(cx.listener(|v, _: &Redo, _, cx| v.edit_history(true, cx)))
             .on_action(cx.listener(|v, _: &Save, window, cx| v.save_source(window, cx)))
@@ -2126,6 +2236,12 @@ impl Render for SourceView {
                         if focus.is_focused(window) {
                             window.handle_input(&focus, ElementInputHandler::new(bounds, post.clone()), cx);
                         }
+                        let mover = post.downgrade();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                            if crate::smooth_scroll::is_capture(phase) {
+                                let _ = mover.update(cx, |v, cx| v.drag_edge(ev, window, cx));
+                            }
+                        });
                         post.update(cx, |v, cx| v.after_paint(window, cx));
                     },
                 )
@@ -2986,6 +3102,191 @@ mod tests {
             Bounds::new(point(px(40.0), px(120.0)), size(px(10.0), px(20.0))),
             Bounds::new(point(px(0.0), px(80.0)), size(px(800.0), px(0.0)))
         ));
+    }
+
+    /// A note opened in the source view of a window, the source focused.
+    #[cfg(feature = "shot")]
+    fn source_window<'a>(cx: &'a mut gpui::TestAppContext, text: &str) -> (Entity<SourceView>, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let text = text.to_string();
+        let (ed, vcx) = cx.add_window_view(move |_, cx| {
+            Editor::from_text("a.md".into(), text, None, crate::editor::state_tests::test_style(), "test", 100, Default::default(), cx)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Source, w, cx)));
+        vcx.run_until_parked();
+        let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+        (src, vcx)
+    }
+
+    #[cfg(feature = "shot")]
+    fn frame(vcx: &mut gpui::VisualTestContext) {
+        vcx.executor().advance_clock(std::time::Duration::from_millis(16));
+        vcx.update(|w, cx| w.simulate_next_frame(cx));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+    }
+
+    /// Presses in the view, then holds the button 200 px below its bottom edge.
+    #[cfg(feature = "shot")]
+    fn hold_below(src: &Entity<SourceView>, vcx: &mut gpui::VisualTestContext) {
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        let view = src.read_with(vcx, |s, _| s.list.viewport_bounds());
+        assert!(view.size.height > px(0.0));
+        let m = gpui::Modifiers::default();
+        let from = point(view.left() + px(120.0), view.top() + px(200.0));
+        vcx.simulate_mouse_move(from, None, m);
+        vcx.simulate_mouse_down(from, MouseButton::Left, m);
+        vcx.run_until_parked();
+        vcx.simulate_mouse_move(point(from.x, view.bottom() + px(200.0)), MouseButton::Left, m);
+        vcx.run_until_parked();
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn a_selection_held_past_the_edge_ends_on_a_shown_line_and_the_page_keeps_the_edge_pace() {
+        let mut cx = gpui::TestAppContext::single();
+        let text: String = (0..400).map(|i| format!("line {i}\n")).collect();
+        let (src, vcx) = source_window(&mut cx, &text);
+        hold_below(&src, vcx);
+        for _ in 0..5 {
+            frame(vcx);
+        }
+        let end = |s: &SourceView, at: usize| s.caret_bounds_for_offset(at).expect("a painted line");
+        let pace = crate::find::input_drag::step(px(200.0), 0.016);
+        for i in 0..10 {
+            let (head, before) = src.read_with(vcx, |s, _| (s.buf.head, end(s, s.buf.head)));
+            frame(vcx);
+            let (after, caret, view) = src.read_with(vcx, |s, _| {
+                (end(s, head), end(s, s.buf.head), s.list.viewport_bounds())
+            });
+            assert!(caret.top() < view.bottom() && caret.bottom() > view.top(), "frame {i}: {caret:?} in {view:?}");
+            let moved = before.top() - after.top();
+            assert!(moved > px(0.0) && moved <= pace + px(1.0), "frame {i}: {moved:?}, pace {pace:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn a_held_selection_ends_with_the_focus_the_window_or_the_tab_and_stays_as_made() {
+        for way in ["focus", "window", "tab"] {
+            let mut cx = gpui::TestAppContext::single();
+            let text: String = (0..400).map(|i| format!("line {i}\n")).collect();
+            let (src, vcx) = source_window(&mut cx, &text);
+            // Only the test platform's simulated window is activated: an inactive one tells no focus change.
+            vcx.update(|w, _| w.activate_window());
+            vcx.run_until_parked();
+            hold_below(&src, vcx);
+            for _ in 0..3 {
+                frame(vcx);
+            }
+            assert!(src.read_with(vcx, |s, _| s.dragging && s.edge_drag.is_some()), "{way}");
+            match way {
+                "focus" => vcx.update(|w, cx| w.blur(cx)),
+                "window" => vcx.deactivate_window(),
+                _ => {
+                    let ed = src.read_with(vcx, |s, _| s.editor.upgrade().unwrap());
+                    vcx.update(|w, cx| ed.update(cx, |e, cx| e.leave_tab(w, cx)));
+                }
+            }
+            frame(vcx);
+            let state = |s: &SourceView| (s.top_line(), s.buf.anchor, s.buf.head);
+            let left = src.read_with(vcx, |s, _| state(s));
+            assert_ne!(left.1, left.2, "{way}: the selection stays");
+            for _ in 0..5 {
+                frame(vcx);
+            }
+            assert_eq!(src.read_with(vcx, |s, _| state(s)), left, "{way}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn a_drag_held_past_the_bottom_edge_keeps_scrolling_until_the_button_is_let_go() {
+        let mut cx = gpui::TestAppContext::single();
+        let text: String = (0..400).map(|i| format!("line {i}\n")).collect();
+        let (src, vcx) = source_window(&mut cx, &text);
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        let view = src.read_with(vcx, |s, _| s.list.viewport_bounds());
+        assert!(view.size.height > px(0.0));
+        let m = gpui::Modifiers::default();
+        let from = point(view.left() + px(120.0), view.top() + px(200.0));
+        vcx.simulate_mouse_move(from, None, m);
+        vcx.simulate_mouse_down(from, MouseButton::Left, m);
+        vcx.run_until_parked();
+        let anchor = src.read_with(vcx, |s, _| s.buf.anchor);
+        // Below the view and the window, the button held, the pointer still.
+        let below = point(from.x, view.bottom() + px(200.0));
+        vcx.simulate_mouse_move(below, MouseButton::Left, m);
+        vcx.run_until_parked();
+        let first = src.read_with(vcx, |s, _| (s.top_line(), s.buf.head));
+        for _ in 0..10 {
+            frame(vcx);
+        }
+        let held = src.read_with(vcx, |s, _| (s.top_line(), s.buf.head, s.buf.anchor));
+        assert!(held.0 > first.0, "the page scrolls with no further move: {first:?} {held:?}");
+        assert!(held.1 > first.1, "the selection's end follows: {first:?} {held:?}");
+        assert_eq!(held.2, anchor);
+        // Let go out there: the page stops.
+        vcx.simulate_mouse_up(below, MouseButton::Left, m);
+        vcx.run_until_parked();
+        let stopped = src.read_with(vcx, |s, _| s.top_line());
+        for _ in 0..5 {
+            frame(vcx);
+        }
+        assert_eq!(src.read_with(vcx, |s, _| s.top_line()), stopped);
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn enter_in_code_or_on_an_indented_line_keeps_the_indent_up_to_the_caret() {
+        let text = "```\nfn f() {\n    return x\n```\n\n\tplain\n";
+        for (at, want, caret) in [
+            // End of the code line: the new line starts with its four spaces.
+            ("    return x", "```\nfn f() {\n    return x\n    \n```\n\n\tplain\n", "    return x\n    ".len()),
+            // In the middle of its indent: only the blanks before the caret.
+            ("  return x", "```\nfn f() {\n  \n    return x\n```\n\n\tplain\n", "  \n  ".len()),
+            // An indented plain line, a tab.
+            ("\tplain", "```\nfn f() {\n    return x\n```\n\n\tplain\n\t\n", "\tplain\n\t".len()),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let (src, vcx) = source_window(&mut cx, text);
+            let line = text.find(at).unwrap();
+            let pos = if at.starts_with("  r") { line } else { line + at.len() };
+            let start = text[..line].rfind('\n').map_or(0, |i| i + 1);
+            src.update(vcx, |s, cx| s.go(pos, false, cx));
+            vcx.dispatch_action(Enter);
+            src.read_with(vcx, |s, _| {
+                assert_eq!(s.text(), want, "{at:?}");
+                assert_eq!(s.buf.head, start + caret, "{at:?}");
+                assert!(!s.buf.has_sel());
+            });
+            // One undo step takes it back.
+            vcx.dispatch_action(Undo);
+            assert_eq!(src.read_with(vcx, |s, _| s.text().to_string()), text, "{at:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn paste_as_plain_text_in_the_source_pastes_the_clipboard_text() {
+        let mut cx = gpui::TestAppContext::single();
+        crate::editor::enable_test_clipboard();
+        let (src, vcx) = source_window(&mut cx, "one\n");
+        src.update(vcx, |s, cx| s.go(4, false, cx));
+        crate::editor::write_test_clipboard_item(gpui::ClipboardItem::new_string("two".into()));
+        vcx.dispatch_action(crate::htmlclip::PastePlain);
+        vcx.run_until_parked();
+        assert_eq!(src.read_with(vcx, |s, _| s.text().to_string()), "one\ntwo");
+        // A picture alone on the clipboard: nothing goes in.
+        let picture = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+        crate::editor::write_test_clipboard_item(gpui::ClipboardItem::new_image(&picture));
+        vcx.dispatch_action(crate::htmlclip::PastePlain);
+        vcx.run_until_parked();
+        assert_eq!(src.read_with(vcx, |s, _| s.text().to_string()), "one\ntwo");
     }
 }
 

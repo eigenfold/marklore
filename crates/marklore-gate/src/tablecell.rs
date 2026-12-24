@@ -583,7 +583,7 @@ impl Editor {
         match axis {
             Axis::Horiz => self.caret.at == if forward { len } else { 0 },
             Axis::Vert => match self.active_layout() {
-                Some((_, lay)) => lay.vertical(self.caret.at, forward, self.upstream).is_none(),
+                Some((_, lay)) => lay.vertical(self.caret.at, forward, self.upstream, None).is_none(),
                 None => true,
             },
         }
@@ -655,6 +655,29 @@ impl Editor {
             self.edited(block, cx);
             let still_sorted = self.sorted_order(&sel.table).is_some();
             self.cells.sel = post_sorted_edit_selection(sel, was_sorted, still_sorted);
+        }
+        true
+    }
+
+    /// Bold, italic, strike or code with cells selected: toggled over the
+    /// whole text of every selected cell in one undo step, on when any of it
+    /// lacks the mark and off when all of it has it; the cells stay
+    /// selected. `false` when no cells are selected.
+    pub(crate) fn toggle_format_in_cells(&mut self, kind: marklore_core::rules::FormatMark, cx: &mut Context<Self>) -> bool {
+        let Some(sel) = self.valid_cell_sel() else { return false };
+        let order = self.sorted_order(&sel.table);
+        let places: Vec<TextPath> = selected_written_rows(&sel, order.as_deref())
+            .into_iter()
+            .flat_map(|r| sel.cols().map(move |c| (r, c)))
+            .map(|rc| sel.cell(rc))
+            .collect();
+        let snap = self.snapshot();
+        if marklore_core::rules::toggle_format_places(&mut self.doc, &places, kind) {
+            self.undo.isolated(snap);
+            self.stored_marks = None;
+            self.edited(sel.table.block, cx);
+            let still_sorted = self.sorted_order(&sel.table).is_some();
+            self.cells.sel = post_sorted_edit_selection(sel, order.is_some(), still_sorted);
         }
         true
     }
@@ -1102,6 +1125,82 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    /// Bold goes on when one selected cell lacks it and off when all have it;
+    /// code likewise; each is one undo step and the cells stay selected.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn formats_toggle_over_the_whole_text_of_the_selected_cells() {
+        use marklore_core::rules::FormatMark;
+        let source = "| A | B |\n| --- | --- |\n| **x** | y |\n| z | w |\n";
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    let rect = CellRect { table: TextPath::top(0), anchor: (1, 0), head: (1, 1) };
+                    // Whether every letter of the cell has the mark.
+                    let all = |e: &Editor, row: usize, col: usize, kind: FormatMark| {
+                        let f = e.doc.flat(&in_cell(&TextPath::top(0), row, col)).unwrap();
+                        !f.text.is_empty()
+                            && (1..=f.text.len()).all(|at| {
+                                let m = f.marks_at(at);
+                                match kind {
+                                    FormatMark::Strong => m.strong,
+                                    FormatMark::Code => m.code,
+                                    _ => unreachable!(),
+                                }
+                            })
+                    };
+                    e.select_cells(rect.clone(), cx);
+                    e.toggle_format(FormatMark::Strong, cx);
+                    assert!(all(e, 1, 0, FormatMark::Strong) && all(e, 1, 1, FormatMark::Strong));
+                    assert!(!all(e, 2, 0, FormatMark::Strong));
+                    assert_eq!(e.cells.sel, Some(rect.clone()));
+                    e.toggle_format(FormatMark::Strong, cx);
+                    assert!(!all(e, 1, 0, FormatMark::Strong) && !all(e, 1, 1, FormatMark::Strong));
+                    assert_eq!(e.cells.sel, Some(rect.clone()));
+                    e.toggle_code(cx);
+                    assert!(all(e, 1, 0, FormatMark::Code) && all(e, 1, 1, FormatMark::Code));
+                    assert_eq!(e.cells.sel, Some(rect.clone()));
+                    e.undo(&crate::editor::Undo, w, cx);
+                    assert!(!all(e, 1, 0, FormatMark::Code) && !all(e, 1, 1, FormatMark::Code));
+                    e.undo(&crate::editor::Undo, w, cx);
+                    e.undo(&crate::editor::Undo, w, cx);
+                    assert_eq!(e.doc.save(), source);
+                    assert_eq!(e.cells.sel, Some(rect));
+                });
+            })
+            .unwrap();
+    }
+
+    /// Cells copied from Excel, whose HTML begins after the `<table>` tag,
+    /// go cell by cell into the selected cells.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn cells_copied_from_excel_fill_the_selected_cells() {
+        let source = "| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n";
+        let html = "\r\n <col width=64 span=2>\r\n <tr height=20>\r\n  <td height=20>x</td>\r\n  <td>y</td>\r\n </tr>\r\n <tr height=20>\r\n  <td height=20>&nbsp;</td>\r\n  <td>z</td>\r\n </tr>\r\n";
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    let rect = CellRect { table: TextPath::top(0), anchor: (1, 0), head: (2, 1) };
+                    e.select_cells(rect.clone(), cx);
+                    e.paste_html_or_text(Some(html), Some("x\ty\r\n\tz\r\n"), cx);
+                    let rows = e.doc.table_cell_flats(&TextPath::top(0)).unwrap();
+                    let rows: Vec<Vec<&str>> = rows.iter().map(|r| r.iter().map(|c| c.text.as_str()).collect()).collect();
+                    assert_eq!(rows, [["A", "B"], ["x", "y"], ["", "z"]]);
+                    assert_eq!(e.cells.sel, Some(rect));
+                });
+            })
+            .unwrap();
     }
 
     #[test]

@@ -29,7 +29,7 @@ impl Editor {
         }
         self.stored_marks = None;
         let snap = self.snapshot();
-        if s != e && crate::settings::current().formula_edit.inline_uses_popover() {
+        if crate::settings::current().formula_edit.inline_uses_popover() {
             if let Some(c) = marklore_core::rules::insert_inline_formula(&mut self.doc, &s, &e) {
                 self.edited_span(s.path.block, e.path.block + 1, cx);
                 self.open_math_inline(c.path, c.at, Some(snap), cx);
@@ -69,8 +69,7 @@ impl Editor {
         self.checkpoint(Kind::Deleting);
         let block = self.caret.path.block;
         if self.caret.at > 0 {
-            let f = self.flat();
-            let prev = f.prev(self.caret.at);
+            let prev = crate::words::grapheme_prev(&self.flat().text, self.caret.at);
             self.caret = self.doc.delete_range(&self.caret.path, prev, self.caret.at);
             return self.edited(block, cx);
         }
@@ -192,7 +191,7 @@ impl Editor {
         let block = self.caret.path.block;
         let f = self.flat();
         if self.caret.at < f.text.len() {
-            let next = f.next(self.caret.at);
+            let next = crate::words::grapheme_next(&f.text, self.caret.at);
             self.caret = self.doc.delete_range(&self.caret.path, self.caret.at, next);
             return self.edited(block, cx);
         }
@@ -453,7 +452,7 @@ impl Editor {
         }
     }
 
-    fn handle_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn handle_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.try_index_tab(back, cx) { return; }
         if self.marked.is_some() {
             return;
@@ -493,12 +492,21 @@ impl Editor {
     fn list_level(&mut self, sink: bool, cx: &mut Context<Self>) -> bool {
         let a = self.anchor.clone().unwrap_or_else(|| self.caret.clone());
         let snap = self.snapshot();
+        let gap = self.gap_at_caret();
         let moved = if sink { self.doc.indent_range(&a, &self.caret) } else { self.doc.outdent_range(&a, &self.caret) };
         if let Some((na, nc)) = moved {
             self.push_undo(snap);
             let block = self.caret.path.block;
             self.anchor = self.anchor.is_some().then_some(na);
             self.caret = nc;
+            // The place beside a block goes along with the block.
+            let beside = gap.is_some();
+            self.block_gap = gap.map(|(_, after)| (self.caret.path.clone(), after));
+            self.drop_stray_gap();
+            // No place there any more: the caret goes to the text next to the block.
+            if beside && self.block_gap.is_none() && let Some(next) = self.caret_next_to(&self.caret.path) {
+                self.caret = next;
+            }
             self.edited(block, cx);
             true
         } else {
@@ -586,7 +594,12 @@ impl Editor {
                 }
             }
         }
-        let next = if forward { (at < f.text.len()).then(|| f.next(at)) } else { (at > 0).then(|| f.prev(at)) };
+        // One visible character (grapheme cluster), as Backspace and Delete take.
+        let next = if forward {
+            (at < f.text.len()).then(|| crate::words::grapheme_next(&f.text, at))
+        } else {
+            (at > 0).then(|| crate::words::grapheme_prev(&f.text, at))
+        };
         match next {
             Some(n) => self.move_to(Caret { path: self.caret.path.clone(), at: n }, select, cx),
             None => {
@@ -635,7 +648,8 @@ impl Editor {
             return false;
         }
 
-        let next = if forward { flat.next(at) } else { flat.prev(at) };
+        use crate::words::{grapheme_next, grapheme_prev};
+        let next = if forward { grapheme_next(&flat.text, at) } else { grapheme_prev(&flat.text, at) };
         let (left, right) = inline_code_sides(flat, next);
         if left.code == right.code {
             return false;
@@ -731,12 +745,47 @@ impl Editor {
                 self.node_sel = None;
                 self.block_gap = Some((p, forward));
                 self.step_from_block_gap(forward, cx);
+                // Nothing further on: the caret goes to the block it is beside.
+                if let Some((p, _)) = &self.block_gap {
+                    self.caret = Caret { path: p.clone(), at: 0 };
+                    self.active = None;
+                }
             }
         }
         true
     }
 
+    /// The x (in the window) Up and Down keep: the column the first of them
+    /// started from, while the caret stands where the last one left it in
+    /// the note as it was and the text column has not moved; else the
+    /// caret's own.
+    pub(crate) fn vertical_x(&self) -> Option<Pixels> {
+        if let Some((x, column, caret, rev)) = &self.goal_x
+            && *caret == self.caret
+            && *rev == self.doc_rev
+            && *column == self.text_column()
+        {
+            return Some(*x);
+        }
+        self.active_layout().map(|(b, lay)| b.origin.x + lay.caret_rect(self.caret.at, self.upstream).origin.x)
+    }
+
+    /// The left edge and the width of the text column, as last laid out.
+    fn text_column(&self) -> (Pixels, Pixels) {
+        let view = self.list.viewport_bounds();
+        let set = px(crate::settings::current().column_width_px(f32::from(self.style.size)));
+        let width = set.min(view.size.width - px(crate::shell_style::space::S6 * 2.0));
+        (view.center().x - width / 2.0, width)
+    }
+
     fn vertical(&mut self, down: bool, select: bool, cx: &mut Context<Self>) {
+        let goal = self.vertical_x();
+        self.vertical_step(down, select, cx);
+        // Every other caret move (`move_to_opts`) and every edit ends it.
+        self.goal_x = goal.map(|x| (x, self.text_column(), self.caret.clone(), self.doc_rev));
+    }
+
+    fn vertical_step(&mut self, down: bool, select: bool, cx: &mut Context<Self>) {
         if self.try_index_vertical(down, select, cx) { return; }
         if self.marked.is_some() {
             return;
@@ -759,8 +808,9 @@ impl Editor {
         {
             return;
         }
-        if let Some((_, lay)) = self.active_layout() {
-            if let Some((at, upstream)) = lay.vertical(self.caret.at, down, self.upstream) {
+        if let Some((b, lay)) = self.active_layout() {
+            let goal_x = self.vertical_x().map(|x| x - b.origin.x);
+            if let Some((at, upstream)) = lay.vertical(self.caret.at, down, self.upstream, goal_x) {
                 self.move_to(Caret { path: self.caret.path.clone(), at }, select, cx);
                 self.upstream = upstream;
                 return;
@@ -1339,5 +1389,124 @@ impl EntityInputHandler for Editor {
         let (bounds, lay) = self.active.as_ref()?;
         let at = lay.index_for(p - bounds.origin);
         Some(Self::to_utf16(&self.flat().text, at))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shift+Right, Left, Backspace and Delete each take a whole emoji with
+    /// its skin tone.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn arrows_backspace_and_delete_take_one_visible_character() {
+        let thumbs = "\u{1F44D}\u{1F3FD}";
+        let n = thumbs.len();
+        let source = format!("a{thumbs}{thumbs}b\n");
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), &source, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    e.move_to(Caret { path: TextPath::top(0), at: 1 }, false, cx);
+                    e.step(true, true, cx);
+                    assert_eq!((e.anchor.as_ref().map(|a| a.at), e.caret.at), (Some(1), 1 + n));
+                    e.move_to(Caret { path: TextPath::top(0), at: 1 + 2 * n }, false, cx);
+                    e.step(false, false, cx);
+                    assert_eq!(e.caret.at, 1 + n);
+                    e.delete_back(cx);
+                    assert_eq!(e.doc.save(), format!("a{thumbs}b\n"));
+                    assert_eq!(e.caret.at, 1);
+                    e.delete_forward(cx);
+                    assert_eq!(e.doc.save(), "ab\n");
+                });
+            })
+            .unwrap();
+    }
+
+    /// Left over an emoji of two characters stops at the edge of the code
+    /// before it, still outside the code; Right the same from the other side.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn a_step_to_the_edge_of_inline_code_takes_one_visible_character() {
+        let heart = "\u{2764}\u{FE0F}";
+        let source = format!("{heart}`code`{heart}\n");
+        let n = heart.len();
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), &source, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    for (from, forward, edge) in [(2 * n + 4, false, n + 4), (0, true, n)] {
+                        e.move_to(Caret { path: TextPath::top(0), at: from }, false, cx);
+                        e.step(forward, false, cx);
+                        assert_eq!(e.caret.at, edge);
+                        assert!(e.stored_marks.is_some_and(|m| !m.code), "text typed at {edge} stays outside the code");
+                    }
+                });
+            })
+            .unwrap();
+    }
+
+    /// The column Up and Down keep ends when the text column moves: after
+    /// the window got narrower, Down goes on from where the caret stands.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn the_kept_column_ends_when_the_text_column_moves() {
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let style = crate::editor::state_tests::test_style();
+            Editor::from_text("a.md".into(), "abcdefgh\n\nab\n\nabcdefgh\n".into(), None, style, "test", 100, std::path::PathBuf::new(), cx)
+        });
+        vcx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.move_to(Caret { path: TextPath::top(0), at: 6 }, false, cx)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.vertical(true, false, cx)));
+        vcx.simulate_resize(gpui::size(gpui::px(800.0), gpui::px(700.0)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.vertical(true, false, cx)));
+        let caret = vcx.update(|_, cx| ed.read(cx).caret.clone());
+        assert_eq!((caret.path.block, caret.at), (2, 2));
+    }
+
+    /// Up and Down, with Shift too, keep the column the first press started
+    /// from over a shorter block between; a move to the side ends it.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn up_and_down_keep_the_column_over_a_short_block() {
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let style = crate::editor::state_tests::test_style();
+            Editor::from_text("a.md".into(), "abcdefgh\n\nab\n\nabcdefgh\n".into(), None, style, "test", 100, std::path::PathBuf::new(), cx)
+        });
+        vcx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
+        vcx.run_until_parked();
+        let mut press = |f: &dyn Fn(&mut Editor, &mut Context<Editor>)| {
+            vcx.update(|_, cx| ed.update(cx, |e, cx| f(e, cx)));
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                (e.anchor.as_ref().map(|a| (a.path.block, a.at)), e.caret.path.block, e.caret.at)
+            })
+        };
+        press(&|e, cx| e.move_to(Caret { path: TextPath::top(0), at: 6 }, false, cx));
+        assert_eq!(press(&|e, cx| e.vertical(true, false, cx)), (None, 1, 2));
+        assert_eq!(press(&|e, cx| e.vertical(true, false, cx)), (None, 2, 6));
+        assert_eq!(press(&|e, cx| e.vertical(false, false, cx)), (None, 1, 2));
+        assert_eq!(press(&|e, cx| e.vertical(false, false, cx)), (None, 0, 6));
+        assert_eq!(press(&|e, cx| e.vertical(true, true, cx)), (Some((0, 6)), 1, 2));
+        assert_eq!(press(&|e, cx| e.vertical(true, true, cx)), (Some((0, 6)), 2, 6));
+        press(&|e, cx| e.move_to(Caret { path: TextPath::top(2), at: 6 }, false, cx));
+        assert_eq!(press(&|e, cx| e.step(false, false, cx)), (None, 2, 5));
+        assert_eq!(press(&|e, cx| e.vertical(false, false, cx)), (None, 1, 2));
+        assert_eq!(press(&|e, cx| e.vertical(false, false, cx)), (None, 0, 5));
     }
 }

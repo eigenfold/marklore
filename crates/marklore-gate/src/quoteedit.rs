@@ -817,7 +817,7 @@ impl Editor {
     /// its first (down) or last line, as a browser keeps the column; its
     /// start or end when either is not painted.
     pub(crate) fn column_in(&self, next: &TextPath, down: bool) -> usize {
-        let x = self.active_layout().map(|(b, lay)| b.origin.x + lay.caret_rect(self.caret.at, self.upstream).origin.x);
+        let x = self.vertical_x();
         match (x, self.painted.get(next)) {
             (Some(x), Some((b, lay))) => {
                 let y: Pixels = if down { px(1.0) } else { (b.size.height - px(1.0)).max(px(1.0)) };
@@ -849,9 +849,11 @@ impl Editor {
     /// Whether a gap cursor can sit immediately before (`!after`) or after (`after`)
     /// `path`: valid only beside a container/note edge or another non-text block,
     /// walking out through enclosing containers as ProseMirror `GapCursor.valid` does.
-    pub(crate) fn has_valid_block_gap(&self, path: &TextPath, after: bool) -> bool {
-        if !self.editable
-            || (!after && matches!(path.steps.last(), Some(Step::Details(0))))
+    pub(crate) fn has_valid_block_gap(&self, path: &TextPath, after: bool) -> bool { self.editable && self.block_gap_fits(path, after) }
+
+    /// `has_valid_block_gap` for the note alone, in every view.
+    pub(crate) fn block_gap_fits(&self, path: &TextPath, after: bool) -> bool {
+        if (!after && matches!(path.steps.last(), Some(Step::Details(0))))
             || matches!(self.doc.node(path), None | Some(Block::Paragraph(_) | Block::Heading { .. }))
         {
             return false;
@@ -945,7 +947,7 @@ impl Editor {
     }
 
     pub(crate) fn materialize_block_gap(&mut self) -> Option<usize> {
-        let (gp, after) = self.block_gap.clone()?;
+        let (gp, after) = self.gap_at_caret()?;
         // The undo step keeps the gap, so undo puts the caret back there.
         self.checkpoint_isolated();
         self.block_gap = None;

@@ -20,7 +20,7 @@ English · [简体中文](README.zh-CN.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-285e50)](LICENSE)
 [![Awesome GPUI](https://img.shields.io/badge/Awesome-GPUI-285e50)](https://zed-industries.github.io/awesome-gpui/)
 
-[Writing Notes with AI](#writing-notes-with-ai) · [Five Pillars](#five-pillars) · [How Marklore Compares](#how-marklore-compares) · [Install & Quick Start](#install-and-quick-start) · [User Guide](docs/user-guide.md) · [0.7.0-preview.3 Notes](docs/release-notes-0.7.0-preview.3.md)
+[Writing Notes with AI](#writing-notes-with-ai) · [Five Pillars](#five-pillars) · [How Marklore Compares](#how-marklore-compares) · [Install & Quick Start](#install-and-quick-start) · [User Guide](docs/user-guide.md) · [0.7.0-preview.4 Notes](docs/release-notes-0.7.0-preview.4.md)
 
 </div>
 
@@ -134,16 +134,16 @@ Single-file WYSIWYG editors such as Typora excel at clean, distraction-free writ
 
 Download from [GitHub Releases](https://github.com/eigenfold/marklore/releases) (no administrator rights required):
 
-- **Installer** (`Marklore-Setup-v0.7.0-preview.3-x64.exe`): installs per-user (`%LOCALAPPDATA%\Programs\Marklore Preview`) with Start menu and `Settings → Apps` entries, side by side with Marklore 0.6.8.
-- **Portable zip** (`Marklore-v0.7.0-preview.3-win-x64-portable.zip`): extract anywhere and run `Marklore.exe` (create a `data` folder beside `Marklore.exe` or toggle `Settings → System & updates → Portable mode` to keep all data next to the executable).
+- **Installer** (`Marklore-Setup-v0.7.0-preview.4-x64.exe`): installs per-user (`%LOCALAPPDATA%\Programs\Marklore Preview`) with Start menu and `Settings → Apps` entries, side by side with Marklore 0.6.8.
+- **Portable zip** (`Marklore-v0.7.0-preview.4-win-x64-portable.zip`): extract anywhere and run `Marklore.exe` (create a `data` folder beside `Marklore.exe` or toggle `Settings → System & updates → Portable mode` to keep all data next to the executable).
 
-Builds are not code-signed yet: if Windows SmartScreen prompts on first launch, choose **More info → Run anyway** (checksums are published in `SHA256SUMS-v0.7.0-preview.3.txt`).
+Builds are not code-signed yet: if Windows SmartScreen prompts on first launch, choose **More info → Run anyway** (checksums are published in `SHA256SUMS-v0.7.0-preview.4.txt`).
 
-> **Upgrading from Marklore 0.6.8 (Electron)?** Installing and first launching the `0.7.0-preview.3` preview moves an existing Electron profile to `%APPDATA%\Marklore-Electron`, where 0.6.8 does not look by default. See the [0.7.0-preview.1 Release Notes](docs/release-notes-0.7.0-preview.1.md) for running 0.6.8 alongside or rolling back.
+> **Upgrading from Marklore 0.6.8 (Electron)?** Installing and first launching the `0.7.0-preview.4` preview moves an existing Electron profile to `%APPDATA%\Marklore-Electron`, where 0.6.8 does not look by default. See the [0.7.0-preview.1 Release Notes](docs/release-notes-0.7.0-preview.1.md) for running 0.6.8 alongside or rolling back.
 
 ### macOS
 
-`0.7.0-preview.3` adds the first native macOS `.dmg` (`Marklore-v0.7.0-preview.3-macos-arm64.dmg`) for **Apple Silicon (M1 or later)** on **macOS 13 or newer** (early preview: built and started on GitHub's Macs, with little use by hand yet). Checksums are in `SHA256SUMS-v0.7.0-preview.3.txt`. Because the build has no Apple signature yet, **macOS blocks the first launch**:
+`0.7.0-preview.4` includes a native macOS `.dmg` (`Marklore-v0.7.0-preview.4-macos-arm64.dmg`) for **Apple Silicon (M1 or later)** on **macOS 13 or newer** (early preview: built and started on GitHub's Macs, with little use by hand yet). Checksums are in `SHA256SUMS-v0.7.0-preview.4.txt`. Because the build has no Apple signature yet, **macOS blocks the first launch**:
 
 1. Open the `.dmg`, drag **Marklore.app** to **Applications**, and try opening it once.
 2. Open **System Settings → Privacy & Security**, scroll down to the Security section, and click **Open Anyway**.

@@ -254,6 +254,9 @@ pub struct Editor {
     pending_heading: Option<String>,
     pub(crate) heading_refine: Option<(TextPath, u8)>,
     pub(crate) stored_marks: Option<marklore_core::Marks>,
+    /// The column Up and Down keep (`vertical_x`), with the place of the text
+    /// column, the caret and the note revision it is good for.
+    goal_x: Option<(Pixels, (Pixels, Pixels), Caret, u64)>,
     pub(crate) bubble: crate::bubble::BubbleState,
     pub(crate) toolbar: toolbar::ToolbarState,
     pub(crate) color_picker: crate::colorpicker::ColorPickerState,
@@ -338,8 +341,11 @@ impl Editor {
         let modes = crate::diffview::opening_checked(round_trip_ok, &src, diff_offsets.is_some());
         let editable = diff_offsets.is_none() && doc.editable();
         let first_text = doc.first_text_path();
+        // A note of properties and no text opens with the caret below them.
+        let initial_gap = (editable && first_text.is_none() && doc.has_frontmatter())
+            .then(|| (TextPath::top(0), true));
         let initial_path = first_text
-            .clone()
+            .or_else(|| initial_gap.as_ref().map(|(p, _)| p.clone()))
             .or_else(|| (0..doc.blocks.len()).find_map(|b| doc.places_in(b).into_iter().next()))
             .unwrap_or(TextPath::top(0));
         let caret = Caret { path: initial_path, at: 0 };
@@ -460,8 +466,6 @@ impl Editor {
                 bc_title.as_deref(),
             )
         });
-        let initial_gap = (editable && first_text.is_none() && doc.has_frontmatter())
-            .then(|| (TextPath::top(0), true));
         let initial_index_view = (diff_offsets.is_none() && crate::indexview::is_index_file(&file))
             .then(crate::indexview::IndexViewState::new);
         let undo = crate::undo::UndoLog::with_fresh_doc(&doc, diff_offsets.is_none(), 1);
@@ -545,6 +549,7 @@ impl Editor {
             pending_heading: None,
             heading_refine: None,
             stored_marks: None,
+            goal_x: None,
             bubble: crate::bubble::BubbleState::new(cx),
             toolbar: toolbar::ToolbarState::default(),
             color_picker: crate::colorpicker::ColorPickerState::default(),
@@ -731,6 +736,7 @@ impl Editor {
     pub(crate) fn note_peek(&self) -> Option<&Entity<crate::linkpreview::NotePeek>> { self.note_peek.as_ref() }
     pub(crate) fn leave_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_image_box(cx);
+        self.leave_math_pop(window, cx);
         self.end_source_composition(cx);
         self.close_editing_tools(window, cx);
         self.close_ctx_menu(false, window, cx);
@@ -755,7 +761,7 @@ impl Editor {
         self.clear_image_drop_state(cx);
         self.stored_marks = None;
         self.quote_gap = None;
-        self.block_gap = None;
+        self.drop_stray_gap();
         if self.bubble.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
@@ -772,11 +778,30 @@ impl Editor {
         self.stop_source_scrolling(cx);
     }
 
-    /// Ends the glide and the thumb drag of the source pane. Before the pane is
-    /// dropped too: its glide would go on asking for frames.
+    /// Clears `block_gap` unless the caret is still at its block and the note
+    /// still has a place there. Without its gap that block counts as selected
+    /// whole, and typing replaces it.
+    pub(crate) fn drop_stray_gap(&mut self) {
+        if self.block_gap.as_ref().is_some_and(|(p, after)| *p != self.caret.path || !self.block_gap_fits(p, *after)) {
+            self.block_gap = None;
+        }
+    }
+
+    /// The place beside the block the caret is at. One whose block the caret
+    /// has left, or that is gone, is cleared: typing goes where the caret is.
+    pub(crate) fn gap_at_caret(&mut self) -> Option<(TextPath, bool)> {
+        if self.block_gap.as_ref().is_some_and(|(p, _)| *p != self.caret.path || self.doc.node(p).is_none()) {
+            self.block_gap = None;
+        }
+        self.block_gap.clone()
+    }
+
+    /// Ends the glide, the thumb drag and a held selection of the source pane.
+    /// Before the pane is dropped too: its glide would go on asking for frames.
     pub(crate) fn stop_source_scrolling(&self, cx: &mut Context<Self>) {
         if let Some(src) = &self.modes.source {
             src.update(cx, |s, cx| {
+                s.end_drag();
                 if s.stop_scrolling() {
                     cx.notify();
                 }
@@ -1586,6 +1611,7 @@ impl Editor {
         reveal: bool,
         cx: &mut Context<Self>,
     ) {
+        self.goal_x = None;
         if select {
             let Some((anchor, ab, aa, ta, _)) = self.compute_prospective_anchor(&caret.path, Some(caret.at)) else {
                 return;
@@ -1635,6 +1661,7 @@ impl Editor {
         });
         self.clear_index_focus();
         self.clear_pointer_competing_scroll();
+        self.goal_x = None;
         self.drag.gap_origin = None;
         self.drag.last_pos = press_pos;
         self.drag.follows_page = false;
@@ -2405,6 +2432,7 @@ impl Editor {
         }
         if let Some(caret) = resolve_nav_caret(&self.doc, anchor) {
             self.caret = caret;
+            self.drop_stray_gap();
             self.anchor = None;
         }
         if let Some(id) = &anchor.target_id {
@@ -2505,6 +2533,7 @@ impl Editor {
     /// Takes what is typed in an open field into the note before its tab or window closes.
     pub(crate) fn commit_before_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_image_box(cx);
+        self.leave_math_pop(window, cx);
         self.commit_prop_edit(false, window, cx);
     }
 
@@ -2687,6 +2716,8 @@ impl Editor {
         if self.marked.is_none() && self.doc.flat(path).is_some() {
             self.cells.sel = None;
             self.anchor = None;
+            self.block_gap = None;
+            self.quote_gap = None;
             if self.caret.path != *path {
                 self.active = None;
             }

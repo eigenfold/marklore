@@ -359,6 +359,7 @@ pub(super) struct Tree {
     relisting_folders: HashMap<PathBuf, usize>,
     focus_after_relist: Option<PathBuf>,
     pub selected_row: Option<PathBuf>,
+    selected_place: tree_badges::SelectedPlace,
     selected_unlisted: Option<PathBuf>,
     focus_index_btn: bool,
     pub focus: FocusHandle,
@@ -539,6 +540,7 @@ impl Tree {
             relisting_folders: HashMap::new(),
             focus_after_relist: None,
             selected_row: None,
+            selected_place: Default::default(),
             selected_unlisted: None,
             focus_index_btn: false,
             focus: cx.focus_handle(),
@@ -668,6 +670,7 @@ impl Tree {
             .map(|p| PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), moves_str)))
             .collect();
         self.remap_unlisted(moves_str);
+        self.reselect_moved(moves_str);
         if let Some(sel) = self.selected_row.take() {
             self.selected_row = Some(PathBuf::from(treeops::moved_path_of(
                 &sel.to_string_lossy(),
@@ -956,7 +959,7 @@ impl Tree {
             self.root = first.unwrap_or_default();
         }
         let top: Vec<_> = self.top_folders().map(|p| (p.to_owned(), self.top_folded(p))).collect();
-        self.rows.clear();
+        let before = std::mem::take(&mut self.rows);
         if let Some(folder) = self.focused_folder.clone() {
             Self::visit_folder(&folder, 0, &self.expanded, &self.folded_pages, &self.unlisted_open, &self.children, &mut self.rows);
         } else {
@@ -1010,6 +1013,7 @@ impl Tree {
         }
         let rows = project_rows(&self.rows, |r| self.is_row_expanded(r));
         self.hierarchy = HierarchyList::uniform(self.scroll.clone(), rows);
+        self.keep_selected_place(before);
     }
 
     /// Starts or ends a name typed in place; a new entry's folder is opened.
@@ -1136,7 +1140,10 @@ impl Tree {
     }
 
     fn follow(&self, path: &Path) {
-        if self.drag.is_none() && let Some(ix) = self.active_index(path) {
+        // Of a folder given a new entry, the box for its name is shown.
+        let naming = matches!(&self.editing, Some(TreeEditing::New { parent, .. }) if parent == path);
+        let ix = self.rows.iter().position(|r| naming && r.input).or_else(|| self.active_index(path));
+        if self.drag.is_none() && let Some(ix) = ix {
             self.hierarchy.reveal_index(ix);
         }
     }
@@ -1684,7 +1691,7 @@ impl Shell {
                     return;
                 };
                 let _ = cx.update_window(handle, |_, window, cx| {
-                    let _ = shell.update(cx, |s, cx| s.restore_focus(window, cx));
+                    let _ = shell.update(cx, |s, cx| s.restore_focus_origin(window, cx));
                 });
             });
         }
@@ -2743,7 +2750,7 @@ pub(super) fn sidebar(tree: &Tree, right_side: bool, overlay: bool, two_btns: bo
                 }
             }
             let m = ev.keystroke.modifiers;
-            if crate::keys::primary_modifier(&m) && m.shift && !m.alt && matches!(ev.keystroke.key.as_str(), "." | ">") {
+            if tree_keys::shows_only_folder(&ev.keystroke) {
                 if let Some(tree) = s.tree.as_mut()
                     && let Some(sel) = tree.selected_row.clone()
                     && tree.rows.iter().any(|r| !r.separator && r.entry.directory && r.entry.path == sel)

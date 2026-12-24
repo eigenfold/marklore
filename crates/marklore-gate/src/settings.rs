@@ -2232,11 +2232,13 @@ pub fn apply_to_text_style(style: &mut TextStyle, s: &Settings, dpr: f32, viewpo
 static CURRENT: std::sync::LazyLock<RwLock<Settings>> =
     std::sync::LazyLock::new(|| RwLock::new(Settings::default()));
 // Tests run side by side, each on a thread of its own: one that changes a
-// setting must not change the layout of another.
+// setting must not change the layout of another, nor its revision.
 #[cfg(test)]
 thread_local! {
     static CURRENT: RwLock<Settings> = RwLock::new(Settings::default());
+    static REV: AtomicU64 = const { AtomicU64::new(1) };
 }
+#[cfg(not(test))]
 static REV: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(not(test))]
@@ -2247,6 +2249,16 @@ fn with_store<R>(f: impl FnOnce(&RwLock<Settings>) -> R) -> R {
 #[cfg(test)]
 fn with_store<R>(f: impl FnOnce(&RwLock<Settings>) -> R) -> R {
     CURRENT.with(f)
+}
+
+#[cfg(not(test))]
+fn with_revision<R>(f: impl FnOnce(&AtomicU64) -> R) -> R {
+    f(&REV)
+}
+
+#[cfg(test)]
+fn with_revision<R>(f: impl FnOnce(&AtomicU64) -> R) -> R {
+    REV.with(f)
 }
 
 pub fn current() -> Settings {
@@ -2260,12 +2272,23 @@ pub fn with_current<R>(f: impl FnOnce(&Settings) -> R) -> R {
 
 pub fn set(next: Settings) {
     marklore_core::read::set_cjk_emphasis(next.cjk_emphasis);
-    with_store(|store| *store.write().unwrap() = next);
-    REV.fetch_add(1, Ordering::AcqRel);
+    let changed = with_store(|store| {
+        let mut current = store.write().unwrap();
+        // The library's folders and width change nothing in a note: its rows
+        // are not painted again, so what is known of them stays good.
+        current.library_roots.clone_from(&next.library_roots);
+        current.library_width = next.library_width;
+        let changed = *current != next;
+        *current = next;
+        changed
+    });
+    if changed {
+        with_revision(|rev| rev.fetch_add(1, Ordering::AcqRel));
+    }
 }
 
 pub fn revision() -> u64 {
-    REV.load(Ordering::Acquire)
+    with_revision(|rev| rev.load(Ordering::Acquire))
 }
 
 #[cfg(test)]

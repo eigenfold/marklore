@@ -557,10 +557,10 @@ mod tests {
                 ed.prop_value_input.update(cx, |v, cx| v.set_text("alpha", cx));
                 ed.set_file_path("a.diff".into(), cx);
                 assert!(ed.is_dirty());
-                assert!(ed.file_text().contains("tags: alpha"));
+                assert!(ed.file_text().contains("tags: [alpha]"));
                 ed.set_file_path("b.md".into(), cx);
                 let text = ed.file_text();
-                assert!(text.contains("tags: alpha"));
+                assert!(text.contains("tags: [alpha]"));
                 let (restored, _) = ed.travel_from_source(false, &text, (0, 0), cx).unwrap();
                 assert_eq!(restored, before);
             });

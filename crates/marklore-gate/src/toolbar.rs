@@ -1047,6 +1047,9 @@ impl Editor {
         {
             return;
         }
+        if self.toggle_format_in_cells(kind, cx) {
+            return;
+        }
         let sel = if whole { self.whole_note_text_range() } else { self.sel() };
         if let Some((s, e)) = sel {
             self.stored_marks = None;
@@ -1460,6 +1463,522 @@ mod tests {
         assert_eq!(step_style_menu_selection(3, Some(false), false), 2);
         assert_eq!(step_style_menu_selection(4, None, false), 0);
         assert_eq!(step_style_menu_selection(2, None, true), 6);
+    }
+
+    /// Link over two paragraphs, or over the whole note, puts the link on
+    /// their text and replaces none of it; Math over the whole note takes
+    /// the note's text instead of putting an empty formula in its place.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn link_and_math_over_several_blocks_or_the_whole_note_keep_its_text() {
+        use marklore_core::edit::{Caret, TextPath};
+        let source = "One **two**\n\nThree\n";
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    // From "ne" in the first paragraph to the end of the second.
+                    e.move_to(Caret { path: TextPath::top(0), at: 1 }, false, cx);
+                    e.move_to(Caret { path: TextPath::top(1), at: 5 }, true, cx);
+                    assert!(e.insert_link_at_caret("label", "https://a.example", cx));
+                    assert_eq!(e.doc.save(), "O[ne **two**](https://a.example)\n\n[Three](https://a.example)\n");
+                    e.undo(&crate::editor::Undo, w, cx);
+                    assert_eq!(e.doc.save(), source);
+                    // The whole note (Ctrl+A).
+                    e.move_to(e.caret.clone(), false, cx);
+                    e.set_node_sel(None);
+                    assert!(e.insert_link_at_caret("", "https://b.example", cx));
+                    assert_eq!(e.doc.save(), "[One **two**](https://b.example)\n\n[Three](https://b.example)\n");
+                    assert_eq!(e.node_selection(), Some(None));
+                    e.undo(&crate::editor::Undo, w, cx);
+                    assert_eq!(e.doc.save(), source);
+                    e.move_to(e.caret.clone(), false, cx);
+                    e.set_node_sel(None);
+                    Action::Math.run(e, w, cx);
+                    assert!(
+                        e.doc.blocks.iter().any(|b| matches!(
+                            &b.block,
+                            marklore_core::Block::MathDisplay { tex } if tex.contains("two") && tex.contains("Three")
+                        )),
+                        "{}",
+                        e.doc.save()
+                    );
+                });
+            })
+            .unwrap();
+    }
+
+    /// Math over the whole note puts one formula with its text in place of
+    /// its blocks, whatever they are, which saves and reads back as one; one
+    /// undo step brings the note and the selection back. Where that text
+    /// leaves something out, nothing changes.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn math_over_the_whole_note_is_one_formula_in_place_of_its_blocks() {
+        for (source, saved) in [
+            ("# Title\n\ntext\n", "$$\nTitle\ntext\n$$\n"),
+            ("- a\n- b\n", "$$\na\nb\n$$\n"),
+            ("> q\n\nend\n", "$$\nq\nend\n$$\n"),
+            ("| A | B |\n| --- | --- |\n| 1 | 2 |\n\nend\n", "$$\nA\tB\n1\t2\nend\n$$\n"),
+            ("---\ntitle: T\n---\n\none\n\ntwo\n", "---\ntitle: T\n---\n\n$$\none\ntwo\n$$\n"),
+            ("one\n\n```rust\nlet a = 1;\n```\n\n$$\nx\n$$\n\ntwo\n", "$$\none\nlet a = 1;\nx\ntwo\n$$\n"),
+            ("text ![p](a.png) tail\n\nmore\n", "text ![p](a.png) tail\n\nmore\n"),
+            ("a\n\n<div>raw</div>\n\nb\n", "a\n\n<div>raw</div>\n\nb\n"),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        e.move_to(e.caret.clone(), false, cx);
+                        e.set_node_sel(None);
+                        Action::Math.run(e, w, cx);
+                        assert_eq!(e.doc.save(), saved);
+                        assert!(e.undo.past.is_empty(), "{source}");
+                        if saved != source {
+                            let formulas = marklore_core::Document::open(saved)
+                                .blocks
+                                .iter()
+                                .filter(|b| matches!(b.block, Block::MathDisplay { .. }))
+                                .count();
+                            assert_eq!(formulas, 1, "{source}");
+                            assert!(e.finish_math_pop(false, cx));
+                            assert_eq!(e.doc.save(), source);
+                            assert_eq!(e.node_selection(), Some(None), "{source}");
+                            Action::Math.run(e, w, cx);
+                            assert!(e.finish_math_pop(true, cx));
+                            assert_eq!(e.doc.save(), saved);
+                            e.undo(&crate::editor::Undo, w, cx);
+                            assert_eq!(e.doc.save(), source);
+                        }
+                        assert_eq!(e.node_selection(), Some(None), "{source}");
+                    });
+                })
+                .unwrap();
+        }
+    }
+
+    /// Paragraphs selected by hand make one formula too: no blank line, which
+    /// would end it, goes into it.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn math_over_selected_paragraphs_reads_back_as_one_formula() {
+        use marklore_core::edit::{Caret, TextPath};
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), "one\n\ntwo\n", &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    e.move_to(Caret { path: TextPath::top(0), at: 0 }, false, cx);
+                    e.move_to(Caret { path: TextPath::top(1), at: 3 }, true, cx);
+                    Action::Math.run(e, w, cx);
+                    let reopened = marklore_core::Document::open(&e.doc.save());
+                    let formulas: Vec<_> = reopened
+                        .blocks
+                        .iter()
+                        .filter_map(|b| match &b.block {
+                            Block::MathDisplay { tex } => Some(tex.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(formulas, ["one\ntwo"]);
+                });
+            })
+            .unwrap();
+    }
+
+    /// The Math button opens the formula box, ready for typing. The formula is
+    /// one undo step; cancelled or left empty, the note is as it was.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn math_puts_in_a_formula_with_its_box_open() {
+        use marklore_core::edit::Caret;
+        for (source, saved) in [("one\n\ntwo\n", "one\n\n$$\nx\n$$\n\ntwo\n"), ("- one\n- two\n", "- one\n\n  $$\n  x\n  $$\n- two\n")] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        let first = e.doc.text_paths()[0].clone();
+                        for (typed, commit) in [("x", true), ("x", false), ("", true), ("", false)] {
+                            e.move_to(Caret { path: first.clone(), at: 3 }, false, cx);
+                            Action::Math.run(e, w, cx);
+                            assert!(e.undo.past.is_empty(), "{typed:?} {commit}");
+                            let input = e.math_pop.as_ref().expect("the box is open").input.clone();
+                            input.update(cx, |input, _| input.buf.text = typed.into());
+                            assert!(e.finish_math_pop(commit, cx));
+                            if commit && !typed.is_empty() {
+                                assert_eq!(e.doc.save().split_whitespace().collect::<Vec<_>>(), saved.split_whitespace().collect::<Vec<_>>());
+                                e.undo(&crate::editor::Undo, w, cx);
+                            }
+                            assert_eq!(e.doc.save(), source, "{typed:?} {commit}");
+                            assert_eq!(e.caret, Caret { path: first.clone(), at: 3 }, "{typed:?} {commit}");
+                            assert!(e.undo.past.is_empty(), "{typed:?} {commit}");
+                            assert!(!e.is_dirty(), "{typed:?} {commit}");
+                        }
+                    });
+                })
+                .unwrap();
+        }
+    }
+
+    /// An empty formula box is no change of the note; leaving the tab or
+    /// closing the window takes in what is typed in it.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn leaving_with_the_formula_box_open_keeps_what_is_typed() {
+        use marklore_core::edit::{Caret, TextPath};
+        let source = "one\n";
+        for (typed, saved) in [("", source), ("x", "one\n\n$$\nx\n$$\n")] {
+            for leave in [Editor::leave_tab, Editor::commit_before_leaving] {
+                let mut cx = gpui::TestAppContext::single();
+                let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+                let window = cx.windows().last().copied().unwrap();
+                window
+                    .update(&mut cx, |_, w, cx| {
+                        ed.update(cx, |e, cx| {
+                            e.set_mode(crate::modes::Mode::Edit, w, cx);
+                            e.move_to(Caret { path: TextPath::top(0), at: 3 }, false, cx);
+                            Action::Math.run(e, w, cx);
+                            assert_eq!(e.note_text(), source);
+                            assert!(!e.has_changes());
+                            let input = e.math_pop.as_ref().expect("the box is open").input.clone();
+                            input.update(cx, |input, _| input.buf.text = typed.into());
+                            leave(e, w, cx);
+                            assert!(e.math_pop.is_none(), "{typed:?}");
+                            assert_eq!(e.note_text(), saved);
+                            assert_eq!(e.is_dirty(), saved != source);
+                        });
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    /// The inline formula button opens the formula box without a selection too.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn inline_math_at_the_caret_opens_the_box() {
+        use marklore_core::edit::{Caret, TextPath};
+        let source = "one two\n";
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    for (typed, commit) in [("x", true), ("x", false), ("", true), ("", false)] {
+                        e.move_to(Caret { path: TextPath::top(0), at: 3 }, false, cx);
+                        Inline(BubbleAction::InlineMath).run(e, w, cx);
+                        let input = e.math_pop.as_ref().expect("the box is open").input.clone();
+                        input.update(cx, |input, _| input.buf.text = typed.into());
+                        assert!(e.finish_math_pop(commit, cx));
+                        if commit && !typed.is_empty() {
+                            assert_eq!(e.doc.save(), "one$x$ two\n");
+                            e.undo(&crate::editor::Undo, w, cx);
+                        }
+                        assert_eq!(e.doc.save(), source, "{typed:?} {commit}");
+                        assert!(!e.is_dirty(), "{typed:?} {commit}");
+                    }
+                });
+            })
+            .unwrap();
+    }
+
+    /// After the Rule button what is typed goes below the rule, also at the
+    /// end of the note, of a list item and of a quote.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_goes_on_below_a_new_rule() {
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::Caret;
+        for (source, ruled, indent) in [
+            ("one\n", "one\n\n---\n", ""),
+            ("one\n\nthree\n", "one\n\n---\n\nthree\n", ""),
+            ("- one\n", "- one\n\n  ---\n", "  "),
+            ("> one\n", "> one\n>\n> ---\n", "> "),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        let first = e.doc.text_paths()[0].clone();
+                        e.move_to(Caret { path: first.clone(), at: 3 }, false, cx);
+                        Action::Rule.run(e, w, cx);
+                        assert_eq!(e.doc.save(), ruled);
+                        e.replace_text_in_range(None, "two", w, cx);
+                        let saved = e.doc.save();
+                        let lines: Vec<_> = saved.lines().filter(|l| l.contains("---") || l.contains("two")).collect();
+                        assert_eq!(lines[0], format!("{indent}---"), "{saved}");
+                        assert!(lines[1].starts_with(&format!("{indent}two")), "{saved}");
+                        e.undo(&crate::editor::Undo, w, cx);
+                        assert_eq!(e.doc.save(), ruled);
+                        e.undo(&crate::editor::Undo, w, cx);
+                        assert_eq!(e.doc.save(), source);
+                    });
+                })
+                .unwrap();
+        }
+    }
+
+    /// The place below a new rule or formula holds when the tab or the view is
+    /// left, for a dialog too: what is typed later does not replace the block.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_goes_on_below_a_new_block_after_leaving() {
+        use crate::modes::Mode;
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::{Caret, TextPath};
+        for (action, made) in [(Action::Rule, "one\n\n---\n"), (Action::Math, "one\n\n$$\nx\n$$\n")] {
+            for leave in ["tab", "dialog", "read", "read and tab", "source"] {
+                let mut cx = gpui::TestAppContext::single();
+                let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), "one\n", &mut cx, |_, _| {});
+                let window = cx.windows().last().copied().unwrap();
+                window
+                    .update(&mut cx, |_, w, cx| {
+                        ed.update(cx, |e, cx| {
+                            e.set_mode(Mode::Edit, w, cx);
+                            e.move_to(Caret { path: TextPath::top(0), at: 3 }, false, cx);
+                            action.run(e, w, cx);
+                            if let Some(pop) = &e.math_pop {
+                                pop.input.clone().update(cx, |input, _| input.buf.text = "x".into());
+                            }
+                            match leave {
+                                "tab" => e.leave_tab(w, cx),
+                                "dialog" => {
+                                    e.begin_shell_modal(w, cx);
+                                    e.set_shell_modal_open(false, cx);
+                                }
+                                "source" => e.set_mode(Mode::Source, w, cx),
+                                _ => e.set_mode(Mode::Read, w, cx),
+                            }
+                            if leave == "read and tab" {
+                                e.leave_tab(w, cx);
+                            }
+                            e.set_mode(Mode::Edit, w, cx);
+                            assert_eq!(e.note_text(), made, "{leave}");
+                            e.replace_text_in_range(None, "two", w, cx);
+                            let saved = e.doc.save();
+                            assert!(saved.starts_with(made) && saved.trim_end().ends_with("\ntwo"), "{leave}: {saved:?}");
+                        });
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    /// A formula begun below a new rule and cancelled leaves the place there.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_goes_on_below_a_new_rule_after_a_cancelled_formula() {
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::{Caret, TextPath};
+        for display in [false, true] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), "one\n", &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        e.move_to(Caret { path: TextPath::top(0), at: 3 }, false, cx);
+                        Action::Rule.run(e, w, cx);
+                        e.replace_text_in_range(None, "$", w, cx);
+                        assert!(e.math_pop.is_some());
+                        if display {
+                            assert!(e.upgrade_math_pop_to_display(cx));
+                        }
+                        assert!(e.finish_math_pop(false, cx));
+                        assert_eq!(e.doc.save(), "one\n\n---\n", "{display}");
+                        e.replace_text_in_range(None, "two", w, cx);
+                        let saved = e.doc.save();
+                        assert!(saved.starts_with("one\n\n---\n") && saved.trim_end().ends_with("\ntwo"), "{display}: {saved:?}");
+                    });
+                })
+                .unwrap();
+        }
+    }
+
+    /// Tab and Shift+Tab below a new rule in a list item move the item; typing
+    /// goes on below the rule there.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_goes_on_below_a_new_rule_after_its_list_item_is_moved() {
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::Caret;
+        for (source, back) in [("- one\n- two\n", false), ("- one\n- two\n", true), ("- two\n", true)] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        let path = e.doc.text_paths().pop().unwrap();
+                        e.move_to(Caret { path, at: 3 }, false, cx);
+                        Action::Rule.run(e, w, cx);
+                        assert!(e.block_gap.is_some());
+                        let before = e.caret.path.clone();
+                        e.handle_tab(back, w, cx);
+                        assert_ne!(e.caret.path, before, "{source:?} {back}");
+                        assert_eq!(e.block_gap, Some((e.caret.path.clone(), true)), "{source:?} {back}");
+                        e.replace_text_in_range(None, "three", w, cx);
+                        let saved = e.doc.save();
+                        let at = |s: &str| saved.find(s).unwrap_or_else(|| panic!("{s} missing in {saved:?}"));
+                        assert!(at("two") < at("---") && at("---") < at("three"), "{saved:?}");
+                    });
+                })
+                .unwrap();
+        }
+    }
+
+    /// A note of properties and a block without text opens with the caret
+    /// below the properties: what is typed at once starts a paragraph there.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_in_a_note_without_text_starts_below_its_properties() {
+        use gpui::EntityInputHandler as _;
+        for block in ["| A | B |\n| --- | --- |\n| 1 | 2 |\n", "```\ncode\n```\n", "$$\nx\n$$\n"] {
+            let mut cx = gpui::TestAppContext::single();
+            let source = format!("---\na: b\n---\n\n{block}");
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), &source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window.update(&mut cx, |_, w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx))).unwrap();
+            // Drawn once: the place is still there.
+            window.update(&mut cx, |_, w, _| w.refresh()).unwrap();
+            cx.run_until_parked();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        assert!(e.block_gap.is_some(), "{block:?}");
+                        e.replace_text_in_range(None, "X", w, cx);
+                        assert_eq!(e.doc.save(), format!("---\na: b\n---\n\nX\n\n{block}"));
+                    });
+                })
+                .unwrap();
+        }
+    }
+
+    /// Typing goes where the caret was put by a jump, not below the rule it
+    /// was at; properties added above leave it below the rule.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_goes_where_a_jump_put_the_caret() {
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::{Caret, TextPath};
+        for what in ["outline", "link", "caret alone", "source", "properties"] {
+            let source = if what == "source" { "---\na: b\n---\n\n[one](b.md)\n" } else { "# Head\n\n[one](b.md)\n" };
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        e.move_to(Caret { path: TextPath::top(1), at: 3 }, false, cx);
+                        Action::Rule.run(e, w, cx);
+                        assert!(e.block_gap.is_some());
+                        match what {
+                            "outline" => e.scroll_to_outline_path(&TextPath::top(0), w, cx),
+                            "link" => e.put_caret_on_link(1, 0),
+                            // However the caret got there.
+                            "caret alone" => e.caret = Caret { path: TextPath::top(0), at: 0 },
+                            "source" => e.open_frontmatter_source(0, w, cx),
+                            _ => e.insert_frontmatter_and_open("a: b", cx),
+                        }
+                        e.replace_text_in_range(None, "X", w, cx);
+                        let saved = e.doc.save();
+                        let end = if what == "properties" { "---\n\nX" } else { "---" };
+                        assert!(saved.contains('X') && saved.trim_end().ends_with(end), "{what}: {saved:?}");
+                    });
+                })
+                .unwrap();
+        }
+    }
+
+    /// The place below a new rule goes with the rule, and when a match found
+    /// takes the selection.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_place_below_a_new_rule_goes_with_the_rule_or_the_caret() {
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::{Caret, TextPath};
+        for (what, expected) in [("rule removed", "twoone\n"), ("found", "two\n\n---\n")] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), "one\n", &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        e.move_to(Caret { path: TextPath::top(0), at: 3 }, false, cx);
+                        Action::Rule.run(e, w, cx);
+                        assert!(e.block_gap.is_some());
+                        if what == "found" {
+                            e.reveal_find_match_at("one", None, w, cx);
+                            e.step_find(true, w, cx);
+                            e.close_find(w, cx);
+                        } else {
+                            e.replace_whole_document_text_from_source("one\n", cx);
+                        }
+                        assert!(e.block_gap.is_none(), "{what}");
+                        e.replace_text_in_range(None, "two", w, cx);
+                        assert_eq!(e.doc.save(), expected, "{what}");
+                    });
+                })
+                .unwrap();
+        }
+    }
+
+    /// The Code form keeps the whole note selected until its block is really
+    /// put in: closed, or refused for a picture, it leaves all as it was.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn code_over_the_whole_note_takes_the_selection_only_with_its_block() {
+        use marklore_core::edit::{Caret, TextPath};
+        for (source, saved) in [
+            ("# Title\n\ntext\n", "```\nTitle\n\ntext\n```\n"),
+            ("```\nx\n```\n\n![p](a.png)\n", "```\nx\n```\n\n![p](a.png)\n"),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        e.move_to(Caret { path: TextPath::top(0), at: 0 }, false, cx);
+                        e.set_node_sel(None);
+                        Action::Code.run(e, w, cx);
+                        assert!(e.toolbar.form.is_some());
+                        e.close_editing_tools(w, cx);
+                        assert_eq!(e.node_selection(), Some(None), "{source}");
+                        Action::Code.run(e, w, cx);
+                        e.submit_toolbar_form(w, cx);
+                        assert_eq!(e.doc.save(), saved);
+                        if saved != source {
+                            assert!(e.sel().is_some());
+                            e.undo(&crate::editor::Undo, w, cx);
+                            assert_eq!(e.doc.save(), source);
+                        }
+                        assert_eq!(e.node_selection(), Some(None), "{source}");
+                    });
+                })
+                .unwrap();
+        }
     }
 
     #[cfg(feature = "shot")]

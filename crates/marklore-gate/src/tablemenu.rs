@@ -302,7 +302,7 @@ impl Editor {
             None => {
                 if let Some((block, after)) = self.quote_gap.filter(|_| !cell_paste) {
                     trial.insert_paragraph_beside_quote(block, after)
-                } else if let Some((path, after)) = self.block_gap.as_ref().filter(|_| !cell_paste) {
+                } else if let Some((path, after)) = self.block_gap.as_ref().filter(|(p, _)| !cell_paste && *p == self.caret.path) {
                     trial.insert_paragraph_beside_block(path, *after)
                 } else if let Some(range) = self.selection_range() {
                     match trial.delete_selection(&range) {

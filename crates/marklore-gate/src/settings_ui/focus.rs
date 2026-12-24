@@ -454,6 +454,20 @@ pub(crate) fn on_key_down(
         }
     }
 
+    if !mods.modified() && (key == "pagedown" || key == "pageup") {
+        if let Some(panel) = &shell.settings_panel {
+            let pane = &panel.pane_scroll;
+            let step = pane.bounds().size.height * 0.9;
+            let mut offset = pane.offset();
+            offset.y += if key == "pagedown" { -step } else { step };
+            offset.y = offset.y.max(-pane.max_offset().y).min(gpui::px(0.0));
+            pane.set_offset(offset);
+        }
+        shell.hide_all_settings_info(cx);
+        cx.notify();
+        return;
+    }
+
     if (mods.control || mods.platform)
         && !mods.alt
         && !mods.shift
@@ -530,8 +544,8 @@ mod tests {
     fn step_nav_page_wraps_across_visible_pages() {
         let pages = PageId::ALL;
         assert_eq!(step_nav_page(&pages, PageId::Appearance, true), Some(PageId::Reading));
-        assert_eq!(step_nav_page(&pages, PageId::System, true), Some(PageId::Appearance));
-        assert_eq!(step_nav_page(&pages, PageId::Appearance, false), Some(PageId::System));
+        assert_eq!(step_nav_page(&pages, PageId::Shortcuts, true), Some(PageId::Appearance));
+        assert_eq!(step_nav_page(&pages, PageId::Appearance, false), Some(PageId::Shortcuts));
         assert_eq!(step_nav_page(&[], PageId::Appearance, true), None);
     }
 

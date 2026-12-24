@@ -820,6 +820,83 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn opening_a_link_preview_opens_the_note_it_shows_at_the_link_anchor() {
+        use super::super::{NotePeek, NotePeekHost, PeekTrigger};
+        use gpui::AppContext;
+        use std::{cell::RefCell, rc::Rc};
+
+        let dir = std::env::temp_dir().join(format!("marklore-prose-open-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a").join("sub")).unwrap();
+        let host_file = dir.join("a").join("x.md");
+        std::fs::write(&host_file, "# Here\n\nSee [y](sub/y.md#part) and [z](../z.md).\n").unwrap();
+        std::fs::write(dir.join("a").join("sub").join("y.md"), "# Part\n\nbody\n").unwrap();
+        std::fs::write(dir.join("z.md"), "# Z\n").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let vcx = cx.add_empty_window();
+        let notes = Rc::new(RefCell::new(Vec::new()));
+        let links = Rc::new(RefCell::new(Vec::new()));
+        let (note_log, link_log) = (notes.clone(), links.clone());
+        let peek = vcx.update(|_, cx| {
+            let host = NotePeekHost {
+                on_open_tab_doc: Rc::new(|_, _, _| None),
+                on_open_note: Rc::new(move |path, anchor, _, _| note_log.borrow_mut().push((path, anchor))),
+                on_open_link: Rc::new(move |base, dest, _, _| link_log.borrow_mut().push((base, dest))),
+                on_open_diagram: Rc::new(|_, _, _| {}),
+                on_toast: Rc::new(|_, _| {}),
+                active_note_info: Rc::new(|_| (None, false, false)),
+                on_insert_link: Rc::new(|_, _, _, _| false),
+                snap_guides: Rc::new(|_, _| Default::default()),
+            };
+            let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+            cx.new(|cx| NotePeek::new(style, host, cx))
+        });
+        let show_and_open = |vcx: &mut gpui::VisualTestContext, dest: &str, pinned: bool| {
+            vcx.update(|w, cx| {
+                peek.update(cx, |pk, cx| {
+                    let link = crate::links::HoveredLink {
+                        path: TextPath::top(0),
+                        range: 0..1,
+                        dest: dest.into(),
+                        title: String::new(),
+                        anchor_bounds: Bounds::default(),
+                    };
+                    let at = PeekPlacement::InlineRect(Bounds::new(point(px(300.0), px(20.0)), size(px(80.0), px(20.0))));
+                    let owner = cx.entity_id();
+                    pk.show_prose_link(&host_file, None, &link, at, PeekTrigger::Explicit, owner, None, None, None, cx);
+                    if pinned {
+                        assert!(pk.toggle_pin(Some(w), cx));
+                    }
+                    pk.open_current(w, cx);
+                });
+            });
+            vcx.run_until_parked();
+        };
+        // Into a folder below and one above, from a card and from a pinned window.
+        let y = dir.join("a").join("sub").join("y.md");
+        for (dest, pinned, want, anchor) in [
+            ("sub/y.md#part", false, y.clone(), Some("part")),
+            ("sub/y.md#part", true, y, Some("part")),
+            ("../z.md", false, dir.join("z.md"), None),
+        ] {
+            show_and_open(vcx, dest, pinned);
+            assert_eq!(notes.borrow_mut().pop(), Some((want, anchor.map(String::from))), "{dest} pinned={pinned}");
+            assert!(links.borrow().is_empty(), "{dest} pinned={pinned}");
+        }
+        // A heading of the same note still goes to the host's link opener, from the note holding the link.
+        show_and_open(vcx, "#here", false);
+        assert!(notes.borrow().is_empty());
+        assert_eq!(links.borrow_mut().pop(), Some((host_file.clone(), "#here".to_string())));
+        // So does a link to a note that does not exist, in a folder below: not resolved again from there.
+        for pinned in [false, true] {
+            show_and_open(vcx, "sub/missing.md", pinned);
+            assert!(notes.borrow().is_empty(), "pinned={pinned}");
+            assert_eq!(links.borrow_mut().pop(), Some((host_file.clone(), "sub/missing.md".to_string())), "pinned={pinned}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn a_press_a_menu_or_a_shortcut_ends_the_normal_link_hover_wait() {
         use gpui::{Modifiers, MouseButton, VisualTestContext};
 

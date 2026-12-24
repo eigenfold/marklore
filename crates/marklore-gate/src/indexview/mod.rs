@@ -477,7 +477,7 @@ pub(crate) struct TitleEditState {
     /// The kind of row the title is in.
     pub(crate) kind: crate::indexrow::RowKind,
     pub(crate) input: Entity<FindInput>,
-    pub(crate) _blur_sub: Subscription,
+    pub(crate) _left_subs: [Subscription; 2],
 }
 
 pub(crate) struct NewPageState {
@@ -488,7 +488,7 @@ pub(crate) struct NewPageState {
     pub(crate) input: Entity<FindInput>,
     /// Submitted: its create waits in the tree write queue.
     pub(crate) queued: bool,
-    pub(crate) _blur_sub: Subscription,
+    pub(crate) _left_subs: [Subscription; 2],
 }
 
 #[derive(Clone, Debug)]

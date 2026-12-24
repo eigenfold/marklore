@@ -118,7 +118,11 @@ pub(crate) enum ClipboardAction {
     Empty,
 }
 
-pub(crate) fn classify_clipboard(item: &ClipboardItem) -> ClipboardAction {
+/// What a paste takes from the clipboard. Image files come first. A bitmap
+/// offered together with text that is not blank (cells of a spreadsheet)
+/// gives way to the text and its HTML, unless that HTML shows nothing but
+/// pictures (a browser's copied image).
+pub(crate) fn classify_clipboard(item: &ClipboardItem, html: Option<&str>) -> ClipboardAction {
     let mut files = Vec::new();
     for entry in item.entries() {
         if let ClipboardEntry::ExternalPaths(ep) = entry {
@@ -132,10 +136,15 @@ pub(crate) fn classify_clipboard(item: &ClipboardItem) -> ClipboardAction {
     if !files.is_empty() {
         return ClipboardAction::ImageFiles(files);
     }
+    let has_text = item
+        .entries()
+        .iter()
+        .any(|e| matches!(e, ClipboardEntry::String(s) if !s.text().trim().is_empty()));
     if item
         .entries()
         .iter()
         .any(|e| matches!(e, ClipboardEntry::Image(_)))
+        && (!has_text || html.is_some_and(html_shows_only_images))
     {
         return ClipboardAction::Bitmap;
     }
@@ -143,6 +152,40 @@ pub(crate) fn classify_clipboard(item: &ClipboardItem) -> ClipboardAction {
         return ClipboardAction::Text;
     }
     ClipboardAction::Empty
+}
+
+/// True when an HTML fragment holds one or more `<img>` and no text.
+fn html_shows_only_images(html: &str) -> bool {
+    let mut images = 0;
+    let mut text = String::new();
+    let mut rest = html;
+    while let Some(lt) = rest.find('<') {
+        text.push_str(&rest[..lt]);
+        let tag = &rest[lt..];
+        let end = if tag.starts_with("<!--") {
+            tag.find("-->").map(|e| e + 3)
+        } else {
+            // A `>` inside a quoted attribute value does not end the tag.
+            let mut quote: Option<char> = None;
+            tag.char_indices().find_map(|(i, c)| {
+                match (quote, c) {
+                    (Some(q), _) if q == c => quote = None,
+                    (None, '"' | '\'') => quote = Some(c),
+                    (None, '>') => return Some(i + 1),
+                    _ => {}
+                }
+                None
+            })
+        };
+        let Some(end) = end else { return false };
+        let name: String = tag[1..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        if name.eq_ignore_ascii_case("img") {
+            images += 1;
+        }
+        rest = &tag[end..];
+    }
+    text.push_str(rest);
+    images > 0 && marklore_core::rawview::decode_entities(&text).trim().is_empty()
 }
 
 pub(crate) fn clipboard_format_ext(fmt: ImageFormat) -> Option<&'static str> {
@@ -458,7 +501,7 @@ impl Editor {
             }
             return;
         };
-        match classify_clipboard(&item) {
+        match classify_clipboard(&item, html.as_deref()) {
             ClipboardAction::ImageFiles(paths) => {
                 self.insert_image_paths(&paths, cx);
             }
@@ -1089,15 +1132,35 @@ mod tests {
             ],
         };
         assert_eq!(
-            classify_clipboard(&item),
+            classify_clipboard(&item, None),
             ClipboardAction::ImageFiles(vec![PathBuf::from("C:\\a.png")])
         );
 
         let bmp_only = ClipboardItem::new_image(&img);
-        assert_eq!(classify_clipboard(&bmp_only), ClipboardAction::Bitmap);
+        assert_eq!(classify_clipboard(&bmp_only, None), ClipboardAction::Bitmap);
 
         let text_only = ClipboardItem::new_string("hello".into());
-        assert_eq!(classify_clipboard(&text_only), ClipboardAction::Text);
+        assert_eq!(classify_clipboard(&text_only, None), ClipboardAction::Text);
+    }
+
+    #[test]
+    fn clipboard_text_beside_a_bitmap_pastes_as_text_unless_its_html_is_only_a_picture() {
+        let img = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
+        let with_text = |text: &str| ClipboardItem {
+            entries: vec![
+                ClipboardEntry::String(gpui::ClipboardString::new(text.into())),
+                ClipboardEntry::Image(img.clone()),
+            ],
+        };
+        let cells = "<table><tr><td>1</td><td>2</td></tr></table>";
+        assert_eq!(classify_clipboard(&with_text("1\t2\r\n"), Some(cells)), ClipboardAction::Text);
+        assert_eq!(classify_clipboard(&with_text("1\t2\r\n"), None), ClipboardAction::Text);
+        // Blank text still pastes the picture.
+        assert_eq!(classify_clipboard(&with_text(" \r\n"), Some(cells)), ClipboardAction::Bitmap);
+        let picture = "<!--StartFragment--><img src=\"https://example.com/a.png\" alt=\"a > b\">&nbsp;\r\n";
+        assert_eq!(classify_clipboard(&with_text("https://example.com/a.png"), Some(picture)), ClipboardAction::Bitmap);
+        let captioned = "<p><img src=\"a.png\"> caption</p>";
+        assert_eq!(classify_clipboard(&with_text("caption"), Some(captioned)), ClipboardAction::Text);
     }
 
     #[test]

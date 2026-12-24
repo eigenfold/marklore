@@ -28,6 +28,7 @@ mod layout;
 mod navigation;
 mod overlays;
 mod reading;
+mod shortcuts;
 mod template_input;
 mod widgets;
 
@@ -42,6 +43,8 @@ use template_input::template_input_font;
 use widgets::{control_column, render_label_with_info, render_row};
 
 pub(crate) use reading::preset_packs as reading_preset_packs;
+#[cfg(all(test, feature = "shot"))]
+pub(crate) use shortcuts::SHORTCUTS;
 pub use template_input::TemplateInput;
 
 #[cfg(feature = "shot")]
@@ -58,17 +61,19 @@ pub enum PageId {
     Navigation,
     Ai,
     System,
+    Shortcuts,
 }
 
 impl PageId {
-    /// All pages in task-oriented order (`appearance` -> `reading` -> `editing` -> `navigation` -> `ai` -> `system`).
-    pub const ALL: [Self; 6] = [
+    /// All pages in task-oriented order (`appearance` -> `reading` -> `editing` -> `navigation` -> `ai` -> `system` -> `shortcuts`).
+    pub const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Reading,
         Self::Editing,
         Self::Navigation,
         Self::Ai,
         Self::System,
+        Self::Shortcuts,
     ];
 
     /// Pages with at least one working setting, in `ALL` order; the rest stay hidden.
@@ -87,6 +92,7 @@ impl PageId {
             Self::Navigation => "settings-navigation",
             Self::Ai => "settings-ai",
             Self::System => "settings-system",
+            Self::Shortcuts => "settings-shortcuts",
         }
     }
 
@@ -98,6 +104,7 @@ impl PageId {
             Self::Navigation => "导航与文件", // i18n-key
             Self::Ai => "AI 助手", // i18n-key
             Self::System => "系统与更新", // i18n-key
+            Self::Shortcuts => "快捷键", // i18n-key
         }
     }
 
@@ -110,6 +117,7 @@ impl PageId {
             Self::Navigation => "排除目录、目录页摘要、大纲引用点与历史导航", // i18n-key
             Self::Ai => "管理授权读取的笔记库与 MCP 助手连接", // i18n-key
             Self::System => "检查更新、托盘驻留、开机启动与文件关联", // i18n-key
+            Self::Shortcuts => "键盘快捷键一览", // i18n-key
         }
     }
 
@@ -131,6 +139,7 @@ impl PageId {
             "settings-ai" | "ai" | "mcp" => Some(Self::Ai),
             "settings-system" | "system" | "desktop-settings" | "desktop" | "update"
             | "updates" => Some(Self::System),
+            "settings-shortcuts" | "shortcuts" | "keys" => Some(Self::Shortcuts),
             _ => match trimmed {
                 "外观与布局" | "主题与语言" | "布局与侧栏" => Some(Self::Appearance), // i18n-ignore
                 "阅读与排版" | "阅读排版" | "表格" | "批注" | "导出" => Some(Self::Reading), // i18n-ignore
@@ -138,6 +147,7 @@ impl PageId {
                 "导航与文件" | "导航与滚动" => Some(Self::Navigation), // i18n-ignore
                 "AI 助手" => Some(Self::Ai), // i18n-ignore
                 "系统与更新" | "后台与系统" => Some(Self::System), // i18n-ignore
+                "快捷键" => Some(Self::Shortcuts), // i18n-ignore
                 _ => None,
             },
         }
@@ -170,6 +180,16 @@ pub const GROUPS: &[GroupDef] = &[
     GroupDef { id: "system-update", page: PageId::System, label: "版本与更新", collapsible: false }, // i18n-key
     GroupDef { id: "system-background", page: PageId::System, label: "后台与启动", collapsible: false }, // i18n-key
     GroupDef { id: "system-files", page: PageId::System, label: "文件关联与数据", collapsible: false }, // i18n-key
+    GroupDef { id: "shortcuts-common", page: PageId::Shortcuts, label: "常用", collapsible: false }, // i18n-key
+    GroupDef { id: "shortcuts-view", page: PageId::Shortcuts, label: "标签页与视图", collapsible: false }, // i18n-key
+    GroupDef { id: "shortcuts-find", page: PageId::Shortcuts, label: "查找与搜索", collapsible: false }, // i18n-key
+    GroupDef { id: "shortcuts-edit", page: PageId::Shortcuts, label: "编辑", collapsible: false }, // i18n-key
+    GroupDef { id: "shortcuts-format", page: PageId::Shortcuts, label: "格式", collapsible: false }, // i18n-key
+    GroupDef { id: "shortcuts-caret", page: PageId::Shortcuts, label: "移动光标（加按 Shift 则选中）", collapsible: false }, // i18n-key
+    GroupDef { id: "shortcuts-library", page: PageId::Shortcuts, label: "笔记库面板", collapsible: false }, // i18n-key
+    GroupDef { id: "shortcuts-index", page: PageId::Shortcuts, label: "目录页（编辑模式）", collapsible: false }, // i18n-key
+    GroupDef { id: "shortcuts-preview", page: PageId::Shortcuts, label: "链接预览", collapsible: false }, // i18n-key
+    GroupDef { id: "shortcuts-review", page: PageId::Shortcuts, label: "AI 标记与审阅", collapsible: false }, // i18n-key
 ];
 
 #[cfg_attr(not(feature = "shot"), allow(dead_code))]
@@ -264,6 +284,7 @@ const PAGE_ROWS: &[&[RowDef]] = &[
     navigation::ROWS,
     ai::ROWS,
     desktop::ROWS,
+    shortcuts::ROWS,
 ];
 
 const ROW_COUNT: usize = {
@@ -333,6 +354,7 @@ pub fn search_rows(query: &str, s: &Settings, assoc: &AssociationStatus) -> Vec<
                 || (row.page == PageId::System
                     && desktop::info_note_matches(row.key, dyn_note, s, assoc, &q))
                 || ai::assistant_hit(row.key, &q).is_some()
+                || (row.page == PageId::Shortcuts && shortcuts::keys_match(row.key, &q))
             {
                 hits.push(row);
             }
@@ -576,6 +598,9 @@ fn row_control(
     focus: &mut FocusCollector,
     cx: &Context<Shell>,
 ) -> AnyElement {
+    if row.page == PageId::Shortcuts {
+        return shortcuts::row_control(row, narrow);
+    }
     if row.page == PageId::Ai {
         return ai::row_control(row, panel, s, narrow, focus, cx);
     }
@@ -838,6 +863,8 @@ fn render_search_results(
             };
             let ctrl = if key == "excluded-folders" || ai::full_width(key) || reading::full_width(key) {
                 div().w_full().child(ctrl)
+            } else if hit.page == PageId::Shortcuts {
+                shortcuts::column(ctrl, narrow)
             } else {
                 control_column(ctrl)
             };
@@ -1176,7 +1203,7 @@ mod tests {
 
     #[test]
     fn pages_match_reorg_order() {
-        assert_eq!(PageId::ALL.len(), 6);
+        assert_eq!(PageId::ALL.len(), 7);
         assert_eq!(PageId::ALL[0], PageId::Appearance);
         assert_eq!(PageId::ALL[1], PageId::Reading);
         assert_eq!(PageId::ALL[2], PageId::Editing);
@@ -1185,9 +1212,11 @@ mod tests {
         assert_eq!(PageId::ALL[4].id(), "settings-ai");
         assert_eq!(PageId::ALL[5], PageId::System);
         assert_eq!(PageId::ALL[5].id(), "settings-system");
+        assert_eq!(PageId::ALL[6], PageId::Shortcuts);
+        assert_eq!(PageId::from_name("shortcuts"), Some(PageId::Shortcuts));
         assert_eq!(PageId::from_name("ai"), Some(PageId::Ai));
         assert!(PageId::visible().contains(&PageId::Ai));
-        assert_eq!(ROWS.len(), 52);
+        assert_eq!(ROWS.len(), 52 + shortcuts::ROWS.len());
         assert!(ROWS.iter().all(|r| GROUPS.iter().any(|g| g.id == r.group && g.page == r.page)));
     }
 
@@ -1360,6 +1389,9 @@ mod tests {
 
         let stamp_hits = search_rows("修改时间");
         assert!(stamp_hits.iter().flat_map(|g| &g.rows).any(|r| r.key == "stamp-modified"));
+        for query in ["粗体", "bold", if cfg!(target_os = "macos") { "⌘b" } else { "ctrl+b" }] {
+            assert!(search_rows(query).iter().any(|g| g.page == PageId::Shortcuts && g.rows.iter().any(|r| r.key == "keys-bold")), "{query}");
+        }
         let cjk_hits = search_rows("中文旁的粗体与斜体");
         assert!(cjk_hits.iter().flat_map(|g| &g.rows).any(|r| r.key == "cjk-emphasis"));
     }
@@ -1964,6 +1996,68 @@ mod tests {
         let body_font = shape("正文字体");
         assert_eq!(body_font[0].0, PageId::Reading);
         assert_eq!(body_font[0].1[0], "typeface");
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn shortcut_page_scrolls_with_the_page_keys_and_opens_a_found_key() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::find::bind_keys(cx);
+        });
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        };
+        let settings = std::env::temp_dir().join(format!("marklore-settings-keys-{}.cfg", std::process::id()));
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            crate::shell::Shell::new(None, Default::default(), style, "test", 100, settings, window, cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| s.open_settings(Some(PageId::Shortcuts), w, cx));
+        });
+        vcx.run_until_parked();
+        let offset = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| shell.read(cx).settings_panel.as_ref().unwrap().pane_scroll.offset().y)
+        };
+        assert_eq!(offset(vcx), px(0.0));
+        vcx.simulate_keystrokes("pagedown");
+        vcx.run_until_parked();
+        assert!(offset(vcx) < px(-200.0));
+        vcx.simulate_keystrokes("pageup pageup");
+        vcx.run_until_parked();
+        assert_eq!(offset(vcx), px(0.0));
+
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.pick_settings_search_hit(PageId::Shortcuts, "keys-proposal-exit", w, cx);
+            });
+        });
+        for _ in 0..3 {
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+        }
+        vcx.update(|_, cx| {
+            let panel = shell.read(cx).settings_panel.as_ref().unwrap();
+            assert_eq!(panel.highlighted_row, Some("keys-proposal-exit"));
+            let pane = panel.pane_bounds.borrow().unwrap();
+            let row = panel.row_bounds.borrow()["keys-proposal-exit"];
+            assert!(row.top() >= pane.top() && row.bottom() <= pane.bottom(), "{row:?} in {pane:?}");
+        });
     }
 
     #[cfg(feature = "shot")]

@@ -84,6 +84,8 @@ impl Action {
             Inline(BubbleAction::Link) => prose,
             Inline(BubbleAction::MarkForAi) => false,
             Image => prose && path.cell.is_none() && !e.img_insert.busy,
+            // Over the whole note it does not matter where the caret stands.
+            Code | Math if whole => prose,
             Table | Code | Math | Rule => prose && path.cell.is_none(),
             Style => {
                 prose
@@ -132,7 +134,8 @@ impl Action {
         e.close_color_picker(false, window, cx);
         match self {
             Inline(BubbleAction::Link) => {
-                if !e.open_link_box(window, cx) {
+                // The whole note takes a new link (the form), not the one at the caret.
+                if e.node_selection() == Some(None) || !e.open_link_box(window, cx) {
                     e.open_toolbar_form(FormKind::Link, window, cx);
                 }
                 return;
@@ -225,9 +228,21 @@ impl Action {
             BlockStyle(kind) => e.toggle_toolbar_structure(kind, cx),
             Details => e.toggle_toolbar_details(cx),
             Math => {
-                let tex = e.toolbar_selected_text(cx);
-                if let Some(path) = e.insert_toolbar_block(Block::MathDisplay { tex }, false, cx) {
-                    e.open_math_block(path, true, cx);
+                // A blank line ends a formula.
+                let text = e.toolbar_block_text(cx);
+                let tex = text.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
+                let made = crate::settings::current().formula_edit.display_uses_popover().then(|| e.snapshot());
+                // With the box, the undo step is made when it closes.
+                if let Some(path) = e.put_toolbar_block(Block::MathDisplay { tex }, false, made.is_none(), cx) {
+                    if made.is_some() {
+                        e.open_math_display(path, made, cx);
+                        if let Some(pop) = e.math_pop.as_mut() {
+                            pop.empty_restores_made = true;
+                        }
+                        e.request_reveal();
+                    } else {
+                        e.open_math_block(path, true, cx);
+                    }
                 }
             }
             Rule => {
@@ -308,6 +323,22 @@ impl Editor {
         cx.notify();
     }
 
+    /// The text a new Code or Math block takes: the selected text, or with
+    /// the whole note selected (Ctrl+A) that of the blocks it stands in for.
+    pub(super) fn toolbar_block_text(&self, cx: &App) -> String {
+        if self.toolbar_source().is_none()
+            && self.node_selection() == Some(None)
+            && let Some((a, b)) = self.whole_note_text_range()
+        {
+            return (a.path.block..=b.path.block)
+                .map(|i| self.doc.copy_node_rendered(Some(&TextPath::top(i)), &|_| None).text)
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+        }
+        self.toolbar_selected_text(cx)
+    }
+
     fn toolbar_range(&self) -> (Caret, Caret) {
         if self.node_selection() == Some(None)
             && let Some(r) = self.whole_note_text_range()
@@ -379,9 +410,22 @@ impl Editor {
         split: bool,
         cx: &mut Context<Self>,
     ) -> Option<TextPath> {
+        self.put_toolbar_block(block, split, true, cx)
+    }
+
+    /// `insert_toolbar_block`; without `undo_step` the caller keeps the note from before.
+    fn put_toolbar_block(
+        &mut self,
+        block: Block,
+        split: bool,
+        undo_step: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<TextPath> {
         let (a, b) = self.toolbar_range();
         let snap = self.snapshot();
-        let replaced = self.take_selection().is_some();
+        // Code and Math take in the text of the whole note.
+        let over_note = self.node_selection() == Some(None)
+            && matches!(block, Block::MathDisplay { .. } | Block::Raw { kind: RawKind::Code, .. });
         let is_rule = matches!(
             block,
             Block::Raw {
@@ -389,20 +433,29 @@ impl Editor {
                 ..
             }
         );
-        let Some(path) = self
-            .doc
-            .place_toolbar_block(&self.caret, block, split || replaced)
-        else {
+        let placed = if over_note {
+            self.doc.place_over_blocks(a.path.block..b.path.block + 1, block)
+        } else {
+            let replaced = self.take_selection().is_some();
+            self.doc.place_toolbar_block(&self.caret, block, split || replaced)
+        };
+        let Some(path) = placed else {
             self.undo.apply_restore_live(&mut self.doc, snap.blocks, self.doc_rev);
             self.caret = snap.caret;
             self.anchor = snap.anchor;
             return None;
         };
+        if over_note {
+            self.clear_node_sel();
+            self.close_open_block_editors();
+        }
         self.reset_toolbar_edit();
         let cell = self.doc.table_at(&path).is_some().then_some((0, 0));
-        self.caret = if is_rule {
-            self.caret_next_to(&path)
-                .unwrap_or_else(|| self.doc.insert_paragraph_beside_block(&path, true))
+        // Typing goes on below the rule: in the text there, else in a
+        // paragraph that is made only when something is typed.
+        let below_rule = is_rule && self.has_valid_block_gap(&path, true);
+        self.caret = if let Some(next) = (is_rule && !below_rule).then(|| self.caret_next_to(&path)).flatten() {
+            next
         } else {
             Caret {
                 path: TextPath {
@@ -413,8 +466,13 @@ impl Editor {
             }
         };
         self.anchor = None;
-        self.push_undo(snap);
+        if undo_step {
+            self.push_undo(snap);
+        }
         self.edited_span(a.path.block, b.path.block + 1, cx);
+        if below_rule {
+            self.block_gap = Some((path.clone(), true));
+        }
         Some(path)
     }
 
@@ -459,6 +517,20 @@ impl Editor {
     pub(super) fn insert_toolbar_link(&mut self, label: &str, dest: &str, cx: &mut Context<Self>) {
         let (a, b) = self.toolbar_range();
         let snap = self.snapshot();
+        // Over several blocks, or the whole note, the link goes on the text
+        // there and no text is replaced.
+        let whole = self.node_selection() == Some(None);
+        if whole || a.path != b.path {
+            if marklore_core::rules::set_link_selection(&mut self.doc, &a, &b, dest) {
+                self.stored_marks = None;
+                self.push_undo(snap);
+                self.edited_span(a.path.block, b.path.block + 1, cx);
+                if whole {
+                    self.set_node_sel(None);
+                }
+            }
+            return;
+        }
         self.take_selection();
         let start = self.caret.clone();
         self.caret = self.doc.insert_text(&start, label);
@@ -501,6 +573,9 @@ impl Editor {
                     || self.doc.is_local_raw_block(&self.caret.path)
                     || self.doc.is_math_display(&self.caret.path)))
         {
+            return;
+        }
+        if self.toggle_format_in_cells(marklore_core::rules::FormatMark::Code, cx) {
             return;
         }
         let sel = if whole {

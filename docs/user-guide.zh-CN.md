@@ -1,8 +1,8 @@
 # Marklore 使用指南
 
-[English](user-guide.md) · 简体中文 · [返回 README](../README.zh-CN.md) · [0.7.0-preview.3 发布说明](release-notes-0.7.0-preview.3.md)
+[English](user-guide.md) · 简体中文 · [返回 README](../README.zh-CN.md) · [0.7.0-preview.4 发布说明](release-notes-0.7.0-preview.4.md)
 
-本指南介绍 Marklore（`0.7.0-preview.3` 原生桌面版）的日常阅读、原位编辑、笔记库整理、AI 协作审阅、单篇与多篇导出、安装更新及排错说明。
+本指南介绍 Marklore（`0.7.0-preview.4` 原生桌面版）的日常阅读、原位编辑、笔记库整理、AI 协作审阅、单篇与多篇导出、安装更新及排错说明。
 
 ---
 
@@ -18,7 +18,7 @@
 预览版目前未做代码签名，首次运行时 Windows SmartScreen 可能提示“未知发布者”，请选择**更多信息 → 仍要运行**。如需对照 `SHA256SUMS-vX.Y.Z.txt` 校验文件完整性：
 
 ```powershell
-Get-FileHash .\Marklore-Setup-v0.7.0-preview.3-x64.exe -Algorithm SHA256
+Get-FileHash .\Marklore-Setup-v0.7.0-preview.4-x64.exe -Algorithm SHA256
 ```
 
 想先体验功能？随时打开 `设置 → 系统与更新 → 打开示例库`，即可浏览包含公式、可排序表格、流程图、反向链接和 AI 审阅演示的内置示例笔记库。
@@ -40,11 +40,11 @@ Get-FileHash .\Marklore-Setup-v0.7.0-preview.3-x64.exe -Algorithm SHA256
 
 ### macOS
 
-`0.7.0-preview.3` 首次提供面向 **Apple Silicon（M1 及以上）** 与 **macOS 13 及以上**的原生安装包（`Marklore-v0.7.0-preview.3-macos-arm64.dmg`；早期预览版，已在 GitHub 的 Mac 上完成编译与启动检查，但还没有经过充分的手动试用）。由于程序尚未做 Apple 签名，首次打开会被系统拒绝：
+`0.7.0-preview.4` 提供面向 **Apple Silicon（M1 及以上）** 与 **macOS 13 及以上**的原生安装包（`Marklore-v0.7.0-preview.4-macos-arm64.dmg`；早期预览版，已在 GitHub 的 Mac 上完成编译与启动检查，但还没有经过充分的手动试用）。由于程序尚未做 Apple 签名，首次打开会被系统拒绝：
 
-1. 打开 `Marklore-v0.7.0-preview.3-macos-arm64.dmg`，将 **Marklore.app** 拖入**应用程序**并尝试打开一次。
+1. 打开 `Marklore-v0.7.0-preview.4-macos-arm64.dmg`，将 **Marklore.app** 拖入**应用程序**并尝试打开一次。
 2. 打开**系统设置 → 隐私与安全性**，向下滚动到“安全性”一栏，点击**仍要打开**。
-3. 如需对照 `SHA256SUMS-v0.7.0-preview.3.txt` 校验安装包，可运行 `shasum -a 256 Marklore-v0.7.0-preview.3-macos-arm64.dmg`。
+3. 如需对照 `SHA256SUMS-v0.7.0-preview.4.txt` 校验安装包，可运行 `shasum -a 256 Marklore-v0.7.0-preview.4-macos-arm64.dmg`。
 
 用户数据默认保存在 `~/Library/Application Support/Marklore`（除非由 `MARKLORE_DATA_DIR` 指定）。**Intel Mac** 暂不包含在本原生构建中，可继续使用 **`0.6.x`（Electron）发布线**的未签名 `.dmg` 安装包。
 
@@ -256,6 +256,8 @@ Source Serif 4、JetBrains Mono、Inter 与 KaTeX 数学字体已随 `Marklore.e
 笔记中的本地 `.md` 链接在应用内直接打开；常见附件（PDF、Office 文档、图片、音视频、压缩包）经安全检查后交由系统默认程序打开。可执行程序、脚本、快捷方式（`.exe`、`.bat`、`.ps1`、`.lnk` 等）以及 `\\server\share` 形式的直接 UNC 网络路径不会从笔记链接启动（SSHFS-Win、rclone 等映射为盘符的目录可正常使用）。
 
 ### 常用快捷键
+
+更多快捷键见 `设置 → 快捷键`，按键随系统显示；在设置的搜索框里输入功能名称或按键（如 `Ctrl+B`，macOS 为 `⌘B`）都能找到。
 
 | 操作 | 快捷键 | 操作 | 快捷键 |
 | --- | --- | --- | --- |

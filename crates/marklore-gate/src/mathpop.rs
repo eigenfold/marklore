@@ -121,9 +121,9 @@ pub struct MathPop {
     /// that line comes back rather than nothing.
     pub fresh: bool,
     /// Upgraded from an inline `$` on a line that already held other content
-    /// (splitting it into text + display math): committing empty restores
-    /// `made` rather than leaving a dangling empty line.
-    pub split_from_inline: bool,
+    /// (splitting it into text + display math), or put in from the toolbar:
+    /// committing empty restores `made` rather than leaving a dangling empty line.
+    pub empty_restores_made: bool,
     /// The box holds no source (the formula goes on commit).
     pub empty: bool,
     /// The formula's box: relative to its text block (inline), its size
@@ -197,14 +197,27 @@ impl Editor {
     pub(crate) fn pending_math_note_text(&self) -> Option<String> {
         let pop = self.math_pop.as_ref()?;
         let typed = pop.draft.borrow();
+        // Left empty, the formula goes again: the note is as it was before it.
+        if pop.fresh && pop.empty_restores_made && typed.trim().is_empty() {
+            let before = pop.undo_before.as_ref().or(pop.made.as_ref())?;
+            return Some(self.undo.snapshot_text(before, &mut self.doc.clone()));
+        }
         apply_pending_math_to_doc(
             &self.doc,
             &pop.target,
             &typed,
             &pop.original,
             pop.fresh,
-            pop.split_from_inline,
+            pop.empty_restores_made,
         )
+    }
+
+    /// Before the tab, the view or the window is left: the box takes in what is typed.
+    pub(crate) fn leave_math_pop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.math_pop.as_ref().is_some_and(|p| p.input_focus.is_focused(window)) {
+            window.focus(&self.focus, cx);
+        }
+        self.finish_math_pop(true, cx);
     }
 
     /// Whether the press at `at` of `path` lands on the formula being edited.
@@ -355,7 +368,7 @@ impl Editor {
             draft,
             error,
             fresh,
-            split_from_inline: false,
+            empty_restores_made: false,
             made,
             undo_before,
             anchor: Rc::new(Cell::new(anchor)),
@@ -433,7 +446,7 @@ impl Editor {
             typed.replace(['\r', '\n'], " ")
         };
         let fresh = pop.fresh;
-        let split_from_inline = pop.split_from_inline;
+        let empty_restores_made = pop.empty_restores_made;
         let undo_snap = pop.undo_before.or(pop.made);
         let had_made = undo_snap.is_some();
         let before = undo_snap.unwrap_or_else(|| self.snapshot());
@@ -461,7 +474,7 @@ impl Editor {
             PopTarget::Display(path) => {
                 self.anchor = None;
                 if tex.trim().is_empty() {
-                    if fresh && split_from_inline && had_made {
+                    if fresh && empty_restores_made && had_made {
                         self.restore_made(before, block, cx);
                         return true;
                     } else if fresh {
@@ -521,6 +534,9 @@ impl Editor {
                 self.bump_rev_follow_shadow();
                 self.undo.sync_block(&self.doc, block, self.doc_rev());
             }
+            if had_made {
+                self.refresh_dirty(&self.doc.save());
+            }
             self.remeasure_block_keeping_reading_line(block);
             self.active = None;
             cx.notify();
@@ -539,13 +555,19 @@ impl Editor {
         self.caret = made.caret;
         self.anchor = made.anchor;
         self.active = None;
-        self.refresh_dirty(&self.doc.save());
         if old_len != self.doc.blocks.len() {
             self.edited_span(0, old_len, cx);
         } else {
             self.remeasure_block_keeping_reading_line(block);
             self.bump_rev_follow_shadow();
             cx.notify();
+        }
+        self.refresh_dirty(&self.doc.save());
+        self.block_gap = made.block_gap;
+        self.quote_gap = made.quote_gap;
+        // The whole note was selected: it holds for the revision set just now.
+        if made.node_sel == Some(None) {
+            self.set_node_sel(None);
         }
     }
 
@@ -591,7 +613,7 @@ impl Editor {
         if crate::settings::current().formula_edit.display_uses_popover() {
             let opened = self.open_math_display(display_path, Some(made), cx);
             if let Some(p) = self.math_pop.as_mut() {
-                p.split_from_inline = !was_sole;
+                p.empty_restores_made = !was_sole;
             }
             self.request_reveal();
             opened
@@ -1587,7 +1609,7 @@ pub(crate) fn apply_pending_math_to_doc(
     typed: &str,
     original: &str,
     fresh: bool,
-    split_from_inline: bool,
+    empty_restores_made: bool,
 ) -> Option<String> {
     let display = matches!(target, PopTarget::Display(_));
     let tex = if display {
@@ -1609,7 +1631,7 @@ pub(crate) fn apply_pending_math_to_doc(
         }
         PopTarget::Display(path) => {
             if tex.trim().is_empty() {
-                if fresh && split_from_inline {
+                if fresh && empty_restores_made {
                     return None;
                 } else if fresh {
                     next_doc.empty_math_display(path);

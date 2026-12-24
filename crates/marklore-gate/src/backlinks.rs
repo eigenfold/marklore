@@ -2057,6 +2057,8 @@ impl Editor {
         }
         self.caret = caret;
         self.anchor = None;
+        self.block_gap = None;
+        self.quote_gap = None;
         self.upstream = false;
         self.settle();
     }

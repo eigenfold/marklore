@@ -15,6 +15,7 @@ AI 回复了	The AI replied
 AI 提了修改，等你审阅	The AI proposed a change for you to review
 AI 提议	AI proposals
 AI 提议（{count}）	AI proposals ({count})
+AI 标记与审阅	AI marks & review
 AI：	AI: 
 Arial / 微软雅黑	Arial / Microsoft YaHei
 COM STA 初始化失败（{}）	COM STA initialization failed ({})
@@ -145,12 +146,20 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 上一条提议	Previous proposal
 上方插入行	Insert row above
 上移	Move up
+上移 / 下移	Move up / down
+上移 / 下移一段	One paragraph up / down
 上级文件夹已不参与搜索	Parent folder left out of search
 上面没有可作为上级的笔记	There is no note above to go under
+下一个 / 上一个单元格	Next / previous table cell
+下一个 / 上一个标签页	Next / previous tab
+下一个 / 上一个链接（阅读模式）	Next / previous link (Read mode)
 下一个（Enter）	Next (Enter)
+下一处 / 上一处修改	Next / previous change
+下一处 / 上一处匹配	Next / previous match
 下一处修改	Next change
 下一条	Next
 下一条提议	Next proposal
+下一页 / 上一页设置	Next / previous settings page
 下方插入行	Insert row below
 下次启动时可能无法恢复标签页和阅读位置。	Tabs and reading positions may not be restored at next start.
 下移	Move down
@@ -264,6 +273,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 全部接受	Accept all
 全部替换	Replace all
 全部替换（Ctrl+Alt+Enter）	Replace all (Ctrl+Alt+Enter)
+全部替换（查找栏内）	Replace all (in the find bar)
 全部笔记	All notes
 公式块	Formula block
 公式编辑方式	Formula editing
@@ -285,6 +295,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 关闭窗口后留在后台	Keep running in the background when closed
 关闭窗口后留在托盘	Stay in the tray when the window closes
 关闭链接预览	Close link preview
+关闭预览	Close the preview
 关闭（Esc）	Close (Esc)
 其他	Other
 其他 AI 助手	Other AI assistants
@@ -330,6 +341,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 删除这一列	Delete column
 删除这一行	Delete row
 删除这条标记	Delete this mark
+删除选中的笔记或文件夹	Delete the selected note or folder
 别名	Aliases
 刷新 ZIP 文件失败：{}	Failed to flush ZIP file: {}
 刷新文件	Reload file
@@ -339,6 +351,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 前进 / 后退范围	Back / Forward scope
 前进 · Alt+→	Forward · Alt+→
 剪切	Cut
+剪切 / 复制 / 粘贴	Cut / copy / paste
 剪贴板图片无效或超过 32 MB	The clipboard image is invalid or larger than 32 MB
 加上标题	heading added
 加入“打开方式”，不更改默认应用	Adds Marklore to “Open with” without changing the default app
@@ -376,6 +389,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 只改笔记已有的 modified 或 updated，沿用它原来的写法；不添加	Only a modified or updated the note already has, written as before; never added
 只改行高、段距和标题大小；栏宽在下面单独设置	Changes line height, spacing, and heading scale only; column width is set below
 只是不再列出，文件不会删除	Only no longer listed; no file is deleted
+只显示选中的文件夹	Show only the selected folder
 只移动	Move only
 只能在笔记库中新建笔记	Notes can be created only in the library
 可以改为指向：	Point it to:
@@ -403,7 +417,9 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 后台 AI 没能启动：找不到 Marklore 的程序或数据目录	The background AI couldn't start: Marklore's app or data folder wasn't found
 后台与启动	Background & startup
 后台保留标签与草稿	Tabs and drafts stay open in the background
+后退 / 前进	Back / forward
 后退 · Alt+←	Back · Alt+←
+向前 / 向后删除一个词	Delete the previous / next word
 否	No
 含表头	with header
 启动时恢复标签页	Restore tabs at startup
@@ -413,6 +429,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 启动项指向其他版本，请更新路径	Startup points to another copy; please update the path
 启动默认应用选择器失败（{rc}）	Failed to launch default app picker ({rc})
 回到笔记；已做的决定会保留	Back to the note; your decisions are kept
+固定 / 取消固定预览	Pin / unpin the preview
 固定预览	Pin preview
 固定（默认）	Fixed (680 px, default)
 图注	Caption
@@ -435,6 +452,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 在 Windows 设置中查看或启用开机启动项	View or enable startup items in Windows Settings
 在“文档”中创建或打开示例笔记库，体验全部功能	Create or open a sample library in Documents to try all features
 在你的 AI 对话里说：	Tell your AI in its chat:
+在固定的预览中后退 / 前进	Back / forward in a pinned preview
 在文件夹中显示	Show in folder
 在正文旁同时显示 Markdown 源码，两边同步	Show the Markdown source beside the note, kept in step both ways
 在渲染后的正文里编辑	Edit the note as it reads
@@ -453,6 +471,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 复制 MCP 服务器的 JSON 配置，按对应 AI 助手的说明添加	Copy the MCP server JSON configuration and add it following your AI assistant's instructions
 复制代码	Copy code
 复制指向这里的链接	Copy link to here
+复制渲染结果	Copy as rendered
 复制目录链接	Copy index link
 复制路径	Copy path
 复制这句话	Copy this sentence
@@ -534,6 +553,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 属性名	Property name
 左侧	Left
 左侧插入列	Insert column left
+左移 / 右移一个词	One word left / right
+左移 / 右移聚焦的标签页	Move the focused tab left / right
 已下载 {ready}/{total}	Downloaded {ready}/{total}
 已下载 · {size}	Downloaded · {size}
 已从磁盘刷新	Reloaded from disk
@@ -590,6 +611,19 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 已移到“{to}”，但原来的“{from}”未能删除：{e}	Moved to “{to}”, but the original “{from}” could not be deleted: {e}
 已移除指向“{target_name}”的链接	Removed the links to “{target_name}”
 已移除指向“{}”的链接	Removed the links to “{}”
+常用	General
+快捷键	Keyboard shortcuts
+恢复固定预览的位置与大小	Reset a pinned preview's place and size
+打开右键菜单	Open the context menu
+打开文件夹的目录页	Open the folder's index page
+打开笔记并保留起始页	Open a note and keep the Start tab
+打开预览的笔记	Open the previewed note
+折叠 / 展开一层章节（阅读模式）	Fold / unfold one section level (Read mode)
+接受 / 拒绝这处修改	Accept / reject this change
+插入指向预览位置的链接	Insert a link to the previewed place
+搜索全部笔记	Search all notes
+放大 / 缩小	Zoom in / out
+放大 / 缩小预览	Zoom the preview in / out
 未能统一名字	Could not unify names
 已重命名 {moved} 个文件，更新了 {total} 个文件的内容	Renamed {moved} file(s) and updated the contents of {total} file(s)
 已统一 {changed} 篇笔记的名字，更新了 {total} 个文件	Names of {changed} notes unified; {total} files updated
@@ -952,13 +986,16 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 松绿	Pine green
 柔和卡片	Soft cards
 查找	Find
+查找与搜索	Find & search
 查询属性存储失败（{}）	Failed to query property store ({})
 标准 400	Standard 400
 标准（默认）	Standard (default)
 标签	Tags
+标签页与视图	Tabs & view
 标签页字号	Tab text size
 标记	Marks
 标记的文字太长，请选短一些	The selection is too long for a mark; select less
+标记给 AI	Mark for AI
 标记给 AI…	Mark for AI…
 标记（{count} 条待处理）	Marks ({count} waiting)
 标记（{count} 条待处理；AI 有回复）	Marks ({count} waiting; the AI replied)
@@ -973,6 +1010,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 格式	Format
 桃色	Peach
 检查临时导出文件失败：{}	Failed to inspect temporary export file: {}
+检查外部修改	Check for changes on disk
 检查导出目标失败：{}	Failed to inspect export destination: {}
 检查更新	Check for updates
 检查更新、托盘驻留、开机启动与文件关联	Updates, tray behaviour, startup, and file associations
@@ -1010,6 +1048,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 此文件夹为空	This folder is empty
 此文件夹有未完成的更新，请先启动 {name} 或安装到其他文件夹	An update is pending in this folder. Start {name} first or install in a different folder.
 此文件类型暂不直接启动，请在文件夹中打开。	This file type can't be opened directly yet. Open it from its folder.
+段内换行	Line break within a paragraph
 段落	Paragraph
 段落样式	Paragraph style
 段落结构	Paragraph structure
@@ -1078,6 +1117,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 目录条目“{}”	index entry “{}”
 目录正在更新，请稍后再试。	The index is updating; try again in a moment.
 目录页中每个条目的首句摘要显示在标题下方，或仅在悬停和键盘选中时显示	Show each entry's first sentence below the title, or only on hover and keyboard focus
+目录页（编辑模式）	Index pages (Edit mode)
 目标不在笔记库中，或已不存在	The target is not in the library, or no longer exists
 目标位置不是文件夹。	The target location is not a folder.
 目标位置已有同名文件夹“{existing_name}”，但不是当前版本的 Marklore 示例库。可以直接打开该文件夹，或新建副本“{copy_name}”。	A folder named “{existing_name}” already exists there, but it isn't the current Marklore sample library. Open it, or create a new copy “{copy_name}”.
@@ -1095,8 +1135,10 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 示例库已存在	Sample library already exists
 示例笔记库	Sample library
 示例笔记库文件夹已存在，未覆盖现有文件。	The sample library folder already exists; existing files were not overwritten.
+离开代码块或公式	Leave a code block or formula
 离线 Markdown 笔记阅读与编辑	Offline Markdown note reader and editor
 离线：无法连接字体服务器，正文暂用系统字体	Offline: cannot reach the font server; system fonts for now
+移入上一条之下 / 移出一层	Nest under the item above / move out one level
 移入分组 · {}	Move to group · {}
 移出分组	Remove from group
 移出并排	Take out of the row
@@ -1107,7 +1149,9 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 移到废纸篓	Move to Trash
 移到这里	Move here
 移动	Move
+移动光标（加按 Shift 则选中）	Move the caret (hold Shift to select)
 移动到…	Move to…
+移动固定的预览	Move a pinned preview
 移除	Remove
 移除图片	Remove image
 移除链接	Remove link
@@ -1127,6 +1171,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 笔记库	Library
 笔记库与目录页	Library & index pages
 笔记库中没有找到同名或刚改名的文件。	No file of the same name, or just renamed, was found in the library.
+笔记库面板	Library panel
+笔记开头 / 结尾	Start / end of the note
 笔记有未保存的修改：接受的修改写入草稿，按 Ctrl+S 一起保存	The note has unsaved changes: accepted changes go into the draft; Ctrl+S saves them together
 笔记本	Notebook
 笔记的名字是它开头的一级标题；没有标题的笔记取目录条目或文件名作为标题。文件名、目录条目和属性 title 都改为这个名字。	A note's name is its leading level-1 heading; a note without one gets its index entry or file name as its heading. File names, index entries and the title property all become that name.
@@ -1178,6 +1224,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 缩小图表	Zoom out
 缩小图表 (-)	Zoom out (-)
 缩小预览字号	Decrease preview text size
+缩进 / 取消缩进列表项	Indent / outdent a list item
+缩进 / 取消缩进源码行	Indent / outdent source lines
 翻页	Page navigation
 聚焦此文件夹	Focus this folder
 脚注 [{}]	Footnote [{}]
@@ -1201,6 +1249,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 行内脚注	Inline footnote
 行列锚点超出文档范围，显示开头	Line/column anchor is outside the document; showing the start
 行数	Rows
+行首 / 行尾	Start / end of the line
 表格	Table
 表格宽度	Table width
 表格范围：1–12 列，1–30 行	Table size: 1–12 columns, 1–30 rows
@@ -1264,6 +1313,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 输入名称	Enter a name
 迁移期间有修改，请重试	Changes were made during migration; please try again
 返回上一篇预览 (Alt+←)	Previous preview (Alt+←)
+返回全部文件夹	Back to all folders
 返回全部文件夹 (Esc / Alt+←)	Back to all folders (Esc / Alt+←)
 还原	Restore
 这次操作已无法撤销	This operation can no longer be undone
@@ -1285,6 +1335,8 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 这条标记已不存在	This mark no longer exists
 这篇笔记含有编辑器还不能原样保留的写法，已改用源码栏编辑	This note has writing the editor cannot keep exactly yet; it is edited in the source pane
 这里无法加入锚点	An anchor cannot be added here
+进入 / 离开预览	Enter / leave the preview
+进入浮动格式栏（选中文字后）	Go to the format bar (text selected)
 连接	Connect
 连接 AI 助手	Connect an AI assistant
 连接后，AI 助手新开的会话就能读取上方开启的笔记库、提出修改并收到你的标记	Once connected, new AI assistant sessions can read the enabled libraries above, suggest edits, and receive your marks
@@ -1309,6 +1361,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 重置图表缩放以适应宽度	Reset zoom to fit width
 重置缩放以适应窗口 (0)	Reset zoom to fit window (0)
 重置预览字号	Reset preview text size
+重置预览缩放	Reset the preview's zoom
 重试	Retry
 铺满正文	Full text width
 链接	Link
@@ -1327,6 +1380,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 链接相互重叠，未修复	Overlapping links; not repaired
 链接预览	Link preview
 锚点名称	Anchor name
+键盘快捷键一览	Keyboard shortcuts at a glance
 阅读	Read
 阅读 · Ctrl+1	Read · Ctrl+1
 阅读与排版	Reading & typography
@@ -1349,7 +1403,10 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 页面标题	Title
 顶栏开启宽栏时会覆盖此设置	Wide mode in the toolbar overrides this setting
 顶栏显示「源码」按钮	Show "Source" button in top bar
+预览向下 / 向上翻页	Page down / up in the preview
+预览搜索结果	Preview a search result
 预览笔记（Space）	Preview note (Space)
+预览选中的笔记	Preview the selected note
 预计体积超过 1 GB 上限，请减少所选笔记数量	Estimated size exceeds the 1 GB limit; select fewer notes
 预计体积超过 96 MB 上限，可取消勾选“打包为单个文件”或减少所选笔记数量	Estimated size exceeds the 96 MB limit; uncheck “Pack into a single file” or select fewer notes
 预计体积超过 96 MB 上限，可改选“HTML 文件夹”或减少所选笔记数量	Estimated size exceeds the 96 MB limit; choose “HTML folder” or select fewer notes

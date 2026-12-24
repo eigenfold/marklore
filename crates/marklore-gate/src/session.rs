@@ -811,6 +811,11 @@ fn apply_tab(ed: &Entity<Editor>, t: &TabState, window: &mut Window, cx: &mut Co
                 target_id: None,
             };
             e.restore_nav_anchor_preserving_folds(&anchor, window, cx);
+            // The split's source pane opened at the preview's place before it moved: it follows now.
+            if let Some(src) = e.modes.source.clone().filter(|_| e.is_split_shown()) {
+                let at = e.source_offset_for_block(t.block, src.read(cx).text().len());
+                src.update(cx, |s, _| s.scroll_to_offset_quiet(at));
+            }
         }
         if e.doc.is_folded_away(&e.caret.path) {
             for k in 0..e.caret.path.steps.len() {
@@ -2235,6 +2240,43 @@ mod tests {
             });
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_restored_note_with_the_split_on_opens_both_panes_at_the_saved_place() {
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, "settings.json".into(), None, false);
+        crate::settings::set(crate::settings::Settings { edit_split: true, ..crate::settings::current() });
+        let text: String = (0..200).map(|i| format!("Paragraph {i}\n\n")).collect();
+        let saved_at = text.find("Paragraph 120\n").unwrap();
+        shell
+            .update(&mut cx, |s, window, cx| {
+                let path = PathBuf::from("a.md");
+                let ed = crate::editor::state_tests::test_editor(path.clone(), &text, cx);
+                s.insert_tab(path.clone(), ed.clone(), false, cx);
+                let t = TabState {
+                    path,
+                    mode: Mode::Edit,
+                    block: 120,
+                    offset_y: 0.0,
+                    caret: None,
+                    source_top: None,
+                    folds: vec![],
+                    details: None,
+                    generated: false,
+                    group_id: None,
+                    draft: None,
+                    file_draft: None,
+                };
+                apply_tab(&ed, &t, window, cx);
+                let e = ed.read(cx);
+                assert!(e.is_split_shown());
+                assert_eq!(e.list.logical_scroll_top().item_ix, 120);
+                let src = e.modes.source.clone().unwrap();
+                assert_eq!(src.read(cx).top_offset(), saved_at);
+            })
+            .unwrap();
     }
 
     #[cfg(feature = "shot")]

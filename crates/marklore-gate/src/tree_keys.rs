@@ -36,6 +36,12 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// Ctrl+Shift+. : Windows reports it as Ctrl and ">", with Shift used up.
+pub(super) fn shows_only_folder(stroke: &Keystroke) -> bool {
+    let m = stroke.modifiers;
+    crate::keys::primary_modifier(&m) && !m.alt && (stroke.key == ">" || (m.shift && stroke.key == "."))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EmptyTreeKeyPlan {
     FocusFirst,

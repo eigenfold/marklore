@@ -1362,15 +1362,32 @@ impl Document {
         Caret { path: path.clone(), at: from }
     }
 
-    /// Sets or updates a link over `from..to` in the text block at `path`.
+    /// Sets or updates a link over `from..to` in the text block at `path`. An
+    /// address in angle brackets there stays outside it: it is a link itself,
+    /// and Markdown reads no link inside a link.
     pub fn set_link(&mut self, path: &TextPath, from: usize, to: usize, dest: &str, title: &str) -> bool {
+        use crate::rawview::{InlineAtom, inline_atom};
         let Some(mut f) = self.flat(path) else { return false };
         let meta = LinkMeta { dest: dest.to_string(), title: title.to_string(), ref_label: None };
-        if !f.set_link(from, to, Some(meta)) {
-            return false;
+        let addresses: Vec<usize> = f
+            .objects()
+            .filter(|(at, object)| {
+                (from..to).contains(at)
+                    && matches!(object, Inline::Raw { source }
+                        if matches!(inline_atom(source), InlineAtom::Autolink { .. }))
+            })
+            .map(|(at, _)| at)
+            .collect();
+        let mut changed = false;
+        let mut start = from;
+        for end in addresses.into_iter().chain([to]) {
+            changed |= f.set_link(start, end, Some(meta.clone()));
+            start = end + ATOM_LEN;
         }
-        self.set_flat(path, &f);
-        true
+        if changed {
+            self.set_flat(path, &f);
+        }
+        changed
     }
 
     /// Removes the link over `from..to` in the text block at `path`, keeping its text and marks.
@@ -1478,9 +1495,19 @@ impl Document {
         let mut blocks = vec![Block::Paragraph(right.to_inlines())];
         blocks.extend(moved);
         // A task item's box is on its first line: only splitting that line
-        // gives the new item an (unchecked) box.
-        let task = if child_ix == 0 { item.task.map(|_| false) } else { None };
-        items.insert(item_ix + 1, ListItem::new(task, blocks));
+        // gives the new item an (unchecked) box. Before the first letter the
+        // text moves down with its own box and the empty item above it gets
+        // the unchecked one.
+        let new_item = if child_ix == 0 && caret.at == 0 {
+            let moved = ListItem { task: item.task, task_gap_removed: item.task_gap_removed, blocks };
+            item.task = item.task.map(|_| false);
+            item.task_gap_removed = false;
+            moved
+        } else {
+            let task = if child_ix == 0 { item.task.map(|_| false) } else { None };
+            ListItem::new(task, blocks)
+        };
+        items.insert(item_ix + 1, new_item);
         let mut steps = parent_steps;
         steps.push(Step::List(item_ix + 1, 0));
         Caret { path: TextPath { block: top, steps, cell: None }, at: 0 }
@@ -2579,6 +2606,19 @@ mod tests {
     }
 
     #[test]
+    fn enter_before_a_finished_task_adds_an_unticked_task_above_it() {
+        let mut doc = Document::open("- [x] done\n");
+        let c = doc.enter(&caret(&doc, 0, 0));
+        assert_eq!(c.path.steps, vec![Step::List(1, 0)]);
+        assert_eq!(c.at, 0);
+        assert_eq!(doc.save(), "- [ ] \n- [x] done\n");
+        // In the middle the text keeps its tick and the new item is unticked.
+        let mut doc = Document::open("- [x] done\n");
+        doc.enter(&caret(&doc, 0, 2));
+        assert_eq!(doc.save(), "- [x] do\n- [ ] ne\n");
+    }
+
+    #[test]
     fn enter_on_an_empty_item_leaves_the_list() {
         let mut doc = Document::open("- a\n- b\n");
         let c = doc.enter(&caret(&doc, 1, 1));
@@ -2830,6 +2870,23 @@ mod tests {
         let span2 = span2.clone();
         assert!(titled.remove_link(&tp, span2.start, span2.end));
         assert_eq!(titled.save(), "See **bold** text end\n");
+    }
+
+    #[test]
+    fn a_link_leaves_out_an_address_in_angle_brackets_and_takes_an_a_tag_in() {
+        let mut doc = Document::open("see <https://x.org> and <a href=\"b.md\">that</a> now\n");
+        let p = TextPath::top(0);
+        let len = doc.flat(&p).unwrap().text.len();
+        assert!(doc.set_link(&p, 0, len, "c.md", ""));
+        let saved = doc.save();
+        assert_eq!(saved, "[see ](c.md)<https://x.org>[ and <a href=\"b.md\">that</a> now](c.md)\n");
+        let again = Document::open(&saved);
+        assert_eq!(again.flat(&p).unwrap().text, doc.flat(&p).unwrap().text);
+        assert_eq!(again.flat(&p).unwrap().link_ranges(), doc.flat(&p).unwrap().link_ranges());
+        // Nothing to link in the address alone.
+        let mut alone = Document::open("<https://x.org>\n");
+        assert!(!alone.set_link(&p, 0, ATOM_LEN, "c.md", ""));
+        assert_eq!(alone.save(), "<https://x.org>\n");
     }
 
     #[test]

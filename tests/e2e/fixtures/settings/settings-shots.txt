@@ -50,6 +50,11 @@ frames 10
 hover-at 822 96
 frames 3
 shot system.png
+settings-page shortcuts
+frames 10
+hover-at 822 96
+frames 3
+shot shortcuts.png
 settings-set theme dark
 frames 5
 settings-page appearance
@@ -102,4 +107,9 @@ frames 10
 hover-at 822 96
 frames 3
 shot system-dark.png
+settings-page shortcuts
+frames 10
+hover-at 822 96
+frames 3
+shot shortcuts-dark.png
 settings-close

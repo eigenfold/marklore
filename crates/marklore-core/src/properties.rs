@@ -170,10 +170,30 @@ fn parse_key_line(line: &str) -> Option<(String, String)> {
     Some((key.to_string(), raw))
 }
 
-/// Strips trailing `\s+#.*$` matching JS `raw.replace(/\s+#.*$/, "")`.
+/// Strips a comment after a value: whitespace, then `#` to the end. A `#` in a
+/// quoted value, or in a quoted item of a `[…]` list, belongs to the text.
 fn strip_inline_comment(s: &str) -> &str {
+    let list = s.starts_with('[');
     let mut run_start: Option<usize> = None;
+    let mut quote_may_open = true;
+    // Where the quoted text being passed over ends.
+    let mut quoted_to = 0;
     for (idx, ch) in s.char_indices() {
+        if idx < quoted_to {
+            continue;
+        }
+        if quote_may_open
+            && matches!(ch, '"' | '\'')
+            && let Some(len) = quoted_len(&s[idx..], ch)
+        {
+            quoted_to = idx + len;
+            quote_may_open = false;
+            run_start = None;
+            continue;
+        }
+        if !is_ws(ch) {
+            quote_may_open = list && matches!(ch, '[' | ',');
+        }
         if is_ws(ch) {
             if run_start.is_none() {
                 run_start = Some(idx);
@@ -188,6 +208,23 @@ fn strip_inline_comment(s: &str) -> &str {
         }
     }
     s
+}
+
+/// The byte length of the text in `quote` marks that `s` begins with, both marks
+/// included; `None` when it is not closed.
+fn quoted_len(s: &str, quote: char) -> Option<usize> {
+    let mut chars = s.char_indices().skip(1).peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' && quote == '"' {
+            chars.next();
+        } else if ch == quote {
+            if quote == '\'' && chars.next_if(|&(_, next)| next == '\'').is_some() {
+                continue;
+            }
+            return Some(idx + ch.len_utf8());
+        }
+    }
+    None
 }
 
 fn unquote(v: &str) -> String {
@@ -847,6 +884,15 @@ fn splice_lines(
     lines.join("\n")
 }
 
+/// How a property without a value yet is written: several tags or other names are
+/// a list, everything else is text.
+fn new_kind(key: &str) -> WriteKind {
+    match key.to_ascii_lowercase().as_str() {
+        "tags" | "tag" | "keywords" | "aliases" | "alias" | "categories" | "authors" => WriteKind::List,
+        _ => WriteKind::Text,
+    }
+}
+
 fn upsert_property(yaml: &str, key: &str, text: &str, trim_key_first: bool) -> String {
     let trimmed = key.trim();
     let lookup = if trim_key_first {
@@ -867,6 +913,7 @@ fn upsert_property(yaml: &str, key: &str, text: &str, trim_key_first: bool) -> S
         let kind = match f.kind {
             PropKind::List => WriteKind::List,
             PropKind::Bool => WriteKind::Bool,
+            _ if f.raw.is_empty() && f.text.is_empty() && !text.is_empty() => new_kind(&f.key),
             _ if is_yaml_number(&f.raw) => WriteKind::Number,
             _ => WriteKind::Text,
         };
@@ -883,7 +930,7 @@ fn upsert_property(yaml: &str, key: &str, text: &str, trim_key_first: bool) -> S
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
         lines.pop();
     }
-    lines.extend(field_lines(trimmed, WriteKind::Text, text.trim(), false));
+    lines.extend(field_lines(trimmed, new_kind(trimmed), text.trim(), false));
     lines.join("\n")
 }
 
@@ -1591,6 +1638,35 @@ mod tests {
         );
         assert!(!remove_property(TRICKY_YAML, "aliases").contains("aliases:"));
         assert_eq!(remove_property("only: 1", "only"), "");
+    }
+
+    // A new list property holds one item per name, not all names as one text.
+    #[test]
+    fn new_tags_and_aliases_are_written_as_a_list() {
+        assert_eq!(add_property("", "tags", "work, home"), "tags: [work, home]");
+        assert_eq!(add_property("a: 1", "Aliases", "x，y"), "a: 1\nAliases: [x, y]");
+        assert_eq!(set_property("tags:\na: 1", "tags", "work"), "tags: [work]\na: 1");
+        assert_eq!(add_property("", "description", "one, two"), "description: one, two");
+        // One text that is there already stays one text.
+        assert_eq!(set_property("tags: old", "tags", "new, more"), "tags: new, more");
+        let fields = read_properties("tags: [work, home]");
+        assert_eq!(fields[0].items, ["work", "home"]);
+    }
+
+    // What the card writes for a value with " #" is read back whole.
+    #[test]
+    fn a_number_sign_in_a_quoted_value_is_no_comment() {
+        for text in ["Meeting #3", "say \"a #1\" #2", "it's #1", "back\\slash #4"] {
+            let yaml = add_property("", "title", text);
+            assert_eq!(read_properties(&yaml)[0].text, text, "{yaml}");
+        }
+        let items = |yaml: &str| read_properties(yaml)[0].items.clone();
+        assert_eq!(items("tags: [work, \"C #\"] # mine"), ["work", "C #"]);
+        assert_eq!(items("tags: ['it''s #1', b]"), ["it's #1", "b"]);
+        let text = |yaml: &str| read_properties(yaml)[0].text.clone();
+        assert_eq!(text("a: \"x\" # note"), "x");
+        assert_eq!(text("a: plain \"x # note"), "plain \"x");
+        assert_eq!(text("a: 'open # note"), "'open");
     }
 
     #[test]

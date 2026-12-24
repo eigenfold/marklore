@@ -526,9 +526,42 @@ fn parse_html_or_table(source: &str) -> RawView {
 /// Marklore blocks, stripping metadata/style wrappers and converting tables to
 /// GFM tables. Returns `None` when nothing convertible is present.
 pub fn parse_clipboard_html(html: &str) -> Option<Vec<Block>> {
-    let (tokens, spans) = tokenize_html_with(html, true)?;
+    let (mut tokens, mut spans) = tokenize_html_with(html, true)?;
+    let table = table_around_part(html, &tokens);
+    let html = table.as_deref().unwrap_or(html);
+    if table.is_some() {
+        (tokens, spans) = tokenize_html_with(html, true)?;
+    }
     let blocks = Conv::for_clipboard(html, &tokens, &spans).blocks(None)?;
     (!blocks.is_empty()).then_some(blocks)
+}
+
+/// A clipboard fragment that begins inside a table (Excel's starts after the
+/// `<table>` tag) with that table's tags put back around it. `None` for any
+/// other fragment, and for a single cell, which is pasted as its text.
+fn table_around_part(html: &str, tokens: &[Token]) -> Option<String> {
+    let first = tokens.iter().find(|t| match t {
+        Token::Comment => false,
+        Token::Text(text) => !text.trim().is_empty(),
+        _ => true,
+    });
+    let Some(Token::Open { name, .. }) = first else { return None };
+    let in_row = matches!(name.as_str(), "td" | "th");
+    if !in_row && !matches!(name.as_str(), "col" | "colgroup" | "thead" | "tbody" | "tfoot" | "tr") {
+        return None;
+    }
+    let cells = tokens.iter().filter(|t| matches!(t, Token::Open { name, .. } if name == "td" || name == "th")).count();
+    if cells < 2 {
+        return None;
+    }
+    let row_ended = tokens.iter().rev().find_map(|t| match t {
+        Token::Open { name, .. } if name == "tr" => Some(false),
+        Token::Close { name } if name == "tr" => Some(true),
+        _ => None,
+    });
+    let open = if in_row { "<tr>" } else { "" };
+    let close = if row_ended == Some(true) { "" } else { "</tr>" };
+    Some(format!("<table>{open}{html}{close}</table>"))
 }
 
 /// Decodes HTML character references as a browser does in text and in

@@ -3788,7 +3788,7 @@ dependencies = [
 
 [[package]]
 name = "marklore-ai"
-version = "0.7.0-preview.3"
+version = "0.7.0-preview.4"
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
@@ -3804,7 +3804,7 @@ dependencies = [
 
 [[package]]
 name = "marklore-core"
-version = "0.7.0-preview.3"
+version = "0.7.0-preview.4"
 dependencies = [
  "flate2",
  "objc2-foundation 0.3.2",
@@ -3813,7 +3813,7 @@ dependencies = [
 
 [[package]]
 name = "marklore-gate"
-version = "0.7.0-preview.3"
+version = "0.7.0-preview.4"
 dependencies = [
  "flate2",
  "gpui-fast",
@@ -3839,7 +3839,7 @@ dependencies = [
 
 [[package]]
 name = "marklore-gate-migrate"
-version = "0.7.0-preview.3"
+version = "0.7.0-preview.4"
 dependencies = [
  "chrono",
  "marklore-ai",
@@ -3851,7 +3851,7 @@ dependencies = [
 
 [[package]]
 name = "marklore-index"
-version = "0.7.0-preview.3"
+version = "0.7.0-preview.4"
 dependencies = [
  "fancy-regex",
  "indexmap",
@@ -3862,7 +3862,7 @@ dependencies = [
 
 [[package]]
 name = "marklore-math"
-version = "0.7.0-preview.3"
+version = "0.7.0-preview.4"
 dependencies = [
  "ratex-layout",
  "ratex-parser",

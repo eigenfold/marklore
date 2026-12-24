@@ -1789,6 +1789,7 @@ impl Editor {
                 let end = flat_range.end.min(max_len);
                 self.anchor = Some(Caret { path: path.clone(), at: start });
                 self.caret = Caret { path: path.clone(), at: end };
+                self.drop_stray_gap();
                 self.upstream = false;
                 self.active = None;
                 self.settle();
@@ -2533,6 +2534,7 @@ impl Editor {
                 path,
                 at: (flat_range.start + clean_len).min(max_len),
             };
+            self.drop_stray_gap();
             self.anchor = None;
             self.settle();
             self.refresh_find(true, cx);

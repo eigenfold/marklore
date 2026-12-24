@@ -451,7 +451,8 @@ pub struct NotePeek {
     leave_timer: Option<Task<()>>,
     retarget_timer: Option<Task<()>>,
     contents: list_peek::ContentsPeek,
-    href: String,
+    /// The link opening the card still has to follow, after the note it is read from.
+    href: Option<(PathBuf, String)>,
     title: String,
     path_label: String,
     status: String,
@@ -546,7 +547,7 @@ impl NotePeek {
             leave_timer: None,
             retarget_timer: None,
             contents: Default::default(),
-            href: String::new(),
+            href: None,
             title: String::new(),
             path_label: String::new(),
             status: String::new(),
@@ -1304,8 +1305,8 @@ impl NotePeek {
             rel
         };
         self.href = match &req.source {
-            PeekSourceKind::ProseLink { href } => href.clone(),
-            _ => String::new(),
+            PeekSourceKind::ProseLink { href } => Some((req.path.clone(), href.clone())),
+            _ => None,
         };
         self.title = if matches!(req.source, PeekSourceKind::ProseLink { .. }) {
             marklore_core::i18n::t("链接预览").to_string()
@@ -1378,7 +1379,7 @@ impl NotePeek {
         self.pending_restore_scroll = None;
         self.generation = self.generation.wrapping_add(1);
         let gen_id = self.generation;
-        self.href = hit.dest.clone();
+        self.href = Some((host_file.to_path_buf(), hit.dest.clone()));
         if !keep_pinned {
             self.placement = placement;
         }
@@ -1401,7 +1402,9 @@ impl NotePeek {
             self.timing = PreviewTiming::default();
         }
 
-        let (resolved_path, is_self) = match resolve_link(host_file, &hit.dest) {
+        let resolved = resolve_link(host_file, &hit.dest);
+        let shows_note = matches!(resolved, ResolvedLink::Note { .. });
+        let (resolved_path, is_self) = match resolved {
             ResolvedLink::Heading { .. } => (host_file.to_path_buf(), true),
             ResolvedLink::Note { path, .. } => {
                 let same = !host_file.as_os_str().is_empty()
@@ -1509,6 +1512,10 @@ impl NotePeek {
             return;
         }
 
+        if shows_note {
+            // Opening goes to the note the card shows (`open_current`), not to the link resolved again from there.
+            self.href = None;
+        }
         self.visible = true;
         self.loading = true;
         self.loaded = None;
@@ -2211,8 +2218,7 @@ impl NotePeek {
             window.defer(cx, move |w, cx| cb(w, cx));
             return;
         }
-        if !href.is_empty() {
-            let base = active_path.unwrap_or_default();
+        if let Some((base, href)) = href.filter(|(_, href)| !href.is_empty()) {
             let cb = self.host.on_open_link.clone();
             window.defer(cx, move |w, cx| cb(base, href, w, cx));
             return;
