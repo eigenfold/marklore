@@ -2204,6 +2204,27 @@ mod tests {
         });
     }
 
+    /// A note read again after a change outside keeps the place below a rule
+    /// as long as that rule is still there.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_note_read_again_keeps_the_place_below_its_rule() {
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::{Caret, TextPath};
+        for (text, saved) in [("one more\n\n---\n", Some("one more\n\n---\n\ntwo\n")), ("one\n", None), ("one\n\n```\nx\n```\n", None)] {
+            in_edit("one\n", |e, w, cx| {
+                e.move_to(Caret { path: TextPath::top(0), at: 3 }, false, cx);
+                Action::Rule.run(e, w, cx);
+                e.apply_document_text(text.into(), false, cx);
+                assert_eq!(e.block_gap.is_some(), saved.is_some(), "{text:?}");
+                if let Some(saved) = saved {
+                    e.replace_text_in_range(None, "two", w, cx);
+                    assert_eq!(e.doc.save(), saved);
+                }
+            });
+        }
+    }
+
     /// The Code form keeps the whole note selected until its block is really
     /// put in: closed, or refused for a picture, it leaves all as it was.
     #[cfg(feature = "shot")]
