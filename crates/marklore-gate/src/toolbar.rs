@@ -1539,15 +1539,20 @@ mod tests {
                         e.set_node_sel(None);
                         Action::Math.run(e, w, cx);
                         assert_eq!(e.doc.save(), saved);
-                        if saved == source {
-                            assert!(e.undo.past.is_empty(), "{source}");
-                        } else {
+                        assert!(e.undo.past.is_empty(), "{source}");
+                        if saved != source {
                             let formulas = marklore_core::Document::open(saved)
                                 .blocks
                                 .iter()
                                 .filter(|b| matches!(b.block, Block::MathDisplay { .. }))
                                 .count();
                             assert_eq!(formulas, 1, "{source}");
+                            assert!(e.finish_math_pop(false, cx));
+                            assert_eq!(e.doc.save(), source);
+                            assert_eq!(e.node_selection(), Some(None), "{source}");
+                            Action::Math.run(e, w, cx);
+                            assert!(e.finish_math_pop(true, cx));
+                            assert_eq!(e.doc.save(), saved);
                             e.undo(&crate::editor::Undo, w, cx);
                             assert_eq!(e.doc.save(), source);
                         }
@@ -1607,6 +1612,7 @@ mod tests {
                         for (typed, commit) in [("x", true), ("x", false), ("", true), ("", false)] {
                             e.move_to(Caret { path: first.clone(), at: 3 }, false, cx);
                             Action::Math.run(e, w, cx);
+                            assert!(e.undo.past.is_empty(), "{typed:?} {commit}");
                             let input = e.math_pop.as_ref().expect("the box is open").input.clone();
                             input.update(cx, |input, _| input.buf.text = typed.into());
                             assert!(e.finish_math_pop(commit, cx));
@@ -1616,6 +1622,7 @@ mod tests {
                             }
                             assert_eq!(e.doc.save(), source, "{typed:?} {commit}");
                             assert_eq!(e.caret, Caret { path: first.clone(), at: 3 }, "{typed:?} {commit}");
+                            assert!(e.undo.past.is_empty(), "{typed:?} {commit}");
                         }
                     });
                 })

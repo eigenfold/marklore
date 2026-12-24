@@ -547,6 +547,10 @@ impl Editor {
             self.bump_rev_follow_shadow();
             cx.notify();
         }
+        // The whole note was selected: it holds for the revision set just now.
+        if made.node_sel == Some(None) {
+            self.set_node_sel(None);
+        }
     }
 
     /// Typing `$` again inside an empty inline popover upgrades it to a

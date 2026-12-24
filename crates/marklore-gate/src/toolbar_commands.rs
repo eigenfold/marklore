@@ -232,7 +232,8 @@ impl Action {
                 let text = e.toolbar_block_text(cx);
                 let tex = text.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
                 let made = crate::settings::current().formula_edit.display_uses_popover().then(|| e.snapshot());
-                if let Some(path) = e.insert_toolbar_block(Block::MathDisplay { tex }, false, cx) {
+                // With the box, the undo step is made when it closes.
+                if let Some(path) = e.put_toolbar_block(Block::MathDisplay { tex }, false, made.is_none(), cx) {
                     if made.is_some() {
                         e.open_math_display(path, made, cx);
                         if let Some(pop) = e.math_pop.as_mut() {
@@ -409,6 +410,17 @@ impl Editor {
         split: bool,
         cx: &mut Context<Self>,
     ) -> Option<TextPath> {
+        self.put_toolbar_block(block, split, true, cx)
+    }
+
+    /// `insert_toolbar_block`; without `undo_step` the caller keeps the note from before.
+    fn put_toolbar_block(
+        &mut self,
+        block: Block,
+        split: bool,
+        undo_step: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<TextPath> {
         let (a, b) = self.toolbar_range();
         let snap = self.snapshot();
         // Code and Math take in the text of the whole note.
@@ -454,7 +466,9 @@ impl Editor {
             }
         };
         self.anchor = None;
-        self.push_undo(snap);
+        if undo_step {
+            self.push_undo(snap);
+        }
         self.edited_span(a.path.block, b.path.block + 1, cx);
         Some(path)
     }
