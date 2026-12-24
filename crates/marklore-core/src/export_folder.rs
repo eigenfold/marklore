@@ -1007,6 +1007,7 @@ pub(crate) fn stage_html_folder_with_assets(
     let mut used_text: BTreeSet<char> = BTreeSet::new();
     let mut heavy_text: BTreeSet<char> = BTreeSet::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut left_out_images = 0usize;
     let mut out_of_set_links = 0usize;
     let mut unique_image_reads = 0usize;
     let mut html_files = 0usize;
@@ -1124,7 +1125,8 @@ pub(crate) fn stage_html_folder_with_assets(
             assets,
             slugger: Slugger::default(),
             headings: Vec::new(),
-            warnings: Vec::new(),
+            warnings: std::mem::take(&mut warnings),
+            left_out_images,
             embedded_images: 0,
             unique_image_reads,
             total_html_bytes: 0,
@@ -1151,7 +1153,8 @@ pub(crate) fn stage_html_folder_with_assets(
         let body_html = render_markdown_body(rest_src, &mut ctx)?;
         unique_image_reads = ctx.unique_image_reads;
         out_of_set_links += ctx.out_of_set_links;
-        warnings.append(&mut ctx.warnings);
+        warnings = std::mem::take(&mut ctx.warnings);
+        left_out_images = ctx.left_out_images;
         let mut page_headings = Vec::new();
         if let Some(entry) = synthesized_entry {
             page_headings.push(entry);
@@ -1308,7 +1311,8 @@ pub(crate) fn stage_html_folder_with_assets(
                 assets,
                 slugger: Slugger::default(),
                 headings: Vec::new(),
-                warnings: Vec::new(),
+                warnings: std::mem::take(&mut warnings),
+                left_out_images,
                 embedded_images: 0,
                 unique_image_reads,
                 total_html_bytes: 0,
@@ -1333,7 +1337,8 @@ pub(crate) fn stage_html_folder_with_assets(
             };
             let body_html = render_markdown_body(rest_src, &mut ctx)?;
             unique_image_reads = ctx.unique_image_reads;
-            warnings.append(&mut ctx.warnings);
+            warnings = std::mem::take(&mut ctx.warnings);
+            left_out_images = ctx.left_out_images;
             let starts_h1 = ctx.starts_with_h1;
             let mut idx_headings = std::mem::take(&mut ctx.headings);
             drop(ctx);

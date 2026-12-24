@@ -1392,6 +1392,7 @@ pub fn export_multi_html_document_with_assets(
     let mut article_html = String::new();
     let mut all_headings: Vec<HeadingEntry> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut left_out_images = 0usize;
     let mut embedded_images = 0usize;
     let mut unique_image_reads = 0usize;
     let mut out_of_set_links = 0usize;
@@ -1529,7 +1530,8 @@ pub fn export_multi_html_document_with_assets(
                     assets,
                     slugger: Slugger::default(),
                     headings: Vec::new(),
-                    warnings: Vec::new(),
+                    warnings: std::mem::take(&mut warnings),
+                    left_out_images,
                     embedded_images,
                     unique_image_reads,
                     total_html_bytes,
@@ -1569,7 +1571,8 @@ pub fn export_multi_html_document_with_assets(
                 unique_image_reads = ctx.unique_image_reads;
                 total_html_bytes = ctx.total_html_bytes;
                 out_of_set_links += ctx.out_of_set_links;
-                warnings.extend(ctx.warnings);
+                warnings = ctx.warnings;
+                left_out_images = ctx.left_out_images;
 
                 if let Some(entry) = synthesized_entry {
                     all_headings.push(entry);
@@ -2446,6 +2449,43 @@ mod tests {
         assert!(!res.html.contains("nonexistent.invalid\\share\\b.md"));
         assert_eq!(res.embedded_images, 0);
         assert_eq!(res.warnings.len(), 2);
+    }
+
+    #[test]
+    fn pictures_left_out_are_named_before_the_other_warnings_of_all_notes() {
+        let dir = std::env::temp_dir().join(format!("marklore-multi-left-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["big1.png", "big2.png", "big3.png"] {
+            fs::File::create(dir.join(name)).unwrap().set_len(crate::export::MAX_IMAGE_BYTES as u64 + 1).unwrap();
+        }
+        let remote = "![r](https://example.com/a.png)\n\n";
+        let plan = plan_tab_group_export(vec![
+            (Some(dir.join("a.md")), "A".into(), format!("{remote}![1](big1.png)\n\n![2](big2.png)\n")),
+            (Some(dir.join("b.md")), "B".into(), format!("{remote}![3](big3.png)\n")),
+        ]);
+        let res = export_multi_html_document_with_assets(
+            &plan,
+            &HashMap::new(),
+            &test_multi_opts("合集", &dir),
+            &mut PlainFormulaRenderer,
+            &NoopHighlighter,
+            &mut (),
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(
+            res.warnings,
+            [
+                "A：单张导出图片上限为 20 MB：big1.png",
+                "A：单张导出图片上限为 20 MB：big2.png",
+                "B：单张导出图片上限为 20 MB：big3.png",
+                "A：r（远程图片默认禁用）",
+                "B：r（远程图片默认禁用）",
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

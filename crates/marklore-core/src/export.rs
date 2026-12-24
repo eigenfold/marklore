@@ -737,6 +737,9 @@ pub(crate) struct ExportContext<'a> {
     pub(crate) slugger: Slugger,
     pub(crate) headings: Vec<HeadingEntry>,
     pub(crate) warnings: Vec<String>,
+    /// How many of `warnings`, all at its start, are about pictures left out
+    /// (`leave_out_image`).
+    pub(crate) left_out_images: usize,
     pub(crate) embedded_images: usize,
     pub(crate) unique_image_reads: usize,
     pub(crate) total_html_bytes: usize,
@@ -829,22 +832,27 @@ impl<'a> ExportContext<'a> {
         }
     }
 
-    fn push_warning(&mut self, msg: String) {
+    /// `msg` with the note it is about, in an export of several.
+    fn labelled(&self, msg: String) -> String {
         match &self.note_label {
-            Some(lbl) if !lbl.is_empty() => {
-                self.warnings.push(tf!("{lbl}：{msg}", lbl => lbl, msg => msg));
-            }
-            _ => self.warnings.push(msg),
+            Some(lbl) if !lbl.is_empty() => tf!("{lbl}：{msg}", lbl => lbl, msg => msg),
+            _ => msg,
         }
     }
 
+    fn push_warning(&mut self, msg: String) {
+        let msg = self.labelled(msg);
+        self.warnings.push(msg);
+    }
+
     /// Stands `msg` in for a picture whose file is too large or cannot be read.
-    /// It comes first in the note's warnings: the message after an export
-    /// quotes only one.
+    /// These come before the other warnings, in their own order: the message
+    /// after an export quotes only the first.
     fn leave_out_image(&mut self, msg: String) -> String {
         let html = format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&msg));
-        self.push_warning(msg);
-        self.warnings.rotate_right(1);
+        let msg = self.labelled(msg);
+        self.warnings.insert(self.left_out_images, msg);
+        self.left_out_images += 1;
         html
     }
 
@@ -2879,6 +2887,7 @@ pub fn export_html_document_with_assets(
         slugger: Slugger::default(),
         headings: Vec::new(),
         warnings: Vec::new(),
+        left_out_images: 0,
         embedded_images: 0,
         unique_image_reads: 0,
         total_html_bytes: 0,
@@ -4733,6 +4742,7 @@ mod tests {
                 slugger: Slugger::default(),
                 headings: Vec::new(),
                 warnings: Vec::new(),
+                left_out_images: 0,
                 embedded_images: 0,
                 unique_image_reads: 0,
                 total_html_bytes: 0,
