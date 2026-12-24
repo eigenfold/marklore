@@ -1621,7 +1621,7 @@ impl SourceView {
         let Some(ed) = self.editor.upgrade() else { return };
         let (item, note_path) = ed.update(cx, |e, cx| (Editor::read_clipboard_item(cx), e.file.clone()));
         let Some(item) = item else { return };
-        match crate::imginsert::classify_clipboard(&item) {
+        match crate::imginsert::classify_clipboard(&item, crate::htmlclip::read_clipboard_html().as_deref()) {
             crate::imginsert::ClipboardAction::ImageFiles(paths) => {
                 cx.defer(move |cx| {
                     let _ = ed.update(cx, |e, cx| {
