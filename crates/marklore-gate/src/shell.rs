@@ -213,7 +213,11 @@ impl Shell {
         if folder.is_some() || initial_cfg.library_roots.is_some() || file.is_none() || !crate::appshell::scripted() {
             let mut roots = initial_cfg.library_roots.unwrap_or_default().canonicalized();
             if let Some(folder) = folder {
-                roots.add(folder.canonicalize().unwrap_or_else(|_| folder.clone()));
+                let root = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+                // As in `open_library`: a library added anew is not open to AI.
+                if roots.add(root.clone()) {
+                    crate::ai_settings::close_library(&root);
+                }
             }
             let mut tree = Tree::new(roots, cx);
             tree.refresh_all(&[], cx);
