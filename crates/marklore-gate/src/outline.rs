@@ -946,7 +946,9 @@ fn with_cached_heading_indices<R>(
 }
 
 /// Binary-searches `items` using precomputed `heading_indices` for the last
-/// heading whose top is at or above `viewport.top + 40 px`.
+/// shown heading whose top is at or above the reading line, a little below
+/// where a jump lands a heading. At the end of a note that scrolls, that is the
+/// last one, which may be unable to reach the line.
 pub(crate) fn compute_spy_current_with_headings(
     ed: &Editor,
     items: &[OutlineItem],
@@ -959,14 +961,19 @@ pub(crate) fn compute_spy_current_with_headings(
     if view.size.height <= px(0.0) {
         return None;
     }
-    let reading_line = view.origin.y + px(40.0);
+    let reading_line = view.origin.y + ed.block_jump_inset() + px(crate::shell_style::space::S2);
     let scroll_top = ed.list.logical_scroll_top();
+    let scrolled = scroll_top.item_ix > 0 || scroll_top.offset_in_item > px(0.0);
+    let at_end = scrolled && ed.is_at_doc_bottom(view);
     if ed.is_index_view() {
         let Some(ix) = ed.index_view.as_ref() else {
             return None;
         };
         let zoom = (ed.zoom_pct as f32 / 100.0).max(0.5);
         let passed = items.partition_point(|item| {
+            if at_end {
+                return true;
+            }
             let slot_ix = item.path.block;
             if let Some(b) = ed.list.bounds_for_item(slot_ix) {
                 let top_inset = if slot_ix == 0 { ed.note_top_inset } else { px(0.0) };
@@ -984,12 +991,17 @@ pub(crate) fn compute_spy_current_with_headings(
         return (passed > 0).then(|| passed - 1);
     }
     let passed = heading_indices.partition_point(|&ix| {
+        if at_end {
+            return true;
+        }
         let item = &items[ix];
-        if let Some((b, _)) = ed.painted.get(&item.path) {
+        // A section folded away has no height: its headings pass with its end.
+        let folded = ed.folded_away(item.path.block);
+        if !folded && let Some((b, _)) = ed.painted.get(&item.path) {
             return b.origin.y <= reading_line;
         }
         if let Some(b) = ed.list.bounds_for_item(item.path.block) {
-            if item.path.steps.is_empty() {
+            if item.path.steps.is_empty() && !folded {
                 let space_above = ed
                     .places
                     .get(item.path.block)
@@ -1000,14 +1012,15 @@ pub(crate) fn compute_spy_current_with_headings(
         }
         item.path.block < scroll_top.item_ix
     });
-    (passed > 0).then(|| heading_indices[passed - 1])
+    heading_indices[..passed].iter().rev().copied().find(|&ix| {
+        let path = &items[ix].path;
+        !ed.folded_away(path.block) && !ed.doc.is_folded_away(path)
+    })
 }
 
-/// Binary-searches `items` for the last heading whose top is at or above
-/// `viewport.top + 40 px`, matching Electron `src/outline.js::spy`.
-///
-/// For headings nested inside a folded `<details>` (not in `ed.painted` while the
-/// parent block is on screen), uses the parent block's bottom (`outline.js::topOf`).
+/// The entry of `items` to mark for where the note is scrolled, as Electron
+/// `src/outline.js::spy`, except that a heading folded away is never marked:
+/// the nearest shown heading above it is.
 pub(crate) fn compute_spy_current(ed: &Editor, items: &[OutlineItem]) -> Option<usize> {
     if items.is_empty() || ed.is_index_view() {
         return compute_spy_current_with_headings(ed, items, &[]);
@@ -1689,6 +1702,125 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// `text` in a window 500 px high, in `mode`.
+    #[cfg(feature = "shot")]
+    fn open_for_spy<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        text: String,
+        zoom: u16,
+        mode: crate::modes::Mode,
+    ) -> (Entity<Editor>, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let style = crate::editor::state_tests::test_style();
+            Editor::from_text("Note.md".into(), text, None, style, "test", zoom, Default::default(), cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1000.0), px(500.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
+        vcx.run_until_parked();
+        (ed, vcx)
+    }
+
+    /// Scrolls the note as `scroll` does, then the label of the entry marked.
+    #[cfg(feature = "shot")]
+    fn spy_after(
+        ed: &Entity<Editor>,
+        vcx: &mut gpui::VisualTestContext,
+        scroll: impl FnOnce(&gpui::ListState),
+    ) -> Option<String> {
+        ed.update(vcx, |e, cx| {
+            scroll(&e.list);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        ed.read_with(vcx, |e, _| {
+            compute_spy_current(e, &e.outline_items).map(|ix| e.outline_items[ix].label.clone())
+        })
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_end_of_a_note_that_scrolls_marks_its_last_heading() {
+        use crate::modes::Mode;
+
+        for mode in [Mode::Read, Mode::Edit] {
+            let body = "Body.\n\n".repeat(60);
+            let long = format!("# Title\n\n## First\n\n{body}## Near\n\nNear the end.\n\n## Last\n\nThe end.\n");
+            let mut cx = gpui::TestAppContext::single();
+            let (ed, vcx) = open_for_spy(&mut cx, long, 100, mode);
+            assert_eq!(spy_after(&ed, vcx, |list| list.scroll_to_end()).as_deref(), Some("Last"), "{mode:?}");
+
+            // All of a short note is on screen: its end says nothing about the place read.
+            let short = "## First\n\n## Last\n\nThe end.\n".to_string();
+            let mut cx = gpui::TestAppContext::single();
+            let (ed, vcx) = open_for_spy(&mut cx, short, 100, mode);
+            assert_ne!(spy_after(&ed, vcx, |list| list.scroll_to_end()).as_deref(), Some("Last"), "{mode:?}");
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_heading_jumped_to_stays_marked_after_a_small_scroll() {
+        use crate::modes::Mode;
+
+        for mode in [Mode::Read, Mode::Edit] {
+            let body = "Body.\n\n".repeat(60);
+            let text = format!("# Title\n\n## First\n\n{body}## Middle\n\n{body}");
+            let mut cx = gpui::TestAppContext::single();
+            let (ed, vcx) = open_for_spy(&mut cx, text, 100, mode);
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    let path = e.outline_items.iter().find(|i| i.label == "Middle").unwrap().path.clone();
+                    e.scroll_to_outline_path(&path, w, cx);
+                })
+            });
+            vcx.run_until_parked();
+            for _ in 0..30 {
+                if !ed.read_with(vcx, |e, _| e.has_outline_target()) {
+                    break;
+                }
+                vcx.update(|w, cx| {
+                    w.simulate_next_frame(cx);
+                    w.refresh();
+                });
+                vcx.run_until_parked();
+            }
+            assert!(!ed.read_with(vcx, |e, _| e.has_outline_target()), "{mode:?}: the jump ended");
+            let marked = spy_after(&ed, vcx, |list| list.scroll_by(px(-3.0)));
+            assert_eq!(marked.as_deref(), Some("Middle"), "{mode:?}");
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_heading_folded_away_leaves_the_shown_one_above_it_marked() {
+        let body = "Body.\n\n".repeat(60);
+        let text = format!(
+            "# Title\n\n## Top\n\n### Inner\n\nInner text.\n\n## After\n\n<details>\n<summary>More</summary>\n\n### Within\n\nText.\n\n</details>\n\n{body}"
+        );
+        // At this zoom the space above a heading is taller than the reading line is low.
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = open_for_spy(&mut cx, text, 200, crate::modes::Mode::Read);
+        let (after, details) = ed.update(vcx, |e, cx| {
+            let block = |label: &str| e.outline_items.iter().find(|i| i.label == label).unwrap().path.block;
+            let (top, after, details) = (block("Top"), block("After"), block("Within"));
+            let map = e.sections();
+            let section = map.list.iter().position(|s| s.head == top).unwrap();
+            e.toggle_section(section, cx);
+            e.doc.set_folded(&TextPath::top(details), true);
+            assert!(e.doc.is_folded_away(&e.outline_items.iter().find(|i| i.label == "Within").unwrap().path));
+            (after, details)
+        });
+        vcx.run_until_parked();
+
+        let to = |item_ix| gpui::ListOffset { item_ix, offset_in_item: px(0.0) };
+        // The folded section ends right above the screen, the next heading is below the line.
+        assert_eq!(spy_after(&ed, vcx, |list| list.scroll_to(to(after))).as_deref(), Some("Top"));
+        assert!(ed.read_with(vcx, |e, _| e.folded_away(after - 1)));
+        // Below the folded `<details>`, whose heading comes after "After".
+        assert_eq!(spy_after(&ed, vcx, |list| list.scroll_to(to(details + 1))).as_deref(), Some("After"));
     }
 
     #[cfg(feature = "shot")]
