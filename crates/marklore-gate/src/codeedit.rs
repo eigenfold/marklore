@@ -143,6 +143,30 @@ pub(crate) fn code_body_box_unwrapped(child: AnyElement) -> gpui::Div {
 }
 
 impl Editor {
+    pub(crate) fn is_code_open(&self, path: &TextPath) -> bool {
+        self.modes.folds.code_open.contains(path)
+    }
+
+    pub(crate) fn set_code_open(&mut self, path: &TextPath, open: bool) -> bool {
+        if open {
+            self.modes.folds.code_open.insert(path.clone())
+        } else {
+            self.modes.folds.code_open.remove(path)
+        }
+    }
+
+    pub(crate) fn is_code_wrapped(&self, path: &TextPath) -> bool {
+        !self.modes.folds.code_unwrapped.contains(path)
+    }
+
+    pub(crate) fn set_code_wrapped(&mut self, path: &TextPath, wrapped: bool) -> bool {
+        if wrapped {
+            self.modes.folds.code_unwrapped.remove(path)
+        } else {
+            self.modes.folds.code_unwrapped.insert(path.clone())
+        }
+    }
+
     /// Editable body renderer for a `Block::Raw { kind: RawKind::Code }` block.
     pub(crate) fn code_renderer(&self, this: &Entity<Editor>, path: &TextPath) -> Option<CodeBox> {
         let cb = self.doc.code_at(path)?;

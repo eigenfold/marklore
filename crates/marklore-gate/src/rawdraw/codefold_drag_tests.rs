@@ -341,6 +341,39 @@ fn drags_beside_a_wrapped_code_block_select_its_nearest_line() {
     check_beside_everywhere(true);
 }
 
+/// 换行 stays as it was set while the block is out of view and in the other
+/// mode, as the open or folded state of a long block does.
+#[test]
+fn the_wrap_switch_outlasts_scrolling_away_and_changing_the_mode() {
+    let mut cx = gpui::TestAppContext::single();
+    let text = format!("{}{}", wide_note(), "\nOne more paragraph.\n".repeat(300));
+    let (ed, vcx) = open_text(&mut cx, Mode::Read, text);
+    let code = TextPath::top(CODE);
+    let show = |vcx: &mut VisualTestContext, item_ix: usize| {
+        vcx.update(|_, cx| ed.update(cx, |e, cx| {
+            e.list.scroll_to(gpui::ListOffset { item_ix, offset_in_item: px(0.0) });
+            cx.notify();
+        }));
+        // What a frame does not draw is forgotten with the next one.
+        for _ in 0..3 {
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+        }
+        vcx.update(|_, cx| assert_eq!(ed.read(cx).list.logical_scroll_top().item_ix, item_ix));
+    };
+    for wrap in [false, true] {
+        assert_eq!(press_wrap(vcx, &ed, &code), wrap);
+        show(vcx, 100);
+        show(vcx, 0);
+        assert_eq!(wrap_button(vcx, &ed, &code).0, wrap, "after scrolling away and back");
+        for mode in [Mode::Edit, Mode::Read] {
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
+            vcx.run_until_parked();
+            assert_eq!(wrap_button(vcx, &ed, &code).0, wrap, "in {mode:?}");
+        }
+    }
+}
+
 /// Beside a card scrolled sideways a drag ends where the line meets the
 /// card's edge, not in the text scrolled out of view.
 #[test]
