@@ -494,7 +494,7 @@ impl Editor {
                 }
             }
         }
-        let paths = if removed { math_press_paths(block, old_len, self.doc.blocks.len()) } else { block..block };
+        let paths = if removed || old_len != self.doc.blocks.len() { math_press_paths(block, old_len, self.doc.blocks.len()) } else { block..block };
         self.modes.note_press_change(paths);
         let undo_changed = !self.undo.same_blocks_live(&before.blocks, &self.doc);
         let paint_changed = undo_changed || removed_inline;

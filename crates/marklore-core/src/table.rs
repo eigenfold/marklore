@@ -531,15 +531,16 @@ impl Document {
         if !matches!(self.node(path), Some(Block::Raw { kind: RawKind::Table, .. })) {
             return None;
         }
-        self.remove_text_block(path);
+        let (_, restored) = self.remove_preserving_defs(path);
         if self.blocks.is_empty() {
             self.blocks.push(Entry { block: Block::empty_paragraph(), origin: None });
         }
         let paths = self.text_paths();
-        if let Some(after) = paths.iter().find(|p| *p >= path) {
+        let cut = TextPath { block: path.block + restored, ..path.clone() };
+        if let Some(after) = paths.iter().find(|p| **p >= cut) {
             return Some(Caret { path: after.clone(), at: 0 });
         }
-        let before = paths.last()?;
+        let before = paths.iter().rfind(|p| restored == 0 || p.block < path.block)?;
         let at = self.flat(before).map_or(0, |f| f.text.len());
         Some(Caret { path: before.clone(), at })
     }

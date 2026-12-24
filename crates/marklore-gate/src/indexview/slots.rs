@@ -239,7 +239,13 @@ pub(super) fn subfolder_count_and_empty(
     listed: &HashSet<String>,
 ) -> (usize, bool) {
     let folder = child.map(|c| path_lower(&c.path)).unwrap_or_default();
-    let count = indexrow::closed_count(nested, own, child.and_then(|c| c.page_count), &folder, listed);
+    let count = indexrow::closed_count(
+        nested,
+        own.filter(|_| !sub_is_stale),
+        child.and_then(|c| c.page_count),
+        &folder,
+        listed,
+    );
     (count, own == Some(0) && !sub_is_stale)
 }
 
@@ -251,12 +257,12 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
     let layout = this_ed.index_layout();
 
     // Snapshot subfolder live texts if open in tabs.
-    let mut sub_live_texts: HashMap<PathBuf, String> = HashMap::new();
+    let mut sub_live_texts: HashMap<String, String> = HashMap::new();
     if let Some(ix) = &this_ed.index_view {
-        for (dir_path, sub) in &ix.subfolders {
+        for sub in ix.subfolders.values() {
             if let Some(idx_p) = &sub.index_path {
                 if let Some((txt, _)) = load::read_open_note_full(this_ed, idx_p, cx) {
-                    sub_live_texts.insert(dir_path.clone(), txt);
+                    sub_live_texts.insert(marklore_core::backlinks::path_key(&sub.folder_path), txt);
                 }
             }
         }
@@ -293,8 +299,8 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
 
         struct BuildCtx<'a> {
             info: Option<&'a FolderInfo>,
-            subfolders: &'a HashMap<PathBuf, SubfolderInfo>,
-            sub_live_texts: &'a HashMap<PathBuf, String>,
+            subfolders: &'a HashMap<String, SubfolderInfo>,
+            sub_live_texts: &'a HashMap<String, String>,
             folded: &'a HashSet<String>,
             root_entry_count: usize,
             can_unify: bool,
@@ -417,7 +423,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 && !(explicit_idx.is_some() && missing)
                 && !ancestors_paths.contains(&path_lower(&child.unwrap().path));
             let raw_sub = if can_follow_sub {
-                ctx.subfolders.get(&child.unwrap().path)
+                ctx.subfolders.get(&marklore_core::backlinks::path_key(&child.unwrap().path))
             } else {
                 None
             };
@@ -427,7 +433,12 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             let own_count = indexrow::count_not_listed(&own_children, listed, &target, &children);
             let above = indexrow::also_listed(above, &own_children, &target, &children);
             let mut resolved_sub = raw_sub.and_then(|s| {
-                resolve_subfolder(s, ctx.sub_live_texts.get(&s.folder_path).cloned())
+                resolve_subfolder(
+                    s,
+                    ctx.sub_live_texts
+                        .get(&marklore_core::backlinks::path_key(&s.folder_path))
+                        .cloned(),
+                )
             });
             let moved_up = match (&resolved_sub, child) {
                 (Some(res), Some(c)) if !own_children.is_empty() => res.moved_up(&c.path, &above),
@@ -460,7 +471,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 folder_display_name(
                     fname,
                     child.and_then(|c| c.title.as_deref()),
-                    raw_sub.and_then(|s| s.index_text.as_deref()),
+                    raw_sub.filter(|s| !s.stale).and_then(|s| s.index_text.as_deref()),
                 )
             })
             // A deeper folder not (yet) found keeps the entry text.
@@ -667,12 +678,17 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             };
             let can_follow = is_folder && !ancestors_paths.contains(&path_lower(&child.path));
             let raw_sub = if can_follow {
-                ctx.subfolders.get(&child.path)
+                ctx.subfolders.get(&marklore_core::backlinks::path_key(&child.path))
             } else {
                 None
             };
             let mut resolved_sub = raw_sub.and_then(|s| {
-                resolve_subfolder(s, ctx.sub_live_texts.get(&s.folder_path).cloned())
+                resolve_subfolder(
+                    s,
+                    ctx.sub_live_texts
+                        .get(&marklore_core::backlinks::path_key(&s.folder_path))
+                        .cloned(),
+                )
             });
             let sub_count = match &mut resolved_sub {
                 Some(res) => Some(res.leave_out(&child.path, listed)),
@@ -789,10 +805,13 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             let mut ancestors = ancestors_paths.clone();
             ancestors.insert(path_lower(folder));
             if let Some(scan) = &res.scan {
+                let target = |k: usize| entry_target(folder, &scan.entries[k]);
+                let children = |k: usize| scan.entries[k].children.clone();
+                let sub_above = indexrow::also_listed(listed, &res.roots, &target, &children);
                 for &k in &res.roots {
                     emit_scan_entry(
                         ctx, scan, k, block_ix, run_idx, level, scope, true, folder, info, false, &ancestors, listed,
-                        listed,
+                        &sub_above,
                     );
                 }
             } else if let Some(items) = &res.items {
@@ -909,6 +928,11 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             s
         };
         let nothing_listed = HashSet::new();
+        let root_listed: HashSet<String> = scan
+            .entries
+            .iter()
+            .filter_map(|e| entry_target(&owner_root, e))
+            .collect();
         let sections_map = this_ed.cached_sections();
         let mut r_idx = 0usize;
         let mut emitted_loading = false;
@@ -985,7 +1009,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                             ord == 0,
                             &anc,
                             &nothing_listed,
-                            &nothing_listed,
+                            &root_listed,
                         );
                     }
                     let mut run_expandable = false;
@@ -1253,10 +1277,14 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
         )
     };
     if rebuilt {
+        // Its glide would go on among the old rows.
+        this_ed.smooth_scroll.cancel();
         this_ed.smooth_scroll = Rc::new(crate::smooth_scroll::SmoothScroller::new(
             this_ed.list.clone(),
             cx.weak_entity(),
         ));
+        // A thumb still held would aim the new rows at a place among the old ones.
+        this_ed.scrollbar.cancel(&this_ed.list);
     } else if resized {
         this_ed.smooth_scroll.cancel();
     }
@@ -1988,7 +2016,9 @@ fn sync_slot_fold_clips(
                 IndexSlot::Entry(r) if r.fold_key == pend => r.child_path.as_ref(),
                 _ => None,
             }).is_some_and(|dir| {
-                ix.subfolders.get(dir).is_none_or(|sub| sub.status == LoadStatus::Loading)
+                ix.subfolders
+                    .get(&marklore_core::backlinks::path_key(dir))
+                    .is_none_or(|sub| sub.status == LoadStatus::Loading)
             });
             let extracted = actions::collect_group_clip_slots(new_slots, &pend);
             if waiting_sub && extracted.as_ref().is_none_or(|(_, desc)| desc.is_empty()) {

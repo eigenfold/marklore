@@ -516,6 +516,7 @@ impl Editor {
         self.diff_offsets = now_diff.then(|| Offsets(Vec::new()));
         // The 源码 view is rebuilt for the new kind; if it held focus, hand
         // focus back to the editor so keys keep going to this tab.
+        self.stop_source_scrolling(cx);
         if let Some(src) = self.modes.source.take() {
             let ed = cx.entity().downgrade();
             cx.defer(move |cx| {

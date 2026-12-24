@@ -81,8 +81,8 @@ pub fn rename_no_replace_matching_identity(
     }
     #[cfg(not(windows))]
     {
-        match FileIdentity::try_from_path(from) {
-            Ok(Some(actual)) if actual.for_tree_ops() == *expected_id => {}
+        match FileIdentity::try_from_path(from).map(|id| id.map(FileIdentity::for_tree_ops)) {
+            Ok(Some(actual)) if actual == *expected_id => {}
             Ok(Some(_)) | Ok(None) => return Err(RenameCheckedError::SourceChanged),
             Err(e) => return Err(RenameCheckedError::Io(e)),
         }

@@ -1075,7 +1075,7 @@ fn html_block_source(text: &str, range: &Range<usize>, inner: &[(Event, Range<us
 }
 
 /// CommonMark §5.2 continuation column of the list item starting at `item_start`.
-fn list_item_indent(text: &str, item_start: usize, task_start: Option<usize>) -> usize {
+pub(crate) fn list_item_indent(text: &str, item_start: usize, task_start: Option<usize>) -> usize {
     let mut pos = item_start.min(text.len());
     let line_start = text[..pos].rfind('\n').map_or(0, |k| k + 1);
     if let Some(box_start) = task_start
@@ -1260,6 +1260,12 @@ fn read_item(
                     &mut blocks,
                     heading_spans.as_deref_mut(),
                 );
+            }
+            // A block without a tag of its own.
+            Event::Rule => {
+                flush(&mut inline_run, &mut blocks);
+                blocks.push(raw_block(text, &events[j].1, RawKind::Rule));
+                j += 1;
             }
             _ => {
                 let end = skip(events, j);
@@ -1910,6 +1916,31 @@ mod tests {
         let p = crate::edit::TextPath { block: 0, steps: vec![crate::edit::Step::List(0, 1)], cell: None };
         assert!(doc.set_math_display_tex(&p, "\\psi(z)\\geq 1."));
         assert_eq!(doc.save(), src.replace("\\geq 0.", "\\geq 1."));
+    }
+
+    #[test]
+    fn a_rule_in_a_list_item_is_a_block_of_its_own() {
+        use crate::edit::{Caret, Step, TextPath};
+        for (src, steps, count, want) in [
+            ("- a\n  ***\n  b\n- c\n", vec![Step::List(0, 0)], 3, "- a!\n  ***\n  b\n- c\n"),
+            ("- a\n  ***\n  b\n- c\n", vec![Step::List(0, 2)], 3, "- a\n  ***\n  b!\n- c\n"),
+            ("- a\n\n  ---\n\n  b\n", vec![Step::List(0, 2)], 3, "- a\n\n  ---\n\n  b!\n"),
+            ("1. ***\n   a\n2. c\n", vec![Step::List(0, 1)], 2, "1. ***\n   a!\n2. c\n"),
+            ("> - a\n>   ***\n>   b\n", vec![Step::Quote(0), Step::List(0, 2)], 3, "> - a\n>   ***\n>   b!\n"),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let src = src.replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                assert_eq!(doc.save(), src);
+                let path = TextPath { block: 0, steps: steps.clone(), cell: None };
+                let list = TextPath { block: 0, steps: steps[..steps.len() - 1].to_vec(), cell: None };
+                let Some(Block::List { items, .. }) = doc.node(&list) else { panic!("{src:?}") };
+                assert_eq!(items[0].blocks.len(), count, "{src:?}");
+                assert!(matches!(&items[0].blocks[count - 2], Block::Raw { source, kind: RawKind::Rule } if source.len() == 3));
+                doc.insert_text(&Caret { path, at: 1 }, "!");
+                assert_eq!(doc.save(), want.replace('\n', eol));
+            }
+        }
     }
 
     #[test]
