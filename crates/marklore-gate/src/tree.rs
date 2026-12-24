@@ -1684,7 +1684,7 @@ impl Shell {
                     return;
                 };
                 let _ = cx.update_window(handle, |_, window, cx| {
-                    let _ = shell.update(cx, |s, cx| s.restore_focus(window, cx));
+                    let _ = shell.update(cx, |s, cx| s.restore_focus_origin(window, cx));
                 });
             });
         }

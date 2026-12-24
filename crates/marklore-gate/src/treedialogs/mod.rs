@@ -1460,6 +1460,7 @@ impl Shell {
 
     pub(in crate::treedialogs) fn sync_dialog_modal_flag(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open {
+            self.capture_focus_origin(window, cx);
             self.tree_menu = None;
             self.tab_ext.menu = None;
             self.hide_tab_preview(None, cx);
@@ -1480,7 +1481,7 @@ impl Shell {
         if self.tree_dialog.take().is_some() {
             self.tree_dialog_focus.sync(false, &self.focus, window, cx);
             self.sync_dialog_modal_flag(false, window, cx);
-            self.restore_focus(window, cx);
+            self.restore_focus_origin(window, cx);
             cx.notify();
         }
     }
@@ -1534,6 +1535,7 @@ impl Shell {
         if let Some(tree) = &mut self.tree {
             tree.set_editing(Some(editing), cx);
         }
+        self.capture_focus_origin(window, cx);
         window.focus(&fh, cx);
         cx.notify();
     }
@@ -2273,7 +2275,10 @@ impl Shell {
             TreeDialog::NamePrompt { kind, folder, initial, .. } => {
                 let typed = self.tree_input.read(cx).text.trim().to_string();
                 self.end_name_prompt(cx);
-                self.restore_focus(window, cx);
+                // A click elsewhere that ended the name has put the keys at their place.
+                if self.tree_input.read(cx).is_focused(window) || window.focused(cx).is_none() {
+                    self.restore_focus_origin(window, cx);
+                }
                 // Nothing typed, or a rename to the same name: nothing done.
                 if typed.is_empty()
                     || (matches!(kind, NamePromptKind::Rename { .. }) && typed == initial)
@@ -2392,6 +2397,7 @@ impl Shell {
             TreeDialog::ConfirmTrash { target_path, .. } => {
                 self.tree_dialog_focus.sync(false, &self.focus, window, cx);
                 self.sync_dialog_modal_flag(false, window, cx);
+                self.restore_focus_origin(window, cx);
                 let Some(root) = self.tree_root_for(&target_path).map(Path::to_owned) else { return };
                 queue::enqueue_tree_op(self, TreeOpJob::TrashEntry { root, target_path }, window, cx);
             }
