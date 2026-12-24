@@ -784,12 +784,12 @@ impl AskIndexRepairFocus {
 
 pub enum TreeDialog {
     /// A name typed in place in the tree (Electron library.js askName):
-    /// Enter or leaving the box takes it, Esc cancels.
+    /// Enter or a click elsewhere takes it, Esc cancels; another window leaves it open.
     NamePrompt {
         kind: NamePromptKind,
         folder: PathBuf,
         initial: String,
-        _blur: Subscription,
+        _left: [Subscription; 2],
     },
     AskCreateIndex {
         folder: PathBuf,
@@ -1521,7 +1521,7 @@ impl Shell {
             f.select_range(0..select_to, cx);
         });
         let fh = self.tree_input.read(cx).focus_handle(cx);
-        let blur = cx.on_blur(&fh, window, |s, w, cx| {
+        let left = crate::find::input_drag::on_leave(&fh, window, cx, |s: &mut Self, w, cx| {
             if matches!(s.tree_dialog, Some(TreeDialog::NamePrompt { .. })) {
                 s.submit_tree_dialog(w, cx);
             }
@@ -1530,7 +1530,7 @@ impl Shell {
             kind,
             folder,
             initial: initial.to_string(),
-            _blur: blur,
+            _left: left,
         });
         if let Some(tree) = &mut self.tree {
             tree.set_editing(Some(editing), cx);

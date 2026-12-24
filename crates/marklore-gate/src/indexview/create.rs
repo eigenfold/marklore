@@ -652,7 +652,7 @@ pub(super) fn start_index_new_entry(
                             ed.update(cx, |e, cx| commit_index_new_page(e, window, cx));
                         }
                         FindInputEvent::Cancel => {
-                            ed.update(cx, |e, cx| cancel_index_new_page(e, true, window, cx));
+                            ed.update(cx, |e, cx| cancel_index_new_page(e, window, cx));
                         }
                         _ => {}
                     }
@@ -664,8 +664,8 @@ pub(super) fn start_index_new_entry(
     actions::size_name_input(&input, kind.row_kind(), render::index_zoom(this_ed), cx);
     let fh = input.read(cx).focus_handle(cx);
     window.focus(&fh, cx);
-    let blur_sub = cx.on_blur(&fh, window, |e, w, cx| {
-        cancel_index_new_page(e, false, w, cx);
+    let left_subs = crate::find::input_drag::on_leave(&fh, window, cx, |e, w, cx| {
+        commit_index_new_page(e, w, cx);
     });
     let (parent_ix_id, parent_entry_index) = match parent {
         Some(p) => (Some(p.row.ix_id), Some(p.row.entry_index)),
@@ -679,7 +679,7 @@ pub(super) fn start_index_new_entry(
             parent_entry_index,
             input,
             queued: false,
-            _blur_sub: blur_sub,
+            _left_subs: left_subs,
         });
         ix.mark_dirty();
     }
@@ -999,13 +999,16 @@ pub(super) fn commit_index_new_page(
     );
 }
 
-/// Closes the new-entry input once its name is taken (or it was empty).
+/// Closes the new-entry input once its name is taken (or it was empty). The
+/// keys go to the note, unless a click elsewhere has taken them already.
 fn close_new_entry_input(this_ed: &mut Editor, window: &mut Window, cx: &mut Context<Editor>) {
-    if let Some(ix) = &mut this_ed.index_view {
-        ix.new_page = None;
+    let new_page = this_ed.index_view.as_mut().and_then(|ix| {
         ix.mark_dirty();
+        ix.new_page.take()
+    });
+    if new_page.is_none_or(|np| np.input.read(cx).is_focused(window)) || window.focused(cx).is_none() {
+        window.focus(&this_ed.focus, cx);
     }
-    window.focus(&this_ed.focus, cx);
 }
 
 /// The new-entry input a queued create was submitted from.
@@ -1061,9 +1064,8 @@ pub(super) fn named_refusal(name: &str, msg: &str) -> String {
     marklore_core::i18n::tf!("{name}：{e}", name => name, e => msg)
 }
 
-pub(super) fn cancel_index_new_page(
+fn cancel_index_new_page(
     this_ed: &mut Editor,
-    refocus: bool,
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) {
@@ -1076,9 +1078,7 @@ pub(super) fn cancel_index_new_page(
         if let Some(ix) = &mut this_ed.index_view {
             ix.mark_dirty();
         }
-        if refocus {
-            window.focus(&this_ed.focus, cx);
-        }
+        window.focus(&this_ed.focus, cx);
         cx.notify();
     }
 }

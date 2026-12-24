@@ -285,6 +285,89 @@ mod suite {
     }
 
     #[test]
+    fn a_new_page_name_waits_for_another_window_and_a_click_elsewhere_makes_the_page() {
+        let folder = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-index-name-left-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut cx = TestAppContext::single();
+        let view = view_of(&folder, Vec::new());
+        let (ed, vcx) = open_index(&mut cx, folder.join("_目录.md"), "- [A](a.md)\n".into(), view, Mode::Edit);
+        let settle = |vcx: &mut VisualTestContext| {
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+        };
+        let start = |vcx: &mut VisualTestContext, name: &str| {
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    super::super::create::start_index_new_entry(e, NewEntryKind::Page, 0, None, w, cx);
+                    let input = e.index_view.as_ref().unwrap().new_page.as_ref().expect("a page being named").input.clone();
+                    input.update(cx, |field, cx| field.set_text(name, cx));
+                });
+            });
+            settle(vcx);
+        };
+        let click_in_note = |vcx: &mut VisualTestContext| {
+            vcx.update(|w, cx| {
+                let note = ed.read(cx).focus.clone();
+                w.focus(&note, cx);
+            });
+            settle(vcx);
+        };
+        let named = |vcx: &mut VisualTestContext| {
+            vcx.update(|w, cx| {
+                let page = ed.read(cx).index_view.as_ref().unwrap().new_page.as_ref();
+                page.map(|p| (p.input.read(cx).text.to_string(), p.input.read(cx).is_focused(w)))
+            })
+        };
+        vcx.update(|w, _| w.activate_window());
+        vcx.run_until_parked();
+        assert!(vcx.update(|w, _| w.is_window_active()));
+
+        start(vcx, "Next");
+        vcx.deactivate_window();
+        settle(vcx);
+        assert_eq!(named(vcx), Some(("Next".to_string(), true)));
+        vcx.update(|w, _| w.activate_window());
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.simulate_next_frame(cx));
+        settle(vcx);
+        assert_eq!(named(vcx), Some(("Next".to_string(), true)));
+        assert!(!folder.join("Next.md").exists());
+
+        click_in_note(vcx);
+        assert_eq!(named(vcx), None);
+        assert!(folder.join("Next.md").is_file());
+        assert!(vcx.update(|_, cx| ed.read(cx).note_text().contains("[Next](Next.md)")));
+
+        // The click that comes back from the other window counts as well.
+        start(vcx, "Later");
+        vcx.deactivate_window();
+        settle(vcx);
+        click_in_note(vcx);
+        assert_eq!(named(vcx), Some(("Later".to_string(), false)));
+        vcx.update(|w, _| w.activate_window());
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.simulate_next_frame(cx));
+        settle(vcx);
+        assert_eq!(named(vcx), None);
+        assert!(folder.join("Later.md").is_file());
+
+        // Nothing typed: the box closes and nothing is made.
+        start(vcx, "");
+        click_in_note(vcx);
+        assert_eq!(named(vcx), None);
+        let mut made: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|item| item.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != "_目录.md")
+            .collect();
+        made.sort();
+        assert_eq!(made, ["Later.md", "Next.md"]);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn the_settings_are_read_once_for_a_drawing_and_not_for_its_rows() {
         let mut cx = TestAppContext::single();
         let (ed, vcx) = open_pages(&mut cx, 30, Mode::Read);
