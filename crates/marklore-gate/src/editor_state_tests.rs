@@ -231,7 +231,16 @@ mod drag {
     }
 
     fn position(ed: &Editor, path: &TextPath, at: usize) -> Point<Pixels> {
-        let (bounds, layout) = &ed.painted[path];
+        let Some((bounds, layout)) = ed.painted.get(path) else {
+            let mut placed: Vec<_> = ed.painted.keys().map(|p| p.block).collect();
+            placed.sort_unstable();
+            panic!(
+                "{path:?} has no place; in view {:?}, held {:?}, placed {placed:?}, rows with a place {}",
+                ed.list.laid_out_item_range(),
+                ed.list.retained_item_range(),
+                ed.drag.row_ys.len(),
+            );
+        };
         let r = layout.caret_rect(at, false);
         let pos = bounds.origin + r.origin + point(px(1.0), r.size.height * 0.5);
         assert!(ed.effective_drag_viewport().contains(&pos));
@@ -525,6 +534,34 @@ mod drag {
                         }
                     });
                 }
+            });
+        }
+    }
+
+    /// Folding a library folder saves it with the settings, and the open note's
+    /// rows are not painted again: they keep their places for the pointer.
+    #[test]
+    fn a_change_of_the_library_keeps_the_places_of_the_rows() {
+        let text: String = (0..300).map(|i| format!("paragraph number {i} here\n\n")).collect();
+        for mode in [Mode::Edit, Mode::Read] {
+            in_note(&text, mode, |ed, vcx| {
+                let placed = |vcx: &mut gpui::VisualTestContext| {
+                    vcx.update(|_, cx| {
+                        let e = ed.read(cx);
+                        let visible = e.list.laid_out_item_range();
+                        assert!(visible.len() > 5, "{mode:?}: {visible:?}");
+                        visible.clone().filter(|&ix| !e.painted.contains_key(&TextPath::top(ix))).collect::<Vec<_>>()
+                    })
+                };
+                assert_eq!(placed(vcx), [] as [usize; 0], "{mode:?}");
+                let mut next = crate::settings::current();
+                next.library_width = Some(if next.library_width == Some(300) { 310 } else { 300 });
+                next.library_roots = Some(Default::default());
+                crate::settings::set(next.clone());
+                assert_eq!(crate::settings::current(), next);
+                ed.update(vcx, |_, cx| cx.notify());
+                vcx.run_until_parked();
+                assert_eq!(placed(vcx), [] as [usize; 0], "{mode:?}: rows without a place");
             });
         }
     }
