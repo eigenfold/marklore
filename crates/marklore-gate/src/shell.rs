@@ -1069,6 +1069,8 @@ impl Shell {
                 let dest_id = ed.entity_id();
                 let dest_anchor = ed.read(cx).nav_anchor(None);
                 self.nav_history.visit(NavEntry { tab_id: dest_id, anchor: dest_anchor }, origin);
+            } else {
+                self.nav_history.update(origin);
             }
         }
         self.follow_active_tree(cx);
@@ -2987,5 +2989,45 @@ mod tests {
     fn toast_duration_matches_electron_five_and_nine_seconds() {
         assert_eq!(toast_duration_ms(false), 5000);
         assert_eq!(toast_duration_ms(true), 9000);
+    }
+
+    // A note left through the Start tab is found again where it was left.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn back_past_the_start_tab_finds_the_place_in_the_note() {
+        use marklore_core::edit::TextPath;
+        let dir = std::env::temp_dir().join(format!("marklore-back-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.md"), dir.join("b.md"));
+        std::fs::write(&a, "Line.\n\n".repeat(60)).unwrap();
+        std::fs::write(&b, "# B\n").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(Vec::new()), true);
+        shell.update(&mut cx, |s, w, cx| s.open_paths(vec![a.clone()], w, cx)).unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                let ed = s.editor().unwrap().clone();
+                ed.update(cx, |e, _| {
+                    e.caret.path = TextPath::top(40);
+                    e.caret.at = 2;
+                });
+                s.open_start_tab(w, cx);
+                assert!(s.editor().is_none());
+                assert!(s.can_navigate(-1));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell.update(&mut cx, |s, w, cx| s.open_paths(vec![b.clone()], w, cx)).unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.travel_history(-1, w, cx);
+                let e = s.editor().unwrap().read(cx);
+                assert_eq!((e.caret.path.clone(), e.caret.at), (TextPath::top(40), 2));
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

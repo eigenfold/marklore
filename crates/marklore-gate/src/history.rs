@@ -108,7 +108,9 @@ impl NavigationHistory {
         if direction == 0 || self.entries.is_empty() {
             return None;
         }
-        let mut i = self.cursor + direction as isize;
+        // With no note shown (the Start tab) back goes to the note last shown.
+        let from_start = tab_id.is_none() && direction < 0;
+        let mut i = if from_start { self.cursor } else { self.cursor + direction as isize };
         while i >= 0 && (i as usize) < self.entries.len() {
             let idx = i as usize;
             if !current_only || Some(self.entries[idx].tab_id) == tab_id {
@@ -271,6 +273,22 @@ mod tests {
         }
         assert_eq!(small.len(), 3);
         assert_eq!(small.cursor_index(), 2);
+    }
+
+    // On the Start tab the note last shown is one step back, not two.
+    #[test]
+    fn back_without_a_shown_note_goes_to_the_note_last_shown() {
+        let mut h = NavigationHistory::new(200);
+        h.visit(entry(1, 0, None), None);
+        assert!(h.can(-1, None, false));
+        assert_eq!(h.go(-1, None, false).unwrap().tab_id, id(1));
+        assert!(!h.can(-1, Some(id(1)), false));
+
+        h.visit(entry(2, 0, None), None);
+        assert!(!h.can(1, None, false));
+        assert_eq!(h.go(-1, None, false).unwrap().tab_id, id(2));
+        assert_eq!(h.go(-1, Some(entry(2, 0, None)), false).unwrap().tab_id, id(1));
+        assert!(!h.can(-1, None, true));
     }
 
     // A side button reported both as a key and a mouse button counts once.
