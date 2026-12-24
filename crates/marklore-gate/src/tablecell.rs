@@ -583,7 +583,7 @@ impl Editor {
         match axis {
             Axis::Horiz => self.caret.at == if forward { len } else { 0 },
             Axis::Vert => match self.active_layout() {
-                Some((_, lay)) => lay.vertical(self.caret.at, forward, self.upstream).is_none(),
+                Some((_, lay)) => lay.vertical(self.caret.at, forward, self.upstream, None).is_none(),
                 None => true,
             },
         }

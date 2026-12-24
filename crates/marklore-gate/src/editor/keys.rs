@@ -742,22 +742,32 @@ impl Editor {
 
     /// The x (in the window) Up and Down keep: the column the first of them
     /// started from, while the caret stands where the last one left it in
-    /// the note as it was; else the caret's own.
+    /// the note as it was and the text column has not moved; else the
+    /// caret's own.
     pub(crate) fn vertical_x(&self) -> Option<Pixels> {
-        if let Some((x, caret, rev)) = &self.goal_x
+        if let Some((x, column, caret, rev)) = &self.goal_x
             && *caret == self.caret
             && *rev == self.doc_rev
+            && *column == self.text_column()
         {
             return Some(*x);
         }
         self.active_layout().map(|(b, lay)| b.origin.x + lay.caret_rect(self.caret.at, self.upstream).origin.x)
     }
 
+    /// The left edge and the width of the text column, as last laid out.
+    fn text_column(&self) -> (Pixels, Pixels) {
+        let view = self.list.viewport_bounds();
+        let set = px(crate::settings::current().column_width_px(f32::from(self.style.size)));
+        let width = set.min(view.size.width - px(crate::shell_style::space::S6 * 2.0));
+        (view.center().x - width / 2.0, width)
+    }
+
     fn vertical(&mut self, down: bool, select: bool, cx: &mut Context<Self>) {
         let goal = self.vertical_x();
         self.vertical_step(down, select, cx);
         // Every other caret move (`move_to_opts`) and every edit ends it.
-        self.goal_x = goal.map(|x| (x, self.caret.clone(), self.doc_rev));
+        self.goal_x = goal.map(|x| (x, self.text_column(), self.caret.clone(), self.doc_rev));
     }
 
     fn vertical_step(&mut self, down: bool, select: bool, cx: &mut Context<Self>) {
@@ -1400,6 +1410,29 @@ mod tests {
                 });
             })
             .unwrap();
+    }
+
+    /// The column Up and Down keep ends when the text column moves: after
+    /// the window got narrower, Down goes on from where the caret stands.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn the_kept_column_ends_when_the_text_column_moves() {
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let style = crate::editor::state_tests::test_style();
+            Editor::from_text("a.md".into(), "abcdefgh\n\nab\n\nabcdefgh\n".into(), None, style, "test", 100, std::path::PathBuf::new(), cx)
+        });
+        vcx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.move_to(Caret { path: TextPath::top(0), at: 6 }, false, cx)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.vertical(true, false, cx)));
+        vcx.simulate_resize(gpui::size(gpui::px(800.0), gpui::px(700.0)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.vertical(true, false, cx)));
+        let caret = vcx.update(|_, cx| ed.read(cx).caret.clone());
+        assert_eq!((caret.path.block, caret.at), (2, 2));
     }
 
     /// Up and Down, with Shift too, keep the column the first press started
