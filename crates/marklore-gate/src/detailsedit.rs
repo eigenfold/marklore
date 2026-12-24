@@ -725,7 +725,8 @@ impl Editor {
     /// closed; `None` when that changes nothing.
     pub(crate) fn pending_footnote_note_text(&self) -> Option<String> {
         let open = self.raw_block_open.as_ref()?;
-        if !self.doc.is_footnote_def(open) {
+        // Asked at every change: the note is copied only when it matters.
+        if !self.doc.footnote_def_changes_on_close(open) {
             return None;
         }
         let mut closed = self.doc.clone();

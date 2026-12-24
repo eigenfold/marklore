@@ -932,18 +932,29 @@ impl Document {
     /// `footnotes::indented_def`). A definition that is as the file holds it
     /// keeps its bytes. `true` if it changed.
     pub fn close_footnote_def(&mut self, p: &TextPath) -> bool {
-        if !self.is_footnote_def(p) || self.matching_slot(p.block).is_some() {
+        let Some(closed) = self.closed_footnote_def(p) else {
             return false;
+        };
+        if let Some(Block::Raw { source, .. }) = self.node_mut(p) {
+            *source = closed;
         }
-        let Some(Block::Raw { source, .. }) = self.node_mut(p) else {
-            return false;
-        };
-        let Some(closed) = crate::footnotes::indented_def(source) else {
-            return false;
-        };
-        *source = closed;
         self.refresh_ref_defs();
         true
+    }
+
+    /// Whether `close_footnote_def` would change the definition at `p`.
+    pub fn footnote_def_changes_on_close(&self, p: &TextPath) -> bool {
+        self.closed_footnote_def(p).is_some()
+    }
+
+    fn closed_footnote_def(&self, p: &TextPath) -> Option<String> {
+        if !self.is_footnote_def(p) || self.matching_slot(p.block).is_some() {
+            return None;
+        }
+        let Some(Block::Raw { source, .. }) = self.node(p) else {
+            return None;
+        };
+        crate::footnotes::indented_def(source)
     }
 
     fn raw_block_flat(&self, p: &TextPath) -> Option<Flat> {
