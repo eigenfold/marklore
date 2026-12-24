@@ -2755,6 +2755,31 @@ mod tests {
     }
 
     #[test]
+    fn the_caret_skips_definitions_put_back_first_or_after_a_partly_deleted_list() {
+        use crate::edit::{Caret, Landing, TextPath};
+        use crate::select::{SelectionRange, TaskSel};
+        let mut doc = crate::Document::open("- [r]: /url\n  A\n\n[go][r]");
+        doc.blocks[0].block = Block::MathDisplay { tex: String::new() };
+        let (landing, changed) = doc.delete_at_boundary(&Caret { path: TextPath::top(0), at: 0 }, false).unwrap();
+        assert!(changed);
+        assert_eq!(landing, Landing::Caret(Caret { path: TextPath::top(1), at: 0 }));
+        assert_saved_link(&doc, "[r]: /url\n\n[go][r]", "/url");
+
+        let mut doc = crate::Document::open("- A\n- B\n\n* [r]: /url\n  C\n\n[go][r]");
+        let item = |block, i| TextPath { block, steps: vec![Step::List(i, 0)], cell: None };
+        let landing = doc.delete_selection(&SelectionRange {
+            start: Caret { path: item(0, 1), at: 0 },
+            end: Caret { path: item(1, 0), at: 1 },
+            start_before: true,
+            end_after: true,
+            task: TaskSel::None,
+            end_task: TaskSel::None,
+        });
+        assert_eq!(landing, Landing::Caret(Caret { path: TextPath::top(2), at: 0 }));
+        assert_saved_link(&doc, "- A\n\n[r]: /url\n\n[go][r]", "/url");
+    }
+
+    #[test]
     fn a_table_between_edited_items_keeps_a_link_without_text() {
         use crate::edit::{Caret, TextPath};
         for (src, after, want) in [

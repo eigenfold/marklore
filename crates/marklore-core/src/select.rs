@@ -424,14 +424,19 @@ impl Document {
                 }
                 self.apply_task_sel(&b.path, range.end_task);
             }
-            let mut cut = self.remove_covered_blocks(true, &a.path, range.end_after, &b.path, &mut lost);
+            let cut = self.remove_covered_blocks(true, &a.path, range.end_after, &b.path, &mut lost);
             if self.blocks.is_empty() {
                 self.blocks.push(Entry { block: Block::empty_paragraph(), origin: None });
                 return Landing::Caret(Caret { path: TextPath::top(0), at: 0 });
             }
-            let restored = self.restore_used_defs(lost, cut.block);
-            cut.block += restored;
-            return self.land_after_cut(cut, restored);
+            // Before the definitions go back, so that none of them is landed on.
+            let mut landing = self.land_after_cut(cut, 0);
+            let path = match &mut landing {
+                Landing::Caret(caret) => &mut caret.path,
+                Landing::Node(path) => path,
+            };
+            path.block += self.restore_used_defs(lost, path.block);
+            return landing;
         }
         let end_excluded = !range.end_after
             && b.at == 0
