@@ -1547,13 +1547,24 @@ impl SourceView {
         });
     }
 
-    fn drag_to(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    /// The selection's end to the pointer; past the top or bottom edge, to the
+    /// line shown there. While the page scrolls at an edge, only that moves it.
+    fn drag_to(&mut self, mut pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let view = self.list.viewport_bounds();
+        if view.size.height > px(0.0) {
+            let top = (view.top() + self.toolbar_cover).min(view.bottom());
+            pos.y = pos.y.max(top + px(2.0)).min((view.bottom() - px(2.0)).max(top));
+        }
         let hit = self.index_at(pos);
         self.commit_composition(cx);
         if let Some(at) = hit {
             if at != self.buf.head {
+                let reveal = self.reveal;
                 self.buf.move_to(at, true);
                 self.moved(cx);
+                if self.edge_drag.is_some() {
+                    self.reveal = reveal;
+                }
             }
         }
     }
@@ -3095,16 +3106,58 @@ mod tests {
         (src, vcx)
     }
 
+    #[cfg(feature = "shot")]
+    fn frame(vcx: &mut gpui::VisualTestContext) {
+        vcx.executor().advance_clock(std::time::Duration::from_millis(16));
+        vcx.update(|w, cx| w.simulate_next_frame(cx));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+    }
+
+    /// Presses in the view, then holds the button 200 px below its bottom edge.
+    #[cfg(feature = "shot")]
+    fn hold_below(src: &Entity<SourceView>, vcx: &mut gpui::VisualTestContext) {
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        let view = src.read_with(vcx, |s, _| s.list.viewport_bounds());
+        assert!(view.size.height > px(0.0));
+        let m = gpui::Modifiers::default();
+        let from = point(view.left() + px(120.0), view.top() + px(200.0));
+        vcx.simulate_mouse_move(from, None, m);
+        vcx.simulate_mouse_down(from, MouseButton::Left, m);
+        vcx.run_until_parked();
+        vcx.simulate_mouse_move(point(from.x, view.bottom() + px(200.0)), MouseButton::Left, m);
+        vcx.run_until_parked();
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn a_selection_held_past_the_edge_ends_on_a_shown_line_and_the_page_keeps_the_edge_pace() {
+        let mut cx = gpui::TestAppContext::single();
+        let text: String = (0..400).map(|i| format!("line {i}\n")).collect();
+        let (src, vcx) = source_window(&mut cx, &text);
+        hold_below(&src, vcx);
+        for _ in 0..5 {
+            frame(vcx);
+        }
+        let end = |s: &SourceView, at: usize| s.caret_bounds_for_offset(at).expect("a painted line");
+        let pace = crate::input_drag::step(px(200.0), 0.016);
+        for i in 0..10 {
+            let (head, before) = src.read_with(vcx, |s, _| (s.buf.head, end(s, s.buf.head)));
+            frame(vcx);
+            let (after, caret, view) = src.read_with(vcx, |s, _| {
+                (end(s, head), end(s, s.buf.head), s.list.viewport_bounds())
+            });
+            assert!(caret.top() < view.bottom() && caret.bottom() > view.top(), "frame {i}: {caret:?} in {view:?}");
+            let moved = before.top() - after.top();
+            assert!(moved > px(0.0) && moved <= pace + px(1.0), "frame {i}: {moved:?}, pace {pace:?}");
+        }
+    }
+
     #[test]
     #[cfg(feature = "shot")]
     fn a_drag_held_past_the_bottom_edge_keeps_scrolling_until_the_button_is_let_go() {
-        fn frame(vcx: &mut gpui::VisualTestContext) {
-            vcx.executor().advance_clock(std::time::Duration::from_millis(16));
-            vcx.update(|w, cx| w.simulate_next_frame(cx));
-            vcx.run_until_parked();
-            vcx.update(|w, cx| w.draw(cx).clear(cx));
-            vcx.run_until_parked();
-        }
         let mut cx = gpui::TestAppContext::single();
         let text: String = (0..400).map(|i| format!("line {i}\n")).collect();
         let (src, vcx) = source_window(&mut cx, &text);
