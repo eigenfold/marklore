@@ -515,6 +515,19 @@ impl Document {
         1
     }
 
+    /// A lifted paragraph can be the last entry carrying a list's
+    /// definitions. The cut stays at the surviving sibling after them.
+    pub(crate) fn remove_preserving_defs(&mut self, p: &crate::edit::TextPath) -> crate::edit::TextPath {
+        let origin = if p.steps.is_empty() && matches!(self.node(p), Some(Block::Paragraph(_))) {
+            self.blocks[p.block].origin.filter(|&k| matches!(self.slot_node(k), Some(Block::List { .. })))
+        } else {
+            None
+        };
+        let mut cut = self.remove_text_block(p);
+        cut.block += self.rescue_hidden_defs(origin, p.block);
+        cut
+    }
+
     fn resolve_block_unmatched(&self, e: &Entry, origin: Option<usize>, keep_defs: bool) -> Resolved<'_> {
         let text = match origin {
             Some(k) => with_ref_defs_arc(&self.ref_defs, || {
@@ -567,15 +580,25 @@ impl Document {
                 .enumerate()
                 .filter_map(|(j, other)| (other.origin == Some(k)).then_some(j))
                 .collect();
+            let len = |block: &Block| crate::merge::split_len(&slot.node, block);
+            // An item added or deleted since the split moves the others.
+            let whole = members.iter().map(|&j| len(&self.blocks[j].block)).sum::<usize>() == len(&slot.node);
+            let mut at = 0;
             let mut texts = Vec::with_capacity(members.len());
-            let mut present = RefDefs::default();
             for &j in &members {
-                let text = if slot.node == self.blocks[j].block {
+                let block = &self.blocks[j].block;
+                let text = if slot.node == *block {
                     slot_text.to_owned()
+                } else if whole
+                    && let Some(part) = with_ref_defs_arc(&self.ref_defs, || {
+                        crate::merge::merge_split_part(slot_text, &slot.node, block, at)
+                    })
+                {
+                    part
                 } else {
                     self.resolve_block_unmatched(&self.blocks[j], Some(k), false).0.into_owned()
                 };
-                present.extend_from(&crate::refdefs::extract(&text));
+                at += len(block);
                 texts.push(text);
             }
             let target_pos = members
@@ -584,13 +607,15 @@ impl Document {
                 .unwrap_or(0);
             let prefer_before =
                 discriminant(&self.blocks[members[target_pos]].block) != discriminant(&slot.node);
+            let mut target = std::mem::take(&mut texts[target_pos]);
             crate::refdefs::keep_missing_with(
                 slot_text,
                 &slot.node,
-                &mut texts[target_pos],
-                Some(&present),
+                &mut target,
+                Some(&texts),
                 prefer_before,
             );
+            texts[target_pos] = target;
             let map = members.into_iter().zip(texts).collect();
             shared.insert(k, map);
         }

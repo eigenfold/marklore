@@ -1878,27 +1878,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target_str = target_path.to_string_lossy().into_owned();
-        for tab in &self.tabs {
-            let tab_str = tab.path.to_string_lossy();
-            let inside = if is_dir {
-                treeops::is_under(&tab_str, &target_str)
-            } else {
-                treeops::path_key(&tab_str) == treeops::path_key(&target_str)
-            };
-            if inside && tab.has_changes(cx) {
-                let tab_name = tab
-                    .path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                self.show_toast(
-                    tf!("{tab_name} 有未保存的修改，请先保存或关闭", tab_name => tab_name),
-                    false,
-                    cx,
-                );
-                return;
-            }
+        if self.changes_keep_from_trash(target_path, cx) {
+            return;
         }
         self.tree_dialog = Some(TreeDialog::ConfirmTrash {
             target_path: target_path.to_path_buf(),
@@ -2929,21 +2910,6 @@ impl Shell {
         );
     }
 
-    pub(in crate::treedialogs) fn close_trashed_tabs(&mut self, target: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        self.note_peek().clone().update(cx, |pk, cx| pk.on_path_deleted(target, cx));
-        let target_str = target.to_string_lossy().into_owned();
-        let indices: Vec<usize> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, tab)| {
-                (!tab.is_start() && treeops::is_under(&tab.path.to_string_lossy(), &target_str)).then_some(i)
-            })
-            .collect();
-        for ix in indices.into_iter().rev() {
-            self.remove(ix, window, cx);
-        }
-    }
     /// An index create, recycle or restore changed what is at `path`: notes
     /// open there or below forget their saved identity, as after a move.
     pub(crate) fn forget_saved_identities_under(&mut self, path: &Path, cx: &mut Context<Self>) {

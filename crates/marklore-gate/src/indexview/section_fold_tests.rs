@@ -154,3 +154,145 @@ fn an_index_section_with_a_footnote_definition_animates_on_its_first_fold() {
     }
     assert!(frames > 0);
 }
+
+#[cfg(feature = "shot")]
+#[test]
+fn nested_section_fold_keeps_index_row_width_equal_to_rest() {
+    let font = gpui::font("sans");
+    let style = crate::textblock::TextStyle {
+        font: font.clone(),
+        mono: font,
+        size: px(16.0),
+        color: gpui::Hsla::default(),
+        muted: gpui::Hsla::default(),
+        link: gpui::Hsla::default(),
+        code_bg: gpui::Hsla::default(),
+        caret: gpui::Hsla::default(),
+        selection: gpui::Hsla::default(),
+        line_height: 1.7,
+        cjk: "".into(),
+        dpr: 1.0,
+    };
+    let folder = PathBuf::from("Folder");
+    let src = "## Top\n\n### Sub\n\n- [Page A](a.md)\n\n#### Deep\n\n- [Page B](b.md)\n";
+    let mut cx = gpui::TestAppContext::single();
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let (ed, vcx) = cx.add_window_view(move |_, cx| {
+        let mut info = super::FolderInfo::new(folder.clone());
+        info.status = super::LoadStatus::Ready;
+        info.has_presented = true;
+        info.unlisted_meta_loaded = true;
+        info.set_children(
+            ["a.md", "b.md"]
+                .into_iter()
+                .map(|name| super::FolderChild {
+                    name: name.into(),
+                    path: folder.join(name),
+                    directory: false,
+                    title: None,
+                    heading: None,
+                    excerpt: None,
+                    page_count: None,
+                })
+                .collect(),
+        );
+        let mut view = super::IndexViewState::new();
+        view.folder = Some(info);
+        let mut ed = crate::editor::Editor::from_text(
+            folder.join("_目录.md"),
+            src.into(),
+            None,
+            style,
+            "test",
+            100,
+            Default::default(),
+            cx,
+        );
+        ed.index_view = Some(view);
+        ed
+    });
+    vcx.simulate_resize(gpui::size(px(1000.0), px(900.0)));
+    vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Read, w, cx)));
+    vcx.run_until_parked();
+
+    let row_id = |ed: &crate::editor::Editor, title: &str| {
+        ed.index_view
+            .as_ref()
+            .unwrap()
+            .slots
+            .iter()
+            .find_map(|s| match s {
+                IndexSlot::Entry(row) if row.title == title => Some(row.ix_id.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing index row {title}"))
+    };
+    let (id_a, id_b, rest_a, rest_b, sub_ix, deep_ix) = vcx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            let id_a = row_id(e, "Page A");
+            let id_b = row_id(e, "Page B");
+            let (rest_a, rest_b) = {
+                let b = e.index_view.as_ref().unwrap().shot_bounds.borrow();
+                (
+                    *b.rows.get(&id_a).expect("Page A resting bounds"),
+                    *b.rows.get(&id_b).expect("Page B resting bounds"),
+                )
+            };
+            assert!(rest_a.size.width > px(100.0));
+            let map = e.sections();
+            let sub_ix = map.list.iter().position(|s| s.key == "sub").unwrap();
+            let deep_ix = map.list.iter().position(|s| s.key == "deep").unwrap();
+            assert_eq!(e.places[map.list[sub_ix].head].indent, 18.0);
+            assert_eq!(e.places[map.list[deep_ix].head].indent, 36.0);
+            (id_a, id_b, rest_a, rest_b, sub_ix, deep_ix)
+        })
+    });
+
+    // Folding `### Sub` (depth 1, 18 px indent) keeps both rows at resting width and x.
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            e.index_view.as_ref().unwrap().shot_bounds.borrow_mut().rows.clear();
+            e.toggle_section(sub_ix, cx);
+        });
+        w.simulate_next_frame(cx);
+        w.refresh();
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(motion::fold_has_active(ed.entity_id()));
+        let e = ed.read(cx);
+        let b = e.index_view.as_ref().unwrap().shot_bounds.borrow();
+        let fold_a = *b.rows.get(&id_a).expect("Page A bounds while folding Sub");
+        let fold_b = *b.rows.get(&id_b).expect("Page B bounds while folding Sub");
+        assert!((f32::from(fold_a.origin.x) - f32::from(rest_a.origin.x)).abs() < 0.5);
+        assert!((f32::from(fold_a.size.width) - f32::from(rest_a.size.width)).abs() < 0.5);
+        assert!((f32::from(fold_b.origin.x) - f32::from(rest_b.origin.x)).abs() < 0.5);
+        assert!((f32::from(fold_b.size.width) - f32::from(rest_b.size.width)).abs() < 0.5);
+    });
+
+    // Reset and fold `#### Deep` (depth 2, 36 px indent).
+    vcx.update(|_, cx| {
+        motion::fold_finish_all(ed.entity_id(), false);
+        ed.update(cx, |e, cx| e.toggle_section(sub_ix, cx));
+        motion::fold_finish_all(ed.entity_id(), false);
+    });
+    vcx.run_until_parked();
+    vcx.update(|w, cx| {
+        ed.update(cx, |e, cx| {
+            e.index_view.as_ref().unwrap().shot_bounds.borrow_mut().rows.clear();
+            e.toggle_section(deep_ix, cx);
+        });
+        w.simulate_next_frame(cx);
+        w.refresh();
+    });
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        assert!(motion::fold_has_active(ed.entity_id()));
+        let e = ed.read(cx);
+        let b = e.index_view.as_ref().unwrap().shot_bounds.borrow();
+        let fold_b = *b.rows.get(&id_b).expect("Page B bounds while folding Deep");
+        assert!((f32::from(fold_b.origin.x) - f32::from(rest_b.origin.x)).abs() < 0.5);
+        assert!((f32::from(fold_b.size.width) - f32::from(rest_b.size.width)).abs() < 0.5);
+        motion::fold_finish_all(ed.entity_id(), false);
+    });
+}

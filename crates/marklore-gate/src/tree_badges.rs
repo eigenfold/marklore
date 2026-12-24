@@ -764,6 +764,192 @@ impl Tree {
         out.follow_disk |= links_changed;
         out.push(folder, self.badges.recheck(generation, folder, links.iter()));
     }
+
+    pub(super) fn toggle_unlisted_state(&mut self, folder: &Path) {
+        if self.unlisted_open.remove(folder) {
+            self.unlisted_closed.retain(|p| !same_path(p, folder));
+            self.unlisted_closed.insert(folder.to_path_buf());
+        } else {
+            self.unlisted_closed.retain(|p| !same_path(p, folder));
+            self.unlisted_open.insert(folder.to_path_buf());
+        }
+    }
+
+    pub(super) fn reveal_unlisted_on_fetch(&mut self, folder: &Path, target: &Path) {
+        if !self.unlisted_closed.iter().any(|p| same_path(p, folder)) {
+            self.reveal_unlisted_in_folder(folder, target);
+        }
+    }
+
+    pub(super) fn unlisted_revealed(&mut self, parent: &Path, item: &Path) -> bool {
+        let is_listed = self.find_folder_rows(parent).is_some_and(|listing| {
+            listing
+                .entries
+                .iter()
+                .any(|e| same_path(&e.path, item) && !listing.is_unlisted(e))
+        });
+        if !is_listed {
+            self.unlisted_closed.retain(|p| !same_path(p, parent));
+        }
+        self.reveal_unlisted_in_folder(parent, item)
+    }
+
+    pub(super) fn remap_unlisted(&mut self, moves_str: &[(String, String)]) {
+        self.unlisted_open = self
+            .unlisted_open
+            .iter()
+            .map(|p| PathBuf::from(marklore_core::treeops::moved_path_of(&p.to_string_lossy(), moves_str)))
+            .collect();
+        self.unlisted_closed = self
+            .unlisted_closed
+            .iter()
+            .map(|p| PathBuf::from(marklore_core::treeops::moved_path_of(&p.to_string_lossy(), moves_str)))
+            .collect();
+    }
+
+    pub(super) fn retain_unlisted(&mut self) {
+        let roots = &self.roots;
+        let outside = self.outside.as_deref();
+        let keep = |p: &PathBuf| roots.root_for(p).is_some() || outside.is_some_and(|r| p.starts_with(r));
+        self.unlisted_open.retain(keep);
+        self.unlisted_closed.retain(keep);
+    }
+}
+
+fn insert_relative(
+    old: &[library::Entry],
+    new: &mut Vec<library::Entry>,
+    old_ix: usize,
+    entry: library::Entry,
+) {
+    let pos = old[..old_ix]
+        .iter()
+        .rev()
+        .find_map(|prev| {
+            new.iter()
+                .position(|e| same_path(&e.path, &prev.path))
+                .map(|ix| ix + 1)
+        })
+        .or_else(|| {
+            old[old_ix + 1..].iter().find_map(|next| {
+                new.iter().position(|e| same_path(&e.path, &next.path))
+            })
+        })
+        .unwrap_or(new.len());
+    new.insert(pos, entry);
+}
+
+/// Keeps rows from `previous` whose metadata could not be read in `next`,
+/// and logs once for each never-seen entry left out.
+pub(super) fn keep_previous_unreadable(
+    previous: Option<&FolderRows>,
+    next: &mut FolderRows,
+) -> Vec<library::UnreadableEntry> {
+    let unreadable = std::mem::take(&mut next.unreadable);
+    if unreadable.is_empty() {
+        return Vec::new();
+    }
+    let mut kept_entries: Vec<(usize, library::Entry)> = Vec::new();
+    let mut kept_extras: Vec<(usize, library::Entry)> = Vec::new();
+    let mut still_unreadable = Vec::new();
+    let mut logged = Vec::new();
+
+    for item in unreadable {
+        if let Some(prev) = previous
+            && let Some((old_ix, entry)) = prev
+                .entries
+                .iter()
+                .enumerate()
+                .find(|(_, e)| same_path(&e.path, &item.path))
+        {
+            kept_entries.push((old_ix, entry.clone()));
+            continue;
+        }
+        if let Some(prev) = previous
+            && let Some((old_ix, entry)) = prev
+                .extra_notes
+                .iter()
+                .enumerate()
+                .find(|(_, e)| same_path(&e.path, &item.path))
+        {
+            kept_extras.push((old_ix, entry.clone()));
+            continue;
+        }
+        let already_logged = previous.is_some_and(|prev| {
+            prev.unreadable.iter().any(|old| same_path(&old.path, &item.path))
+        });
+        if !already_logged {
+            crate::log(&format!(
+                "tree: skipped unreadable entry {}: {}",
+                marklore_core::paths::display_path(&item.path),
+                item.error
+            ));
+            logged.push(item.clone());
+        }
+        still_unreadable.push(item);
+    }
+
+    if let Some(prev) = previous {
+        kept_entries.sort_by_key(|(old_ix, _)| *old_ix);
+        for (old_ix, entry) in kept_entries {
+            if !next.entries.iter().any(|e| same_path(&e.path, &entry.path)) {
+                insert_relative(&prev.entries, &mut next.entries, old_ix, entry.clone());
+            }
+            if entry.directory {
+                if let Some((_, info)) = prev
+                    .child_indexes
+                    .iter()
+                    .find(|(p, _)| same_path(p, &entry.path))
+                    && !next.child_indexes.keys().any(|p| same_path(p, &entry.path))
+                {
+                    next.child_indexes.insert(entry.path.clone(), info.clone());
+                    if !next.links.child_index_dirs.iter().any(|p| same_path(p, &entry.path)) {
+                        next.links.child_index_dirs.push(entry.path.clone());
+                        next.links.child_index_dirs.sort();
+                    }
+                }
+                if prev.listed_folders.iter().any(|p| same_path(p, &entry.path))
+                    && !next.listed_folders.iter().any(|p| same_path(p, &entry.path))
+                {
+                    next.listed_folders.insert(entry.path.clone());
+                }
+                if let Some((_, links)) = prev
+                    .links
+                    .children
+                    .iter()
+                    .find(|(p, _)| same_path(p, &entry.path))
+                    && !next.links.children.keys().any(|p| same_path(p, &entry.path))
+                {
+                    for link in links {
+                        if prev.links.via_links.contains(&link.key) {
+                            next.links.via_links.insert(link.key.clone());
+                        }
+                    }
+                    next.links.children.insert(entry.path.clone(), links.clone());
+                }
+            }
+            if next.index_name.is_none()
+                && prev
+                    .index_name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&entry.name))
+            {
+                next.index_name = prev.index_name.clone();
+                next.listed = prev.listed.clone();
+                next.index_missing = prev.index_missing;
+                next.heading = prev.heading.clone();
+                next.links.own = prev.links.own.clone();
+            }
+        }
+        kept_extras.sort_by_key(|(old_ix, _)| *old_ix);
+        for (old_ix, entry) in kept_extras {
+            if !next.extra_notes.iter().any(|e| same_path(&e.path, &entry.path)) {
+                insert_relative(&prev.extra_notes, &mut next.extra_notes, old_ix, entry);
+            }
+        }
+    }
+    next.unreadable = still_unreadable;
+    logged
 }
 
 #[cfg(test)]
@@ -1096,5 +1282,92 @@ mod tests {
         assert!(!has_link_ancestor_under(&lib, &normal.join("n.md"), &mut cache));
         assert!(!has_link_ancestor_under(&lib, &outside.join("n.md"), &mut cache));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_seen_entries_keep_their_rows_and_folder_badges() {
+        let dir = PathBuf::from("lib");
+        let mk_entry = |name: &str, directory: bool| library::Entry {
+            path: dir.join(name),
+            name: name.into(),
+            label: name.into(),
+            directory,
+            depth: 0,
+            excerpt: None,
+            page_count: None,
+        };
+        let sub = dir.join("sub");
+        let sub_link = IndexLink {
+            target: sub.join("missing.md"),
+            key: path_key(&sub.join("missing.md")),
+            present: false,
+        };
+        let prev = FolderRows {
+            entries: vec![mk_entry("first.md", false), mk_entry("sub", true), mk_entry("last.md", false)],
+            child_indexes: HashMap::from([(sub.clone(), ("SUMMARY.md".into(), 1))]),
+            listed_folders: HashSet::from([sub.clone()]),
+            links: FolderLinks {
+                children: HashMap::from([(sub.clone(), vec![sub_link.clone()])]),
+                ..FolderLinks::default()
+            },
+            ..FolderRows::default()
+        };
+        let mut next = FolderRows {
+            entries: vec![mk_entry("last.md", false)],
+            unreadable: vec![library::UnreadableEntry {
+                name: "sub".into(),
+                path: sub.clone(),
+                error: "denied".into(),
+            }],
+            ..FolderRows::default()
+        };
+
+        let logged = keep_previous_unreadable(Some(&prev), &mut next);
+        assert!(logged.is_empty());
+        let names: Vec<_> = next.entries.iter().map(|e| e.name.as_str()).collect();
+        // `first.md` was absent from both `entries` and `unreadable`, so it disappears.
+        assert_eq!(names, ["sub", "last.md"]);
+        assert_eq!(next.child_indexes.get(&sub), Some(&("SUMMARY.md".into(), 1)));
+        assert!(next.listed_folders.contains(&sub));
+        assert_eq!(next.links.children.get(&sub), Some(&vec![sub_link]));
+        assert!(next.unreadable.is_empty());
+    }
+
+    #[test]
+    fn unreadable_unseen_entry_is_left_out_and_logged_once() {
+        let dir = PathBuf::from("lib");
+        let mk_entry = |name: &str| library::Entry {
+            path: dir.join(name),
+            name: name.into(),
+            label: name.into(),
+            directory: false,
+            depth: 0,
+            excerpt: None,
+            page_count: None,
+        };
+        let bad = library::UnreadableEntry {
+            name: "bad.md".into(),
+            path: dir.join("bad.md"),
+            error: "denied".into(),
+        };
+        let mut first = FolderRows {
+            entries: vec![mk_entry("kept.md")],
+            unreadable: vec![bad.clone()],
+            ..FolderRows::default()
+        };
+        let logged_first = keep_previous_unreadable(None, &mut first);
+        assert_eq!(logged_first, vec![bad.clone()]);
+        assert_eq!(first.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["kept.md"]);
+        assert_eq!(first.unreadable, vec![bad.clone()]);
+
+        let mut second = FolderRows {
+            entries: vec![mk_entry("kept.md")],
+            unreadable: vec![bad.clone()],
+            ..FolderRows::default()
+        };
+        let logged_second = keep_previous_unreadable(Some(&first), &mut second);
+        assert!(logged_second.is_empty());
+        assert_eq!(second.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["kept.md"]);
+        assert_eq!(second.unreadable, vec![bad]);
     }
 }

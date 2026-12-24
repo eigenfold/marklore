@@ -44,14 +44,19 @@ if (Test-Path -LiteralPath $uninstKey) {
     throw "Marklore Preview is already installed for this user ($uninstKey); run this only on a throwaway machine."
 }
 
-if (-not $WorkDir) {
-    $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
-    $WorkDir = Join-Path $tempRoot ("marklore-smoke-" + [Guid]::NewGuid().ToString("N"))
+$workBase = if ($WorkDir) {
+    $WorkDir
+} elseif ($env:RUNNER_TEMP) {
+    $env:RUNNER_TEMP
+} else {
+    [IO.Path]::GetTempPath()
 }
-$WorkDir = [IO.Path]::GetFullPath($WorkDir)
-New-Item -ItemType Directory -Force $WorkDir | Out-Null
+$workBase = [IO.Path]::GetFullPath($workBase)
+$runDir = Join-Path $workBase ("marklore-smoke-" + [Guid]::NewGuid().ToString("N"))
+if (Test-Path -LiteralPath $runDir) { throw "Smoke test run folder already exists: $runDir" }
+[void][IO.Directory]::CreateDirectory($runDir)
 # A space in the folder name, as in the default "Marklore Preview" install folder.
-$instDir = Join-Path $WorkDir "Marklore Preview"
+$instDir = Join-Path $runDir "Marklore Preview"
 
 $failed = 0
 function Check([string]$name, [bool]$ok, [string]$detail = "") {
@@ -82,9 +87,9 @@ function Wait-Until([int]$seconds, [scriptblock]$cond) {
 # presented frame in its log, asks it to quit through its single-instance pipe
 # and expects it to exit with code 0 within the timeouts.
 function Test-Launch([string]$label, [string]$exe) {
-    $data = Join-Path $WorkDir "data-$label"
+    $data = Join-Path $runDir "data-$label"
     New-Item -ItemType Directory -Force $data | Out-Null
-    $note = Join-Path $WorkDir "note-$label.md"
+    $note = Join-Path $runDir "note-$label.md"
     [IO.File]::WriteAllText($note, "# Smoke test`n`nThe $label copy opens this note.`n")
     $log = Join-Path $data "marklore-gate.log"
     $env:MARKLORE_DATA_DIR = $data
@@ -155,9 +160,9 @@ function Send-McpInitialize([Diagnostics.Process]$proc, [string]$label) {
 }
 
 function Test-McpInitialize([string]$label, [string]$exe) {
-    $data = Join-Path $WorkDir "mcp-$label"
+    $data = Join-Path $runDir "mcp-$label"
     $libraryName = "Notes-$label"
-    $library = Join-Path $WorkDir $libraryName
+    $library = Join-Path $runDir $libraryName
     $store = Join-Path $data 'marklore-gate.ai'
     New-Item -ItemType Directory -Force -Path $store, $library | Out-Null
     [IO.File]::WriteAllText((Join-Path $library 'Test.md'), '# Test')
@@ -226,7 +231,7 @@ function Get-FileId([string]$path) {
 }
 
 try {
-    $portDir = Join-Path $WorkDir "portable"
+    $portDir = Join-Path $runDir "portable"
     Expand-Archive -LiteralPath $zipPath -DestinationPath $portDir
     $portExe = Join-Path $portDir 'Marklore.exe'
     $portMcp = Join-Path $portDir 'marklore-mcp.exe'
@@ -294,7 +299,7 @@ try {
     $prevAppHash = (Get-FileHash -LiteralPath $installedExe).Hash
     $prevMcpHash = (Get-FileHash -LiteralPath $installedMcp).Hash
     # Run a copy with _?= so the exit code belongs to the actual uninstaller.
-    $uninstallCopy = Join-Path $WorkDir $uninstName
+    $uninstallCopy = Join-Path $runDir $uninstName
     Copy-Item -LiteralPath $uninstExe -Destination $uninstallCopy
     (Get-Item -LiteralPath $installedExe).IsReadOnly = $true
     (Get-Item -LiteralPath $uninstExe).IsReadOnly = $true
@@ -359,7 +364,7 @@ try {
     # both programs are there. They go again where nothing could uninstall them,
     # so a watcher keeps note that they had their names.
     foreach ($copy in 'new', 'installed') {
-        $otherDir = Join-Path $WorkDir "stopped-$copy"
+        $otherDir = Join-Path $runDir "stopped-$copy"
         $blocker = Join-Path $otherDir 'LICENSE'
         $programs = 'Marklore.exe', 'marklore-mcp.exe'
         $stopped = $false
@@ -421,7 +426,7 @@ try {
     # 2c. Reinstall silently while marklore-mcp.exe is running with open stdin.
     if (Test-Path -LiteralPath $installedMcp) {
         Set-PreviousPrograms
-        $busyProc = Start-McpProcess $installedMcp (Join-Path $WorkDir "mcp-reinstall")
+        $busyProc = Start-McpProcess $installedMcp (Join-Path $runDir "mcp-reinstall")
         try {
             Send-McpInitialize $busyProc "reinstall"
             $reinstall = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
@@ -476,10 +481,10 @@ try {
         finally { $locked.Dispose() }
         (Get-Item -LiteralPath $backup).IsReadOnly = $false
         $renamedProc = $null
-        $oldProc = Start-McpProcess $backup (Join-Path $WorkDir "mcp-backup")
+        $oldProc = Start-McpProcess $backup (Join-Path $runDir "mcp-backup")
         try {
             Send-McpInitialize $oldProc "update backup"
-            $renamedProc = Start-McpProcess $installedMcp (Join-Path $WorkDir "mcp-renamed")
+            $renamedProc = Start-McpProcess $installedMcp (Join-Path $runDir "mcp-renamed")
             Send-McpInitialize $renamedProc "before rename"
             $renamedBackup = Join-Path $updateDir "previous-mcp-$($renamedProc.Id).exe"
             [IO.File]::Move($installedMcp, $renamedBackup)
@@ -522,7 +527,7 @@ try {
     }
 }
 finally {
-    Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host ("summary: {0} failed" -f $failed)
