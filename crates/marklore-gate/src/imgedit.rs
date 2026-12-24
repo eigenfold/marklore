@@ -7,7 +7,7 @@
 //! `marklore_core::imglayout`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -74,7 +74,7 @@ enum DropTarget {
     Gap(Gap),
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct DropMarker {
     target: DropTarget,
     line: Bounds<Pixels>,
@@ -83,9 +83,20 @@ struct DropMarker {
 struct MoveImage {
     source: ImagePlace,
     start: Point<Pixels>,
+    /// Where the pointer is now.
+    at: Point<Pixels>,
     active: bool,
     marker: Option<DropMarker>,
+    /// The gaps the pointer came to, and whether the image can go there: each is tried on the
+    /// whole note, so only once.
+    tried: RefCell<HashMap<Gap, bool>>,
     doc_rev: u64,
+}
+
+impl MoveImage {
+    fn new(source: ImagePlace, start: Point<Pixels>, doc_rev: u64) -> MoveImage {
+        MoveImage { source, start, at: start, active: false, marker: None, tried: RefCell::default(), doc_rev }
+    }
 }
 
 /// HTML images drawn in the last frame: their block, where, and the width
@@ -435,7 +446,9 @@ impl Editor {
                 }
             }
             let fold_blocks: HashSet<_> = hits_folds.iter().map(|fold| fold.path.block).collect();
-            hits_folds.extend(prev_folds.into_iter().filter(|fold| !fold_blocks.contains(&fold.path.block)));
+            hits_folds.extend(prev_folds.into_iter().filter(|fold| {
+                !fold_blocks.contains(&fold.path.block) && self.shows_body_of(&fold.path)
+            }));
             self.img_edit.folds = hits_folds;
             self.img_edit.dividers = self.image_dividers(&shown);
             self.img_edit.shown = shown;
@@ -458,6 +471,30 @@ impl Editor {
             self.img_edit.moving = None;
             self.set_img_drag_fast(false);
         }
+    }
+
+    /// Whether the body of the fold at `path` is open to view.
+    fn shows_body_of(&self, path: &TextPath) -> bool {
+        !self.doc.is_folded_away(path) && self.doc.fold(path).is_some_and(|fold| !fold.folded)
+    }
+
+    /// Forgets where the bodies of the folds of `block` were drawn: one of them opens or closes.
+    pub(crate) fn forget_fold_rows(&mut self, block: usize) {
+        self.img_edit.folds.retain(|fold| fold.path.block != block);
+    }
+
+    pub(crate) fn is_moving_image(&self) -> bool {
+        self.img_edit.moving.as_ref().is_some_and(|drag| drag.active)
+    }
+
+    /// Puts the drop line where the image would go now that the note may have moved below the
+    /// pointer. Whether that is another place than before.
+    pub(crate) fn follow_note_with_drop_line(&mut self) -> bool {
+        let Some(drag) = self.img_edit.moving.as_ref().filter(|drag| drag.active) else { return false };
+        let marker = self.image_drop_marker(&drag.source, drag.at);
+        let Some(drag) = self.img_edit.moving.as_mut().filter(|drag| drag.marker != marker) else { return false };
+        drag.marker = marker;
+        true
     }
 
     /// The selected image, as long as the image picked still stands there. The box and the bar
@@ -1016,7 +1053,7 @@ impl Editor {
             }
             self.select_image(source.clone(), cx);
             if source.can_drag() {
-                self.img_edit.moving = Some(MoveImage { source, start: pos, active: false, marker: None, doc_rev: self.doc_rev() });
+                self.img_edit.moving = Some(MoveImage::new(source, pos, self.doc_rev()));
                 self.set_img_drag_fast(true);
             }
             return Some(self.focus.clone());
@@ -1076,6 +1113,7 @@ impl Editor {
                 let marker = self.image_drop_marker(&drag.source, pos);
                 if let Some(drag) = self.img_edit.moving.as_mut() {
                     drag.active = true;
+                    drag.at = pos;
                     drag.marker = marker;
                 }
                 cx.notify();
@@ -1095,10 +1133,11 @@ impl Editor {
             return;
         }
         self.set_img_drag_fast(false);
+        let marker = self.img_edit.moving.as_ref().filter(|drag| drag.active)
+            .and_then(|drag| self.image_drop_marker(&drag.source, pos));
         if let Some(drag) = self.img_edit.moving.take() {
             if drag.active {
-                let edit = self.image_drop_marker(&drag.source, pos)
-                    .and_then(|marker| self.image_drop_edit(drag.source, marker.target));
+                let edit = marker.and_then(|marker| self.image_drop_edit(drag.source, marker.target));
                 self.apply_image_layout(edit, cx);
                 cx.notify();
             }
@@ -1159,7 +1198,7 @@ impl Editor {
             .img_edit
             .folds
             .iter()
-            .filter(|fold| !self.doc.is_folded_away(&fold.path) && self.doc.fold(&fold.path).is_some_and(|f| !f.folded))
+            .filter(|fold| self.shows_body_of(&fold.path))
             .filter_map(|fold| {
                 let (top, height) = self.list.item_span_snapped(fold.path.block, self.style.dpr)?;
                 let (first, last) = (top + *fold.edges.first()?, top + *fold.edges.last()?);
@@ -1211,18 +1250,18 @@ impl Editor {
         }
 
         let gap_marker = |gap: Gap, at: Point<Pixels>, width: Pixels| {
-            let target = DropTarget::Gap(gap);
-            // The edit is tried on the whole note: once for each gap the pointer comes to.
-            let tried = self.img_edit.moving.as_ref().is_some_and(|drag| {
-                &drag.source == source
-                    && drag.doc_rev == self.doc_rev()
-                    && drag.marker.as_ref().is_some_and(|marker| marker.target == target)
+            let drag = self.img_edit.moving.as_ref()
+                .filter(|drag| &drag.source == source && drag.doc_rev == self.doc_rev());
+            let known = drag.and_then(|drag| drag.tried.borrow().get(&gap).copied());
+            let moves = known.unwrap_or_else(|| {
+                let moves = self.image_drop_edit(source.clone(), DropTarget::Gap(gap.clone())).is_some();
+                if let Some(drag) = drag {
+                    drag.tried.borrow_mut().insert(gap.clone(), moves);
+                }
+                moves
             });
-            if !tried {
-                self.image_drop_edit(source.clone(), target.clone())?;
-            }
-            Some(DropMarker {
-                target,
+            moves.then(|| DropMarker {
+                target: DropTarget::Gap(gap),
                 line: Bounds::new(point(at.x, at.y - px(DROP_LINE) / 2.0), size(width, px(DROP_LINE))),
             })
         };
@@ -2485,13 +2524,8 @@ mod tests {
                 assert!(ed.apply_image_layout(edit, cx));
                 ed.undo(&crate::editor::Undo, window, cx);
                 ed.select_image(first.clone(), cx);
-                ed.img_edit.moving = Some(MoveImage {
-                    source: first,
-                    start: point(px(10.0), px(10.0)),
-                    active: true,
-                    marker: None,
-                    doc_rev: ed.doc_rev(),
-                });
+                let drag = MoveImage::new(first, point(px(10.0), px(10.0)), ed.doc_rev());
+                ed.img_edit.moving = Some(MoveImage { active: true, ..drag });
                 ed.redo(&crate::editor::Redo, window, cx);
                 assert!(ed.img_edit.moving.is_none());
                 assert!(ed.img_edit.selected.is_none());
@@ -2551,13 +2585,8 @@ mod tests {
                     share: Some(50.0),
                     doc_rev: ed.doc_rev(),
                 });
-                ed.img_edit.moving = Some(MoveImage {
-                    source: first.clone(),
-                    start: point(px(10.0), px(10.0)),
-                    active: true,
-                    marker: None,
-                    doc_rev: ed.doc_rev(),
-                });
+                let drag = MoveImage::new(first.clone(), point(px(10.0), px(10.0)), ed.doc_rev());
+                ed.img_edit.moving = Some(MoveImage { active: true, ..drag });
                 ed.bump_rev();
                 ed.snapshot_images();
                 assert!(ed.img_edit.drag.is_none());
@@ -2711,13 +2740,8 @@ mod tests {
                             .is_some()
                     };
                     ed.select_image(first.clone(), cx);
-                    ed.img_edit.moving = Some(MoveImage {
-                        source: first.clone(),
-                        start: point(left + px(50.0), top + px(40.0)),
-                        active: true,
-                        marker: None,
-                        doc_rev: ed.doc_rev(),
-                    });
+                    let drag = MoveImage::new(first.clone(), point(left + px(50.0), top + px(40.0)), ed.doc_rev());
+                    ed.img_edit.moving = Some(MoveImage { active: true, ..drag });
                     assert!(would_move(ed));
 
                     assert!(ed.delete_selection_and_land(cx));
@@ -4076,6 +4100,75 @@ mod tests {
         assert!(marked[0].is_none(), "its own place");
         assert!(marks(&marked[1], Gap::in_note(2)));
         assert_eq!(text, "Start\n\n<details open>\n<summary>S</summary>\n\nOne\n\nTwo\n\n</details>\n\n![A](a.png)\n\nEnd\n");
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_drop_line_follows_the_note_that_scrolls_below_the_pointer() {
+        use gpui::Modifiers;
+
+        let texts: String = (0..60).map(|k| format!("\nText {k}\n")).collect();
+        let mut cx = gpui::TestAppContext::single();
+        let (editor, win) = drawn_editor(&format!("Start\n\n![A](a.png)\n{texts}"), &mut cx);
+        let mut vcx = gpui::VisualTestContext::from_window(win, &cx);
+        vcx.update(|window, _| window.activate_window());
+        for _ in 0..2 {
+            vcx.run_until_parked();
+            vcx.update(|window, _| window.refresh());
+        }
+        vcx.run_until_parked();
+        let (from, own, to) = vcx.update(|_, cx| {
+            let ed = editor.read(cx);
+            let bottom = |block| ed.list.bounds_for_item(block).expect("a block on the page").bottom() - px(1.0);
+            (ed.shown_images()[0].bounds.center(), point(mid_x(ed), bottom(0)), point(mid_x(ed), bottom(4)))
+        });
+        vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(own, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let moving = editor.read(cx).img_edit.moving.as_ref().expect("a drag");
+            assert!(moving.marker.is_none(), "its own place");
+            assert_eq!(moving.tried.borrow().get(&Gap::in_note(1)), Some(&false), "refused once and for all");
+        });
+        vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        let marker = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| editor.read(cx).img_edit.moving.as_ref().expect("a drag").marker.clone())
+        };
+        assert!(marks(&marker(&mut vcx), Gap::in_note(5)));
+        vcx.update(|_, cx| editor.update(cx, |ed, cx| {
+            let step = ed.list.bounds_for_item(6).unwrap().top() - ed.list.bounds_for_item(4).unwrap().top();
+            ed.list.scroll_by(step);
+            cx.notify();
+        }));
+        vcx.run_until_parked();
+        let scrolled = marker(&mut vcx);
+        assert!(marks(&scrolled, Gap::in_note(7)));
+        vcx.update(|_, cx| {
+            let below = editor.read(cx).list.bounds_for_item(6).expect("the block now below the pointer");
+            assert!((scrolled.unwrap().line.center().y - below.bottom()).abs() < px(0.1));
+        });
+        vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        let text = vcx.update(|_, cx| editor.read(cx).file_text());
+        assert!(text.contains("Text 4\n\n![A](a.png)\n\nText 5\n"), "{text}");
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_fold_that_closes_forgets_where_its_body_was() {
+        let src = "Start\n\n<details open>\n<summary>S</summary>\n\nOne\n\n</details>\n\n![A](a.png)\n";
+        let mut cx = gpui::TestAppContext::single();
+        let (editor, win) = drawn_editor(src, &mut cx);
+        let mut vcx = gpui::VisualTestContext::from_window(win, &cx);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| editor.update(cx, |ed, cx| {
+            assert_eq!(ed.img_edit.folds.len(), 1);
+            for _ in 0..2 {
+                ed.toggle_fold(&TextPath::top(1), cx);
+                assert!(ed.img_edit.folds.is_empty());
+            }
+        }));
     }
 
     #[cfg(feature = "shot")]

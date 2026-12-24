@@ -496,6 +496,7 @@ impl Render for Editor {
         }
         let t_render = crate::trace::begin();
         self.snapshot_images();
+        self.follow_note_with_drop_line();
         self.modes.end_preview_press();
         #[cfg(feature = "shot")]
         crate::diagram_view::prune_invisible_paint_state(cx.entity_id(), self.doc_rev);
@@ -1261,6 +1262,9 @@ impl Render for Editor {
                                 e.sync_hit_geometry(window.scale_factor(), true);
                                 e.sync_math_pop_anchor(window, ecx);
                                 e.snapshot_images();
+                                if e.follow_note_with_drop_line() {
+                                    window.request_animation_frame();
+                                }
                                 e.last_post_img_state = (e.image_editing(), crate::settings::revision());
                                 #[cfg(all(test, feature = "shot"))]
                                 crate::modes::note_painted_frame(post.entity_id(), e);

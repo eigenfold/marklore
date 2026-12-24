@@ -491,6 +491,7 @@ impl Editor {
         if !self.doc.set_folded(fold_path, next_folded) {
             return;
         }
+        self.forget_fold_rows(fold_path.block);
         if next_folded {
             self.clear_folded_image(cx);
         }
