@@ -877,6 +877,8 @@ impl Editor {
         self.prop_card.source_open = Some(block);
         self.stored_marks = None;
         self.anchor = None;
+        self.block_gap = None;
+        self.quote_gap = None;
         self.caret = Caret { path: p, at: 0 };
         self.active = None;
         self.upstream = false;

@@ -452,7 +452,7 @@ impl Editor {
         }
     }
 
-    fn handle_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn handle_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.try_index_tab(back, cx) { return; }
         if self.marked.is_some() {
             return;
@@ -492,12 +492,16 @@ impl Editor {
     fn list_level(&mut self, sink: bool, cx: &mut Context<Self>) -> bool {
         let a = self.anchor.clone().unwrap_or_else(|| self.caret.clone());
         let snap = self.snapshot();
+        let gap = self.gap_at_caret();
         let moved = if sink { self.doc.indent_range(&a, &self.caret) } else { self.doc.outdent_range(&a, &self.caret) };
         if let Some((na, nc)) = moved {
             self.push_undo(snap);
             let block = self.caret.path.block;
             self.anchor = self.anchor.is_some().then_some(na);
             self.caret = nc;
+            // The place beside a block goes along with the block.
+            self.block_gap = gap.map(|(_, after)| (self.caret.path.clone(), after));
+            self.drop_stray_gap();
             self.edited(block, cx);
             true
         } else {
@@ -736,6 +740,11 @@ impl Editor {
                 self.node_sel = None;
                 self.block_gap = Some((p, forward));
                 self.step_from_block_gap(forward, cx);
+                // Nothing further on: the caret goes to the block it is beside.
+                if let Some((p, _)) = &self.block_gap {
+                    self.caret = Caret { path: p.clone(), at: 0 };
+                    self.active = None;
+                }
             }
         }
         true

@@ -481,6 +481,7 @@ impl Editor {
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _editor_lease = enter_editor_lease();
+        self.gap_at_caret();
         if self.editable {
             self.reveal_caret_fold();
         }

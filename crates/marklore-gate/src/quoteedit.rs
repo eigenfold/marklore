@@ -947,7 +947,7 @@ impl Editor {
     }
 
     pub(crate) fn materialize_block_gap(&mut self) -> Option<usize> {
-        let (gp, after) = self.block_gap.clone()?;
+        let (gp, after) = self.gap_at_caret()?;
         // The undo step keeps the gap, so undo puts the caret back there.
         self.checkpoint_isolated();
         self.block_gap = None;
