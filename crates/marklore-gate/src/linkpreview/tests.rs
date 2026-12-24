@@ -886,6 +886,12 @@ mod suite {
         show_and_open(vcx, "#here", false);
         assert!(notes.borrow().is_empty());
         assert_eq!(links.borrow_mut().pop(), Some((host_file.clone(), "#here".to_string())));
+        // So does a link to a note that does not exist, in a folder below: not resolved again from there.
+        for pinned in [false, true] {
+            show_and_open(vcx, "sub/missing.md", pinned);
+            assert!(notes.borrow().is_empty(), "pinned={pinned}");
+            assert_eq!(links.borrow_mut().pop(), Some((host_file.clone(), "sub/missing.md".to_string())), "pinned={pinned}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
