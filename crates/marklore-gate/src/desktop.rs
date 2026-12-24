@@ -2224,8 +2224,7 @@ impl crate::shell::Shell {
     }
 
     /// Downloads, checks and puts the new version in place, then restarts as
-    /// Electron's one click does; with unsaved notes it waits for "立即重启"
-    /// or the next start.
+    /// Electron's one click does; unsaved notes come back as drafts.
     pub(crate) fn download_update(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         let status = &mut self.desktop.status.update;
         let Some(release) = status.offer().cloned().filter(|_| !status.busy() && status.ready.is_none()) else {
@@ -2283,11 +2282,20 @@ impl crate::shell::Shell {
         self.restart_for_update(window, cx);
     }
 
-    /// Restarts on the version put in place, keeping dirty tabs as recovery drafts.
-    pub(crate) fn restart_for_update(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> bool {
+    /// Takes in what is typed, then restarts on the version put in place. A
+    /// title typed on an index page starts its rename only after this call, so
+    /// the restart is decided after that: it waits for a rename under way.
+    pub(crate) fn restart_for_update(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         if let Some(editor) = self.editor() {
             editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
         }
+        cx.defer_in(window, |shell, window, cx| {
+            shell.restart_when_saved(window, cx);
+        });
+    }
+
+    /// Restarts unless files are being written, keeping dirty tabs as recovery drafts.
+    pub(crate) fn restart_when_saved(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> bool {
         let save_busy = self.has_pending_save_close() || self.tree_ops_busy();
         let has_dirty = self.tabs.iter().any(|tab| tab.has_changes(cx));
         match decide_update_restart(
@@ -3101,27 +3109,37 @@ mod tests {
                     ed.prop_value_input.update(cx, |input, cx| input.set_text("draft", cx));
                 });
 
-                // A save is still running, so the new version has to wait.
-                s.set_save_close_active(true);
+                // A save begins with what is taken in, so the new version has to wait.
+                let saving = cx.entity();
+                window.defer(cx, move |_, cx| saving.update(cx, |s, _| s.set_save_close_active(true)));
                 s.finish_download("99.0.0".into(), window, cx);
                 assert!(editor.read(cx).note_text().contains("status: draft"));
                 assert_eq!(s.desktop.status.update.ready.as_deref(), Some("99.0.0"));
-                let toast = |s: &crate::shell::Shell| s.toast.as_ref().map(|t| t.message.clone());
+            });
+        });
+        vcx.run_until_parked();
+        let toast = |s: &crate::shell::Shell| s.toast.as_ref().map(|t| t.message.clone());
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
                 assert_eq!(toast(s).as_deref(), Some("文件正在保存，请完成后再重新启动"));
-
-                // Nothing else to tell: the first message stays.
                 s.set_save_close_active(false);
                 s.desktop.status.portable_busy = true;
                 s.finish_download("99.0.0".into(), window, cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                // Nothing else to tell: the first message stays.
                 assert_eq!(toast(s).as_deref(), Some("v99.0.0 已下载，重新启动后生效"));
-
-                // Nothing in the way: the place of the window is kept before it restarts.
                 crate::settings::set(crate::settings::Settings { window_bounds: None, ..crate::settings::current() });
                 s.desktop.status.portable_busy = false;
                 s.restart_for_update(window, cx);
-                assert!(crate::settings::current().window_bounds.is_some());
             });
         });
+        vcx.run_until_parked();
+        // Nothing in the way: the place of the window is kept before it restarts.
+        vcx.update(|_, _| assert!(crate::settings::current().window_bounds.is_some()));
         let _ = std::fs::remove_file(saved_settings);
     }
 
