@@ -775,6 +775,32 @@ pub(crate) struct HeadingEntry {
     pub(crate) label_html: String,
 }
 
+/// What an exported page may say of a picture's address. One that begins at a
+/// drive, the root or a network share gives only its file name: the folders on
+/// the way are nobody else's business.
+fn page_src(src: &str) -> String {
+    let path = crate::images::percent_decode(src.trim().trim_start_matches('<').trim_end_matches('>'));
+    let drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    let file = path.get(..5).is_some_and(|head| head.eq_ignore_ascii_case("file:"));
+    if drive || file || path.starts_with(['/', '\\']) {
+        path.rsplit(['/', '\\']).next().unwrap_or_default().to_string()
+    } else {
+        src.to_string()
+    }
+}
+
+/// `src` without the `user:password@` that may stand before its host.
+fn without_login(src: &str) -> String {
+    let Some(start) = src.find("//").or_else(|| src.find("\\\\")).map(|at| at + 2) else {
+        return src.to_string();
+    };
+    let end = src[start..].find(['/', '\\']).map_or(src.len(), |at| start + at);
+    match src[start..end].rfind('@') {
+        Some(at) if src[start..start + at].contains(':') => format!("{}{}", &src[..start], &src[start + at + 1..]),
+        _ => src.to_string(),
+    }
+}
+
 pub(crate) fn is_unc_target(raw: &str) -> bool {
     let s = crate::images::percent_decode(raw.trim());
     let mut trimmed = s.trim();
@@ -845,10 +871,25 @@ impl<'a> ExportContext<'a> {
         self.warnings.push(msg);
     }
 
-    /// Stands `msg` in for a picture whose file is too large or cannot be read.
-    fn leave_out_image(&mut self, msg: String) -> String {
-        let shown = msg.clone();
-        self.leave_out_image_as(msg, &shown)
+    /// Stands what `say` makes of its address in for a picture whose file is
+    /// too large or cannot be read.
+    fn leave_out_image(&mut self, src: &str, say: impl Fn(&str) -> String) -> String {
+        self.leave_out_image_as(say(src), &say(&page_src(src)))
+    }
+
+    /// Notes why the picture `spec` is left out, for one whose address leads
+    /// nowhere. The page shows its description, or the reason without one.
+    fn leave_out_unusable_image(&mut self, spec: &ImageSpec, reason: &str) -> String {
+        let src = spec.src.trim();
+        let is_data = src.get(..5).is_some_and(|head| head.eq_ignore_ascii_case("data:"));
+        let name = if is_data || src.len() > 300 { spec.alt.clone() } else { without_login(src) };
+        let msg = if name.is_empty() {
+            reason.to_string()
+        } else {
+            tf!("{lbl}：{msg}", lbl => name, msg => reason)
+        };
+        let shown = if spec.alt.is_empty() { reason } else { &spec.alt };
+        self.leave_out_image_as(msg, shown)
     }
 
     /// Notes with `msg`, which names its file, that a picture is left out; the
@@ -868,9 +909,9 @@ impl<'a> ExportContext<'a> {
         height: Option<&str>,
     ) -> Result<String, ExportError> {
         if is_unc_target(&spec.src) {
-            let msg = tf!("暂不支持网络共享路径图片：{}", spec.src);
+            let msg = tf!("暂不支持网络共享路径图片：{}", without_login(&spec.src));
             let shown = if spec.alt.is_empty() {
-                msg.clone()
+                tf!("暂不支持网络共享路径图片：{}", page_src(&spec.src))
             } else {
                 tf!("{}（暂不支持网络共享路径图片）", spec.alt)
             };
@@ -881,13 +922,7 @@ impl<'a> ExportContext<'a> {
         let (src_url, cached_css_w, is_external) = match source {
             ImageSource::Local(path) => {
                 if self.opts.note_path.is_none() && !path.is_absolute() {
-                    let msg = if spec.alt.is_empty() {
-                        t("有一张图片无法嵌入（未保存的笔记）").to_string()
-                    } else {
-                        spec.alt.clone()
-                    };
-                    self.push_warning(msg.clone());
-                    return Ok(format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&msg)));
+                    return Ok(self.leave_out_unusable_image(spec, t("有一张图片无法嵌入（未保存的笔记）")));
                 }
                 let canonical = if let Some((grants, lib_roots)) = self.image_auth {
                     let note_dir = self
@@ -902,22 +937,26 @@ impl<'a> ExportContext<'a> {
                         Ok(_) => {
                             let msg = tf!("未授权访问图片：{}", spec.src);
                             let shown = if spec.alt.is_empty() {
-                                msg.clone()
+                                tf!("未授权访问图片：{}", page_src(&spec.src))
                             } else {
                                 tf!("{}（未授权访问图片）", spec.alt)
                             };
                             return Ok(self.leave_out_image_as(msg, &shown));
                         }
                         Err(LocalImageError::FileTypeOrSize) => {
-                            return Ok(self.leave_out_image(tf!("单张导出图片上限为 20 MB：{}", spec.src)));
+                            return Ok(self.leave_out_image(&spec.src, |src| tf!("单张导出图片上限为 20 MB：{}", src)));
                         }
                         // Only the kind of error is known, for which there are no words but Rust's own.
                         Err(LocalImageError::Io(_)) => {
-                            return Ok(self.leave_out_image(tf!("读取导出图片失败：{}", spec.src)));
+                            return Ok(self.leave_out_image(&spec.src, |src| tf!("读取导出图片失败：{}", src)));
                         }
                         Err(LocalImageError::Missing | LocalImageError::Extension) => {
                             let msg = tf!("找不到或不支持的图片：{}", spec.src);
-                            let shown = if spec.alt.is_empty() { msg.clone() } else { spec.alt.clone() };
+                            let shown = if spec.alt.is_empty() {
+                                tf!("找不到或不支持的图片：{}", page_src(&spec.src))
+                            } else {
+                                spec.alt.clone()
+                            };
                             return Ok(self.leave_out_image_as(msg, &shown));
                         }
                     }
@@ -941,20 +980,26 @@ impl<'a> ExportContext<'a> {
                     }
                     let Ok(meta) = fs::metadata(&canonical) else {
                         let msg = tf!("找不到图片：{}", spec.src);
-                        let shown = if spec.alt.is_empty() { msg.clone() } else { spec.alt.clone() };
+                        let shown = if spec.alt.is_empty() {
+                            tf!("找不到图片：{}", page_src(&spec.src))
+                        } else {
+                            spec.alt.clone()
+                        };
                         return Ok(self.leave_out_image_as(msg, &shown));
                     };
                     if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES as u64 {
-                        return Ok(self.leave_out_image(tf!("单张导出图片上限为 20 MB：{}", spec.src)));
+                        return Ok(self.leave_out_image(&spec.src, |src| tf!("单张导出图片上限为 20 MB：{}", src)));
                     }
                     let bytes = match fs::read(&canonical) {
                         Ok(b) => b,
                         Err(e) => {
-                            return Ok(self.leave_out_image(tf!("读取导出图片失败：{}", format!("{}: {e}", spec.src))));
+                            return Ok(self.leave_out_image(&spec.src, |src| {
+                                tf!("读取导出图片失败：{}", format!("{src}: {e}"))
+                            }));
                         }
                     };
                     if bytes.len() > MAX_IMAGE_BYTES {
-                        return Ok(self.leave_out_image(tf!("导出图片过大：{}", spec.src)));
+                        return Ok(self.leave_out_image(&spec.src, |src| tf!("导出图片过大：{}", src)));
                     }
                     let mime = mime_for_ext(&canonical).unwrap_or("application/octet-stream");
                     let density = image_density(&bytes);
@@ -1031,29 +1076,17 @@ impl<'a> ExportContext<'a> {
                     match svg_res {
                         Ok(bytes) => {
                             if bytes.len() > MAX_IMAGE_BYTES {
-                                return Ok(self.leave_out_image(tf!("导出图片过大：{}", spec.src)));
+                                return Ok(self.leave_out_unusable_image(spec, t("导出图片过大")));
                             }
                             let b64 = base64_encode(&bytes);
                             (format!("data:image/svg+xml;base64,{b64}"), None, false)
                         }
                         Err(svg_reason) => {
-                            let label = if spec.alt.is_empty() {
-                                svg_reason.to_string()
-                            } else {
-                                spec.alt.clone()
-                            };
-                            self.push_warning(label.clone());
-                            return Ok(format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&label)));
+                            return Ok(self.leave_out_unusable_image(spec, svg_reason));
                         }
                     }
                 } else {
-                    let label = if spec.alt.is_empty() {
-                        reason.to_string()
-                    } else {
-                        spec.alt.clone()
-                    };
-                    self.push_warning(label.clone());
-                    return Ok(format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&label)));
+                    return Ok(self.leave_out_unusable_image(spec, reason));
                 }
             }
         };
@@ -3217,6 +3250,29 @@ mod tests {
     }
 
     #[test]
+    fn a_page_names_a_picture_without_its_folders_or_a_login() {
+        for (src, page) in [
+            ("D:\\Work\\plan\\big.png", "big.png"),
+            ("<D:/Work/big one.png>", "big one.png"),
+            ("file:///D:/Work/big.png", "big.png"),
+            ("/srv/work/big.png", "big.png"),
+            ("//host/share/big.png", "big.png"),
+            ("img/big.png", "img/big.png"),
+            ("../a%20b.png", "../a%20b.png"),
+        ] {
+            assert_eq!(page_src(src), page, "{src}");
+        }
+        for (src, message) in [
+            ("//me:secret@host/share/a.png", "//host/share/a.png"),
+            ("\\\\me:secret@host\\share\\a.png", "\\\\host\\share\\a.png"),
+            ("//host@8443/share/a.png", "//host@8443/share/a.png"),
+            ("img/a@2x.png", "img/a@2x.png"),
+        ] {
+            assert_eq!(without_login(src), message, "{src}");
+        }
+    }
+
+    #[test]
     fn one_note_leaves_out_a_picture_over_the_limit_and_names_it_first() {
         let dir = std::env::temp_dir().join(format!("marklore-export-large-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -3243,6 +3299,18 @@ mod tests {
 
         let res = export("![H](huge.png)\n").unwrap();
         assert_eq!(res.warnings, ["单张导出图片上限为 20 MB：huge.png"]);
+
+        // The message says where a picture lies, the page only what it is called.
+        let full = dir.join("big.png").to_string_lossy().replace('\\', "/");
+        let res = export(&format!("![B](<{full}>)\n")).unwrap();
+        assert_eq!(res.warnings, [format!("单张导出图片上限为 20 MB：{full}")]);
+        assert!(res.html.contains(&format!(r#"<span class="export-image-note">{named}</span>"#)));
+        assert!(!res.html.contains(&full));
+
+        // One that leads nowhere is named with the reason, before the others.
+        let res = export("![remote](https://example.com/a.png)\n\n![Chart](notes.txt)\n").unwrap();
+        assert!(res.html.contains(r#"<span class="export-image-note">Chart</span>"#));
+        assert_eq!(res.warnings, ["notes.txt：不支持的图片类型", "remote（远程图片默认禁用）"]);
 
         // Four pictures just under the limit are too much for one page.
         let err = export(&"![N](near.png)\n\n".repeat(4)).unwrap_err();
