@@ -1975,8 +1975,11 @@ impl Render for SourceView {
                 }
             }))
             .on_action(cx.listener(|v, _: &Enter, _, cx| {
-                if v.plain_text || v.buf.has_sel() || !v.markdown_key(|b| crate::sourceedit::continue_markup(&b.text, b.head, b.eol), cx) {
+                if v.plain_text || v.buf.has_sel() {
                     v.insert_recorded("\n", cx);
+                } else if !v.markdown_key(|b| crate::sourceedit::continue_markup(&b.text, b.head, b.eol), cx) {
+                    let line_break = format!("\n{}", crate::sourceedit::leading_blanks(&v.buf.text, v.buf.head));
+                    v.insert_recorded(&line_break, cx);
                 }
             }))
             .on_action(cx.listener(|v, _: &ShiftEnter, _, cx| v.insert_recorded("\n", cx)))
@@ -2986,6 +2989,51 @@ mod tests {
             Bounds::new(point(px(40.0), px(120.0)), size(px(10.0), px(20.0))),
             Bounds::new(point(px(0.0), px(80.0)), size(px(800.0), px(0.0)))
         ));
+    }
+
+    /// A note opened in the source view of a window, the source focused.
+    #[cfg(feature = "shot")]
+    fn source_window<'a>(cx: &'a mut gpui::TestAppContext, text: &str) -> (Entity<SourceView>, &'a mut gpui::VisualTestContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let text = text.to_string();
+        let (ed, vcx) = cx.add_window_view(move |_, cx| {
+            Editor::from_text("a.md".into(), text, None, crate::editor::state_tests::test_style(), "test", 100, Default::default(), cx)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Source, w, cx)));
+        vcx.run_until_parked();
+        let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+        (src, vcx)
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn enter_in_code_or_on_an_indented_line_keeps_the_indent_up_to_the_caret() {
+        let text = "```\nfn f() {\n    return x\n```\n\n\tplain\n";
+        for (at, want, caret) in [
+            // End of the code line: the new line starts with its four spaces.
+            ("    return x", "```\nfn f() {\n    return x\n    \n```\n\n\tplain\n", "    return x\n    ".len()),
+            // In the middle of its indent: only the blanks before the caret.
+            ("  return x", "```\nfn f() {\n  \n    return x\n```\n\n\tplain\n", "  \n  ".len()),
+            // An indented plain line, a tab.
+            ("\tplain", "```\nfn f() {\n    return x\n```\n\n\tplain\n\t\n", "\tplain\n\t".len()),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let (src, vcx) = source_window(&mut cx, text);
+            let line = text.find(at).unwrap();
+            let pos = if at.starts_with("  r") { line } else { line + at.len() };
+            let start = text[..line].rfind('\n').map_or(0, |i| i + 1);
+            src.update(vcx, |s, cx| s.go(pos, false, cx));
+            vcx.dispatch_action(Enter);
+            src.read_with(vcx, |s, _| {
+                assert_eq!(s.text(), want, "{at:?}");
+                assert_eq!(s.buf.head, start + caret, "{at:?}");
+                assert!(!s.buf.has_sel());
+            });
+            // One undo step takes it back.
+            vcx.dispatch_action(Undo);
+            assert_eq!(src.read_with(vcx, |s, _| s.text().to_string()), text, "{at:?}");
+        }
     }
 }
 
