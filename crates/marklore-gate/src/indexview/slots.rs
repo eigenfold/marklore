@@ -1253,6 +1253,8 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
         )
     };
     if rebuilt {
+        // Its glide would go on among the old rows.
+        this_ed.smooth_scroll.cancel();
         this_ed.smooth_scroll = Rc::new(crate::smooth_scroll::SmoothScroller::new(
             this_ed.list.clone(),
             cx.weak_entity(),

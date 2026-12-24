@@ -615,6 +615,7 @@ impl SourceView {
     pub fn set_style(&mut self, style: TextStyle) {
         if style.size != self.style.size || style.mono.family != self.style.mono.family {
             self.shaped.borrow_mut().clear();
+            self.stop_scrolling();
             self.list.remeasure();
         }
         self.style = style;
@@ -664,10 +665,11 @@ impl SourceView {
     }
 
     /// Ends the page's glide and lets go of its scrollbar thumb: either would
-    /// pull the page back from where it is put next.
-    pub(crate) fn stop_scrolling(&self) {
+    /// pull the page back from where it is put next. Whether a thumb was held
+    /// ([`crate::scrollbar::Scrollbar::cancel`]).
+    pub(crate) fn stop_scrolling(&self) -> bool {
         self.smooth.cancel();
-        self.scrollbar.cancel(&self.list);
+        self.scrollbar.cancel(&self.list)
     }
 
     /// Puts the page at `top`; every jump goes through here.
@@ -1764,7 +1766,8 @@ impl SourceView {
                         self.reveal = false;
                         self.reveal_center = false;
                         self.reveal_tries = 0;
-                        self.find_reveal = None;
+                        // A match stepped to stays in view: a glide would carry it out.
+                        let found = self.find_reveal.take().is_some();
                         let margin = look.line_h * MARGIN_LINES;
                         let shift = crate::smooth_scroll::bring_into_view_shift(
                             word_top,
@@ -1773,8 +1776,10 @@ impl SourceView {
                             view.bottom(),
                             margin,
                         );
-                        if shift != px(0.0) {
+                        if shift != px(0.0) || found {
                             self.stop_for_reveal();
+                        }
+                        if shift != px(0.0) {
                             self.list.scroll_by(shift);
                             window.request_animation_frame();
                         }

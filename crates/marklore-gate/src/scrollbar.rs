@@ -90,6 +90,8 @@ struct ScrollbarProps {
     list: ListState,
     ink: Hsla,
     smooth: Rc<SmoothScroller>,
+    /// [`Scrollbar::cancels`]: a thumb let go from outside is drawn again.
+    cancels: u64,
 }
 
 impl PartialEq for ScrollbarProps {
@@ -97,6 +99,7 @@ impl PartialEq for ScrollbarProps {
         Rc::ptr_eq(&self.sb, &other.sb)
             && self.ink == other.ink
             && Rc::ptr_eq(&self.smooth, &other.smooth)
+            && self.cancels == other.cancels
     }
 }
 
@@ -148,6 +151,8 @@ pub struct Scrollbar {
     last_center_x: Cell<Pixels>,
     /// Single pending REST re-aim timer (cancelled/replaced on re-arm or drag end).
     rest_task: Cell<Option<Task<()>>>,
+    /// How many drags [`Scrollbar::cancel`] has ended.
+    cancels: Cell<u64>,
 }
 
 impl Default for Scrollbar {
@@ -160,18 +165,24 @@ impl Default for Scrollbar {
             last_thumb: Cell::new(None),
             last_center_x: Cell::new(px(0.0)),
             rest_task: Cell::new(None),
+            cancels: Cell::new(0),
         }
     }
 }
 
 impl Scrollbar {
     /// Cancels an active thumb drag (for example when zoom changes item heights).
-    pub fn cancel(&self, list: &ListState) {
+    /// Whether there was one: the view that holds the scrollbar then has to be
+    /// drawn again, or the thumb keeps its held look.
+    pub fn cancel(&self, list: &ListState) -> bool {
         self.track.set(None);
         self.rest_task.set(None);
-        if self.held.take().is_some() {
+        let held = self.held.take().is_some();
+        if held {
             set_overdraw(list, px(OVERDRAW));
+            self.cancels.set(self.cancels.get().wrapping_add(1));
         }
+        held
     }
 
     /// The button went up: the page settles where the thumb was left.
@@ -199,7 +210,7 @@ impl Scrollbar {
         smooth: Rc<SmoothScroller>,
     ) -> impl IntoElement + use<> {
         ScrollbarElement {
-            props: ScrollbarProps { sb: self.clone(), list, ink, smooth },
+            props: ScrollbarProps { sb: self.clone(), list, ink, smooth, cancels: self.cancels.get() },
         }
     }
 }
