@@ -1902,28 +1902,22 @@ pub(super) fn render_unlisted_item(this_ed: &Editor,
         d.active && matches!(&d.source, IxDragSource::Unlisted { child: c, .. } if c.name == child.name)
     });
 
-    let mut row = div()
-        .id(SharedString::from(format!("ix-unlisted-item:{}", child.name)))
-        .group(group_name)
-        .relative()
-        .w_full()
-        .min_h(px(ix_css::ROW_MIN_H * z))
-        .pl(px((ix_css::TWISTY_W + ix_css::ROW_GAP) * z))
-        .pr(px(ix_css::ROW_PAD_R * z))
-        .py(px(ix_css::ROW_PAD_Y * z))
-        .rounded(px(radius::SM))
-        .when(is_drag_source, |d| d.opacity(DRAG_SOURCE_OPACITY))
-        .when(row_focused || peek_open, |d| d.bg(p.hover))
-        .when_some(peek, |d, row| {
-            row.track(d).on_hover(move |on, window, cx| hover_peek_row(&ed_peek, &row, *on, window, cx))
-        })
-        .when(row_focused && act_idx.is_none(), |d| d.children(focus_ring(this_ed, focus::Kind::Row)))
-        .hover(move |s| s.bg(p.hover))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(ix_css::ROW_GAP * z))
-        .cursor_pointer()
+    let mut row = indexrow::row_shell(
+        SharedString::from(format!("ix-unlisted-item:{}", child.name)),
+        group_name,
+        false,
+        gpui::transparent_black(),
+        (row_focused || peek_open).then_some(p.hover),
+        true,
+        z,
+        p,
+    )
+    .pl(px((ix_css::TWISTY_W + ix_css::ROW_GAP) * z))
+    .when(is_drag_source, |d| d.opacity(DRAG_SOURCE_OPACITY))
+    .when_some(peek, |d, row| {
+        row.track(d).on_hover(move |on, window, cx| hover_peek_row(&ed_peek, &row, *on, window, cx))
+    })
+    .when(row_focused && act_idx.is_none(), |d| d.children(focus_ring(this_ed, focus::Kind::Row)))
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
             cx.stop_propagation();
             if edit_mode {

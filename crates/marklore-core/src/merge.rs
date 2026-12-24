@@ -600,6 +600,8 @@ enum TableAnchor {
     AfterFence,
     AfterTable,
     BeforeSibling,
+    /// Last in its container, below any other block.
+    AfterSibling,
 }
 
 fn is_fence(block: &Block) -> bool {
@@ -650,7 +652,7 @@ fn table_runs(origin: &Block, node: &Block, path: &mut Vec<Step>, runs: &mut Vec
                     } else if j + len < new.len() {
                         Some(TableAnchor::BeforeSibling)
                     } else {
-                        None
+                        previous.map(|_| TableAnchor::AfterSibling)
                     };
                     if let Some(anchor) = anchor {
                         path.push(step(j));
@@ -699,9 +701,40 @@ fn remove_run(block: &mut Block, run: &TableRun) -> Option<Vec<Block>> {
 
 type OffsetEvent<'a> = (Event<'a>, Range<usize>);
 
-/// Finds a sibling's event and source range. Tight list
-/// items emit their paragraph's inline events directly under the item.
-fn sibling_event<'s>(source: &'s str, path: &[Step]) -> Option<OffsetEvent<'s>> {
+/// Builds indentation up to `target_col` from `line`, keeping `>` markers
+/// and replacing other bytes with spaces.
+fn indent_to_col(line: &str, target_col: usize) -> String {
+    let mut out = String::new();
+    let mut col = 0usize;
+    for ch in line.chars() {
+        if col >= target_col || matches!(ch, '\r' | '\n') {
+            break;
+        }
+        if ch == '\t' {
+            let next = col + (4 - (col % 4));
+            if next > target_col {
+                break;
+            }
+            out.push('\t');
+            col = next;
+        } else {
+            out.push(if ch == '>' { '>' } else { ' ' });
+            col += 1;
+        }
+    }
+    while col < target_col {
+        out.push(' ');
+        col += 1;
+    }
+    out
+}
+
+/// Finds a sibling's event and source range, and its enclosing item or quote
+/// (`(end, start, item_col)` where `item_col` is the list item's CommonMark
+/// §5.2 continuation column and `start` is that item's line start, or the
+/// quote's first child start when `item_col` is `None`).
+/// Tight list items emit their paragraph's inline events directly under the item.
+fn sibling_event<'s>(source: &'s str, path: &[Step]) -> Option<(Event<'s>, Range<usize>, (usize, usize, Option<usize>))> {
     fn child<'a, 's>(mut events: &'a [OffsetEvent<'s>], index: usize, item: bool) -> Option<&'a [OffsetEvent<'s>]> {
         let mut count = 0;
         let mut inlines = false;
@@ -739,21 +772,33 @@ fn sibling_event<'s>(source: &'s str, path: &[Step]) -> Option<OffsetEvent<'s>> 
     }
     let events: Vec<_> = Parser::new_ext(source, crate::read::options()).into_offset_iter().collect();
     let mut at = events.as_slice();
+    let mut container = (source.len(), 0, None);
     for step in path {
         at = match (step, at.split_first()?) {
             (Step::List(item, i), ((Event::Start(Tag::List(_)), _), rest)) => {
-                let ((Event::Start(Tag::Item), _), blocks) = child(rest, *item, false)?.split_first()? else { return None };
+                let ((Event::Start(Tag::Item), range), blocks) = child(rest, *item, false)?.split_first()? else { return None };
+                // A task's box can come after its paragraph's start.
+                let task = blocks.iter().take(2)
+                    .find(|(event, _)| matches!(event, Event::TaskListMarker(_)))
+                    .map(|(_, r)| r.start);
+                let line_start = source[..range.start].rfind('\n').map_or(0, |k| k + 1);
+                let col = crate::read::list_item_indent(source, range.start, task);
+                container = (range.end, line_start, Some(col));
                 child(blocks, *i, true)?
             }
-            (Step::Quote(i), ((Event::Start(Tag::BlockQuote(_)), _), rest)) => child(rest, *i, false)?,
+            (Step::Quote(i), ((Event::Start(Tag::BlockQuote(_)), range), rest)) => {
+                container = (range.end, rest.first()?.1.start, None);
+                child(rest, *i, false)?
+            }
             _ => return None,
         };
     }
-    at.first().cloned()
+    let (event, range) = at.first()?.clone();
+    Some((event, range, container))
 }
 
 pub(crate) fn sibling_fence_range(source: &str, path: &[Step]) -> Option<Range<usize>> {
-    let (event, range) = sibling_event(source, path)?;
+    let (event, range, _) = sibling_event(source, path)?;
     matches!(event, Event::Start(Tag::CodeBlock(_))).then(|| range.start..range.start + 1)
 }
 
@@ -766,6 +811,7 @@ fn raw_table(block: &Block) -> Option<&str> {
 
 fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]) -> Option<String> {
     let (&step, parent) = run.path.split_last()?;
+    let indent: String;
     let (offset, prefix_line, ending, leading_blank) = if matches!(run.anchor, TableAnchor::BeforeSibling) {
         let start = sibling_event(source, &run.path)?.1.start;
         let (prev_line, _) = source[..start].rsplit_once('\n')?;
@@ -779,7 +825,7 @@ fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]
             _ => return None,
         };
         let prev_path = [&run.path[..parent.len()], &[prev]].concat();
-        let (event, range) = sibling_event(source, &prev_path)?;
+        let (event, range, container) = sibling_event(source, &prev_path)?;
         match (run.anchor, event) {
             (TableAnchor::AfterFence, Event::Start(Tag::CodeBlock(_))) => {
                 let Block::Raw { source: code, kind: RawKind::Code } = block_at(node, &prev_path)? else { return None };
@@ -792,6 +838,20 @@ fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]
                 let line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
                 let offset = range.start + source[range.clone()].trim_end_matches(['\r', '\n']).len();
                 (offset, &source[line_start..range.start], crate::codeblock::line_ending(&source[offset..]), true)
+            }
+            (TableAnchor::AfterSibling, _) => {
+                let (end, start, item_col) = container;
+                let last = source[..end].trim_end_matches([' ', '\t', '\r', '\n', '>']).len();
+                let offset = last + source[last..].find(['\r', '\n']).unwrap_or(source.len() - last);
+                // Below an item's marker its content is indented to the same column.
+                indent = match item_col {
+                    Some(col) => indent_to_col(&source[start..], col),
+                    None => {
+                        let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+                        source[line_start..start].replace(|c: char| !matches!(c, ' ' | '\t' | '>'), " ")
+                    }
+                };
+                (offset, indent.as_str(), crate::codeblock::line_ending(&source[offset..]), true)
             }
             _ => return None,
         }
@@ -854,9 +914,16 @@ fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]
 
 /// Strips new table runs once, then replays them in source order. The same
 /// paths locate each run on replay because its preceding runs are back in place.
-fn merge_table_after_code(source: &str, origin: &Block, node: &Block) -> Option<String> {
+/// `any_gap` also takes tables that follow no fence and those last in their
+/// container, and merges the other edits item by item where one splice over
+/// them would lose hidden text.
+fn merge_table_after_code(source: &str, origin: &Block, node: &Block, any_gap: bool) -> Option<String> {
     let mut runs = Vec::new();
-    if !table_runs(origin, node, &mut Vec::new(), &mut runs) || runs.is_empty() {
+    let after_fence = table_runs(origin, node, &mut Vec::new(), &mut runs);
+    if !any_gap {
+        runs.retain(|run| !matches!(run.anchor, TableAnchor::AfterSibling));
+    }
+    if !(after_fence || any_gap) || runs.is_empty() {
         return None;
     }
     let mut before = node.clone();
@@ -867,7 +934,10 @@ fn merge_table_after_code(source: &str, origin: &Block, node: &Block) -> Option<
     let mut source = if &before == origin {
         source.to_owned()
     } else {
-        merge_keeping_lines(source, origin, &before)?
+        merge_keeping_lines(source, origin, &before).or_else(|| {
+            let merged = any_gap.then(|| merge_with_defs(source, origin, &before, false))?;
+            (reads_as(&merged, &before) && keeps_hidden_text(source, origin, &merged, &before)).then_some(merged)
+        })?
     };
     for (run, tables) in runs.iter().zip(tables.iter().rev()) {
         source = splice_table_run(&source, node, run, tables)?;
@@ -977,6 +1047,25 @@ fn has_inserted_table(origin: &Block, node: &Block) -> bool {
     }
 }
 
+/// Whether every table of `node` is one of `origin`: an item with a table can move without changing it.
+fn only_moves_tables(origin: &Block, node: &Block) -> bool {
+    fn tables<'a>(block: &'a Block, out: &mut Vec<&'a str>) {
+        match block {
+            Block::List { items, .. } => items.iter().flat_map(|item| &item.blocks).for_each(|b| tables(b, out)),
+            Block::Quote(children) | Block::Details { children, .. } => children.iter().for_each(|b| tables(b, out)),
+            Block::Columns(cols) => cols.iter().flat_map(|col| &col.blocks).for_each(|b| tables(b, out)),
+            _ => out.extend(raw_table(block)),
+        }
+    }
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    tables(origin, &mut old);
+    tables(node, &mut new);
+    new.into_iter().all(|table| {
+        let found = old.iter().position(|t| *t == table);
+        found.map(|i| old.swap_remove(i)).is_some()
+    })
+}
+
 fn list_items<'a>(block: &'a Block, quotes: usize, out: &mut Vec<(char, usize, &'a crate::model::ListItem)>) {
     match block {
         Block::List { marker, items: list, .. } => {
@@ -1012,16 +1101,212 @@ pub(crate) fn split_len(origin: &Block, block: &Block) -> usize {
     }
 }
 
+/// Which children of the container `origin` each of `parts`, split off from
+/// it in this order, still holds. No child is in two ranges.
+pub(crate) fn split_ranges(origin: &Block, parts: &[&Block]) -> Vec<Option<Range<usize>>> {
+    fn leaves<'a>(block: &'a Block, tag: usize, out: &mut Vec<(usize, &'a Block)>) {
+        match block {
+            Block::List { items, .. } => {
+                items.iter().flat_map(|item| &item.blocks).for_each(|b| leaves(b, tag, out));
+            }
+            Block::Quote(children) | Block::Details { children, .. } => {
+                children.iter().for_each(|b| leaves(b, tag, out));
+            }
+            Block::Columns(cols) => {
+                cols.iter().flat_map(|col| &col.blocks).for_each(|b| leaves(b, tag, out));
+            }
+            _ => out.push((tag, block)),
+        }
+    }
+    fn leaf_text(block: &Block) -> String {
+        match block {
+            Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => crate::model::plain(inlines),
+            Block::MathDisplay { tex } => tex.clone(),
+            Block::Raw { source, .. } => source.clone(),
+            _ => String::new(),
+        }
+    }
+    fn words(text: &str) -> Vec<&str> {
+        // Scripts without spaces are compared by character.
+        let joins = |c: char| c.is_alphanumeric() && c < '\u{2E80}';
+        let mut out = Vec::new();
+        let mut rest = text.trim_start();
+        while let Some(first) = rest.chars().next() {
+            let end = if joins(first) { rest.find(|c: char| !joins(c)).unwrap_or(rest.len()) } else { first.len_utf8() };
+            out.push(&rest[..end]);
+            rest = rest[end..].trim_start();
+        }
+        out
+    }
+    /// How many characters of `old` are still in `new`, 0 when that is less
+    /// than half of the shorter one.
+    fn edit_overlap(old: &Block, new: &Block) -> usize {
+        if std::mem::discriminant(old) != std::mem::discriminant(new) {
+            return 0;
+        }
+        if let (Block::Raw { kind: a, .. }, Block::Raw { kind: b, .. }) = (old, new)
+            && a != b
+        {
+            return 0;
+        }
+        let (was, now) = (leaf_text(old), leaf_text(new));
+        let a: Vec<char> = was.chars().collect();
+        let b: Vec<char> = now.chars().collect();
+        let min = a.len().min(b.len());
+        if min == 0 {
+            return 0;
+        }
+        let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        let mut shared = prefix + suffix;
+        if shared < min {
+            // Edits at both ends leave the words between them.
+            let (a, b) = (words(&was), words(&now));
+            let kept = alignment(&a, &b, (a.len() + b.len()).min(100)).unwrap_or_default();
+            let kept = kept.into_iter().flat_map(|(from, to, _)| &a[from..to]).map(|w| w.chars().count()).sum();
+            shared = shared.max(kept);
+        }
+        if shared * 2 >= min { shared } else { 0 }
+    }
+    fn match_edited(old: &[(usize, &Block)], new: &[(usize, &Block)]) -> Vec<(usize, usize)> {
+        let (m, n) = (old.len(), new.len());
+        if m == 0 || n == 0 || m > 32 || n > 32 {
+            return Vec::new();
+        }
+        let weights: Vec<Vec<usize>> = old.iter()
+            .map(|&(_, a)| new.iter().map(|&(_, b)| edit_overlap(a, b)).collect())
+            .collect();
+        let mut dp = vec![vec![(0usize, 0usize); n + 1]; m + 1];
+        for r in (0..m).rev() {
+            for c in (0..n).rev() {
+                let mut best = dp[r + 1][c].max(dp[r][c + 1]);
+                let w = weights[r][c];
+                if w > 0 {
+                    let take = (dp[r + 1][c + 1].0 + w, dp[r + 1][c + 1].1 + 1);
+                    if take > best {
+                        best = take;
+                    }
+                }
+                dp[r][c] = best;
+            }
+        }
+        let mut pairs = Vec::new();
+        let (mut r, mut c) = (0, 0);
+        while r < m && c < n {
+            let w = weights[r][c];
+            if w > 0 && dp[r][c] == (dp[r + 1][c + 1].0 + w, dp[r + 1][c + 1].1 + 1) {
+                pairs.push((r, c));
+                r += 1;
+                c += 1;
+            } else if dp[r + 1][c] >= dp[r][c + 1] {
+                r += 1;
+            } else {
+                c += 1;
+            }
+        }
+        pairs
+    }
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    match origin {
+        Block::List { items, .. } => {
+            for (i, item) in items.iter().enumerate() {
+                item.blocks.iter().for_each(|b| leaves(b, i, &mut old));
+            }
+        }
+        Block::Quote(children) => {
+            children.iter().enumerate().for_each(|(i, b)| leaves(b, i, &mut old));
+        }
+        _ => leaves(origin, 0, &mut old),
+    }
+    for (i, &part) in parts.iter().enumerate() {
+        leaves(part, i, &mut new);
+    }
+    let was: Vec<&Block> = old.iter().map(|&(_, b)| b).collect();
+    let now: Vec<&Block> = new.iter().map(|&(_, b)| b).collect();
+    let mut ranges: Vec<Option<Range<usize>>> = vec![None; parts.len()];
+    let first_end = new.partition_point(|&(p, _)| p == 0);
+    let last_start = new.partition_point(|&(p, _)| p + 1 < parts.len());
+    let matches = (|| -> Option<Vec<(usize, usize, usize)>> {
+        // Anchor the equal prefix to the first part and the equal suffix to the last part
+        // so identical items stay on their own side when a separator between them is deleted.
+        let prefix = was.iter().zip(&now[..first_end]).take_while(|(a, b)| items_eq(a, b)).count();
+        let suffix = was[prefix..].iter().rev().zip(now[last_start.max(prefix)..].iter().rev())
+            .take_while(|(a, b)| items_eq(a, b))
+            .count();
+        let (old_end, new_end) = (was.len() - suffix, now.len() - suffix);
+        let mut runs = vec![(0, prefix, 0)];
+        if prefix < old_end && prefix < new_end {
+            let mid_old = &was[prefix..old_end];
+            let mid_new = &now[prefix..new_end];
+            runs.extend(alignment(mid_old, mid_new, (mid_old.len() + mid_new.len()).min(1500))?
+                .into_iter().map(|(a, b, c)| (a + prefix, b + prefix, c + prefix)));
+        }
+        runs.push((old_end, was.len(), new_end));
+        Some(runs)
+    })().unwrap_or_default();
+    let mut record = |a: usize, b: usize| {
+        let child = old[a].0;
+        ranges[new[b].0].get_or_insert(child..child).end = child + 1;
+    };
+    let (mut i, mut j) = (0, 0);
+    for (from, to, next) in matches {
+        if from - i == next - j {
+            // Text changed between two equal runs is taken to have kept its place.
+            for (a, b) in (i..from).zip(j..next) {
+                record(a, b);
+            }
+        } else if i < from && j < next {
+            for (a, b) in match_edited(&old[i..from], &new[j..next]) {
+                record(i + a, j + b);
+            }
+        }
+        for (a, b) in (from..to).zip(next..) {
+            record(a, b);
+        }
+        (i, j) = (to, next + (to - from));
+    }
+    let mut taken = 0;
+    for slot in &mut ranges {
+        // The blocks of one item can be in several parts: the first has its source.
+        *slot = slot.take().map(|r| r.start.max(taken)..r.end).filter(|r| !r.is_empty());
+        taken = slot.as_ref().map_or(taken, |r| r.end);
+    }
+    // Replaced or moved children stand beside the ones found. Unplaced parts between get one child
+    // each only when more are left: with fewer, the text of some part is new and has none.
+    let found = ranges.clone();
+    let left_out = |from: usize, to: usize, parts: usize| if to - from > parts { parts } else { 0 };
+    for (i, part) in parts.iter().enumerate() {
+        let Some(own) = &found[i] else { continue };
+        let len = split_len(origin, part);
+        let prev_idx = found[..i].iter().rposition(Option::is_some);
+        let before = prev_idx.map_or(0, |k| found[k].as_ref().unwrap().end);
+        let prev = prev_idx.map_or(0, |k| ranges[k].as_ref().unwrap().end)
+            + left_out(before, own.start, i - prev_idx.map_or(0, |k| k + 1));
+        let next_idx = found[i + 1..].iter().position(Option::is_some).map(|k| i + 1 + k);
+        let after = next_idx.map_or(split_len(origin, origin), |k| found[k].as_ref().unwrap().start);
+        let next = after - left_out(own.end, after, next_idx.unwrap_or(parts.len()) - (i + 1));
+        if let Some(r) = &mut ranges[i] {
+            r.end = r.end.max(next.min(r.start + len));
+            r.start = r.start.min(prev.max(r.end.saturating_sub(len)));
+        }
+    }
+    ranges
+}
+
 /// Lifted children leave the rest of their container in separate entries.
-/// Merge the entry that starts at child `at` with its own part of the
-/// source, even when children of two entries read alike.
-pub(crate) fn merge_split_part(source: &str, origin: &Block, node: &Block, at: usize) -> Option<String> {
+/// Merge the entry that holds the children `at..end` with its own part of
+/// the source, even when children of two entries read alike.
+pub(crate) fn merge_split_part(
+    source: &str, origin: &Block, node: &Block, Range { start: at, end }: Range<usize>,
+) -> Option<String> {
     let quotes = match (origin, node) {
         (Block::List { .. }, Block::List { .. }) => 0,
         (Block::Quote(_), Block::Quote(_)) => 1,
         _ => return None,
     };
-    let (old, end) = (split_len(origin, origin), at + split_len(origin, node));
+    let old = split_len(origin, origin);
     if at == end || end > old || end - at == old {
         return None;
     }
@@ -1066,7 +1351,14 @@ pub(crate) fn merge_split_part(source: &str, origin: &Block, node: &Block, at: u
     if !shares(base) && shares(origin) {
         return None;
     }
-    Some(merge_with_defs(part, base, node, false))
+    // The blank line that made the whole list loose can stand in another part.
+    let mut node = node.clone();
+    if let (Block::List { tight, .. }, Block::List { tight: true, items, .. }) = (&mut node, base)
+        && items.len() > 1
+    {
+        *tight = true;
+    }
+    Some(merge_with_defs(part, base, &node, false))
 }
 
 fn is_blank_in(line: &str, quotes: usize) -> bool {
@@ -1084,14 +1376,26 @@ fn item_body(text: &str, quotes: usize) -> &str {
     text
 }
 
+/// Whether a quote opens the item and a list opens the quote: the writer puts both on one line.
+fn starts_with_quoted_list(blocks: &[Block]) -> bool {
+    match blocks.first() {
+        Some(Block::Quote(children)) => {
+            matches!(children.first(), Some(Block::List { .. })) || starts_with_quoted_list(children)
+        }
+        _ => false,
+    }
+}
+
+/// The text of item `i`, or with `own` (that item) only what stands above its nested lists.
 fn item_body_range(
-    text: &str, spans: &[Range<usize>], i: usize, quotes: usize, own_only: bool,
+    text: &str, spans: &[Range<usize>], i: usize, quotes: usize, own: Option<&crate::model::ListItem>,
 ) -> Option<Range<usize>> {
     let span = spans.get(i)?;
     let mut end = span.end;
-    if own_only && let Some(child) = spans.get(i + 1).filter(|c| c.start < end) {
+    if let Some(item) = own && let Some(child) = spans.get(i + 1).filter(|c| c.start < end) {
+        let head = text.get(span.start..child.start)?;
         // The next item starts the nested list. Its indent belongs to it.
-        end = span.start + text.get(span.start..child.start)?.rfind('\n')?;
+        end = span.start + if starts_with_quoted_list(&item.blocks) { head.len() } else { head.rfind('\n')? };
     }
     let slice = text.get(span.start..end)?;
     let trimmed = item_body(slice, quotes);
@@ -1186,11 +1490,11 @@ impl<'a> ListPairing<'a> {
                 if src_spans[i].start < src_end {
                     continue; // Already covered by its enclosing item.
                 }
-                let own_only = old[i] != new[j];
-                if own_only && matches!(old[i].2.blocks.first(), Some(Block::List { .. })) {
+                let own = (old[i] != new[j]).then_some(old[i].2);
+                if own.is_some_and(|item| matches!(item.blocks.first(), Some(Block::List { .. }))) {
                     continue; // No text of its own on a line of its own.
                 }
-                let Some(body) = item_body_range(source, &src_spans, i, old[i].1, own_only) else {
+                let Some(body) = item_body_range(source, &src_spans, i, old[i].1, own) else {
                     continue;
                 };
                 src_end = body.end;
@@ -1211,11 +1515,11 @@ impl<'a> ListPairing<'a> {
         let (mut src_end, mut bef_end, mut aft_end) = (0usize, 0usize, 0usize);
         let mut out = Vec::with_capacity(self.pairs.len());
         for &(i, j) in &self.pairs {
-            let own_only = self.old[i] != self.new[j];
+            let own = (self.old[i] != self.new[j]).then_some(self.old[i].2);
             let (Some(sr), Some(br), Some(ar)) = (
-                item_body_range(source, &self.src_spans, i, self.old[i].1, own_only),
-                item_body_range(before, &bef_spans, i, self.old[i].1, own_only),
-                item_body_range(after, &aft_spans, j, self.new[j].1, own_only),
+                item_body_range(source, &self.src_spans, i, self.old[i].1, own),
+                item_body_range(before, &bef_spans, i, self.old[i].1, own),
+                item_body_range(after, &aft_spans, j, self.new[j].1, own),
             ) else {
                 return Vec::new();
             };
@@ -1391,9 +1695,9 @@ fn keep_list_items(source: &str, written: &str, node: &Block, pairing: &ListPair
         if range.start < cursor {
             continue; // Already kept with its enclosing item.
         }
-        let own_only = old[i] != new[j];
-        let was = source.get(item_body_range(source, before, i, old[i].1, own_only)?)?;
-        let now = written.get(item_body_range(written, &after, j, new[j].1, own_only)?)?;
+        let own = (old[i] != new[j]).then_some(old[i].2);
+        let was = source.get(item_body_range(source, before, i, old[i].1, own)?)?;
+        let now = written.get(item_body_range(written, &after, j, new[j].1, own)?)?;
         let moved = marker_info(source, before[i].start, was, old[i].0, old[i].1)
             .zip(marker_info(written, range.start, now, new[j].0, new[j].1))
             .filter(|((prev, _, left), (next, _, right))| prev != next || left != right);
@@ -1476,7 +1780,7 @@ fn merge_keeping_lines(source: &str, origin: &Block, node: &Block) -> Option<Str
 pub(crate) fn is_lossy_table_rewrite(source: &str, origin: &Block, node: &Block) -> bool {
     contains_table(node)
         && has_inserted_table(origin, node)
-        && merge_table_after_code(source, origin, node).is_none()
+        && merge_table_after_code(source, origin, node, false).is_none()
         && merge_keeping_lines(source, origin, node).is_none()
 }
 
@@ -1577,6 +1881,19 @@ pub(crate) fn keeps_tight(node: &[Block], spaced: &[Block], parsed: &[Block]) ->
         })
 }
 
+/// Whether a list that is tight in `node` reads back loose in `parsed`, the same blocks otherwise.
+fn loosens(node: &[Block], parsed: &[Block]) -> bool {
+    node.iter().zip(parsed).any(|pair| match pair {
+        (Block::List { tight: was, items: a, .. }, Block::List { tight: now, items: b, .. }) => {
+            (*was && !*now) || a.iter().zip(b).any(|(a, b)| loosens(&a.blocks, &b.blocks))
+        }
+        (Block::Quote(a), Block::Quote(b))
+        | (Block::Details { children: a, .. }, Block::Details { children: b, .. }) => loosens(a, b),
+        (Block::Columns(a), Block::Columns(b)) => a.iter().zip(b).any(|(a, b)| loosens(&a.blocks, &b.blocks)),
+        _ => false,
+    })
+}
+
 /// The edited block's text: its own source with only the edit carried over
 /// when that reads back as the block, or the block written from the tree.
 pub fn merge(source: &str, origin: &Block, node: &Block) -> String {
@@ -1592,7 +1909,7 @@ pub(crate) fn merge_with_defs(source: &str, origin: &Block, node: &Block, keep_d
     }
     let container = matches!(origin, Block::List { .. } | Block::Quote(_) | Block::Details { .. } | Block::Columns(_));
     let inserting_table = contains_table(node) && has_inserted_table(origin, node);
-    if inserting_table && let Some(mut merged) = merge_table_after_code(source, origin, node) {
+    if inserting_table && let Some(mut merged) = merge_table_after_code(source, origin, node, false) {
         // Edits made before the table went in can have taken definitions with them.
         if container && keep_defs {
             crate::refdefs::keep_missing_with(source, origin, &mut merged, None, false);
@@ -1609,10 +1926,15 @@ pub(crate) fn merge_with_defs(source: &str, origin: &Block, node: &Block, keep_d
         }
         return written;
     }
-    let pairing = (container && !inserting_table)
+    let pairing = (container && (!inserting_table || only_moves_tables(origin, node)))
         .then(|| ListPairing::new(source, origin, node))
         .flatten();
     let mut written = merge_regular(source, origin, node, pairing.as_ref());
+    if container && inserting_table && !keeps_hidden_text(source, origin, &written, node)
+        && let Some(merged) = merge_table_after_code(source, origin, node, true)
+    {
+        written = merged;
+    }
     if container {
         if let Some(pairing) = pairing.as_ref()
             && let Some(kept) = keep_list_items(source, &written, node, pairing)
@@ -1676,14 +1998,29 @@ pub(crate) fn splice_regular(
             }
         }
     }
-    for plain in candidates(&write_with(origin, false), &write_with(node, false)) {
+    // One splice over two edits takes along the blank lines the writer puts between the blocks
+    // of an item, which make a tight list loose.
+    let kept_tight = |merged: String, before: &str, after: &str| {
+        let exact = |text: &str| matches!(crate::read::parse_blocks(text).as_slice(), [back] if back == node);
+        if !matches!(node, Block::List { .. } | Block::Details { .. })
+            || !loosens(std::slice::from_ref(node), &crate::read::parse_blocks(&merged))
+        {
+            return merged;
+        }
+        carried_over(source, before, after, Splice::Separate, pairing).into_iter()
+            .find(|apart| exact(apart) && crate::refdefs::same_definitions(&merged, apart))
+            .unwrap_or(merged)
+    };
+    let (before, after) = (write_with(origin, false), write_with(node, false));
+    for plain in candidates(&before, &after) {
         if reads_as(&plain, node) {
-            return Some(plain);
+            return Some(kept_tight(plain, &before, &after));
         }
     }
-    for merged in candidates(&write_block(origin), &write_block(node)) {
+    let (before, after) = (write_block(origin), write_block(node));
+    for merged in candidates(&before, &after) {
         if reads_as(&merged, node) {
-            return Some(merged);
+            return Some(kept_tight(merged, &before, &after));
         }
     }
     None
@@ -1802,6 +2139,208 @@ mod tests {
         let Block::List { items, .. } = &mut doc.blocks[0].block else { panic!() };
         items.remove(0);
         assert_saved_link(&doc, "- [r]: /two\n  B\n\n[a]: /one\n\nC\n\n[go][r]", "/two");
+    }
+
+    #[test]
+    fn a_split_list_keeps_each_definition_when_items_come_or_hold_several_blocks() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            for (src, item, added, want) in [
+                (
+                    "- [a]: /one\n  X\n- M\n- [r]: /two\n  X", 1, true,
+                    "- [a]: /one\n  X\n- N\n\nM\n\n- [r]: /two\n  X",
+                ),
+                (
+                    "- A\n- [a]: /one\n  X\n- M\n\n  M2\n- [r]: /two\n  X", 2, false,
+                    "- A\n- [a]: /one\n  X\n\nM\n\nM2\n\n- [r]: /two\n  X",
+                ),
+            ] {
+                let src = format!("{src}\n\n[go][r]").replace('\n', eol);
+                let want = format!("{want}\n\n[go][r]").replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                let at = |i| TextPath { steps: vec![Step::List(i, 0)], ..TextPath::top(0) };
+                doc.outdent(&Caret { path: at(item), at: 0 }).unwrap();
+                if added {
+                    let new = doc.enter(&Caret { path: at(0), at: 1 });
+                    doc.insert_text(&new, "N");
+                }
+                assert_saved_link(&doc, &want, "/two");
+            }
+        }
+    }
+
+    #[test]
+    fn a_split_list_keeps_edited_neighbours_when_another_part_gains_an_item() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            let src = "- [a]: /one\n  A\n- [m]: /m\n  M\n- [c]: /two\n  _C_ [](/u) x\n- D\n\n[go][a] [go][m] [go][c]".replace('\n', eol);
+            let want = "- [a]: /one\n  A\n- N\n\n[m]: /m\n\nM!\n\n- [c]: /two\n  _C!_ [](/u) x\n- D\n\n[go][a] [go][m] [go][c]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            let at = |block, i| TextPath { steps: vec![Step::List(i, 0)], ..TextPath::top(block) };
+            doc.outdent(&Caret { path: at(0, 1), at: 0 }).unwrap();
+            let new = doc.enter(&Caret { path: at(0, 0), at: 1 });
+            doc.insert_text(&new, "N");
+            doc.insert_text(&Caret { path: TextPath::top(1), at: 1 }, "!");
+            doc.insert_text(&Caret { path: at(2, 0), at: 1 }, "!");
+            let saved = doc.save();
+            assert_eq!(saved, want);
+            let back = crate::Document::open(&saved);
+            assert_eq!(back.ref_defs().get("a"), Some(("/one", "")));
+            assert_eq!(back.ref_defs().get("m"), Some(("/m", "")));
+            assert_eq!(back.ref_defs().get("c"), Some(("/two", "")));
+            assert_eq!(back.save(), saved);
+
+            let src = "- A\n- [b]: /one\n  _B_\n- [m]: /m\n  M\n- [d]: /two\n  D\n\n[go][b] [go][m] [go][d]".replace('\n', eol);
+            let want = "- A\n- [b]: /one\n  _B!_\n\n[m]: /m\n\nM!\n\n- N\n- [d]: /two\n  D\n\n[go][b] [go][m] [go][d]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            doc.outdent(&Caret { path: at(0, 2), at: 0 }).unwrap();
+            doc.insert_text(&Caret { path: at(0, 1), at: 1 }, "!");
+            doc.insert_text(&Caret { path: TextPath::top(1), at: 1 }, "!");
+            let Block::List { items, .. } = &mut doc.blocks[2].block else { panic!() };
+            items.insert(0, crate::model::ListItem::new(None, crate::read::parse_blocks("N")));
+            let saved = doc.save();
+            assert_eq!(saved, want);
+            let back = crate::Document::open(&saved);
+            assert_eq!(back.ref_defs().get("b"), Some(("/one", "")));
+            assert_eq!(back.ref_defs().get("m"), Some(("/m", "")));
+            assert_eq!(back.ref_defs().get("d"), Some(("/two", "")));
+            assert_eq!(back.save(), saved);
+        }
+    }
+
+    #[test]
+    fn an_item_edited_at_both_ends_keeps_its_definition_beside_a_new_paragraph() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            let src = "- A\n- [b]: /one\n  see the plan\n\n[go][b]".replace('\n', eol);
+            let want = "- A\n- [b]: /one\n  See the plan.\n\nNew\n\n[go][b]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            let item = TextPath { steps: vec![Step::List(1, 0)], ..TextPath::top(0) };
+            let empty = doc.enter(&Caret { path: item.clone(), at: 12 });
+            let below = doc.enter(&empty);
+            assert_eq!(below.path, TextPath::top(1));
+            doc.insert_text(&below, "New");
+            doc.insert_text(&Caret { path: item.clone(), at: 12 }, ".");
+            let start = doc.delete_range(&item, 0, 1);
+            doc.insert_text(&start, "S");
+            let saved = doc.save();
+            assert_eq!(saved, want);
+            assert_eq!(crate::Document::open(&saved).ref_defs().get("b"), Some(("/one", "")));
+        }
+    }
+
+    #[test]
+    fn a_rewritten_item_keeps_its_place_unless_a_lifted_one_may_have_it() {
+        let ranges = |old: &str, parts: &[&str]| {
+            let origin = crate::read::parse_blocks(old).remove(0);
+            let parts: Vec<Block> = parts.iter().map(|p| crate::read::parse_blocks(p).remove(0)).collect();
+            split_ranges(&origin, &parts.iter().collect::<Vec<_>>())
+        };
+        // One child left and one part without any: the paragraph is the new text.
+        assert_eq!(ranges("- A\n- alpha", &["- A\n- one two", "New"]), [Some(0..2), None]);
+        // Two children left: the first is the lifted one.
+        assert_eq!(
+            ranges("- A\n- alpha\n- beta\n- D", &["- A", "one", "- two\n- N\n- D"]),
+            [Some(0..1), None, Some(2..4)]
+        );
+        // Both paragraphs come from the one lifted item.
+        assert_eq!(
+            ranges("- A\n- lifted\n\n  other\n- beta\n- D", &["- A", "lifted", "other", "- two\n- N\n- D"]),
+            [Some(0..1), Some(1..2), None, Some(2..4)]
+        );
+    }
+
+    #[test]
+    fn splitting_equal_items_and_deleting_the_separator_keeps_each_ends_source() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            let src = "- [a]: /one\n  _X_\n- [b]: /two\n  *X*\n- M\n- [r]: /three\n  _X_\n\n[go][a] [go][b] [go][r]".replace('\n', eol);
+            let want = "- [a]: /one\n  _X_\n\n[b]: /two\n\n- [r]: /three\n  _X_\n\n[go][a] [go][b] [go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            let path = TextPath { steps: vec![Step::List(2, 0)], ..TextPath::top(0) };
+            doc.outdent(&Caret { path, at: 0 }).unwrap();
+            doc.delete_node(&TextPath::top(1)).unwrap();
+            let Block::List { items, .. } = &mut doc.blocks[0].block else { panic!() };
+            items.remove(1);
+            let saved = doc.save();
+            assert_eq!(saved, want);
+            let back = crate::Document::open(&saved);
+            assert_eq!(back.ref_defs().get("a"), Some(("/one", "")));
+            assert_eq!(back.ref_defs().get("b"), Some(("/two", "")));
+            assert_eq!(back.ref_defs().get("r"), Some(("/three", "")));
+            assert_eq!(back.save(), saved);
+        }
+    }
+
+    #[test]
+    fn an_item_that_opens_with_a_quoted_list_does_not_stop_the_pairing() {
+        for eol in ["\n", "\r\n"] {
+            let src = "- [r]: /url\n  > - q\n  - sub\n- _b_\n- Z\n\n[go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            for (steps, at) in [(vec![Step::List(0, 1), Step::List(0, 0)], 3), (vec![Step::List(2, 0)], 1)] {
+                let path = crate::edit::TextPath { block: 0, steps, cell: None };
+                doc.insert_text(&crate::edit::Caret { path, at }, "!");
+            }
+            let Block::List { items, .. } = &mut doc.blocks[0].block else { panic!() };
+            items.insert(0, crate::model::ListItem::new(None, crate::read::parse_blocks("N")));
+            let want = "- N\n- [r]: /url\n  > - q\n  - sub!\n- _b_\n- Z!\n\n[go][r]";
+            assert_saved_link(&doc, &want.replace('\n', eol), "/url");
+        }
+    }
+
+    #[test]
+    fn indenting_an_item_with_a_table_keeps_the_other_items() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            let src = "- A\n\n- B\n\n  | H |\n  | --- |\n\n- [r]: /url\n  _C_\n\n- D\n\n[go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            let at = |i| TextPath { steps: vec![Step::List(i, 0)], ..TextPath::top(0) };
+            doc.insert_text(&Caret { path: at(3), at: 1 }, "!");
+            doc.indent(&Caret { path: at(1), at: 0 }).unwrap();
+            let want = "- A\n\n  - B\n\n    | H |\n    | --- |\n\n- [r]: /url\n  _C_\n\n- D!\n\n[go][r]";
+            assert_saved_link(&doc, &want.replace('\n', eol), "/url");
+        }
+    }
+
+    #[test]
+    fn a_definition_put_back_after_a_split_does_not_change_the_target() {
+        use crate::edit::{Caret, TextPath};
+        for (src, lifted, (block, deleted), want) in [
+            (
+                "- [r]: /one\n  A\n- [r]: /two\n  B\n- M", 2, (0, 0),
+                "[r]: /one\n\n- [r]: /two\n  B\n\nM",
+            ),
+            (
+                "- M\n- [r]: /one\n  B\n- [r]: /two\n  C", 0, (1, 1),
+                "M\n\n- [r]: /one\n  B\n\n[r]: /two",
+            ),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let mut doc = crate::Document::open(&format!("{src}\n\n[go][r]").replace('\n', eol));
+                let path = TextPath { steps: vec![Step::List(lifted, 0)], ..TextPath::top(0) };
+                doc.outdent(&Caret { path, at: 0 }).unwrap();
+                let list: &mut Block = &mut doc.blocks[block].block;
+                let Block::List { items, .. } = list else { panic!() };
+                items.remove(deleted);
+                assert_saved_link(&doc, &format!("{want}\n\n[go][r]").replace('\n', eol), "/one");
+            }
+        }
+    }
+
+    #[test]
+    fn edits_in_two_items_keep_a_list_with_code_right_under_text_tight() {
+        for eol in ["\n", "\r\n"] {
+            for (first, last) in [("- A", "- [r]: /url\n  _C_"), ("- [r]: /url\n  A", "- _C_")] {
+                let src = format!("{first}\n  ```\n  x\n  ```\n- B\n{last}\n\n[go][r]").replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                for item in [0, 1] {
+                    let path = crate::edit::TextPath { block: 0, steps: vec![Step::List(item, 0)], cell: None };
+                    doc.insert_text(&crate::edit::Caret { path, at: 1 }, "!");
+                }
+                assert_saved_link(&doc, &src.replace('A', "A!").replace('B', "B!"), "/url");
+                assert_eq!(crate::Document::open(&doc.save()).blocks[0].block, doc.blocks[0].block);
+            }
+        }
     }
 
     #[test]
@@ -2581,6 +3120,274 @@ mod tests {
             assert!(changed);
             assert_eq!(landing, Landing::Node(TextPath::top(1 - block)));
             assert_saved_link(&doc, want, "/url");
+        }
+    }
+
+    #[test]
+    fn deleting_a_whole_block_keeps_the_hidden_definitions_still_in_use() {
+        use crate::edit::TextPath;
+        for (src, block, want) in [
+            ("Above\n\n- [r]: /url\n  A\n\n[go][r]", 1, "Above\n\n[r]: /url\n\n[go][r]"),
+            ("Above\n\n> - [r]: /url\n>   A\n\n[go][r]", 1, "Above\n\n[r]: /url\n\n[go][r]"),
+            ("Above\n\n- [r]: /url\n  A\n\n![go][r]", 1, "Above\n\n[r]: /url\n\n![go][r]"),
+            // Only the definition a link means comes back.
+            ("Above\n\n- [r]: /url\n  A\n- [s]: /two\n  B\n\n[go][r]", 1, "Above\n\n[r]: /url\n\n[go][r]"),
+            ("Above\n\n- [r]: /url\n  A\n\nBelow", 1, "Above\n\nBelow"),
+            ("[r]: /one\n\n- [r]: /two\n  A\n\n[go][r]", 1, "[r]: /one\n\n[go][r]"),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let src = src.replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                let undo = doc.blocks.clone();
+                doc.delete_node(&TextPath::top(block)).unwrap();
+                assert_eq!(doc.save(), want.replace('\n', eol), "{src:?}");
+                doc.blocks = undo;
+                assert_eq!(doc.save(), src);
+            }
+        }
+    }
+
+    #[test]
+    fn a_definition_two_deleted_lists_held_comes_back_once() {
+        use crate::edit::{Caret, TextPath};
+        let mut doc = crate::Document::open("Top\n\n- [r]: /url\n  A\n\nMid\n\n- [r]: /url\n  B\n\n[go][r]");
+        doc.delete_node(&TextPath::top(1)).unwrap();
+        assert_saved_link(&doc, "Top\n\nMid\n\n- [r]: /url\n  B\n\n[go][r]", "/url");
+        doc.delete_node(&TextPath::top(2)).unwrap();
+        assert_saved_link(&doc, "Top\n\nMid\n\n[r]: /url\n\n[go][r]", "/url");
+
+        let mut doc = crate::Document::open("Top\n\n- [r]: /url\n  A\n\n1. [r]: /url\n   B\n\nEnd\n\n[go][r]");
+        let start = Caret { path: TextPath::top(0), at: 3 };
+        doc.delete_between(&start, &Caret { path: TextPath::top(3), at: 0 });
+        assert_saved_link(&doc, "TopEnd\n\n[r]: /url\n\n[go][r]", "/url");
+    }
+
+    #[test]
+    fn definitions_go_back_in_a_note_with_front_matter_or_a_byte_order_mark() {
+        use crate::edit::TextPath;
+        for (src, want) in [
+            // A tag is no link, whatever stands before the front matter.
+            ("---\ntags: [r]\n---\n\n- [r]: /url\n  A\n\nBelow", "---\ntags: [r]\n---\n\nBelow"),
+            // Nor does a fence in it hide the link below.
+            (
+                "---\nnote: |\n  ```\n---\n\n- [r]: /url\n  A\n\n[go][r]",
+                "---\nnote: |\n  ```\n---\n\n[r]: /url\n\n[go][r]",
+            ),
+            ("```\n[r]\n```\n\n- [r]: /url\n  A\n\nBelow", "```\n[r]\n```\n\nBelow"),
+        ] {
+            for bom in ["", "\u{feff}"] {
+                for eol in ["\n", "\r\n"] {
+                    let src = format!("{bom}{src}").replace('\n', eol);
+                    let mut doc = crate::Document::open(&src);
+                    doc.delete_node(&TextPath::top(1)).unwrap();
+                    assert_eq!(doc.save(), format!("{bom}{want}").replace('\n', eol), "{src:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn definitions_of_blocks_deleted_together_keep_their_order() {
+        use crate::edit::{Caret, TextPath};
+        for (src, want, dest) in [
+            (
+                "Top\n\n- [r]: /one\n  A\n\n1. [s]: /two\n   B\n\nEnd\n\n[go][r] [go][s]",
+                "TopEnd\n\n[r]: /one\n\n[s]: /two\n\n[go][r] [go][s]",
+                "/one",
+            ),
+            // The same definition written twice comes back as the first one was.
+            (
+                "Top\n\n- [R]: /url\n  A\n\n1. [r]: </url>\n   B\n\nEnd\n\n[go][r]",
+                "TopEnd\n\n[R]: /url\n\n[go][r]",
+                "/url",
+            ),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let mut doc = crate::Document::open(&src.replace('\n', eol));
+                let start = Caret { path: TextPath::top(0), at: 3 };
+                doc.delete_between(&start, &Caret { path: TextPath::top(3), at: 0 });
+                assert_saved_link(&doc, &want.replace('\n', eol), dest);
+            }
+        }
+    }
+
+    #[test]
+    fn a_definition_block_neither_hides_a_deleted_one_nor_comes_back_itself() {
+        use crate::edit::TextPath;
+        for eol in ["\n", "\r\n"] {
+            // The hidden one came first, so the link means it.
+            let src = "- [r]: /one\n  A\n\n[r]: /two\n\n[go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            doc.delete_node(&TextPath::top(0)).unwrap();
+            assert_saved_link(&doc, &"[r]: /one\n\n[r]: /two\n\n[go][r]".replace('\n', eol), "/one");
+
+            let src = "Above\n\n[r]: /url\n\n[go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            doc.delete_node(&TextPath::top(1)).unwrap();
+            assert_eq!(doc.save(), "Above\n\n[go][r]".replace('\n', eol));
+        }
+    }
+
+    #[test]
+    fn a_link_joined_out_of_a_deleted_list_keeps_its_definition() {
+        use crate::edit::{Caret, TextPath};
+        let mut doc = crate::Document::open("Top\n\n- [r]: /url\n  A\n- B [go][r]\n\nEnd");
+        let start = Caret { path: TextPath::top(0), at: 3 };
+        let end = Caret { path: TextPath { steps: vec![Step::List(1, 0)], ..TextPath::top(1) }, at: 0 };
+        assert_eq!(doc.delete_between(&start, &end), start);
+        let back = crate::Document::open(&doc.save());
+        let first = back.flat(&TextPath::top(0)).unwrap();
+        assert_eq!(first.text, "TopB go");
+        assert_eq!(first.link_ranges()[0].1.dest, "/url");
+    }
+
+    #[test]
+    fn the_caret_skips_the_definitions_a_deletion_puts_back() {
+        use crate::edit::{Caret, Landing, TextPath};
+        let mut doc = crate::Document::open("Above\n\n- [r]: /url\n  A\n\n[go][r]");
+        let caret = doc.clear_node(&TextPath::top(1));
+        assert_eq!(caret, Caret { path: TextPath::top(2), at: 0 });
+        doc.insert_text(&caret, "New");
+        assert_saved_link(&doc, "Above\n\n[r]: /url\n\nNew\n\n[go][r]", "/url");
+
+        let mut doc = crate::Document::open("[go][r]\n\n- [r]: /url\n  A");
+        let landing = doc.delete_node(&TextPath::top(1)).unwrap();
+        assert_eq!(landing, Landing::Caret(Caret { path: TextPath::top(0), at: 2 }));
+        assert_eq!(doc.save(), "[go][r]\n\n[r]: /url");
+
+        let mut doc = crate::Document::open("- [r]: /url\n  A");
+        doc.delete_node(&TextPath::top(0)).unwrap();
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].block, Block::empty_paragraph());
+    }
+
+    #[test]
+    fn the_caret_skips_definitions_put_back_first_or_after_a_partly_deleted_list() {
+        use crate::edit::{Caret, Landing, TextPath};
+        use crate::select::{SelectionRange, TaskSel};
+        let mut doc = crate::Document::open("- [r]: /url\n  A\n\n[go][r]");
+        doc.blocks[0].block = Block::MathDisplay { tex: String::new() };
+        let (landing, changed) = doc.delete_at_boundary(&Caret { path: TextPath::top(0), at: 0 }, false).unwrap();
+        assert!(changed);
+        assert_eq!(landing, Landing::Caret(Caret { path: TextPath::top(1), at: 0 }));
+        assert_saved_link(&doc, "[r]: /url\n\n[go][r]", "/url");
+
+        let mut doc = crate::Document::open("- A\n- B\n\n* [r]: /url\n  C\n\n[go][r]");
+        let item = |block, i| TextPath { block, steps: vec![Step::List(i, 0)], cell: None };
+        let landing = doc.delete_selection(&SelectionRange {
+            start: Caret { path: item(0, 1), at: 0 },
+            end: Caret { path: item(1, 0), at: 1 },
+            start_before: true,
+            end_after: true,
+            task: TaskSel::None,
+            end_task: TaskSel::None,
+        });
+        assert_eq!(landing, Landing::Caret(Caret { path: TextPath::top(2), at: 0 }));
+        assert_saved_link(&doc, "- A\n\n[r]: /url\n\n[go][r]", "/url");
+    }
+
+    #[test]
+    fn turning_a_lifted_paragraph_into_a_formula_and_back_keeps_its_definition() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            let src = "- [r]: /url\n  A\n\n[go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            let path = TextPath { block: 0, steps: vec![Step::List(0, 0)], cell: None };
+            let lifted = doc.outdent(&Caret { path, at: 0 }).unwrap();
+            let empty = doc.delete_range(&lifted.path, 0, 1);
+            let typed = doc.insert_text(&empty, "$$ ");
+            let rule = crate::rules::apply_input_rule(&mut doc, &typed, 1).unwrap();
+            assert_eq!(rule.caret, Caret { path: TextPath::top(0), at: 0 });
+            doc.insert_text(&rule.caret, "x");
+            assert_eq!(doc.save().replace("\r\n", "\n"), "$$\nx\n$$\n\n[r]: /url\n\n[go][r]");
+
+            let mut doc = crate::Document::open(&src);
+            doc.blocks[0].block = Block::MathDisplay { tex: String::new() };
+            assert!(doc.empty_math_display(&TextPath::top(0)));
+            doc.insert_text(&Caret { path: TextPath::top(0), at: 0 }, "B");
+            assert_saved_link(&doc, &"B\n\n[r]: /url\n\n[go][r]".replace('\n', eol), "/url");
+        }
+    }
+
+    #[test]
+    fn a_table_between_edited_items_keeps_a_link_without_text() {
+        use crate::edit::{Caret, TextPath};
+        for (src, after, want) in [
+            (
+                "- A\n\n  ```\n  x\n  ```\n\n- see [](/u) here\n\n- C\n",
+                1,
+                "- A!\n\n  ```\n  x\n  ```\n  | H |\n  | --- |\n\n- see [](/u) here\n\n- C!\n",
+            ),
+            (
+                "- A\n\n  B\n\n- see [](/u) here\n\n- C\n",
+                0,
+                "- A!\n\n  | H |\n  | --- |\n\n  B\n\n- see [](/u) here\n\n- C!\n",
+            ),
+            // Last in its item, with no block after it to stand before.
+            (
+                "- A\n\n- see [](/u) here\n\n- C\n",
+                0,
+                "- A!\n\n  | H |\n  | --- |\n\n- see [](/u) here\n\n- C!\n",
+            ),
+            (
+                "1. A\n\n2. see [](/u) here\n\n3. C\n",
+                0,
+                "1. A!\n\n   | H |\n   | --- |\n\n2. see [](/u) here\n\n3. C!\n",
+            ),
+            (
+                "- [ ] A\n\n- [ ] see [](/u) here\n\n- [ ] C\n",
+                0,
+                "- [ ] A!\n\n  | H |\n  | --- |\n\n- [ ] see [](/u) here\n\n- [ ] C!\n",
+            ),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let src = src.replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                let at = |item, child| TextPath { steps: vec![Step::List(item, child)], ..TextPath::top(0) };
+                // One edit and the table beside it are one splice, which the check before an
+                // insertion lets through; the edit past the link comes after it.
+                doc.insert_text(&Caret { path: at(0, 0), at: 1 }, "!");
+                let table = Block::Raw { source: "| H |\n| --- |".into(), kind: RawKind::Table };
+                doc.place_block_after(&at(0, after), table).unwrap();
+                doc.insert_text(&Caret { path: at(2, 0), at: 1 }, "!");
+                assert_eq!(doc.save(), want.replace('\n', eol));
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_after_indented_code_at_item_start_uses_the_items_indent() {
+        use crate::edit::{Caret, TextPath};
+        for (src, want) in [
+            (
+                "-     code\n\n- see [](/u) here\n\n- C\n",
+                "-     code\n\n  | H |\n  | --- |\n\n- see [](/u) here\n\n- C!\n",
+            ),
+            (
+                "-\n      code\n\n- see [](/u) here\n\n- C\n",
+                "-\n      code\n\n  | H |\n  | --- |\n\n- see [](/u) here\n\n- C!\n",
+            ),
+            (
+                "1.     code\n\n2. see [](/u) here\n\n3. C\n",
+                "1.     code\n\n   | H |\n   | --- |\n\n2. see [](/u) here\n\n3. C!\n",
+            ),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let src = src.replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                let at = |item, child| TextPath { steps: vec![Step::List(item, child)], ..TextPath::top(0) };
+                let table = Block::Raw { source: "| H |\n| --- |".into(), kind: RawKind::Table };
+                doc.place_block_after(&at(0, 0), table).unwrap();
+                doc.insert_text(&Caret { path: at(2, 0), at: 1 }, "!");
+                assert_eq!(doc.save(), want.replace('\n', eol));
+            }
+        }
+        for eol in ["\n", "\r\n"] {
+            let src = "> -     code\n>\n> - see [](/u) here\n>\n> - C".replace('\n', eol);
+            let want = "> -     code\n>\n>   | H |\n>   | --- |\n>\n> - see [](/u) here\n>\n> - C!".replace('\n', eol);
+            let origin = crate::read::parse_blocks(&src).remove(0);
+            let node = crate::read::parse_blocks(&want).remove(0);
+            assert_eq!(merge_table_after_code(&src, &origin, &node, true), Some(want));
         }
     }
 

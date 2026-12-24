@@ -957,7 +957,7 @@ pub(super) fn render_html_block(
     if ctx.footnotes.column_depth < crate::columns::MAX_COL_DEPTH
         && let Some(cols) = crate::columns::parse(trimmed)
     {
-        return render_columns(&cols, false, ctx);
+        return render_columns(&cols, ctx);
     }
 
     let ref_defs = std::sync::Arc::clone(&ctx.footnotes.ref_defs);
@@ -1189,15 +1189,17 @@ impl<'a> ColumnEvents<'a> {
             list_columns: HashMap::new(),
         };
         if src.contains("<div class=\"columns\">") {
-            // Each open item: where it ends, the column its first block
-            // starts at, and the containers opening directly in it.
-            let mut items: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
+            // Each open item: its range, the column its first block starts at
+            // (code starts past its own indent), and the containers opening
+            // directly in it.
+            let mut items: Vec<(Range<usize>, Option<usize>, Vec<usize>)> = Vec::new();
             for (event, range) in events {
-                if let Some((_, content @ None, _)) = items.last_mut() {
-                    *content = Some(quote_col_indent(src, range.start));
+                if let Some((item, content @ None, _)) = items.last_mut() {
+                    let indent = crate::read::list_item_indent(src, item.start, None);
+                    *content = Some(indent.min(quote_col_indent(src, range.start)));
                 }
                 match event {
-                    Event::Start(Tag::Item) => items.push((range.end, None, Vec::new())),
+                    Event::Start(Tag::Item) => items.push((range.clone(), None, Vec::new())),
                     Event::Start(Tag::HtmlBlock) => {
                         if let Some((_, _, starts)) = items.last_mut()
                             && src[range.start..].trim_start_matches(' ').starts_with("<div class=\"columns\">")
@@ -1206,10 +1208,10 @@ impl<'a> ColumnEvents<'a> {
                         }
                     }
                     Event::End(TagEnd::Item) => {
-                        if let Some((end, Some(content), starts)) = items.pop()
+                        if let Some((item, Some(content), starts)) = items.pop()
                             && !starts.is_empty()
                         {
-                            columns.index_item(src, orig, &starts, end, content);
+                            columns.index_item(src, orig, &starts, item.end, content);
                         }
                     }
                     _ => {}
@@ -1722,12 +1724,15 @@ pub(super) fn try_reparsed_quote(
         .any(|(ev, r)| matches!(ev, Event::Start(Tag::HtmlBlock)) && buf.markdown_labels.contains(&r.start));
     let prep = super::prepare_export_source(&inner);
     let _cjk_guard = super::CjkMapGuard(super::EXPORT_CJK_MAP.with(|c| c.replace(prep.cjk_map.clone())));
-    let inner_events = super::parse_nested_events(&prep.parse_src, &ctx.footnotes.ref_defs, prep.marker);
+    let inner_events = super::part_events(&prep, &ctx.footnotes);
     let columns = ColumnEvents::new(&prep.parse_src, &prep.orig_src, &inner_events);
     let (prev_qdepth, prev_rdepth) = (ctx.footnotes.quote_depth, ctx.footnotes.quote_reparse_depth);
     ctx.footnotes.quote_depth = prev_qdepth.saturating_add(layers);
     ctx.footnotes.quote_reparse_depth = prev_rdepth + 1;
-    let labels: HashSet<usize> = if has_outer_label
+    let labels: HashSet<usize> = if inner.contains("<div class=\"columns\">") {
+        // `container_folds` reads no quote that holds columns.
+        (*super::markdown_labels(&prep, &inner_events, &columns, &ctx.footnotes)).clone()
+    } else if has_outer_label
         && ctx.footnotes.inline_depth == 0
         && ctx.footnotes.quote_depth <= crate::quote::MAX_QUOTE_DEPTH
     {
@@ -3329,6 +3334,21 @@ mod tests {
     }
 
     #[test]
+    fn a_fold_beside_columns_in_a_quote_keeps_its_markdown_label() {
+        let columns = "<div class=\"columns\">\n<div class=\"column\">\n\nLeft\n\n</div>\n</div>\n";
+        let columns_html = "<div class=\"columns\">\n<div class=\"column\">\n<p>Left</p>\n</div>\n</div>\n";
+        let fold = markdown_fold("x < y");
+        let fold_html = "<details data-export-fold=\"\">\n<summary>x &lt; y</summary>\n<p>Body</p>\n</details>\n";
+        for (inner, html) in [
+            (format!("{columns}\n{fold}"), format!("{columns_html}{fold_html}")),
+            (format!("{fold}\n{columns}"), format!("{fold_html}{columns_html}")),
+        ] {
+            let md: String = inner.lines().map(|line| format!("> {line}\n")).collect();
+            assert_eq!(article_of(&md), format!("<article><blockquote>\n{html}</blockquote>\n"), "{md}");
+        }
+    }
+
+    #[test]
     fn multiline_start_tags_inside_quotes_strip_quote_markers() {
         for (src, expected) in [
             ("> Hello <span\n> title=\"a\">world</span>\n", "<article><blockquote>\n<p>Hello <span title=\"a\">world</span></p>\n</blockquote>\n"),
@@ -3463,6 +3483,48 @@ mod tests {
     }
 
     #[test]
+    fn footnotes_of_the_note_reach_reparsed_quotes_columns_and_inline_footnotes() {
+        let number = |n: usize| format!("<sup class=\"footnote-ref\"><a href=\"#fn{n}\" id=\"fnref{n}\">[{n}]</a></sup>");
+        let note = |n: usize, body: &str| {
+            format!("<li id=\"fn{n}\" class=\"footnote-item\"><p>{body} <a href=\"#fnref{n}\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>\n")
+        };
+        let columns = "<div class=\"columns\">\n<div class=\"column\">\n";
+        let ends = "</div>\n</div>\n";
+        let (first, second) = (number(1), number(2));
+        let outside = note(1, "outside");
+        for (md, body, notes) in [
+            (
+                "> Hello <span\n> title=\"a\">world</span>[^1]\n".to_string(),
+                format!("<blockquote>\n<p>Hello <span title=\"a\">world</span>{first}</p>\n</blockquote>\n"),
+                outside.clone(),
+            ),
+            (
+                format!("{columns}\nText[^1]\n\n{ends}"),
+                format!("{columns}<p>Text{first}</p>\n{ends}"),
+                outside,
+            ),
+            (
+                format!("{columns}\nText[^2]\n\n[^2]: inside[^1]\n\n{ends}"),
+                format!("{columns}<p>Text{first}</p>\n{ends}"),
+                note(1, &format!("inside{second}")) + &note(2, "outside"),
+            ),
+            (
+                "Text^[see [^1] there]\n".to_string(),
+                format!("<p>Text{first}</p>\n"),
+                note(1, &format!("see {second} there")) + &note(2, "outside"),
+            ),
+        ] {
+            assert_eq!(
+                article_of(&format!("{md}\n[^1]: outside\n")),
+                format!(
+                    "<article>{body}<hr class=\"footnotes-sep\">\n<section class=\"footnotes\">\n<ol class=\"footnotes-list\">\n{notes}</ol>\n</section>\n"
+                ),
+                "{md}",
+            );
+        }
+    }
+
+    #[test]
     fn list_columns_keep_only_the_body_indent_and_close_their_own_tags() {
         for (intro, indent) in [("- intro", "  "), ("- outer\n  - intro", "    "), ("10. intro", "    ")] {
             let md = format!(
@@ -3486,6 +3548,22 @@ mod tests {
                 "<a href=\"#fnref1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a> ",
                 "<a href=\"#fnref1:1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>",
             )), "{md}\n{article}");
+        }
+    }
+
+    #[test]
+    fn columns_after_code_at_an_item_start_keep_their_body_indent() {
+        for first in ["-     code", "-\n      code"] {
+            for extra in [" ", "  ", "   "] {
+                let md = format!(
+                    "{first}\n\n  {extra}<div class=\"columns\">\n  {extra}<div class=\"column\">\n\n      deep\n\n  {extra}</div>\n  {extra}</div>\n"
+                );
+                assert_eq!(article_of(&md), concat!(
+                    "<article><ul>\n<li><pre><code>code\n</code></pre>\n",
+                    "<div class=\"columns\">\n<div class=\"column\">\n",
+                    "<pre><code>deep\n</code></pre>\n</div>\n</div>\n</li>\n</ul>\n",
+                ), "{md}");
+            }
         }
     }
 

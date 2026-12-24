@@ -124,6 +124,54 @@ mod suite {
         assert!((f32::from(top.offset_in_item) - offset).abs() < 0.5, "{:?}", top.offset_in_item);
     }
 
+    /// The rows that replace the placeholder of a folder being read are a new
+    /// list, and a held thumb is let go; a refresh of the same list keeps it.
+    #[test]
+    fn a_held_thumb_is_let_go_when_the_rows_replace_the_placeholder() {
+        let folder = PathBuf::from("Folder");
+        let mut view = view_of(&folder, Vec::new());
+        let info = view.folder.as_mut().unwrap();
+        info.status = LoadStatus::Loading;
+        info.has_presented = false;
+        let text: String = (0..30).map(|n| format!("- [Note{n:03}](n{n:03}.md)\n")).collect();
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_index(&mut cx, folder.join("_目录.md"), text, view, Mode::Read);
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                let loading = |e: &Editor| {
+                    e.index_view.as_ref().unwrap().slots.iter().any(|s| matches!(s, IndexSlot::Loading))
+                };
+                assert!(loading(e));
+                e.scrollbar.hold_for_test(&e.list, &e.smooth_scroll);
+                let ix = e.index_view.as_mut().unwrap();
+                let info = ix.folder.as_mut().unwrap();
+                info.status = LoadStatus::Ready;
+                info.has_presented = true;
+                ix.mark_dirty();
+                super::super::load::sync_index_view(e, cx);
+                assert!(!loading(e));
+                assert!(!e.scrollbar.is_held(), "the rows it was held among are gone");
+
+                e.scrollbar.hold_for_test(&e.list, &e.smooth_scroll);
+                let rows = e.list.item_count();
+                let ix = e.index_view.as_mut().unwrap();
+                ix.folder.as_mut().unwrap().set_children(vec![FolderChild {
+                    name: "new.md".into(),
+                    path: folder.join("new.md"),
+                    directory: false,
+                    title: None,
+                    heading: None,
+                    excerpt: None,
+                    page_count: None,
+                }]);
+                ix.mark_dirty();
+                super::super::load::sync_index_view(e, cx);
+                assert!(e.list.item_count() > rows, "the page left out is listed");
+                assert!(e.scrollbar.is_held(), "the same list goes on");
+            });
+        });
+    }
+
     #[test]
     fn a_row_whose_excerpt_takes_fewer_lines_in_a_wider_window_stays_at_the_top() {
         let mut settings = crate::settings::current();
@@ -409,5 +457,132 @@ mod suite {
         assert_eq!(rows(&ed, vcx), named(&[("A", 1), ("Xx", 2), ("B", 2), ("Yy", 3)]));
         fold(&ed, vcx, "B", true);
         assert_eq!(count(&ed, vcx, "B"), 1);
+    }
+
+    #[test]
+    fn closed_folder_count_updates_after_its_index_changes_outside() {
+        let dir = library(
+            "stale-count",
+            &[
+                ("_目录.md", "- [Sub](Sub/_目录.md)\n"),
+                ("Sub/_目录.md", "- [A](A.md)\n- [B](B.md)\n"),
+                ("Sub/A.md", "# A\n"),
+                ("Sub/B.md", "# B\n"),
+            ],
+        );
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_library(&mut cx, &dir);
+        fold(&ed, vcx, "Sub", false);
+        assert_eq!(rows(&ed, vcx), named(&[("Sub", 1), ("A", 2), ("B", 2)]));
+        fold(&ed, vcx, "Sub", true);
+        assert_eq!(count(&ed, vcx, "Sub"), 2);
+
+        let sub = dir.0.join("Sub");
+        let sub_idx = sub.join("_目录.md");
+        std::fs::write(sub.join("C.md"), "# C\n").unwrap();
+        std::fs::write(&sub_idx, "- [A](A.md)\n- [B](B.md)\n- [C](C.md)\n").unwrap();
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.invalidate_index_from_changes(
+                    &[
+                        crate::backlinks::LibraryChange::Folders(vec![sub]),
+                        crate::backlinks::LibraryChange::Notes(vec![sub_idx]),
+                    ],
+                    cx,
+                );
+                super::super::load::sync_index_view(e, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(count(&ed, vcx, "Sub"), 3);
+    }
+
+    #[test]
+    fn a_page_listed_beside_its_folder_is_left_out_of_the_folder_and_count() {
+        for (name, root_index, expected_open, expected_order) in [
+            (
+                "sib-folder-first",
+                "- [Topic](Topic/_目录.md)\n- [Solo](Topic/Solo.md)\n",
+                vec![("Topic", 1), ("Own", 2), ("Solo", 1)],
+                true,
+            ),
+            (
+                "sib-page-first",
+                "- [Solo](Topic/Solo.md)\n- [Topic](Topic/_目录.md)\n",
+                vec![("Solo", 1), ("Topic", 1), ("Own", 2)],
+                false,
+            ),
+        ] {
+            let dir = library(
+                name,
+                &[
+                    ("_目录.md", root_index),
+                    ("Topic/_目录.md", "- [Solo](Solo.md)\n- [Own](Own.md)\n"),
+                    ("Topic/Solo.md", "# Solo\n"),
+                    ("Topic/Own.md", "# Own\n"),
+                ],
+            );
+            let mut cx = TestAppContext::single();
+            let (ed, vcx) = open_library(&mut cx, &dir);
+            assert_eq!(count(&ed, vcx, "Topic"), 0, "{name} order={expected_order}");
+            fold(&ed, vcx, "Topic", false);
+            assert_eq!(rows(&ed, vcx), named(&expected_open), "{name}");
+            fold(&ed, vcx, "Topic", true);
+            assert_eq!(count(&ed, vcx, "Topic"), 1, "{name}");
+        }
+
+        // Also inside a subfolder index `A/_目录.md`.
+        let dir = library(
+            "sib-nested",
+            &[
+                ("_目录.md", "- [A](A/_目录.md)\n"),
+                ("A/_目录.md", "- [B](B/_目录.md)\n- [Xx](B/Xx.md)\n"),
+                ("A/B/_目录.md", "- [Xx](Xx.md)\n- [Yy](Yy.md)\n"),
+                ("A/B/Xx.md", "# Xx\n"),
+                ("A/B/Yy.md", "# Yy\n"),
+            ],
+        );
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_library(&mut cx, &dir);
+        fold(&ed, vcx, "A", false);
+        assert_eq!(count(&ed, vcx, "B"), 0);
+        fold(&ed, vcx, "B", false);
+        assert_eq!(rows(&ed, vcx), named(&[("A", 1), ("B", 2), ("Yy", 3), ("Xx", 2)]));
+        fold(&ed, vcx, "B", true);
+        assert_eq!(count(&ed, vcx, "B"), 1);
+    }
+
+    #[test]
+    fn unlisted_item_title_aligns_with_listed_row_title() {
+        let dir = library(
+            "unlisted-border",
+            &[
+                ("_目录.md", "- [A](a.md)\n"),
+                ("a.md", "# A\n"),
+                ("extra.md", "# Extra\n"),
+            ],
+        );
+        let file = dir.0.join("_目录.md");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut view = IndexViewState::new();
+        view.tray_open = true;
+        let mut cx = TestAppContext::single();
+        let (_ed, vcx) = open_index(&mut cx, file, text, view, Mode::Read);
+        vcx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let listed = vcx
+            .debug_bounds("ix-title:own:0")
+            .expect("listed title painted");
+        let unlisted = vcx
+            .debug_bounds("ix-unlisted-link:extra.md")
+            .expect("unlisted title painted");
+        assert!(
+            (f32::from(listed.origin.x) - f32::from(unlisted.origin.x)).abs() < 0.1,
+            "listed x={} != unlisted x={}",
+            f32::from(listed.origin.x),
+            f32::from(unlisted.origin.x)
+        );
     }
 }

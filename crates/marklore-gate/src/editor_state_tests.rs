@@ -351,6 +351,76 @@ mod drag {
         }
     }
 
+    /// A caret shown where the page is leaves a glide of the source alone; one
+    /// that the page has to be scrolled to ends it.
+    #[test]
+    fn only_a_caret_out_of_view_ends_a_glide_of_the_source() {
+        let text: String = (0..300).map(|i| format!("paragraph number {i} here\n\n")).collect();
+        in_note(&text, Mode::Source, |ed, vcx| {
+            let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+            let at = |i: usize| text.find(&format!("number {i} ")).unwrap() + 2;
+            // Whether showing the caret at `to` started or ended a glide.
+            let ends = |to: usize, vcx: &mut gpui::VisualTestContext| {
+                let before = src.read_with(vcx, |s, _| s.smooth.generation());
+                vcx.update(|_, cx| src.update(cx, |s, cx| s.go(to, false, cx)));
+                vcx.run_until_parked();
+                src.read_with(vcx, |s, _| s.smooth.generation()) != before
+            };
+            assert!(!ends(at(5), vcx), "in view");
+            // Its line at the very top, without the margin a caret is given.
+            vcx.update(|_, cx| src.update(cx, |s, cx| {
+                s.list.scroll_to(gpui::ListOffset { item_ix: 20, offset_in_item: px(0.0) });
+                cx.notify();
+            }));
+            vcx.run_until_parked();
+            assert!(ends(at(10), vcx), "at the edge");
+            assert!(ends(at(250), vcx), "far below");
+        });
+    }
+
+    /// Stepping to a match in view ends a glide, which would carry it out again.
+    #[test]
+    fn a_match_in_view_ends_a_glide_of_the_source() {
+        let text: String = (0..300).map(|i| format!("paragraph number {i} here\n\n")).collect();
+        in_note(&text, Mode::Source, |ed, vcx| {
+            let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.reveal_find_match_at("number 5 ", None, w, cx)));
+            vcx.run_until_parked();
+            let before = src.read_with(vcx, |s, _| (s.smooth.generation(), s.top_line()));
+            vcx.update(|w, cx| ed.update(cx, |e, _| e.scroll_to_current_match(w)));
+            vcx.run_until_parked();
+            let after = src.read_with(vcx, |s, _| (s.smooth.generation(), s.top_line()));
+            assert_ne!(after.0, before.0);
+            assert_eq!(after.1, before.1);
+        });
+    }
+
+    /// A thumb let go while the page stays where it is, is drawn at the page's place.
+    #[test]
+    fn a_thumb_let_go_by_a_dialog_is_drawn_again() {
+        let text: String = (0..300).map(|i| format!("paragraph number {i} here\n\n")).collect();
+        in_note(&text, Mode::Source, |ed, vcx| {
+            let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+            let thumb = |vcx: &mut gpui::VisualTestContext| {
+                src.read_with(vcx, |s, _| s.scrollbar.snapshot().expect("the note is long").2)
+            };
+            vcx.update(|_, cx| src.update(cx, |s, cx| {
+                s.scrollbar.hold_for_test(&s.list, &s.smooth);
+                s.list.scroll_by(px(4.0));
+                cx.notify();
+            }));
+            vcx.run_until_parked();
+            assert!((thumb(vcx) - 0.5).abs() < 0.01, "the thumb is under the pointer");
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.begin_shell_modal(w, cx)));
+            vcx.run_until_parked();
+            let page = src.read_with(vcx, |s, _| {
+                let (offset, content, view) = crate::scrollbar::estimated_metrics(&s.list);
+                offset / (content - view)
+            });
+            assert!((thumb(vcx) - page).abs() < 0.01, "{} is not at {page}", thumb(vcx));
+        });
+    }
+
     /// Lines recorded at one width are not kept beside those of another.
     #[test]
     fn a_narrower_source_view_records_no_line_twice_over() {

@@ -299,6 +299,9 @@ pub fn plan(batch: &Batch, roots: &[PathBuf], tabs: &[PathBuf]) -> Plan {
             }
         }
         for (i, t) in tabs.iter().enumerate() {
+            if t.as_os_str().is_empty() {
+                continue;
+            }
             // A folder deleted or renamed takes the notes in it along.
             if same_path(t, &c.path) || (c.action != Action::Modified && is_within(&c.path, t)) {
                 out.check.insert(i);
@@ -309,6 +312,9 @@ pub fn plan(batch: &Batch, roots: &[PathBuf], tabs: &[PathBuf]) -> Plan {
     for (f, to) in &batch.renames {
         let mut took = false;
         for p in &mut now {
+            if p.as_os_str().is_empty() {
+                continue;
+            }
             if same_path(p, f) {
                 *p = to.clone();
                 took = true;
@@ -970,15 +976,33 @@ impl Shell {
     }
 
     pub(crate) fn on_disk_batch(&mut self, mut batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.open_disk_paths(cx);
         if let Some(mut held) = self.disk.held_batch.take() {
+            if batch.rescan && batch.changes.is_empty() && batch.renames.is_empty() {
+                self.disk.held_rename_timer = None;
+                let lost_open: BTreeSet<usize> = paths
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        !p.as_os_str().is_empty()
+                            && crate::watch::has_open_note_rename(&held, std::slice::from_ref(p))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                return self.apply_disk_batch_with_uncertain(batch, lost_open, window, cx);
+            }
             held.extend(batch);
             batch = held;
         }
-        let paths = self.open_disk_paths(cx);
         let waits = crate::watch::has_open_note_rename(&batch, &paths) && {
             let mut probe = batch.clone();
-            crate::watch::drop_replace_save_renames(&mut probe, &paths);
-            crate::watch::has_open_note_rename(&probe, &paths)
+            let uncertain = crate::watch::filter_replace_save_renames(&mut probe, &paths);
+            let remaining: Vec<PathBuf> = paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| if uncertain.contains(&i) { PathBuf::new() } else { p.clone() })
+                .collect();
+            crate::watch::has_open_note_rename(&probe, &remaining)
         };
         if !waits {
             self.disk.held_rename_timer = None;
@@ -1006,11 +1030,38 @@ impl Shell {
         })
     }
 
-    fn apply_disk_batch(&mut self, mut batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_disk_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_disk_batch_with_uncertain(batch, BTreeSet::new(), window, cx);
+    }
+
+    fn apply_disk_batch_with_uncertain(
+        &mut self,
+        mut batch: Batch,
+        extra_uncertain: BTreeSet<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let roots = self.roots();
         let paths = self.open_disk_paths(cx);
-        crate::watch::drop_replace_save_renames(&mut batch, &paths);
-        let plan = plan(&batch, &roots, &paths);
+        let mut uncertain = crate::watch::filter_replace_save_renames(&mut batch, &paths);
+        uncertain.extend(extra_uncertain);
+        let certain_paths: Vec<PathBuf> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| if uncertain.contains(&i) { PathBuf::new() } else { p.clone() })
+            .collect();
+        let mut plan = plan(&batch, &roots, &certain_paths);
+        plan.check.retain(|i| !uncertain.contains(i));
+        for &i in &uncertain {
+            if let Some((id, ed)) = self
+                .tabs
+                .get(i)
+                .and_then(|t| Some((t.editor_id()?, t.editor().cloned()?)))
+            {
+                ed.update(cx, |e, _| e.forget_saved_identity());
+                self.apply_disk(id, Disk::Missing, window, cx);
+            }
+        }
         let mut moved_pairs = Vec::new();
         let mut moved_lazy_index_ids = Vec::new();
         let mut root_changed = false;
@@ -1157,11 +1208,28 @@ impl Shell {
         if bc_changed && let Some(ed) = self.editor().cloned() {
             crate::breadcrumb::refresh_active_breadcrumb_if_stale(&ed, roots.clone(), cx);
         }
-        let check: Vec<(EntityId, PathBuf)> = plan
+        if plan.relist_all
+            || plan.index_rescan
+            || !plan.relist.is_empty()
+            || !plan.notes.is_empty()
+            || !plan.structural.is_empty()
+        {
+            let mut dirs: Vec<PathBuf> = plan.relist.iter().cloned().collect();
+            for p in &plan.structural {
+                if let Some(par) = p.parent() {
+                    dirs.push(par.to_path_buf());
+                }
+                dirs.push(p.clone());
+            }
+            let notes = plan.notes.clone();
+            let all = plan.relist_all || plan.index_rescan;
+            self.start_contents.update(cx, |sc, cx| sc.on_disk_changes(all, &dirs, &notes, cx));
+        }
+        let check: Vec<(EntityId, PathBuf, u64)> = plan
             .check
             .iter()
             .filter_map(|&i| self.tabs.get(i))
-            .filter_map(|t| t.editor_id().map(|id| (id, t.path.clone())))
+            .filter_map(|t| Some((t.editor_id()?, t.path.clone(), t.editor()?.read(cx).saved_rev())))
             .collect();
         let had_moves = !moved_pairs.is_empty();
         if check.is_empty() && !had_moves {
@@ -1172,17 +1240,14 @@ impl Shell {
         let read = cx.background_executor().spawn(async move {
             let ai_err = ai_store
                 .and_then(|s| crate::treedialogs::sync_ai_moves(&s, &moved_pairs, &roots));
-            let disks = check.into_iter().map(|(id, p)| (id, read_disk(&p), p)).collect::<Vec<_>>();
+            let disks = check.into_iter().map(|(id, p, rev)| (id, read_disk(&p), p, rev)).collect::<Vec<_>>();
             (ai_err, disks)
         });
         cx.spawn_in(window, async move |this, cx| {
             let (ai_err, results) = read.await;
             let _ = this.update_in(cx, |shell, window, cx| {
-                for (id, disk, path) in results {
-                    // Saved under another name since: this is not its file any more.
-                    if shell.index_of(id).is_some_and(|ix| same_path(&shell.tabs[ix].path, &path)) {
-                        shell.apply_disk(id, disk, window, cx);
-                    }
+                for (id, disk, path, rev) in results {
+                    shell.apply_disk_read(id, path, rev, disk, window, cx);
                 }
                 if let Some(err) = ai_err {
                     shell.show_toast(err, false, cx);
@@ -1247,11 +1312,11 @@ impl Shell {
         if self.tree_ops_busy() {
             return false;
         }
-        let check: Vec<(EntityId, PathBuf)> = self
+        let check: Vec<(EntityId, PathBuf, u64)> = self
             .tabs
             .iter()
             .filter(|t| !t.untitled && !t.is_generated_folder(cx))
-            .filter_map(|t| t.editor_id().map(|id| (id, t.path.clone())))
+            .filter_map(|t| Some((t.editor_id()?, t.path.clone(), t.editor()?.read(cx).saved_rev())))
             .collect();
         if check.is_empty() || !self.disk.begin_focus_check(std::time::Instant::now()) {
             return false;
@@ -1259,9 +1324,9 @@ impl Shell {
         let read = cx.background_executor().spawn(async move {
             check
                 .into_iter()
-                .map(|(id, p)| {
+                .map(|(id, p, rev)| {
                     let disk = read_disk(&p);
-                    (id, p, disk)
+                    (id, p, rev, disk)
                 })
                 .collect::<Vec<_>>()
         });
@@ -1272,13 +1337,8 @@ impl Shell {
                 if shell.tree_ops_busy() {
                     return;
                 }
-                for (id, path, disk) in results {
-                    if shell
-                        .index_of(id)
-                        .is_some_and(|ix| same_path(&shell.tabs[ix].path, &path))
-                    {
-                        shell.apply_disk(id, disk, window, cx);
-                    }
+                for (id, path, rev, disk) in results {
+                    shell.apply_disk_read(id, path, rev, disk, window, cx);
                 }
                 shell.disk.focus_checks += 1;
                 cx.notify();
@@ -1309,6 +1369,7 @@ impl Shell {
             return;
         }
         let Some(id) = tab.editor_id() else { return };
+        let rev = tab.editor().map(|e| e.read(cx).saved_rev());
         let path = tab.path.clone();
         let read = cx.background_executor().spawn(async move { read_disk(&path) });
         let expected_path = tab.path.clone();
@@ -1316,16 +1377,47 @@ impl Shell {
             let disk = read.await;
             let _ = this.update_in(cx, |shell, window, cx| {
                 shell.disk.manual_refresh_tasks.remove(&id);
-                if shell
-                    .index_of(id)
-                    .is_some_and(|cur| same_path(&shell.tabs[cur].path, &expected_path))
-                {
-                    shell.disk.manual_refreshes += 1;
-                    shell.apply_disk_inner(id, disk, true, window, cx);
+                let Some(cur) = shell.index_of(id) else { return };
+                if !same_path(&shell.tabs[cur].path, &expected_path) {
+                    return;
                 }
+                if shell.tabs[cur].editor().map(|e| e.read(cx).saved_rev()) != rev {
+                    // Saved while the file was read: see `apply_disk_read`.
+                    return shell.refresh_tab_disk(cur, window, cx);
+                }
+                shell.disk.manual_refreshes += 1;
+                shell.apply_disk_inner(id, disk, true, window, cx);
             });
         });
         self.disk.manual_refresh_tasks.insert(id, task);
+    }
+
+    /// Applies what the file at `path` held when it was read off the UI thread. The read started
+    /// at `rev` of the note's saved text; after a save or reload since then it may be older than
+    /// that text, so the file is read again.
+    fn apply_disk_read(
+        &mut self,
+        id: EntityId,
+        path: PathBuf,
+        rev: u64,
+        disk: Disk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Saved under another name since: this is not its file any more.
+        let Some(ix) = self.index_of(id).filter(|&ix| same_path(&self.tabs[ix].path, &path)) else { return };
+        let Some(now) = self.tabs[ix].editor().map(|e| e.read(cx).saved_rev()) else { return };
+        if now == rev {
+            return self.apply_disk(id, disk, window, cx);
+        }
+        let read = cx.background_executor().spawn(async move { (read_disk(&path), path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let (disk, path) = read.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.apply_disk_read(id, path, now, disk, window, cx);
+            });
+        })
+        .detach();
     }
 
     fn apply_disk(&mut self, id: EntityId, disk: Disk, window: &mut Window, cx: &mut Context<Self>) {
@@ -2828,6 +2920,47 @@ mod tests {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn a_disk_read_older_than_a_save_is_done_again() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-old-read", &SEQ);
+        let base = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("note.md");
+        let text = |n: u32| format!("# Note\n\nv{n}\n");
+        std::fs::write(&note, text(1)).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            true,
+        );
+        shell.update(&mut cx, |s, w, cx| s.open_paths(vec![note.clone()], w, cx)).unwrap();
+        cx.run_until_parked();
+
+        // The read got the first text, then the second one was saved, and the
+        // third one is in the file by the time the read arrives.
+        let shown = shell
+            .update(&mut cx, |s, w, cx| {
+                let ed = s.editor().unwrap().clone();
+                let rev = ed.read(cx).saved_rev();
+                s.apply_disk(ed.entity_id(), Disk::Text(text(2)), w, cx);
+                assert_ne!(ed.read(cx).saved_rev(), rev);
+                std::fs::write(&note, text(3)).unwrap();
+                s.apply_disk_read(ed.entity_id(), note.clone(), rev, Disk::Text(text(1)), w, cx);
+                ed.read(cx).file_text()
+            })
+            .unwrap();
+        assert_eq!(shown, text(2));
+        cx.run_until_parked();
+        let shown = shell.update(&mut cx, |s, _, cx| s.editor().unwrap().read(cx).file_text()).unwrap();
+        assert_eq!(shown, text(3));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn a_disk_read_that_ends_after_save_as_leaves_the_tab_alone() {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-save-as", &SEQ);
@@ -3381,6 +3514,118 @@ mod tests {
                 assert_eq!(d_ed.read(cx).file, d_moved);
                 assert_eq!(d_ed.read(cx).file_text(), "# D\n\nunsaved\n");
                 assert!(!s.disk.conflicts.contains_key(&d_ed.entity_id()));
+            })
+            .unwrap();
+        drop(cx);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn uncertain_chained_rename_and_overflow_keep_tab_path_and_mark_missing() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-uncertain-chain", &SEQ);
+        let base = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let a = lib.join("a.md");
+        let b = lib.join("b.md");
+        let c = lib.join("c.md");
+        let d = lib.join("d.md");
+        let bak = lib.join("bak.md");
+        let tmp = lib.join("tmp.md");
+        let dirty = lib.join("dirty.md");
+        let dirty_d = lib.join("dirty_d.md");
+        std::fs::write(&a, "# A\n").unwrap();
+        std::fs::write(&c, "# C\n").unwrap();
+        std::fs::write(&dirty, "# Dirty\n").unwrap();
+
+        let make_batch = |events: Vec<Change>| {
+            let mut pending = None;
+            let (cs, rs) = crate::watch::pair_watcher_renames(events, &mut pending);
+            let mut co = crate::watch::Coalescer::new(crate::watch::QUIET, crate::watch::MAX_WAIT);
+            co.push_events(cs, rs, std::time::Instant::now());
+            co.take().unwrap()
+        };
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let (a_ed, dirty_ed) = shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![a.clone(), dirty.clone()], w, cx);
+                let a_ed = s.tabs[0].editor().cloned().unwrap();
+                let dirty_ed = s.tabs[1].editor().cloned().unwrap();
+                dirty_ed.update(cx, |e, cx| e.replace_text_in_memory("# Dirty\n\nunsaved\n".into(), cx));
+                s.stop_disk_watch();
+                (a_ed, dirty_ed)
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // Simulate 7-step chained rename+save where `a` ends up at `d` after ambiguous steps.
+        std::fs::rename(&a, &b).unwrap();
+        std::fs::rename(&c, &a).unwrap();
+        std::fs::rename(&a, &bak).unwrap();
+        std::fs::write(&tmp, "# Other\n").unwrap();
+        std::fs::rename(&tmp, &a).unwrap();
+        std::fs::remove_file(&bak).unwrap();
+        std::fs::rename(&a, &d).unwrap();
+        std::fs::remove_file(&b).unwrap();
+        let chain = make_batch(vec![
+            Change { path: a.clone(), action: Action::RenamedFrom },
+            Change { path: b.clone(), action: Action::RenamedTo },
+            Change { path: c.clone(), action: Action::RenamedFrom },
+            Change { path: a.clone(), action: Action::RenamedTo },
+            Change { path: a.clone(), action: Action::RenamedFrom },
+            Change { path: bak.clone(), action: Action::RenamedTo },
+            Change { path: tmp.clone(), action: Action::Added },
+            Change { path: tmp.clone(), action: Action::RenamedFrom },
+            Change { path: a.clone(), action: Action::RenamedTo },
+            Change { path: bak.clone(), action: Action::Removed },
+            Change { path: a.clone(), action: Action::RenamedFrom },
+            Change { path: d.clone(), action: Action::RenamedTo },
+            Change { path: b.clone(), action: Action::Removed },
+        ]);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.on_disk_batch(chain, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, _, cx| {
+                assert_eq!(s.tabs[0].path, a);
+                assert_eq!(a_ed.read(cx).file, a);
+                assert_eq!(a_ed.read(cx).file_text(), "# A\n");
+                assert!(s.disk.missing.contains(&a_ed.entity_id()));
+            })
+            .unwrap();
+
+        // Held rename for dirty tab followed by overflow rescan drops stale rename and keeps unsaved text.
+        std::fs::rename(&dirty, &dirty_d).unwrap();
+        let held = make_batch(vec![
+            Change { path: dirty.clone(), action: Action::RenamedFrom },
+            Change { path: dirty_d.clone(), action: Action::RenamedTo },
+        ]);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.on_disk_batch(held, w, cx);
+                assert!(s.disk.held_batch.is_some());
+                s.on_disk_batch(Batch { rescan: true, ..Batch::default() }, w, cx);
+                assert!(s.disk.held_batch.is_none());
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, _, cx| {
+                assert_eq!(s.tabs[1].path, dirty);
+                assert_eq!(dirty_ed.read(cx).file, dirty);
+                assert_eq!(dirty_ed.read(cx).file_text(), "# Dirty\n\nunsaved\n");
+                assert!(s.disk.missing.contains(&dirty_ed.entity_id()));
             })
             .unwrap();
         drop(cx);

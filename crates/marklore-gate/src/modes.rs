@@ -983,6 +983,7 @@ impl Editor {
             } else {
                 self.sync_rich_to_source(cx);
             }
+            self.stop_source_scrolling(cx);
             if let Some(src) = self.modes.source.take() {
                 if src.read(cx).focus.is_focused(window) {
                     window.focus(&self.focus, cx);
@@ -1097,6 +1098,7 @@ impl Editor {
         self.clear_focused_link(cx);
         self.smooth_scroll.cancel();
         self.scrollbar.cancel(&self.list);
+        self.stop_source_scrolling(cx);
         self.reveal = 0;
         self.zoom_pin = None;
         self.clear_reading_pin();
@@ -2076,6 +2078,67 @@ mod tests {
             assert_eq!(ed.read(cx).file_text(), "nibody");
             assert_eq!(ed.read(cx).undo.past.len(), 1);
         });
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn leaving_a_tab_or_going_back_ends_the_scrolling_of_the_source() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let text = "line\n".repeat(50);
+            let ed = crate::editor::state_tests::test_editor("a.md".into(), &text, cx);
+            let src = ed.update(cx, |e, cx| {
+                e.open_source(text.clone(), 0, cx);
+                e.modes.source.clone().unwrap()
+            });
+            let anchor = crate::history::NavAnchor {
+                block: 20,
+                offset_y: 0.0,
+                caret_path: None,
+                caret_at: 0,
+                target_id: None,
+            };
+            for leaving in [false, true] {
+                let s = src.read(cx);
+                s.scrollbar.hold_for_test(&s.list, &s.smooth);
+                let glide = s.smooth.generation();
+                ed.update(cx, |e, cx| {
+                    if leaving {
+                        e.leave_tab(window, cx);
+                    } else {
+                        e.restore_nav_anchor(&anchor, window, cx);
+                    }
+                });
+                let s = src.read(cx);
+                assert!(!s.scrollbar.is_held(), "leaving: {leaving}");
+                assert_ne!(s.smooth.generation(), glide, "leaving: {leaving}");
+                assert_eq!(s.top_line(), 20);
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn leaving_the_source_view_ends_its_scrolling() {
+        for to in [Mode::Read, Mode::Edit] {
+            let mut cx = gpui::TestAppContext::single();
+            cx.add_empty_window().update(|window, cx| {
+                let text = "line\n".repeat(50);
+                let ed = crate::editor::state_tests::test_editor("a.md".into(), &text, cx);
+                let src = ed.update(cx, |e, cx| {
+                    e.open_source(text.clone(), 0, cx);
+                    e.modes.source.clone().unwrap()
+                });
+                let s = src.read(cx);
+                s.scrollbar.hold_for_test(&s.list, &s.smooth);
+                let glide = s.smooth.generation();
+                ed.update(cx, |e, cx| e.set_mode(to, window, cx));
+                assert!(ed.read(cx).modes.mode == to);
+                let s = src.read(cx);
+                assert!(!s.scrollbar.is_held());
+                assert_ne!(s.smooth.generation(), glide);
+            });
+        }
     }
 
     #[test]

@@ -775,9 +775,9 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
                                 }
                             }
                         }
-                        for (sub_path, sub) in &mut snapshot.subfolders {
+                        for sub in snapshot.subfolders.values_mut() {
                             if let Some(seeded_gen) = sub.seeded_tree_gen {
-                                if let Some((g, refreshing)) = sh_r.folder_cache_gen(sub_path) {
+                                if let Some((g, refreshing)) = sh_r.folder_cache_gen(&sub.folder_path) {
                                     if refreshing || g != seeded_gen {
                                         sub.stale = true;
                                     }
@@ -835,9 +835,10 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
                     .as_ref()
                     .map(|ix| {
                         ix.subfolders
-                            .iter()
-                            .filter(|(_, sub)| !sub.stale && sub.seeded_tree_gen.is_some())
-                            .map(|(p, _)| {
+                            .values()
+                            .filter(|sub| !sub.stale && sub.seeded_tree_gen.is_some())
+                            .map(|sub| {
+                                let p = &sub.folder_path;
                                 let cg = s.folder_cache_gen(p);
                                 (p.clone(), cg.map(|(g, _)| g), cg.is_some_and(|(_, r)| r))
                             })
@@ -865,7 +866,8 @@ pub(super) fn sync_index_view(this_ed: &mut Editor, cx: &mut Context<Editor>) {
         }
         for (sub_path, sub_gen, sub_refreshing) in sub_cache_gens {
             if sub_refreshing {
-                if let Some(sub) = ix.subfolders.get_mut(&sub_path) {
+                let sub_key = marklore_core::backlinks::path_key(&sub_path);
+                if let Some(sub) = ix.subfolders.get_mut(&sub_key) {
                     if sub.seeded_tree_gen.is_some() {
                         sub.stale = true;
                         ix.sub_version += 1;
@@ -1183,17 +1185,18 @@ pub(super) fn start_folder_load(this_ed: &mut Editor, folder_path: PathBuf, cx: 
 }
 
 pub(super) fn start_subfolder_load(this_ed: &mut Editor, folder_path: PathBuf, cx: &mut Context<Editor>) {
+    let sub_key = marklore_core::backlinks::path_key(&folder_path);
     let mut inserted_new = false;
     {
         let Some(ix) = &mut this_ed.index_view else { return };
-        if let Some(sub) = ix.subfolders.get_mut(&folder_path) {
+        if let Some(sub) = ix.subfolders.get_mut(&sub_key) {
             if !sub.stale || sub.status == LoadStatus::Loading {
                 return;
             }
             sub.stale = false;
             sub.status = LoadStatus::Loading;
         } else {
-            ix.subfolders.insert(folder_path.clone(), SubfolderInfo::new(folder_path.clone()));
+            ix.subfolders.insert(sub_key.clone(), SubfolderInfo::new(folder_path.clone()));
             inserted_new = true;
         }
     }
@@ -1204,7 +1207,7 @@ pub(super) fn start_subfolder_load(this_ed: &mut Editor, folder_path: PathBuf, c
     let open_index_texts =
         load::snapshot_open_index_text_in(this_ed, &folder_path, Some(cx.entity_id()), cx);
     let read_path = folder_path.clone();
-    let task_key = folder_path.clone();
+    let task_key = sub_key.clone();
     let task = cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
@@ -1253,7 +1256,7 @@ pub(super) fn start_subfolder_load(this_ed: &mut Editor, folder_path: PathBuf, c
                 .is_some_and(|listed| listed.has_case_temps)
                 .then(|| folder_path.clone());
             let mut updated_sub = false;
-            if let Some(sub) = ix.subfolders.get_mut(&folder_path) {
+            if let Some(sub) = ix.subfolders.get_mut(&sub_key) {
                 match res {
                     Ok(listed) => {
                         sub.by_name.clear();
@@ -1271,7 +1274,7 @@ pub(super) fn start_subfolder_load(this_ed: &mut Editor, folder_path: PathBuf, c
                     }
                 }
                 ix.sub_version += 1;
-                ix.sub_tasks.remove(&folder_path);
+                ix.sub_tasks.remove(&sub_key);
                 ix.mark_dirty();
                 updated_sub = true;
             }
@@ -1463,7 +1466,7 @@ pub(super) struct PreparedIndexInput {
 
 pub(super) struct PreparedIndexSnapshot {
     pub(super) info: FolderInfo,
-    pub(super) subfolders: HashMap<PathBuf, SubfolderInfo>,
+    pub(super) subfolders: HashMap<String, SubfolderInfo>,
     pub(super) recovery_folders: Vec<PathBuf>,
 }
 
@@ -1597,7 +1600,7 @@ pub(super) fn prepare_index_snapshot_bg(input: PreparedIndexInput) -> PreparedIn
         }
     }
 
-    let mut subfolders: HashMap<PathBuf, SubfolderInfo> = HashMap::new();
+    let mut subfolders: HashMap<String, SubfolderInfo> = HashMap::new();
     if info.status == LoadStatus::Ready {
         if !input.is_generated {
             seed_visible_status_checks_with_roots(
@@ -1629,7 +1632,7 @@ pub(super) fn prepare_open_subfolders_bg(
     is_generated: bool,
     root_scan: &IndexScan,
     info: &mut FolderInfo,
-    subfolders: &mut HashMap<PathBuf, SubfolderInfo>,
+    subfolders: &mut HashMap<String, SubfolderInfo>,
     recovery_folders: &mut Vec<PathBuf>,
     folded: &HashSet<String>,
     cached_subfolders: &HashMap<String, (Vec<FolderChild>, u64, bool)>,
@@ -1641,7 +1644,7 @@ pub(super) fn prepare_open_subfolders_bg(
     struct PrepState<'a> {
         library_root: Option<&'a Path>,
         info: &'a mut FolderInfo,
-        subfolders: &'a mut HashMap<PathBuf, SubfolderInfo>,
+        subfolders: &'a mut HashMap<String, SubfolderInfo>,
         recovery_folders: &'a mut Vec<PathBuf>,
         folded: &'a HashSet<String>,
         cached_subfolders: &'a HashMap<String, (Vec<FolderChild>, u64, bool)>,
@@ -1908,13 +1911,14 @@ pub(super) fn prepare_open_subfolders_bg(
         } else {
             format!("{scope}/{}", c.name.to_lowercase())
         };
-        if !st.subfolders.contains_key(&c.path) {
+        let sub_key = marklore_core::backlinks::path_key(&c.path);
+        if !st.subfolders.contains_key(&sub_key) {
             st.loaded_subs += 1;
             let sub = load_sub_bg(st, owner_folder, &c.name, &c.path, level + 1, &next_scope);
             record_sub_excerpts(st, &sub);
-            st.subfolders.insert(c.path.clone(), sub);
+            st.subfolders.insert(sub_key.clone(), sub);
         }
-        let sub_clone = st.subfolders.get(&c.path).cloned();
+        let sub_clone = st.subfolders.get(&sub_key).cloned();
         if let Some(sub) = sub_clone.filter(|s| s.status == LoadStatus::Ready) {
             let mut next_anc = ancestors.clone();
             next_anc.insert(path_lower(&c.path));
