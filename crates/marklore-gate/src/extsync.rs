@@ -1041,6 +1041,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reload_changed_images(&batch, cx);
         let roots = self.roots();
         let paths = self.open_disk_paths(cx);
         let mut uncertain = crate::watch::filter_replace_save_renames(&mut batch, &paths);
@@ -1260,6 +1261,30 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// Loads the images of the open notes again whose files `batch` names, or
+    /// all of them when changes were lost.
+    fn reload_changed_images(&self, batch: &Batch, cx: &mut Context<Self>) {
+        let named: HashSet<String> = batch.changes.iter().map(|c| watch_key(&c.path)).collect();
+        // A folder that came, went or was renamed takes its files along.
+        let moved: HashSet<String> = batch
+            .changes
+            .iter()
+            .filter(|c| c.action != Action::Modified)
+            .map(|c| watch_key(&c.path))
+            .collect();
+        let changed = |path: &Path| {
+            let key = watch_key(path);
+            batch.rescan
+                || named.contains(&key)
+                || key.match_indices('/').any(|(at, _)| moved.contains(&key[..at]))
+        };
+        let stores: Vec<_> =
+            self.tabs.iter().filter_map(|t| t.editor()).map(|e| e.read(cx).images.clone()).collect();
+        for store in stores {
+            store.update(cx, |s, cx| s.reload_changed_files(&changed, cx));
+        }
     }
 
     /// Reads the headings of the index pages `batch` touched again, off the

@@ -490,6 +490,44 @@ impl ImageCache {
         }
     }
 
+    /// Drops the entry of `key` with its pictures. Returns the size it was
+    /// laid out with and the rows that waited for it or show its problem.
+    fn remove_entry(
+        &mut self,
+        key: &ImageKey,
+        raster_queue: &RasterQueue<VariantPicture, VariantSize, VariantSource, HashSet<usize>>,
+        mut drop_image: impl FnMut(Arc<RenderImage>),
+    ) -> (Option<ImageMeta>, HashSet<usize>) {
+        self.anim_starts.remove(key);
+        let mut raster_pic = None;
+        let left = match self.entries.remove(key) {
+            Some(Entry::Loaded { image, meta, bytes, .. }) => {
+                if let ImageContent::Raster(image, _) = image {
+                    self.decoded_bytes = self.decoded_bytes.saturating_sub(bytes);
+                    raster_pic = Some(VariantPicture::Raster(image.id));
+                    drop_image(image);
+                }
+                (Some(meta), HashSet::new())
+            }
+            Some(Entry::Loading { waiters, meta, .. }) => (meta, waiters),
+            Some(Entry::Evicted { meta }) => (Some(meta), HashSet::new()),
+            Some(Entry::Failed { waiters, .. }) => (None, waiters),
+            None => (None, HashSet::new()),
+        };
+        if let Some(pic) = raster_pic {
+            self.bitmaps.remove_picture(&pic, &mut drop_image);
+            self.failed_variants.retain(|(vp, _)| vp != &pic);
+        }
+        let pic = VariantPicture::Svg(key.clone());
+        if !raster_queue.contains(&pic) {
+            self.bitmaps.remove_picture(&pic, &mut drop_image);
+        }
+        self.failed_variants.retain(|(vp, _)| vp != &pic);
+        #[cfg(any(feature = "shot", test))]
+        self.evicted_entries.remove(key);
+        left
+    }
+
     fn finish_paint_frame(
         &mut self,
         doc_rev: u64,
@@ -553,6 +591,8 @@ pub struct ImageStore {
     owner: ImageOwner,
     rev: u64,
     raster_queue: RasterQueue<VariantPicture, VariantSize, VariantSource, HashSet<usize>>,
+    /// Pictures whose running raster draws what their file held before it changed.
+    outdated_rasters: HashSet<VariantPicture>,
     upgrading: HashMap<ImageKey, (u32, Task<()>, HashSet<usize>)>,
     cache: RefCell<ImageCache>,
     defer_svg_raster: std::cell::Cell<bool>,
@@ -586,6 +626,7 @@ impl ImageStore {
             owner,
             rev: 0,
             raster_queue: RasterQueue::default(),
+            outdated_rasters: HashSet::new(),
             upgrading: HashMap::new(),
             cache: RefCell::new(ImageCache::new(target, max_parsed_svgs, variant_budget)),
             defer_svg_raster: std::cell::Cell::new(false),
@@ -1058,6 +1099,57 @@ impl ImageStore {
         (count, rows)
     }
 
+    /// Local images whose files `changed` names are read again when their rows
+    /// are next drawn. Until then a row keeps the height it has, so nothing
+    /// moves before the new size is known.
+    pub(crate) fn reload_changed_files(
+        &mut self,
+        changed: impl Fn(&std::path::Path) -> bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut dropped = Vec::new();
+        let rows = self.forget_changed_files(changed, |image| dropped.push(image));
+        defer_drop_images(dropped, cx);
+        if let Some(rows) = rows {
+            self.wake_rows(rows, cx);
+        }
+    }
+
+    /// The rows that waited for the images, or `None` when none was named.
+    fn forget_changed_files(
+        &mut self,
+        changed: impl Fn(&std::path::Path) -> bool,
+        mut drop_image: impl FnMut(Arc<RenderImage>),
+    ) -> Option<HashSet<usize>> {
+        let mut c = self.cache.borrow_mut();
+        let keys: Vec<ImageKey> = c
+            .entries
+            .keys()
+            .filter(|k| matches!(k, ImageKey::Local(source) if changed(&source.path)))
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return None;
+        }
+        let mut rows = HashSet::new();
+        for k in keys {
+            if let Some((_, _, waiters)) = self.upgrading.remove(&k) {
+                rows.extend(waiters);
+            }
+            let (meta, waiters) = c.remove_entry(&k, &self.raster_queue, &mut drop_image);
+            rows.extend(waiters);
+            let pic = VariantPicture::Svg(k.clone());
+            if self.raster_queue.contains(&pic) {
+                c.bitmaps.remove_picture(&pic, &mut drop_image);
+                self.outdated_rasters.insert(pic);
+            }
+            if let Some(meta) = meta {
+                c.entries.insert(k, Entry::Evicted { meta });
+            }
+        }
+        Some(rows)
+    }
+
     fn wake_rows(&mut self, waiters: HashSet<usize>, cx: &mut App) {
         self.rev += 1;
         let target = self.cache.borrow().target;
@@ -1373,6 +1465,18 @@ impl ImageStore {
         if matches!(&key.0, VariantPicture::Svg(_)) {
             self.svg_rasters.0 += 1;
         }
+        if self.outdated_rasters.remove(&key.0) {
+            let rows = if self.raster_queue.contains(&key.0) {
+                self.raster_queue.finish(&key.0).0
+            } else {
+                HashSet::new()
+            };
+            // A size asked for meanwhile would be drawn from the old file too.
+            self.raster_queue.discard_active(&key.0);
+            defer_drop_images(image.into_iter().collect(), cx);
+            self.wake_rows(rows, cx);
+            return;
+        }
         let mut dropped = Vec::new();
         {
             let mut c = self.cache.borrow_mut();
@@ -1466,27 +1570,8 @@ impl ImageStore {
             .cloned()
             .collect();
         for k in drop_keys {
-            let mut raster_pic = None;
-            c.anim_starts.remove(&k);
             self.upgrading.remove(&k);
-            if let Some(entry) = c.entries.remove(&k) {
-                if let Entry::Loaded { image: ImageContent::Raster(image, _), bytes, .. } = entry {
-                    c.decoded_bytes = c.decoded_bytes.saturating_sub(bytes);
-                    raster_pic = Some(VariantPicture::Raster(image.id));
-                    drop_image(image);
-                }
-            }
-            if let Some(pic) = raster_pic {
-                c.bitmaps.remove_picture(&pic, &mut drop_image);
-                c.failed_variants.retain(|(vp, _)| vp != &pic);
-            }
-            let pic = VariantPicture::Svg(k.clone());
-            if !self.raster_queue.contains(&pic) {
-                c.bitmaps.remove_picture(&pic, &mut drop_image);
-            }
-            c.failed_variants.retain(|(vp, _)| vp != &pic);
-            #[cfg(any(feature = "shot", test))]
-            c.evicted_entries.remove(&k);
+            c.remove_entry(&k, &self.raster_queue, &mut drop_image);
         }
     }
 
