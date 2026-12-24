@@ -1078,6 +1078,74 @@ pub(crate) fn split_ranges(origin: &Block, parts: &[&Block]) -> Vec<Option<Range
             _ => out.push((tag, block)),
         }
     }
+    fn leaf_text(block: &Block) -> String {
+        match block {
+            Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => crate::model::plain(inlines),
+            Block::MathDisplay { tex } => tex.clone(),
+            Block::Raw { source, .. } => source.clone(),
+            _ => String::new(),
+        }
+    }
+    fn edit_overlap(old: &Block, new: &Block) -> usize {
+        if std::mem::discriminant(old) != std::mem::discriminant(new) {
+            return 0;
+        }
+        if let (Block::Raw { kind: a, .. }, Block::Raw { kind: b, .. }) = (old, new)
+            && a != b
+        {
+            return 0;
+        }
+        let a: Vec<char> = leaf_text(old).chars().collect();
+        let b: Vec<char> = leaf_text(new).chars().collect();
+        let min = a.len().min(b.len());
+        if min == 0 {
+            return 0;
+        }
+        let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev())
+            .take_while(|(x, y)| x == y)
+            .count();
+        let shared = prefix + suffix;
+        if shared * 2 >= min { shared } else { 0 }
+    }
+    fn match_edited(old: &[(usize, &Block)], new: &[(usize, &Block)]) -> Vec<(usize, usize)> {
+        let (m, n) = (old.len(), new.len());
+        if m == 0 || n == 0 || m > 32 || n > 32 {
+            return Vec::new();
+        }
+        let weights: Vec<Vec<usize>> = old.iter()
+            .map(|&(_, a)| new.iter().map(|&(_, b)| edit_overlap(a, b)).collect())
+            .collect();
+        let mut dp = vec![vec![(0usize, 0usize); n + 1]; m + 1];
+        for r in (0..m).rev() {
+            for c in (0..n).rev() {
+                let mut best = dp[r + 1][c].max(dp[r][c + 1]);
+                let w = weights[r][c];
+                if w > 0 {
+                    let take = (dp[r + 1][c + 1].0 + w, dp[r + 1][c + 1].1 + 1);
+                    if take > best {
+                        best = take;
+                    }
+                }
+                dp[r][c] = best;
+            }
+        }
+        let mut pairs = Vec::new();
+        let (mut r, mut c) = (0, 0);
+        while r < m && c < n {
+            let w = weights[r][c];
+            if w > 0 && dp[r][c] == (dp[r + 1][c + 1].0 + w, dp[r + 1][c + 1].1 + 1) {
+                pairs.push((r, c));
+                r += 1;
+                c += 1;
+            } else if dp[r + 1][c] >= dp[r][c + 1] {
+                r += 1;
+            } else {
+                c += 1;
+            }
+        }
+        pairs
+    }
     let (mut old, mut new) = (Vec::new(), Vec::new());
     match origin {
         Block::List { items, .. } => {
@@ -1096,12 +1164,44 @@ pub(crate) fn split_ranges(origin: &Block, parts: &[&Block]) -> Vec<Option<Range
     let was: Vec<&Block> = old.iter().map(|&(_, b)| b).collect();
     let now: Vec<&Block> = new.iter().map(|&(_, b)| b).collect();
     let mut ranges: Vec<Option<Range<usize>>> = vec![None; parts.len()];
+    let first_end = new.partition_point(|&(p, _)| p == 0);
+    let last_start = new.partition_point(|&(p, _)| p + 1 < parts.len());
+    let matches = (|| -> Option<Vec<(usize, usize, usize)>> {
+        // Anchor the equal prefix to the first part and the equal suffix to the last part
+        // so identical items stay on their own side when a separator between them is deleted.
+        let prefix = was.iter().zip(&now[..first_end]).take_while(|(a, b)| items_eq(a, b)).count();
+        let suffix = was[prefix..].iter().rev().zip(now[last_start.max(prefix)..].iter().rev())
+            .take_while(|(a, b)| items_eq(a, b))
+            .count();
+        let (old_end, new_end) = (was.len() - suffix, now.len() - suffix);
+        let mut runs = vec![(0, prefix, 0)];
+        if prefix < old_end && prefix < new_end {
+            let mid_old = &was[prefix..old_end];
+            let mid_new = &now[prefix..new_end];
+            runs.extend(alignment(mid_old, mid_new, (mid_old.len() + mid_new.len()).min(1500))?
+                .into_iter().map(|(a, b, c)| (a + prefix, b + prefix, c + prefix)));
+        }
+        runs.push((old_end, was.len(), new_end));
+        Some(runs)
+    })().unwrap_or_default();
+    let mut record = |a: usize, b: usize| {
+        let child = old[a].0;
+        ranges[new[b].0].get_or_insert(child..child).end = child + 1;
+    };
     let (mut i, mut j) = (0, 0);
-    for (from, to, next) in sibling_matches(&was, &now).unwrap_or_default() {
-        // Text changed between two equal runs is taken to have kept its place.
-        for (a, b) in (i..from).zip(j..next).chain((from..to).zip(next..)) {
-            let child = old[a].0;
-            ranges[new[b].0].get_or_insert(child..child).end = child + 1;
+    for (from, to, next) in matches {
+        if from - i == next - j {
+            // Text changed between two equal runs is taken to have kept its place.
+            for (a, b) in (i..from).zip(j..next) {
+                record(a, b);
+            }
+        } else if i < from && j < next {
+            for (a, b) in match_edited(&old[i..from], &new[j..next]) {
+                record(i + a, j + b);
+            }
+        }
+        for (a, b) in (from..to).zip(next..) {
+            record(a, b);
         }
         (i, j) = (to, next + (to - from));
     }
@@ -1111,11 +1211,16 @@ pub(crate) fn split_ranges(origin: &Block, parts: &[&Block]) -> Vec<Option<Range
         *slot = slot.take().map(|r| r.start.max(taken)..r.end).filter(|r| !r.is_empty());
         taken = slot.as_ref().map_or(taken, |r| r.end);
     }
-    // Replaced or moved children stand beside the ones found.
+    // Replaced or moved children stand beside the ones found; leave one child for each unplaced part between.
     for (i, part) in parts.iter().enumerate() {
         let len = split_len(origin, part);
-        let prev = ranges[..i].iter().flatten().last().map_or(0, |r| r.end);
-        let next = ranges[i + 1..].iter().flatten().next().map_or(split_len(origin, origin), |r| r.start);
+        let prev_idx = ranges[..i].iter().rposition(Option::is_some);
+        let prev = prev_idx.map_or(0, |k| ranges[k].as_ref().unwrap().end)
+            + (i - prev_idx.map_or(0, |k| k + 1));
+        let next_idx = ranges[i + 1..].iter().position(Option::is_some).map(|k| i + 1 + k);
+        let next = next_idx
+            .map_or(split_len(origin, origin), |k| ranges[k].as_ref().unwrap().start)
+            .saturating_sub(next_idx.unwrap_or(parts.len()) - (i + 1));
         if let Some(r) = &mut ranges[i] {
             r.end = r.end.max(next.min(r.start + len));
             r.start = r.start.min(prev.max(r.end.saturating_sub(len)));
@@ -1992,6 +2097,67 @@ mod tests {
                 }
                 assert_saved_link(&doc, &want, "/two");
             }
+        }
+    }
+
+    #[test]
+    fn a_split_list_keeps_edited_neighbours_when_another_part_gains_an_item() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            let src = "- [a]: /one\n  A\n- [m]: /m\n  M\n- [c]: /two\n  _C_ [](/u) x\n- D\n\n[go][a] [go][m] [go][c]".replace('\n', eol);
+            let want = "- [a]: /one\n  A\n- N\n\n[m]: /m\n\nM!\n\n- [c]: /two\n  _C!_ [](/u) x\n- D\n\n[go][a] [go][m] [go][c]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            let at = |block, i| TextPath { steps: vec![Step::List(i, 0)], ..TextPath::top(block) };
+            doc.outdent(&Caret { path: at(0, 1), at: 0 }).unwrap();
+            let new = doc.enter(&Caret { path: at(0, 0), at: 1 });
+            doc.insert_text(&new, "N");
+            doc.insert_text(&Caret { path: TextPath::top(1), at: 1 }, "!");
+            doc.insert_text(&Caret { path: at(2, 0), at: 1 }, "!");
+            let saved = doc.save();
+            assert_eq!(saved, want);
+            let back = crate::Document::open(&saved);
+            assert_eq!(back.ref_defs().get("a"), Some(("/one", "")));
+            assert_eq!(back.ref_defs().get("m"), Some(("/m", "")));
+            assert_eq!(back.ref_defs().get("c"), Some(("/two", "")));
+            assert_eq!(back.save(), saved);
+
+            let src = "- A\n- [b]: /one\n  _B_\n- [m]: /m\n  M\n- [d]: /two\n  D\n\n[go][b] [go][m] [go][d]".replace('\n', eol);
+            let want = "- A\n- [b]: /one\n  _B!_\n\n[m]: /m\n\nM!\n\n- N\n- [d]: /two\n  D\n\n[go][b] [go][m] [go][d]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            doc.outdent(&Caret { path: at(0, 2), at: 0 }).unwrap();
+            doc.insert_text(&Caret { path: at(0, 1), at: 1 }, "!");
+            doc.insert_text(&Caret { path: TextPath::top(1), at: 1 }, "!");
+            let Block::List { items, .. } = &mut doc.blocks[2].block else { panic!() };
+            items.insert(0, crate::model::ListItem::new(None, crate::read::parse_blocks("N")));
+            let saved = doc.save();
+            assert_eq!(saved, want);
+            let back = crate::Document::open(&saved);
+            assert_eq!(back.ref_defs().get("b"), Some(("/one", "")));
+            assert_eq!(back.ref_defs().get("m"), Some(("/m", "")));
+            assert_eq!(back.ref_defs().get("d"), Some(("/two", "")));
+            assert_eq!(back.save(), saved);
+        }
+    }
+
+    #[test]
+    fn splitting_equal_items_and_deleting_the_separator_keeps_each_ends_source() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            let src = "- [a]: /one\n  _X_\n- [b]: /two\n  *X*\n- M\n- [r]: /three\n  _X_\n\n[go][a] [go][b] [go][r]".replace('\n', eol);
+            let want = "- [a]: /one\n  _X_\n\n[b]: /two\n\n- [r]: /three\n  _X_\n\n[go][a] [go][b] [go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            let path = TextPath { steps: vec![Step::List(2, 0)], ..TextPath::top(0) };
+            doc.outdent(&Caret { path, at: 0 }).unwrap();
+            doc.delete_node(&TextPath::top(1)).unwrap();
+            let Block::List { items, .. } = &mut doc.blocks[0].block else { panic!() };
+            items.remove(1);
+            let saved = doc.save();
+            assert_eq!(saved, want);
+            let back = crate::Document::open(&saved);
+            assert_eq!(back.ref_defs().get("a"), Some(("/one", "")));
+            assert_eq!(back.ref_defs().get("b"), Some(("/two", "")));
+            assert_eq!(back.ref_defs().get("r"), Some(("/three", "")));
+            assert_eq!(back.save(), saved);
         }
     }
 
