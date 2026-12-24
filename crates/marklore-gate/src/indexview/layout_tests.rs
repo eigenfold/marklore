@@ -352,13 +352,38 @@ mod suite {
         let (ed, vcx) = open_library(&mut cx, &dir);
         fold(&ed, vcx, "A", false);
         assert_eq!(rows(&ed, vcx), named(&[("A", 1), ("B", 2), ("Own", 2)]));
-        // Not read yet.
-        assert_eq!(count(&ed, vcx, "B"), 0);
+        // Not read yet: the number comes with the check of the link.
+        assert_eq!(count(&ed, vcx, "B"), 2);
 
         fold(&ed, vcx, "B", false);
         assert_eq!(rows(&ed, vcx), named(&[("A", 1), ("B", 2), ("Xx", 3), ("Yy", 3), ("Own", 2)]));
         fold(&ed, vcx, "B", true);
         assert_eq!(count(&ed, vcx, "B"), 2);
+    }
+
+    #[test]
+    fn a_page_moved_up_beside_a_deeper_folder_is_not_listed_in_it_again() {
+        let dir = library(
+            "moved-up",
+            &[
+                ("_目录.md", "- [A](A/_目录.md)\n  - [B](A/B/_目录.md)\n"),
+                ("A/_目录.md", "- [B](B/_目录.md)\n  - [Yy](B/Yy.md)\n"),
+                ("A/B/_目录.md", "- [Xx](Xx.md)\n- [Yy](Yy.md)\n"),
+                ("A/B/Xx.md", "# Xx\n"),
+                ("A/B/Yy.md", "# Yy\n"),
+            ],
+        );
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_library(&mut cx, &dir);
+        fold(&ed, vcx, "A", false);
+        assert_eq!(rows(&ed, vcx), named(&[("A", 1), ("B", 2), ("Yy", 2)]));
+        // One of the two pages counted in B stands beside it.
+        assert_eq!(count(&ed, vcx, "B"), 0);
+
+        fold(&ed, vcx, "B", false);
+        assert_eq!(rows(&ed, vcx), named(&[("A", 1), ("B", 2), ("Xx", 3), ("Yy", 2)]));
+        fold(&ed, vcx, "B", true);
+        assert_eq!(count(&ed, vcx, "B"), 1);
     }
 
     #[test]

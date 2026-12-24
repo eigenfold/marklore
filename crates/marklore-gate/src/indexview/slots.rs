@@ -167,6 +167,14 @@ pub(super) fn resolve_subfolder(
 }
 
 impl ResolvedSub {
+    /// What `leave_out` moves up beside the folders `listed` already.
+    fn moved_up(&self, folder: &Path, listed: &HashSet<String>) -> HashSet<String> {
+        let Some(scan) = &self.scan else { return HashSet::new() };
+        let target = |k: usize| entry_target(folder, &scan.entries[k]);
+        let children = |k: usize| scan.entries[k].children.clone();
+        indexrow::moved_up_targets(&self.roots, listed, &target, &children)
+    }
+
     /// Drops what the entry of this `folder` has nested under it already (`listed`), and
     /// gives how many rows are left, at every depth.
     pub(super) fn leave_out(&mut self, folder: &Path, listed: &HashSet<String>) -> usize {
@@ -204,7 +212,7 @@ fn linked_path(owner_folder: &Path, entry: &IndexListEntry) -> Option<PathBuf> {
 }
 
 /// The folder an entry links deeper than a direct child: no list of `owner_folder` has it.
-fn deeper_folder(owner_folder: &Path, entry: &IndexListEntry) -> Option<FolderChild> {
+fn deeper_folder(owner_folder: &Path, entry: &IndexListEntry, linked: &LinkedFolder) -> Option<FolderChild> {
     let path = linked_path(owner_folder, entry)?;
     if entry.name.is_some() || !is_same_or_under(&path_lower(&path), &path_lower(owner_folder)) {
         return None;
@@ -216,7 +224,7 @@ fn deeper_folder(owner_folder: &Path, entry: &IndexListEntry) -> Option<FolderCh
         title: None,
         heading: None,
         excerpt: None,
-        page_count: None,
+        page_count: linked.page_count,
     })
 }
 
@@ -382,11 +390,11 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             };
             // A folder linked deeper than a direct child (`a/b/_目录.md`): its
             // display name, once the status check has loaded it (#T308).
-            let deep_folder_name = (is_local && child.is_none() && !missing)
-                .then(|| ctx.info.and_then(|inf| inf.folder_names.get(&s_key)))
+            let deep_folder = (is_local && child.is_none() && !missing)
+                .then(|| ctx.info.and_then(|inf| inf.linked_folders.get(&s_key)))
                 .flatten();
             let is_folder = is_local
-                && (deep_folder_name.is_some()
+                && (deep_folder.is_some()
                     || index_list::folder_entry(&entry.href, |n| {
                     if nested {
                         sub_info
@@ -398,7 +406,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                             .is_some_and(|c| c.directory)
                     }
                 }));
-            let deeper = deep_folder_name.and_then(|_| deeper_folder(owner_folder, entry));
+            let deeper = deep_folder.and_then(|linked| deeper_folder(owner_folder, entry, linked));
             let child = child.or(deeper.as_ref());
             let ix_id = if nested {
                 let sc = if scope.is_empty() { "sub" } else { scope };
@@ -432,6 +440,10 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                         .cloned(),
                 )
             });
+            let moved_up = match (&resolved_sub, child) {
+                (Some(res), Some(c)) if !own_children.is_empty() => res.moved_up(&c.path, &above),
+                _ => HashSet::new(),
+            };
             let sub_count = match (&mut resolved_sub, child) {
                 (Some(res), Some(c)) => Some(res.leave_out(&c.path, &above)),
                 _ => (!can_follow_sub).then_some(0),
@@ -449,8 +461,8 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
 
             let own_folder = !nested;
             let folder_name = is_folder.then(|| {
-                if let Some(name) = deep_folder_name {
-                    return name.clone();
+                if let Some(linked) = deep_folder {
+                    return linked.name.clone();
                 }
                 let fname = child
                     .map(|c| c.name.as_str())
@@ -583,6 +595,8 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
             }
 
             if expandable && !closed {
+                // The entries nested here leave out what moved up beside them as well.
+                let beside = indexrow::joined(&above, moved_up);
                 for k in own_children {
                     emit_scan_entry(
                         ctx,
@@ -598,7 +612,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                         false,
                         ancestors_paths,
                         listed,
-                        &above,
+                        &beside,
                     );
                 }
                 if let (Some(c), Some(res)) = (child, &resolved_sub) {

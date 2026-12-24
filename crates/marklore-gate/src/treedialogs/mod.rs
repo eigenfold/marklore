@@ -2551,17 +2551,17 @@ impl Shell {
         if moves.is_empty() {
             return;
         }
-        let (store, ai_moves, roots) = (self.ai_marks.store().clone(), moves.clone(), self.roots());
+        let (store, ai_moves) = (self.ai_marks.store().clone(), moves.clone());
         self.remap_tree_paths(moves, case_twins, &Default::default(), cx);
         self.follow_moved_paths(moves, window, cx);
         self.relist_after_moves(moves, cx);
-        let marks = cx.background_executor().spawn(async move { queue::sync_ai_moves(&store, &ai_moves, &roots) });
-        cx.spawn_in(window, async move |this, cx| {
+        // Next in the queue: an operation already waiting may move the same notes again.
+        let write: queue::ShellWrite = Box::new(move |roots| {
             // Logged when it fails: the toast says what became of the operation.
-            marks.await;
-            let _ = this.update_in(cx, |shell, window, cx| shell.refresh_ai_marks(window, cx));
-        })
-        .detach();
+            queue::sync_ai_moves(&store, &ai_moves, &roots);
+            Box::new(|shell, window, cx| shell.refresh_ai_marks(window, cx))
+        });
+        self.tree_queue.push_front(TreeOpJob::AiWrite { write });
     }
 
     /// Everything beside the tabs that names a path follows `moves`: recent

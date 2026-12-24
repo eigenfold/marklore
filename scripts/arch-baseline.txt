@@ -6,7 +6,6 @@ core-write:crates/marklore-gate/src/indexview/actions.rs 2
 core-write:crates/marklore-gate/src/indexview/create.rs 6
 core-write:crates/marklore-gate/src/script/overlays.rs 1
 disk:crates/marklore-gate/src/desktop.rs 4
-disk:crates/marklore-gate/src/desktop_portable.rs 7
 disk:crates/marklore-gate/src/main.rs 2
 disk:crates/marklore-gate/src/pdf_print.rs 3
 disk:crates/marklore-gate/src/script/editing.rs 1

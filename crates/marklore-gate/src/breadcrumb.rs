@@ -937,12 +937,19 @@ impl Editor {
     }
 
     fn move_breadcrumb_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
-        self.breadcrumb.selected = step_sibling_selection(self.open_menu_siblings_len(), self.breadcrumb.selected, forward);
-        cx.notify();
+        let next = step_sibling_selection(self.open_menu_siblings_len(), self.breadcrumb.selected, forward);
+        self.select_breadcrumb_row(next, cx);
     }
 
     fn select_breadcrumb_edge(&mut self, end: bool, cx: &mut Context<Self>) {
-        self.breadcrumb.selected = edge_sibling_selection(self.open_menu_siblings_len(), end);
+        self.select_breadcrumb_row(edge_sibling_selection(self.open_menu_siblings_len(), end), cx);
+    }
+
+    fn select_breadcrumb_row(&mut self, row: Option<usize>, cx: &mut Context<Self>) {
+        self.breadcrumb.selected = row;
+        if let Some(ix) = row {
+            self.breadcrumb.menu_scroll.scroll_to_item(ix);
+        }
         cx.notify();
     }
 
@@ -1480,6 +1487,7 @@ impl Editor {
             let ed_watch = this.downgrade();
             let mut item = div()
                 .id(("bc-menu-item", sib_ix))
+                .flex_none()
                 .w_full()
                 .h(px(layout::ROW_H))
                 .relative()
@@ -1974,6 +1982,17 @@ mod tests {
         vcx.run_until_parked();
         let tall_bounds = vcx.update(|_, cx| ed.read(cx).breadcrumb.menu_bounds.get().unwrap());
         assert_eq!(tall_bounds.size.height, px(super::bcss::MENU_MAX_H));
+        // The keys bring the chosen row into view.
+        for (key, row) in [("end", 19), ("home", 0), ("up", 19)] {
+            vcx.simulate_keystrokes(key);
+            vcx.run_until_parked();
+            let painted = vcx.update(|_, cx| ed.read(cx).breadcrumb.menu_row_bounds.borrow()[row].expect("row painted"));
+            assert!(
+                painted.top() >= tall_bounds.top() - px(0.5) && painted.bottom() <= tall_bounds.bottom() + px(0.5),
+                "{key}"
+            );
+            assert_eq!(painted.size.height, px(super::layout::ROW_H), "a long list does not squeeze its rows");
+        }
 
         vcx.simulate_resize(size(px(1000.0), px(340.0)));
         vcx.run_until_parked();

@@ -91,7 +91,7 @@ pub(crate) fn quit_prompt_spec(prompt: &QuitPrompt) -> QuitPromptSpec {
 }
 
 pub fn session_path() -> PathBuf {
-    crate::desktop::data_path("marklore-gate.session")
+    crate::desktop::data_path(marklore_core::data_dir::SESSION_FILE)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

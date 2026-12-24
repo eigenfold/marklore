@@ -433,7 +433,10 @@ impl Shell {
     }
 
     fn save_recent(&mut self) {
-        if let Err(e) = self.recent.save(&recent_path()) {
+        // A test run must not write over the list of the app installed on the same computer.
+        if !cfg!(test)
+            && let Err(e) = self.recent.save(&recent_path())
+        {
             crate::log(&format!("recent list not written: {e}"));
         }
         self.refresh_jump_list();
@@ -1208,7 +1211,6 @@ impl Shell {
                         .pb(px(css::CONTENTS_HEAD_GAP))
                         .text_size(px(sm.size))
                         .line_height(px(sm.line_height))
-                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p.muted)
                         .child(t("笔记库")),
                 )

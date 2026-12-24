@@ -34,7 +34,8 @@ step() {
         fail=$((fail + 1))
         # A panic's message is on the lines after it, a compiler error's place on the next line.
         # The panic names the test, so the runner's own "... FAILED" lines would only use up the space.
-        awk '/^test .* FAILED$|--- FAILED$/ { next } /^error\[/ { print; n = 1; next } /^error|^ERROR|FAILED|^FAIL|^assertion|^ +(left|right):/ { print; next } /panicked/ { print; n = 2; next } n > 0 { print; n-- }' "$logs/$name.log" | head -30
+        # A test that returns an error has no panic: its name is on the line above its output.
+        awk '/^test .* FAILED$|--- FAILED$/ { next } /^---- .* stdout ----/ { name = $0; next } /^Error: / { print name; print; next } /^error\[/ { print; n = 1; next } /^error|^ERROR|FAILED|^FAIL|^assertion|^ +(left|right):/ { print; next } /panicked/ { print; n = 2; next } n > 0 { print; n-- }' "$logs/$name.log" | head -30
         grep -qE "^error|^ERROR|FAILED|panicked|^FAIL" "$logs/$name.log" || tail -5 "$logs/$name.log"
     fi
 }
@@ -97,6 +98,8 @@ if [ "$only" != scripts ]; then
     step shot bash scripts/cargo-test-nonzero.sh -- cargo test -q --locked --no-fail-fast -p marklore-gate --bin marklore-gate --features shot
     step windows "${win_cargo[@]}" clippy -q --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
         -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
+    step windows-mcp "${win_cargo[@]}" build -q --locked --profile gate --target x86_64-pc-windows-msvc \
+        -p marklore-ai --bin marklore-mcp
 fi
 if [ "$only" != build ] && [ "$only" != quick ]; then
     step arch bash scripts/arch-check.sh

@@ -871,9 +871,9 @@ pub(crate) enum TreeOpJob {
         note: PathBuf,
         start: EditorStart,
     },
-    /// An accepted AI new-note proposal: access check, note write and the
-    /// review decision, then the toast and tab changes (aimarks.rs).
-    AiNewNote {
+    /// A write to the AI store or for it: an accepted new-note proposal
+    /// (aimarks.rs), or marks following the moves a rollback left behind.
+    AiWrite {
         write: ShellWrite,
     },
     /// An accepted AI edit proposal (aimarks.rs). In its turn `write`
@@ -922,7 +922,7 @@ pub(crate) fn not_linked_notice(open: bool, unlinked: Option<String>) -> Option<
     unlinked.filter(|_| !open).map(|name| tf!("“{name}”已创建，但未加入目录", name => name))
 }
 pub(crate) type IndexWrite = Box<dyn FnOnce(&MovedSince) -> IndexWritten + Send>;
-/// A new note uses the library roots current at the start of its turn.
+/// It gets the library roots current at the start of its turn.
 pub(crate) type ShellWrite = Box<dyn FnOnce(Vec<PathBuf>) -> ShellApply + Send>;
 pub(crate) type ShellApply = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) + Send>;
 /// An accepted AI edit: the background check, then the apply on Shell that
@@ -2856,7 +2856,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             });
             set_active_task(this_shell, task);
         }
-        TreeOpJob::AiNewNote { write } => {
+        TreeOpJob::AiWrite { write } => {
             let task = cx.spawn_in(window, async move |this, cx| {
                 let apply = cx.background_executor().spawn(async move { write(ai_roots) }).await;
                 let _ = this.update_in(cx, |shell, window, cx| {

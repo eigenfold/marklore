@@ -641,7 +641,6 @@ impl Render for Editor {
             && let Some(off) = clamp_scroll_offset(b, y, self.list.item_count())
         {
             self.list.scroll_to(off);
-            window.refresh();
         }
         let this = cx.entity();
         crate::motion::register_note_hover_owner(this.entity_id(), self.list.clone(), self.toolbar_cover());

@@ -69,14 +69,30 @@ New-Item -ItemType Directory -Force $tempDir | Out-Null
 
 try {
     $noticesPath = Join-Path $tempDir "THIRD-PARTY-NOTICES.txt"
+    $mcpExePath = Join-Path $tempDir "marklore-mcp.exe"
     $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
     try {
         $entry = $zip.GetEntry("THIRD-PARTY-NOTICES.txt")
         if (-not $entry) { throw "THIRD-PARTY-NOTICES.txt not found inside $zipPath" }
         [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $noticesPath, $true)
+        $mcpEntry = $zip.GetEntry("marklore-mcp.exe")
+        if (-not $mcpEntry) { throw "marklore-mcp.exe not found inside $zipPath" }
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($mcpEntry, $mcpExePath, $true)
     }
     finally {
         $zip.Dispose()
+    }
+
+    $rawVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($rawPath)
+    $mcpVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($mcpExePath)
+    if ($rawVer.ProductVersion -ne $version -or $rawVer.FileVersion -ne $versionQuad) {
+        throw "Marklore.exe version mismatch: got ProductVersion='$($rawVer.ProductVersion)' FileVersion='$($rawVer.FileVersion)', expected '$version' / '$versionQuad'"
+    }
+    if ($mcpVer.ProductVersion -ne $version -or $mcpVer.FileVersion -ne $versionQuad) {
+        throw "marklore-mcp.exe version mismatch: got ProductVersion='$($mcpVer.ProductVersion)' FileVersion='$($mcpVer.FileVersion)', expected '$version' / '$versionQuad'"
+    }
+    if ($mcpVer.ProductName -ne "Marklore" -or $mcpVer.FileDescription -ne "Marklore AI connection" -or $mcpVer.OriginalFilename -ne "marklore-mcp.exe") {
+        throw "marklore-mcp.exe version metadata mismatch: ProductName='$($mcpVer.ProductName)' FileDescription='$($mcpVer.FileDescription)' OriginalFilename='$($mcpVer.OriginalFilename)'"
     }
 
     $nsisArgs = @(
@@ -86,6 +102,7 @@ try {
         "/DAPP_VERSION=$version",
         "/DAPP_VERSION_QUAD=$versionQuad",
         "/DAPP_EXE=$rawPath",
+        "/DAPP_MCP_EXE=$mcpExePath",
         "/DAPP_LICENSE=$licensePath",
         "/DAPP_NOTICES=$noticesPath",
         "/DAPP_ICON=$iconPath",

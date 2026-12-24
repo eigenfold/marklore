@@ -706,12 +706,16 @@ pub(crate) fn also_listed<'a, T: Copy>(
     target: &impl Fn(T) -> Option<String>,
     children: &impl Fn(T) -> Vec<T>,
 ) -> Cow<'a, HashSet<String>> {
-    if rows.is_empty() {
+    joined(above, listed_targets(rows, target, children))
+}
+
+/// What is listed `above`, and `more`.
+pub(crate) fn joined(above: &HashSet<String>, mut more: HashSet<String>) -> Cow<'_, HashSet<String>> {
+    if more.is_empty() {
         return Cow::Borrowed(above);
     }
-    let mut all = listed_targets(rows, target, children);
-    all.extend(above.iter().cloned());
-    Cow::Owned(all)
+    more.extend(above.iter().cloned());
+    Cow::Owned(more)
 }
 
 /// `rows` without those `listed` has already. What such a row holds takes its place.
@@ -727,6 +731,26 @@ pub(crate) fn rows_not_listed<T: Copy>(
             out.extend(rows_not_listed(&children(row), listed, target, children));
         } else {
             out.push(row);
+        }
+    }
+    out
+}
+
+/// What the rows lead to that `rows_not_listed` moves up, at every depth: they stand beside the
+/// row that is `listed` already, which must not list them once more.
+pub(crate) fn moved_up_targets<T: Copy>(
+    rows: &[T],
+    listed: &HashSet<String>,
+    target: &impl Fn(T) -> Option<String>,
+    children: &impl Fn(T) -> Vec<T>,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for &row in rows {
+        let held = children(row);
+        if target(row).is_some_and(|t| listed.contains(&t)) {
+            out.extend(listed_targets(&held, target, children));
+        } else {
+            out.extend(moved_up_targets(&held, listed, target, children));
         }
     }
     out
@@ -1191,6 +1215,18 @@ mod tests {
             [(Some("a"), None), (Some("c"), Some(0)), (Some("d"), None), (Some("b"), Some(2)), (None, None)];
         assert_eq!(list(&own, &listed), (vec![1, 2, 4], 3));
         assert_eq!(list(&own, &HashSet::new()), (vec![0, 2, 4], 5));
+
+        // Only what a row that goes held has moved up, at any depth.
+        let moved = |rows: &[Row]| {
+            let target = |i: usize| rows[i].0.map(str::to_string);
+            let children = |i: usize| (0..rows.len()).filter(|&c| rows[c].1 == Some(i)).collect::<Vec<_>>();
+            let roots: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].1.is_none()).collect();
+            moved_up_targets(&roots, &listed, &target, &children)
+        };
+        assert_eq!(moved(&own), HashSet::from(["c".to_string()]));
+        let deep: [Row; 4] = [(Some("d"), None), (Some("b"), Some(0)), (Some("e"), Some(1)), (Some("f"), Some(2))];
+        assert_eq!(moved(&deep), HashSet::from(["e".to_string(), "f".to_string()]));
+        assert!(moved(&[(Some("d"), None), (Some("e"), Some(0))]).is_empty());
     }
 
     #[test]
