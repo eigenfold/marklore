@@ -528,10 +528,11 @@ fn record_text(text: &str) -> bool {
     let mut lines = text.lines();
     let version = lines.next().unwrap_or_default();
     let sum = lines.next().unwrap_or_default();
+    let whole_sum = text.matches('\n').count() > 1;
     text.is_empty()
         || (version.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit())
             && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
-            && sum.len() <= 64
+            && (sum.len() == 64 || (sum.len() < 64 && !whole_sum))
             && sum.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
@@ -565,7 +566,7 @@ fn update_files(dir: &Path, record: Option<&str>) -> io::Result<BTreeSet<String>
 /// Removes the update's files; `app` and `mcp` say whether that program's backups may go. What
 /// stays, such as a backup that still runs, stays listed for the next start.
 fn clear_staging(dir: &Path, names: BTreeSet<String>, app: bool, mcp: bool) {
-    let mut left = String::new();
+    let mut left = BTreeSet::new();
     for name in names {
         let path = dir.join(&name);
         let kept = (!app && backup_name(&name, APP_PREFIX)) || (!mcp && backup_name(&name, MCP_PREFIX));
@@ -575,20 +576,28 @@ fn clear_staging(dir: &Path, names: BTreeSet<String>, app: bool, mcp: bool) {
             Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
             Ok(true) if !kept && fs::remove_file(&path).is_ok() => {}
             _ => {
-                left.push_str(&name);
-                left.push('\n');
+                left.insert(name);
             }
         }
     }
-    let list = dir.join(OWNED);
-    let _ = if left.is_empty() {
-        remove_plain(&list)
-    } else {
-        // Whole or not at all: a file missing from the list would stay for good. The staged name
-        // is one that an update lists itself.
-        let next = dir.join(NEXT_PENDING);
-        write_staged(&next, left.as_bytes()).and_then(|_| fs::rename(&next, &list))
-    };
+    let _ = if left.is_empty() { remove_plain(&dir.join(OWNED)) } else { list_only(dir, &left) };
+}
+
+/// Makes the list name these files alone. Whole or not at all: a file missing from the list would
+/// stay for good, and so the staged list is listed as well until it takes the list's place.
+fn list_only(dir: &Path, names: &BTreeSet<String>) -> io::Result<()> {
+    let next = dir.join(NEXT_PENDING);
+    if owned(dir)? == *names || plain_file(&next)? {
+        return Ok(());
+    }
+    own(dir, [NEXT_PENDING])?;
+    let text: String = names.iter().map(|name| format!("{name}\n")).collect();
+    write_staged(&next, text.as_bytes())?;
+    let result = fs::rename(&next, dir.join(OWNED));
+    if result.is_err() {
+        let _ = remove_plain(&next);
+    }
+    result
 }
 
 // The lock lives in the shared staging directory, independent of the data
@@ -1077,7 +1086,7 @@ fn settle_with(
         return None;
     }
     let mut lines = text.lines();
-    let (Some(version), Some(sum)) = (lines.next(), lines.next()) else {
+    let (Some(version), Some(sum)) = (lines.next(), lines.next().filter(|sum| sum.len() == 64)) else {
         // Cut off while the record was written, so before the first rename.
         fs::remove_file(&pending).ok()?;
         clear(update_files(dir, None), false);
@@ -1987,12 +1996,42 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_while_the_list_is_replaced_leaves_nothing_unlisted() {
+        let f = Fixture::new();
+        fs::create_dir(f.dir()).unwrap();
+        let backup = "previous-7.exe";
+        let next = f.dir().join(NEXT_PENDING);
+        let names = BTreeSet::from([NEW.to_string(), backup.to_string()]);
+        fs::write(f.dir().join(backup), b"still running").unwrap();
+        own(&f.dir(), [NEW, backup]).unwrap();
+
+        // Somebody else's file of the staged name is neither replaced nor listed.
+        fs::write(&next, b"theirs").unwrap();
+        clear_staging(&f.dir(), names.clone(), false, false);
+        assert_eq!(fs::read(&next).unwrap(), b"theirs");
+        assert_eq!(owned(&f.dir()).unwrap(), names);
+        fs::remove_file(&next).unwrap();
+
+        for _ in 0..2 {
+            clear_staging(&f.dir(), names.clone(), false, false);
+            assert_eq!(fs::read_to_string(f.dir().join(OWNED)).unwrap(), "previous-7.exe\n");
+            assert_eq!(f.left(), [OWNED, backup]);
+        }
+
+        // Stopped before the staged list took the list's place.
+        own(&f.dir(), [NEXT_PENDING]).unwrap();
+        fs::write(&next, "previous-7.exe\n").unwrap();
+        assert_eq!(settle(&f.dir(), &f.exe()), None);
+        assert!(!f.dir().exists());
+    }
+
+    #[test]
     fn only_records_and_their_beginnings_are_records() {
         let sum = sha256_hex(b"new program");
         for text in ["", "\0\0", "0.7", "0.7.0-preview.2\n", "v1.2.3\r\n", "1.2.3\nab12", &format!("1.2.3\n{sum}\nx\n")] {
             assert!(record_text(text), "{text:?}");
         }
-        for text in ["\n", "my notes", "2 notes\n", "1.2.3\nnotes\n", &format!("1.2.3\n{sum}0\n")] {
+        for text in ["\n", "my notes", "2 notes\n", "1.2.3\nnotes\n", "1.2.3\nab12\n", "1.2.3\n\nnotes\n", &format!("1.2.3\n{sum}0\n")] {
             assert!(!record_text(text), "{text:?}");
         }
     }
@@ -2020,7 +2059,7 @@ mod tests {
     #[test]
     fn a_cut_off_record_is_dropped_and_programs_installed_since_stay() {
         let f = Fixture::new();
-        for record in ["", "1.2.3", "1.2.3\n"] {
+        for record in ["", "1.2.3", "1.2.3\n", "1.2.3\nab12"] {
             fs::create_dir_all(f.dir()).unwrap();
             own(&f.dir(), [NEW]).unwrap();
             fs::write(f.dir().join(NEW), b"part").unwrap();
