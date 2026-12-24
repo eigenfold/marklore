@@ -217,11 +217,26 @@ impl gpui::Render for ScrollbarView {
         canvas(
             move |bounds, window, _| {
                 let (offset, content, view) = estimated_metrics(&list);
+                let prev_track = sb.track.get();
+                let (delta, curr_top, curr_gen) = match prev_track {
+                    Some(prev) => scroll_delta_from(&list, prev.top, prev.epoch),
+                    None => scroll_delta_from(&list, gpui::ListOffset::default(), u64::MAX),
+                };
                 let mut grab = sb.held.get();
+                if grab.is_some_and(|g| scrolled_since(&g, following.generation(), delta)) {
+                    sb.held.set(None);
+                    set_overdraw(&list, px(OVERDRAW));
+                    grab = None;
+                }
+                let animating = following.is_animating();
+                if animating && grab.is_some_and(|g| !g.down) {
+                    // The glide may end without a scroll that draws this again.
+                    window.on_next_frame(move |_, cx| cx.notify(view_id));
+                }
                 // While the page springs after the thumb it is short of the
                 // aim on purpose: check the aim once it has settled.
-                if let Some(g) = grab.filter(|_| !following.is_animating()) {
-                    if let Some(to) = reaim(&g, offset, content, view, following.generation(), Instant::now()) {
+                if let Some(g) = grab.filter(|_| !animating) {
+                    if let Some(to) = reaim(&g, offset, content, view, Instant::now()) {
                         sb.held.set(Some(Grab { tries: g.tries - 1, ..g }));
                         scroll_to_estimated(&list, to);
                         let scrolled_view = following.scrolled_view_id();
@@ -239,11 +254,6 @@ impl gpui::Render for ScrollbarView {
                     }
                 }
                 let track = (bounds.size.height - px(INSET * 2.0)).max(px(1.0));
-                let prev_track = sb.track.get();
-                let (delta, curr_top, curr_gen) = match prev_track {
-                    Some(prev) => scroll_delta_from(&list, prev.top, prev.epoch),
-                    None => scroll_delta_from(&list, gpui::ListOffset::default(), u64::MAX),
-                };
                 let prev_step = prev_track
                     .filter(|_| delta.is_some())
                     .map(|p| (p.f, p.y, p.h, p.track));
@@ -550,24 +560,20 @@ fn drifted(g: &Grab, offset: Pixels, content: Pixels, view: Pixels) -> bool {
     g.tries > 0 && (offset - to).abs() > px(0.5)
 }
 
+/// Whether something else has scrolled the page since the thumb was let go: a
+/// wheel turn or a jump starts a new `glide`, keys and a search in the source
+/// move the list itself, here seen as a `delta` away from the end (`None`: the
+/// list was filled anew). The page is then theirs, and the thumb follows it.
+fn scrolled_since(g: &Grab, glide: u64, delta: Option<Pixels>) -> bool {
+    !g.down && (glide != g.glide || g.f >= 1.0 && delta.is_none_or(|d| d < px(-0.5)))
+}
+
 /// Where to aim the page again at `now`, if anywhere: not while the pointer
 /// is moving (its moves aim the page). Once let go the page stays where it
 /// came to rest, but a thumb left at the end means the end: rows measured on
-/// the way make the page longer than the glide knew. `glide` is the latest
-/// one; a wheel turn or a jump after the thumb has the page to itself.
-fn reaim(
-    g: &Grab,
-    offset: Pixels,
-    content: Pixels,
-    view: Pixels,
-    glide: u64,
-    now: Instant,
-) -> Option<Pixels> {
-    let due = if g.down {
-        now.duration_since(g.moved) >= REST
-    } else {
-        g.f >= 1.0 && glide == g.glide
-    };
+/// the way make the page longer than the glide knew.
+fn reaim(g: &Grab, offset: Pixels, content: Pixels, view: Pixels, now: Instant) -> Option<Pixels> {
+    let due = if g.down { now.duration_since(g.moved) >= REST } else { g.f >= 1.0 };
     (due && drifted(g, offset, content, view)).then(|| aim(g.f, content, view))
 }
 
@@ -701,7 +707,7 @@ fn scroll_delta_from(
 
 #[cfg(test)]
 mod tests {
-    use super::{Grab, REST, TRIES, advance_fraction, aim, drifted, page_target, reaim, thumb, thumb_step};
+    use super::{Grab, REST, TRIES, advance_fraction, aim, drifted, page_target, reaim, scrolled_since, thumb, thumb_step};
     use gpui::px;
     use std::time::Instant;
 
@@ -741,14 +747,14 @@ mod tests {
         let view = px(600.0);
         let g = held(0.5).unwrap();
         let (offset, content) = (px(5_000.0), px(4_600.0));
-        assert_eq!(reaim(&g, offset, content, view, 7, g.moved), None, "moving");
-        assert_eq!(reaim(&g, offset, content, view, 7, g.moved + REST), Some(px(2_000.0)), "resting");
+        assert_eq!(reaim(&g, offset, content, view, g.moved), None, "moving");
+        assert_eq!(reaim(&g, offset, content, view, g.moved + REST), Some(px(2_000.0)), "resting");
         assert_eq!(
-            reaim(&Grab { down: false, ..g }, offset, content, view, 7, g.moved),
+            reaim(&Grab { down: false, ..g }, offset, content, view, g.moved),
             None,
             "let go never re-aims"
         );
-        assert_eq!(reaim(&g, px(2_000.0), content, view, 7, g.moved + REST), None, "already there");
+        assert_eq!(reaim(&g, px(2_000.0), content, view, g.moved + REST), None, "already there");
     }
 
     #[test]
@@ -758,12 +764,27 @@ mod tests {
         let end = Some(px(f32::MAX));
         let down = held(1.0).unwrap();
         let up = Grab { down: false, ..down };
-        assert_eq!(reaim(&down, offset, content, view, 7, down.moved), None, "moving");
-        assert_eq!(reaim(&down, offset, content, view, 7, down.moved + REST), end, "resting");
-        assert_eq!(reaim(&up, offset, content, view, 7, up.moved), end, "let go");
-        assert_eq!(reaim(&up, content - view, content, view, 7, up.moved), None, "already there");
-        assert_eq!(reaim(&up, offset, content, view, 8, up.moved), None, "scrolled on by the wheel");
-        assert_eq!(reaim(&Grab { tries: 0, ..up }, offset, content, view, 7, up.moved), None);
+        assert_eq!(reaim(&down, offset, content, view, down.moved), None, "moving");
+        assert_eq!(reaim(&down, offset, content, view, down.moved + REST), end, "resting");
+        assert_eq!(reaim(&up, offset, content, view, up.moved), end, "let go");
+        assert_eq!(reaim(&up, content - view, content, view, up.moved), None, "already there");
+        assert_eq!(reaim(&Grab { tries: 0, ..up }, offset, content, view, up.moved), None);
+    }
+
+    #[test]
+    fn a_thumb_let_go_gives_the_page_up_to_whatever_scrolls_it_next() {
+        let down = held(1.0).unwrap();
+        let up = Grab { down: false, ..down };
+        let halfway = Grab { f: 0.5, ..up };
+        let (on, still, back) = (Some(px(40.0)), Some(px(0.0)), Some(px(-40.0)));
+        assert!(!scrolled_since(&up, 7, on), "its own glide");
+        assert!(!scrolled_since(&up, 7, still));
+        assert!(scrolled_since(&up, 8, still), "a wheel turn");
+        assert!(scrolled_since(&up, 7, back), "a key in the source");
+        assert!(scrolled_since(&up, 7, None), "another text");
+        assert!(!scrolled_since(&halfway, 7, back), "its own glide upwards");
+        assert!(scrolled_since(&halfway, 8, still));
+        assert!(!scrolled_since(&down, 8, back), "still held");
     }
 
     #[test]
