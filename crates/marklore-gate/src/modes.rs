@@ -605,6 +605,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> std::time::Duration {
         let undo_flipped = undo.is_some_and(|u| self.record_source_undo(u, || view.text().to_string()));
+        self.clear_find_navigated();
         apply(view);
         let toolbar_flipped = self.modes.mirror_source_toolbar(view.toolbar_state());
         self.source_text_followed(cx);
@@ -666,6 +667,7 @@ impl Editor {
     /// active pane follows.
     pub(crate) fn source_caret_moved(&mut self, toolbar: (usize, bool), cx: &mut Context<Self>) {
         let toolbar_flipped = self.modes.mirror_source_toolbar(toolbar);
+        self.clear_find_navigated();
         self.seal_source_undo();
         let pane_flipped = self.source_pane_used();
         if (toolbar_flipped && (self.modes.is_source() || self.is_split_shown())) || pane_flipped {
@@ -827,6 +829,7 @@ impl Editor {
             self.modes.edits_pending_since = None;
             self.modes.sync_echo_guard.set(true);
             self.clear_image_on_history(cx);
+            self.clear_find_navigated();
             self.replace_whole_document_text_from_source(&target, cx);
             self.modes.last_synced_doc_rev = self.doc_rev();
             self.modes.sync_echo_guard.set(false);
@@ -835,6 +838,8 @@ impl Editor {
         }
     }
 
+    /// One step of the history kept as text: the block at the top of the view
+    /// stays there, also when the step adds or removes blocks above it.
     pub(crate) fn apply_raw_undo_snapshot(
         &mut self,
         s: crate::undo::Snapshot,
@@ -851,7 +856,15 @@ impl Editor {
             here.index_page_op = self.restore_index_snapshot(raw, s.index_line, s.index_page_op, cx);
         } else {
             let dirty = raw != *self.saved_text();
+            let mut top = self.list.logical_scroll_top();
+            let shown: Vec<_> = self.doc.blocks.iter().skip(top.item_ix).map(|e| e.block.clone()).collect();
             self.apply_document_text(raw, dirty, cx);
+            if let Some(above) = self.doc.blocks.len().checked_sub(shown.len())
+                && self.doc.blocks.iter().skip(above).zip(&shown).all(|(e, b)| e.block == *b)
+            {
+                top.item_ix = above;
+            }
+            self.list.scroll_to(top);
             if s.source_sel.is_none() {
                 self.caret = crate::editor::sanitize_caret(&self.doc, s.caret);
                 self.anchor = s.anchor.map(|a| crate::editor::sanitize_caret(&self.doc, a));
@@ -992,6 +1005,7 @@ impl Editor {
             self.modes.last_pane = crate::editsplit::ActivePane::Preview;
         }
         self.list.remeasure_items(0..self.list.item_count());
+        self.find_follows_view(false, window, cx);
         cx.notify();
     }
 
@@ -1088,6 +1102,7 @@ impl Editor {
         }
         let from = self.modes.mode;
         if from == want { return; }
+        let in_find_bar = self.find_bar_focused(window, cx);
         self.leave_image_box(cx);
         self.locate = None;
         self.commit_source_composition_to_undo(cx);
@@ -1294,6 +1309,7 @@ impl Editor {
                     });
                     self.install_mode_reading_pin(pin, was_split != self.is_split_shown());
                 }
+                self.find_follows_view(in_find_bar, window, cx);
             }
         }
         cx.notify();
@@ -2670,6 +2686,68 @@ mod tests {
             vcx.run_until_parked();
             if found {
                 break;
+            }
+        }
+    }
+
+    /// Undo and redo of an edit made in the source, above the view, below it and
+    /// in the block at its top, leave that block at the top of the page.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn undoing_a_source_edit_keeps_the_place_on_the_page() {
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::TextPath;
+
+        let text: String = (0..200).map(|i| format!("Paragraph {i} here\n\n")).collect();
+        for (at, typed) in [(0, "one\n\ntwo\n\n"), (150, "one\n\ntwo\n\n"), (100, "one ")] {
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| cx.set_reduce_motion(true));
+            let (ed, vcx) = cx.add_window_view(|_, cx| {
+                Editor::from_text("Note.md".into(), text.clone(), None, modepin_style(), "test", 100, Default::default(), cx)
+            });
+            vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Source, w, cx)));
+            vcx.run_until_parked();
+            let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+            vcx.update(|w, cx| {
+                src.update(cx, |s, cx| {
+                    s.go(text.find(&format!("Paragraph {at} ")).unwrap(), false, cx);
+                    s.replace_text_in_range(None, typed, w, cx);
+                })
+            });
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+            settle_mode_pin(vcx, &ed);
+            let edited = ed.read_with(vcx, |e, _| e.note_text());
+            assert_ne!(edited, text);
+
+            let here = ed.read_with(vcx, |e, _| {
+                (0..e.doc.blocks.len())
+                    .find(|&b| e.doc.flat(&TextPath::top(b)).unwrap().text.ends_with("Paragraph 100 here"))
+                    .unwrap()
+            });
+            ed.update(vcx, |e, cx| {
+                e.list.scroll_to(ListOffset { item_ix: here, offset_in_item: px(7.0) });
+                cx.notify();
+            });
+            vcx.run_until_parked();
+            for redo in [false, true] {
+                vcx.update(|w, cx| {
+                    ed.update(cx, |e, cx| {
+                        if redo {
+                            e.redo(&crate::editor::Redo, w, cx);
+                        } else {
+                            e.undo(&crate::editor::Undo, w, cx);
+                        }
+                    })
+                });
+                vcx.run_until_parked();
+                ed.read_with(vcx, |e, _| {
+                    assert_eq!(e.note_text(), if redo { edited.as_str() } else { text.as_str() });
+                    let top = e.list.logical_scroll_top();
+                    let shown = e.doc.flat(&TextPath::top(top.item_ix)).unwrap().text;
+                    assert!(shown.ends_with("Paragraph 100 here"), "{at} {redo}: {shown}");
+                    assert_eq!(top.offset_in_item, px(7.0), "{at} {redo}");
+                });
             }
         }
     }

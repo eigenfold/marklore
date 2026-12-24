@@ -1367,6 +1367,7 @@ impl SourceView {
                         return;
                     }
                     let _ = ed.update(cx, |e, cx| {
+                        e.clear_find_navigated();
                         e.seal_source_undo();
                         if e.is_split_shown() {
                             e.sync_source_dblclick_to_preview(range, cx);

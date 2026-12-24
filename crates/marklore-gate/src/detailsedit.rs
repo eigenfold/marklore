@@ -368,6 +368,10 @@ impl Editor {
         } else if !fold.folded {
             let record_key = fold_key;
             let record_rev = self.doc_rev();
+            let drop_rows = (path.cell.is_none()
+                && path.steps.iter().all(|step| matches!(step, Step::Details(_)))
+                && self.image_editing())
+            .then(|| (self.img_edit.hits.clone(), path.clone()));
             let body_col = div()
                 .relative()
                 .w_full()
@@ -389,7 +393,15 @@ impl Editor {
                     )
                     .absolute()
                     .inset_0(),
-                );
+                )
+                .when_some(drop_rows, |body, (sink, fold)| {
+                    body.on_children_prepainted(move |boxes, _, _| {
+                        // The last box is the canvas that records the height.
+                        if let Some((_, rows)) = boxes.split_last() {
+                            sink.record_fold(fold.clone(), rows);
+                        }
+                    })
+                });
             Some(body_col.into_any_element())
         } else {
             None
@@ -479,6 +491,7 @@ impl Editor {
         if !self.doc.set_folded(fold_path, next_folded) {
             return;
         }
+        self.forget_fold_rows(fold_path.block);
         if next_folded {
             self.clear_folded_image(cx);
         }

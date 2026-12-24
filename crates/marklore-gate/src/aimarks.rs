@@ -1488,9 +1488,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(tab_id) = self.marked_tab().and_then(crate::tabs::Tab::editor_id) else { return };
+        // The switch ends the review of the proposal shown so far.
+        let reviewing = self.ai_marks.proposals.read(cx).is_reviewing(tab_id);
         self.switch_proposal(delta, cx);
+        if !reviewing {
+            return;
+        }
         let Some(tab) = self.marked_tab() else { return };
-        let Some(tab_id) = tab.editor_id() else { return };
         let path = (!tab.untitled).then_some(tab.path.as_path());
         let Some(pid) = self.ai_marks.proposals.read(cx).chosen_for_tab(tab_id, path).map(|p| p.id.clone()) else {
             return;
@@ -1552,6 +1557,25 @@ impl Shell {
                 self.restore_focus(window, cx);
                 self.sync_ai_marks(cx);
             }
+        }
+    }
+
+    /// Ends the review shown in the tab `tab_id` when its note no longer holds
+    /// the text the proposal changes. The bar then offers to close the
+    /// proposal; the decisions made so far are kept, and so is the focus when
+    /// it was outside the review.
+    pub(crate) fn end_outdated_review(&mut self, tab_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self.tabs.iter().find(|t| t.editor_id() == Some(tab_id)).and_then(|t| t.editor()) else {
+            return;
+        };
+        let proposals = self.ai_marks.proposals.read(cx);
+        if !proposals.is_reviewing(tab_id) || proposals.review_fits(&ed.read(cx).file_text()) {
+            return;
+        }
+        let elsewhere = window.focused(cx).filter(|focus| !proposals.review_holds(focus, cx));
+        self.leave_proposal_review(window, cx);
+        if let Some(focus) = elsewhere {
+            window.focus(&focus, cx);
         }
     }
 

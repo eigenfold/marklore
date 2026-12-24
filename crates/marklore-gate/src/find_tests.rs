@@ -1003,6 +1003,148 @@ mod suite {
         });
     }
 
+    /// Closing the bar selects the match stepped to, unless the caret was moved or
+    /// text typed in the source since: then both the caret and the page stay.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn closing_the_bar_leaves_a_caret_moved_in_the_source_where_it_is() {
+        use gpui::{EntityInputHandler as _, VisualTestContext};
+
+        let text: String = (0..200).map(|i| format!("line {i} needle\n\n")).collect();
+        let far = text.find("line 150 ").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let style = crate::editor::state_tests::test_style();
+            Editor::from_text("find.md".into(), text.as_str().into(), None, style, "test", 100, Default::default(), cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Source, w, cx)));
+        vcx.run_until_parked();
+        let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+        // The caret comes into view over several frames.
+        let settle = |vcx: &mut VisualTestContext| {
+            for _ in 0..10 {
+                vcx.update(|w, _| w.refresh());
+                vcx.run_until_parked();
+            }
+        };
+        let place = |vcx: &mut VisualTestContext| src.read_with(vcx, |s, _| (s.buf.sel(), s.top_line()));
+        let step = |vcx: &mut VisualTestContext| {
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.reveal_find_match_at("needle", None, w, cx);
+                    e.step_find(true, w, cx);
+                })
+            });
+            settle(vcx);
+        };
+        let close = |vcx: &mut VisualTestContext| {
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_find(w, cx)));
+            settle(vcx);
+        };
+
+        step(&mut *vcx);
+        close(&mut *vcx);
+        let second = text.match_indices("needle").nth(1).unwrap().0;
+        assert_eq!(place(&mut *vcx).0, second..second + "needle".len());
+
+        for what in ["moved", "typed", "undone"] {
+            step(&mut *vcx);
+            vcx.update(|w, cx| {
+                src.update(cx, |s, cx| match what {
+                    "moved" => s.go(far, false, cx),
+                    "typed" => s.replace_text_in_range(None, "new ", w, cx),
+                    _ => s.edit_history(false, cx),
+                })
+            });
+            settle(&mut *vcx);
+            let here = place(&mut *vcx);
+            let caret = if what == "typed" { far + "new ".len() } else { far };
+            assert_eq!(here.0, caret..caret, "{what}");
+            close(&mut *vcx);
+            assert_eq!(place(&mut *vcx), here, "{what}");
+        }
+    }
+
+    /// The open bar keeps its text and the keyboard when the note changes between
+    /// reading, editing and the split, and finds in the view then shown.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_open_bar_finds_in_the_view_now_shown() {
+        use crate::modes::Mode;
+        use gpui::VisualTestContext;
+
+        // "alpha" twice in the text shown (once by case), three times by case in the source.
+        let text = "# alpha\n\nsee [note](alpha.md \"alpha\") and Alpha\n";
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let style = crate::editor::state_tests::test_style();
+            Editor::from_text("find.md".into(), text.into(), None, style, "test", 100, Default::default(), cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+        let mode = |want: Mode, vcx: &mut VisualTestContext| {
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(want, w, cx)));
+            vcx.run_until_parked();
+        };
+        let split = |on: bool, vcx: &mut VisualTestContext| {
+            let mut s = crate::settings::current();
+            s.edit_split = on;
+            crate::settings::set(s);
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.apply_edit_split_settings(w, cx)));
+            vcx.run_until_parked();
+        };
+        let find_in_source = |vcx: &mut VisualTestContext| {
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    let focus = e.modes.source.as_ref().unwrap().read(cx).focus.clone();
+                    w.focus(&focus, cx);
+                    e.open_find(w, cx);
+                })
+            });
+            vcx.run_until_parked();
+        };
+        // The bar as `count` matches, in the source or in the text shown.
+        let bar = |count: usize, in_source: bool, vcx: &mut VisualTestContext| {
+            vcx.update(|w, cx| {
+                let e = ed.read(cx);
+                let f = e.find.as_ref().unwrap();
+                assert_eq!(e.find_input.read(cx).text, "alpha");
+                assert!(e.find_input.read(cx).is_focused(w));
+                assert_eq!((f.count(), f.source.is_some()), (count, in_source));
+                assert_eq!(e.find_text_hits(&TextPath::top(0)).len(), usize::from(!in_source));
+                let was = f.current.unwrap();
+                ed.update(cx, |e, cx| e.step_find(true, w, cx));
+                assert_eq!(ed.read(cx).find.as_ref().unwrap().current, Some((was + 1) % count));
+            });
+        };
+
+        mode(Mode::Edit, &mut *vcx);
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.reveal_find_match_at("alpha", None, w, cx);
+                e.toggle_find_case(w, cx);
+            })
+        });
+        bar(1, false, &mut *vcx);
+        // Reading has no switch for case and finds both.
+        mode(Mode::Read, &mut *vcx);
+        bar(2, false, &mut *vcx);
+        mode(Mode::Edit, &mut *vcx);
+        bar(1, false, &mut *vcx);
+
+        split(true, &mut *vcx);
+        bar(1, false, &mut *vcx);
+        find_in_source(&mut *vcx);
+        bar(3, true, &mut *vcx);
+        mode(Mode::Read, &mut *vcx);
+        bar(2, false, &mut *vcx);
+        mode(Mode::Edit, &mut *vcx);
+        bar(1, false, &mut *vcx);
+        find_in_source(&mut *vcx);
+        split(false, &mut *vcx);
+        bar(1, false, &mut *vcx);
+    }
+
     /// Every field that hands its text to a host (insert form, code language): the host
     /// reads the field, which must not happen while the field handles the key.
     #[cfg(feature = "shot")]

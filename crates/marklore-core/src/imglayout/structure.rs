@@ -27,6 +27,12 @@ impl ImagePlace {
     pub fn can_move(&self) -> bool {
         self.line.steps.is_empty() || column(&self.line).is_some()
     }
+
+    /// An image in a fold's body can be dragged to a gap too, never beside a block.
+    pub fn can_drag(&self) -> bool {
+        self.can_move()
+            || (self.line.cell.is_none() && self.line.steps.iter().all(|step| matches!(step, Step::Details(1..))))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,7 +185,7 @@ fn line_from(mut images: Vec<LineImage>) -> Line {
     Line { images, seps: vec![" ".into(); count.saturating_sub(1)] }
 }
 
-fn line_entry(images: Vec<LineImage>) -> Option<Entry> {
+pub(super) fn line_entry(images: Vec<LineImage>) -> Option<Entry> {
     Some(entry(super::as_block(&line_from(images))?))
 }
 
@@ -693,7 +699,7 @@ fn patched_block(doc: &Document, patched: String) -> Option<Block> {
 }
 
 /// Apply replacements right to left so earlier image offsets stay valid.
-fn patch_row(doc: &Document, path: &ImageLine, changes: impl IntoIterator<Item = (usize, String)>) -> Option<Block> {
+pub(super) fn patch_row(doc: &Document, path: &ImageLine, changes: impl IntoIterator<Item = (usize, String)>) -> Option<Block> {
     let mut source = write::write_block(doc.node(path)?);
     read::with_ref_defs_arc(doc.ref_defs_arc(), || {
         for (index, replacement) in changes {
@@ -840,7 +846,8 @@ fn two(
     }
 }
 
-pub fn move_out_to_gap(doc: &Document, from: ImagePlace, gap: usize) -> Option<LayoutEdit> {
+/// Moves an image of a row or of columns to a gap of the note.
+pub(super) fn move_out_to_gap(doc: &Document, from: ImagePlace, gap: usize) -> Option<LayoutEdit> {
     if !from.can_move() { return None; }
     if gap > doc.blocks.len() || (gap == 0 && matches!(doc.blocks.first()?.block, Block::Raw { kind: RawKind::FrontMatter, .. })) {
         return None;
@@ -918,6 +925,7 @@ pub fn move_beside(doc: &Document, from: ImagePlace, target: SideTarget, right: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::imglayout::{Gap, move_to_gap};
 
     fn check(src: &str, expected: &str, make: impl FnOnce(&Document) -> Option<LayoutEdit>) {
         let mut doc = Document::open(src);
@@ -935,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_image_edits_preserve_the_container_and_refuse_moves() {
+    fn nested_image_edits_preserve_the_container_and_refuse_places_beside_a_block() {
         let src = "Before  \n\n<details open>\n<summary>S</summary>\n\nKeep *this*.\n\n![A](a.png)\n\n</details>\n\nAfter  \n";
         let line = ImageLine { block: 1, steps: vec![Step::Details(2)], cell: None };
         let at = ImagePlace { line: line.clone(), index: 0 };
@@ -950,9 +958,10 @@ mod tests {
             replace_document_line(doc, line.clone(), updated, Some(0))
         });
         check(src, &src.replace("![A](a.png)\n\n", ""), |doc| remove_image(doc, at.clone(), Document::open));
+        let moved = format!("![A](a.png)\n\n{}", src.replace("![A](a.png)\n\n", ""));
+        check(src, &moved, |doc| move_to_gap(doc, at.clone(), &Gap::in_note(0), Document::open));
         let mut doc = Document::open(src);
-        assert!(move_beside(&doc, at.clone(), SideTarget::Block(0), true).is_none());
-        assert!(move_out_to_gap(&doc, at, 0).is_none());
+        assert!(move_beside(&doc, at, SideTarget::Block(0), true).is_none());
         assert!(doc.set_folded(&ImageLine::top(1), true));
         assert!(document_line(&doc, &line).is_none());
         for (prefix, steps) in [

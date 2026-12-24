@@ -46,7 +46,7 @@ pub(super) enum ImageProblem {
     Invalid(&'static str),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum ImageMeta {
     Raster { nat_w: u32, nat_h: u32, density: f32 },
     /// Natural size and a hash of the file's bytes (a reparse tells a changed file by it).
@@ -205,6 +205,76 @@ pub(super) fn load_local(
         decode_local_raster(renderer, bytes, target, decoded_budget)
     };
     decoded.map_err(|reason| failure(reason, false))
+}
+
+/// A shown image whose file changed, read again: what takes its place.
+pub(super) struct Reread {
+    pub image: ImageContent,
+    pub meta: ImageMeta,
+    pub max_dim: u32,
+    /// The bitmaps its rows draw next, or for another size ones to show until those are drawn.
+    pub bitmaps: Vec<((i32, i32), Arc<RenderImage>)>,
+}
+
+/// Compares what was read with the picture shown (`old` for one of pixels) and
+/// draws it at `sizes`. `None` when both are the same picture.
+pub(super) fn reread(
+    old: Option<&RenderImage>,
+    old_meta: ImageMeta,
+    (image, meta, max_dim): (ImageContent, ImageMeta, u32),
+    mut sizes: Vec<(i32, i32)>,
+    renderer: &SvgRenderer,
+) -> Option<Reread> {
+    let same_frames = |new: &RenderImage| {
+        old.is_some_and(|old| {
+            old.frame_count() == new.frame_count()
+                && (0..new.frame_count())
+                    .all(|i| old.size(i) == new.size(i) && old.delay(i) == new.delay(i) && old.as_bytes(i) == new.as_bytes(i))
+        })
+    };
+    let same_size = match (old_meta, meta) {
+        (ImageMeta::Svg(old, _), ImageMeta::Svg(new, _)) => old == new,
+        _ => old_meta == meta,
+    };
+    if old_meta == meta
+        && match &image {
+            ImageContent::Raster(new, _) => same_frames(new),
+            ImageContent::Svg { .. } => true,
+        }
+    {
+        return None;
+    }
+    if !same_size {
+        match &image {
+            ImageContent::Raster(new, _) => {
+                let (new, old) = (new.size(0), old.map(|old| old.size(0)));
+                if sizes.is_empty() {
+                    sizes.extend(old.map(|old| (old.width.0, old.height.0)));
+                }
+                sizes.retain(|(width, _)| *width < new.width.0);
+                for (width, height) in &mut sizes {
+                    let ratio = new.height.0 as f32 / new.width.0 as f32;
+                    *height = (*width as f32 * ratio).round().max(1.0) as i32;
+                }
+            }
+            ImageContent::Svg { natural, .. } => {
+                for size in &mut sizes {
+                    *size = svg_variant_size(*natural, gpui::size(DevicePixels(size.0), DevicePixels(size.1)));
+                }
+            }
+        }
+        sizes.sort_unstable();
+        sizes.dedup();
+    }
+    let draw = |(width, height): (i32, i32)| match &image {
+        ImageContent::Raster(image, _) => downsample(image, width as u32, height as u32),
+        ImageContent::Svg { tree, .. } => {
+            let pixels = gpui::size(DevicePixels(width), DevicePixels(height));
+            renderer.render_parsed(tree, SvgSize::ExactSize(pixels)).ok()
+        }
+    };
+    let bitmaps = sizes.into_iter().filter_map(|size| Some((size, draw(size)?))).collect();
+    Some(Reread { image, meta, max_dim, bitmaps })
 }
 
 // Verify the opened handle before reading, in case an ancestor or the file
