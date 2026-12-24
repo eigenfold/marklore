@@ -701,10 +701,40 @@ fn remove_run(block: &mut Block, run: &TableRun) -> Option<Vec<Block>> {
 
 type OffsetEvent<'a> = (Event<'a>, Range<usize>);
 
-/// Finds a sibling's event and source range, and the range of all that its
-/// item or quote holds. Tight list items emit their paragraph's inline events
-/// directly under the item.
-fn sibling_event<'s>(source: &'s str, path: &[Step]) -> Option<(Event<'s>, Range<usize>, Range<usize>)> {
+/// Builds indentation up to `target_col` from `line`, keeping `>` markers
+/// and replacing other bytes with spaces.
+fn indent_to_col(line: &str, target_col: usize) -> String {
+    let mut out = String::new();
+    let mut col = 0usize;
+    for ch in line.chars() {
+        if col >= target_col || matches!(ch, '\r' | '\n') {
+            break;
+        }
+        if ch == '\t' {
+            let next = col + (4 - (col % 4));
+            if next > target_col {
+                break;
+            }
+            out.push('\t');
+            col = next;
+        } else {
+            out.push(if ch == '>' { '>' } else { ' ' });
+            col += 1;
+        }
+    }
+    while col < target_col {
+        out.push(' ');
+        col += 1;
+    }
+    out
+}
+
+/// Finds a sibling's event and source range, and its enclosing item or quote
+/// (`(end, start, item_col)` where `item_col` is the list item's CommonMark
+/// §5.2 continuation column and `start` is that item's line start, or the
+/// quote's first child start when `item_col` is `None`).
+/// Tight list items emit their paragraph's inline events directly under the item.
+fn sibling_event<'s>(source: &'s str, path: &[Step]) -> Option<(Event<'s>, Range<usize>, (usize, usize, Option<usize>))> {
     fn child<'a, 's>(mut events: &'a [OffsetEvent<'s>], index: usize, item: bool) -> Option<&'a [OffsetEvent<'s>]> {
         let mut count = 0;
         let mut inlines = false;
@@ -742,25 +772,29 @@ fn sibling_event<'s>(source: &'s str, path: &[Step]) -> Option<(Event<'s>, Range
     }
     let events: Vec<_> = Parser::new_ext(source, crate::read::options()).into_offset_iter().collect();
     let mut at = events.as_slice();
-    let mut content = 0..source.len();
+    let mut container = (source.len(), 0, None);
     for step in path {
         at = match (step, at.split_first()?) {
             (Step::List(item, i), ((Event::Start(Tag::List(_)), _), rest)) => {
                 let ((Event::Start(Tag::Item), range), blocks) = child(rest, *item, false)?.split_first()? else { return None };
                 // A task's box can come after its paragraph's start.
-                let first = blocks.iter().take(2).find(|(event, _)| matches!(event, Event::TaskListMarker(_)));
-                content = first.or(blocks.first())?.1.start..range.end;
+                let task = blocks.iter().take(2)
+                    .find(|(event, _)| matches!(event, Event::TaskListMarker(_)))
+                    .map(|(_, r)| r.start);
+                let line_start = source[..range.start].rfind('\n').map_or(0, |k| k + 1);
+                let col = crate::read::list_item_indent(source, range.start, task);
+                container = (range.end, line_start, Some(col));
                 child(blocks, *i, true)?
             }
             (Step::Quote(i), ((Event::Start(Tag::BlockQuote(_)), range), rest)) => {
-                content = rest.first()?.1.start..range.end;
+                container = (range.end, rest.first()?.1.start, None);
                 child(rest, *i, false)?
             }
             _ => return None,
         };
     }
     let (event, range) = at.first()?.clone();
-    Some((event, range, content))
+    Some((event, range, container))
 }
 
 pub(crate) fn sibling_fence_range(source: &str, path: &[Step]) -> Option<Range<usize>> {
@@ -791,7 +825,7 @@ fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]
             _ => return None,
         };
         let prev_path = [&run.path[..parent.len()], &[prev]].concat();
-        let (event, range, content) = sibling_event(source, &prev_path)?;
+        let (event, range, container) = sibling_event(source, &prev_path)?;
         match (run.anchor, event) {
             (TableAnchor::AfterFence, Event::Start(Tag::CodeBlock(_))) => {
                 let Block::Raw { source: code, kind: RawKind::Code } = block_at(node, &prev_path)? else { return None };
@@ -806,11 +840,17 @@ fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]
                 (offset, &source[line_start..range.start], crate::codeblock::line_ending(&source[offset..]), true)
             }
             (TableAnchor::AfterSibling, _) => {
-                let line_start = source[..content.start].rfind('\n').map_or(0, |i| i + 1);
-                let last = source[..content.end].trim_end_matches([' ', '\t', '\r', '\n', '>']).len();
+                let (end, start, item_col) = container;
+                let last = source[..end].trim_end_matches([' ', '\t', '\r', '\n', '>']).len();
                 let offset = last + source[last..].find(['\r', '\n']).unwrap_or(source.len() - last);
                 // Below an item's marker its content is indented to the same column.
-                indent = source[line_start..content.start].replace(|c: char| !matches!(c, ' ' | '\t' | '>'), " ");
+                indent = match item_col {
+                    Some(col) => indent_to_col(&source[start..], col),
+                    None => {
+                        let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
+                        source[line_start..start].replace(|c: char| !matches!(c, ' ' | '\t' | '>'), " ")
+                    }
+                };
                 (offset, indent.as_str(), crate::codeblock::line_ending(&source[offset..]), true)
             }
             _ => return None,
@@ -3241,6 +3281,42 @@ mod tests {
                 doc.insert_text(&Caret { path: at(2, 0), at: 1 }, "!");
                 assert_eq!(doc.save(), want.replace('\n', eol));
             }
+        }
+    }
+
+    #[test]
+    fn a_table_after_indented_code_at_item_start_uses_the_items_indent() {
+        use crate::edit::{Caret, TextPath};
+        for (src, want) in [
+            (
+                "-     code\n\n- see [](/u) here\n\n- C\n",
+                "-     code\n\n  | H |\n  | --- |\n\n- see [](/u) here\n\n- C!\n",
+            ),
+            (
+                "-\n      code\n\n- see [](/u) here\n\n- C\n",
+                "-\n      code\n\n  | H |\n  | --- |\n\n- see [](/u) here\n\n- C!\n",
+            ),
+            (
+                "1.     code\n\n2. see [](/u) here\n\n3. C\n",
+                "1.     code\n\n   | H |\n   | --- |\n\n2. see [](/u) here\n\n3. C!\n",
+            ),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let src = src.replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                let at = |item, child| TextPath { steps: vec![Step::List(item, child)], ..TextPath::top(0) };
+                let table = Block::Raw { source: "| H |\n| --- |".into(), kind: RawKind::Table };
+                doc.place_block_after(&at(0, 0), table).unwrap();
+                doc.insert_text(&Caret { path: at(2, 0), at: 1 }, "!");
+                assert_eq!(doc.save(), want.replace('\n', eol));
+            }
+        }
+        for eol in ["\n", "\r\n"] {
+            let src = "> -     code\n>\n> - see [](/u) here\n>\n> - C".replace('\n', eol);
+            let want = "> -     code\n>\n>   | H |\n>   | --- |\n>\n> - see [](/u) here\n>\n> - C!".replace('\n', eol);
+            let origin = crate::read::parse_blocks(&src).remove(0);
+            let node = crate::read::parse_blocks(&want).remove(0);
+            assert_eq!(merge_table_after_code(&src, &origin, &node, true), Some(want));
         }
     }
 
