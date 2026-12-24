@@ -2546,13 +2546,53 @@ impl Shell {
         }
     }
 
-    fn remap_after_rollback(&mut self, error: &treeops::BatchError, cx: &mut Context<Self>) {
-        if let treeops::BatchError::Incomplete { moves, case_twins, .. } = error
-            && !moves.is_empty()
-        {
-            self.remap_tree_paths(moves, case_twins, &Default::default(), cx);
-            self.follow_disk(cx);
-            self.schedule_session_save(cx);
+    fn remap_after_rollback(&mut self, error: &treeops::BatchError, window: &mut Window, cx: &mut Context<Self>) {
+        let treeops::BatchError::Incomplete { moves, case_twins, .. } = error else { return };
+        if moves.is_empty() {
+            return;
+        }
+        let (store, ai_moves) = (self.ai_marks.store().clone(), moves.clone());
+        self.remap_tree_paths(moves, case_twins, &Default::default(), cx);
+        self.follow_moved_paths(moves, window, cx);
+        self.relist_after_moves(moves, cx);
+        // Next in the queue: an operation already waiting may move the same notes again.
+        let write: queue::ShellWrite = Box::new(move |roots| {
+            // Logged when it fails: the toast says what became of the operation.
+            queue::sync_ai_moves(&store, &ai_moves, &roots);
+            Box::new(|shell, window, cx| shell.refresh_ai_marks(window, cx))
+        });
+        self.tree_queue.push_front(TreeOpJob::AiWrite { write });
+    }
+
+    /// Everything beside the tabs that names a path follows `moves`: recent
+    /// notes, the preview, the index, the library folders and the settings.
+    fn follow_moved_paths(&mut self, moves: &[(PathBuf, PathBuf)], window: &mut Window, cx: &mut Context<Self>) {
+        self.recent_moved(moves);
+        self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(moves, cx));
+        if let Some(lib) = self.library_index.clone() {
+            lib.update(cx, |l, _| l.record_renames(moves));
+        }
+        let roots_moved = self.tree.as_mut().is_some_and(|t| t.roots.follow_moves(moves));
+        let mut next = crate::settings::current();
+        let (excluded_changed, ai_changed) = next.follow_moves(moves);
+        let roots_changed = roots_moved
+            && self.tree.as_ref().is_some_and(|t| next.library_roots.as_ref() != Some(&t.roots));
+        if roots_changed {
+            next.library_roots = self.tree.as_ref().map(|t| t.roots.clone());
+        }
+        if excluded_changed || ai_changed || roots_changed {
+            self.apply_settings(next, window, cx);
+        }
+        // Also schedules the session save after the tabs have followed the move.
+        self.sync_library_services(cx);
+    }
+
+    fn relist_after_moves(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
+        if let Some(tree) = &mut self.tree {
+            tree.refresh_all(moves, cx);
+        }
+        if let Some(lib) = self.library_index.clone() {
+            lib.update(cx, |l, cx| l.on_folders_changed(None, cx));
         }
     }
 
@@ -2563,29 +2603,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AppliedOutcome {
-        self.recent_moved(&outcome.moves);
         let rewritten_keys = queue::outcome_rewritten_keys(&outcome);
         self.remap_tree_paths(&outcome.moves, &outcome.case_twins, &rewritten_keys, cx);
         if !outcome.moves.is_empty() {
-            let moves_for_peek = outcome.moves.clone();
-            self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(&moves_for_peek, cx));
-            if let Some(lib) = self.library_index.clone() {
-                let moves = outcome.moves.clone();
-                lib.update(cx, |l, _| l.record_renames(&moves));
-            }
-            let roots_moved = self.tree.as_mut().is_some_and(|t| t.roots.follow_moves(&outcome.moves));
-            let mut next = crate::settings::current();
-            let (excluded_changed, ai_changed) = next.follow_moves(&outcome.moves);
-            let roots_changed = roots_moved
-                && self.tree.as_ref().is_some_and(|t| next.library_roots.as_ref() != Some(&t.roots));
-            if roots_changed {
-                next.library_roots = self.tree.as_ref().map(|t| t.roots.clone());
-            }
-            if excluded_changed || ai_changed || roots_changed {
-                self.apply_settings(next, window, cx);
-            }
-            // Also schedules the session save after the tabs have followed the move.
-            self.sync_library_services(cx);
+            self.follow_moved_paths(&outcome.moves, window, cx);
             self.refresh_ai_marks(window, cx);
         }
         let undo = outcome.undo;
@@ -2691,12 +2712,7 @@ impl Shell {
             self.schedule_session_save(cx);
             cx.notify();
         }
-        if let Some(tree) = &mut self.tree {
-            tree.refresh_all(&outcome.moves, cx);
-        }
-        if let Some(lib) = self.library_index.clone() {
-            lib.update(cx, |l, cx| l.on_folders_changed(None, cx));
-        }
+        self.relist_after_moves(&outcome.moves, cx);
         // Only drafts were to change and none did: the record from before stays, and goes back to
         // disk over the one this operation saved.
         let nothing_changed = patched_count == 0

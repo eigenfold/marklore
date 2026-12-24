@@ -2306,7 +2306,7 @@ mod suite {
             after: SaveAfter::None,
             report: Some(Box::new(|_: bool, _: &mut gpui::Window, _: &mut gpui::Context<crate::shell::Shell>| {})),
         });
-        q.push_back(TreeOpJob::AiNewNote {
+        q.push_back(TreeOpJob::AiWrite {
             write: Box::new(|_| {
                 Box::new(|_: &mut crate::shell::Shell, _: &mut gpui::Window, _: &mut gpui::Context<crate::shell::Shell>| {})
                     as crate::treedialogs::ShellApply
@@ -2317,7 +2317,7 @@ mod suite {
         let save = q.pop_front();
         assert!(matches!(save, Some(TreeOpJob::SaveNote { editor_id, report: Some(_), .. }) if editor_id == ed));
         assert!(!save.unwrap().is_save_close());
-        assert!(matches!(q.pop_front(), Some(TreeOpJob::AiNewNote { .. })));
+        assert!(matches!(q.pop_front(), Some(TreeOpJob::AiWrite { .. })));
         assert!(!q.is_busy());
     }
 
@@ -2335,7 +2335,7 @@ mod suite {
         shell.update(&mut cx, |s, window, cx| {
             let dest = inner.join("New.md");
             assert_eq!(crate::aimarks::root_for_dest(&s.roots(), &dest), Some(outer));
-            s.tree_queue.push_back(TreeOpJob::AiNewNote {
+            s.tree_queue.push_back(TreeOpJob::AiWrite {
                 write: Box::new(move |roots| {
                     send.send(crate::aimarks::root_for_dest(&roots, &dest)).unwrap();
                     Box::new(|_: &mut Shell, _: &mut Window, _: &mut Context<Shell>| {}) as ShellApply
@@ -2526,7 +2526,7 @@ mod suite {
         let to = dir.join("Moved");
         let mut cx = gpui::TestAppContext::single();
         let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
-        shell.update(&mut cx, |s, _, cx| {
+        shell.update(&mut cx, |s, window, cx| {
             let tabs = [
                 (from.join("A.md"), to.join("A.md")),
                 (dir.join("folder/B.md"), dir.join("folder/B.md")),
@@ -2536,17 +2536,24 @@ mod suite {
                 s.insert_tab(path, ed.clone(), false, cx);
                 (ed, expected)
             });
+            let recent = |path: PathBuf| crate::appshell::plain_path(&path);
+            s.recent.entries = vec![recent(from.join("A.md")), recent(dir.join("Restored.md"))];
+            s.tree_queue.push_back(TreeOpJob::UndoLastMove { move_id: 0, index_origin: None });
             show_batch_error(s, treeops::BatchError::Incomplete {
                 message: "rollback".into(),
                 undo: None,
-                moves: vec![(from, to)],
+                moves: vec![(from, to.clone())],
                 case_twins: treeops::CaseTwins::default().with(&dir, "folder"),
-            }, cx);
+            }, window, cx);
+            assert_eq!(s.recent.entries, [recent(to.join("A.md")), recent(dir.join("Restored.md"))]);
             for (ed, expected) in tabs {
                 assert_eq!(s.tabs[s.index_of(ed.entity_id()).unwrap()].path, expected);
                 assert_eq!(ed.read(cx).file, expected);
             }
             assert!(s.tree_queue.last_move().is_none());
+            // The marks follow before an operation that was already waiting.
+            assert!(matches!(s.tree_queue.pop_front(), Some(TreeOpJob::AiWrite { .. })));
+            assert!(matches!(s.tree_queue.pop_front(), Some(TreeOpJob::UndoLastMove { .. })));
         }).unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(dir);
@@ -3725,7 +3732,7 @@ mod suite {
                 let note_apply = note.clone();
                 enqueue_tree_op(
                     s,
-                    TreeOpJob::AiNewNote {
+                    TreeOpJob::AiWrite {
                         write: Box::new(move |_| {
                             let _ = std::fs::remove_file(&note_bg);
                             Box::new(move |s, w, cx| {

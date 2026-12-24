@@ -327,9 +327,10 @@ pub(crate) fn record_bounds(cell: BoundsCell, probe: Option<&'static str>) -> im
 }
 
 /// [`record_bounds`] for a popup that scrolls itself with `scroll`: a plain
-/// child moves with the content, the place of the popup does not.
+/// child moves with the content, the place of the popup does not. It takes no
+/// room: one that covers the popup would count as content to scroll.
 pub(crate) fn record_scroll_bounds(cell: BoundsCell, scroll: ScrollHandle) -> impl IntoElement {
-    canvas(|_, _, _| (), move |_, _, _, _| cell.set(Some(scroll.bounds()))).absolute().inset_0()
+    canvas(|_, _, _| (), move |_, _, _, _| cell.set(Some(scroll.bounds()))).absolute().size_0()
 }
 
 /// The host of an anchored popup: places `body` by `spec` (`spec.size` is
@@ -450,6 +451,52 @@ mod tests {
 
     fn vp() -> Bounds<Pixels> {
         b(0.0, 0.0, 1000.0, 800.0)
+    }
+
+    /// A popup with padding, its wheel and its recorded place, as the menus have.
+    #[cfg(feature = "shot")]
+    struct ScrollBox {
+        scroll: ScrollHandle,
+        place: BoundsCell,
+        flex: bool,
+        content: f32,
+    }
+
+    #[cfg(feature = "shot")]
+    impl gpui::Render for ScrollBox {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let popup = div()
+                .id("popup")
+                .w(px(100.0))
+                .max_h(px(200.0))
+                .p(px(12.0))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .when(self.flex, |d| d.flex().flex_col())
+                .child(div().flex_none().h(px(self.content)))
+                .child(record_scroll_bounds(self.place.clone(), self.scroll.clone()))
+                .child(crate::smooth_scroll::wheel_for_handle("popup-smooth", self.scroll.clone(), None));
+            div().size_full().child(popup)
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_popup_that_shows_everything_does_not_scroll_by_its_padding() {
+        for flex in [true, false] {
+            for (content, height, most) in [(50.0, 74.0, 0.0), (400.0, 200.0, 224.0)] {
+                let (scroll, place) = (ScrollHandle::new(), BoundsCell::default());
+                let mut cx = gpui::TestAppContext::single();
+                let (_, vcx) = cx.add_window_view({
+                    let (scroll, place) = (scroll.clone(), place.clone());
+                    move |_, _| ScrollBox { scroll, place, flex, content }
+                });
+                vcx.simulate_resize(size(px(600.0), px(500.0)));
+                vcx.run_until_parked();
+                assert_eq!(scroll.max_offset().y, px(most), "flex {flex}, content {content}");
+                assert_eq!(place.get().unwrap().size.height, px(height), "flex {flex}, content {content}");
+            }
+        }
     }
 
     #[test]

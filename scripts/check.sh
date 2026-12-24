@@ -34,7 +34,8 @@ step() {
         fail=$((fail + 1))
         # A panic's message is on the lines after it, a compiler error's place on the next line.
         # The panic names the test, so the runner's own "... FAILED" lines would only use up the space.
-        awk '/^test .* FAILED$|--- FAILED$/ { next } /^error\[/ { print; n = 1; next } /^error|^ERROR|FAILED|^FAIL|^assertion|^ +(left|right):/ { print; next } /panicked/ { print; n = 2; next } n > 0 { print; n-- }' "$logs/$name.log" | head -30
+        # A test that returns an error has no panic: its name is on the line above its output.
+        awk '/^test .* FAILED$|--- FAILED$/ { next } /^---- .* stdout ----/ { name = $0; next } /^Error: / { print name; print; next } /^error\[/ { print; n = 1; next } /^error|^ERROR|FAILED|^FAIL|^assertion|^ +(left|right):/ { print; next } /panicked/ { print; n = 2; next } n > 0 { print; n-- }' "$logs/$name.log" | head -30
         grep -qE "^error|^ERROR|FAILED|panicked|^FAIL" "$logs/$name.log" || tail -5 "$logs/$name.log"
     fi
 }
@@ -51,7 +52,9 @@ baselines_shrink_only() {
     local bad=0
     for f in scripts/*-baseline.txt; do
         git cat-file -e "$mb:$f" 2>/dev/null || { echo "ERROR baselines: $f is new since $base_ref"; bad=1; continue; }
-        git show "$mb:$f" | tr -d '\r' > "$old_bl" || { echo "ERROR baselines: failed to read $mb:$f"; bad=1; continue; }
+        # Not in one pipe: that would hide a failing git show.
+        git show "$mb:$f" > "$logs/old.raw" || { echo "ERROR baselines: failed to read $mb:$f"; bad=1; continue; }
+        tr -d '\r' < "$logs/old.raw" > "$old_bl"
         tr -d '\r' < "$f" > "$cur_bl" || { echo "ERROR baselines: failed to read $f"; bad=1; continue; }
         if ! awk -v file="$f" '
             /^[[:space:]]*(#|$)/ { next }
@@ -60,7 +63,7 @@ baselines_shrink_only() {
                 bad = 1
                 next
             }
-            NR == FNR {
+            FILENAME == ARGV[1] {
                 if ($1 in old) {
                     printf "ERROR baselines: %s:%d: duplicate key '\''%s'\'' in base\n", file, FNR, $1
                     bad = 1
