@@ -1017,16 +1017,81 @@ pub(crate) fn split_len(origin: &Block, block: &Block) -> usize {
     }
 }
 
+/// Which children of the container `origin` each of `parts`, split off from
+/// it in this order, still holds. No child is in two ranges.
+pub(crate) fn split_ranges(origin: &Block, parts: &[&Block]) -> Vec<Option<Range<usize>>> {
+    fn leaves<'a>(block: &'a Block, tag: usize, out: &mut Vec<(usize, &'a Block)>) {
+        match block {
+            Block::List { items, .. } => {
+                items.iter().flat_map(|item| &item.blocks).for_each(|b| leaves(b, tag, out));
+            }
+            Block::Quote(children) | Block::Details { children, .. } => {
+                children.iter().for_each(|b| leaves(b, tag, out));
+            }
+            Block::Columns(cols) => {
+                cols.iter().flat_map(|col| &col.blocks).for_each(|b| leaves(b, tag, out));
+            }
+            _ => out.push((tag, block)),
+        }
+    }
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    match origin {
+        Block::List { items, .. } => {
+            for (i, item) in items.iter().enumerate() {
+                item.blocks.iter().for_each(|b| leaves(b, i, &mut old));
+            }
+        }
+        Block::Quote(children) => {
+            children.iter().enumerate().for_each(|(i, b)| leaves(b, i, &mut old));
+        }
+        _ => leaves(origin, 0, &mut old),
+    }
+    for (i, &part) in parts.iter().enumerate() {
+        leaves(part, i, &mut new);
+    }
+    let was: Vec<&Block> = old.iter().map(|&(_, b)| b).collect();
+    let now: Vec<&Block> = new.iter().map(|&(_, b)| b).collect();
+    let mut ranges: Vec<Option<Range<usize>>> = vec![None; parts.len()];
+    let (mut i, mut j) = (0, 0);
+    for (from, to, next) in sibling_matches(&was, &now).unwrap_or_default() {
+        // Text changed between two equal runs is taken to have kept its place.
+        for (a, b) in (i..from).zip(j..next).chain((from..to).zip(next..)) {
+            let child = old[a].0;
+            ranges[new[b].0].get_or_insert(child..child).end = child + 1;
+        }
+        (i, j) = (to, next + (to - from));
+    }
+    let mut taken = 0;
+    for slot in &mut ranges {
+        // The blocks of one item can be in several parts: the first has its source.
+        *slot = slot.take().map(|r| r.start.max(taken)..r.end).filter(|r| !r.is_empty());
+        taken = slot.as_ref().map_or(taken, |r| r.end);
+    }
+    // Replaced or moved children stand beside the ones found.
+    for (i, part) in parts.iter().enumerate() {
+        let len = split_len(origin, part);
+        let prev = ranges[..i].iter().flatten().last().map_or(0, |r| r.end);
+        let next = ranges[i + 1..].iter().flatten().next().map_or(split_len(origin, origin), |r| r.start);
+        if let Some(r) = &mut ranges[i] {
+            r.end = r.end.max(next.min(r.start + len));
+            r.start = r.start.min(prev.max(r.end.saturating_sub(len)));
+        }
+    }
+    ranges
+}
+
 /// Lifted children leave the rest of their container in separate entries.
-/// Merge the entry that starts at child `at` with its own part of the
-/// source, even when children of two entries read alike.
-pub(crate) fn merge_split_part(source: &str, origin: &Block, node: &Block, at: usize) -> Option<String> {
+/// Merge the entry that holds the children `at..end` with its own part of
+/// the source, even when children of two entries read alike.
+pub(crate) fn merge_split_part(
+    source: &str, origin: &Block, node: &Block, Range { start: at, end }: Range<usize>,
+) -> Option<String> {
     let quotes = match (origin, node) {
         (Block::List { .. }, Block::List { .. }) => 0,
         (Block::Quote(_), Block::Quote(_)) => 1,
         _ => return None,
     };
-    let (old, end) = (split_len(origin, origin), at + split_len(origin, node));
+    let old = split_len(origin, origin);
     if at == end || end > old || end - at == old {
         return None;
     }
@@ -1071,7 +1136,14 @@ pub(crate) fn merge_split_part(source: &str, origin: &Block, node: &Block, at: u
     if !shares(base) && shares(origin) {
         return None;
     }
-    Some(merge_with_defs(part, base, node, false))
+    // The blank line that made the whole list loose can stand in another part.
+    let mut node = node.clone();
+    if let (Block::List { tight, .. }, Block::List { tight: true, items, .. }) = (&mut node, base)
+        && items.len() > 1
+    {
+        *tight = true;
+    }
+    Some(merge_with_defs(part, base, &node, false))
 }
 
 fn is_blank_in(line: &str, quotes: usize) -> bool {
@@ -1809,6 +1881,34 @@ mod tests {
         let Block::List { items, .. } = &mut doc.blocks[0].block else { panic!() };
         items.remove(0);
         assert_saved_link(&doc, "- [r]: /two\n  B\n\n[a]: /one\n\nC\n\n[go][r]", "/two");
+    }
+
+    #[test]
+    fn a_split_list_keeps_each_definition_when_items_come_or_hold_several_blocks() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            for (src, item, added, want) in [
+                (
+                    "- [a]: /one\n  X\n- M\n- [r]: /two\n  X", 1, true,
+                    "- [a]: /one\n  X\n- N\n\nM\n\n- [r]: /two\n  X",
+                ),
+                (
+                    "- A\n- [a]: /one\n  X\n- M\n\n  M2\n- [r]: /two\n  X", 2, false,
+                    "- A\n- [a]: /one\n  X\n\nM\n\nM2\n\n- [r]: /two\n  X",
+                ),
+            ] {
+                let src = format!("{src}\n\n[go][r]").replace('\n', eol);
+                let want = format!("{want}\n\n[go][r]").replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                let at = |i| TextPath { steps: vec![Step::List(i, 0)], ..TextPath::top(0) };
+                doc.outdent(&Caret { path: at(item), at: 0 }).unwrap();
+                if added {
+                    let new = doc.enter(&Caret { path: at(0), at: 1 });
+                    doc.insert_text(&new, "N");
+                }
+                assert_saved_link(&doc, &want, "/two");
+            }
+        }
     }
 
     #[test]

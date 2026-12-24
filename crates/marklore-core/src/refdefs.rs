@@ -201,6 +201,13 @@ pub(crate) fn same_definitions(source: &str, written: &str) -> bool {
         .eq(definitions(written).into_iter().map(|d| d.target))
 }
 
+/// Whether `parts` together hold a definition of `source` more often than it does.
+pub(crate) fn repeats_definitions(source: &str, parts: &[String]) -> bool {
+    let mut left = counts(definitions(source));
+    parts.iter().flat_map(|part| definitions(part))
+        .any(|d| left.contains_key(&d.target) && !take(&mut left, &d.target))
+}
+
 fn format_missing_defs(
     source: &str, origin: &Block, present: Vec<Definition>, gap: &str, prefer_before: bool,
 ) -> [String; 2] {

@@ -623,26 +623,29 @@ impl Document {
                 .enumerate()
                 .filter_map(|(j, other)| (other.origin == Some(k)).then_some(j))
                 .collect();
-            let len = |block: &Block| crate::merge::split_len(&slot.node, block);
-            // An item added or deleted since the split moves the others.
-            let whole = members.iter().map(|&j| len(&self.blocks[j].block)).sum::<usize>() == len(&slot.node);
-            let mut at = 0;
-            let mut texts = Vec::with_capacity(members.len());
-            for &j in &members {
-                let block = &self.blocks[j].block;
-                let text = if slot.node == *block {
-                    slot_text.to_owned()
-                } else if whole
-                    && let Some(part) = with_ref_defs_arc(&self.ref_defs, || {
-                        crate::merge::merge_split_part(slot_text, &slot.node, block, at)
-                    })
-                {
-                    part
+            let parts: Vec<&Block> = members.iter().map(|&j| &self.blocks[j].block).collect();
+            let ranges = crate::merge::split_ranges(&slot.node, &parts);
+            let mut texts = vec![String::new(); members.len()];
+            let mut unplaced = Vec::new();
+            for (i, range) in ranges.into_iter().enumerate() {
+                let part = if slot.node == *parts[i] {
+                    Some(slot_text.to_owned())
                 } else {
-                    self.resolve_block_unmatched(&self.blocks[j], Some(k), false).0.into_owned()
+                    range.and_then(|range| with_ref_defs_arc(&self.ref_defs, || {
+                        crate::merge::merge_split_part(slot_text, &slot.node, parts[i], range)
+                    }))
                 };
-                at += len(block);
-                texts.push(text);
+                match part {
+                    Some(part) => texts[i] = part,
+                    None => unplaced.push(i),
+                }
+            }
+            // Merged with the whole source, a part can come with a definition another one holds.
+            for i in unplaced {
+                texts[i] = self.resolve_block_unmatched(&self.blocks[members[i]], Some(k), false).0.into_owned();
+                if texts[i].contains("]:") && crate::refdefs::repeats_definitions(slot_text, &texts) {
+                    texts[i] = crate::match_crlf(slot_text, &write_block(parts[i]));
+                }
             }
             let target_pos = members
                 .iter()
