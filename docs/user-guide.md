@@ -257,7 +257,7 @@ Local `.md` links open inside Marklore; common attachment types (PDF, Office doc
 
 ### Keyboard Shortcuts
 
-The complete list is under `Settings → Keyboard shortcuts`, with the keys of your system. The search box in Settings finds a shortcut by what it does or by its keys (such as `Ctrl+B`).
+The full page is `Settings → Keyboard shortcuts`, with the keys of your system. The search box in Settings finds a shortcut by what it does or by its keys (such as `Ctrl+B`, or `⌘B` on macOS).
 
 | Action | Shortcut | Action | Shortcut |
 | --- | --- | --- | --- |

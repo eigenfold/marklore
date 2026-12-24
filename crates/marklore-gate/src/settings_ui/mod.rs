@@ -117,7 +117,7 @@ impl PageId {
             Self::Navigation => "排除目录、目录页摘要、大纲引用点与历史导航", // i18n-key
             Self::Ai => "管理授权读取的笔记库与 MCP 助手连接", // i18n-key
             Self::System => "检查更新、托盘驻留、开机启动与文件关联", // i18n-key
-            Self::Shortcuts => "全部键盘快捷键一览", // i18n-key
+            Self::Shortcuts => "键盘快捷键一览", // i18n-key
         }
     }
 
@@ -186,7 +186,8 @@ pub const GROUPS: &[GroupDef] = &[
     GroupDef { id: "shortcuts-edit", page: PageId::Shortcuts, label: "编辑", collapsible: false }, // i18n-key
     GroupDef { id: "shortcuts-format", page: PageId::Shortcuts, label: "格式", collapsible: false }, // i18n-key
     GroupDef { id: "shortcuts-caret", page: PageId::Shortcuts, label: "移动光标（加按 Shift 则选中）", collapsible: false }, // i18n-key
-    GroupDef { id: "shortcuts-library", page: PageId::Shortcuts, label: "笔记库与目录页", collapsible: false }, // i18n-key
+    GroupDef { id: "shortcuts-library", page: PageId::Shortcuts, label: "笔记库面板", collapsible: false }, // i18n-key
+    GroupDef { id: "shortcuts-index", page: PageId::Shortcuts, label: "目录页（编辑模式）", collapsible: false }, // i18n-key
     GroupDef { id: "shortcuts-preview", page: PageId::Shortcuts, label: "链接预览", collapsible: false }, // i18n-key
     GroupDef { id: "shortcuts-review", page: PageId::Shortcuts, label: "AI 标记与审阅", collapsible: false }, // i18n-key
 ];
@@ -598,7 +599,7 @@ fn row_control(
     cx: &Context<Shell>,
 ) -> AnyElement {
     if row.page == PageId::Shortcuts {
-        return shortcuts::row_control(row);
+        return shortcuts::row_control(row, narrow);
     }
     if row.page == PageId::Ai {
         return ai::row_control(row, panel, s, narrow, focus, cx);
@@ -862,6 +863,8 @@ fn render_search_results(
             };
             let ctrl = if key == "excluded-folders" || ai::full_width(key) || reading::full_width(key) {
                 div().w_full().child(ctrl)
+            } else if hit.page == PageId::Shortcuts {
+                shortcuts::column(ctrl, narrow)
             } else {
                 control_column(ctrl)
             };

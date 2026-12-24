@@ -1864,7 +1864,7 @@ impl Shell {
                 panel.info_open = Some(info);
             }
             panel.highlighted_row = Some(key);
-            panel.set_pending_focus(crate::settings_ui::PendingFocus::RowControl(key));
+            if page != PageId::Shortcuts { panel.set_pending_focus(crate::settings_ui::PendingFocus::RowControl(key)); }
             panel.highlight_gen = panel.highlight_gen.wrapping_add(1);
             let hgen = panel.highlight_gen;
             *panel.pending_scroll_row.borrow_mut() = Some(key);

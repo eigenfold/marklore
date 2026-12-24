@@ -578,6 +578,8 @@ pub(super) fn render_row(
         || super::reading::full_width(key)
     {
         div().w_full().child(ctrl)
+    } else if row.page == super::PageId::Shortcuts {
+        super::shortcuts::column(ctrl, narrow)
     } else {
         control_column(ctrl)
     };

@@ -255,6 +255,8 @@ fn stroke_label(stroke: &Keystroke, os: KeyOs) -> String {
         "backspace" if mac => "⌫",
         "delete" if mac => "⌦",
         "escape" => "Esc",
+        "pageup" => "Page Up",
+        "pagedown" => "Page Down",
         _ => "",
     };
     if !named.is_empty() {
