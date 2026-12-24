@@ -342,6 +342,41 @@ pub(crate) fn keep_missing_with(
     }
 }
 
+/// `texts` are the parts of `source`. A definition they miss goes to the part
+/// `target` later. Where that would give a label another target, it goes here
+/// before or after the part that has the label first.
+pub(crate) fn keep_first_targets(source: &str, origin: &Block, texts: &mut [String], target: usize) {
+    let mut held = counts(texts.iter().flat_map(|text| definitions(text)));
+    if hidden_defs(source, origin).iter().all(|d| take(&mut held, &d.target)) {
+        return;
+    }
+    let gap = if source.contains("\r\n") { "\r\n\r\n" } else { "\n\n" };
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..texts.len() {
+        let mut present = definitions(&texts[i]);
+        let mut first = HashMap::new();
+        for d in &present {
+            if seen.insert(d.target.0.clone()) {
+                first.insert(d.target.0.clone(), d.target.clone());
+            }
+        }
+        if i == target || first.is_empty() {
+            continue;
+        }
+        for (_, other) in texts.iter().enumerate().filter(|&(j, _)| j != i) {
+            present.extend(definitions(other));
+        }
+        // What changes no label of this part counts as present: it is not for here.
+        present.extend(hidden_defs(source, origin).into_iter()
+            .filter(|d| first.get(&d.target.0).is_none_or(|t| *t == d.target)));
+        let [before, after] = format_missing_defs(source, origin, present, gap, false);
+        let defs = if i < target { before } else { after };
+        if !defs.is_empty() {
+            place_defs(&mut texts[i], defs, gap, i < target);
+        }
+    }
+}
+
 fn place_defs(written: &mut String, defs: String, gap: &str, before: bool) {
     let (mut expected, other) = if before {
         (extract(&defs), extract(written))

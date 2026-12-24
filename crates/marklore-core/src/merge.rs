@@ -1973,6 +1973,31 @@ mod tests {
     }
 
     #[test]
+    fn a_definition_put_back_after_a_split_does_not_change_the_target() {
+        use crate::edit::{Caret, TextPath};
+        for (src, lifted, (block, deleted), want) in [
+            (
+                "- [r]: /one\n  A\n- [r]: /two\n  B\n- M", 2, (0, 0),
+                "[r]: /one\n\n- [r]: /two\n  B\n\nM",
+            ),
+            (
+                "- M\n- [r]: /one\n  B\n- [r]: /two\n  C", 0, (1, 1),
+                "M\n\n- [r]: /one\n  B\n\n[r]: /two",
+            ),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let mut doc = crate::Document::open(&format!("{src}\n\n[go][r]").replace('\n', eol));
+                let path = TextPath { steps: vec![Step::List(lifted, 0)], ..TextPath::top(0) };
+                doc.outdent(&Caret { path, at: 0 }).unwrap();
+                let list: &mut Block = &mut doc.blocks[block].block;
+                let Block::List { items, .. } = list else { panic!() };
+                items.remove(deleted);
+                assert_saved_link(&doc, &format!("{want}\n\n[go][r]").replace('\n', eol), "/one");
+            }
+        }
+    }
+
+    #[test]
     fn deleting_an_item_keeps_the_source_of_one_with_equal_text() {
         let src = "- [a]: /one\n  _B_\n  - sub1\n- [r]: /two\n  *B*\n  - sub2\n\n[go][r]";
         let mut doc = crate::Document::open(src);

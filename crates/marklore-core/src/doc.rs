@@ -653,6 +653,7 @@ impl Document {
                 .unwrap_or(0);
             let prefer_before =
                 discriminant(&self.blocks[members[target_pos]].block) != discriminant(&slot.node);
+            crate::refdefs::keep_first_targets(slot_text, &slot.node, &mut texts, target_pos);
             let mut target = std::mem::take(&mut texts[target_pos]);
             crate::refdefs::keep_missing_with(
                 slot_text,
