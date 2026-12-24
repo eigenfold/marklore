@@ -156,14 +156,26 @@ impl Document {
             if blocks.iter().any(|e| !wrappable(&e.block, kind)) {
                 return None;
             }
+            let mut origins: Vec<usize> = Vec::new();
+            for i in lo..hi {
+                if let Some(k) = self.hidden_defs_origin(i) && !origins.contains(&k) {
+                    origins.push(k);
+                }
+            }
             let wrapped = wrap(self.blocks.drain(lo..hi).map(|e| e.block).collect(), kind);
+            let origin = (lo + 1 == hi && origins.len() == 1).then(|| origins[0]);
             self.blocks.insert(
                 lo,
                 Entry {
                     block: wrapped,
-                    origin: None,
+                    origin,
                 },
             );
+            if origin.is_none() {
+                for orig in origins.into_iter().rev() {
+                    self.rescue_hidden_defs(Some(orig), lo);
+                }
+            }
         } else {
             let common = a
                 .path
@@ -393,6 +405,21 @@ impl Document {
         }
 
         let edited = prefix..self.blocks.len() - suffix;
+        for i in edited.clone() {
+            if let Some(origin) = self.blocks[i].origin
+                && let Some(slot) = self.slots().get(origin)
+                && let Some(slot_src) = slot.text.as_deref()
+                && crate::read::with_ref_defs_arc(self.ref_defs_arc(), || {
+                    crate::merge::is_lossy_table_rewrite(
+                        slot_src,
+                        &slot.node,
+                        &self.blocks[i].block,
+                    )
+                })
+            {
+                return false;
+            }
+        }
         let mut expected = self.blocks[edited.clone()].iter().zip(&new_ranges[edited]).filter(|(entry, range)| {
             !matches!(&entry.block, Block::Paragraph(inlines) if inlines.is_empty() && range.is_empty())
         });
@@ -1112,7 +1139,8 @@ mod tests {
         let mut candidate = doc.clone();
         let table = candidate.insert_blocks_at(&caret.path, true, vec![new_table()]);
         assert!(candidate.table_at(&table).is_some());
-        assert_eq!(candidate.save(), source);
+        assert!(!candidate.table_insert_round_trips(&doc));
+        assert!(candidate.save().contains("|   |   |"));
 
         assert_eq!(doc.place_toolbar_block(&caret, new_table(), true), None);
         assert_eq!(doc.blocks[0].block, original);
@@ -1133,7 +1161,8 @@ mod tests {
         let mut ordinary = doc.clone();
         crate::clipboard::paste_blocks_impl(&mut ordinary, &caret, crate::read::parse_blocks(clip));
         assert_eq!(ordinary.table_at(&child(2)).unwrap().rows[0][0].text, "Replacement");
-        assert_eq!(ordinary.save(), source);
+        assert!(!ordinary.table_insert_round_trips(&doc));
+        assert!(ordinary.save().contains("| Replacement |"));
 
         let before = doc.save();
         assert_eq!(doc.paste(&caret, clip), caret);

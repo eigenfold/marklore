@@ -6,7 +6,7 @@
 
 use crate::doc::{Document, Entry};
 use crate::edit::{Caret, Step, TextPath, block_at_mut, sibling_before};
-use crate::merge::splices;
+use crate::merge::splices_apart_paired;
 use crate::model::{Block, RawKind};
 use crate::read::{parse_blocks, parse_blocks_depth, split};
 use crate::write::{write_inlines, write_paragraph_inlines, write_with};
@@ -286,6 +286,15 @@ pub fn write_quote(children: &[Block]) -> String {
 /// `origin_source` when that reads back as the same parsed tree, preserving
 /// lazy continuation lines, `>no-space`, and untouched inner blocks.
 pub fn merge_quote(origin_source: &str, origin_children: &[Block], node_children: &[Block]) -> String {
+    merge_quote_paired(origin_source, origin_children, node_children, None)
+}
+
+pub(crate) fn merge_quote_paired(
+    origin_source: &str,
+    origin_children: &[Block],
+    node_children: &[Block],
+    pairing: Option<&crate::merge::ListPairing<'_>>,
+) -> String {
     if origin_children == node_children {
         return origin_source.to_string();
     }
@@ -300,16 +309,21 @@ pub fn merge_quote(origin_source: &str, origin_children: &[Block], node_children
 
     if let Some(spaced) = crate::merge::spaced_as(origin_children, node_children) {
         let (before, after) = (serialize_quote(origin_children, false), serialize_quote(&spaced, false));
-        for cand in splices(origin_source, &before, &after) {
-            if reads_as_quote(&cand, target_parsed) {
+        for cand in splices_apart_paired(origin_source, &before, &after, pairing) {
+            let blocks = parse_blocks(&cand);
+            if let [Block::Quote(children)] = blocks.as_slice()
+                && crate::write::same_blocks(target_parsed, children)
+                && crate::merge::keeps_tight(node_children, &spaced, children)
+            {
                 return cand;
             }
         }
     }
-    for cand in splices(
+    for cand in splices_apart_paired(
         origin_source,
         &serialize_quote(origin_children, false),
         &serialize_quote(node_children, false),
+        pairing,
     ) {
         if reads_as_quote(&cand, target_parsed) {
             return cand;
@@ -317,7 +331,7 @@ pub fn merge_quote(origin_source: &str, origin_children: &[Block], node_children
     }
     let after = write_quote(node_children);
     let before = write_quote(origin_children);
-    for cand in splices(origin_source, &before, &after) {
+    for cand in splices_apart_paired(origin_source, &before, &after, pairing) {
         if reads_as_quote(&cand, target_parsed) {
             return cand;
         }
@@ -362,7 +376,11 @@ impl Document {
                     self.replace_block_with(&quote_path, vec![lifted]);
                     return Caret { path: quote_path, at: 0 };
                 }
+                let origin = quote_path.steps.is_empty().then(|| self.hidden_defs_origin(quote_path.block)).flatten();
                 let inserted = self.insert_blocks_at(&quote_path, before, vec![lifted]);
+                if let Some(k) = origin && let Some(entry) = self.blocks.get_mut(inserted.block) {
+                    entry.origin = Some(k);
+                }
                 return Caret { path: inserted, at: 0 };
             }
             // Empty middle paragraph (`0 < i < len - 1`): `liftEmptyBlock` splits
@@ -409,6 +427,7 @@ impl Document {
 
         if let Some(prev) = sibling_before(&quote_path) {
             if matches!(self.node(&prev), Some(Block::Quote(_))) {
+                let removed_origin = quote_path.steps.is_empty().then(|| self.hidden_defs_origin(quote_path.block)).flatten();
                 let Some(Block::Quote(moved)) = self.take_block(&quote_path) else {
                     return None;
                 };
@@ -419,6 +438,8 @@ impl Document {
                 prev_children.extend(moved);
                 let mut next_path = prev;
                 next_path.steps.push(Step::Quote(first_moved));
+                let shift = self.rescue_hidden_defs(removed_origin, next_path.block);
+                next_path.block += shift;
                 return Some(Caret { path: next_path, at: 0 });
             }
         }
@@ -434,7 +455,11 @@ impl Document {
             self.replace_block_with(&quote_path, vec![lifted]);
             Some(Caret { path: quote_path, at: 0 })
         } else {
+            let origin = quote_path.steps.is_empty().then(|| self.hidden_defs_origin(quote_path.block)).flatten();
             let inserted = self.insert_blocks_at(&quote_path, true, vec![lifted]);
+            if let Some(k) = origin && let Some(entry) = self.blocks.get_mut(inserted.block) {
+                entry.origin = Some(k);
+            }
             Some(Caret { path: inserted, at: 0 })
         }
     }
@@ -766,5 +791,38 @@ mod tests {
         let c = da.enter(&c);
         insert_text_with_marks(&mut da, &c, "p", None);
         assert_eq!(da.save(), "> - one\n> - mid\n>\n> p\n>\n> - sub\n>\n>\n> - two\n");
+    }
+
+    #[test]
+    fn editing_a_nested_quote_after_a_tight_list_keeps_the_rest_of_the_quote() {
+        for eol in ["\n", "\r\n"] {
+            // Lifting `inner` out of a nested quote placed directly after a tight list keeps `_rest_`.
+            let src = "> - a\n> > inner\n>\n> _rest_\n".replace('\n', eol);
+            let mut doc = Document::open(&src);
+            assert_eq!(doc.save(), src);
+            let inner = TextPath { block: 0, steps: vec![Step::Quote(1), Step::Quote(0)], cell: None };
+            doc.join_backward(&Caret { path: inner, at: 0 }).unwrap();
+            let saved = doc.save();
+            assert_eq!(saved, "> - a\n>\n> inner\n>\n> _rest_\n".replace('\n', eol));
+
+            // Inserting a paragraph between the tight list and the nested quote keeps `_rest_`.
+            let mut doc = Document::open(&src);
+            let list_item = TextPath { block: 0, steps: vec![Step::Quote(0), Step::List(0, 0)], cell: None };
+            let c = doc.enter(&Caret { path: list_item, at: 1 });
+            let c = doc.enter(&c);
+            doc.insert_text(&c, "mid");
+            let saved = doc.save();
+            assert_eq!(saved, "> - a\n>\n> mid\n>\n> > inner\n>\n> _rest_\n".replace('\n', eol));
+
+            // Editing `a` or `inner` when the nested quote sits inside a tight list item keeps `_rest_`.
+            let src = "> - a\n>   > inner\n>\n> _rest_\n".replace('\n', eol);
+            let mut doc = Document::open(&src);
+            let a_path = TextPath { block: 0, steps: vec![Step::Quote(0), Step::List(0, 0)], cell: None };
+            doc.insert_text(&Caret { path: a_path, at: 1 }, "!");
+            assert_eq!(doc.save(), "> - a!\n>   > inner\n>\n> _rest_\n".replace('\n', eol));
+            let in_path = TextPath { block: 0, steps: vec![Step::Quote(0), Step::List(0, 1), Step::Quote(0)], cell: None };
+            doc.insert_text(&Caret { path: in_path, at: 5 }, "!");
+            assert_eq!(doc.save(), "> - a!\n>   > inner!\n>\n> _rest_\n".replace('\n', eol));
+        }
     }
 }

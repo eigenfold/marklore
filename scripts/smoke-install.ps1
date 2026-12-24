@@ -44,14 +44,19 @@ if (Test-Path -LiteralPath $uninstKey) {
     throw "Marklore Preview is already installed for this user ($uninstKey); run this only on a throwaway machine."
 }
 
-if (-not $WorkDir) {
-    $tempRoot = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [IO.Path]::GetTempPath() }
-    $WorkDir = Join-Path $tempRoot ("marklore-smoke-" + [Guid]::NewGuid().ToString("N"))
+$workBase = if ($WorkDir) {
+    $WorkDir
+} elseif ($env:RUNNER_TEMP) {
+    $env:RUNNER_TEMP
+} else {
+    [IO.Path]::GetTempPath()
 }
-$WorkDir = [IO.Path]::GetFullPath($WorkDir)
-New-Item -ItemType Directory -Force $WorkDir | Out-Null
+$workBase = [IO.Path]::GetFullPath($workBase)
+$runDir = Join-Path $workBase ("marklore-smoke-" + [Guid]::NewGuid().ToString("N"))
+if (Test-Path -LiteralPath $runDir) { throw "Smoke test run folder already exists: $runDir" }
+[void][IO.Directory]::CreateDirectory($runDir)
 # A space in the folder name, as in the default "Marklore Preview" install folder.
-$instDir = Join-Path $WorkDir "Marklore Preview"
+$instDir = Join-Path $runDir "Marklore Preview"
 
 $failed = 0
 function Check([string]$name, [bool]$ok, [string]$detail = "") {
@@ -82,9 +87,9 @@ function Wait-Until([int]$seconds, [scriptblock]$cond) {
 # presented frame in its log, asks it to quit through its single-instance pipe
 # and expects it to exit with code 0 within the timeouts.
 function Test-Launch([string]$label, [string]$exe) {
-    $data = Join-Path $WorkDir "data-$label"
+    $data = Join-Path $runDir "data-$label"
     New-Item -ItemType Directory -Force $data | Out-Null
-    $note = Join-Path $WorkDir "note-$label.md"
+    $note = Join-Path $runDir "note-$label.md"
     [IO.File]::WriteAllText($note, "# Smoke test`n`nThe $label copy opens this note.`n")
     $log = Join-Path $data "marklore-gate.log"
     $env:MARKLORE_DATA_DIR = $data
@@ -123,21 +128,136 @@ function Test-Launch([string]$label, [string]$exe) {
     }
 }
 
+function Start-McpProcess([string]$exe, [string]$dataDir) {
+    New-Item -ItemType Directory -Force $dataDir | Out-Null
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $exe
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $psi.RedirectStandardError = $true
+    $psi.EnvironmentVariables['MARKLORE_DATA_DIR'] = $dataDir
+    $psi.EnvironmentVariables.Remove('FOLIO_DATA_DIR')
+    $psi.EnvironmentVariables.Remove('MARKLORE_RUN')
+    $proc = New-Object Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    return $proc
+}
+
+function Send-McpInitialize([Diagnostics.Process]$proc, [string]$label) {
+    $req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"smoke-test","version":"1.0"}}}'
+    $proc.StandardInput.WriteLine($req)
+    $proc.StandardInput.Flush()
+    $readTask = $proc.StandardOutput.ReadLineAsync()
+    $got = $readTask.Wait(15000)
+    Check "$label marklore-mcp answers initialize" ($got -and -not [string]::IsNullOrEmpty($readTask.Result))
+    if (-not $got -or -not $readTask.Result) { throw "$label initialize failed" }
+    $resp = $readTask.Result | ConvertFrom-Json
+    Check "$label marklore-mcp serverInfo matches app" ($resp.result.serverInfo.name -eq 'marklore' -and $resp.result.serverInfo.version -eq $version) ($readTask.Result)
+}
+
+function Test-McpInitialize([string]$label, [string]$exe) {
+    $data = Join-Path $runDir "mcp-$label"
+    $libraryName = "Notes-$label"
+    $library = Join-Path $runDir $libraryName
+    $store = Join-Path $data 'marklore-gate.ai'
+    New-Item -ItemType Directory -Force -Path $store, $library | Out-Null
+    [IO.File]::WriteAllText((Join-Path $library 'Test.md'), '# Test')
+    $access = @{ libraries = @(@{ path = $library }); excluded = @() } | ConvertTo-Json -Depth 4
+    [IO.File]::WriteAllText((Join-Path $store 'access.json'), $access)
+    $proc = Start-McpProcess $exe $data
+    try {
+        Send-McpInitialize $proc $label
+        $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
+        $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_libraries","arguments":{}}}')
+        $proc.StandardInput.Flush()
+        $reply = $proc.StandardOutput.ReadLineAsync()
+        if (-not $reply.Wait(15000) -or -not $reply.Result) { throw "$label list_libraries failed" }
+        $response = $reply.Result | ConvertFrom-Json
+        if ($response.id -ne 2 -or $response.error -or $response.result.isError -or
+            $response.result.content[0].type -ne 'text') {
+            throw "$label list_libraries returned an error"
+        }
+        $libraries = $response.result.content[0].text | ConvertFrom-Json
+        Check "$label list_libraries returns only the authorized folder" (@($libraries).Count -eq 1 -and
+            $libraries[0].library -ceq $libraryName -and $libraries[0].folder -ieq $library)
+        $proc.StandardInput.Close()
+        $exited = $proc.WaitForExit(10000)
+        Check "$label marklore-mcp exits after stdin closes" $exited
+        if ($exited) {
+            Check "$label marklore-mcp exit code 0" ($proc.ExitCode -eq 0) "code $($proc.ExitCode)"
+        }
+        else {
+            $proc.Kill()
+            if (-not $proc.WaitForExit(5000)) { throw "Timed out stopping $label marklore-mcp" }
+        }
+        $err = $proc.StandardError.ReadToEnd()
+        Check "$label marklore-mcp stderr is empty" ([string]::IsNullOrEmpty($err)) $err
+    }
+    finally {
+        if (-not $proc.HasExited) {
+            try { $proc.Kill() } catch {}
+            [void]$proc.WaitForExit(5000)
+        }
+        $proc.Dispose()
+    }
+}
+
+function Test-InstalledHashes([string]$label) {
+    Check "$label Marklore.exe matches the package" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $appHash)
+    Check "$label marklore-mcp.exe matches the package" ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $mcpHash)
+}
+
+function Set-PreviousPrograms {
+    # A byte after the PE image changes its hash while keeping the MCP runnable.
+    foreach ($path in @($installedExe, $installedMcp)) {
+        $stream = [IO.File]::Open($path, 'Append', 'Write', 'None')
+        try { $stream.WriteByte(1) } finally { $stream.Dispose() }
+    }
+    Check "previous app differs from the package" ((Get-FileHash -LiteralPath $installedExe).Hash -ne $appHash)
+    Check "previous MCP differs from the package" ((Get-FileHash -LiteralPath $installedMcp).Hash -ne $mcpHash)
+}
+
+# Another file at the same path has another id, even with the same content.
+function Get-FileId([string]$path) {
+    $text = (& fsutil file queryFileID $path) -join ' '
+    if ($LASTEXITCODE -ne 0) { throw "fsutil queryFileID failed: $text" }
+    $id = [regex]::Match($text, '0x[0-9a-fA-F]+')
+    if (-not $id.Success) { throw "fsutil queryFileID gave no id: $text" }
+    return $id.Value
+}
+
 try {
+    $portDir = Join-Path $runDir "portable"
+    Expand-Archive -LiteralPath $zipPath -DestinationPath $portDir
+    $portExe = Join-Path $portDir 'Marklore.exe'
+    $portMcp = Join-Path $portDir 'marklore-mcp.exe'
+    $appHash = (Get-FileHash -LiteralPath $portExe).Hash
+    $mcpHash = (Get-FileHash -LiteralPath $portMcp).Hash
+
     # 1. Silent install into the per-run folder (/D= must come last and is not quoted).
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
     Check "setup /S exit code 0" ($setup.ExitCode -eq 0) "code $($setup.ExitCode)"
     Write-Host ("      install took {0:N1} s" -f $sw.Elapsed.TotalSeconds)
 
-    $expectedFiles = @('LICENSE', 'Marklore.exe', 'THIRD-PARTY-NOTICES.txt', $uninstName) | Sort-Object
+    $expectedFiles = @('LICENSE', 'Marklore.exe', 'marklore-mcp.exe', 'THIRD-PARTY-NOTICES.txt', $uninstName) | Sort-Object
     $actualFiles = @(Get-ChildItem -LiteralPath $instDir -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Sort-Object)
     Check "install folder holds exactly the installed files" (($actualFiles -join '|') -eq ($expectedFiles -join '|')) ($actualFiles -join ', ')
     $empty = @($expectedFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $instDir $_)) -or (Get-Item -LiteralPath (Join-Path $instDir $_)).Length -le 0 })
     Check "installed files are non-empty" ($empty.Count -eq 0) ($empty -join ', ')
     $installedExe = Join-Path $instDir 'Marklore.exe'
+    $installedMcp = Join-Path $instDir 'marklore-mcp.exe'
     if (Test-Path -LiteralPath $installedExe) {
         Check "installed Marklore.exe matches the raw release exe" ((Get-FileHash -LiteralPath $installedExe).Hash -eq (Get-FileHash -LiteralPath $rawPath).Hash)
+    }
+    if ((Test-Path -LiteralPath $installedExe) -and (Test-Path -LiteralPath $installedMcp)) {
+        $appVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($installedExe)
+        $mcpVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($installedMcp)
+        Check "installed marklore-mcp.exe matches app version and description" ($mcpVer.ProductVersion -eq $version -and $mcpVer.FileVersion -eq $appVer.FileVersion -and $mcpVer.ProductName -eq 'Marklore' -and $mcpVer.FileDescription -eq 'Marklore AI connection') "ver='$($mcpVer.ProductVersion)' fileVer='$($mcpVer.FileVersion)' desc='$($mcpVer.FileDescription)'"
     }
 
     Check "Start menu shortcut exists" (Test-Path -LiteralPath $shortcut) $shortcut
@@ -167,18 +287,169 @@ try {
         Check "uninstall entry EstimatedSize > 0" ([int]$reg.EstimatedSize -gt 0) "$($reg.EstimatedSize)"
     }
 
-    # 2. Launch the installed copy.
+    # 2. Launch the installed copy and verify marklore-mcp.exe.
     if (Test-Path -LiteralPath $installedExe) { Test-Launch "installed" $installedExe }
+    if (Test-Path -LiteralPath $installedMcp) { Test-McpInitialize "installed" $installedMcp }
     $afterRun = @(Get-ChildItem -LiteralPath $instDir -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Sort-Object)
     Check "installed app wrote nothing into the install folder" (($afterRun -join '|') -eq ($expectedFiles -join '|')) ($afterRun -join ', ')
 
-    # 3. Unzip the portable zip and launch it the same way.
-    $portDir = Join-Path $WorkDir "portable"
-    Expand-Archive -LiteralPath $zipPath -DestinationPath $portDir
-    $portExe = Join-Path $portDir 'Marklore.exe'
+    # 2b. Both targets must be replaceable before setup changes either one.
+    Test-InstalledHashes "first install"
+    Set-PreviousPrograms
+    $prevAppHash = (Get-FileHash -LiteralPath $installedExe).Hash
+    $prevMcpHash = (Get-FileHash -LiteralPath $installedMcp).Hash
+    # Run a copy with _?= so the exit code belongs to the actual uninstaller.
+    $uninstallCopy = Join-Path $runDir $uninstName
+    Copy-Item -LiteralPath $uninstExe -Destination $uninstallCopy
+    (Get-Item -LiteralPath $installedExe).IsReadOnly = $true
+    (Get-Item -LiteralPath $uninstExe).IsReadOnly = $true
+    $locked = [IO.File]::Open($installedMcp, 'Open', 'Read', 'None')
+    try {
+        $blocked = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
+        Check "setup stops when marklore-mcp.exe stays locked" ($blocked.ExitCode -ne 0)
+        Check "blocked setup leaves the app intact" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash)
+        Check "blocked setup restores the read-only app" (Get-Item -LiteralPath $installedExe).IsReadOnly
+        Check "blocked setup restores the read-only uninstaller" (Get-Item -LiteralPath $uninstExe).IsReadOnly
+        $blocked = Start-Process -FilePath $uninstallCopy -ArgumentList "/S", "_?=$instDir" -PassThru -Wait
+        Check "uninstall stops when marklore-mcp.exe stays locked" ($blocked.ExitCode -ne 0)
+        Check "blocked uninstall restores the read-only app" (Get-Item -LiteralPath $installedExe).IsReadOnly
+        Check "blocked uninstall restores the read-only uninstaller" (Get-Item -LiteralPath $uninstExe).IsReadOnly
+    }
+    finally { $locked.Dispose() }
+    Check "blocked setup and uninstall preserve both programs" (((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash) -and ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $prevMcpHash))
+    Check "blocked setup and uninstall keep the uninstall entry" ((Test-Path -LiteralPath $uninstExe) -and ((Get-ItemProperty -LiteralPath $uninstKey).QuietUninstallString -eq $reg.QuietUninstallString))
+
+    # Once setup has passed its probes and copies files beside the live names,
+    # keep marklore-mcp.exe from being replaced. It comes after the app. A setup
+    # that was faster than the lock succeeds: start again from the old programs.
+    # Without an uninstaller the folder looks like a portable copy. An installed
+    # copy gets its new uninstaller before anything else.
+    $texts = @('LICENSE', 'THIRD-PARTY-NOTICES.txt') | ForEach-Object { Join-Path $instDir $_ }
+    $textHashes = @($texts | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash })
+    $uninstHash = (Get-FileHash -LiteralPath $uninstallCopy).Hash
+    foreach ($copy in 'portable', 'installed') {
+        $stopped = $false
+        for ($try = 1; $try -le 5 -and -not $stopped; $try++) {
+            if ($try -gt 1) { Set-PreviousPrograms }
+            Remove-Item -LiteralPath $uninstExe -Force -ErrorAction SilentlyContinue
+            if ($copy -eq 'installed') { [IO.File]::WriteAllText($uninstExe, 'previous file') }
+            foreach ($path in $texts) { [IO.File]::WriteAllText($path, 'previous file') }
+            $prevAppId = Get-FileId $installedExe
+            $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru
+            $null = $setup.Handle
+            $locked = $null
+            try {
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                while (-not $setup.HasExited -and $clock.Elapsed.TotalSeconds -lt 120 -and [IO.Directory]::GetFiles($instDir, '*.tmp').Count -eq 0) { Start-Sleep -Milliseconds 1 }
+                try { $locked = [IO.File]::Open($installedMcp, 'Open', 'Read', 'Read') } catch {}
+                if (-not $setup.WaitForExit(120000)) {
+                    $setup.Kill()
+                    throw "setup with a locked marklore-mcp.exe did not end"
+                }
+            }
+            finally { if ($locked) { $locked.Dispose() } }
+            $stopped = $setup.ExitCode -ne 0
+        }
+        Check "setup of a $copy copy reports that marklore-mcp.exe could not be replaced" $stopped "code $($setup.ExitCode) after $($try - 1) tries"
+        Check "stopped setup of a $copy copy had replaced the app and puts it back" ((Get-FileHash -LiteralPath $installedExe).Hash -eq $prevAppHash -and (Get-FileId $installedExe) -ne $prevAppId)
+        Check "stopped setup of a $copy copy leaves marklore-mcp.exe intact" ((Get-FileHash -LiteralPath $installedMcp).Hash -eq $prevMcpHash)
+        Check "stopped setup of a $copy copy leaves the license texts intact" (@($texts | Where-Object { [IO.File]::ReadAllText($_) -ne 'previous file' }).Count -eq 0)
+        $afterStop = @(Get-ChildItem -LiteralPath $instDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
+        $wantFiles = @($expectedFiles | Where-Object { $copy -eq 'installed' -or $_ -ne $uninstName })
+        Check "stopped setup of a $copy copy leaves no temporary files" (($afterStop -join '|') -eq ($wantFiles -join '|')) ($afterStop -join ', ')
+    }
+    Check "stopped setup of an installed copy had written the new uninstaller" ((Get-FileHash -LiteralPath $uninstExe).Hash -eq $uninstHash)
+
+    # A folder in the place of LICENSE, made after the probes, stops setup once
+    # both programs are there. They go again where nothing could uninstall them,
+    # so a watcher keeps note that they had their names.
+    foreach ($copy in 'new', 'installed') {
+        $otherDir = Join-Path $runDir "stopped-$copy"
+        $blocker = Join-Path $otherDir 'LICENSE'
+        $programs = 'Marklore.exe', 'marklore-mcp.exe'
+        $stopped = $false
+        for ($try = 1; $try -le 5 -and -not $stopped; $try++) {
+            if (Test-Path -LiteralPath $otherDir) { Remove-Item -LiteralPath $otherDir -Recurse -Force }
+            [void][IO.Directory]::CreateDirectory($otherDir)
+            if ($copy -eq 'installed') { [IO.File]::WriteAllText((Join-Path $otherDir $uninstName), 'previous file') }
+            $named = @()
+            $watcher = New-Object IO.FileSystemWatcher $otherDir
+            $watcher.NotifyFilter = [IO.NotifyFilters]::FileName
+            Register-ObjectEvent -InputObject $watcher -EventName Renamed -SourceIdentifier smoke-named
+            try {
+                $watcher.EnableRaisingEvents = $true
+                $setup = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$otherDir" -PassThru
+                $null = $setup.Handle
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                while (-not $setup.HasExited -and $clock.Elapsed.TotalSeconds -lt 120 -and [IO.Directory]::GetFiles($otherDir, '*.tmp').Count -eq 0) { Start-Sleep -Milliseconds 1 }
+                try { [void][IO.Directory]::CreateDirectory($blocker) } catch {}
+                if (-not $setup.WaitForExit(120000)) {
+                    $setup.Kill()
+                    throw "setup with a folder named LICENSE did not end"
+                }
+                # The notes can come a moment after the end of setup.
+                $clock.Restart()
+                do {
+                    Start-Sleep -Milliseconds 50
+                    $named = @(Get-Event -SourceIdentifier smoke-named -ErrorAction SilentlyContinue | ForEach-Object { $_.SourceEventArgs.Name })
+                    $missing = @($programs | Where-Object { $named -notcontains $_ })
+                } while ($missing.Count -gt 0 -and $clock.Elapsed.TotalSeconds -lt 5)
+            }
+            finally {
+                Unregister-Event -SourceIdentifier smoke-named
+                Get-Event -SourceIdentifier smoke-named -ErrorAction SilentlyContinue | Remove-Event
+                $watcher.Dispose()
+            }
+            $stopped = $setup.ExitCode -ne 0 -and $missing.Count -eq 0 -and (Test-Path -LiteralPath $blocker -PathType Container)
+        }
+        Check "setup of a $copy copy writes both programs and reports that LICENSE could not be written" $stopped "code $($setup.ExitCode) after $($try - 1) tries, named: $($named -join ', ')"
+        $left = @(Get-ChildItem -LiteralPath $otherDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
+        $wantLeft = @(if ($copy -eq 'installed') { @('LICENSE', 'Marklore.exe', 'marklore-mcp.exe', $uninstName) | Sort-Object } else { 'LICENSE' })
+        Check "setup of a $copy copy stopped at LICENSE leaves the right files" (($left -join '|') -eq ($wantLeft -join '|')) ($left -join ', ')
+    }
+
+    foreach ($path in @($uninstExe) + $texts) {
+        (Get-Item -LiteralPath $path).IsReadOnly = $false
+        [IO.File]::WriteAllText($path, 'previous file')
+    }
+    foreach ($path in @($installedExe, $installedMcp, $uninstExe) + $texts) {
+        (Get-Item -LiteralPath $path).IsReadOnly = $true
+    }
+    $reinstall = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
+    Check "reinstall replaces read-only programs and uninstaller" ($reinstall.ExitCode -eq 0 -and -not (Get-Item -LiteralPath $installedExe).IsReadOnly -and -not (Get-Item -LiteralPath $installedMcp).IsReadOnly -and -not (Get-Item -LiteralPath $uninstExe).IsReadOnly)
+    Test-InstalledHashes "read-only reinstall"
+    Check "read-only reinstall writes a new uninstaller" ((Get-FileHash -LiteralPath $uninstExe).Hash -eq $uninstHash)
+    Check "read-only reinstall writes new license texts" ((@($texts | ForEach-Object { (Get-FileHash -LiteralPath $_).Hash }) -join '|') -eq ($textHashes -join '|') -and @($texts | Where-Object { (Get-Item -LiteralPath $_).IsReadOnly }).Count -eq 0)
+    $afterReinstall = @(Get-ChildItem -LiteralPath $instDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
+    Check "reinstall leaves no temporary files" (($afterReinstall -join '|') -eq ($expectedFiles -join '|')) ($afterReinstall -join ', ')
+
+    # 2c. Reinstall silently while marklore-mcp.exe is running with open stdin.
+    if (Test-Path -LiteralPath $installedMcp) {
+        Set-PreviousPrograms
+        $busyProc = Start-McpProcess $installedMcp (Join-Path $runDir "mcp-reinstall")
+        try {
+            Send-McpInitialize $busyProc "reinstall"
+            $reinstall = Start-Process -FilePath $setupPath -ArgumentList "/S", "/D=$instDir" -PassThru -Wait
+            Check "reinstall /S over running marklore-mcp.exe exit code 0" ($reinstall.ExitCode -eq 0) "code $($reinstall.ExitCode)"
+            $closed = $busyProc.WaitForExit(15000)
+            Check "reinstall stopped running marklore-mcp.exe" $closed
+            Check "marklore-mcp.exe intact after reinstall" ((Test-Path -LiteralPath $installedMcp) -and (Get-Item -LiteralPath $installedMcp).Length -gt 0)
+            Test-InstalledHashes "running MCP reinstall"
+        }
+        finally {
+            if (-not $busyProc.HasExited) {
+                try { $busyProc.Kill() } catch {}
+                [void]$busyProc.WaitForExit(5000)
+            }
+            $busyProc.Dispose()
+        }
+    }
+
+    # 3. Launch both unpacked portable executables the same way.
     $portFiles = @(Get-ChildItem -LiteralPath $portDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
-    Check "portable zip unpacks Marklore.exe" (Test-Path -LiteralPath $portExe) ($portFiles -join ', ')
+    Check "portable zip unpacks Marklore.exe and marklore-mcp.exe" ((Test-Path -LiteralPath $portExe) -and (Test-Path -LiteralPath $portMcp)) ($portFiles -join ', ')
     if (Test-Path -LiteralPath $portExe) { Test-Launch "portable" $portExe }
+    if (Test-Path -LiteralPath $portMcp) { Test-McpInitialize "portable" $portMcp }
     $portAfter = @(Get-ChildItem -LiteralPath $portDir -Force | Select-Object -ExpandProperty Name | Sort-Object)
     Check "portable app wrote nothing beside its exe" (($portAfter -join '|') -eq ($portFiles -join '|')) ($portAfter -join ', ')
 
@@ -186,12 +457,67 @@ try {
     # uninstaller copies itself to %TEMP% and returns at once, so wait for its effects.
     $quiet = if ($reg) { [regex]::Match("$($reg.QuietUninstallString)", '^"([^"]+)" /S$') } else { $null }
     if ($quiet -and $quiet.Success -and (Test-Path -LiteralPath $quiet.Groups[1].Value)) {
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        $un = Start-Process -FilePath $quiet.Groups[1].Value -ArgumentList "/S" -PassThru -Wait
-        Check "uninstaller /S exit code 0" ($un.ExitCode -eq 0) "code $($un.ExitCode)"
+        $updateDir = Join-Path $instDir 'marklore-gate-update'
+        New-Item -ItemType Directory -Path $updateDir | Out-Null
+        $backup = Join-Path $updateDir 'previous-mcp-123-1.exe'
+        Copy-Item -LiteralPath $installedMcp -Destination $backup
+        [IO.File]::WriteAllText((Join-Path $updateDir 'previous-123.exe'), "old program")
+        $pending = Join-Path $updateDir 'pending'
+        [IO.File]::WriteAllText($pending, "pending update")
+        foreach ($file in @('new.exe', 'new-mcp.exe', 'pending.next', 'update.lock')) {
+            [IO.File]::WriteAllText((Join-Path $updateDir $file), "staged file")
+        }
+        (Get-Item -LiteralPath $backup).IsReadOnly = $true
+        (Get-Item -LiteralPath $uninstExe).IsReadOnly = $true
+        $locked = [IO.File]::Open($pending, 'Open', 'Read', 'None')
+        try {
+            $blocked = Start-Process -FilePath $uninstallCopy -ArgumentList "/S", "_?=$instDir" -PassThru -Wait
+            Check "locked record stops uninstall" ($blocked.ExitCode -ne 0)
+            Check "blocked uninstall keeps the backup read-only" (Get-Item -LiteralPath $backup).IsReadOnly
+            Check "blocked uninstall keeps the uninstaller read-only" (Get-Item -LiteralPath $uninstExe).IsReadOnly
+            Check "blocked uninstall keeps registration" ((Test-Path -LiteralPath $uninstKey) -and (Test-Path -LiteralPath $uninstExe))
+            Test-InstalledHashes "blocked uninstall"
+        }
+        finally { $locked.Dispose() }
+        (Get-Item -LiteralPath $backup).IsReadOnly = $false
+        $renamedProc = $null
+        $oldProc = Start-McpProcess $backup (Join-Path $runDir "mcp-backup")
+        try {
+            Send-McpInitialize $oldProc "update backup"
+            $renamedProc = Start-McpProcess $installedMcp (Join-Path $runDir "mcp-renamed")
+            Send-McpInitialize $renamedProc "before rename"
+            $renamedBackup = Join-Path $updateDir "previous-mcp-$($renamedProc.Id).exe"
+            [IO.File]::Move($installedMcp, $renamedBackup)
+            Copy-Item -LiteralPath $portMcp -Destination $installedMcp
+            foreach ($path in @($installedExe, $installedMcp, $uninstExe) + $texts) {
+                (Get-Item -LiteralPath $path).IsReadOnly = $true
+            }
+            Check "renamed MCP still running before uninstall" (-not $renamedProc.HasExited -and (Test-Path -LiteralPath $renamedBackup))
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $un = Start-Process -FilePath $quiet.Groups[1].Value -ArgumentList "/S" -PassThru -Wait
+            Check "uninstaller /S exit code 0" ($un.ExitCode -eq 0) "code $($un.ExitCode)"
+            Check "uninstall stops the running update backup" ($oldProc.WaitForExit(15000))
+            Check "uninstall stops MCP renamed after launch" ($renamedProc.WaitForExit(15000))
+        }
+        finally {
+            if ($renamedProc) {
+                if (-not $renamedProc.HasExited) {
+                    try { $renamedProc.Kill() } catch {}
+                    [void]$renamedProc.WaitForExit(5000)
+                }
+                $renamedProc.Dispose()
+            }
+            if (-not $oldProc.HasExited) {
+                try { $oldProc.Kill() } catch {}
+                [void]$oldProc.WaitForExit(5000)
+            }
+            $oldProc.Dispose()
+        }
         $gone = Wait-Until 60 { -not (Test-Path -LiteralPath $instDir) -and -not (Test-Path -LiteralPath $uninstKey) }
         Write-Host ("      uninstall took {0:N1} s" -f $sw.Elapsed.TotalSeconds)
         $left = @(Get-ChildItem -LiteralPath $instDir -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+        Check "uninstall removed the update backups" (-not (Test-Path -LiteralPath $updateDir))
+        Check "uninstall removed both read-only programs and uninstaller" (-not (Test-Path -LiteralPath $installedExe) -and -not (Test-Path -LiteralPath $installedMcp) -and -not (Test-Path -LiteralPath $uninstExe))
         Check "install folder removed" (-not (Test-Path -LiteralPath $instDir)) ($left -join ', ')
         Check "HKCU uninstall entry removed" (-not (Test-Path -LiteralPath $uninstKey))
         Check "Start menu shortcut removed" (-not (Test-Path -LiteralPath $shortcut))
@@ -201,7 +527,7 @@ try {
     }
 }
 finally {
-    Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $runDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host ("summary: {0} failed" -f $failed)

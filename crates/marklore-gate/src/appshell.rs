@@ -1211,7 +1211,6 @@ impl Shell {
                         .pb(px(css::CONTENTS_HEAD_GAP))
                         .text_size(px(sm.size))
                         .line_height(px(sm.line_height))
-                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p.muted)
                         .child(t("笔记库")),
                 )

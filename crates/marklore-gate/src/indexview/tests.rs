@@ -2336,18 +2336,34 @@ mod suite {
         let scan = index_list::scan_index(index);
         let mut info = FolderInfo::new(dir.clone());
         seed_visible_status_checks_sync(Some(&dir), &scan, &mut info);
-        let name = |target: &str| info.folder_names.get(&status_check_key(&dir, target)).cloned();
+        let name = |target: &str| info.linked_folders.get(&status_check_key(&dir, target)).map(|f| f.name.clone());
         assert_eq!(name("a/b/_目录.md").as_deref(), Some("Own Heading"));
         assert_eq!(name("a/c/").as_deref(), Some("c"));
         assert_eq!(name("a/gone/_目录.md"), None);
         assert_eq!(name("a/n.md"), None);
+        let pages = |target: &str| info.linked_folders[&status_check_key(&dir, target)].page_count;
+        assert_eq!((pages("a/b/_目录.md"), pages("a/c/")), (Some(1), None));
         assert_eq!(info.statuses.get(&status_check_key(&dir, "a/gone/_目录.md")).copied(), Some(false));
 
         // The same name from the background check, and the outline takes it.
         let b_index = dir.join("a").join("b").join("_目录.md");
-        assert_eq!(checked_folder_name(&b_index, true).as_deref(), Some("Own Heading"));
-        assert_eq!(checked_folder_name(&dir.join("a").join("c"), false).as_deref(), Some("c"));
-        assert_eq!(checked_folder_name(&dir.join("a").join("n.md"), false), None);
+        let linked = |name: &str, page_count| Some(LinkedFolder { name: name.into(), page_count });
+        let key = status_check_key(&dir, "a/b/_目录.md");
+        assert_eq!(checked_folder(&key, &b_index, true), linked("Own Heading", Some(1)));
+        assert_eq!(checked_folder(&key, &dir.join("a").join("c"), false), linked("c", None));
+        assert_eq!(checked_folder(&key, &dir.join("a").join("n.md"), false), None);
+        // The listing of the folder above counts the pages, and a large index is not read whole.
+        let above = status_check_key(&dir.join("a"), "b/_目录.md");
+        assert_eq!(checked_folder(&above, &b_index, true), linked("Own Heading", None));
+        let roundabout = status_check_key(&dir.join("a"), "../a/b/_目录.md");
+        assert_eq!(checked_folder(&roundabout, &b_index, true), linked("Own Heading", Some(1)));
+        let large = format!("# Own Heading\n\n{}", "- [P](p.md)\n".repeat(6000));
+        fs::write(&b_index, large).unwrap();
+        assert_eq!(checked_folder(&key, &b_index, true), linked("Own Heading", None));
+        // A small second index does not get the large first one read.
+        let second = dir.join("a").join("b").join("SUMMARY.md");
+        fs::write(&second, "# Second\n\n- [P](p.md)\n").unwrap();
+        assert_eq!(checked_folder(&key, &second, true), linked("Own Heading", None));
         let mut row = make_entry_slot("alias", 1, true, false, "", None);
         if let IndexSlot::Entry(r) = &mut row {
             r.title = "Alias".into();
@@ -2356,11 +2372,19 @@ mod suite {
         let labels: Vec<String> = index_outline_entries(&[row], 100).into_iter().map(|e| e.label).collect();
         assert_eq!(labels, vec!["Own Heading".to_string()]);
 
-        // Re-invalidating the view forgets the names; they reload with the checks.
+        // A save of that index has its link checked again, one of a note does not.
         let mut ix = IndexViewState::new();
         ix.folder = Some(info);
+        let mut asks = |path: PathBuf| {
+            ix.apply_library_changes(&dir.join("_目录.md"), &[LibraryChange::Notes(vec![path])]);
+            !ix.folder.as_ref().unwrap().checking.contains(&key)
+        };
+        assert!(!asks(dir.join("a").join("b").join("p.md")));
+        assert!(asks(b_index));
+
+        // Re-invalidating the view forgets the names; they reload with the checks.
         ix.invalidate_folder();
-        assert!(ix.folder.as_ref().unwrap().folder_names.is_empty());
+        assert!(ix.folder.as_ref().unwrap().linked_folders.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -124,20 +124,44 @@ fn open_tag(s: &str, name: &str) -> Option<usize> {
     Some(tag.len() + gt + 1)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes inspected by `match_open` on this thread, for linear-time tests.
+    static MATCH_OPEN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_match_open_bytes() -> usize {
+    MATCH_OPEN_BYTES.replace(0)
+}
+
+#[cfg(test)]
+fn count_match_open_bytes(n: usize) {
+    MATCH_OPEN_BYTES.set(MATCH_OPEN_BYTES.get() + n);
+}
+
 /// Electron's `DETAILS_OPEN` on an HTML block's text: the head (`<details>`
 /// to `<summary>`), the summary's Markdown and the tail (`</summary>`).
 pub fn match_open(text: &str) -> Option<(String, String, String)> {
     let text = text.strip_suffix('\n').unwrap_or(text);
     let at = summary_head_len(text)?;
+    #[cfg(test)]
+    count_match_open_bytes(at);
     let head = &text[..at];
     let rest = &text[at..];
-    if rest.contains('\n') {
+    let nl = rest.find('\n');
+    #[cfg(test)]
+    count_match_open_bytes(nl.map_or(rest.len(), |p| p + 1));
+    if nl.is_some() {
         return None;
     }
     // `([^\n]*?)(<\/summary>[ \t]*)$`: the first `</summary>` with only
     // spaces after it, so the one the line ends with (read once, from the end).
     const CLOSE: &[u8] = b"</summary>";
-    let k = rest.trim_end_matches(line_end_space).len().checked_sub(CLOSE.len())?;
+    let trimmed_len = rest.trim_end_matches(line_end_space).len();
+    #[cfg(test)]
+    count_match_open_bytes((rest.len() - trimmed_len) + CLOSE.len().min(trimmed_len));
+    let k = trimmed_len.checked_sub(CLOSE.len())?;
     rest.as_bytes()[k..k + CLOSE.len()]
         .eq_ignore_ascii_case(CLOSE)
         .then(|| (head.to_string(), rest[..k].to_string(), rest[k..].to_string()))
@@ -631,10 +655,23 @@ impl Document {
             if self.blocks[lo..hi].iter().any(|e| !can_wrap(&e.block)) {
                 return None;
             }
+            let mut origins: Vec<usize> = Vec::new();
+            for i in lo..hi {
+                if let Some(k) = self.hidden_defs_origin(i) && !origins.contains(&k) {
+                    origins.push(k);
+                }
+            }
             let body: Vec<Block> = self.blocks.drain(lo..hi).map(|e| e.block).collect();
-            self.blocks.insert(lo, crate::doc::Entry { block: make_details(body), origin: None });
+            let origin = (lo + 1 == hi && origins.len() == 1).then(|| origins[0]);
+            self.blocks.insert(lo, crate::doc::Entry { block: make_details(body), origin });
+            let mut shift = 0;
+            if origin.is_none() {
+                for orig in origins.into_iter().rev() {
+                    shift += self.rescue_hidden_defs(Some(orig), lo);
+                }
+            }
             let caret = Caret {
-                path: TextPath { block: lo, steps: vec![Step::Details(0)], cell: None },
+                path: TextPath { block: lo + shift, steps: vec![Step::Details(0)], cell: None },
                 at: 0,
             };
             return Some((caret, lo, hi));

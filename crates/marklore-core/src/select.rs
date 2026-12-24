@@ -388,7 +388,7 @@ impl Document {
         targets.sort();
         let mut cut = a.clone();
         for p in targets.iter().rev() {
-            cut = self.remove_text_block(p);
+            cut = self.remove_preserving_defs(p);
         }
         cut
     }

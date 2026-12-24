@@ -29,10 +29,10 @@ pub(crate) use login::{BACKGROUND_ARG, LoginStatus};
 #[path = "desktop_portable.rs"]
 mod portable;
 #[cfg(test)]
-pub(crate) use portable::{FOREIGN_APPDATA_NOTICE, RetryChoice, resolve_mcp_env_dir};
+pub(crate) use portable::{FOREIGN_APPDATA_NOTICE, resolve_mcp_env_dir};
 pub(crate) use portable::{
-    DATA_DIR_ENV, DataDirInfo, DataSource, LEGACY_DATA_DIR_ENV, PortableStatus, documents_dir,
-    exe_dir, info as data_dir_info, init as init_data, init_headless as init_data_headless,
+    DATA_DIR_ENV, DataDirInfo, DataSource, LEGACY_DATA_DIR_ENV, PortableStatus, RetryChoice,
+    StartupBlock, documents_dir, exe_dir, info as data_dir_info, init as init_data,
     path as data_path,
 };
 
@@ -174,20 +174,7 @@ pub enum SingleInstance {
     Forwarded,
 }
 
-pub fn pipe_name_for_data_dir(data_dir: &Path) -> String {
-    let canon = data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf());
-    let plain = marklore_core::paths::strip_verbatim_prefix(&canon.to_string_lossy());
-    let mut normalized = plain.replace('\\', "/");
-    while normalized.ends_with('/') && normalized.len() > 1 {
-        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' {
-            break;
-        }
-        normalized.pop();
-    }
-    normalized.make_ascii_lowercase();
-    let digest = marklore_core::backups::sha256_hex(normalized.as_bytes());
-    format!("marklore-gate-{}", &digest[..32])
-}
+pub use marklore_core::data_dir::pipe_name_for_data_dir;
 
 fn resolve_pipe_name_with(
     scripted: bool,
@@ -268,7 +255,6 @@ mod win_pipe {
     const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_ALREADY_EXISTS: u32 = 183;
     const ERROR_PIPE_BUSY: u32 = 231;
-    const ERROR_SEM_TIMEOUT: u32 = 121;
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const PIPE_TIMEOUT_MS: u32 = 2000;
     const ASFW_ANY: u32 = 0xFFFF_FFFF;
@@ -328,9 +314,7 @@ mod win_pipe {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn pipe_path(name: &str) -> String {
-        format!(r"\\.\pipe\{name}")
-    }
+    use marklore_core::data_dir::pipe_path;
 
     fn read_exact(h: Handle, buf: &mut [u8]) -> bool {
         let mut off = 0;
@@ -527,18 +511,6 @@ mod win_pipe {
         send_to_existing(&pipe_path(pipe_name), frame, true).is_ok()
     }
 
-    pub fn is_pipe_active(pipe_name: &str) -> bool {
-        let target = pipe_path(pipe_name);
-        let w = wide(&target);
-        if unsafe { WaitNamedPipeW(w.as_ptr(), 1) } != 0 {
-            return true;
-        }
-        matches!(
-            unsafe { GetLastError() },
-            ERROR_PIPE_BUSY | ERROR_ACCESS_DENIED | ERROR_SEM_TIMEOUT
-        )
-    }
-
     pub fn wake_listener(target: &str) {
         let _ = send_to_existing(target, &[0u8; 4], false);
     }
@@ -686,8 +658,10 @@ mod unix_pipe {
 }
 
 #[cfg(windows)]
+pub(crate) use marklore_core::data_dir::is_data_dir_pipe_active;
+#[cfg(windows)]
 use win_pipe::{
-    cleanup_listener_target, is_pipe_active as platform_is_pipe_active,
+    cleanup_listener_target,
     send_frame as platform_send_frame, try_acquire as platform_try_acquire, wake_listener,
 };
 #[cfg(unix)]
@@ -713,6 +687,7 @@ fn wake_listener(_target: &str) {}
 #[cfg(all(not(windows), not(unix)))]
 fn cleanup_listener_target(_target: &str) {}
 
+#[cfg(not(windows))]
 pub(crate) fn is_data_dir_pipe_active(data_dir: &Path) -> bool {
     platform_is_pipe_active(&pipe_name_for_data_dir(data_dir))
 }

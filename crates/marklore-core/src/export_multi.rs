@@ -1550,7 +1550,6 @@ pub fn export_multi_html_document_with_assets(
                     max_html_bytes: MAX_EXPORT_BYTES,
                     continue_on_image_error: true,
                     note_label: Some(n.title.clone()),
-                    raw_link_kept: Vec::new(),
                     left_out_closers: Vec::new(),
                     section_spans: crate::export::body_section_spans(&note_opts, source, rest_src),
                 };

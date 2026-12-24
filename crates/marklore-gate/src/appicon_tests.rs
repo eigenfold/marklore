@@ -160,6 +160,46 @@ fn malformed_ico_rejected() {
 }
 
 #[test]
+fn mcp_version_resource_has_distinct_description_and_icon() {
+    let ico_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/marklore.ico");
+    let ico = std::fs::read(&ico_path).expect("read assets/marklore.ico");
+    let version_str = env!("CARGO_PKG_VERSION");
+    let (major, minor, patch, build) = build_script::parse_semver(version_str);
+    let version = build_script::VersionInfo {
+        major,
+        minor,
+        patch,
+        build,
+        version_str,
+        product_name: "Marklore",
+        file_description: "Marklore AI connection",
+        internal_name: "marklore-mcp",
+        original_filename: "marklore-mcp.exe",
+    };
+
+    let res = build_script::build_res(&ico, &version).expect("build_res");
+    let entries = parse_res_entries(&res);
+    // Null header + 8 RT_ICON + 1 RT_GROUP_ICON + 1 RT_VERSION
+    assert_eq!(entries.len(), 11);
+    assert_eq!(entries.iter().filter(|e| e.type_id == 3).count(), 8);
+    assert_eq!(entries.iter().filter(|e| e.type_id == 14).count(), 1);
+    let ver = entries.iter().find(|e| e.type_id == 16).expect("RT_VERSION");
+    for expected in [
+        "Marklore",
+        "Marklore AI connection",
+        "marklore-mcp",
+        "marklore-mcp.exe",
+        version_str,
+    ] {
+        let needle = utf16_bytes(expected);
+        assert!(
+            ver.data.windows(needle.len()).any(|w| w == needle.as_slice()),
+            "missing UTF-16LE string {expected:?} in RT_VERSION"
+        );
+    }
+}
+
+#[test]
 fn semver_parsing() {
     assert_eq!(build_script::parse_semver("0.0.1"), (0, 0, 1, 0));
     assert_eq!(build_script::parse_semver("0.7.0-preview.1"), (0, 7, 0, 0));
