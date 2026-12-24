@@ -847,6 +847,15 @@ fn splice_lines(
     lines.join("\n")
 }
 
+/// How a property without a value yet is written: several tags or other names are
+/// a list, everything else is text.
+fn new_kind(key: &str) -> WriteKind {
+    match key.to_ascii_lowercase().as_str() {
+        "tags" | "tag" | "keywords" | "aliases" | "alias" | "categories" | "authors" => WriteKind::List,
+        _ => WriteKind::Text,
+    }
+}
+
 fn upsert_property(yaml: &str, key: &str, text: &str, trim_key_first: bool) -> String {
     let trimmed = key.trim();
     let lookup = if trim_key_first {
@@ -867,6 +876,7 @@ fn upsert_property(yaml: &str, key: &str, text: &str, trim_key_first: bool) -> S
         let kind = match f.kind {
             PropKind::List => WriteKind::List,
             PropKind::Bool => WriteKind::Bool,
+            _ if f.raw.is_empty() && f.text.is_empty() && !text.is_empty() => new_kind(&f.key),
             _ if is_yaml_number(&f.raw) => WriteKind::Number,
             _ => WriteKind::Text,
         };
@@ -883,7 +893,7 @@ fn upsert_property(yaml: &str, key: &str, text: &str, trim_key_first: bool) -> S
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
         lines.pop();
     }
-    lines.extend(field_lines(trimmed, WriteKind::Text, text.trim(), false));
+    lines.extend(field_lines(trimmed, new_kind(trimmed), text.trim(), false));
     lines.join("\n")
 }
 
@@ -1591,6 +1601,19 @@ mod tests {
         );
         assert!(!remove_property(TRICKY_YAML, "aliases").contains("aliases:"));
         assert_eq!(remove_property("only: 1", "only"), "");
+    }
+
+    // A new list property holds one item per name, not all names as one text.
+    #[test]
+    fn new_tags_and_aliases_are_written_as_a_list() {
+        assert_eq!(add_property("", "tags", "work, home"), "tags: [work, home]");
+        assert_eq!(add_property("a: 1", "Aliases", "x，y"), "a: 1\nAliases: [x, y]");
+        assert_eq!(set_property("tags:\na: 1", "tags", "work"), "tags: [work]\na: 1");
+        assert_eq!(add_property("", "description", "one, two"), "description: one, two");
+        // One text that is there already stays one text.
+        assert_eq!(set_property("tags: old", "tags", "new, more"), "tags: new, more");
+        let fields = read_properties("tags: [work, home]");
+        assert_eq!(fields[0].items, ["work", "home"]);
     }
 
     #[test]
