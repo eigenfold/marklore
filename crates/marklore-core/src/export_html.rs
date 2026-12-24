@@ -1189,15 +1189,17 @@ impl<'a> ColumnEvents<'a> {
             list_columns: HashMap::new(),
         };
         if src.contains("<div class=\"columns\">") {
-            // Each open item: where it ends, the column its first block
-            // starts at, and the containers opening directly in it.
-            let mut items: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
+            // Each open item: its range, the column its first block starts at
+            // (code starts past its own indent), and the containers opening
+            // directly in it.
+            let mut items: Vec<(Range<usize>, Option<usize>, Vec<usize>)> = Vec::new();
             for (event, range) in events {
-                if let Some((_, content @ None, _)) = items.last_mut() {
-                    *content = Some(quote_col_indent(src, range.start));
+                if let Some((item, content @ None, _)) = items.last_mut() {
+                    let indent = crate::read::list_item_indent(src, item.start, None);
+                    *content = Some(indent.min(quote_col_indent(src, range.start)));
                 }
                 match event {
-                    Event::Start(Tag::Item) => items.push((range.end, None, Vec::new())),
+                    Event::Start(Tag::Item) => items.push((range.clone(), None, Vec::new())),
                     Event::Start(Tag::HtmlBlock) => {
                         if let Some((_, _, starts)) = items.last_mut()
                             && src[range.start..].trim_start_matches(' ').starts_with("<div class=\"columns\">")
@@ -1206,10 +1208,10 @@ impl<'a> ColumnEvents<'a> {
                         }
                     }
                     Event::End(TagEnd::Item) => {
-                        if let Some((end, Some(content), starts)) = items.pop()
+                        if let Some((item, Some(content), starts)) = items.pop()
                             && !starts.is_empty()
                         {
-                            columns.index_item(src, orig, &starts, end, content);
+                            columns.index_item(src, orig, &starts, item.end, content);
                         }
                     }
                     _ => {}
@@ -3486,6 +3488,22 @@ mod tests {
                 "<a href=\"#fnref1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a> ",
                 "<a href=\"#fnref1:1\" class=\"footnote-backref\">\u{21a9}\u{fe0e}</a></p>\n</li>",
             )), "{md}\n{article}");
+        }
+    }
+
+    #[test]
+    fn columns_after_code_at_an_item_start_keep_their_body_indent() {
+        for first in ["-     code", "-\n      code"] {
+            for extra in [" ", "  ", "   "] {
+                let md = format!(
+                    "{first}\n\n  {extra}<div class=\"columns\">\n  {extra}<div class=\"column\">\n\n      deep\n\n  {extra}</div>\n  {extra}</div>\n"
+                );
+                assert_eq!(article_of(&md), concat!(
+                    "<article><ul>\n<li><pre><code>code\n</code></pre>\n",
+                    "<div class=\"columns\">\n<div class=\"column\">\n",
+                    "<pre><code>deep\n</code></pre>\n</div>\n</div>\n</li>\n</ul>\n",
+                ), "{md}");
+            }
         }
     }
 

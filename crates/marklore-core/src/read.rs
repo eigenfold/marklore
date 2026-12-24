@@ -1075,7 +1075,7 @@ fn html_block_source(text: &str, range: &Range<usize>, inner: &[(Event, Range<us
 }
 
 /// CommonMark §5.2 continuation column of the list item starting at `item_start`.
-fn list_item_indent(text: &str, item_start: usize, task_start: Option<usize>) -> usize {
+pub(crate) fn list_item_indent(text: &str, item_start: usize, task_start: Option<usize>) -> usize {
     let mut pos = item_start.min(text.len());
     let line_start = text[..pos].rfind('\n').map_or(0, |k| k + 1);
     if let Some(box_start) = task_start
