@@ -2188,6 +2188,22 @@ mod tests {
         }
     }
 
+    /// A match in the block the caret is beside is what typing then replaces.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_after_a_find_in_the_block_beside_replaces_the_match() {
+        use gpui::EntityInputHandler as _;
+        in_edit("```\none\n```\n", |e, w, cx| {
+            e.block_gap = Some((marklore_core::edit::TextPath::top(0), true));
+            e.reveal_find_match_at("one", None, w, cx);
+            e.step_find(true, w, cx);
+            e.close_find(w, cx);
+            assert!(e.block_gap.is_none());
+            e.replace_text_in_range(None, "X", w, cx);
+            assert_eq!(e.doc.save(), "```\nX\n```\n");
+        });
+    }
+
     /// The Code form keeps the whole note selected until its block is really
     /// put in: closed, or refused for a picture, it leaves all as it was.
     #[cfg(feature = "shot")]
