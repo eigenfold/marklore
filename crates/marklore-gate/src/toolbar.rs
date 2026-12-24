@@ -1589,6 +1589,40 @@ mod tests {
             .unwrap();
     }
 
+    /// The Math button opens the formula box, ready for typing. The formula is
+    /// one undo step; cancelled or left empty, the note is as it was.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn math_puts_in_a_formula_with_its_box_open() {
+        use marklore_core::edit::Caret;
+        for (source, saved) in [("one\n\ntwo\n", "one\n\n$$\nx\n$$\n\ntwo\n"), ("- one\n- two\n", "- one\n\n  $$\n  x\n  $$\n- two\n")] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        let first = e.doc.text_paths()[0].clone();
+                        for (typed, commit) in [("x", true), ("x", false), ("", true), ("", false)] {
+                            e.move_to(Caret { path: first.clone(), at: 3 }, false, cx);
+                            Action::Math.run(e, w, cx);
+                            let input = e.math_pop.as_ref().expect("the box is open").input.clone();
+                            input.update(cx, |input, _| input.buf.text = typed.into());
+                            assert!(e.finish_math_pop(commit, cx));
+                            if commit && !typed.is_empty() {
+                                assert_eq!(e.doc.save().split_whitespace().collect::<Vec<_>>(), saved.split_whitespace().collect::<Vec<_>>());
+                                e.undo(&crate::editor::Undo, w, cx);
+                            }
+                            assert_eq!(e.doc.save(), source, "{typed:?} {commit}");
+                            assert_eq!(e.caret, Caret { path: first.clone(), at: 3 }, "{typed:?} {commit}");
+                        }
+                    });
+                })
+                .unwrap();
+        }
+    }
+
     /// The Code form keeps the whole note selected until its block is really
     /// put in: closed, or refused for a picture, it leaves all as it was.
     #[cfg(feature = "shot")]
