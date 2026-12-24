@@ -86,6 +86,7 @@ static PENDING_MSG_AGE_MS: AtomicU32 = AtomicU32::new(0);
 static LAST_FRAME_INPUT_QPC: AtomicI64 = AtomicI64::new(0);
 static LAST_FRAME_BEGIN_QPC: AtomicI64 = AtomicI64::new(0);
 static LAST_FRAME_MSG_AGE_MS: AtomicU32 = AtomicU32::new(0);
+static LAST_PRESENT_QPC: AtomicI64 = AtomicI64::new(0);
 static LAST_PRESENT_COUNT: AtomicU32 = AtomicU32::new(0);
 static PENDING_DRAW_REASON: AtomicU8 = AtomicU8::new(0);
 static ACTIVE_DRAW_REASON: AtomicU8 = AtomicU8::new(0);
@@ -172,6 +173,11 @@ pub fn last_present_count() -> u32 {
     LAST_PRESENT_COUNT.load(Ordering::Acquire)
 }
 
+/// When the last present of any window returned, or 0 before the first.
+pub fn last_present_qpc() -> i64 {
+    LAST_PRESENT_QPC.load(Ordering::Acquire)
+}
+
 pub fn set_live_tracking(on: bool) {
     LIVE_TRACKING.store(on, Ordering::Release);
     if !on {
@@ -207,6 +213,7 @@ pub(crate) fn record(
     present_begin_qpc: i64,
     present_end_qpc: i64,
 ) {
+    LAST_PRESENT_QPC.store(present_end_qpc, Ordering::Release);
     if LIVE_TRACKING.load(Ordering::Acquire) {
         LIVE_SWAP_CHAIN.with(|cell| {
             *cell.borrow_mut() = Some(swap_chain.clone());

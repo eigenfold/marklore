@@ -33,7 +33,8 @@ gpui-fast crates goes with them.
   swap-chain stats polling (`poll_live_stats`) for input-to-photon measurement,
   and the active frame's draw reason (`DrawReason`, `note_scheduled_draw`,
   `note_frame_begin`/`note_frame_end`, `active_draw_reason`) plus
-  `last_present_count` for `MARKLORE_FRAME_LOG=1`.
+  `last_present_count` for `MARKLORE_FRAME_LOG=1`,
+  and `last_present_qpc` for the frame pacing below.
 - `src/window_theme.rs`, `src/directx_renderer.rs`, `src/fast/partial.rs`,
   `src/gpui_renderer_d3d11.rs` (marklore, re-exported by `gpui-fast-windows`):
   `window_theme::set` stores the theme clear colour and appearance override so
@@ -111,6 +112,9 @@ gpui-fast crates goes with them.
   refresh to `present_stats`. A frame that asks for another without presenting
   (a finger resting on a touchpad) and a request dropped for a hidden window
   count like a present, so neither can wake the worker faster than the display.
+  Upstream (0.1.23) also draws from idle at once, but calls idle only what lies
+  16.7 ms after the last frame: a frame of an earlier refresh then held back the
+  next input by up to a refresh. The rule above stays in `Pace::waits_for_vsync`.
 - `src/window.rs` (marklore, tests only): the sample path of the file drop test is
   not one below `Users`, which our commit guard refuses.
 - `src/fast/page_wheel.rs`, `src/events.rs` (marklore): `WM_MOUSEWHEEL`

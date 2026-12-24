@@ -71,8 +71,8 @@ pub(crate) struct FrameWake {
     pace: parking_lot::Mutex<Pace>,
 }
 
-/// How long after a frame the next one stays on VSync: one refresh at 60 Hz. A faster display
-/// only makes a wake in this time wait for its own, shorter refresh.
+/// How long after a frame the next one stays on VSync at most: one refresh at 60 Hz. A faster
+/// display only makes a wake in this time wait for its own, shorter refresh.
 const IDLE_GAP: Duration = Duration::from_micros(16_667);
 
 /// What the VSync worker needs to know to pace the next frame. All windows share it, so a frame
@@ -88,10 +88,51 @@ struct Pace {
 }
 
 impl Pace {
-    fn waits_for_vsync(&self, now: Instant) -> bool {
-        let recent =
-            |at: Option<Instant>| at.is_some_and(|at| now.saturating_duration_since(at) < IDLE_GAP);
-        self.drawing || recent(self.queued_paint) || recent(self.last_frame)
+    fn waits_for_vsync(&self, now: Instant, refresh: Option<Refresh>) -> bool {
+        let within = |at: Option<Instant>, gap: Duration| {
+            at.is_some_and(|at| now.saturating_duration_since(at) < gap)
+        };
+        // Marklore patch: a frame of an earlier refresh does not hold back this one.
+        let gap = refresh.map_or(IDLE_GAP, |refresh| refresh.since_vblank.min(IDLE_GAP));
+        self.drawing
+            || within(self.queued_paint, IDLE_GAP)
+            || within(self.last_frame, gap)
+            || refresh
+                .and_then(|refresh| refresh.since_present)
+                .is_some_and(|since| since < gap)
+    }
+}
+
+/// Marklore patch: how long ago the display last refreshed, and how long ago a window last
+/// presented.
+#[derive(Clone, Copy)]
+struct Refresh {
+    since_vblank: Duration,
+    since_present: Option<Duration>,
+}
+
+impl Refresh {
+    /// `None` when DWM gives no timing.
+    #[cfg(feature = "d3d11")]
+    fn current() -> Option<Self> {
+        use crate::present_stats::{dwm_timing, last_present_qpc, qpc_now, qpc_to_ms};
+
+        let vblank = dwm_timing()?.vblank_qpc;
+        if vblank <= 0 {
+            return None;
+        }
+        let present = last_present_qpc();
+        let now = qpc_now();
+        let since = |qpc: i64| Duration::from_secs_f64(qpc_to_ms((now - qpc).max(0)) / 1000.0);
+        Some(Self {
+            since_vblank: since(vblank),
+            since_present: (present > 0).then(|| since(present)),
+        })
+    }
+
+    #[cfg(not(feature = "d3d11"))]
+    fn current() -> Option<Self> {
+        None
     }
 }
 
@@ -409,8 +450,8 @@ thread_local! {
 ///
 /// A worker woken from idle draws at once: DWM has nothing queued for the window, so the
 /// Present lands at the next composition anyway, while `DwmFlush` would hold it for up to
-/// another refresh. A frame asked for by a draw, or soon after one, stays on VSync, so neither
-/// continuous animation nor a throttled window can spin.
+/// another refresh. A frame asked for by a draw, or in the same refresh as one, stays on VSync,
+/// so neither continuous animation nor a throttled window can spin.
 ///
 /// Also returns whether the frame was paced. The source alone does not tell: a paced frame
 /// whose `DwmFlush` returned early reports `LocalSchedule` too.
@@ -419,7 +460,7 @@ pub(crate) fn next(
     vsync: &crate::vsync::VSyncProvider,
 ) -> (gpui::FrameRequestSource, bool) {
     let pace = *worker.wake.pace.lock();
-    let paced = pace.waits_for_vsync(Instant::now());
+    let paced = pace.waits_for_vsync(Instant::now(), Refresh::current());
     let source = if paced {
         vsync.wait_for_vsync()
     } else {
@@ -764,7 +805,7 @@ mod tests {
         use std::time::Instant;
 
         let start = Instant::now();
-        let waits = |pace: Pace, after: Duration| pace.waits_for_vsync(start + after);
+        let waits = |pace: Pace, after: Duration| pace.waits_for_vsync(start + after, None);
 
         assert!(!waits(Pace::default(), Duration::ZERO));
         for pace in [
@@ -789,6 +830,42 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_of_an_earlier_refresh_does_not_hold_back_the_next() {
+        use super::{IDLE_GAP, Pace, Refresh};
+        use std::time::Instant;
+
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let now = start + ms(8);
+        let refresh = |vblank, present: Option<u64>| {
+            Some(Refresh {
+                since_vblank: ms(vblank),
+                since_present: present.map(ms),
+            })
+        };
+        let drew = Pace {
+            last_frame: Some(start),
+            ..Pace::default()
+        };
+        assert!(drew.waits_for_vsync(now, None));
+        assert!(drew.waits_for_vsync(now, refresh(10, None)));
+        assert!(!drew.waits_for_vsync(now, refresh(3, None)));
+        // The draw asked before the refresh and presented after it.
+        assert!(drew.waits_for_vsync(now, refresh(3, Some(2))));
+        assert!(!drew.waits_for_vsync(now, refresh(3, Some(5))));
+
+        // DWM may report an old refresh while nothing is composed.
+        let idle = start + IDLE_GAP;
+        assert!(!drew.waits_for_vsync(idle, refresh(500, Some(400))));
+
+        let queued = Pace {
+            queued_paint: Some(start),
+            ..Pace::default()
+        };
+        assert!(queued.waits_for_vsync(now, refresh(3, None)));
+    }
+
+    #[test]
     fn a_draw_that_asks_again_or_a_deferred_request_keeps_the_next_frame_on_vsync() {
         use super::{IDLE_GAP, begin_draw, discard_request, end_draw};
         use crate::DrawCoordinator;
@@ -797,7 +874,7 @@ mod tests {
         let coordinator = DrawCoordinator::new();
         let wake = &coordinator.fast_frame_wake;
         let request = FrameRequest::new(wake.clone());
-        let waits = || wake.pace.lock().waits_for_vsync(Instant::now());
+        let waits = || wake.pace.lock().waits_for_vsync(Instant::now(), None);
 
         request.request();
         assert!(!waits());
