@@ -2,9 +2,10 @@ use gpui::{App, Context, Window};
 use marklore_core::block_edit::Structure;
 use marklore_core::edit::{Caret, Step, TextPath};
 use marklore_core::htmlmark::PaintKind;
-use marklore_core::{Block, RawKind};
+use marklore_core::rules::{self, FormatMark};
+use marklore_core::{Block, Marks, RawKind};
 
-use super::{Action, Editor, FormKind, markdown};
+use super::{Action, Editor, FormKind, GROUPS, OnKey, markdown};
 use crate::bubble::BubbleAction;
 use crate::source::SourceView;
 use crate::sourceedit::Format;
@@ -111,6 +112,18 @@ impl Action {
             }
             Footnote => prose,
             Properties => true,
+        }
+    }
+
+    /// Whether pressing the button takes its style or structure off again
+    /// (`text` as in `Editor::format_on`). What only inserts is never on.
+    fn on(self, e: &Editor, text: Option<&(Caret, Caret)>) -> bool {
+        let (a, b) = text.map_or((&e.caret, &e.caret), |(a, b)| (a, b));
+        match self {
+            Inline(action) => action.format_mark().is_some_and(|kind| e.format_on(kind, text)),
+            BlockStyle(kind) => e.doc.has_structure(a, b, kind),
+            Details => e.doc.lifts_details(a, b),
+            _ => false,
         }
     }
 
@@ -355,14 +368,98 @@ impl Editor {
         self.toolbar_selected_text(cx)
     }
 
-    fn toolbar_range(&self) -> (Caret, Caret) {
-        if self.node_selection() == Some(None)
-            && let Some(r) = self.whole_note_text_range()
-        {
-            return r;
+    /// The text selected; with the whole note selected (Ctrl+A), all its text.
+    pub(super) fn selected_text(&self) -> Option<(Caret, Caret)> {
+        if self.node_selection() == Some(None) {
+            self.whole_note_text_range()
+        } else {
+            self.sel()
         }
-        self.sel()
+    }
+
+    fn toolbar_range(&self) -> (Caret, Caret) {
+        self.selected_text()
             .unwrap_or_else(|| (self.caret.clone(), self.caret.clone()))
+    }
+
+    /// Whether `kind` can be put on or taken off where the caret or selection is.
+    pub(super) fn takes_format(&self, kind: FormatMark) -> bool {
+        if let Some(selected) = self.node_selection() {
+            return selected.is_none();
+        }
+        let path = &self.caret.path;
+        !(self.doc.is_code(path) && self.sel().is_none_or(|(s, e)| s.path == e.path))
+            && !self.doc.is_frontmatter(path)
+            && !self.doc.is_local_raw_block(path)
+            && !self.doc.is_math_display(path)
+            && (kind == FormatMark::Code || !self.touches_raw_html_slot())
+    }
+
+    /// The marks the next letters typed at the caret get, as toggling `kind`
+    /// there starts from them.
+    pub(super) fn typing_marks(&self, kind: FormatMark) -> Marks {
+        self.stored_marks.unwrap_or_else(|| {
+            let m = self.flat().marks_at(self.caret.at);
+            Marks {
+                code: m.code && (kind != FormatMark::Code || self.caret.at > 0),
+                ..m
+            }
+        })
+    }
+
+    /// Whether toggling `kind` takes it off: from the selected cells, else from
+    /// `text`, what `selected_text` gives, else from the next letters.
+    fn format_on(&self, kind: FormatMark, text: Option<&(Caret, Caret)>) -> bool {
+        if !self.takes_format(kind) {
+            return false;
+        }
+        if let Some(sel) = self.live_cell_sel() {
+            return rules::format_on_places(&self.doc, &self.cell_places(sel), kind);
+        }
+        match text {
+            Some((a, b)) => rules::format_on_selection(&self.doc, a, b, kind),
+            None => self.editable && self.node_selection().is_none() && kind.get(self.typing_marks(kind)),
+        }
+    }
+
+    /// The tools whose style or structure is on here, a bit each in the order
+    /// of `GROUPS`; whether a tool can be pressed is `Action::enabled`. Kept
+    /// until the note, the caret or the selection changes, so that a frame
+    /// does not read a long selection again.
+    pub(super) fn tools_on(&self) -> u32 {
+        let key = OnKey {
+            doc_rev: self.doc_rev,
+            caret: self.caret.clone(),
+            anchor: self.anchor.clone(),
+            cells: self.cells.sel.clone(),
+            stored_marks: self.stored_marks,
+            whole_note: self.node_selection().map(|selected| selected.is_none()),
+            editable: self.editable,
+        };
+        if let Some((known, on)) = &*self.toolbar.on.borrow()
+            && *known == key
+        {
+            return *on;
+        }
+        let text = self.selected_text();
+        let on = GROUPS
+            .iter()
+            .flat_map(|(_, tools)| *tools)
+            .enumerate()
+            .fold(0, |mask, (i, tool)| {
+                mask | (u32::from(tool.action.on(self, text.as_ref())) << i)
+            });
+        *self.toolbar.on.borrow_mut() = Some((key, on));
+        on
+    }
+
+    /// Whether pressing `action` in the selection bubble takes its style off.
+    pub(crate) fn bubble_action_on(&self, action: BubbleAction) -> bool {
+        GROUPS
+            .iter()
+            .flat_map(|(_, tools)| *tools)
+            .position(|tool| matches!(tool.action, Inline(a) if a == action))
+            .is_some_and(|i| self.tools_on() & (1 << i) != 0)
     }
 
     fn toggle_toolbar_structure(&mut self, kind: Structure, cx: &mut Context<Self>) {
@@ -604,37 +701,17 @@ impl Editor {
             || self.modal_dialog.is_some()
             || self.link_box.is_some()
             || self.color_picker.open.is_some()
-            || (!whole
-                && (self.node_selection().is_some()
-                    || (self.doc.is_code(&self.caret.path)
-                        && self.sel().is_none_or(|(s, e)| s.path == e.path))
-                    || self.doc.is_frontmatter(&self.caret.path)
-                    || self.doc.is_local_raw_block(&self.caret.path)
-                    || self.doc.is_math_display(&self.caret.path)))
+            || !self.takes_format(FormatMark::Code)
         {
             return;
         }
-        if self.toggle_format_in_cells(marklore_core::rules::FormatMark::Code, cx) {
+        if self.toggle_format_in_cells(FormatMark::Code, cx) {
             return;
         }
-        let sel = if whole {
-            self.whole_note_text_range()
-        } else {
-            self.sel()
-        };
-        let Some((s, e)) = sel else {
+        let Some((s, e)) = self.selected_text() else {
             if !whole && self.editable {
-                let cur = self.stored_marks.unwrap_or_else(|| {
-                    let m = self.flat().marks_at(self.caret.at);
-                    marklore_core::Marks {
-                        code: m.code && self.caret.at > 0,
-                        ..m
-                    }
-                });
-                self.stored_marks = Some(marklore_core::rules::toggle_format_mark(
-                    cur,
-                    marklore_core::rules::FormatMark::Code,
-                ));
+                let cur = self.typing_marks(FormatMark::Code);
+                self.stored_marks = Some(marklore_core::rules::toggle_format_mark(cur, FormatMark::Code));
                 cx.notify();
             }
             return;

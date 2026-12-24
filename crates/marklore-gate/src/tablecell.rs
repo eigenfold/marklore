@@ -136,14 +136,26 @@ pub(crate) fn selected_written_rows(rect: &CellRect, order: Option<&[usize]>) ->
 impl Editor {
     /// Returns the active cell selection only if its table and bounds still exist.
     pub(crate) fn valid_cell_sel(&mut self) -> Option<CellRect> {
-        let sel = self.cells.sel.as_ref()?;
-        let dims = self.doc.table_cells(&sel.table);
-        if cell_rect_is_valid(sel, dims) {
-            Some(sel.clone())
-        } else {
+        let sel = self.live_cell_sel().cloned();
+        if sel.is_none() {
             self.cells.sel = None;
-            None
         }
+        sel
+    }
+
+    /// `valid_cell_sel`, leaving one that is no longer valid where it is.
+    pub(crate) fn live_cell_sel(&self) -> Option<&CellRect> {
+        self.cells.sel.as_ref().filter(|sel| cell_rect_is_valid(sel, self.doc.table_cells(&sel.table)))
+    }
+
+    /// Every cell `sel` holds, in the order shown.
+    pub(crate) fn cell_places(&self, sel: &CellRect) -> Vec<TextPath> {
+        let order = self.sorted_order(&sel.table);
+        selected_written_rows(sel, order.as_deref())
+            .into_iter()
+            .flat_map(|r| sel.cols().map(move |c| (r, c)))
+            .map(|rc| sel.cell(rc))
+            .collect()
     }
 
     /// The cells of the table at `table` drawn as text blocks taking a caret,
@@ -665,19 +677,15 @@ impl Editor {
     /// selected. `false` when no cells are selected.
     pub(crate) fn toggle_format_in_cells(&mut self, kind: marklore_core::rules::FormatMark, cx: &mut Context<Self>) -> bool {
         let Some(sel) = self.valid_cell_sel() else { return false };
-        let order = self.sorted_order(&sel.table);
-        let places: Vec<TextPath> = selected_written_rows(&sel, order.as_deref())
-            .into_iter()
-            .flat_map(|r| sel.cols().map(move |c| (r, c)))
-            .map(|rc| sel.cell(rc))
-            .collect();
+        let was_sorted = self.sorted_order(&sel.table).is_some();
+        let places = self.cell_places(&sel);
         let snap = self.snapshot();
         if marklore_core::rules::toggle_format_places(&mut self.doc, &places, kind) {
             self.undo.isolated(snap);
             self.stored_marks = None;
             self.edited(sel.table.block, cx);
             let still_sorted = self.sorted_order(&sel.table).is_some();
-            self.cells.sel = post_sorted_edit_selection(sel, order.is_some(), still_sorted);
+            self.cells.sel = post_sorted_edit_selection(sel, was_sorted, still_sorted);
         }
         true
     }

@@ -167,6 +167,17 @@ impl BubbleAction {
         }
     }
 
+    /// The text style the action puts on and takes off, for those that do.
+    pub(crate) fn format_mark(self) -> Option<FormatMark> {
+        match self {
+            BubbleAction::Bold => Some(FormatMark::Strong),
+            BubbleAction::Italic => Some(FormatMark::Em),
+            BubbleAction::Strike => Some(FormatMark::Strike),
+            BubbleAction::Code => Some(FormatMark::Code),
+            _ => None,
+        }
+    }
+
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim() {
@@ -269,6 +280,8 @@ struct BubbleToggle {
     glyph: AnyElement,
     indicator: Option<Hsla>,
     focused: bool,
+    /// The selection has the style: pressing the button takes it off.
+    on: bool,
     bounds_map: Option<(BubbleAction, Rc<RefCell<HashMap<BubbleAction, Bounds<Pixels>>>>)>,
 }
 
@@ -281,6 +294,7 @@ impl BubbleToggle {
             glyph,
             indicator: None,
             focused: false,
+            on: false,
             bounds_map: None,
         }
     }
@@ -297,6 +311,11 @@ impl BubbleToggle {
 
     fn focused(mut self, focused: bool) -> Self {
         self.focused = focused;
+        self
+    }
+
+    fn on(mut self, on: bool) -> Self {
+        self.on = on;
         self
     }
 
@@ -320,7 +339,11 @@ impl StatefulInteractiveElement for BubbleToggle {}
 
 impl RenderOnce for BubbleToggle {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let hover_bg = crate::theme::bubble_palette().hover;
+        let hover_bg = if self.on {
+            crate::theme::palette().accent_soft
+        } else {
+            crate::theme::bubble_palette().hover
+        };
         let ring = self.focused && focus::visible(window);
         let has_bar = self.indicator.is_some();
         let mut d = self
@@ -374,7 +397,7 @@ impl RenderOnce for BubbleToggle {
         crate::motion::HoverTint {
             id: (ElementId::from(self.action.id()), "fill").into(),
             element: d,
-            idle: if self.focused { hover_bg } else { gpui::transparent_black() },
+            idle: if self.focused || self.on { hover_bg } else { gpui::transparent_black() },
             hover: hover_bg,
             pressed: None,
             text: None,
@@ -504,12 +527,20 @@ impl Editor {
             return;
         }
         self.close_color_picker(false, window, cx);
+        if let Some(kind) = action.format_mark() {
+            match kind {
+                FormatMark::Code => self.toggle_code(cx),
+                _ => self.toggle_format(kind, cx),
+            }
+            return;
+        }
         match action {
-            BubbleAction::Bold => self.toggle_format(FormatMark::Strong, cx),
-            BubbleAction::Italic => self.toggle_format(FormatMark::Em, cx),
-            BubbleAction::Strike => self.toggle_format(FormatMark::Strike, cx),
-            BubbleAction::Highlight | BubbleAction::Color => unreachable!(),
-            BubbleAction::Code => self.toggle_code(cx),
+            BubbleAction::Bold
+            | BubbleAction::Italic
+            | BubbleAction::Strike
+            | BubbleAction::Code
+            | BubbleAction::Highlight
+            | BubbleAction::Color => unreachable!(),
             BubbleAction::InlineMath => self.apply_inline_math(cx),
             BubbleAction::MarkForAi => crate::aimarks::request_mark(window, cx),
             BubbleAction::Link => {
@@ -702,8 +733,11 @@ impl Editor {
             if matches!(action, BubbleAction::Highlight | BubbleAction::Link) {
                 row = row.child(BubbleSeparator);
             }
-            let glyph = icons::icon(icon_for(action), icons::STANDARD_GLYPH, ink).into_any_element();
+            let on = self.bubble_action_on(action);
+            let color = if on { crate::theme::palette().accent } else { ink };
+            let glyph = icons::icon(icon_for(action), icons::STANDARD_GLYPH, color).into_any_element();
             let mut btn = BubbleToggle::new(action, glyph)
+                .on(on)
                 .focused(focused_idx == Some(ix))
                 .record_bounds(action, self.bubble.buttons.clone())
                 .on_click(cx.listener(move |e, _, window, cx| {
@@ -883,6 +917,40 @@ mod tests {
         assert_eq!(step_bubble_index(None, 4, 0), Some(0));
         assert_eq!(step_bubble_index(Some(9), 4, 1), Some(0));
         assert_eq!(step_bubble_index(Some(9), 4, -1), Some(2));
+    }
+
+    /// The bubble's buttons that are on over `from..to` of a note's first text.
+    #[cfg(feature = "shot")]
+    fn on_over(source: &str, from: usize, to: usize) -> Vec<&'static str> {
+        use marklore_core::edit::Caret;
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    let path = e.doc.text_paths()[0].clone();
+                    e.move_to(Caret { path: path.clone(), at: from }, false, cx);
+                    e.move_to(Caret { path, at: to }, true, cx);
+                    let shown = e.bubble_actions().iter().filter(|&&a| e.bubble_action_on(a));
+                    shown.map(|a| a.id()).collect()
+                })
+            })
+            .unwrap()
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_bubble_shows_the_styles_the_whole_selection_has() {
+        let (bold, code) = (BubbleAction::Bold.id(), BubbleAction::Code.id());
+        assert!(on_over("a **bold** c\n", 0, 6).is_empty());
+        assert_eq!(on_over("a **bold** c\n", 2, 6), [bold]);
+        assert_eq!(on_over("> **bold**\n", 0, 4), [bold]);
+        // Pressing takes inline code off as soon as a part of the selection is code.
+        assert_eq!(on_over("a `c`\n", 0, 3), [code]);
+        // Colours are applied again, never taken off, by a press.
+        assert!(on_over("<mark>lit</mark>\n", 0, 3).is_empty());
     }
 
     #[test]

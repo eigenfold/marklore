@@ -1,6 +1,6 @@
 //! Floating editing toolbar shared by Edit and Source.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -9,10 +9,12 @@ use gpui::{
     MouseButton, Pixels, Point, Size, Stateful, StyleRefinement, Subscription, WeakEntity, Window,
     div, point, px, size,
 };
-use marklore_core::Block;
 use marklore_core::block_edit::Structure;
+use marklore_core::cell::CellRect;
+use marklore_core::edit::Caret;
 use marklore_core::htmlmark::PaintKind;
 use marklore_core::i18n::t;
+use marklore_core::{Block, Marks};
 
 use super::Editor;
 use crate::bubble::BubbleAction;
@@ -112,6 +114,21 @@ pub(crate) struct ToolbarState {
     table_picker: Option<(Entity<crate::tablepicker::TablePicker>, Vec<Subscription>)>,
     bounds: ToolbarBounds,
     bar: Option<Entity<ToolbarBar>>,
+    /// `Editor::tools_on` for the note, caret and selection it was last asked for.
+    on: RefCell<Option<(OnKey, u32)>>,
+}
+
+/// What `Editor::tools_on` reads.
+#[derive(PartialEq)]
+struct OnKey {
+    doc_rev: u64,
+    caret: Caret,
+    anchor: Option<Caret>,
+    cells: Option<CellRect>,
+    stored_marks: Option<Marks>,
+    /// `Some(true)`: the whole note is selected, `Some(false)`: one block is.
+    whole_note: Option<bool>,
+    editable: bool,
 }
 
 struct StyleMenuState {
@@ -135,6 +152,8 @@ struct ToolbarBounds {
 struct ToolbarAppearance {
     theme: crate::theme::Theme,
     enabled: u32,
+    /// The enabled tools whose style is on at the caret or over the selection.
+    on: u32,
     heading: usize,
     style_open: bool,
     history_only: bool,
@@ -540,9 +559,14 @@ impl Editor {
         )))
     }
 
-    fn current_toolbar_heading(&self, _cx: &gpui::App) -> usize {
+    /// Whether the toolbar serves the Source pane and not the note's own caret.
+    fn toolbar_on_source(&self) -> bool {
         let split_index_src = self.is_index_view() && self.is_split_shown() && self.modes.source.is_some();
-        if self.toolbar_source().is_some() || split_index_src {
+        self.toolbar_source().is_some() || split_index_src
+    }
+
+    fn current_toolbar_heading(&self, _cx: &gpui::App) -> usize {
+        if self.toolbar_on_source() {
             self.modes.source_toolbar.get().0
         } else {
             match self.doc.node(&self.caret.path) {
@@ -563,6 +587,8 @@ impl Editor {
             .fold(0, |mask, (i, tool)| {
                 mask | (u32::from(tool.action.enabled(self, cx)) << i)
             });
+        // The Source pane tells its heading level only, not the styles at its caret.
+        let on = if self.toolbar_on_source() { 0 } else { enabled & self.tools_on() };
         let heading = self.current_toolbar_heading(cx);
         let paint = |kind| {
             self.color_picker.display_hsla(
@@ -574,6 +600,7 @@ impl Editor {
         ToolbarAppearance {
             theme,
             enabled,
+            on,
             heading,
             style_open: !history_only && self.toolbar.style_menu.is_some(),
             history_only,
@@ -1037,21 +1064,14 @@ impl Editor {
             || self.modal_dialog.is_some()
             || self.link_box.is_some()
             || self.color_picker.open.is_some()
-            || (!whole
-                && (self.node_selection().is_some()
-                    || (self.doc.is_code(&self.caret.path) && self.sel().is_none_or(|(s, e)| s.path == e.path))
-                    || self.doc.is_frontmatter(&self.caret.path)
-                    || self.doc.is_local_raw_block(&self.caret.path)
-                    || self.doc.is_math_display(&self.caret.path)
-                    || self.touches_raw_html_slot()))
+            || !self.takes_format(kind)
         {
             return;
         }
         if self.toggle_format_in_cells(kind, cx) {
             return;
         }
-        let sel = if whole { self.whole_note_text_range() } else { self.sel() };
-        if let Some((s, e)) = sel {
+        if let Some((s, e)) = self.selected_text() {
             self.stored_marks = None;
             let snap = self.snapshot();
             if marklore_core::rules::toggle_format_selection(&mut self.doc, &s, &e, kind) {
@@ -1065,7 +1085,7 @@ impl Editor {
             if !self.editable {
                 return;
             }
-            let cur = self.stored_marks.unwrap_or_else(|| self.flat().marks_at(self.caret.at));
+            let cur = self.typing_marks(kind);
             self.stored_marks = Some(marklore_core::rules::toggle_format_mark(cur, kind));
             cx.notify();
         }
@@ -1154,7 +1174,14 @@ impl ToolbarBar {
     ) -> Stateful<Div> {
         let p = crate::theme::palette_for(self.appearance.theme);
         let action = tool.action;
-        let fg = if enabled { p.ink } else { p.muted };
+        let on = self.appearance.on & (1 << tool_ix) != 0;
+        let fg = if on {
+            p.accent
+        } else if enabled {
+            p.ink
+        } else {
+            p.muted
+        };
         let mut button = if matches!(action, Style) {
             let level = self.appearance.heading;
             let label = if level == 0 {
@@ -1241,10 +1268,11 @@ impl ToolbarBar {
             .key_context("FormatToolbarButton")
             .track_focus(&fh)
             .cursor_pointer()
-            .hover(|s| s.bg(p.hover))
+            .when(on, |d| d.bg(p.accent_soft))
+            .hover(|s| s.bg(if on { p.accent_soft } else { p.hover }))
             .active(|s| s.bg(p.pressed))
             .when(focused_kb, |d| {
-                d.bg(p.hover)
+                d.bg(if on { p.accent_soft } else { p.hover })
                     .child(crate::shell_style::focus::ring(radius::SM, crate::shell_style::focus::Kind::Button))
             })
             .on_action(move |_: &ToolbarActivate, w, cx| {
@@ -2009,6 +2037,126 @@ mod tests {
                 });
             })
             .unwrap();
+    }
+
+    /// The ids of the buttons drawn as on.
+    #[cfg(feature = "shot")]
+    fn shown_on(e: &Editor, cx: &gpui::App) -> Vec<&'static str> {
+        let on = e.toolbar_appearance(cx).on;
+        (0..TOTAL_TOOLS)
+            .filter(|&i| on & (1 << i) != 0)
+            .filter_map(tool_id_by_index)
+            .collect()
+    }
+
+    /// A button is on when the caret or the whole selection has its style or
+    /// structure, and pressing the first of those that are on takes it off.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn buttons_show_what_is_at_the_caret_or_over_the_selection() {
+        use marklore_core::edit::Caret;
+        let check = |source: &str, from: usize, to: usize, on: &[&'static str]| {
+            in_edit(source, |e, w, cx| {
+                let path = e.doc.text_paths()[0].clone();
+                e.move_to(Caret { path: path.clone(), at: from }, false, cx);
+                if to != from {
+                    e.move_to(Caret { path, at: to }, true, cx);
+                }
+                assert_eq!(shown_on(e, cx), on, "{source:?} {from}..{to}");
+                if let Some(&id) = on.first() {
+                    let ix = tool_index_by_id(id).unwrap();
+                    let tool = GROUPS.iter().flat_map(|(_, tools)| *tools).nth(ix).unwrap();
+                    tool.action.run(e, w, cx);
+                    assert!(!shown_on(e, cx).contains(&id), "{source:?} {from}..{to}: {id} pressed");
+                }
+            });
+        };
+        check("a **bold** c\n", 1, 1, &[]);
+        check("a **bold** c\n", 4, 4, &["bold"]);
+        check("a **bold** c\n", 0, 6, &[]);
+        check("a **bold** c\n", 2, 6, &["bold"]);
+        check("*i* ~~s~~ `c`\n", 1, 1, &["italic"]);
+        check("*i* ~~s~~ `c`\n", 3, 3, &["strike"]);
+        check("*i* ~~s~~ `c`\n", 5, 5, &["inline"]);
+        // Inline code goes as soon as a part of the selection is code.
+        check("*i* ~~s~~ `c`\n", 0, 5, &["inline"]);
+        check("one\n", 1, 1, &[]);
+        check("- one\n", 1, 1, &["bullet"]);
+        check("1. one\n", 1, 1, &["ordered"]);
+        check("- [ ] one\n", 1, 1, &["bullet", "task"]);
+        check("> one\n", 1, 1, &["quote"]);
+    }
+
+    /// A style put on for the next letters shows at once and goes with the caret.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_style_waiting_for_the_next_letters_is_shown_until_the_caret_moves() {
+        use marklore_core::edit::{Caret, TextPath};
+        in_edit("plain\n", |e, w, cx| {
+            Action::Inline(BubbleAction::Bold).run(e, w, cx);
+            assert_eq!(shown_on(e, cx), ["bold"]);
+            Action::Inline(BubbleAction::Code).run(e, w, cx);
+            assert_eq!(shown_on(e, cx), ["bold", "inline"]);
+            e.move_to(Caret { path: TextPath::top(0), at: 3 }, false, cx);
+            assert!(shown_on(e, cx).is_empty());
+        });
+    }
+
+    /// The quote round a list cannot be taken off from the first paragraph of
+    /// an item: its button is grey, and so not on.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_grey_button_is_not_on() {
+        use marklore_core::edit::Caret;
+        in_edit("> - one\n", |e, _, cx| {
+            let path = e.doc.text_paths()[0].clone();
+            e.move_to(Caret { path, at: 1 }, false, cx);
+            let quote = 1u32 << tool_index_by_id("quote").unwrap();
+            assert!(e.tools_on() & quote != 0);
+            assert!(e.toolbar_appearance(cx).enabled & quote == 0);
+            assert_eq!(shown_on(e, cx), ["bullet"]);
+        });
+    }
+
+    /// Selected cells and the whole note count with all their text.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn selected_cells_and_the_whole_note_show_the_style_all_their_text_has() {
+        use marklore_core::edit::TextPath;
+        in_edit("| **a** | b |\n| --- | --- |\n| **c** | d |\n", |e, _, cx| {
+            let rect = |head| CellRect { table: TextPath::top(0), anchor: (0, 0), head };
+            e.select_cells(rect((1, 0)), cx);
+            assert_eq!(shown_on(e, cx), ["bold"]);
+            e.select_cells(rect((1, 1)), cx);
+            assert!(shown_on(e, cx).is_empty());
+        });
+        in_edit("**one**\n\n**two**\n", |e, w, cx| {
+            e.set_node_sel(None);
+            assert_eq!(shown_on(e, cx), ["bold"]);
+            Action::Inline(BubbleAction::Bold).run(e, w, cx);
+            assert_eq!(e.doc.save(), "one\n\ntwo\n");
+            assert!(shown_on(e, cx).is_empty());
+        });
+    }
+
+    /// The toolbar is drawn again for a caret step only when that changes what
+    /// it shows, and over the Source pane it shows no style.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_caret_step_inside_a_style_leaves_the_toolbar_as_drawn() {
+        use marklore_core::edit::{Caret, TextPath};
+        in_edit("a **bold** c\n", |e, w, cx| {
+            let place = |at| Caret { path: TextPath::top(0), at };
+            e.move_to(place(4), false, cx);
+            let drawn = e.toolbar_appearance(cx);
+            e.move_to(place(5), false, cx);
+            assert!(e.toolbar_appearance(cx) == drawn);
+            e.move_to(place(1), false, cx);
+            assert!(e.toolbar_appearance(cx) != drawn);
+            e.move_to(place(4), false, cx);
+            e.set_mode(crate::modes::Mode::Source, w, cx);
+            assert!(shown_on(e, cx).is_empty());
+        });
     }
 
     /// Closes the open formula box with `tex` typed in it.
