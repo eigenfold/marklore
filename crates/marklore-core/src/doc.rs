@@ -546,7 +546,11 @@ impl Document {
         if found.is_empty() {
             return 0;
         }
-        let mut rest = self.save();
+        // Definitions go before `rest`, where front matter or a byte-order
+        // mark would read as text.
+        let (saved, ranges) = self.save_with_ranges();
+        let front = if self.is_frontmatter(&crate::edit::TextPath::top(0)) { ranges[0].end } else { 0 };
+        let mut rest = saved[front..].trim_start_matches('\u{feff}').to_owned();
         let mut added = 0;
         let mut before_cut = 0;
         for (at, defs) in found {

@@ -2631,6 +2631,30 @@ mod tests {
     }
 
     #[test]
+    fn definitions_go_back_in_a_note_with_front_matter_or_a_byte_order_mark() {
+        use crate::edit::TextPath;
+        for (src, want) in [
+            // A tag is no link, whatever stands before the front matter.
+            ("---\ntags: [r]\n---\n\n- [r]: /url\n  A\n\nBelow", "---\ntags: [r]\n---\n\nBelow"),
+            // Nor does a fence in it hide the link below.
+            (
+                "---\nnote: |\n  ```\n---\n\n- [r]: /url\n  A\n\n[go][r]",
+                "---\nnote: |\n  ```\n---\n\n[r]: /url\n\n[go][r]",
+            ),
+            ("```\n[r]\n```\n\n- [r]: /url\n  A\n\nBelow", "```\n[r]\n```\n\nBelow"),
+        ] {
+            for bom in ["", "\u{feff}"] {
+                for eol in ["\n", "\r\n"] {
+                    let src = format!("{bom}{src}").replace('\n', eol);
+                    let mut doc = crate::Document::open(&src);
+                    doc.delete_node(&TextPath::top(1)).unwrap();
+                    assert_eq!(doc.save(), format!("{bom}{want}").replace('\n', eol), "{src:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_link_joined_out_of_a_deleted_list_keeps_its_definition() {
         use crate::edit::{Caret, TextPath};
         let mut doc = crate::Document::open("Top\n\n- [r]: /url\n  A\n- B [go][r]\n\nEnd");
