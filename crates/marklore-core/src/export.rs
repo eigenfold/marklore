@@ -22,8 +22,8 @@ use crate::export_css::{
 };
 use crate::i18n::{is_en, t, tf};
 use crate::images::{
-    DataMime, ImageGrants, ImageSpec, ImageSource, ImageWidth, decode_svg_data_uri, image_density,
-    resolve_image_source,
+    DataMime, ImageGrants, ImageSpec, ImageSource, ImageWidth, LocalImageError, decode_svg_data_uri,
+    image_density, resolve_image_source,
 };
 use crate::properties::split_frontmatter_block;
 use crate::slug::Slugger;
@@ -894,7 +894,14 @@ impl<'a> ExportContext<'a> {
                             self.push_warning(label.clone());
                             return Ok(format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&label)));
                         }
-                        Err(_) => {
+                        Err(LocalImageError::FileTypeOrSize) => {
+                            return Ok(self.leave_out_image(tf!("单张导出图片上限为 20 MB：{}", spec.src)));
+                        }
+                        Err(LocalImageError::Io(kind)) => {
+                            let e = std::io::Error::from(kind);
+                            return Ok(self.leave_out_image(tf!("读取导出图片失败：{}", format!("{}: {e}", spec.src))));
+                        }
+                        Err(LocalImageError::Missing | LocalImageError::Extension) => {
                             let label = if spec.alt.is_empty() {
                                 tf!("找不到或不支持的图片：{}", spec.src)
                             } else {
@@ -3207,8 +3214,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("marklore-export-large-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        for (name, len) in [("big.png", MAX_IMAGE_BYTES + 1), ("small.png", 9), ("near.png", MAX_IMAGE_BYTES - 1)] {
-            fs::File::create(dir.join(name)).unwrap().set_len(len as u64).unwrap();
+        let limit = MAX_IMAGE_BYTES as u64;
+        // Too large for a note to show, too.
+        let huge = crate::images::MAX_LOCAL_IMAGE_BYTES + 1;
+        for (name, len) in [("big.png", limit + 1), ("huge.png", huge), ("small.png", 9), ("near.png", limit - 1)] {
+            fs::File::create(dir.join(name)).unwrap().set_len(len).unwrap();
         }
         let opts = ExportOptions { note_path: Some(dir.join("note.md")), ..test_opts() };
         let export = |md: &str| export_html_document(md, &opts, &mut PlainFormulaRenderer, &NoopHighlighter);
@@ -3218,6 +3228,9 @@ mod tests {
         assert!(res.html.contains(&format!(r#"<span class="export-image-note">{named}</span>"#)));
         assert_eq!(res.warnings, [named, "remote（远程图片默认禁用）"]);
         assert_eq!(res.embedded_images, 1);
+
+        let res = export("![H](huge.png)\n").unwrap();
+        assert_eq!(res.warnings, ["单张导出图片上限为 20 MB：huge.png"]);
 
         // Four pictures just under the limit are too much for one page.
         let err = export(&"![N](near.png)\n\n".repeat(4)).unwrap_err();
