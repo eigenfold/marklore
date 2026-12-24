@@ -491,6 +491,24 @@ impl SettingsPanelState {
         }
     }
 
+    /// Fills an open list anew, with the same line highlighted.
+    pub(crate) fn refresh_open_select(&mut self) {
+        let Some(sel) = &mut self.open_select else {
+            return;
+        };
+        let Some((options, selected_ix)) = row_select_options(sel.row_key, &crate::settings::current()) else {
+            return;
+        };
+        let highlighted = &sel.options[sel.highlighted_ix];
+        sel.highlighted_ix = options
+            .iter()
+            .position(|o| !o.disabled && o.value == highlighted.value)
+            .unwrap_or(selected_ix);
+        sel.selected_ix = selected_ix;
+        sel.options = options;
+        sel.reveal_highlighted();
+    }
+
     pub fn is_group_expanded(&self, id: &str) -> bool {
         self.expanded_groups.contains(id)
     }
@@ -2159,6 +2177,49 @@ mod tests {
             vcx.simulate_keystrokes("down");
         }
         assert_shown(vcx, 25);
+    }
+
+    #[test]
+    fn the_font_chosen_is_offered_while_the_system_fonts_are_read() {
+        let mut opts = vec![SelectOption::new("kai", "Kai")];
+        reading::append_system_groups(&mut opts, None, false, "family:Marklore Test Kai");
+        assert_eq!(opts.len(), 3);
+        assert_eq!(opts[1].value, "family:Marklore Test Kai");
+        assert_eq!(opts[1].label, "Marklore Test Kai");
+        assert!(!opts[1].disabled);
+        assert!(opts[2].disabled);
+
+        // Without a system font chosen only the note about the reading follows.
+        let mut opts = vec![SelectOption::new("kai", "Kai")];
+        reading::append_system_groups(&mut opts, None, false, "kai");
+        assert_eq!(opts.len(), 2);
+        assert!(opts[1].disabled);
+
+        // Picking the same Chinese font again keeps it the Chinese one.
+        let mut s = Settings { typeface: Typeface::System, reading_cjk: "Marklore Test Kai".into(), ..Settings::default() };
+        apply_setting_kv(&mut s, "typeface", "family:Marklore Test Kai").unwrap();
+        assert_eq!((s.typeface, s.reading_cjk.as_str(), s.reading_latin.as_str()), (Typeface::System, "Marklore Test Kai", ""));
+    }
+
+    #[test]
+    fn an_open_list_fills_in_and_keeps_its_highlighted_line() {
+        let (full, selected) = row_select_options("text-weight", &crate::settings::current()).unwrap();
+        let kept = (0..full.len()).rev().find(|&ix| ix != selected).unwrap();
+        let mut panel = SettingsPanelState::new(PageId::Reading);
+        // Opened with two lines, the second of them highlighted.
+        let mut open = OpenSelect::new("text-weight", vec![full[selected].clone(), full[kept].clone()], 0, Bounds::default());
+        open.highlighted_ix = 1;
+        panel.open_select = Some(open);
+        panel.refresh_open_select();
+        let open = panel.open_select.as_ref().unwrap();
+        assert_eq!(open.options.len(), full.len());
+        assert_eq!((open.selected_ix, open.highlighted_ix), (selected, kept));
+
+        // The line is gone from the list: the current choice is highlighted.
+        let open = OpenSelect::new("text-weight", vec![SelectOption::new("gone", "Gone")], 0, Bounds::default());
+        panel.open_select = Some(open);
+        panel.refresh_open_select();
+        assert_eq!(panel.open_select.as_ref().unwrap().highlighted_ix, selected);
     }
 
     #[cfg(feature = "shot")]
