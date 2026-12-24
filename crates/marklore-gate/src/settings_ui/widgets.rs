@@ -482,6 +482,17 @@ pub(super) fn control_column(control: AnyElement) -> gpui::Div {
         .child(control)
 }
 
+/// The muted second line of a row.
+pub(super) fn row_subtitle(key: &str, assoc: &AssociationStatus) -> Option<String> {
+    match key {
+        "update" => assoc.update.row_line(),
+        "data-dir" if !assoc.data_dir.path.is_empty() => {
+            Some(format!("{} · {}", t(assoc.data_dir.source.label()), assoc.data_dir.path))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn render_label_with_info(
     row: &RowDef,
     panel: &SettingsPanelState,
@@ -531,9 +542,7 @@ pub(super) fn render_label_with_info(
             d.child(info_icon_button(key, Some(key), panel, focus, cx))
         });
 
-    let subtitle = (key == "data-dir" && !assoc.data_dir.path.is_empty()).then(|| {
-        format!("{} · {}", t(assoc.data_dir.source.label()), assoc.data_dir.path)
-    });
+    let subtitle = row_subtitle(key, assoc);
     let xs = crate::shell_style::typography::CHROME_XS;
 
     div()

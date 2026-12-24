@@ -154,6 +154,9 @@ impl FontStore {
                 shell.fonts_store().system_scan = None;
                 SNAPSHOT.write().unwrap().system_families = Some(list);
                 FONT_REV.fetch_add(1, Ordering::AcqRel);
+                if let Some(panel) = &mut shell.settings_panel {
+                    panel.refresh_open_select();
+                }
                 cx.notify();
             });
         }));

@@ -3128,6 +3128,20 @@ mod tests {
         vcx.run_until_parked();
     }
 
+    #[test]
+    #[cfg(feature = "shot")]
+    fn the_shown_source_takes_a_changed_zoom_at_once() {
+        let mut cx = gpui::TestAppContext::single();
+        let (src, vcx) = source_window(&mut cx, "one\n\ntwo\n");
+        let ed = src.read_with(vcx, |s, _| s.editor.upgrade().unwrap());
+        let before = src.read_with(vcx, |s, _| s.style.size);
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_zoom(150, w, cx)));
+        vcx.run_until_parked();
+        let wanted = ed.read_with(vcx, |e, _| e.style.size);
+        assert!(wanted > before);
+        assert_eq!(src.read_with(vcx, |s, _| s.style.size), wanted);
+    }
+
     /// Presses in the view, then holds the button 200 px below its bottom edge.
     #[cfg(feature = "shot")]
     fn hold_below(src: &Entity<SourceView>, vcx: &mut gpui::VisualTestContext) {

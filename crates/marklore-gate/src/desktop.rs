@@ -2147,17 +2147,17 @@ impl crate::shell::Shell {
     }
 
     /// The row's main button: check, then update (or download page if read-only), then restart.
-    pub(crate) fn update_action(&mut self, cx: &mut gpui::Context<Self>) {
+    pub(crate) fn update_action(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         match self.desktop.status.update.action() {
             update::UpdateAction::Restart => {
-                self.restart_for_update(cx);
+                self.restart_for_update(window, cx);
             }
             update::UpdateAction::OpenPage => {
                 if let Err(error) = self.desktop.open_update_page() {
                     self.show_toast(error, false, cx);
                 }
             }
-            update::UpdateAction::Download => self.download_update(cx),
+            update::UpdateAction::Download => self.download_update(window, cx),
             update::UpdateAction::Check => self.check_for_update(false, cx),
         }
     }
@@ -2226,7 +2226,7 @@ impl crate::shell::Shell {
     /// Downloads, checks and puts the new version in place, then restarts as
     /// Electron's one click does; with unsaved notes it waits for "立即重启"
     /// or the next start.
-    pub(crate) fn download_update(&mut self, cx: &mut gpui::Context<Self>) {
+    pub(crate) fn download_update(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
         let status = &mut self.desktop.status.update;
         let Some(release) = status.offer().cloned().filter(|_| !status.busy() && status.ready.is_none()) else {
             return;
@@ -2243,7 +2243,7 @@ impl crate::shell::Shell {
             finished.store(true, Ordering::Release);
             result
         });
-        cx.spawn(async move |shell, cx| {
+        cx.spawn_in(window, async move |shell, cx| {
             while !done.load(Ordering::Acquire) {
                 cx.background_executor().timer(std::time::Duration::from_millis(update::PROGRESS_MS)).await;
                 let percent = progress.load(Ordering::Relaxed);
@@ -2253,17 +2253,11 @@ impl crate::shell::Shell {
                 });
             }
             let result = task.await;
-            let _ = shell.update(cx, |shell, cx| {
+            let _ = shell.update_in(cx, |shell, window, cx| {
                 let status = &mut shell.desktop.status.update;
                 status.downloading = None;
                 match result {
-                    Ok(()) => {
-                        status.ready = Some(version.clone());
-                        crate::log(&format!("update: v{version} in place"));
-                        if !shell.restart_for_update(cx) {
-                            shell.show_toast(tf!("v{version} 已下载，重新启动后生效", version => version), false, cx);
-                        }
-                    }
+                    Ok(()) => shell.finish_download(version, window, cx),
                     Err(err) => {
                         let page_only = err.is_read_only_dir();
                         let error = err.into_message();
@@ -2280,10 +2274,19 @@ impl crate::shell::Shell {
         }).detach();
     }
 
+    /// The new version is in place: says so, then restarts. What keeps it from
+    /// restarting is told last, in place of the first message.
+    fn finish_download(&mut self, version: String, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        crate::log(&format!("update: v{version} in place"));
+        self.show_toast(tf!("v{version} 已下载，重新启动后生效", version => version), false, cx);
+        self.desktop.status.update.ready = Some(version);
+        self.restart_for_update(window, cx);
+    }
+
     /// Restarts on the version put in place, keeping dirty tabs as recovery drafts.
-    pub(crate) fn restart_for_update(&mut self, cx: &mut gpui::Context<Self>) -> bool {
+    pub(crate) fn restart_for_update(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> bool {
         if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.leave_image_box(cx));
+            editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
         }
         let save_busy = self.has_pending_save_close() || self.tree_ops_busy();
         let has_dirty = self.tabs.iter().any(|tab| tab.has_changes(cx));
@@ -2304,6 +2307,7 @@ impl crate::shell::Shell {
             crate::log("update: no restart script for a scripted run");
             return false;
         }
+        self.save_window_bounds(window, cx);
         if let Err(error) = self.flush_session_for_restart(cx) {
             self.show_toast(tf!("保存会话失败：{error}", error => error), false, cx);
             return false;
@@ -3074,6 +3078,51 @@ mod tests {
         assert!(!TRAY_SETTINGS_LABEL.contains("后台与系统"));
         #[cfg(windows)]
         assert_eq!(TRAY_SETTINGS_LABEL, tray::SETTINGS_MENU_LABEL);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn an_update_takes_what_is_typed_and_tells_why_it_does_not_restart() {
+        let mut cx = gpui::TestAppContext::single();
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path =
+            std::env::temp_dir().join(format!("marklore-update-restart-test-{}.cfg", std::process::id()));
+        let saved_settings = settings_path.clone();
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            crate::shell::Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+        });
+        vcx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                s.new_note(window, cx);
+                let editor = s.editor().cloned().expect("the new note");
+                editor.update(cx, |ed, cx| {
+                    ed.open_prop_pair_editor(0, crate::propcard::PropEdit::First, window, cx);
+                    ed.prop_key_input.update(cx, |input, cx| input.set_text("status", cx));
+                    ed.prop_value_input.update(cx, |input, cx| input.set_text("draft", cx));
+                });
+
+                // A save is still running, so the new version has to wait.
+                s.set_save_close_active(true);
+                s.finish_download("99.0.0".into(), window, cx);
+                assert!(editor.read(cx).note_text().contains("status: draft"));
+                assert_eq!(s.desktop.status.update.ready.as_deref(), Some("99.0.0"));
+                let toast = |s: &crate::shell::Shell| s.toast.as_ref().map(|t| t.message.clone());
+                assert_eq!(toast(s).as_deref(), Some("文件正在保存，请完成后再重新启动"));
+
+                // Nothing else to tell: the first message stays.
+                s.set_save_close_active(false);
+                s.desktop.status.portable_busy = true;
+                s.finish_download("99.0.0".into(), window, cx);
+                assert_eq!(toast(s).as_deref(), Some("v99.0.0 已下载，重新启动后生效"));
+
+                // Nothing in the way: the place of the window is kept before it restarts.
+                crate::settings::set(crate::settings::Settings { window_bounds: None, ..crate::settings::current() });
+                s.desktop.status.portable_busy = false;
+                s.restart_for_update(window, cx);
+                assert!(crate::settings::current().window_bounds.is_some());
+            });
+        });
+        let _ = std::fs::remove_file(saved_settings);
     }
 
     #[test]

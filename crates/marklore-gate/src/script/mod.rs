@@ -975,11 +975,11 @@ fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -> Option
             .map_err(|e| e.to_string()),
         // Updates (desktop_update.rs) against MARKLORE_UPDATE_FEED: the start
         // (settle the last one), the Settings row's button, and its state.
-        "update-start" | "update-check" | "update-action" | "update-state" => handle.0.update(cx, |shell, _, cx| {
+        "update-start" | "update-check" | "update-action" | "update-state" => handle.0.update(cx, |shell, window, cx| {
             match cmd {
                 "update-start" => shell.start_updates(cx),
                 "update-check" => shell.check_for_update(false, cx),
-                "update-action" => shell.update_action(cx),
+                "update-action" => shell.update_action(window, cx),
                 _ => {}
             }
             shell.desktop.status.update.summary()
@@ -1397,10 +1397,10 @@ fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -> Option
             .map_err(|e| e.to_string()),
         "update-ready-restart" => handle
             .0
-            .update(cx, |s, _, cx| {
+            .update(cx, |s, window, cx| {
                 let ver = arg.trim();
                 s.desktop.status.update.ready = Some(if ver.is_empty() { "0.9.9" } else { ver }.into());
-                let restarted = s.restart_for_update(cx);
+                let restarted = s.restart_for_update(window, cx);
                 let toast = s.toast.as_ref().map(|t| t.message.as_str()).unwrap_or("");
                 format!("restarted={restarted} toast={toast}")
             })

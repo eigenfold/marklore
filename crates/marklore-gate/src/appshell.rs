@@ -27,6 +27,7 @@ use marklore_core::backlinks::same_path;
 use marklore_core::i18n::{lookup_en, t, tf};
 use marklore_core::treeops;
 
+use crate::editor::Editor;
 use crate::icons::{self, Icon};
 use crate::shell::{AfterClose, Shell};
 use crate::textblock::TextStyle;
@@ -772,8 +773,27 @@ impl Shell {
 
     pub(crate) fn remove_library_root(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Some(tree) = &mut self.tree && tree.roots.remove(path) {
+            // Saved with the changed list of libraries just below.
+            crate::ai_settings::close_library(path);
             self.library_membership_changed(cx);
         }
+    }
+
+    /// The text size was changed in `from`: the other notes, their source
+    /// views and an open preview take it over, as after a change in Settings.
+    pub(crate) fn follow_zoom(&mut self, from: &Entity<Editor>, cx: &mut Context<Self>) {
+        let (zoom, vp_w, size) = {
+            let ed = from.read(cx);
+            (ed.zoom_pct, ed.last_vp_w, ed.style.size)
+        };
+        self.style.size = size;
+        for ed in self.tabs.iter().filter_map(|tab| tab.editor()) {
+            ed.update(cx, |ed, cx| ed.take_zoom(zoom, vp_w, cx));
+        }
+        let style = self.style.clone();
+        let preview_zoom = crate::settings::with_current(|s| s.preview_zoom);
+        self.note_peek().clone().update(cx, |pk, cx| pk.apply_settings(style, preview_zoom, cx));
+        cx.notify();
     }
 
     fn library_membership_changed(&mut self, cx: &mut Context<Self>) {
@@ -2082,6 +2102,78 @@ mod tests {
         let err_dir = validate_open_path(&dir.join("dir.md")).unwrap_err();
         assert!(err_dir.contains("不是普通文件"), "unexpected: {err_dir}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_zoom_in_one_note_reaches_the_other_notes_and_new_ones() {
+        let dir = std::env::temp_dir().join(format!("marklore-shared-zoom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        let (a, b) = shell
+            .update(&mut cx, |s, _, cx| {
+                let [a, b] = ["a.md", "b.md"].map(|name| {
+                    let path = dir.join(name);
+                    let ed = s.make_editor(path.clone(), "text\n".into(), None, cx);
+                    s.insert_tab(path, ed.clone(), false, cx);
+                    ed
+                });
+                (a, b)
+            })
+            .unwrap();
+        shell.update(&mut cx, |_, w, cx| a.update(cx, |e, cx| e.set_zoom(130, w, cx))).unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                let size = a.read(cx).style.size;
+                assert_eq!((b.read(cx).zoom_pct, b.read(cx).style.size), (130, size));
+                assert_eq!(s.style.size, size);
+                let new = s.make_editor(dir.join("c.md"), "text\n".into(), None, cx);
+                assert_eq!(new.read(cx).zoom_pct, 130);
+                // The next step starts from the size in force, whichever note it is made in.
+                b.update(cx, |e, cx| e.set_zoom(e.zoom_pct + 10, w, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, _, cx| {
+                assert_eq!(a.read(cx).zoom_pct, 140);
+                assert_eq!(a.read(cx).style.size, b.read(cx).style.size);
+                assert_eq!(crate::settings::Settings::load(s.settings_path()).zoom, 140);
+            })
+            .unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_removed_library_is_no_longer_open_to_ai_when_it_is_added_again() {
+        let dir = std::env::temp_dir().join(format!("marklore-ai-removed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("lib");
+        std::fs::create_dir_all(&folder).unwrap();
+        let root = folder.canonicalize().unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![root.clone()]), false);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                let other = crate::ai_settings::plain(&dir.join("other"));
+                let mut open = crate::settings::current();
+                open.ai_libraries = vec![crate::ai_settings::plain(&root), other.clone()];
+                crate::settings::set(open);
+                s.remove_library_root(&root, cx);
+                assert_eq!(crate::settings::current().ai_libraries, vec![other.clone()]);
+                let saved = crate::settings::Settings::load(s.settings_path());
+                assert_eq!(saved.ai_libraries, vec![other.clone()]);
+                s.open_library(folder.clone(), w, cx).unwrap();
+                assert_eq!(crate::settings::current().ai_libraries, vec![other]);
+            })
+            .unwrap();
+        drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

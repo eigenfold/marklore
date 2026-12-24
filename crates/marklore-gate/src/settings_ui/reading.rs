@@ -6,7 +6,7 @@ use marklore_core::font_catalog::{
     CODE_JETBRAINS_LABEL, FONT_PACKS, PackStatus, font_pack, megabytes, pack_size,
 };
 use marklore_core::i18n::{is_en, t, tf};
-use marklore_core::system_fonts::FontClass;
+use marklore_core::system_fonts::{FontClass, SystemFontFamily};
 
 use crate::settings::{
     CodeFont, ColumnWidth, ReadingStyle, Settings, TextWeight, Typeface, UiFont, ZOOM_MAX,
@@ -242,8 +242,22 @@ fn preset_option_label(key: &str, value: &str, name: &'static str) -> Cow<'stati
     }
 }
 
-fn append_system_groups(opts: &mut Vec<SelectOption>, code_first: bool, current: &str) {
-    let Some(families) = crate::fonts::system_families() else {
+pub(super) fn append_system_groups(
+    opts: &mut Vec<SelectOption>,
+    families: Option<Vec<SystemFontFamily>>,
+    code_first: bool,
+    current: &str,
+) {
+    let Some(families) = families else {
+        // The font chosen is known by its name before the others are read.
+        if let Some(chosen) = current.strip_prefix("family:") {
+            opts.push(SelectOption::grouped(
+                current.to_string(),
+                chosen.to_string(),
+                t("系统字体"),
+                false,
+            ));
+        }
         opts.push(SelectOption::grouped(
             "",
             t("正在读取系统字体…"),
@@ -319,7 +333,7 @@ pub(super) fn select_options(key: &str, s: &Settings) -> Option<(Vec<SelectOptio
                     )
                 })
                 .collect();
-            append_system_groups(&mut opts, false, &cur);
+            append_system_groups(&mut opts, crate::fonts::system_families(), false, &cur);
             (opts, cur)
         }
         "ui-font" => {
@@ -334,7 +348,7 @@ pub(super) fn select_options(key: &str, s: &Settings) -> Option<(Vec<SelectOptio
                 t("Marklore 字体"),
                 false,
             )];
-            append_system_groups(&mut opts, false, &cur);
+            append_system_groups(&mut opts, crate::fonts::system_families(), false, &cur);
             (opts, cur)
         }
         "code-font" => {
@@ -358,7 +372,7 @@ pub(super) fn select_options(key: &str, s: &Settings) -> Option<(Vec<SelectOptio
                     )
                 })
                 .collect();
-            append_system_groups(&mut opts, true, &cur);
+            append_system_groups(&mut opts, crate::fonts::system_families(), true, &cur);
             (opts, cur)
         }
         "text-weight" => (
@@ -408,7 +422,9 @@ pub(super) fn apply_setting_kv(s: &mut Settings, key: &str, v: &str, value: &str
                 }
                 let chinese = crate::fonts::system_families()
                     .and_then(|list| list.into_iter().find(|f| f.family.eq_ignore_ascii_case(&norm)))
-                    .is_some_and(|f| f.chinese);
+                    .is_some_and(|f| f.chinese)
+                    // Chosen again before the fonts are read: it stays what it was.
+                    || (s.typeface == Typeface::System && s.reading_latin.is_empty() && s.reading_cjk == norm);
                 if chinese {
                     s.typeface = Typeface::System;
                     s.reading_cjk = norm;

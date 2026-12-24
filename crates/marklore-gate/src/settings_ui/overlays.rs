@@ -59,12 +59,10 @@ pub(super) fn render_select_popup(sel: &OpenSelect, viewport: Size<Pixels>, cx: 
     .flex_col()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-    let mut last_group: Option<String> = None;
     for (ix, opt) in sel.options.iter().enumerate() {
         if let Some(group) = &opt.group
-            && last_group.as_deref() != Some(group.as_ref())
+            && sel.starts_group(ix)
         {
-            last_group = Some(group.to_string());
             list = list.child(
                 div()
                     .w_full()
@@ -143,7 +141,11 @@ pub(super) fn render_select_popup(sel: &OpenSelect, viewport: Size<Pixels>, cx: 
                 shell.close_settings_select(cx);
                 cx.stop_propagation();
             }))
-            .child(crate::smooth_scroll::smooth_div("settings-select-smooth", list)),
+            .child(list.track_scroll(&sel.scroll).child(crate::smooth_scroll::wheel_for_handle(
+                "settings-select-smooth",
+                sel.scroll.clone(),
+                None,
+            ))),
     )
     .with_priority(crate::shell_style::elevation::z::MODAL_SELECT)
     .into_any_element()

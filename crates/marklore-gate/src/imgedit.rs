@@ -3665,9 +3665,9 @@ mod tests {
             ("the window", true, |shell, window, cx| assert!(!shell.request_window_close(window, cx))),
             ("to the tray", false, |shell, window, cx| assert!(shell.hide_to_tray_with_flush(window, cx))),
             ("the app", false, |shell, window, cx| shell.flush_for_app_quit(window, cx)),
-            ("an update", false, |shell, _, cx| {
+            ("an update", false, |shell, window, cx| {
                 // Nothing is ready to start: only what comes before that is looked at.
-                assert!(!shell.restart_for_update(cx));
+                assert!(!shell.restart_for_update(window, cx));
             }),
         ];
         let dir = std::env::temp_dir().join(format!("marklore-box-close-{}", std::process::id()));
