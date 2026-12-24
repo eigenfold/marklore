@@ -1208,6 +1208,23 @@ impl Shell {
         if bc_changed && let Some(ed) = self.editor().cloned() {
             crate::breadcrumb::refresh_active_breadcrumb_if_stale(&ed, roots.clone(), cx);
         }
+        if plan.relist_all
+            || plan.index_rescan
+            || !plan.relist.is_empty()
+            || !plan.notes.is_empty()
+            || !plan.structural.is_empty()
+        {
+            let mut dirs: Vec<PathBuf> = plan.relist.iter().cloned().collect();
+            for p in &plan.structural {
+                if let Some(par) = p.parent() {
+                    dirs.push(par.to_path_buf());
+                }
+                dirs.push(p.clone());
+            }
+            let notes = plan.notes.clone();
+            let all = plan.relist_all || plan.index_rescan;
+            self.start_contents.update(cx, |sc, cx| sc.on_disk_changes(all, &dirs, &notes, cx));
+        }
         let check: Vec<(EntityId, PathBuf)> = plan
             .check
             .iter()
