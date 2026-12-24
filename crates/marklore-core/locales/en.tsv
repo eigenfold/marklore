@@ -505,6 +505,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 导出 ZIP 压缩包	Export ZIP archive
 导出 ZIP…	Export ZIP…
 导出“{}”	Export “{}”
+导出…	Export…
 导出内容包含符号链接或联接点，已中止	Export aborted: source contains a symlink or junction
 导出内容总体积超过 1 GB 上限，请减少所选笔记数量后重试	Total export size exceeds the 1 GB limit; select fewer notes and try again
 导出内容过大（上限 96 MB）	The export content is too large (limit 96 MB)

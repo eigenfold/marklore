@@ -1929,6 +1929,13 @@ fn switch_segments(ed: &Editor, window: &Window, cx: &App) -> (Vec<Mode>, Vec<f3
         .unzip()
 }
 
+/// Width of `mode_switch`, its padding and edge included.
+pub(crate) fn mode_switch_width(editor: &Entity<Editor>, window: &Window, cx: &App) -> f32 {
+    use crate::shell_style::{space, tabs};
+    let (_, widths) = switch_segments(editor.read(cx), window, cx);
+    widths.iter().sum::<f32>() + 2.0 * (space::INSET_HAIR + tabs::BORDER)
+}
+
 pub(crate) fn mode_switch(editor: Option<&Entity<Editor>>, window: &Window, cx: &App) -> Option<AnyElement> {
     use crate::shell_style::{radius, space, typography};
     let ed = editor?.clone();
