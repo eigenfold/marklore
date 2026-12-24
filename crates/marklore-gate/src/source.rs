@@ -36,7 +36,7 @@ use crate::sourceedit::Format;
 
 gpui::actions!(source, [FormatCode, IndentLines, OutdentLines, SelectPageUp, SelectPageDown, SourceSave]);
 
-/// Bumped when the find bar moves to a match: the view brings it into sight.
+/// The last number [`next_find_reveal`] gave out.
 static FIND_REVEAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(feature = "shot")]
@@ -47,8 +47,10 @@ pub(crate) fn source_shape_count() -> u64 {
     SOURCE_SHAPE_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) fn reveal_find_match() {
-    FIND_REVEAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+/// A number above all earlier ones, for a note's find bar that moves to a
+/// match: that note's source view brings the match into sight.
+pub(crate) fn next_find_reveal() -> u64 {
+    FIND_REVEAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 /// Ctrl+E (inline code), Ctrl+]/Ctrl+[ (indent/outdent), and Shift+PageUp/PageDown
@@ -603,8 +605,8 @@ impl SourceView {
     /// into view after the bar moved to it.
     fn pull_find(&mut self, cx: &App) {
         self.find_hits = self.editor.upgrade().and_then(|e| e.read(cx).find.as_ref().and_then(|f| f.source.clone().map(|h| (h, f.current))));
-        let seen = FIND_REVEAL.load(std::sync::atomic::Ordering::Relaxed);
-        if seen != self.find_seen {
+        let seen = self.editor.upgrade().and_then(|e| e.read(cx).find.as_ref().map(|f| f.source_reveal)).unwrap_or(0);
+        if seen > self.find_seen {
             self.find_seen = seen;
             if let Some(at) = self.find_hits.as_ref().and_then(|(h, c)| h.get((*c)?)).map(|r| r.start.min(self.buf.text.len())) {
                 self.find_reveal = Some(at);
