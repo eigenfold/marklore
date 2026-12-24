@@ -1627,6 +1627,9 @@ impl Editor {
         }
         if let Some(anchor) = self.take_pending_heading() {
             self.scroll_to_heading_internal(&anchor, false, window, cx);
+            if self.heading_refine.is_some() && !self.smooth_scroll.is_animating() {
+                window.request_animation_frame();
+            }
             return;
         }
         if let Some((tp, tries)) = self.heading_refine.clone() {

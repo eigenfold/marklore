@@ -594,8 +594,8 @@ fn with_ai_err(mut msg: String, ai_err: Option<&str>) -> String {
     msg
 }
 
-pub(super) fn show_batch_error(shell: &mut Shell, error: treeops::BatchError, cx: &mut Context<Shell>) {
-    shell.remap_after_rollback(&error, cx);
+pub(super) fn show_batch_error(shell: &mut Shell, error: treeops::BatchError, window: &mut Window, cx: &mut Context<Shell>) {
+    shell.remap_after_rollback(&error, window, cx);
     let (message, can_undo) = shell.tree_queue.apply_batch_error(error);
     shell.show_toast(message, can_undo, cx);
 }
@@ -871,9 +871,9 @@ pub(crate) enum TreeOpJob {
         note: PathBuf,
         start: EditorStart,
     },
-    /// An accepted AI new-note proposal: access check, note write and the
-    /// review decision, then the toast and tab changes (aimarks.rs).
-    AiNewNote {
+    /// A write to the AI store or for it: an accepted new-note proposal
+    /// (aimarks.rs), or marks following the moves a rollback left behind.
+    AiWrite {
         write: ShellWrite,
     },
     /// An accepted AI edit proposal (aimarks.rs). In its turn `write`
@@ -922,7 +922,7 @@ pub(crate) fn not_linked_notice(open: bool, unlinked: Option<String>) -> Option<
     unlinked.filter(|_| !open).map(|name| tf!("“{name}”已创建，但未加入目录", name => name))
 }
 pub(crate) type IndexWrite = Box<dyn FnOnce(&MovedSince) -> IndexWritten + Send>;
-/// A new note uses the library roots current at the start of its turn.
+/// It gets the library roots current at the start of its turn.
 pub(crate) type ShellWrite = Box<dyn FnOnce(Vec<PathBuf>) -> ShellApply + Send>;
 pub(crate) type ShellApply = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) + Send>;
 /// An accepted AI edit: the background check, then the apply on Shell that
@@ -1651,7 +1651,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 cx,
                             );
                         }
-                        Err(e) => show_batch_error(shell, e, cx),
+                        Err(e) => show_batch_error(shell, e, window, cx),
                     }
                     if deferred_undo.is_none() {
                         finish_tree_op(shell, None, window, cx);
@@ -1720,7 +1720,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 cx,
                             );
                         }
-                        Err(e) => show_batch_error(shell, e, cx),
+                        Err(e) => show_batch_error(shell, e, window, cx),
                     }
                     if deferred_undo.is_none() {
                         finish_tree_op(shell, None, window, cx);
@@ -1799,7 +1799,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             );
                         }
                         Ok(None) => {}
-                        Err(e) => show_batch_error(shell, e, cx),
+                        Err(e) => show_batch_error(shell, e, window, cx),
                     }
                     if deferred_undo.is_none() {
                         finish_tree_op(shell, after_close, window, cx);
@@ -2119,7 +2119,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             shell.show_toast(with_ai_err(applied.report(msg), ai_err.as_deref()), true, cx);
                             deferred_undo = applied.deferred_undo;
                         }
-                        Err(e) => show_batch_error(shell, e, cx),
+                        Err(e) => show_batch_error(shell, e, window, cx),
                     }
                     if deferred_undo.is_none() {
                         finish_tree_op(shell, None, window, cx);
@@ -2348,7 +2348,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             shell.show_toast(with_ai_err(msg, ai_err.as_deref()), applied.recorded_move, cx);
                             deferred_undo = applied.deferred_undo;
                         }
-                        Err(e) => show_batch_error(shell, e, cx),
+                        Err(e) => show_batch_error(shell, e, window, cx),
                     }
                     if deferred_undo.is_none() {
                         finish_tree_op(shell, None, window, cx);
@@ -2730,7 +2730,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             shell.show_toast(with_ai_err(applied.report(msg), ai_err.as_deref()), false, cx);
                         }
                         Err((batch, e)) => {
-                            shell.remap_after_rollback(&e, cx);
+                            shell.remap_after_rollback(&e, window, cx);
                             shell.tree_queue.restore_last_move(batch);
                             if let Some((ed_id, pending)) = index_origin
                                 && let Some(ed) =
@@ -2854,7 +2854,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             });
             set_active_task(this_shell, task);
         }
-        TreeOpJob::AiNewNote { write } => {
+        TreeOpJob::AiWrite { write } => {
             let task = cx.spawn_in(window, async move |this, cx| {
                 let apply = cx.background_executor().spawn(async move { write(ai_roots) }).await;
                 let _ = this.update_in(cx, |shell, window, cx| {

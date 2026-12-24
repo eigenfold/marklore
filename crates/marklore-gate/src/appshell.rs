@@ -433,7 +433,10 @@ impl Shell {
     }
 
     fn save_recent(&mut self) {
-        if let Err(e) = self.recent.save(&recent_path()) {
+        // A test run must not write over the list of the app installed on the same computer.
+        if !cfg!(test)
+            && let Err(e) = self.recent.save(&recent_path())
+        {
             crate::log(&format!("recent list not written: {e}"));
         }
         self.refresh_jump_list();

@@ -2801,6 +2801,8 @@ impl Editor {
             if let Some(f) = &mut self.find {
                 f.reveal = None;
             }
+            // A table that scrolled sideways to the match is painted already.
+            window.request_animation_frame();
             return;
         }
         if tries < incremental::MAX_FIND_REVEAL_TRIES {

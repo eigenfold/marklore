@@ -1066,7 +1066,8 @@ pub fn render_modal(
         .child(pane_content)
         .child(
             canvas(
-                move |bounds, window, _| {
+                move |_, window, _| {
+                    let bounds = scroll_handle.bounds();
                     *pane_bounds_sink.borrow_mut() = Some(bounds);
                     if let Some(target_key) = pending_scroll.borrow_mut().take()
                         && let Some(rb) = row_bounds_read.borrow().get(target_key).copied()
@@ -1087,7 +1088,7 @@ pub fn render_modal(
                 |_, _, _, _| {},
             )
             .absolute()
-            .inset_0(),
+            .size_0(),
         );
 
     let body = div()
