@@ -1786,14 +1786,27 @@ fn splice_regular(
             }
         }
     }
-    for plain in candidates(&write_with(origin, false), &write_with(node, false)) {
+    // One splice over two edits takes along the blank lines the writer puts between the blocks
+    // of an item, which make a tight list loose.
+    let kept_tight = |merged: String, before: &str, after: &str| {
+        let exact = |text: &str| matches!(crate::read::parse_blocks(text).as_slice(), [back] if back == node);
+        if !matches!(node, Block::List { .. } | Block::Details { .. }) || exact(&merged) {
+            return merged;
+        }
+        carried_over(source, before, after, Splice::Separate, pairing).into_iter()
+            .find(|apart| exact(apart) && crate::refdefs::same_definitions(&merged, apart))
+            .unwrap_or(merged)
+    };
+    let (before, after) = (write_with(origin, false), write_with(node, false));
+    for plain in candidates(&before, &after) {
         if reads_as(&plain, node) {
-            return Some(plain);
+            return Some(kept_tight(plain, &before, &after));
         }
     }
-    for merged in candidates(&write_block(origin), &write_block(node)) {
+    let (before, after) = (write_block(origin), write_block(node));
+    for merged in candidates(&before, &after) {
         if reads_as(&merged, node) {
-            return Some(merged);
+            return Some(kept_tight(merged, &before, &after));
         }
     }
     None
@@ -1993,6 +2006,22 @@ mod tests {
                 let Block::List { items, .. } = list else { panic!() };
                 items.remove(deleted);
                 assert_saved_link(&doc, &format!("{want}\n\n[go][r]").replace('\n', eol), "/one");
+            }
+        }
+    }
+
+    #[test]
+    fn edits_in_two_items_keep_a_list_with_code_right_under_text_tight() {
+        for eol in ["\n", "\r\n"] {
+            for (first, last) in [("- A", "- [r]: /url\n  _C_"), ("- [r]: /url\n  A", "- _C_")] {
+                let src = format!("{first}\n  ```\n  x\n  ```\n- B\n{last}\n\n[go][r]").replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                for item in [0, 1] {
+                    let path = crate::edit::TextPath { block: 0, steps: vec![Step::List(item, 0)], cell: None };
+                    doc.insert_text(&crate::edit::Caret { path, at: 1 }, "!");
+                }
+                assert_saved_link(&doc, &src.replace('A', "A!").replace('B', "B!"), "/url");
+                assert_eq!(crate::Document::open(&doc.save()).blocks[0].block, doc.blocks[0].block);
             }
         }
     }
