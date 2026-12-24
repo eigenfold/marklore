@@ -393,7 +393,8 @@ mod suite {
         ix.folder = Some(info);
         let mut sub_info = SubfolderInfo::new(sub_dir.clone());
         sub_info.status = LoadStatus::Ready;
-        ix.subfolders.insert(sub_dir.clone(), sub_info);
+        let sub_key = marklore_core::backlinks::path_key(&sub_dir);
+        ix.subfolders.insert(sub_key.clone(), sub_info);
 
         // Saving the index itself does not invalidate sibling/other caches.
         assert!(!ix.apply_library_changes(&idx_file, &[LibraryChange::Notes(vec![idx_file.clone()])]));
@@ -408,18 +409,18 @@ mod suite {
         assert!(!f.excerpts.contains_key("own:sec1.md"));
         assert!(!f.asked.contains("own:sec1.md"));
         assert!(f.excerpts.contains_key(&path_lower(&other_note)));
-        assert!(!ix.subfolders.get(&sub_dir).unwrap().stale);
+        assert!(!ix.subfolders.get(&sub_key).unwrap().stale);
 
         // Saving a subfolder note invalidates its excerpt and subfolder cache.
         ix.folder.as_mut().unwrap().stale = false;
         assert!(ix.apply_library_changes(&idx_file, &[LibraryChange::Notes(vec![sub_note.clone()])]));
         assert!(!ix.folder.as_ref().unwrap().excerpts.contains_key(&path_lower(&sub_note)));
-        assert!(ix.subfolders.get(&sub_dir).unwrap().stale);
+        assert!(ix.subfolders.get(&sub_key).unwrap().stale);
 
         // Folder change on a sibling folder marks subfolder stale when matching, and full All clears all.
-        ix.subfolders.get_mut(&sub_dir).unwrap().stale = false;
+        ix.subfolders.get_mut(&sub_key).unwrap().stale = false;
         assert!(ix.apply_library_changes(&idx_file, &[LibraryChange::Folders(vec![sub_dir.clone()])]));
-        assert!(ix.subfolders.get(&sub_dir).unwrap().stale);
+        assert!(ix.subfolders.get(&sub_key).unwrap().stale);
         assert!(ix.apply_library_changes(&idx_file, &[LibraryChange::All]));
         assert!(ix.folder.as_ref().unwrap().excerpts.is_empty());
         assert!(ix.folder.as_ref().unwrap().asked.is_empty());
@@ -1004,6 +1005,21 @@ mod suite {
         };
         assert_eq!(subfolder_count_and_empty(0, Some(2), true, Some(&fresh_dir), &none), (3, false));
 
+        // Subfolder cache uses case-insensitive path keys.
+        let mut ix = IndexViewState::new();
+        let upper = PathBuf::from("/kb/Sub");
+        let lower_dir = PathBuf::from("/kb/sub");
+        let mut sub_info = SubfolderInfo::new(upper.clone());
+        sub_info.status = LoadStatus::Ready;
+        ix.subfolders.insert(marklore_core::backlinks::path_key(&upper), sub_info);
+        assert!(ix.subfolders.contains_key(&marklore_core::backlinks::path_key(&lower_dir)));
+        assert_eq!(ix.subfolders.len(), 1);
+        assert!(ix.apply_library_changes(
+            &PathBuf::from("/kb/_目录.md"),
+            &[LibraryChange::Folders(vec![lower_dir.clone()])],
+        ));
+        assert!(ix.subfolders[&marklore_core::backlinks::path_key(&upper)].stale);
+
         assert_eq!(row_modality_flags(true, false, false), (true, false));
         assert_eq!(row_modality_flags(false, false, false), (false, true));
         assert_eq!(row_modality_flags(false, true, false), (true, true));
@@ -1079,7 +1095,7 @@ mod suite {
             snap.info.excerpts.get("own:a.md").map(String::as_str),
             Some("Alpha body.")
         );
-        assert!(snap.subfolders.contains_key(&lib.join("Sub")));
+        assert!(snap.subfolders.contains_key(&marklore_core::backlinks::path_key(&lib.join("Sub"))));
 
         // Outside paths must be rejected by resolve_library_path.
         assert!(resolve_library_path(Some(&lib), &outside_note).is_none());
@@ -1171,7 +1187,8 @@ mod suite {
             open_note_prefixes: HashMap::new(),
             open_index_texts: HashMap::new(),
         });
-        let sub_prepped = snap.subfolders.get(&sub_dir).unwrap();
+        let sub_key = marklore_core::backlinks::path_key(&sub_dir);
+        let sub_prepped = snap.subfolders.get(&sub_key).unwrap();
         assert_eq!(sub_prepped.seeded_tree_gen, Some(42));
         assert!(sub_prepped.stale, "refreshing flag must mark seeded subfolder stale");
         assert_eq!(
@@ -1187,23 +1204,23 @@ mod suite {
         let mut ix = IndexViewState::new();
         ix.folder = Some(snap.info);
         ix.subfolders = snap.subfolders;
-        ix.subfolders.get_mut(&sub_dir).unwrap().stale = false;
+        ix.subfolders.get_mut(&sub_key).unwrap().stale = false;
         assert!(!ix.invalidate_if_tree_cache_stale(&sub_dir, Some(42)));
-        assert!(!ix.subfolders.get(&sub_dir).unwrap().stale);
+        assert!(!ix.subfolders.get(&sub_key).unwrap().stale);
         assert!(ix.invalidate_if_tree_cache_stale(&sub_dir, Some(43)));
-        assert!(ix.subfolders.get(&sub_dir).unwrap().stale);
+        assert!(ix.subfolders.get(&sub_key).unwrap().stale);
         assert!(ix.folder.as_ref().unwrap().children[0].page_count.is_none());
 
         ix.folder.as_mut().unwrap().stale = false;
         ix.folder.as_mut().unwrap().children[0].page_count = Some(0);
-        ix.subfolders.get_mut(&sub_dir).unwrap().stale = false;
+        ix.subfolders.get_mut(&sub_key).unwrap().stale = false;
         assert!(ix.apply_library_changes(
             &base.join("_目录.md"),
             &[LibraryChange::Notes(vec![sub_dir.join("SUMMARY.md")])]
         ));
         assert!(ix.folder.as_ref().unwrap().stale);
         assert!(ix.folder.as_ref().unwrap().children[0].page_count.is_none());
-        assert!(ix.subfolders.get(&sub_dir).unwrap().stale);
+        assert!(ix.subfolders.get(&sub_key).unwrap().stale);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1275,7 +1292,7 @@ mod suite {
             snap.info.excerpts.get("own:中文笔记.md").map(String::as_str),
             Some("正文摘要。")
         );
-        assert!(snap.subfolders.contains_key(&sub_cjk));
+        assert!(snap.subfolders.contains_key(&marklore_core::backlinks::path_key(&sub_cjk)));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1660,7 +1677,7 @@ mod suite {
             snap.info.excerpts.get(&path_lower(&plain.join("a.md"))).map(String::as_str),
             Some("Alpha excerpt.")
         );
-        assert!(snap.subfolders.contains_key(&sub));
+        assert!(snap.subfolders.contains_key(&marklore_core::backlinks::path_key(&sub)));
         assert_eq!(
             snap.info.excerpts.get(&path_lower(&sub.join("b.md"))).map(String::as_str),
             Some("Beta excerpt.")
@@ -2139,12 +2156,13 @@ mod suite {
         let mut ix = IndexViewState::new();
         let mut sub_info = SubfolderInfo::new(sub.clone());
         sub_info.status = LoadStatus::Ready;
-        ix.subfolders.insert(sub.clone(), sub_info);
+        let sub_key = marklore_core::backlinks::path_key(&sub);
+        ix.subfolders.insert(sub_key.clone(), sub_info);
         assert!(ix.apply_library_changes(
             &idx_path,
             &[crate::backlinks::LibraryChange::Folders(restored_folders)],
         ));
-        assert!(ix.subfolders[&sub].stale);
+        assert!(ix.subfolders[&sub_key].stale);
 
         let reloaded = list_folder_sync(Some(&root), &sub, true, None, None, None).unwrap();
         assert!(!reloaded.has_case_temps);

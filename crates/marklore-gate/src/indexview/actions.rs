@@ -380,7 +380,11 @@ pub(super) fn toggle_index_fold(this_ed: &mut Editor, fold_key: &str, default_cl
     );
     if !next_closed
         && let Some(dir) = child_folder
-        && this_ed.index_view.as_ref().and_then(|ix| ix.subfolders.get(&dir)).is_none_or(|s| s.stale)
+        && this_ed
+            .index_view
+            .as_ref()
+            .and_then(|ix| ix.subfolders.get(&marklore_core::backlinks::path_key(&dir)))
+            .is_none_or(|s| s.stale)
     {
         load::start_subfolder_load(this_ed, dir, cx);
     }
