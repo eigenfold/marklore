@@ -1729,7 +1729,10 @@ pub(super) fn try_reparsed_quote(
     let (prev_qdepth, prev_rdepth) = (ctx.footnotes.quote_depth, ctx.footnotes.quote_reparse_depth);
     ctx.footnotes.quote_depth = prev_qdepth.saturating_add(layers);
     ctx.footnotes.quote_reparse_depth = prev_rdepth + 1;
-    let labels: HashSet<usize> = if has_outer_label
+    let labels: HashSet<usize> = if inner.contains("<div class=\"columns\">") {
+        // `container_folds` reads no quote that holds columns.
+        (*super::markdown_labels(&prep, &inner_events, &columns, &ctx.footnotes)).clone()
+    } else if has_outer_label
         && ctx.footnotes.inline_depth == 0
         && ctx.footnotes.quote_depth <= crate::quote::MAX_QUOTE_DEPTH
     {
@@ -3328,6 +3331,21 @@ mod tests {
             "</blockquote>\n".repeat(9),
         );
         assert_eq!(article_of(&over), expected_over);
+    }
+
+    #[test]
+    fn a_fold_beside_columns_in_a_quote_keeps_its_markdown_label() {
+        let columns = "<div class=\"columns\">\n<div class=\"column\">\n\nLeft\n\n</div>\n</div>\n";
+        let columns_html = "<div class=\"columns\">\n<div class=\"column\">\n<p>Left</p>\n</div>\n</div>\n";
+        let fold = markdown_fold("x < y");
+        let fold_html = "<details data-export-fold=\"\">\n<summary>x &lt; y</summary>\n<p>Body</p>\n</details>\n";
+        for (inner, html) in [
+            (format!("{columns}\n{fold}"), format!("{columns_html}{fold_html}")),
+            (format!("{fold}\n{columns}"), format!("{fold_html}{columns_html}")),
+        ] {
+            let md: String = inner.lines().map(|line| format!("> {line}\n")).collect();
+            assert_eq!(article_of(&md), format!("<article><blockquote>\n{html}</blockquote>\n"), "{md}");
+        }
     }
 
     #[test]
