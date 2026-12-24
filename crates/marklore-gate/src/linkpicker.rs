@@ -13,7 +13,7 @@ use gpui::{
 #[cfg(test)]
 use gpui::point;
 use marklore_core::backlinks::{
-    LinkPickerItem, LinkPickerKind, LinkPickerNote, filter_link_picker, merge_live_self_target,
+    LinkPickerItem, LinkPickerKind, LinkPickerNote, encode_link_path, filter_link_picker, merge_live_self_target,
 };
 
 use crate::editor::Editor;
@@ -26,6 +26,8 @@ pub struct LinkPickerState {
     pub targets: Vec<LinkPickerNote>,
     pub items: Vec<LinkPickerItem>,
     pub active: Option<usize>,
+    /// The label the last choice put in the insert form: the next one may replace it.
+    pub(crate) filled_label: Option<String>,
     pub scroll: ScrollHandle,
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     #[cfg(feature = "shot")]
@@ -39,6 +41,7 @@ impl Default for LinkPickerState {
             targets: Vec::new(),
             items: Vec::new(),
             active: None,
+            filled_label: None,
             scroll: ScrollHandle::new(),
             bounds: Rc::new(Cell::new(None)),
             #[cfg(feature = "shot")]
@@ -127,7 +130,20 @@ impl Editor {
             vec![live_self]
         };
         self.link_picker.targets = targets;
+        self.link_picker.filled_label = None;
         self.refresh_link_picker(cx);
+    }
+
+    /// The target in the link field. The `#` that lists the headings of a note
+    /// is not part of it when no heading follows.
+    pub(crate) fn link_field_target(&self, cx: &gpui::App) -> String {
+        let text = self.link_input.read(cx).committed_text();
+        let text = text.trim();
+        let note = text.strip_suffix('#').filter(|note| {
+            !note.is_empty()
+                && self.link_picker.targets.iter().any(|n| !n.unavailable && encode_link_path(&n.rel) == *note)
+        });
+        note.unwrap_or(text).to_string()
     }
 
     pub(crate) fn refresh_link_picker(&mut self, cx: &mut Context<Self>) {
@@ -187,10 +203,10 @@ impl Editor {
         if item.kind == LinkPickerKind::Note && current_val != item.href {
             let with_hash = format!("{}#", item.href);
             self.link_input.update(cx, |inp, cx| inp.set_text(&with_hash, cx));
+            self.fill_toolbar_link_label(item.title.as_ref(), cx);
             self.refresh_link_picker(cx);
             if !self.link_picker.open || self.link_picker.items.is_empty() {
                 self.link_input.update(cx, |inp, cx| inp.set_text(&item.href, cx));
-                self.fill_toolbar_link_label(item.title.as_ref(), cx);
                 self.close_link_picker(cx);
             }
             return;
@@ -880,6 +896,66 @@ mod tests {
         let mixed_anchor = filter_link_picker(&targets, "第一章 导论.md#ÄPFEL");
         assert_eq!(mixed_anchor.len(), 1);
         assert_eq!(mixed_anchor[0].title, "Äpfel Section");
+    }
+
+    /// A note with headings, chosen and confirmed: a link to the note itself, with
+    /// its name as the label, unless one of its headings is chosen after it.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_note_confirmed_without_a_heading_links_to_the_note() {
+        use crate::find::FindInputEvent;
+        use marklore_core::backlinks::{AnchorInfo, AnchorKind};
+        use marklore_core::edit::{Caret, TextPath};
+
+        // (in the insert form, typed, rows chosen one after the other, link written)
+        for (in_form, typed, chosen, link) in [
+            (false, "my", 1, "[Body](my%20guide.md)"),
+            (false, "my", 2, "[Body](my%20guide.md#intro)"),
+            (false, "#", 0, "[Body](#)"),
+            (true, "my", 1, "[my guide](my%20guide.md)"),
+            (true, "my", 2, "[Intro](my%20guide.md#intro)"),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let (ed, vcx) = cx.add_window_view(|_, cx| {
+                let style = crate::editor::state_tests::test_style();
+                Editor::from_text("/lib/hub.md".into(), "Body word.\n".into(), None, style, "test", 100, Default::default(), cx)
+            });
+            vcx.simulate_resize(size(px(1000.0), px(800.0)));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    e.caret = Caret { path: TextPath::top(0), at: 4 };
+                    if in_form {
+                        e.open_toolbar_form_by_name("link", w, cx).unwrap();
+                    } else {
+                        e.anchor = Some(Caret { path: TextPath::top(0), at: 0 });
+                        assert!(e.open_link_box(w, cx));
+                    }
+                    e.link_picker.targets = vec![LinkPickerNote {
+                        name: "my guide.md".into(),
+                        rel: "my guide.md".into(),
+                        anchors: vec![AnchorInfo {
+                            id: "intro".into(),
+                            kind: AnchorKind::Heading,
+                            level: 1,
+                            label: "Intro".into(),
+                            heading: None,
+                        }],
+                        unavailable: false,
+                    }];
+                    e.link_input.update(cx, |inp, cx| inp.set_text(typed, cx));
+                    e.refresh_link_picker(cx);
+                    for _ in 0..chosen {
+                        e.choose_link_picker(0, w, cx);
+                    }
+                    e.on_link_input_event(FindInputEvent::Submit, w, cx);
+                })
+            });
+            vcx.run_until_parked();
+            let text = ed.read_with(vcx, |e, _| e.note_text());
+            assert!(text.contains(link), "{link}: {text}");
+        }
     }
 
     #[cfg(feature = "shot")]

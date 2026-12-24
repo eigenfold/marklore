@@ -307,7 +307,7 @@ impl Editor {
             return;
         };
         self.close_link_picker(cx);
-        let href = self.link_input.read(cx).committed_text().trim().to_string();
+        let href = self.link_field_target(cx);
         if href.is_empty() {
             if state.target.existing {
                 self.apply_remove_link(&state.target.path, state.target.range, cx);
