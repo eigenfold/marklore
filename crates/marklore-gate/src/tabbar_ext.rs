@@ -1626,9 +1626,6 @@ impl Shell {
                 self.ungroup_tabs(&gid, window, cx);
             }
             TabMenuAction::ExportGroup(gid) => {
-                if let Some(e) = self.load_lazy_tabs(Some(&gid), window, cx) {
-                    self.show_toast(e, false, cx);
-                }
                 self.open_multi_export_group(&gid, window, cx);
             }
             TabMenuAction::CloseGroup(gid) => {
