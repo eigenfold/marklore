@@ -574,6 +574,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 已复制指向“{}”的链接	Copied a link to “{}”
 已复制文件路径	File path copied
 已复制，粘贴到 AI 的对话里	Copied: paste it into the AI's chat
+已复制；有标记的笔记还没有保存，请先保存	Copied. A marked note has unsaved changes; save it first
 已存为标记，{} 条待处理	Mark saved; {} waiting
 已完成 → 待办	Done → To-do
 已导出 {note_count} 篇笔记到 HTML 文件夹“{name}”	Exported {note_count} note(s) to HTML folder “{name}”
@@ -951,6 +952,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 有新版本 v{version}：设置 → 系统与更新 → 版本	v{version} is out: Settings → System & updates → Version
 有未保存修改的笔记不改：{}	Notes with unsaved changes are left as they are: {}
 有未保存的笔记	You have unsaved notes
+有标记的笔记还没有保存，请先保存	A marked note has unsaved changes; save it first
 服务器：{command}	Server: {command}
 服务器：{command} {args}	Server: {command} {args}
 未下载，暂用系统字体	Not downloaded; system fonts for now
