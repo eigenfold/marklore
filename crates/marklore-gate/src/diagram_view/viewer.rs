@@ -817,7 +817,9 @@ impl gpui::Render for ViewerView {
             )
             .on_scroll(cx.listener(|v, ev: &ScrollEvent, window, cx| {
                 cx.stop_propagation();
-                let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+                // Three lines of 20 px a notch, also where a notch is a whole screen.
+                let page = size(px(60.0), px(60.0));
+                let dy = f32::from(crate::smooth_scroll::wheel_px(ev.delta, px(20.0), page).y);
                 if dy != 0.0 {
                     let step = if crate::keys::primary_or_ctrl(&ev.modifiers) { 0.01 } else { 0.0015 };
                     let animate = crate::motion::enabled(cx);

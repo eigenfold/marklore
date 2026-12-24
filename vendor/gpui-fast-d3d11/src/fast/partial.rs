@@ -149,7 +149,7 @@ impl DirectXAtlas {
     /// The tiles uploaded since this was last called; `None` when they are
     /// not all known.
     pub(crate) fn take_uploads(&self) -> Option<HashSet<(AtlasTextureId, u32)>> {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let uploads = &mut state.backend.fast_partial_uploads;
         let tiles = std::mem::take(&mut uploads.tiles);
         (!std::mem::take(&mut uploads.lost)).then_some(tiles)

@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Entity, ListState, MouseButton, MouseMoveEvent,
-    Pixels, Point, ScrollDelta, ScrollEvent, WeakEntity, Window, canvas, div, linear_color_stop,
+    Pixels, Point, ScrollEvent, WeakEntity, Window, canvas, div, linear_color_stop,
     linear_gradient, list, point, px, size,
 };
 use marklore_core::edit::TextPath;
@@ -448,10 +448,7 @@ impl NotePeek {
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_scroll(peek_entity_listener(&peek_weak, |ent, ev: &ScrollEvent, _, cx| {
             if ev.modifiers.control || ev.modifiers.platform {
-                let dy = match ev.delta {
-                    ScrollDelta::Lines(pt) => pt.y,
-                    ScrollDelta::Pixels(pt) => f32::from(pt.y),
-                };
+                let dy = f32::from(ev.delta.pixel_delta(px(1.0)).y);
                 if dy.abs() > 0.01 {
                     let delta = if dy > 0.0 { 10 } else { -10 };
                     ent.update(cx, |pk, cx| pk.zoom(delta, cx));
@@ -1538,7 +1535,7 @@ mod tests {
         let (before, row) = end(vcx);
         assert!(near(row, held.y), "the drag starts at the pointer");
         let wheel = |lines: f32| PlatformInput::Scroll(ScrollEvent {
-            position: held, delta: ScrollDelta::Lines(point(0.0, lines)),
+            position: held, delta: gpui::ScrollDelta::Lines(point(0.0, lines)),
             modifiers: gpui::Modifiers::default(), touch_phase: TouchPhase::Moved, source: Default::default(),
         });
         let glide = |vcx: &mut gpui::VisualTestContext| {

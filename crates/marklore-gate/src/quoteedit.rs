@@ -164,7 +164,6 @@ impl DragState {
     pub(crate) fn row_ys_stale(
         &self,
         list: &gpui::ListState,
-        block_count: usize,
         dpr: f32,
     ) -> bool {
         let eff_dpr = if dpr > 0.0 {
@@ -174,10 +173,8 @@ impl DragState {
         } else {
             1.0
         };
-        let visible = list.laid_out_item_range();
-        let keep_range =
-            visible.start.saturating_sub(8)..visible.end.saturating_add(8).min(block_count);
-        for ix in visible {
+        let kept = list.retained_item_range();
+        for ix in list.laid_out_item_range() {
             if let Some((y, _)) = list.item_span_snapped_untracked(ix, eff_dpr)
                 && self.row_ys.get(&ix) != Some(&y)
             {
@@ -185,7 +182,7 @@ impl DragState {
             }
         }
         for (&ix, &old_y) in &self.row_ys {
-            if !keep_range.contains(&ix)
+            if !kept.contains(&ix)
                 || list
                     .item_span_snapped_untracked(ix, eff_dpr)
                     .is_some_and(|(y, _)| y != old_y)
@@ -2652,14 +2649,15 @@ fn pick_reading_pin_candidate(candidates: &[(TextPath, Pixels)], view_top: Pixel
     best.cloned()
 }
 
+/// Where the rows painted are now. `kept` are those the list's scroll layer holds:
+/// one of them can come into view without being painted again.
 fn compute_after_paint_row_sync(
     visible: std::ops::Range<usize>,
-    block_count: usize,
+    kept: std::ops::Range<usize>,
     fresh: &std::collections::HashSet<usize>,
     prev_ys: &std::collections::HashMap<usize, Pixels>,
     mut row_y: impl FnMut(usize) -> Option<Pixels>,
 ) -> (std::collections::HashMap<usize, Pixels>, std::collections::HashMap<usize, Pixels>) {
-    let keep_range = visible.start.saturating_sub(8)..visible.end.saturating_add(8).min(block_count);
     let mut candidates: Vec<usize> = visible.clone().collect();
     for &ix in fresh {
         if !visible.contains(&ix) {
@@ -2667,7 +2665,7 @@ fn compute_after_paint_row_sync(
         }
     }
     for &ix in prev_ys.keys() {
-        if !visible.contains(&ix) && !fresh.contains(&ix) && keep_range.contains(&ix) {
+        if !visible.contains(&ix) && !fresh.contains(&ix) && kept.contains(&ix) {
             candidates.push(ix);
         }
     }
@@ -2789,7 +2787,7 @@ impl Editor {
             let fresh = std::mem::take(&mut *self.drag_state().fresh_blocks.borrow_mut());
             let (next_ys, next_deltas) = compute_after_paint_row_sync(
                 visible,
-                self.doc.blocks.len(),
+                self.list.retained_item_range(),
                 &fresh,
                 &self.drag_state().row_ys,
                 |ix| self.list.item_span_snapped_untracked(ix, dpr).map(|(y, _)| y),
@@ -3093,13 +3091,13 @@ mod tests {
         use super::compute_after_paint_row_sync;
 
         let prev_ys = HashMap::from([
-            (0usize, px(10.0)),   // evicted (> 8 before visible 10..12)
+            (0usize, px(10.0)),   // evicted (not in the layer's 2..20)
             (9usize, px(100.0)),  // overscan retained
             (10usize, px(200.0)), // visible retained
             (11usize, px(300.0)), // visible freshly painted
         ]);
         let fresh = HashSet::from([11usize, 12usize]); // 12 is newly overscan-painted
-        let (next_ys, deltas) = compute_after_paint_row_sync(10..12, 20, &fresh, &prev_ys, |ix| match ix {
+        let (next_ys, deltas) = compute_after_paint_row_sync(10..12, 2..20, &fresh, &prev_ys, |ix| match ix {
             9 => Some(px(60.0)),
             10 => Some(px(160.0)),
             11 => Some(px(260.0)),

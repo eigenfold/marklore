@@ -31,7 +31,7 @@ use windows::Win32::{
 use crate::{
     D3D11Renderer as DirectXRenderer,
     directx_renderer::{
-        BUFFER_COUNT, RENDER_TARGET_FORMAT, create_depth_stencil_texture_and_view,
+        BUFFER_COUNT, RENDER_TARGET_FORMAT, clear_color, create_depth_stencil_texture_and_view,
         create_render_target_and_its_view, create_swap_chain_for_composition,
     },
     fast::frame::FrameState,
@@ -92,7 +92,7 @@ pub fn draw(
     surface.resize(renderer, width, height)?;
 
     lend(renderer, surface)?;
-    let drawn = renderer.render(scene, WindowBackgroundAppearance::Transparent);
+    let drawn = renderer.render(scene, clear_color(WindowBackgroundAppearance::Transparent));
     lend(renderer, surface)?;
     drawn?;
     unsafe { surface.swap_chain.Present(0, DXGI_PRESENT(0)) }
@@ -188,8 +188,12 @@ impl Surface {
     }
 
     fn make_views(&mut self, device: &ID3D11Device) -> Result<()> {
-        let (render_target, render_target_view) =
-            create_render_target_and_its_view(&self.swap_chain, device)?;
+        let (render_target, render_target_view) = create_render_target_and_its_view(
+            Some(&self.swap_chain),
+            device,
+            self.width,
+            self.height,
+        )?;
         let (depth_stencil_texture, depth_stencil_view) =
             create_depth_stencil_texture_and_view(device, self.width, self.height)?;
         self.render_target = Some(render_target);

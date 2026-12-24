@@ -1,4 +1,5 @@
-﻿//! marklore patch (vendor/PATCHES.md): which display refresh each present
+// Modified by Longbridge for gpui-fast.
+//! marklore patch (vendor/PATCHES.md): which display refresh each present
 //! reached, read from the swap chain's frame statistics right after it, so an
 //! app can tell frames shown late or twice from frames drawn late.
 
@@ -172,6 +173,7 @@ pub fn last_present_count() -> u32 {
     LAST_PRESENT_COUNT.load(Ordering::Acquire)
 }
 
+/// When the last present of any window returned, or 0 before the first.
 pub fn last_present_qpc() -> i64 {
     LAST_PRESENT_QPC.load(Ordering::Acquire)
 }

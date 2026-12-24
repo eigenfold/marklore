@@ -1,5 +1,8 @@
+// Modified by Longbridge for gpui-fast.
 #[cfg(feature = "d3d11")]
-pub(crate) use gpui_d3d11::{D3D11Renderer as GraphicsRenderer, D3D11Session as GraphicsSession};
+pub(crate) use gpui_renderer_d3d11::{
+    D3D11Renderer as GraphicsRenderer, D3D11Session as GraphicsSession,
+};
 
 #[cfg(not(feature = "d3d11"))]
 pub(crate) use unavailable::{GraphicsRenderer, GraphicsSession};
@@ -12,7 +15,7 @@ mod unavailable {
     use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance};
     use windows::Win32::Foundation::HWND;
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone)]
     pub(crate) enum GraphicsSession {}
 
     impl GraphicsSession {

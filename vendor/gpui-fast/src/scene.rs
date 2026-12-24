@@ -10,12 +10,15 @@ use crate::{
     NativeViewId, Path, PathTiles, Pixels, Point, Radians, RenderImage, ScaledPixels, Size,
     TimedTransformation, bounds_tree::BoundsTree, point,
 };
-use scheduler::Instant;
+use gpui_scheduler::Instant;
 use smallvec::SmallVec;
 use std::{
     collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, sync::Arc,
     time::Duration,
 };
+
+#[path = "fast/layer_primitives.rs"]
+mod fast_layer_primitives;
 
 #[expect(missing_docs)]
 pub type DrawOrder = u32;
@@ -70,6 +73,7 @@ pub struct Scene {
     animations: Vec<SpriteAnimation>,
     pub(crate) image_animations: Vec<ImageAnimation>,
     pub(crate) sort_scratch: crate::fast::scene::SortScratch,
+    pub(crate) fast_purpose: crate::fast::scene::ScenePurpose,
     pub(crate) fast_rounded_clip: crate::fast::rounded_clip::SceneClips,
     pub(crate) fast_quad_pieces: Option<smallvec::SmallVec<[Quad; 5]>>,
     pub layers: crate::fast::layers::scene::SceneLayers,
@@ -267,14 +271,7 @@ impl Scene {
         }
         let order =
             crate::fast::beyond_window::bands::order(self, layer.bounds, layer.primitives[0].start);
-        for index in layer.primitives.into_iter().flatten() {
-            // fast: the painted primitive keeps its draw order too (fast::layers reads it).
-            if let PaintOperation::Primitive(primitive) = &mut self.paint_operations[index] {
-                crate::fast::scene::set_draw_order(primitive, order);
-                let primitive = primitive.clone();
-                self.push_primitive(primitive, order);
-            }
-        }
+        crate::scene::fast_layer_primitives::push_layer_primitives(self, layer, order);
     }
 
     /// Inserts a layer that a native view was painted in.
@@ -337,20 +334,7 @@ impl Scene {
             return false;
         }
 
-        let kind = primitive.kind();
-        if let Some(&layer) = self.layer_stack.last()
-            && let Some(layer) = self.pending_layers.get_mut(layer)
-        {
-            layer.bounds = layer.bounds.join(&clipped_bounds);
-            layer.max_kind = layer.max_kind.max(kind);
-            layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
-            let index = self.paint_operations.len();
-            match layer.primitives.last_mut() {
-                Some(range) if range.end == index => range.end += 1,
-                _ => layer.primitives.push(index..index + 1),
-            }
-        } else {
+        if !crate::scene::fast_layer_primitives::record(self, primitive.kind(), clipped_bounds) {
             let order = crate::fast::beyond_window::bands::order(
                 self,
                 clipped_bounds,
@@ -392,7 +376,7 @@ impl Scene {
             .push(PaintOperation::Primitive(Primitive::Quad(quad)));
     }
 
-    fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
+    pub(crate) fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
             Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
@@ -607,7 +591,12 @@ impl PrimitiveKind {
             Self::MonochromeSprite => Self::Underline,
             Self::SubpixelSprite => Self::MonochromeSprite,
             Self::PolychromeSprite => Self::SubpixelSprite,
-            kind => kind,
+            kind @ (Self::Shadow
+            | Self::Quad
+            | Self::Path
+            | Self::Underline
+            | Self::Surface
+            | Self::NativeView) => kind,
         }
     }
 }
@@ -667,7 +656,13 @@ impl Primitive {
         match self {
             Primitive::MonochromeSprite(sprite) => sprite.transformation,
             Primitive::SubpixelSprite(sprite) => sprite.transformation,
-            _ => TransformationMatrix::unit(),
+            Primitive::Shadow(_)
+            | Primitive::Quad(_)
+            | Primitive::Path(_)
+            | Primitive::Underline(_)
+            | Primitive::PolychromeSprite(_)
+            | Primitive::Surface(_)
+            | Primitive::NativeView(_) => TransformationMatrix::unit(),
         }
     }
 
@@ -1023,7 +1018,10 @@ impl From<Quad> for Primitive {
 #[expect(missing_docs)]
 pub struct Underline {
     pub order: DrawOrder,
-    pub pad: u32, // align to 8 bytes
+    /// The requested thickness in device pixels, before `thickness` is rounded to whole device
+    /// pixels. A wavy underline's period and amplitude scale with it, so the wave keeps its
+    /// logical size at every scale factor.
+    pub wave_thickness: ScaledPixels,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
@@ -1586,7 +1584,7 @@ mod tests {
     fn underline(x: f32) -> Underline {
         Underline {
             order: 0,
-            pad: 0,
+            wave_thickness: ScaledPixels(1.),
             bounds: square(x),
             content_mask: ContentMask { bounds: square(x) },
             color: Hsla::default(),

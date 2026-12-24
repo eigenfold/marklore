@@ -11,10 +11,10 @@ use crate::{
     TextOverflow, TextRenderingMode, TextRun, TextStyle, TruncateFrom, UnderlineStyle, WhiteSpace,
     Window, WindowTextSystem, WrappedLine,
 };
+use gpui_scheduler::Instant;
 use gpui_util::ResultExt as _;
 use gpui_util::collections::{FxHashMap, FxHashSet, FxHasher};
 use parking_lot::Mutex;
-use scheduler::Instant;
 use smallvec::SmallVec;
 use std::{
     any::Any,
@@ -1148,7 +1148,11 @@ impl BackgroundTextShaper {
             return;
         }
         let mut font_runs = Vec::with_capacity(runs.len());
-        crate::text_system::collect_font_runs(&self.text_system, runs, &mut font_runs);
+        crate::text_system::collect_font_runs(
+            |font| self.text_system.resolve_font(font),
+            runs,
+            &mut font_runs,
+        );
         if font_runs.is_empty() {
             return;
         }
@@ -1187,7 +1191,11 @@ impl BackgroundTextShaper {
             return;
         }
         let mut font_runs = Vec::with_capacity(runs.len());
-        crate::text_system::collect_font_runs(&self.text_system, runs, &mut font_runs);
+        crate::text_system::collect_font_runs(
+            |font| self.text_system.resolve_font(font),
+            runs,
+            &mut font_runs,
+        );
         if font_runs.is_empty() {
             return;
         }
