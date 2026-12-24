@@ -417,7 +417,8 @@ impl Editor {
     }
 
     /// Enter in a cell: the start of the cell below; in the last row a row
-    /// is added after it first (`cellBelow`, `addRowAfter`).
+    /// is added after it first (`cellBelow`, `addRowAfter`): in a sorted
+    /// table, after the last row as written, not after the row shown last.
     pub(crate) fn cell_below(&mut self, cx: &mut Context<Self>) {
         let here = self.caret.path.clone();
         let table = table_of(&here);
@@ -431,9 +432,9 @@ impl Editor {
             return;
         }
         self.checkpoint_isolated();
-        if self.doc.edit_table(&table, r, c, TableEdit::AddRowAfter) {
+        if self.doc.edit_table(&table, rows - 1, c, TableEdit::AddRowAfter) {
             self.anchor = None;
-            self.caret = Caret { path: in_cell(&here, r + 1, c), at: 0 };
+            self.caret = Caret { path: in_cell(&here, rows, c), at: 0 };
             self.edited(here.block, cx);
         }
     }
@@ -1073,6 +1074,34 @@ mod tests {
         assert_eq!(cells[2][1].text, "1");
         assert_eq!(cells[3][0].text, "X");
         assert_eq!(cells[3][1].text, "X");
+    }
+
+    /// Sorted by its first column the table shows 1, 2, 3, so the row shown
+    /// last is the first one written.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn enter_in_the_last_shown_row_adds_a_row_at_the_end_as_written() {
+        let source = "| N | M |\n| --- | --- |\n| 3 | c |\n| 1 | a |\n| 2 | b |\n";
+        let mut cx = gpui::TestAppContext::single();
+        for (sorted, last_shown) in [(true, 1), (false, 3)] {
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        if sorted {
+                            e.sort_table(&TextPath::top(0), 0, cx);
+                            assert_eq!(e.sorted_order(&TextPath::top(0)), Some(vec![1, 2, 0]));
+                        }
+                        e.caret = Caret { path: TextPath { cell: Some((last_shown, 1)), ..TextPath::top(0) }, at: 0 };
+                        e.cell_below(cx);
+                        assert_eq!(e.doc.save(), format!("{source}|   |   |\n"), "sorted: {sorted}");
+                        assert_eq!(e.caret.path.cell, Some((4, 1)), "sorted: {sorted}");
+                    });
+                })
+                .unwrap();
+        }
     }
 
     #[test]
