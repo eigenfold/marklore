@@ -846,10 +846,16 @@ impl<'a> ExportContext<'a> {
     }
 
     /// Stands `msg` in for a picture whose file is too large or cannot be read.
-    /// These come before the other warnings, in their own order: the message
-    /// after an export quotes only the first.
     fn leave_out_image(&mut self, msg: String) -> String {
-        let html = format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&msg));
+        let shown = msg.clone();
+        self.leave_out_image_as(msg, &shown)
+    }
+
+    /// Notes with `msg`, which names its file, that a picture is left out; the
+    /// page has `shown` in its place. These come before the other warnings, in
+    /// their own order: the message after an export quotes only the first.
+    fn leave_out_image_as(&mut self, msg: String, shown: &str) -> String {
+        let html = format!(r#"<span class="export-image-note">{}</span>"#, escape_html(shown));
         let msg = self.labelled(msg);
         self.warnings.insert(self.left_out_images, msg);
         self.left_out_images += 1;
@@ -862,13 +868,13 @@ impl<'a> ExportContext<'a> {
         height: Option<&str>,
     ) -> Result<String, ExportError> {
         if is_unc_target(&spec.src) {
-            let label = if spec.alt.is_empty() {
-                tf!("暂不支持网络共享路径图片：{}", spec.src)
+            let msg = tf!("暂不支持网络共享路径图片：{}", spec.src);
+            let shown = if spec.alt.is_empty() {
+                msg.clone()
             } else {
                 tf!("{}（暂不支持网络共享路径图片）", spec.alt)
             };
-            self.push_warning(label.clone());
-            return Ok(format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&label)));
+            return Ok(self.leave_out_image_as(msg, &shown));
         }
         let note_path = self.opts.note_path.as_deref().unwrap_or_else(|| Path::new(""));
         let source = resolve_image_source(note_path, &spec.src);
@@ -894,29 +900,25 @@ impl<'a> ExportContext<'a> {
                     match crate::images::local_image_info(&path, roots, grants) {
                         Ok(info) if info.authorized => info.path,
                         Ok(_) => {
-                            let label = if spec.alt.is_empty() {
-                                tf!("未授权访问图片：{}", spec.src)
+                            let msg = tf!("未授权访问图片：{}", spec.src);
+                            let shown = if spec.alt.is_empty() {
+                                msg.clone()
                             } else {
                                 tf!("{}（未授权访问图片）", spec.alt)
                             };
-                            self.push_warning(label.clone());
-                            return Ok(format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&label)));
+                            return Ok(self.leave_out_image_as(msg, &shown));
                         }
                         Err(LocalImageError::FileTypeOrSize) => {
                             return Ok(self.leave_out_image(tf!("单张导出图片上限为 20 MB：{}", spec.src)));
                         }
-                        Err(LocalImageError::Io(kind)) => {
-                            let e = std::io::Error::from(kind);
-                            return Ok(self.leave_out_image(tf!("读取导出图片失败：{}", format!("{}: {e}", spec.src))));
+                        // Only the kind of error is known, for which there are no words but Rust's own.
+                        Err(LocalImageError::Io(_)) => {
+                            return Ok(self.leave_out_image(tf!("读取导出图片失败：{}", spec.src)));
                         }
                         Err(LocalImageError::Missing | LocalImageError::Extension) => {
-                            let label = if spec.alt.is_empty() {
-                                tf!("找不到或不支持的图片：{}", spec.src)
-                            } else {
-                                spec.alt.clone()
-                            };
-                            self.push_warning(label.clone());
-                            return Ok(format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&label)));
+                            let msg = tf!("找不到或不支持的图片：{}", spec.src);
+                            let shown = if spec.alt.is_empty() { msg.clone() } else { spec.alt.clone() };
+                            return Ok(self.leave_out_image_as(msg, &shown));
                         }
                     }
                 } else {
@@ -938,13 +940,9 @@ impl<'a> ExportContext<'a> {
                         return Err(ExportError::new(t("导出图片数量超过上限（500 张）")));
                     }
                     let Ok(meta) = fs::metadata(&canonical) else {
-                        let label = if spec.alt.is_empty() {
-                            tf!("找不到图片：{}", spec.src)
-                        } else {
-                            spec.alt.clone()
-                        };
-                        self.push_warning(label.clone());
-                        return Ok(format!(r#"<span class="export-image-note">{}</span>"#, escape_html(&label)));
+                        let msg = tf!("找不到图片：{}", spec.src);
+                        let shown = if spec.alt.is_empty() { msg.clone() } else { spec.alt.clone() };
+                        return Ok(self.leave_out_image_as(msg, &shown));
                     };
                     if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES as u64 {
                         return Ok(self.leave_out_image(tf!("单张导出图片上限为 20 MB：{}", spec.src)));
@@ -3237,6 +3235,11 @@ mod tests {
         assert!(res.html.contains(&format!(r#"<span class="export-image-note">{named}</span>"#)));
         assert_eq!(res.warnings, [named, "remote（远程图片默认禁用）"]);
         assert_eq!(res.embedded_images, 1);
+
+        // A missing one is named too; the page shows its description.
+        let res = export("![remote](https://example.com/a.png)\n\n![Chart](gone.png)\n").unwrap();
+        assert!(res.html.contains(r#"<span class="export-image-note">Chart</span>"#));
+        assert_eq!(res.warnings, ["找不到或不支持的图片：gone.png", "remote（远程图片默认禁用）"]);
 
         let res = export("![H](huge.png)\n").unwrap();
         assert_eq!(res.warnings, ["单张导出图片上限为 20 MB：huge.png"]);

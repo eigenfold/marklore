@@ -780,24 +780,31 @@ impl Shell {
     }
 
     /// Loads the tabs restored at start and not opened yet (of one group, or
-    /// all), without showing them. Returns why the last failing one failed.
+    /// all), without showing them. Returns how many could not be loaded, and
+    /// why the first of them could not.
     pub(crate) fn load_lazy_tabs(
         &mut self,
         group_id: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let mut failed = None;
+        let (mut failed, mut first) = (0, String::new());
         for ix in 0..self.tabs.len() {
             let tab = &self.tabs[ix];
             if tab.is_lazy()
                 && (group_id.is_none() || tab.group_id.as_deref() == group_id)
                 && let Err(e) = self.hydrate_tab(ix, window, cx)
             {
-                failed = Some(e);
+                failed += 1;
+                if failed == 1 {
+                    // Most of these errors begin with the path.
+                    let path = &self.tabs[ix].path;
+                    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+                    first = if e.contains(name.as_ref()) { e } else { format!("{name}: {e}") };
+                }
             }
         }
-        failed
+        (failed > 0).then(|| tf!("{n} 个标签页无法打开，未列入导出：{e}", n => failed, e => first))
     }
 
     pub(crate) fn open_multi_export_picker(
@@ -1104,6 +1111,8 @@ mod tests {
             std::fs::write(path, format!("# {}\n", path.file_stem().unwrap().to_string_lossy())).unwrap();
         }
         let gone = dir.join("gone.md");
+        let diff = dir.join("old.diff");
+        std::fs::write(&diff, "--- a\n+++ b\n").unwrap();
         let state = |path: &Path, group_id: Option<String>| crate::session::TabState {
             path: path.to_path_buf(),
             mode: crate::modes::Mode::Read,
@@ -1161,6 +1170,17 @@ mod tests {
                 assert!(s.toast.as_ref().is_some_and(|toast| toast.message.contains("gone.md")));
                 assert!(s.tabs[at].is_lazy());
                 s.close_multi_export(None, w, cx);
+
+                // Two that cannot be opened: how many, and the first by its name.
+                let other = crate::settings::Settings { other_formats: false, ..crate::settings::current() };
+                crate::settings::set(other);
+                let tab = s.make_lazy_tab(diff.clone(), state(&diff, Some("g".into())), cx);
+                s.tabs.insert(at + 2, tab);
+                s.open_multi_export_group("g", w, cx);
+                let message = s.toast.as_ref().map(|toast| toast.message.to_string()).unwrap();
+                assert!(message.starts_with("2 个标签页无法打开，未列入导出：old.diff: "), "{message}");
+                s.close_multi_export(None, w, cx);
+                s.tabs.remove(at + 2);
 
                 s.open_multi_export_picker(w, cx);
 
