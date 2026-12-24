@@ -1710,6 +1710,19 @@ pub(crate) fn keeps_tight(node: &[Block], spaced: &[Block], parsed: &[Block]) ->
         })
 }
 
+/// Whether a list that is tight in `node` reads back loose in `parsed`, the same blocks otherwise.
+fn loosens(node: &[Block], parsed: &[Block]) -> bool {
+    node.iter().zip(parsed).any(|pair| match pair {
+        (Block::List { tight: was, items: a, .. }, Block::List { tight: now, items: b, .. }) => {
+            (*was && !*now) || a.iter().zip(b).any(|(a, b)| loosens(&a.blocks, &b.blocks))
+        }
+        (Block::Quote(a), Block::Quote(b))
+        | (Block::Details { children: a, .. }, Block::Details { children: b, .. }) => loosens(a, b),
+        (Block::Columns(a), Block::Columns(b)) => a.iter().zip(b).any(|(a, b)| loosens(&a.blocks, &b.blocks)),
+        _ => false,
+    })
+}
+
 /// The edited block's text: its own source with only the edit carried over
 /// when that reads back as the block, or the block written from the tree.
 pub fn merge(source: &str, origin: &Block, node: &Block) -> String {
@@ -1815,7 +1828,9 @@ fn splice_regular(
     // of an item, which make a tight list loose.
     let kept_tight = |merged: String, before: &str, after: &str| {
         let exact = |text: &str| matches!(crate::read::parse_blocks(text).as_slice(), [back] if back == node);
-        if !matches!(node, Block::List { .. } | Block::Details { .. }) || exact(&merged) {
+        if !matches!(node, Block::List { .. } | Block::Details { .. })
+            || !loosens(std::slice::from_ref(node), &crate::read::parse_blocks(&merged))
+        {
             return merged;
         }
         carried_over(source, before, after, Splice::Separate, pairing).into_iter()
