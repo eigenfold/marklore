@@ -742,6 +742,27 @@ fn restore_window_bounds(
     }
 }
 
+/// Monitors with different scales can share logical coordinates, so the monitor the window was
+/// closed on is taken by its id; the bounds choose only when that monitor is not connected.
+fn restore_window_on_display(
+    saved: settings::SavedWindowBounds,
+    saved_display: Option<&str>,
+    display_ids: &[Option<String>],
+    work_areas: &[Bounds<gpui::Pixels>],
+    primary_ix: Option<usize>,
+) -> RestoredPlacement {
+    let same = saved_display
+        .and_then(|id| display_ids.iter().position(|d| d.as_deref() == Some(id)))
+        .filter(|&ix| ix < work_areas.len());
+    match same {
+        Some(ix) => RestoredPlacement {
+            display_ix: Some(ix),
+            ..restore_window_bounds(saved, &work_areas[ix..=ix], Some(0))
+        },
+        None => restore_window_bounds(saved, work_areas, primary_ix),
+    }
+}
+
 fn resolve_startup_style_width(viewport_w: f32, fallback_w: f32) -> f32 {
     if viewport_w > 1.0 { viewport_w } else { fallback_w }
 }
@@ -1344,7 +1365,15 @@ fn resolve_open_placement(
     if explicit_size.is_none()
         && let Some(saved) = cfg.window_bounds
     {
-        let restored = restore_window_bounds(saved, &work_areas, primary_ix);
+        let display_ids: Vec<_> =
+            displays.iter().map(|d| d.uuid().ok().map(|id| id.to_string())).collect();
+        let restored = restore_window_on_display(
+            saved,
+            cfg.window_display.as_deref(),
+            &display_ids,
+            &work_areas,
+            primary_ix,
+        );
         (
             restored.bounds,
             restored.display_ix.map(|i| displays[i].id()),
@@ -1567,8 +1596,8 @@ mod tests {
     use super::{
         Args, RestoredPlacement, has_startup_note, initial_window_bounds, initial_window_name,
         load_settings, parse_args, parse_zoom_setting, resolve_startup_style_width,
-        resolve_window_size, restore_window_bounds, save_settings, should_defer_startup_show,
-        split_startup_paths, window_min_size,
+        resolve_window_size, restore_window_bounds, restore_window_on_display, save_settings,
+        should_defer_startup_show, split_startup_paths, window_min_size,
     };
     use crate::settings::SavedWindowBounds;
     use crate::theme::Theme;
@@ -1756,6 +1785,43 @@ mod tests {
                 bounds: WindowBounds::Windowed(rect(20.0, 20.0, 480.0, 360.0)),
                 display_ix: None,
                 layout_width: 480.0,
+            }
+        );
+    }
+
+    #[test]
+    fn window_opens_on_the_monitor_it_was_closed_on() {
+        // A 4K monitor at 200% right of a 1920 px one at 100%: each is measured in its own
+        // scale, so both hold the logical columns from 960 to 1920.
+        let left = rect(0.0, 0.0, 1920.0, 1040.0);
+        let right = rect(960.0, 0.0, 1920.0, 1040.0);
+        let ids = [Some("left".to_string()), Some("right".to_string()), None];
+        let areas = [left, right];
+        let saved = SavedWindowBounds { x: 1000, y: 50, width: 900, height: 700, maximized: false };
+        let place = |id: Option<&str>| {
+            restore_window_on_display(saved, id, &ids[..2], &areas, Some(0))
+        };
+        let at = |ix| RestoredPlacement {
+            bounds: WindowBounds::Windowed(rect(1000.0, 50.0, 900.0, 700.0)),
+            display_ix: Some(ix),
+            layout_width: 900.0,
+        };
+        assert_eq!(place(Some("right")), at(1));
+        assert_eq!(place(Some("left")), at(0));
+
+        // Without an id, or with one no connected monitor has, the bounds choose as before.
+        assert_eq!(place(None), at(0));
+        assert_eq!(place(Some("unplugged")), at(0));
+        assert_eq!(restore_window_on_display(saved, None, &ids[2..], &[right], Some(0)), at(0));
+
+        // The bounds are clamped into that monitor's work area.
+        let edge = SavedWindowBounds { x: 100, y: 900, ..saved };
+        assert_eq!(
+            restore_window_on_display(edge, Some("right"), &ids[..2], &areas, Some(0)),
+            RestoredPlacement {
+                bounds: WindowBounds::Windowed(rect(960.0, 340.0, 900.0, 700.0)),
+                display_ix: Some(1),
+                layout_width: 900.0,
             }
         );
     }

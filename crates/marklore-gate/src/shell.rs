@@ -1264,7 +1264,7 @@ impl Shell {
             editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
         }
         let _ = self.flush_session_for_close(cx);
-        self.save_window_bounds(window);
+        self.save_window_bounds(window, cx);
         self.disk.closing = true;
     }
 
@@ -1296,7 +1296,7 @@ impl Shell {
             self.open_quit_prompt(crate::session::QuitPrompt::Dirty, window, cx);
             return false;
         }
-        self.save_window_bounds(window);
+        self.save_window_bounds(window, cx);
         self.disk.closing = true;
         true
     }

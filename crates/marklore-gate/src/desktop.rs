@@ -1981,7 +1981,7 @@ impl crate::shell::Shell {
             editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
         }
         let _ = self.flush_session_for_close(cx);
-        self.save_window_bounds(window);
+        self.save_window_bounds(window, cx);
         self.desktop.hide_to_tray()
     }
 
@@ -2021,7 +2021,7 @@ impl crate::shell::Shell {
             self.quit_from_tray(window, cx);
             return;
         }
-        self.save_window_bounds(window);
+        self.save_window_bounds(window, cx);
         self.disk.closing = true;
         self.disk.quit_after_close = true;
         self.finish_window_close(window, cx);
@@ -2077,7 +2077,7 @@ impl crate::shell::Shell {
             return;
         }
         self.desktop.status.portable_busy = true;
-        self.save_window_bounds(window);
+        self.save_window_bounds(window, cx);
         let settings = crate::settings::current();
         let session = self.capture_session(cx);
         cx.notify();

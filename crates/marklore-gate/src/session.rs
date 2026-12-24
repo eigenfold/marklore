@@ -1907,7 +1907,7 @@ impl Shell {
         self.start_session_autosave(cx);
     }
 
-    pub(crate) fn save_window_bounds(&self, window: &Window) {
+    pub(crate) fn save_window_bounds(&self, window: &Window, cx: &gpui::App) {
         // A scripted run's window is hidden; saving it would move the next run's window.
         if crate::appshell::scripted() {
             return;
@@ -1915,7 +1915,8 @@ impl Shell {
         let Some(saved) = crate::settings::SavedWindowBounds::from_gpui(window.window_bounds()) else {
             return;
         };
-        if let Err(e) = crate::settings::save_window_bounds(self.settings_path(), saved) {
+        let display = window.display(cx).and_then(|d| d.uuid().ok()).map(|id| id.to_string());
+        if let Err(e) = crate::settings::save_window_bounds(self.settings_path(), saved, display) {
             crate::log(&format!("save window bounds failed: {e}"));
         }
     }
@@ -1958,7 +1959,7 @@ impl Shell {
                 cx.notify();
             }
             QuitChoice::Quit => {
-                self.save_window_bounds(window);
+                self.save_window_bounds(window, cx);
                 self.disk.closing = true;
                 self.finish_window_close(window, cx);
             }
