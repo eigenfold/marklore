@@ -2080,6 +2080,43 @@ mod tests {
 
     #[test]
     #[cfg(feature = "shot")]
+    fn leaving_a_tab_or_going_back_ends_the_scrolling_of_the_source() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let text = "line\n".repeat(50);
+            let ed = crate::editor::state_tests::test_editor("a.md".into(), &text, cx);
+            let src = ed.update(cx, |e, cx| {
+                e.open_source(text.clone(), 0, cx);
+                e.modes.source.clone().unwrap()
+            });
+            let anchor = crate::history::NavAnchor {
+                block: 20,
+                offset_y: 0.0,
+                caret_path: None,
+                caret_at: 0,
+                target_id: None,
+            };
+            for leaving in [false, true] {
+                let s = src.read(cx);
+                s.scrollbar.hold_for_test(&s.list, &s.smooth);
+                let glide = s.smooth.generation();
+                ed.update(cx, |e, cx| {
+                    if leaving {
+                        e.leave_tab(window, cx);
+                    } else {
+                        e.restore_nav_anchor(&anchor, window, cx);
+                    }
+                });
+                let s = src.read(cx);
+                assert!(!s.scrollbar.is_held(), "leaving: {leaving}");
+                assert_ne!(s.smooth.generation(), glide, "leaving: {leaving}");
+                assert_eq!(s.top_line(), 20);
+            }
+        });
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
     fn location_timer_drops_with_its_split_mode_or_document() {
         let mut cx = gpui::TestAppContext::single();
         cx.add_empty_window().update(|window, cx| {

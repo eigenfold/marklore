@@ -521,7 +521,7 @@ pub struct SourceView {
     reveal_tries: u8,
     sync: Option<Task<()>>,
     blur_sub: Option<gpui::Subscription>,
-    scrollbar: Rc<crate::scrollbar::Scrollbar>,
+    pub(crate) scrollbar: Rc<crate::scrollbar::Scrollbar>,
     pub(crate) smooth: Rc<crate::smooth_scroll::SmoothScroller>,
     /// The find bar's matches and the current one, as the editor last had them.
     find_hits: Option<(Rc<Vec<Range<usize>>>, Option<usize>)>,
@@ -645,6 +645,7 @@ impl SourceView {
         self.kinds.clear();
         self.fence_after.clear();
         self.shaped.borrow_mut().clear();
+        self.stop_scrolling();
         self.list.reset(self.buf.lines());
         self.scroll_to_offset_quiet(top);
         self.rev += 1;
@@ -662,12 +663,33 @@ impl SourceView {
         self.list.logical_scroll_top().item_ix
     }
 
+    /// Ends the page's glide and lets go of its scrollbar thumb: either would
+    /// pull the page back from where it is put next.
+    pub(crate) fn stop_scrolling(&self) {
+        self.smooth.cancel();
+        self.scrollbar.cancel(&self.list);
+    }
+
+    /// Puts the page at `top`; every jump goes through here.
+    pub(crate) fn jump_to(&self, top: ListOffset) {
+        self.stop_scrolling();
+        self.list.scroll_to(top);
+    }
+
+    /// `stop_scrolling` for a caret or a match about to be scrolled into view.
+    /// Under a text drag the wheel says where the page is, and its glide goes on.
+    fn stop_for_reveal(&self) {
+        if !self.dragging {
+            self.stop_scrolling();
+        }
+    }
+
     /// Shows the line holding `at` at the top, the caret at its start.
     pub fn show_offset(&mut self, at: usize) {
         self.commit();
         let line = self.buf.line_of(at.min(self.buf.text.len()));
         self.buf.move_to(self.buf.starts[line], false);
-        self.list.scroll_to(ListOffset { item_ix: line, offset_in_item: px(0.0) });
+        self.jump_to(ListOffset { item_ix: line, offset_in_item: px(0.0) });
     }
 
     /// Shows the line holding `at` and places the caret at `at` (clamped to char boundary).
@@ -679,7 +701,7 @@ impl SourceView {
         self.goal_x = None;
         self.reveal = true;
         self.reveal_center = false;
-        self.list.scroll_to(ListOffset { item_ix: line, offset_in_item: px(0.0) });
+        self.jump_to(ListOffset { item_ix: line, offset_in_item: px(0.0) });
     }
 
     /// Scrolls the source pane quietly without moving the caret or looping back.
@@ -688,14 +710,14 @@ impl SourceView {
         if self.top_line() == line {
             return;
         }
-        self.list.scroll_to(ListOffset { item_ix: line, offset_in_item: px(0.0) });
+        self.jump_to(ListOffset { item_ix: line, offset_in_item: px(0.0) });
     }
 
     #[cfg(feature = "shot")]
     pub(crate) fn scroll_by_lines(&mut self, delta: isize, cx: &mut Context<Self>) {
         let max_line = self.buf.lines().saturating_sub(1);
         let next = (self.top_line() as isize + delta).clamp(0, max_line as isize) as usize;
-        self.list.scroll_to(ListOffset { item_ix: next, offset_in_item: px(0.0) });
+        self.jump_to(ListOffset { item_ix: next, offset_in_item: px(0.0) });
         cx.notify();
     }
 
@@ -724,7 +746,7 @@ impl SourceView {
         self.buf.move_to(from, false);
         self.buf.move_to(to, true);
         let line = self.buf.line_of(self.buf.sel().start);
-        self.list.scroll_to(ListOffset { item_ix: line, offset_in_item: px(0.0) });
+        self.jump_to(ListOffset { item_ix: line, offset_in_item: px(0.0) });
         self.goal_x = None;
         self.reveal = true;
         self.reveal_center = true;
@@ -1728,6 +1750,7 @@ impl SourceView {
                             (at_top && shift_f < 0.0) || (at_bottom && shift_f > 0.0);
                         if shift_f.abs() > 1.5 && !clamped && self.reveal_tries < 4 {
                             self.reveal_tries += 1;
+                            self.stop_for_reveal();
                             self.list.scroll_by(px(shift_f));
                             window.refresh();
                             window.request_animation_frame();
@@ -1751,6 +1774,7 @@ impl SourceView {
                             margin,
                         );
                         if shift != px(0.0) {
+                            self.stop_for_reveal();
                             self.list.scroll_by(shift);
                             window.request_animation_frame();
                         }
@@ -1758,6 +1782,7 @@ impl SourceView {
                 }
                 None if self.reveal_tries < 6 => {
                     self.reveal_tries += 1;
+                    self.stop_for_reveal();
                     self.list.scroll_to_reveal_item(line);
                     window.request_animation_frame();
                 }
@@ -2704,6 +2729,51 @@ mod tests {
         assert_eq!(SourceView::center_row_shift(410.0, 20.0, 100.0, 500.0), 120.0);
         // Word already centered at top=290 (center 300) needs 0px.
         assert_eq!(SourceView::center_row_shift(290.0, 20.0, 100.0, 500.0), 0.0);
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn a_jump_ends_the_glide_and_lets_go_of_the_thumb() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            let text: String = (0..50).map(|i| format!("line {i}\n")).collect();
+            let ed = crate::editor::state_tests::test_editor("a.md".into(), &text, cx);
+            let src = ed.update(cx, |e, cx| {
+                e.modes.mode = crate::modes::Mode::Edit;
+                e.modes.rich_blocked = true;
+                e.apply_edit_split_settings(window, cx);
+                e.modes.source.clone().unwrap()
+            });
+            let at = text.find("line 20").unwrap();
+            // The new text comes last: the offset is one in the old text.
+            for jump in ["offset", "caret", "quiet", "lines", "range", "text"] {
+                src.update(cx, |s, cx| {
+                    s.list.scroll_to(ListOffset::default());
+                    s.scrollbar.hold_for_test(&s.list, &s.smooth);
+                    let glide = s.smooth.generation();
+                    match jump {
+                        "offset" => s.show_offset(at),
+                        "caret" => s.show_caret_at(at),
+                        "quiet" => s.scroll_to_offset_quiet(at),
+                        "lines" => s.scroll_by_lines(20, cx),
+                        "range" => s.select_range_and_center(at, at + 4, cx),
+                        _ => s.set_text(format!("{text}more\n"), cx),
+                    }
+                    assert!(!s.scrollbar.is_held(), "{jump}: the thumb is let go");
+                    assert_ne!(s.smooth.generation(), glide, "{jump}: the glide ends");
+                    assert_eq!(s.top_line(), if jump == "text" { 0 } else { 20 }, "{jump}");
+                });
+            }
+            // The page stays where it is: so do the thumb and the glide.
+            src.update(cx, |s, cx| {
+                s.scrollbar.hold_for_test(&s.list, &s.smooth);
+                let glide = s.smooth.generation();
+                s.scroll_to_offset_quiet(s.top_offset());
+                s.set_text(s.text().to_string(), cx);
+                assert!(s.scrollbar.is_held());
+                assert_eq!(s.smooth.generation(), glide);
+            });
+        });
     }
 
     #[test]

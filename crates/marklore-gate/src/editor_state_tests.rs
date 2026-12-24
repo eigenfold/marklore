@@ -351,6 +351,33 @@ mod drag {
         }
     }
 
+    /// A caret shown where the page is leaves a glide of the source alone; one
+    /// that the page has to be scrolled to ends it.
+    #[test]
+    fn only_a_caret_out_of_view_ends_a_glide_of_the_source() {
+        let text: String = (0..300).map(|i| format!("paragraph number {i} here\n\n")).collect();
+        in_note(&text, Mode::Source, |ed, vcx| {
+            let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+            let at = |i: usize| text.find(&format!("number {i} ")).unwrap() + 2;
+            // Whether showing the caret at `to` started or ended a glide.
+            let ends = |to: usize, vcx: &mut gpui::VisualTestContext| {
+                let before = src.read_with(vcx, |s, _| s.smooth.generation());
+                vcx.update(|_, cx| src.update(cx, |s, cx| s.go(to, false, cx)));
+                vcx.run_until_parked();
+                src.read_with(vcx, |s, _| s.smooth.generation()) != before
+            };
+            assert!(!ends(at(5), vcx), "in view");
+            // Its line at the very top, without the margin a caret is given.
+            vcx.update(|_, cx| src.update(cx, |s, cx| {
+                s.list.scroll_to(gpui::ListOffset { item_ix: 20, offset_in_item: px(0.0) });
+                cx.notify();
+            }));
+            vcx.run_until_parked();
+            assert!(ends(at(10), vcx), "at the edge");
+            assert!(ends(at(250), vcx), "far below");
+        });
+    }
+
     /// Lines recorded at one width are not kept beside those of another.
     #[test]
     fn a_narrower_source_view_records_no_line_twice_over() {

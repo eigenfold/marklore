@@ -204,6 +204,27 @@ impl Scrollbar {
     }
 }
 
+#[cfg(all(test, feature = "shot"))]
+impl Scrollbar {
+    /// The thumb pressed halfway down the track, the page following it.
+    pub(crate) fn hold_for_test(&self, list: &ListState, smooth: &SmoothScroller) {
+        set_overdraw(list, px(0.0));
+        self.held.set(Some(Grab {
+            dy: px(0.0),
+            h: px(40.0),
+            f: 0.5,
+            tries: TRIES,
+            moved: Instant::now(),
+            down: true,
+            glide: smooth.generation(),
+        }));
+    }
+
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.get().is_some()
+    }
+}
+
 impl gpui::Render for ScrollbarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (sb, list, ink, smooth) = {

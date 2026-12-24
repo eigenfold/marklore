@@ -767,6 +767,9 @@ impl Editor {
         self.outline_dirty = true;
         self.smooth_scroll.cancel();
         self.scrollbar.cancel(&self.list);
+        if let Some(src) = &self.modes.source {
+            src.read(cx).stop_scrolling();
+        }
     }
 
     pub(crate) fn mark_shell_wired(&mut self) {
@@ -2357,7 +2360,7 @@ impl Editor {
                     let Some(off) = clamp_scroll_offset(anchor.block, anchor.offset_y, s.list.item_count()) else {
                         return false;
                     };
-                    s.list.scroll_to(off);
+                    s.jump_to(off);
                     cx.notify();
                     true
                 });
