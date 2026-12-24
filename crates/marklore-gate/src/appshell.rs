@@ -773,6 +773,8 @@ impl Shell {
 
     pub(crate) fn remove_library_root(&mut self, path: &Path, cx: &mut Context<Self>) {
         if let Some(tree) = &mut self.tree && tree.roots.remove(path) {
+            // Saved with the changed list of libraries just below.
+            crate::ai_settings::close_library(path);
             self.library_membership_changed(cx);
         }
     }
@@ -2141,6 +2143,34 @@ mod tests {
                 assert_eq!(a.read(cx).zoom_pct, 140);
                 assert_eq!(a.read(cx).style.size, b.read(cx).style.size);
                 assert_eq!(crate::settings::Settings::load(s.settings_path()).zoom, 140);
+            })
+            .unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_removed_library_is_no_longer_open_to_ai_when_it_is_added_again() {
+        let dir = std::env::temp_dir().join(format!("marklore-ai-removed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("lib");
+        std::fs::create_dir_all(&folder).unwrap();
+        let root = folder.canonicalize().unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![root.clone()]), false);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                let other = crate::ai_settings::plain(&dir.join("other"));
+                let mut open = crate::settings::current();
+                open.ai_libraries = vec![crate::ai_settings::plain(&root), other.clone()];
+                crate::settings::set(open);
+                s.remove_library_root(&root, cx);
+                assert_eq!(crate::settings::current().ai_libraries, vec![other.clone()]);
+                let saved = crate::settings::Settings::load(s.settings_path());
+                assert_eq!(saved.ai_libraries, vec![other.clone()]);
+                s.open_library(folder.clone(), w, cx).unwrap();
+                assert_eq!(crate::settings::current().ai_libraries, vec![other]);
             })
             .unwrap();
         drop(cx);
