@@ -618,22 +618,22 @@ impl ExportAssets for GateExportAssets<'_> {
             format!("folio-diagram-{}-{}-", self.note_prefix, self.diagram_id)
         };
         // Match the reading view's 680 px article column, UI font stack, and
-        // active export theme palette (PDF prints the light palette on white
-        // paper in either theme, as the print CSS does).
+        // the light palette (PDF prints it on white paper in either theme, as
+        // the print CSS does). A dark page prints light, so its diagrams keep
+        // the variables that `.diagram` sets from the page's own colours.
         let font_px = (16.0 * diagram::FONT_SHARE).round();
         let options = diagram::options_json(font_px, 680.0, &id);
-        let theme_kind = match self.opts.theme {
-            ExportTheme::Dark if !self.opts.pdf => Theme::Dark,
-            _ => Theme::Light,
-        };
-        let mut theme = ThemeVars::for_theme(theme_kind);
+        let follows_page = self.opts.theme == ExportTheme::Dark && !self.opts.pdf;
+        let mut theme = ThemeVars::for_theme(Theme::Light);
         if self.opts.pdf {
             let white = DiagramColor::from_hsla(gpui::white());
             theme.bg = white;
             theme.surface = white;
         }
         Some(ondine_compiler::render(source, &options, 0.0)
-            .map(|render| diagram::resolve_svg(&render.svg, &theme, font_px))
+            .map(|render| {
+                if follows_page { render.svg } else { diagram::resolve_svg(&render.svg, &theme, font_px) }
+            })
             .map_err(|error| diagram::error_message(&error.message)))
     }
 }

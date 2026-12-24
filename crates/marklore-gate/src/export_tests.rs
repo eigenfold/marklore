@@ -94,6 +94,35 @@ mod suite {
     }
 
     #[test]
+    fn diagrams_of_a_dark_page_take_its_colours_on_screen_and_in_print() {
+        let mut opts = export_options_for(None, &Settings::default(), 1.0);
+        let md = "```mermaid\nflowchart LR\nA --> B\n```\n";
+        let drawing = |opts: &marklore_core::export::ExportOptions| {
+            let html = render_document(md, opts).unwrap().html;
+            let at = html.find("<div class=\"diagram\">").unwrap();
+            let svg = html[at..at + html[at..].find("</svg>").unwrap()].to_string();
+            (html, svg)
+        };
+        opts.theme = marklore_core::export::ExportTheme::Dark;
+        let (html, svg) = drawing(&opts);
+        // The page's dark colours are not written into the drawing; it asks for the page's.
+        let dark = ThemeVars::for_theme(Theme::Dark);
+        for color in [dark.bg, dark.fg, dark.accent, dark.muted, dark.line, dark.border, dark.surface_alt] {
+            assert!(!svg.contains(&color.css()), "{} in {svg}", color.css());
+        }
+        assert!(svg.contains("var(--ondine-bg,") && svg.contains("var(--ondine-fg,"), "{svg}");
+        for decl in ["--ondine-bg: var(--reading-paper);", "--ondine-fg: var(--reading-ink);"] {
+            assert!(html.contains(decl), "{decl}");
+        }
+
+        // A light page prints as it is: its drawing holds the colours themselves.
+        opts.theme = marklore_core::export::ExportTheme::Light;
+        let (_, svg) = drawing(&opts);
+        assert!(svg.contains(&ThemeVars::for_theme(Theme::Light).fg.css()), "{svg}");
+        assert!(!svg.contains("var(--"), "{svg}");
+    }
+
+    #[test]
     fn serif_export_matches_electron_weights_size_adjust_and_cjk_pins() {
         let mut light = Settings::default();
         light.typeface = Typeface::Serif;
