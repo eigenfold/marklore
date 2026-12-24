@@ -600,6 +600,8 @@ enum TableAnchor {
     AfterFence,
     AfterTable,
     BeforeSibling,
+    /// Last in its container, below any other block.
+    AfterSibling,
 }
 
 fn is_fence(block: &Block) -> bool {
@@ -650,7 +652,7 @@ fn table_runs(origin: &Block, node: &Block, path: &mut Vec<Step>, runs: &mut Vec
                     } else if j + len < new.len() {
                         Some(TableAnchor::BeforeSibling)
                     } else {
-                        None
+                        previous.map(|_| TableAnchor::AfterSibling)
                     };
                     if let Some(anchor) = anchor {
                         path.push(step(j));
@@ -699,9 +701,10 @@ fn remove_run(block: &mut Block, run: &TableRun) -> Option<Vec<Block>> {
 
 type OffsetEvent<'a> = (Event<'a>, Range<usize>);
 
-/// Finds a sibling's event and source range. Tight list
-/// items emit their paragraph's inline events directly under the item.
-fn sibling_event<'s>(source: &'s str, path: &[Step]) -> Option<OffsetEvent<'s>> {
+/// Finds a sibling's event and source range, and the range of all that its
+/// item or quote holds. Tight list items emit their paragraph's inline events
+/// directly under the item.
+fn sibling_event<'s>(source: &'s str, path: &[Step]) -> Option<(Event<'s>, Range<usize>, Range<usize>)> {
     fn child<'a, 's>(mut events: &'a [OffsetEvent<'s>], index: usize, item: bool) -> Option<&'a [OffsetEvent<'s>]> {
         let mut count = 0;
         let mut inlines = false;
@@ -739,21 +742,29 @@ fn sibling_event<'s>(source: &'s str, path: &[Step]) -> Option<OffsetEvent<'s>> 
     }
     let events: Vec<_> = Parser::new_ext(source, crate::read::options()).into_offset_iter().collect();
     let mut at = events.as_slice();
+    let mut content = 0..source.len();
     for step in path {
         at = match (step, at.split_first()?) {
             (Step::List(item, i), ((Event::Start(Tag::List(_)), _), rest)) => {
-                let ((Event::Start(Tag::Item), _), blocks) = child(rest, *item, false)?.split_first()? else { return None };
+                let ((Event::Start(Tag::Item), range), blocks) = child(rest, *item, false)?.split_first()? else { return None };
+                // A task's box can come after its paragraph's start.
+                let first = blocks.iter().take(2).find(|(event, _)| matches!(event, Event::TaskListMarker(_)));
+                content = first.or(blocks.first())?.1.start..range.end;
                 child(blocks, *i, true)?
             }
-            (Step::Quote(i), ((Event::Start(Tag::BlockQuote(_)), _), rest)) => child(rest, *i, false)?,
+            (Step::Quote(i), ((Event::Start(Tag::BlockQuote(_)), range), rest)) => {
+                content = rest.first()?.1.start..range.end;
+                child(rest, *i, false)?
+            }
             _ => return None,
         };
     }
-    at.first().cloned()
+    let (event, range) = at.first()?.clone();
+    Some((event, range, content))
 }
 
 pub(crate) fn sibling_fence_range(source: &str, path: &[Step]) -> Option<Range<usize>> {
-    let (event, range) = sibling_event(source, path)?;
+    let (event, range, _) = sibling_event(source, path)?;
     matches!(event, Event::Start(Tag::CodeBlock(_))).then(|| range.start..range.start + 1)
 }
 
@@ -766,6 +777,7 @@ fn raw_table(block: &Block) -> Option<&str> {
 
 fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]) -> Option<String> {
     let (&step, parent) = run.path.split_last()?;
+    let indent: String;
     let (offset, prefix_line, ending, leading_blank) = if matches!(run.anchor, TableAnchor::BeforeSibling) {
         let start = sibling_event(source, &run.path)?.1.start;
         let (prev_line, _) = source[..start].rsplit_once('\n')?;
@@ -779,7 +791,7 @@ fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]
             _ => return None,
         };
         let prev_path = [&run.path[..parent.len()], &[prev]].concat();
-        let (event, range) = sibling_event(source, &prev_path)?;
+        let (event, range, content) = sibling_event(source, &prev_path)?;
         match (run.anchor, event) {
             (TableAnchor::AfterFence, Event::Start(Tag::CodeBlock(_))) => {
                 let Block::Raw { source: code, kind: RawKind::Code } = block_at(node, &prev_path)? else { return None };
@@ -792,6 +804,14 @@ fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]
                 let line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
                 let offset = range.start + source[range.clone()].trim_end_matches(['\r', '\n']).len();
                 (offset, &source[line_start..range.start], crate::codeblock::line_ending(&source[offset..]), true)
+            }
+            (TableAnchor::AfterSibling, _) => {
+                let line_start = source[..content.start].rfind('\n').map_or(0, |i| i + 1);
+                let last = source[..content.end].trim_end_matches([' ', '\t', '\r', '\n', '>']).len();
+                let offset = last + source[last..].find(['\r', '\n']).unwrap_or(source.len() - last);
+                // Below an item's marker its content is indented to the same column.
+                indent = source[line_start..content.start].replace(|c: char| !matches!(c, ' ' | '\t' | '>'), " ");
+                (offset, indent.as_str(), crate::codeblock::line_ending(&source[offset..]), true)
             }
             _ => return None,
         }
@@ -854,11 +874,16 @@ fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]
 
 /// Strips new table runs once, then replays them in source order. The same
 /// paths locate each run on replay because its preceding runs are back in place.
-/// `any_gap` also takes tables that follow no fence, and merges the other
-/// edits item by item where one splice over them would lose hidden text.
+/// `any_gap` also takes tables that follow no fence and those last in their
+/// container, and merges the other edits item by item where one splice over
+/// them would lose hidden text.
 fn merge_table_after_code(source: &str, origin: &Block, node: &Block, any_gap: bool) -> Option<String> {
     let mut runs = Vec::new();
-    if !(table_runs(origin, node, &mut Vec::new(), &mut runs) || any_gap) || runs.is_empty() {
+    let after_fence = table_runs(origin, node, &mut Vec::new(), &mut runs);
+    if !any_gap {
+        runs.retain(|run| !matches!(run.anchor, TableAnchor::AfterSibling));
+    }
+    if !(after_fence || any_gap) || runs.is_empty() {
         return None;
     }
     let mut before = node.clone();
@@ -2846,6 +2871,72 @@ mod tests {
     }
 
     #[test]
+    fn definitions_go_back_in_a_note_with_front_matter_or_a_byte_order_mark() {
+        use crate::edit::TextPath;
+        for (src, want) in [
+            // A tag is no link, whatever stands before the front matter.
+            ("---\ntags: [r]\n---\n\n- [r]: /url\n  A\n\nBelow", "---\ntags: [r]\n---\n\nBelow"),
+            // Nor does a fence in it hide the link below.
+            (
+                "---\nnote: |\n  ```\n---\n\n- [r]: /url\n  A\n\n[go][r]",
+                "---\nnote: |\n  ```\n---\n\n[r]: /url\n\n[go][r]",
+            ),
+            ("```\n[r]\n```\n\n- [r]: /url\n  A\n\nBelow", "```\n[r]\n```\n\nBelow"),
+        ] {
+            for bom in ["", "\u{feff}"] {
+                for eol in ["\n", "\r\n"] {
+                    let src = format!("{bom}{src}").replace('\n', eol);
+                    let mut doc = crate::Document::open(&src);
+                    doc.delete_node(&TextPath::top(1)).unwrap();
+                    assert_eq!(doc.save(), format!("{bom}{want}").replace('\n', eol), "{src:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn definitions_of_blocks_deleted_together_keep_their_order() {
+        use crate::edit::{Caret, TextPath};
+        for (src, want, dest) in [
+            (
+                "Top\n\n- [r]: /one\n  A\n\n1. [s]: /two\n   B\n\nEnd\n\n[go][r] [go][s]",
+                "TopEnd\n\n[r]: /one\n\n[s]: /two\n\n[go][r] [go][s]",
+                "/one",
+            ),
+            // The same definition written twice comes back as the first one was.
+            (
+                "Top\n\n- [R]: /url\n  A\n\n1. [r]: </url>\n   B\n\nEnd\n\n[go][r]",
+                "TopEnd\n\n[R]: /url\n\n[go][r]",
+                "/url",
+            ),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let mut doc = crate::Document::open(&src.replace('\n', eol));
+                let start = Caret { path: TextPath::top(0), at: 3 };
+                doc.delete_between(&start, &Caret { path: TextPath::top(3), at: 0 });
+                assert_saved_link(&doc, &want.replace('\n', eol), dest);
+            }
+        }
+    }
+
+    #[test]
+    fn a_definition_block_neither_hides_a_deleted_one_nor_comes_back_itself() {
+        use crate::edit::TextPath;
+        for eol in ["\n", "\r\n"] {
+            // The hidden one came first, so the link means it.
+            let src = "- [r]: /one\n  A\n\n[r]: /two\n\n[go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            doc.delete_node(&TextPath::top(0)).unwrap();
+            assert_saved_link(&doc, &"[r]: /one\n\n[r]: /two\n\n[go][r]".replace('\n', eol), "/one");
+
+            let src = "Above\n\n[r]: /url\n\n[go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            doc.delete_node(&TextPath::top(1)).unwrap();
+            assert_eq!(doc.save(), "Above\n\n[go][r]".replace('\n', eol));
+        }
+    }
+
+    #[test]
     fn a_link_joined_out_of_a_deleted_list_keeps_its_definition() {
         use crate::edit::{Caret, TextPath};
         let mut doc = crate::Document::open("Top\n\n- [r]: /url\n  A\n- B [go][r]\n\nEnd");
@@ -2879,6 +2970,54 @@ mod tests {
     }
 
     #[test]
+    fn the_caret_skips_definitions_put_back_first_or_after_a_partly_deleted_list() {
+        use crate::edit::{Caret, Landing, TextPath};
+        use crate::select::{SelectionRange, TaskSel};
+        let mut doc = crate::Document::open("- [r]: /url\n  A\n\n[go][r]");
+        doc.blocks[0].block = Block::MathDisplay { tex: String::new() };
+        let (landing, changed) = doc.delete_at_boundary(&Caret { path: TextPath::top(0), at: 0 }, false).unwrap();
+        assert!(changed);
+        assert_eq!(landing, Landing::Caret(Caret { path: TextPath::top(1), at: 0 }));
+        assert_saved_link(&doc, "[r]: /url\n\n[go][r]", "/url");
+
+        let mut doc = crate::Document::open("- A\n- B\n\n* [r]: /url\n  C\n\n[go][r]");
+        let item = |block, i| TextPath { block, steps: vec![Step::List(i, 0)], cell: None };
+        let landing = doc.delete_selection(&SelectionRange {
+            start: Caret { path: item(0, 1), at: 0 },
+            end: Caret { path: item(1, 0), at: 1 },
+            start_before: true,
+            end_after: true,
+            task: TaskSel::None,
+            end_task: TaskSel::None,
+        });
+        assert_eq!(landing, Landing::Caret(Caret { path: TextPath::top(2), at: 0 }));
+        assert_saved_link(&doc, "- A\n\n[r]: /url\n\n[go][r]", "/url");
+    }
+
+    #[test]
+    fn turning_a_lifted_paragraph_into_a_formula_and_back_keeps_its_definition() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            let src = "- [r]: /url\n  A\n\n[go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            let path = TextPath { block: 0, steps: vec![Step::List(0, 0)], cell: None };
+            let lifted = doc.outdent(&Caret { path, at: 0 }).unwrap();
+            let empty = doc.delete_range(&lifted.path, 0, 1);
+            let typed = doc.insert_text(&empty, "$$ ");
+            let rule = crate::rules::apply_input_rule(&mut doc, &typed, 1).unwrap();
+            assert_eq!(rule.caret, Caret { path: TextPath::top(0), at: 0 });
+            doc.insert_text(&rule.caret, "x");
+            assert_eq!(doc.save().replace("\r\n", "\n"), "$$\nx\n$$\n\n[r]: /url\n\n[go][r]");
+
+            let mut doc = crate::Document::open(&src);
+            doc.blocks[0].block = Block::MathDisplay { tex: String::new() };
+            assert!(doc.empty_math_display(&TextPath::top(0)));
+            doc.insert_text(&Caret { path: TextPath::top(0), at: 0 }, "B");
+            assert_saved_link(&doc, &"B\n\n[r]: /url\n\n[go][r]".replace('\n', eol), "/url");
+        }
+    }
+
+    #[test]
     fn a_table_between_edited_items_keeps_a_link_without_text() {
         use crate::edit::{Caret, TextPath};
         for (src, after, want) in [
@@ -2891,6 +3030,22 @@ mod tests {
                 "- A\n\n  B\n\n- see [](/u) here\n\n- C\n",
                 0,
                 "- A!\n\n  | H |\n  | --- |\n\n  B\n\n- see [](/u) here\n\n- C!\n",
+            ),
+            // Last in its item, with no block after it to stand before.
+            (
+                "- A\n\n- see [](/u) here\n\n- C\n",
+                0,
+                "- A!\n\n  | H |\n  | --- |\n\n- see [](/u) here\n\n- C!\n",
+            ),
+            (
+                "1. A\n\n2. see [](/u) here\n\n3. C\n",
+                0,
+                "1. A!\n\n   | H |\n   | --- |\n\n2. see [](/u) here\n\n3. C!\n",
+            ),
+            (
+                "- [ ] A\n\n- [ ] see [](/u) here\n\n- [ ] C\n",
+                0,
+                "- [ ] A!\n\n  | H |\n  | --- |\n\n- [ ] see [](/u) here\n\n- [ ] C!\n",
             ),
         ] {
             for eol in ["\n", "\r\n"] {

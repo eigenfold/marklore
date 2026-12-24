@@ -519,17 +519,33 @@ impl Document {
         1
     }
 
+    /// Makes the top-level block at `p` a new one, its hidden definitions
+    /// right after it; a nested path changes nothing.
+    pub(crate) fn drop_origin(&mut self, p: &crate::edit::TextPath) {
+        if p.steps.is_empty()
+            && let Some(entry) = self.blocks.get_mut(p.block)
+        {
+            let origin = entry.origin.take();
+            self.rescue_hidden_defs(origin, p.block + 1);
+        }
+    }
+
     /// Removes the block at `p` as `remove_text_block` does. When that takes
-    /// a whole top-level block, its slot and place go into `lost`.
+    /// a whole top-level block, its slot and place go into `lost`, which stays
+    /// in the order the blocks had.
     pub(crate) fn remove_noting_defs(&mut self, p: &crate::edit::TextPath, lost: &mut LostDefs) -> crate::edit::TextPath {
         let origin = self.blocks[p.block].origin;
         let before = self.blocks.len();
         let cut = self.remove_text_block(p);
         if self.blocks.len() < before {
-            for (_, at) in lost.iter_mut().filter(|(_, at)| *at > p.block) {
+            // Those at `p.block` or before it stood before this one.
+            let next = lost.partition_point(|&(_, at)| at <= p.block);
+            for (_, at) in &mut lost[next..] {
                 *at -= 1;
             }
-            lost.extend(origin.map(|k| (k, p.block)));
+            if let Some(k) = origin {
+                lost.insert(next, (k, p.block));
+            }
         }
         cut
     }
@@ -538,7 +554,6 @@ impl Document {
     /// those blocks stood, as far as a remaining link or image still means
     /// them. Returns how many blocks went in at `cut` or before it.
     pub(crate) fn restore_used_defs(&mut self, mut lost: LostDefs, cut: usize) -> usize {
-        lost.sort_unstable_by_key(|&(_, at)| at);
         let mut seen = std::collections::HashSet::new();
         lost.retain(|&(k, _)| seen.insert(k) && self.blocks.iter().all(|e| e.origin != Some(k)));
         let found: Vec<(usize, String)> =
@@ -546,7 +561,11 @@ impl Document {
         if found.is_empty() {
             return 0;
         }
-        let mut rest = self.save();
+        // Definitions go before `rest`, where front matter or a byte-order
+        // mark would read as text.
+        let (saved, ranges) = self.save_with_ranges();
+        let front = if self.is_frontmatter(&crate::edit::TextPath::top(0)) { ranges[0].end } else { 0 };
+        let mut rest = saved[front..].trim_start_matches('\u{feff}').to_owned();
         let mut added = 0;
         let mut before_cut = 0;
         for (at, defs) in found {

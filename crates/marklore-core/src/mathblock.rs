@@ -196,11 +196,7 @@ impl Document {
         if let Some(node) = self.node_mut(p) {
             *node = Block::empty_paragraph();
         }
-        if p.steps.is_empty() {
-            if let Some(entry) = self.blocks.get_mut(p.block) {
-                entry.origin = None;
-            }
-        }
+        self.drop_origin(p);
         true
     }
 

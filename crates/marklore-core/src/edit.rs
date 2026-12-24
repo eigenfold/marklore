@@ -1831,11 +1831,16 @@ impl Document {
                     self.remove_preserving_defs(p);
                     return Some((self.land_on_remaining(prev, false), true));
                 }
-                self.remove_preserving_defs(p);
+                let (cut, restored) = self.remove_preserving_defs(p);
                 if self.blocks.is_empty() {
                     self.blocks.push(Entry { block: Block::empty_paragraph(), origin: None });
                 }
-                return Some((self.land_on_remaining(TextPath::top(0), true), true));
+                let landing = if restored > 0 {
+                    self.land_after_cut(cut, restored)
+                } else {
+                    self.land_on_remaining(TextPath::top(0), true)
+                };
+                return Some((landing, true));
             }
             if self.sibling_block(p, true).is_some() {
                 return Some((self.remove_landing_after(p), true));
