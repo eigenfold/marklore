@@ -1177,6 +1177,32 @@ mod tests {
             .unwrap();
     }
 
+    /// Cells copied from Excel, whose HTML begins after the `<table>` tag,
+    /// go cell by cell into the selected cells.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn cells_copied_from_excel_fill_the_selected_cells() {
+        let source = "| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n";
+        let html = "\r\n <col width=64 span=2>\r\n <tr height=20>\r\n  <td height=20>x</td>\r\n  <td>y</td>\r\n </tr>\r\n <tr height=20>\r\n  <td height=20>&nbsp;</td>\r\n  <td>z</td>\r\n </tr>\r\n";
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    let rect = CellRect { table: TextPath::top(0), anchor: (1, 0), head: (2, 1) };
+                    e.select_cells(rect.clone(), cx);
+                    e.paste_html_or_text(Some(html), Some("x\ty\r\n\tz\r\n"), cx);
+                    let rows = e.doc.table_cell_flats(&TextPath::top(0)).unwrap();
+                    let rows: Vec<Vec<&str>> = rows.iter().map(|r| r.iter().map(|c| c.text.as_str()).collect()).collect();
+                    assert_eq!(rows, [["A", "B"], ["x", "y"], ["", "z"]]);
+                    assert_eq!(e.cells.sel, Some(rect));
+                });
+            })
+            .unwrap();
+    }
+
     #[test]
     fn char_offset_clamped_handles_cjk_mid_char_offset() {
         let text = "中文";

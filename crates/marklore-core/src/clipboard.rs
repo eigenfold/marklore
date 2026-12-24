@@ -3354,6 +3354,54 @@ mod tests {
         assert_eq!(doc.save(), "```\ncodex\n```\n");
     }
 
+    /// Excel's fragment starts after the `<table>` tag: the cells keep their
+    /// rows and columns in a note and in the cells of a table.
+    #[test]
+    fn html_that_begins_inside_a_table_pastes_as_that_table() {
+        let excel = concat!(
+            "\r\n <col width=64 span=2 style='width:48pt'>\r\n",
+            " <tr height=20 style='height:15.0pt'>\r\n",
+            "  <td height=20 class=xl65 width=64 style='height:15.0pt;width:48pt'>Name</td>\r\n",
+            "  <td class=xl65 width=64 style='width:48pt'>Qty</td>\r\n </tr>\r\n",
+            " <tr height=20 style='height:15.0pt'>\r\n",
+            "  <td height=20 style='height:15.0pt'>Nut</td>\r\n",
+            "  <td>&nbsp;</td>\r\n </tr>\r\n",
+        );
+        let plain = "Name\tQty\r\nNut\t\r\n";
+        let cells = |doc: &Document| -> Vec<Vec<String>> {
+            let reopened = Document::open(&doc.save());
+            let rows = reopened.table_cell_flats(&TextPath::top(0)).expect("a table");
+            rows.iter().map(|row| row.iter().map(|cell| cell.text.clone()).collect()).collect()
+        };
+
+        let mut doc = Document::open("\n");
+        doc.paste_html(&Caret { path: TextPath::top(0), at: 0 }, excel, plain, true);
+        assert_eq!(cells(&doc), [["Name", "Qty"], ["Nut", ""]]);
+
+        let mut doc = Document::open("| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n");
+        let cell = TextPath { block: 0, steps: vec![], cell: Some((1, 0)) };
+        let (_, rect) = doc.paste_html(&Caret { path: cell, at: 1 }, excel, plain, true);
+        assert!(rect.is_some());
+        assert_eq!(cells(&doc), [["A", "B"], ["Name", "Qty"], ["Nut", ""]]);
+
+        let parse = crate::rawview::parse_clipboard_html;
+        for (part, whole) in [
+            ("<td>a</td><td>b</td>", "<table><tr><td>a</td><td>b</td></tr></table>"),
+            ("<td>a</td></tr><tr><td>b</td></tr>", "<table><tr><td>a</td></tr><tr><td>b</td></tr></table>"),
+            (
+                "<!--x--> <thead><tr><th>a</th></tr></thead><tbody><tr><td>b</td></tr></tbody>",
+                "<table><thead><tr><th>a</th></tr></thead><tbody><tr><td>b</td></tr></tbody></table>",
+            ),
+            ("<tr><td>a</td><td>b</td></tr></table><p>c</p>", "<table><tr><td>a</td><td>b</td></tr></table><p>c</p>"),
+        ] {
+            let read = parse(part);
+            assert!(matches!(read.as_deref(), Some([Block::Raw { kind: RawKind::Table, .. }, ..])), "{part}: {read:?}");
+            assert_eq!(read, parse(whole), "{part}");
+        }
+        // One cell alone is its text.
+        assert_eq!(parse("<col width=64>\r\n <tr>\r\n  <td>42</td>\r\n </tr>\r\n"), parse("<p>42</p>"));
+    }
+
     #[test]
     fn frontmatter_title_and_values_copy_cleanly_in_read_order() {
         let note_a = concat!(
