@@ -1244,9 +1244,10 @@ impl Document {
     pub(crate) fn replace_block_with(&mut self, p: &TextPath, blocks: Vec<Block>) {
         match p.steps.last() {
             None => {
+                let origin = self.hidden_defs_origin(p.block);
                 self.blocks.splice(
                     p.block..=p.block,
-                    blocks.into_iter().map(|b| Entry { block: b, origin: None }),
+                    blocks.into_iter().map(|b| Entry { block: b, origin }),
                 );
             }
             Some(&Step::List(i, c)) => {
@@ -1329,7 +1330,9 @@ impl Document {
     /// Materializes a new empty paragraph immediately before (`!after`) or
     /// after (`after`) `p`, placing the caret at its start.
     pub fn insert_paragraph_beside_block(&mut self, p: &TextPath, after: bool) -> Caret {
-        if let Some(entry) = self.blocks.get_mut(p.block) {
+        if self.hidden_defs_origin(p.block).is_none()
+            && let Some(entry) = self.blocks.get_mut(p.block)
+        {
             entry.origin = None;
         }
         if !after && matches!(p.steps.last(), Some(Step::Details(0))) {
@@ -1553,15 +1556,21 @@ impl Document {
             Block::Paragraph(_) | Block::Heading { .. } => {
                 let mut into = self.flat(&prev)?;
                 if into.text.is_empty() && !matches!(prev.steps.last(), Some(Step::Details(0))) {
+                    let removed_origin = prev.steps.is_empty().then(|| self.hidden_defs_origin(prev.block)).flatten();
                     self.remove_text_block(&prev);
-                    return Some(Caret { path: prev, at: 0 });
+                    let shift = self.rescue_hidden_defs(removed_origin, prev.block);
+                    let path = if shift > 0 { TextPath::top(prev.block + shift) } else { prev };
+                    return Some(Caret { path, at: 0 });
                 }
                 let mine = self.flat(&p)?;
                 let at = into.text.len();
                 into.append(&mine);
                 self.set_flat(&prev, &into);
+                let removed_origin = p.steps.is_empty().then(|| self.hidden_defs_origin(p.block)).flatten();
                 self.remove_text_block(&p);
-                Some(Caret { path: prev, at })
+                let shift = self.rescue_hidden_defs(removed_origin, prev.block);
+                let path = if shift > 0 { TextPath::top(prev.block + shift) } else { prev };
+                Some(Caret { path, at })
             }
             Block::List { .. } | Block::Quote(_) => {
                 self.move_into_container(&p, &prev)
@@ -1571,6 +1580,7 @@ impl Document {
     }
 
     fn move_into_container(&mut self, p: &TextPath, prev: &TextPath) -> Option<Caret> {
+        let removed_origin = p.steps.is_empty().then(|| self.hidden_defs_origin(p.block)).flatten();
         let step = match self.node(prev)? {
             Block::List { .. } => {
                 let b = self.take_block(p)?;
@@ -1588,6 +1598,8 @@ impl Document {
         };
         let mut path = prev.clone();
         path.steps.push(step);
+        let shift = self.rescue_hidden_defs(removed_origin, prev.block);
+        path.block += shift;
         Some(Caret { path, at: 0 })
     }
 
@@ -1892,8 +1904,14 @@ impl Document {
                         _ => return None,
                     }
                 }
-                self.join_backward_inner(&Caret { path: first, at: 0 }, false)?;
-                return Some((Landing::Caret(caret.clone()), true));
+                let first_top = first.steps.is_empty();
+                let joined = self.join_backward_inner(&Caret { path: first, at: 0 }, false)?;
+                let land = if first_top && caret.path.steps.is_empty() {
+                    joined
+                } else {
+                    caret.clone()
+                };
+                return Some((Landing::Caret(land), true));
             }
             Block::Raw { kind: RawKind::FrontMatter, .. } => return None,
             Block::Raw { kind: RawKind::Table, .. } | Block::Details { .. } | Block::Columns(_) => false,
@@ -1904,8 +1922,8 @@ impl Document {
         if own && len == 0 && !keep_own {
             // The empty block goes; the caret goes to the near edge of the
             // text beside it, if it holds any, or the block is selected.
-            self.remove_text_block(p);
-            let block = if forward { p.clone() } else { next };
+            let cut = self.remove_preserving_defs(p);
+            let block = if forward { cut } else { next };
             return Some((self.land_on_remaining(block, forward), true));
         }
         if !atom {
@@ -1944,6 +1962,9 @@ impl Document {
     /// Typing or pasting over the block selected whole at `p`: an empty
     /// paragraph takes its place, the caret in it (`replaceSelectionWith`).
     pub fn clear_node(&mut self, p: &TextPath) -> Caret {
+        if p.steps.is_empty() && let Some(entry) = self.blocks.get_mut(p.block) {
+            entry.origin = None;
+        }
         self.replace_block_with(p, vec![Block::empty_paragraph()]);
         Caret { path: p.clone(), at: 0 }
     }
@@ -1958,10 +1979,13 @@ impl Document {
         let Block::List { items: prev_items, .. } = self.node(&before)? else { return None };
         let n = prev_items.len();
         let Block::List { items, .. } = self.node(&list_path)?.clone() else { return None };
+        let removed_origin = list_path.steps.is_empty().then(|| self.hidden_defs_origin(list_path.block)).flatten();
         self.remove_text_block(&list_path);
         let Some(Block::List { items: into, .. }) = self.node_mut(&before) else { return None };
         into.extend(items);
         let mut path = before;
+        let shift = self.rescue_hidden_defs(removed_origin, path.block);
+        path.block += shift;
         path.steps.push(Step::List(n, 0));
         Some(Caret { path, at: 0 })
     }
@@ -2225,8 +2249,9 @@ impl Document {
         let seq = parent.last().copied();
         let first = match seq {
             None => {
+                let origin = self.hidden_defs_origin(top);
                 let at = if list_empty { self.blocks.remove(top); top } else { top + 1 };
-                self.blocks.splice(at..at, blocks.into_iter().map(|block| Entry { block, origin: None }));
+                self.blocks.splice(at..at, blocks.into_iter().map(|block| Entry { block, origin }));
                 at
             }
             Some(Step::Quote(qi) | Step::Details(qi)) => {

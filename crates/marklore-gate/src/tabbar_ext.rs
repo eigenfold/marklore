@@ -1654,11 +1654,11 @@ impl Shell {
             if let Some(ed) = self.tabs[ix].editor().cloned() {
                 ed.update(cx, |e, cx| e.commit_before_leaving(window, cx));
                 if ed.read(cx).has_changes() {
-                    self.confirm(ix, AfterClose::Tab, window, cx);
+                    self.confirm(next_id, AfterClose::Tab, window, cx);
                     return;
                 }
             } else if self.tabs[ix].has_changes(cx) {
-                self.confirm(ix, AfterClose::Tab, window, cx);
+                self.confirm(next_id, AfterClose::Tab, window, cx);
                 return;
             }
             self.remove(ix, window, cx);

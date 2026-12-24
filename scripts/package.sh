@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Package native Windows distribution assets on the Linux build host:
 #   1. Marklore-v{version}-win-x64.exe (standalone raw binary for self-update)
-#   2. Marklore-v{version}-win-x64-portable.zip (exe + LICENSE + THIRD-PARTY-NOTICES.txt + README.txt)
+#   2. Marklore-v{version}-win-x64-portable.zip (Marklore.exe + marklore-mcp.exe + LICENSE + THIRD-PARTY-NOTICES.txt + README.txt)
 #   3. SHA256SUMS-v{version}.txt (initial sums; package-win.ps1 adds the NSIS setup)
 #
 # Usage: bash scripts/package.sh [OUT_DIR]
@@ -29,12 +29,22 @@ bash "$ROOT/scripts/build-dist.sh"
 
 EXE_SRC="$ROOT/target/x86_64-pc-windows-msvc/dist/Marklore.exe"
 [[ -f "$EXE_SRC" ]] || { echo "package.sh: missing $EXE_SRC" >&2; exit 1; }
+MCP_SRC="$ROOT/target/x86_64-pc-windows-msvc/dist/marklore-mcp.exe"
+[[ -f "$MCP_SRC" ]] || { echo "package.sh: missing $MCP_SRC" >&2; exit 1; }
+python3 -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+ver = sys.argv[2]
+if ver.encode("utf-16-le") not in data:
+    raise SystemExit(f"package.sh: {sys.argv[1]} does not carry version {ver!r}")
+' "$MCP_SRC" "$VERSION"
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
 bash "$ROOT/scripts/notices.sh" "$STAGE/THIRD-PARTY-NOTICES.txt"
 cp -f "$EXE_SRC" "$STAGE/Marklore.exe"
+cp -f "$MCP_SRC" "$STAGE/marklore-mcp.exe"
 cp -f "$ROOT/LICENSE" "$STAGE/LICENSE"
 cp -f "$ROOT/installer/README.txt" "$STAGE/README.txt"
 
@@ -47,7 +57,7 @@ cp -f "$EXE_SRC" "$OUT_DIR/$RAW_ASSET"
 python3 -c '
 import os, sys, zipfile
 stage, zip_path = sys.argv[1], sys.argv[2]
-entries = ["LICENSE", "Marklore.exe", "README.txt", "THIRD-PARTY-NOTICES.txt"]
+entries = ["LICENSE", "Marklore.exe", "README.txt", "THIRD-PARTY-NOTICES.txt", "marklore-mcp.exe"]
 with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
     for name in entries:
         zf.write(os.path.join(stage, name), arcname=name)

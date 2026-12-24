@@ -436,7 +436,7 @@ pub(super) fn format_rename_error(err: std::io::Error, to: &Path) -> String {
     }
 }
 
-pub(super) fn try_lock_exclusive(file: &File) -> bool {
+pub(crate) fn try_lock_exclusive(file: &File) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;

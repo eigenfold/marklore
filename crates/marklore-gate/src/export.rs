@@ -789,8 +789,9 @@ fn push_html_spans(markdown: &str, at: std::ops::Range<usize>, depth: usize, sco
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES;
-    let masked = marklore_core::mathdelim::mask_for_export(markdown);
-    let src = masked.as_ref().map_or(markdown, |m| m.src.as_str());
+    let masked = marklore_core::mathdelim::mask_for_export(markdown)
+        .map(|m| marklore_core::export::restore_raw_html_math(markdown, m).0);
+    let src = masked.as_deref().unwrap_or(markdown);
     let mut cur_spans: Vec<std::ops::Range<usize>> = Vec::new();
     let mut in_html_block = false;
     let flush = |scopes: &mut Vec<HtmlScope>, spans: &mut Vec<std::ops::Range<usize>>| {

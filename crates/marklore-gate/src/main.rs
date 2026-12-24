@@ -930,11 +930,7 @@ fn bind_all(cx: &mut App) {
 fn main() {
     startup::begin();
     if std::env::args_os().skip(1).any(|arg| arg == "--mcp") {
-        if let Err(block) = desktop::init_data_headless() {
-            eprintln!("{}", block.dialog_text().0);
-            std::process::exit(1);
-        }
-        marklore_ai::mcp::run_stdio(&session::session_path(), env!("CARGO_PKG_VERSION"));
+        marklore_ai::mcp::run_headless(env!("CARGO_PKG_VERSION"));
         return;
     }
     if std::env::args_os().skip(1).any(|arg| arg == desktop::QUIT_ARG) {

@@ -2,7 +2,6 @@
 
 use std::{
     collections::HashSet,
-    fs,
     path::PathBuf,
     sync::{
         Arc,
@@ -155,7 +154,12 @@ impl Session {
         })
     }
 
-    fn beat(&self) {
+    fn beat(&mut self) -> bool {
+        if !self.store.root_available() {
+            self.watcher = None;
+            self.heartbeat = None;
+            return false;
+        }
         let _ = self.store.write_session(
             &self.id,
             &json!({
@@ -165,13 +169,16 @@ impl Session {
                 "active": timestamp(self.active), "alive": timestamp(now()),
             }),
         );
+        true
     }
 
     pub fn start(&mut self) {
         if self.heartbeat.is_some() {
             return;
         }
-        self.beat();
+        if !self.beat() {
+            return;
+        }
         self.heartbeat = Some(Instant::now() + HEARTBEAT);
         if self.push {
             self.watcher = self.watch().ok();
@@ -181,7 +188,7 @@ impl Session {
 
     fn watch(&self) -> Result<RecommendedWatcher> {
         let folder = self.store.proposals_folder();
-        fs::create_dir_all(&folder)?;
+        self.store.ensure_dir(&folder)?;
         let changed = Arc::clone(&self.changed);
         let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
             if let Ok(event) = event
@@ -201,7 +208,9 @@ impl Session {
 
     pub fn touch(&mut self) {
         self.active = now();
-        self.beat();
+        if !self.beat() {
+            return;
+        }
         if self.push {
             self.changed.store(true, Relaxed);
         }
@@ -218,10 +227,22 @@ impl Session {
         })
     }
 
+    #[cfg(test)]
+    pub fn watching(&self) -> bool {
+        self.watcher.is_some()
+    }
+
     pub fn poll(&mut self) -> Vec<Value> {
+        if !self.store.root_available() {
+            self.watcher = None;
+            self.heartbeat = None;
+            return Vec::new();
+        }
         let instant = Instant::now();
         if self.heartbeat.is_some_and(|next| instant >= next) {
-            self.beat();
+            if !self.beat() {
+                return Vec::new();
+            }
             self.heartbeat = Some(instant + HEARTBEAT);
         }
         if !self.push || !self.changed.swap(false, Relaxed) {
@@ -246,7 +267,10 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.store.remove_session(&self.id);
+        self.watcher = None;
+        if self.store.root_available() {
+            let _ = self.store.remove_session(&self.id);
+        }
     }
 }
 

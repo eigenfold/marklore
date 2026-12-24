@@ -2092,11 +2092,11 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
                             probe_index_link_target(library_root.as_deref(), &path, is_file_only);
                         let via_link =
                             crate::tree::path_via_link(&watch_roots, &path, &mut link_cache);
-                        let name = valid
+                        let linked = valid
                             .as_deref()
                             .filter(|_| exists)
-                            .and_then(|valid| checked_folder_name(valid, is_file_only));
-                        (key, exists, via_link, name)
+                            .and_then(|valid| checked_folder(&key, valid, is_file_only));
+                        (key, exists, via_link, linked)
                     })
                     .collect::<Vec<_>>()
             })
@@ -2114,10 +2114,10 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
             // A new or changed mark: its target may need polling (#T358).
             let mut retarget = false;
             let batch_obs_gen = (!results.is_empty()).then(crate::watch::next_obs_gen);
-            for (key, exists, via_link, name) in results {
-                let named = match name {
-                    Some(name) => info.folder_names.insert(key.clone(), name.clone()).as_ref() != Some(&name),
-                    None => info.folder_names.remove(&key).is_some(),
+            for (key, exists, via_link, linked) in results {
+                let folder_changed = match linked {
+                    Some(linked) => info.linked_folders.insert(key.clone(), linked.clone()).as_ref() != Some(&linked),
+                    None => info.linked_folders.remove(&key).is_some(),
                 };
                 let mut via_changed = false;
                 if let Some(target) = info.status_targets.get_mut(&key) {
@@ -2131,7 +2131,7 @@ pub(super) fn pump_status_queue(this_ed: &mut Editor, cx: &mut Context<Editor>) 
                 }
                 let prev = info.statuses.insert(key, exists);
                 retarget |= prev != Some(exists) || batch_obs_gen.is_some() || via_changed;
-                if !exists || prev == Some(false) || named {
+                if !exists || prev == Some(false) || folder_changed {
                     any_changed = true;
                 }
             }
@@ -2370,10 +2370,10 @@ pub(super) fn seed_visible_status_checks_with_roots(
         match valid
             .as_deref()
             .filter(|_| exists)
-            .and_then(|valid| checked_folder_name(valid, explicit_idx.is_some()))
+            .and_then(|valid| checked_folder(&s_key, valid, explicit_idx.is_some()))
         {
-            Some(name) => info.folder_names.insert(s_key.clone(), name),
-            None => info.folder_names.remove(&s_key),
+            Some(linked) => info.linked_folders.insert(s_key.clone(), linked),
+            None => info.linked_folders.remove(&s_key),
         };
         info.checking.insert(s_key.clone());
         info.status_targets.insert(
@@ -2391,14 +2391,24 @@ pub(super) fn seed_visible_status_checks_with_roots(
     }
 }
 
-/// The display name of the folder a checked local link reaches (#T308), at
-/// any depth: the folder of an explicit index file (`a/b/_目录.md`), or the
-/// target itself when it is a folder. Its own heading, else its disk name.
-/// Runs off the paint path, with the status checks.
-pub(super) fn checked_folder_name(valid: &Path, index_file: bool) -> Option<String> {
+/// The folder a checked local link reaches (#T308), at any depth: the folder
+/// of an explicit index file (`a/b/_目录.md`), or the target itself when it is
+/// a folder. Runs off the paint path, with the status checks. Its pages are not
+/// counted when the target in `key` ([`status_check_key`]) names a direct
+/// child, which the listing counts, or when its index is a large one.
+pub(super) fn checked_folder(key: &str, valid: &Path, index_file: bool) -> Option<LinkedFolder> {
     let dir = if index_file { valid.parent()? } else { valid };
     let meta = fs::symlink_metadata(dir).ok()?;
-    (meta.is_dir() && !marklore_core::library::link(&meta)).then(|| marklore_core::library::folder_label(dir))
+    (meta.is_dir() && !marklore_core::library::link(&meta)).then(|| {
+        let listed = key.split_once('|').is_some_and(|(_, target)| treeops::child_name(target).is_some());
+        // The index that is read, which may be another than the linked one.
+        let small = |index: PathBuf| {
+            fs::metadata(index).is_ok_and(|m| m.len() <= marklore_core::library::LARGE_INDEX_BYTES)
+        };
+        let count = index_file && !listed && treeops::find_index_file(dir).is_some_and(small);
+        let (page_count, heading) = marklore_core::library::folder_meta(dir, count);
+        LinkedFolder { name: heading.unwrap_or_else(|| marklore_core::library::path_display_name(dir)), page_count }
+    })
 }
 
 pub(super) fn status_check_key(owner_folder: &Path, raw_target: &str) -> String {

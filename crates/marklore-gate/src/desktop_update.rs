@@ -551,6 +551,22 @@ fn prepare_with_limit(
     progress: &AtomicU8,
     max_download_bytes: usize,
 ) -> Result<(), PrepareError> {
+    prepare_with_limits(
+        release,
+        exe,
+        progress,
+        max_download_bytes,
+        marklore_core::selfupdate::MAX_ARCHIVE_ENTRY_BYTES,
+    )
+}
+
+fn prepare_with_limits(
+    release: &Release,
+    exe: &Path,
+    progress: &AtomicU8,
+    max_download_bytes: usize,
+    max_entry_bytes: usize,
+) -> Result<(), PrepareError> {
     let missing = |name: String| PrepareError::Other(tf!("发布中缺少 {name}", name => name));
     let assets = release_assets(&release.version);
     let archive = release.archive.as_ref().ok_or_else(|| missing(assets.archive))?;
@@ -558,6 +574,8 @@ fn prepare_with_limit(
     if !can_replace_in_place(exe) {
         return Err(PrepareError::ReadOnlyDir(t(READ_ONLY_DIR_ERROR).into()));
     }
+    marklore_core::selfupdate::check_update_target(&staging(exe), exe)
+        .map_err(|e| PrepareError::Other(e.to_string()))?;
     let mut sums_resp = http::get(&sums.url).map_err(PrepareError::Other)?;
     let mut sums_bytes = Vec::new();
     sums_resp
@@ -596,11 +614,20 @@ fn prepare_with_limit(
     let program = marklore_core::selfupdate::read_zip_entry(
         &bytes,
         marklore_core::selfupdate::PROGRAM_ENTRY,
-        marklore_core::selfupdate::MAX_ARCHIVE_ENTRY_BYTES,
+        max_entry_bytes,
     )
     .map_err(|err| PrepareError::Other(zip_error_message(&err)))?;
+    let mcp = match marklore_core::selfupdate::read_zip_entry(
+        &bytes,
+        marklore_core::selfupdate::MCP_EXE_NAME,
+        max_entry_bytes,
+    ) {
+        Ok(mcp_bytes) => Some(mcp_bytes),
+        Err(marklore_core::selfupdate::ZipError::MissingEntry(_)) => None,
+        Err(err) => return Err(PrepareError::Other(zip_error_message(&err))),
+    };
     drop(bytes);
-    marklore_core::selfupdate::install(&staging(exe), exe, &program, &release.version)
+    marklore_core::selfupdate::install(&staging(exe), exe, &program, mcp.as_deref(), &release.version)
         .map_err(|e| PrepareError::Other(tf!("程序所在文件夹不可写入，请从发布页下载（{e}）", e => e)))
 }
 
@@ -974,10 +1001,10 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let exe = tmp.join("Marklore.exe");
         std::fs::write(&exe, b"old").unwrap();
-        marklore_core::selfupdate::install(&staging(&exe), &exe, b"new", "0.7.0-preview.2").unwrap();
+        marklore_core::selfupdate::install(&staging(&exe), &exe, b"new", None, "0.7.0-preview.2").unwrap();
         assert_eq!(settle(&exe), Some("已更新到 v0.7.0-preview.2".into()));
         std::fs::write(&exe, b"old").unwrap();
-        marklore_core::selfupdate::install(&staging(&exe), &exe, b"new", "0.7.0-preview.2").unwrap();
+        marklore_core::selfupdate::install(&staging(&exe), &exe, b"new", None, "0.7.0-preview.2").unwrap();
         std::fs::write(&exe, b"other").unwrap();
         assert_eq!(settle(&exe), Some("未能更新到 v0.7.0-preview.2；可从发布页下载安装".into()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1350,6 +1377,120 @@ mod tests {
         let err = prepare(&no_exe_release, &exe, &AtomicU8::new(0)).unwrap_err();
         assert_eq!(err, PrepareError::Other("更新包中缺少 Marklore.exe".into()));
         assert_eq!(std::fs::read(&exe).unwrap(), b"keep-old-exe");
+    }
+
+    #[test]
+    fn prepare_extracts_and_validates_mcp_exe_from_portable_zip_over_local_feed() {
+        use marklore_core::backups::sha256_hex;
+        use marklore_core::selfupdate::{MCP_EXE_NAME, PROGRAM_ENTRY};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let new_exe = b"MZ-MARKLORE-APP-WITH-MCP-".repeat(16);
+        let new_mcp = b"MZ-MARKLORE-MCP-V2-PAYLOAD-".repeat(16);
+        let app_only_exe = b"MZ-MARKLORE-APP-ONLY-".repeat(16);
+
+        let both_zip = build_test_zip(&[
+            (PROGRAM_ENTRY, &new_exe),
+            (MCP_EXE_NAME, &new_mcp),
+            ("README.txt", b"Marklore portable\n"),
+        ]);
+        let app_only_zip = build_test_zip(&[(PROGRAM_ENTRY, &app_only_exe)]);
+
+        // Corrupt the first payload byte of marklore-mcp.exe while keeping the outer SHA-256 valid.
+        let mut damaged_mcp_zip = both_zip.clone();
+        let name_bytes = MCP_EXE_NAME.as_bytes();
+        let name_pos = damaged_mcp_zip
+            .windows(name_bytes.len())
+            .position(|w| w == name_bytes)
+            .expect("mcp entry name in local header");
+        damaged_mcp_zip[name_pos + name_bytes.len()] ^= 0xff;
+
+        let big_mcp = vec![b'M'; 1024];
+        let small_app = b"small-app";
+        let oversized_mcp_zip = build_test_zip(&[
+            (PROGRAM_ENTRY, small_app),
+            (MCP_EXE_NAME, &big_mcp),
+        ]);
+
+        let assets = release_assets("99.0.0");
+        let sums_line = |bytes: &[u8]| format!("{}  {}\n", sha256_hex(bytes), assets.archive).into_bytes();
+        let base = spawn_test_feed_server(|_| {
+            let mut routes = HashMap::new();
+            routes.insert("/sums-both".into(), TestBody::Fixed(sums_line(&both_zip)));
+            routes.insert("/both.zip".into(), TestBody::Fixed(both_zip));
+            routes.insert("/sums-app-only".into(), TestBody::Fixed(sums_line(&app_only_zip)));
+            routes.insert("/app-only.zip".into(), TestBody::Fixed(app_only_zip));
+            routes.insert("/sums-damaged".into(), TestBody::Fixed(sums_line(&damaged_mcp_zip)));
+            routes.insert("/damaged.zip".into(), TestBody::Fixed(damaged_mcp_zip));
+            routes.insert("/sums-oversized".into(), TestBody::Fixed(sums_line(&oversized_mcp_zip)));
+            routes.insert("/oversized.zip".into(), TestBody::Fixed(oversized_mcp_zip));
+            routes
+        });
+
+        let release_for = |archive_path: &str, sums_path: &str| Release {
+            version: "99.0.0".into(),
+            page: format!("{base}/r/v99.0.0"),
+            archive: Some(Asset { name: assets.archive.clone(), url: format!("{base}{archive_path}") }),
+            sums: Some(Asset { name: assets.sums.clone(), url: format!("{base}{sums_path}") }),
+            page_only: false,
+        };
+
+        let dir = TempDir(std::env::temp_dir().join(format!("marklore-update-mcp-test-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let exe = dir.0.join(PROGRAM_ENTRY);
+        let mcp = dir.0.join(MCP_EXE_NAME);
+        std::fs::write(&exe, b"old-app").unwrap();
+
+        // 1. Both present in zip adds missing marklore-mcp.exe.
+        prepare(&release_for("/both.zip", "/sums-both"), &exe, &AtomicU8::new(0)).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), new_exe);
+        assert_eq!(std::fs::read(&mcp).unwrap(), new_mcp);
+        assert_eq!(settle(&exe), Some("已更新到 v99.0.0".into()));
+
+        // 2. Both present in zip swaps existing marklore-mcp.exe as well.
+        std::fs::write(&exe, b"old-app-2").unwrap();
+        std::fs::write(&mcp, b"old-mcp-2").unwrap();
+        prepare(&release_for("/both.zip", "/sums-both"), &exe, &AtomicU8::new(0)).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), new_exe);
+        assert_eq!(std::fs::read(&mcp).unwrap(), new_mcp);
+        assert_eq!(settle(&exe), Some("已更新到 v99.0.0".into()));
+
+        // 3. Zip without marklore-mcp.exe updates app and leaves existing marklore-mcp.exe alone.
+        std::fs::write(&mcp, b"keep-existing-mcp").unwrap();
+        prepare(&release_for("/app-only.zip", "/sums-app-only"), &exe, &AtomicU8::new(0)).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), app_only_exe);
+        assert_eq!(std::fs::read(&mcp).unwrap(), b"keep-existing-mcp");
+        assert_eq!(settle(&exe), Some("已更新到 v99.0.0".into()));
+
+        // 4. Damaged marklore-mcp.exe fails before writing anything.
+        std::fs::write(&exe, b"keep-app-damaged").unwrap();
+        std::fs::write(&mcp, b"keep-mcp-damaged").unwrap();
+        let err = prepare(&release_for("/damaged.zip", "/sums-damaged"), &exe, &AtomicU8::new(0)).unwrap_err();
+        assert_eq!(err, PrepareError::Other("更新包无效或已损坏，已放弃更新".into()));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"keep-app-damaged");
+        assert_eq!(std::fs::read(&mcp).unwrap(), b"keep-mcp-damaged");
+        assert!(!staging(&exe).exists());
+
+        // 5. Oversized marklore-mcp.exe fails before writing anything.
+        let err = prepare_with_limits(
+            &release_for("/oversized.zip", "/sums-oversized"),
+            &exe,
+            &AtomicU8::new(0),
+            MAX_DOWNLOAD_BYTES,
+            512,
+        )
+        .unwrap_err();
+        assert_eq!(err, PrepareError::Other("更新包中的程序文件过大，已放弃更新".into()));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"keep-app-damaged");
+        assert_eq!(std::fs::read(&mcp).unwrap(), b"keep-mcp-damaged");
+        assert!(!staging(&exe).exists());
     }
 
     #[test]

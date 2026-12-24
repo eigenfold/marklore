@@ -548,19 +548,45 @@ fn starts_below_box(item: &ListItem) -> bool {
         })
 }
 
+/// Whether `{marker}{first_line}` reads as a CommonMark §4.1 thematic break
+/// (three or more matching `-`, `*`, or `_` characters with only spaces or tabs).
+fn is_thematic_break_line(marker: &str, first_line: &str) -> bool {
+    let mut kind = None;
+    let mut count = 0usize;
+    for b in marker.bytes().chain(first_line.bytes()) {
+        match b {
+            b' ' | b'\t' | b'\r' => {}
+            b'-' | b'*' | b'_' if kind.is_none_or(|k| k == b) => {
+                kind = Some(b);
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
+#[cfg(test)]
+thread_local! {
+    static WRITTEN_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether the list needs a blank line under text. Its first line is a bare marker, spaces after
 /// it or not (`-` makes the text a heading, any other joins it), or its number is not 1 (joins it).
-pub(crate) fn joins_text_above(list: &Block, escaping: bool) -> bool {
-    let Block::List { start, items, .. } = list else { return false };
-    start.is_some_and(|n| n != 1) || items.first().is_some_and(|item| {
-        item.task.is_none()
-            && item.blocks.first().is_none_or(|b| {
-                matches!(b, Block::Paragraph(text) if write_paragraph_inlines(text, escaping)
-                    .split('\n')
-                    .next()
-                    .is_none_or(|line| line.trim_matches([' ', '\t', '\r']).is_empty()))
-            })
-    })
+pub(crate) fn joins_text_above(list: &Block, written: &str) -> bool {
+    let Block::List { start, marker, .. } = list else { return false };
+    if start.is_some_and(|n| n != 1) {
+        return true;
+    }
+    let first_line = written.split('\n').next().unwrap_or("");
+    let trimmed = first_line.trim_start_matches([' ', '\t']);
+    let rest = if start.is_some() {
+        let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+        (digits > 0).then(|| &trimmed[digits..]).and_then(|s| s.strip_prefix(*marker))
+    } else {
+        trimmed.strip_prefix(*marker)
+    };
+    rest.is_some_and(|r| r.trim_matches([' ', '\t', '\r']).is_empty())
 }
 
 fn write_item(item: &ListItem, marker: &str, tight: bool, escaping: bool) -> String {
@@ -573,24 +599,31 @@ fn write_item(item: &ListItem, marker: &str, tight: bool, escaping: bool) -> Str
     }
     let head = body.len();
     for (k, b) in item.blocks.iter().enumerate() {
+        let written = write_with(b, escaping);
         // Blocks of one item: a list right under the text in a tight list,
         // anything else after a blank line (a second paragraph on the next
         // line would read as the same paragraph), as the Electron editor.
         // An item with nothing on its first line ends at a blank line, so
         // there the next block follows on the next line.
-        if k > 0 || starts_below_box(item) {
+        let break_first = k == 0
+            && item.task.is_none()
+            && !matches!(b, Block::Paragraph(_))
+            && is_thematic_break_line(marker, written.split('\n').next().unwrap_or(""));
+        if k > 0 || starts_below_box(item) || break_first {
             let under_text = k > 0 && matches!(item.blocks[k - 1], Block::Paragraph(_));
             let close = body.len() == head
-                || (tight && matches!(b, Block::List { .. }) && !(under_text && joins_text_above(b, escaping)));
+                || (tight && matches!(b, Block::List { .. }) && !(under_text && joins_text_above(b, &written)));
             body.push_str(if close { "\n" } else { "\n\n" });
         }
-        body.push_str(&write_with(b, escaping));
+        body.push_str(&written);
     }
     format!("{marker}{}", indent_rest(&body, &" ".repeat(marker.len())))
 }
 
 /// One block as Markdown, unindented.
 pub fn write_with(block: &Block, escaping: bool) -> String {
+    #[cfg(test)]
+    WRITTEN_NODES.set(WRITTEN_NODES.get() + 1);
     match block {
         Block::Paragraph(inlines) => write_paragraph_inlines(inlines, escaping),
         Block::Heading { level, content } => {
@@ -662,6 +695,82 @@ mod tests {
     use crate::Document;
     use crate::block_edit::Structure;
     use crate::edit::{Caret, Step, TextPath};
+
+    #[test]
+    fn nested_list_writes_each_node_once() {
+        fn count_blocks(block: &Block) -> usize {
+            match block {
+                Block::List { items, .. } => {
+                    1 + items.iter().flat_map(|it| &it.blocks).map(count_blocks).sum::<usize>()
+                }
+                _ => 1,
+            }
+        }
+        let sample = "- a\n  - - b\n      - - c\n          - - d";
+        let list = parse_blocks(sample).remove(0);
+        let expected_nodes = count_blocks(&list);
+        for escaping in [false, true] {
+            WRITTEN_NODES.set(0);
+            let out = write_with(&list, escaping);
+            assert_eq!(out, sample);
+            assert_eq!(WRITTEN_NODES.get(), expected_nodes, "escaping={escaping}");
+        }
+
+        // Deeply nested `- -` pairs stay strictly linear in node count.
+        let mut deep = Block::Paragraph(vec![Inline::Text {
+            text: "leaf".into(),
+            marks: Default::default(),
+        }]);
+        for _ in 0..25 {
+            let inner = Block::List {
+                start: None,
+                marker: '-',
+                tight: true,
+                items: vec![ListItem::new(None, vec![deep])],
+            };
+            deep = Block::List {
+                start: None,
+                marker: '-',
+                tight: true,
+                items: vec![ListItem::new(None, vec![Block::Paragraph(vec![Inline::Text {
+                    text: "x".into(),
+                    marks: Default::default(),
+                }]), inner])],
+            };
+        }
+        let expected_deep = count_blocks(&deep);
+        for escaping in [false, true] {
+            WRITTEN_NODES.set(0);
+            let _ = write_with(&deep, escaping);
+            assert_eq!(WRITTEN_NODES.get(), expected_deep, "escaping={escaping}");
+        }
+
+        // A sublist whose own first line becomes a bare marker still gets a blank line under text.
+        let thematic_sub = Block::List {
+            start: None,
+            marker: '-',
+            tight: true,
+            items: vec![ListItem::new(
+                None,
+                vec![
+                    Block::Paragraph(vec![Inline::Text { text: "a".into(), marks: Default::default() }]),
+                    Block::List {
+                        start: None,
+                        marker: '-',
+                        tight: true,
+                        items: vec![ListItem::new(
+                            None,
+                            vec![Block::Raw {
+                                kind: crate::model::RawKind::Rule,
+                                source: "---".into(),
+                            }],
+                        )],
+                    },
+                ],
+            )],
+        };
+        assert_eq!(write_with(&thematic_sub, false), "- a\n\n  - \n    ---");
+    }
 
     #[test]
     fn paste_plain_block_marker_lines_escape_and_reopen_as_paragraphs() {
@@ -1040,6 +1149,62 @@ mod tests {
                             assert_eq!(written, expected_block, "{kind} write_block");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_empty_bullet_items_do_not_write_as_a_thematic_break() {
+        let nested = |marker: char, depth: usize| {
+            let mut node = Block::empty_paragraph();
+            for _ in 0..depth {
+                node = Block::List {
+                    start: None,
+                    marker,
+                    tight: true,
+                    items: vec![ListItem::new(None, vec![node])],
+                };
+            }
+            node
+        };
+        for (marker, depth, want) in [
+            ('-', 3, "- \n  - - "),
+            ('-', 4, "- - \n    - - "),
+            ('*', 3, "* \n  * * "),
+        ] {
+            let block = nested(marker, depth);
+            let written = write_block(&block);
+            assert_eq!(written, want);
+            assert!(reads_as(&written, &block), "written={written:?}");
+        }
+        for eol in ["\n", "\r\n"] {
+            for (src, steps, want) in [
+                ("- - - a\n", vec![Step::List(0, 0), Step::List(0, 0), Step::List(0, 0)], "- \n  - - \n"),
+                ("* * * a\n", vec![Step::List(0, 0), Step::List(0, 0), Step::List(0, 0)], "* \n  * * \n"),
+                (
+                    "text\n- - - a\n",
+                    vec![Step::List(0, 0), Step::List(0, 0), Step::List(0, 0)],
+                    "text\n\n- \n  - - \n",
+                ),
+                (
+                    "- text\n  - - - a\n",
+                    vec![Step::List(0, 1), Step::List(0, 0), Step::List(0, 0), Step::List(0, 0)],
+                    "- text\n\n  - \n    - - \n",
+                ),
+            ] {
+                let block = usize::from(src.starts_with("text"));
+                let src = src.replace('\n', eol);
+                let want = want.replace('\n', eol);
+                let mut doc = Document::open(&src);
+                let path = TextPath { block, steps, cell: None };
+                doc.delete_range(&path, 0, 1);
+                let saved = doc.save();
+                assert_eq!(saved, want, "from {src:?}");
+                let back = Document::open(&saved);
+                assert_eq!(back.blocks.len(), doc.blocks.len(), "{saved:?}");
+                for (a, b) in doc.blocks.iter().zip(&back.blocks) {
+                    assert!(crate::merge::same_writing(&a.block, &b.block, None), "{saved:?}");
                 }
             }
         }

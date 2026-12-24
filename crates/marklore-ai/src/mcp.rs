@@ -2,11 +2,11 @@
 
 use std::{
     io::{self, BufRead, BufReader, Write},
-    path::Path,
     sync::{LazyLock, mpsc},
     thread,
 };
 
+use marklore_core::{data_dir, i18n::t};
 use serde_json::{Value, json};
 
 use crate::{
@@ -21,8 +21,10 @@ static CATALOG: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("mcp-catalog.json")).expect("valid MCP tool catalog")
 });
 
+const RESTART: &str = "数据目录已更改，请重新启动 AI 连接。"; // i18n-key
+
 pub struct Server {
-    store: Store,
+    store: Result<Store, &'static str>,
     version: String,
     client: String,
     session: Option<Session>,
@@ -31,8 +33,12 @@ pub struct Server {
 
 impl Server {
     pub fn new(store: Store, version: impl Into<String>, run: Option<String>) -> Self {
+        Self::from_store(Some(store), version, run)
+    }
+
+    fn from_store(store: Option<Store>, version: impl Into<String>, run: Option<String>) -> Self {
         Self {
-            store,
+            store: store.map(Store::bind_root).ok_or(data_dir::START_MARKLORE),
             version: version.into(),
             client: "unknown".into(),
             session: None,
@@ -60,8 +66,31 @@ impl Server {
         out
     }
 
+    fn check_root(&mut self) {
+        if self.store.as_ref().is_ok_and(|store| !store.root_available()) {
+            self.store = Err(RESTART);
+            self.session = None;
+        }
+    }
+
     fn poll(&mut self) -> Vec<Value> {
+        if self.session.is_some() {
+            self.check_root();
+        }
         self.session.as_mut().map_or_else(Vec::new, Session::poll)
+    }
+
+    fn call(&mut self, name: &str, args: &Value) -> crate::store::Result<Value> {
+        self.check_root();
+        let store = self.store.as_ref().map_err(|&key| t(key))?;
+        let author = Author {
+            client: &self.client,
+            session: self.session.as_ref().map(|session| session.id.as_str()),
+        };
+        let result = tools::call(name, store, args, author, self.run.as_deref());
+        self.check_root();
+        self.store.as_ref().map_err(|&key| t(key))?;
+        result
     }
 
     fn handle(&mut self, message: &Value) -> Option<Value> {
@@ -82,8 +111,11 @@ impl Server {
                             .collect::<Vec<_>>(),
                     )
                 };
-                if self.run.is_none() && self.session.is_none() {
-                    self.session = Session::new(self.store.clone(), self.client.clone()).ok();
+                self.check_root();
+                if self.run.is_none() && self.session.is_none()
+                    && let Ok(store) = &self.store
+                {
+                    self.session = Session::new(store.clone(), self.client.clone()).ok();
                 }
                 let protocol = params["protocolVersion"]
                     .as_str()
@@ -106,6 +138,7 @@ impl Server {
                 result
             }
             Some("notifications/initialized") => {
+                self.check_root();
                 if let Some(session) = &mut self.session {
                     session.start();
                 }
@@ -128,17 +161,7 @@ impl Server {
                         format!("Unknown tool: {}", js_string(name)),
                     ));
                 };
-                let author = Author {
-                    client: &self.client,
-                    session: self.session.as_ref().map(|session| session.id.as_str()),
-                };
-                match tools::call(
-                    name,
-                    &self.store,
-                    &params["arguments"],
-                    author,
-                    self.run.as_deref(),
-                ) {
+                match self.call(name, &params["arguments"]) {
                     Ok(value) => {
                         if let Some(session) = &mut self.session {
                             session.touch();
@@ -248,17 +271,18 @@ pub fn serve(
     result
 }
 
-pub fn run_stdio(session_path: &Path, version: &str) {
+pub fn run_headless(version: &str) {
+    #[cfg(not(test))]
+    marklore_core::i18n::set_lang(marklore_core::i18n::resolve_startup_lang("auto"));
+    let store = data_dir::init_headless()
+        .ok()
+        .and_then(|()| data_dir::paths())
+        .map(|paths| {
+            let session = paths.root().join(data_dir::SESSION_FILE);
+            Store::beside_session(&session).bind_paths(paths)
+        });
     let run = std::env::var("MARKLORE_RUN").ok().filter(|id| !id.is_empty());
-    // The launched MCP server uses the same profile as the app that claimed
-    // the marks, including when that app was started with --script.
-    let run_session = run
-        .as_ref()
-        .and_then(|_| std::env::var_os("FOLIO_DATA_DIR"))
-        .filter(|dir| !dir.is_empty() && Path::new(dir).is_absolute())
-        .map(|dir| Path::new(&dir).join("marklore-gate.session"));
-    let store = Store::beside_session(run_session.as_deref().unwrap_or(session_path));
-    let mut server = Server::new(store, version, run);
+    let mut server = Server::from_store(store, version, run);
     if let Err(error) = serve(
         &mut server,
         BufReader::new(io::stdin()),
@@ -272,7 +296,7 @@ pub fn run_stdio(session_path: &Path, version: &str) {
 mod tests {
     use super::*;
     use crate::store::{Result, now};
-    use std::{fs, path::PathBuf};
+    use std::{fs, path::{Path, PathBuf}};
 
     const PLAN_CRLF: &str = "# Plan\r\n\r\nWrite the draft.\r\n\r\nSend it on Friday.\r\n";
 
@@ -336,6 +360,257 @@ mod tests {
         } else {
             serde_json::from_str(text).unwrap()
         }
+    }
+
+    #[test]
+    fn missing_data_keeps_the_protocol_available_without_starting_a_session() {
+        let mut ai = Server::from_store(None, "1", None);
+        let init = request(&mut ai, "initialize", json!({"clientInfo":{"name":"claude-code"}}));
+        assert_eq!(init["result"]["serverInfo"]["name"], "marklore");
+        ai.receive(r#"{"method":"notifications/initialized"}"#);
+        assert!(ai.session.is_none());
+        assert_eq!(request(&mut ai, "ping", json!({}))["result"], json!({}));
+        assert_eq!(request(&mut ai, "tools/list", json!({}))["result"]["tools"], CATALOG["tools"]);
+        assert_eq!(call(&mut ai, "list_libraries", json!({}))["error"], t(data_dir::START_MARKLORE));
+    }
+
+    #[test]
+    fn retired_data_stops_the_session_even_if_the_name_is_reused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("data");
+        fs::create_dir(&root)?;
+        let store = Store::beside_session(&root.join(data_dir::SESSION_FILE));
+        let mut ai = Server::new(store.clone(), "1", None);
+        request(&mut ai, "initialize", json!({}));
+        ai.receive(r#"{"method":"notifications/initialized"}"#);
+        let session = ai.session.as_mut().unwrap();
+        assert_eq!(store.live_sessions(now(), |_| true)?.len(), 1);
+        fs::rename(&root, dir.path().join("data-disabled"))?;
+        session.touch();
+        assert!(store.write_session(&session.id, &json!({})).is_err());
+        assert!(store.create_proposal(json!({}), now()).is_err());
+        assert!(store.change_marks(&dir.path().join("A.md"), |_| Ok(())).is_err());
+        assert!(!root.exists());
+        assert_eq!(call(&mut ai, "list_libraries", json!({}))["error"], t(RESTART));
+        assert!(ai.session.is_none());
+        assert!(!root.exists());
+        fs::create_dir(&root)?;
+        request(&mut ai, "initialize", json!({}));
+        ai.receive(r#"{"method":"notifications/initialized"}"#);
+        assert_eq!(call(&mut ai, "list_libraries", json!({}))["error"], t(RESTART));
+        assert!(root.read_dir()?.next().is_none());
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target");
+            let linked = dir.path().join("linked");
+            fs::create_dir(&target)?;
+            std::os::unix::fs::symlink(&target, &linked)?;
+            let link_store = Store::beside_session(&linked.join(data_dir::SESSION_FILE)).bind_root();
+            let mut linked_ai = Server::new(link_store.clone(), "1", None);
+            request(&mut linked_ai, "initialize", json!({}));
+            linked_ai.receive(r#"{"method":"notifications/initialized"}"#);
+            assert!(linked_ai.session.is_none());
+            assert!(link_store.access().is_err());
+            assert!(link_store.write_access(&json!({"libraries": []})).is_err());
+            assert_eq!(call(&mut linked_ai, "list_libraries", json!({}))["error"], t(RESTART));
+            assert!(target.read_dir()?.next().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn portable_mode_switched_on_stops_an_active_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = crate::library::real(dir.path())?;
+        let exe_dir = base.join("exe");
+        let appdata = base.join("appdata");
+        let notes = base.join("Notes");
+        fs::create_dir_all(&exe_dir)?;
+        fs::create_dir_all(&notes)?;
+        let exe = exe_dir.join("marklore.exe");
+        let app_data = data_dir::AppDataRoot::Fixed(Some(appdata.clone()));
+        let desktop = data_dir::DataPaths::resolve_checked_with(
+            &exe,
+            true,
+            false,
+            None,
+            app_data.clone(),
+            &[],
+            |_| data_dir::RetryChoice::Exit,
+            |_| false,
+        )
+        .unwrap();
+        let readonly = data_dir::DataPaths::resolve_readonly_with(
+            &exe,
+            true,
+            None,
+            app_data,
+            &[],
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(readonly.root(), desktop.root());
+        let store = Store::beside_session(&readonly.root().join(data_dir::SESSION_FILE)).bind_paths(readonly);
+        store.write_access(&json!({"libraries": [{"path": notes}], "excluded": []}))?;
+        let mut ai = Server::new(store.clone(), "1", None);
+        request(&mut ai, "initialize", json!({}));
+        ai.receive(r#"{"method":"notifications/initialized"}"#);
+        assert!(ai.session.is_some());
+        assert_eq!(call(&mut ai, "list_libraries", json!({}))[0]["library"], "Notes");
+
+        desktop.switch(true)?;
+        assert!(exe_dir.join(data_dir::PORTABLE_FOLDER).is_dir());
+        assert!(desktop.root().is_dir());
+        assert!(store.access().is_err());
+        assert!(store.write_context(&json!({})).is_err());
+        assert_eq!(call(&mut ai, "list_libraries", json!({}))["error"], t(RESTART));
+        assert!(ai.session.is_none());
+        assert!(!desktop.root().join("marklore-gate.ai/context.json").exists());
+        Ok(())
+    }
+
+    /// A dropped watcher closes its folder on its own thread, a moment after the
+    /// session is gone; until then Windows refuses to rename the folder.
+    fn rename_once_released(from: &Path, to: &Path) -> std::io::Result<()> {
+        for _ in 0..100 {
+            if fs::rename(from, to).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        fs::rename(from, to)
+    }
+
+    #[test]
+    fn portable_mode_switched_off_without_rename_stops_session_and_releases_watch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let exe_dir = dir.path().join("exe");
+        let appdata = dir.path().join("appdata");
+        let portable = exe_dir.join(data_dir::PORTABLE_FOLDER);
+        fs::create_dir_all(&portable)?;
+        let exe = exe_dir.join("marklore.exe");
+        let app_data = data_dir::AppDataRoot::Fixed(Some(appdata));
+        let desktop = data_dir::DataPaths::resolve_checked_with(
+            &exe,
+            true,
+            false,
+            None,
+            app_data.clone(),
+            &[],
+            |_| data_dir::RetryChoice::Exit,
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(desktop.source(), data_dir::DataSource::Portable);
+
+        // (a) Polling detects DISABLED, drops the session and releases the watcher handle.
+        let readonly_a = data_dir::DataPaths::resolve_readonly_with(
+            &exe,
+            true,
+            None,
+            app_data.clone(),
+            &[],
+            |_| false,
+        )
+        .unwrap();
+        let store_a = Store::beside_session(&readonly_a.root().join(data_dir::SESSION_FILE)).bind_paths(readonly_a);
+        let mut ai_a = Server::new(store_a.clone(), "1", None);
+        request(&mut ai_a, "initialize", json!({"clientInfo":{"name":"claude-code"}}));
+        ai_a.receive(r#"{"method":"notifications/initialized"}"#);
+        assert!(ai_a.session.as_ref().is_some_and(Session::watching));
+
+        desktop.switch(false)?;
+        assert!(portable.join(data_dir::DISABLED_MARK).is_file());
+        assert!(portable.is_dir());
+        assert!(store_a.access().is_err());
+        assert!(store_a.write_context(&json!({})).is_err());
+        assert!(ai_a.poll().is_empty());
+        assert!(ai_a.session.is_none());
+        let disabled_dir = exe_dir.join("data-disabled");
+        rename_once_released(&portable, &disabled_dir)?;
+        assert!(disabled_dir.is_dir());
+        assert_eq!(call(&mut ai_a, "list_libraries", json!({}))["error"], t(RESTART));
+        assert!(!disabled_dir.join("marklore-gate.ai/context.json").exists());
+
+        // (b) A direct tool call before poll() fails immediately, drops the session and releases the watcher.
+        fs::rename(&disabled_dir, &portable)?;
+        fs::remove_file(portable.join(data_dir::DISABLED_MARK))?;
+        let readonly_b = data_dir::DataPaths::resolve_readonly_with(
+            &exe,
+            true,
+            None,
+            app_data,
+            &[],
+            |_| false,
+        )
+        .unwrap();
+        let store_b = Store::beside_session(&readonly_b.root().join(data_dir::SESSION_FILE)).bind_paths(readonly_b);
+        let mut ai_b = Server::new(store_b.clone(), "1", None);
+        request(&mut ai_b, "initialize", json!({"clientInfo":{"name":"claude-code"}}));
+        ai_b.receive(r#"{"method":"notifications/initialized"}"#);
+        assert!(ai_b.session.as_ref().is_some_and(Session::watching));
+
+        fs::write(portable.join(data_dir::DISABLED_MARK), "off\n")?;
+        assert_eq!(call(&mut ai_b, "list_libraries", json!({}))["error"], t(RESTART));
+        assert!(ai_b.session.is_none());
+        rename_once_released(&portable, &disabled_dir)?;
+        assert!(disabled_dir.is_dir());
+        assert!(!disabled_dir.join("marklore-gate.ai/context.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_data_dir_stays_valid_across_portable_switch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = crate::library::real(dir.path())?;
+        let exe_dir = base.join("exe");
+        let appdata = base.join("appdata");
+        let explicit = base.join("explicit");
+        let notes = base.join("Notes");
+        fs::create_dir_all(&exe_dir)?;
+        fs::create_dir_all(&explicit)?;
+        fs::create_dir_all(&notes)?;
+        let exe = exe_dir.join("marklore.exe");
+        let app_data = data_dir::AppDataRoot::Fixed(Some(appdata));
+        let desktop = data_dir::DataPaths::resolve_checked_with(
+            &exe,
+            true,
+            false,
+            None,
+            app_data.clone(),
+            &[],
+            |_| data_dir::RetryChoice::Exit,
+            |_| false,
+        )
+        .unwrap();
+        let readonly = data_dir::DataPaths::resolve_readonly_with(
+            &exe,
+            true,
+            Some(explicit.clone()),
+            app_data,
+            &[],
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(readonly.source(), data_dir::DataSource::Env);
+        let store = Store::beside_session(&readonly.root().join(data_dir::SESSION_FILE)).bind_paths(readonly);
+        store.write_access(&json!({"libraries": [{"path": notes}], "excluded": []}))?;
+        let mut ai = Server::new(store, "1", None);
+        request(&mut ai, "initialize", json!({}));
+        ai.receive(r#"{"method":"notifications/initialized"}"#);
+        assert_eq!(call(&mut ai, "list_libraries", json!({}))[0]["library"], "Notes");
+
+        desktop.switch(true)?;
+        assert!(exe_dir.join(data_dir::PORTABLE_FOLDER).is_dir());
+        assert_eq!(call(&mut ai, "list_libraries", json!({}))[0]["library"], "Notes");
+        assert!(ai.session.is_some());
+
+        let moved = base.join("explicit-moved");
+        fs::rename(&explicit, &moved)?;
+        assert_eq!(call(&mut ai, "list_libraries", json!({}))["error"], t(RESTART));
+        assert!(ai.session.is_none());
+        assert!(!explicit.exists());
+        Ok(())
     }
 
     #[test]
