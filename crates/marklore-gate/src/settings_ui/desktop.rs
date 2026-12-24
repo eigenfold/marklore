@@ -571,6 +571,31 @@ mod tests {
     }
 
     #[test]
+    fn the_version_row_tells_what_goes_on_and_is_quiet_at_rest() {
+        let version = env!("CARGO_PKG_VERSION");
+        let mut assoc = AssociationStatus::default();
+        let line = |assoc: &AssociationStatus| crate::settings_ui::widgets::row_subtitle("update", assoc);
+        assert_eq!(line(&assoc), None);
+
+        assoc.update.checking = true;
+        assert_eq!(line(&assoc), Some("正在检查…".into()));
+        assoc.update.checking = false;
+        assoc.update.set_fake_release(None, true);
+        assert_eq!(line(&assoc), None);
+        assoc.update.error = Some("timeout".into());
+        assert_eq!(line(&assoc), Some(format!("v{version} · timeout")));
+        assoc.update.error = None;
+
+        assoc.update.set_fake_release(Some("99.0.0"), true);
+        assert_eq!(line(&assoc), Some(format!("v{version}，有新版本 v99.0.0；更新后自动重新打开")));
+        assoc.update.downloading = Some(42);
+        assert_eq!(line(&assoc), Some("正在下载 v99.0.0… 42%".into()));
+        assoc.update.downloading = None;
+        assoc.update.ready = Some("99.0.0".into());
+        assert_eq!(line(&assoc), Some(format!("v{version}，v99.0.0 已下载；重新启动后生效")));
+    }
+
+    #[test]
     fn showcase_row_is_searchable_by_all_synonyms() {
         let s = Settings::default();
         let assoc = AssociationStatus::default();
