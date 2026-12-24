@@ -518,6 +518,9 @@ impl Editor {
             rect.table = path(rect.table)?;
             Some(rect)
         });
+        let folds = &mut self.modes.folds;
+        folds.code_open = std::mem::take(&mut folds.code_open).into_iter().filter_map(path).collect();
+        folds.code_unwrapped = std::mem::take(&mut folds.code_unwrapped).into_iter().filter_map(path).collect();
     }
 
     /// Takes the front-matter block away, as part of the last undo step, and

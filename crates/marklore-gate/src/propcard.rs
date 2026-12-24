@@ -2500,12 +2500,14 @@ mod tests {
         vcx.update(|w, cx| ed.update(cx, |e, cx| {
             e.caret = Caret { path: TextPath::top(2), at: 3 };
             e.anchor = Some(Caret { path: TextPath::top(1), at: 1 });
+            e.set_code_open(&TextPath::top(2), true);
             e.remove_prop_row(0, "a", w, cx);
             assert_eq!(e.note_text(), "---\nb: 2\n---\n\n# Title\n\nBody.\n");
             e.remove_prop_row(0, "b", w, cx);
             assert_eq!(e.note_text(), "# Title\n\nBody.\n");
             assert_eq!(e.caret, Caret { path: TextPath::top(1), at: 3 });
             assert_eq!(e.anchor, Some(Caret { path: TextPath::top(0), at: 1 }));
+            assert!(e.is_code_open(&TextPath::top(1)) && !e.is_code_open(&TextPath::top(2)));
             assert_eq!(e.list.item_count(), e.doc.blocks.len());
         }));
         vcx.run_until_parked();
