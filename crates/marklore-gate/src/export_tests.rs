@@ -22,6 +22,30 @@ mod suite {
     }
 
     #[test]
+    fn a_formula_with_a_number_is_centred_and_the_number_is_at_the_right_margin() {
+        let opts = export_options_for(None, &Settings::default(), 1.0);
+        let formula = marklore_math::layout(r"x = 1 \tag{1}", true).unwrap();
+        let tag = formula.tag.as_ref().unwrap();
+        let number_width = marklore_math::tag_gap_em(tag) + tag.width;
+        let tagged = "$$\nx = 1 \\tag{1}\n$$\n";
+        for res in [render_document(tagged, &opts).unwrap(), render_pdf_html(tagged, &opts).unwrap()] {
+            // The formula's own drawing is as wide as the formula alone, so it can be centred.
+            let at = res.html.find(r#"<span class="katex-display katex-tagged">"#).unwrap();
+            let block = &res.html[at..at + res.html[at..].find("</div>").unwrap()];
+            let drawings: Vec<&str> = block.split("<svg ").skip(1).collect();
+            assert_eq!(drawings.len(), 2, "{block}");
+            assert!(drawings[0].contains(&format!(r#" width="{:.4}em""#, formula.width())), "{block}");
+            assert!(drawings[1].contains(&format!(r#"aria-hidden="true" width="{number_width:.4}em""#)), "{block}");
+            assert!(res.html.contains(".katex-tagged>.katex{display:grid;grid-template-columns:1fr auto 1fr}"));
+            assert!(res.html.contains(".katex-tagged .ratex-svg:last-child{justify-self:end}"));
+        }
+
+        let plain = render_document("$$\nx = 1\n$$\n", &opts).unwrap().html;
+        assert!(plain.contains(r#"<span class="katex-display"><span class="katex"><svg class="ratex-svg" role="img""#));
+        assert_eq!(plain.matches(r#"<svg class="ratex-svg""#).count(), 1);
+    }
+
+    #[test]
     fn broken_formula_emits_math_error_and_warning() {
         let opts = export_options_for(None, &Settings::default(), 1.0);
         let bad = render_document("Broken $\\frac{1}$ here\n", &opts).unwrap();
@@ -67,6 +91,41 @@ mod suite {
         };
         let dark_pdf = render_pdf_html("```mermaid\nflowchart LR\nA --> B\n```\n", &dark_opts).unwrap();
         assert_eq!(diagram_svg(&dark_pdf.html), diagram_svg(&pdf_res.html));
+    }
+
+    #[test]
+    fn diagrams_of_a_dark_page_take_its_colours_on_screen_and_in_print() {
+        let mut opts = export_options_for(None, &Settings::default(), 1.0);
+        let md = "```mermaid\nflowchart LR\nA --> B\n```\n";
+        let drawing = |opts: &marklore_core::export::ExportOptions| {
+            let html = render_document(md, opts).unwrap().html;
+            let at = html.find("<div class=\"diagram\">").unwrap();
+            let svg = html[at..at + html[at..].find("</svg>").unwrap()].to_string();
+            (html, svg)
+        };
+        opts.theme = marklore_core::export::ExportTheme::Dark;
+        let (html, svg) = drawing(&opts);
+        // The page's dark colours are not written into the drawing; it asks for the page's.
+        let dark = ThemeVars::for_theme(Theme::Dark);
+        for color in [dark.bg, dark.fg, dark.accent, dark.muted, dark.line, dark.border, dark.surface_alt] {
+            assert!(!svg.contains(&color.css()), "{} in {svg}", color.css());
+        }
+        assert!(svg.contains("var(--ondine-bg,") && svg.contains("var(--ondine-fg,"), "{svg}");
+        for decl in ["--ondine-bg: var(--reading-paper);", "--ondine-fg: var(--reading-ink);"] {
+            assert!(html.contains(decl), "{decl}");
+        }
+        // Printed, the page's colours are the light ones.
+        let print = html.split_once("@media print {\n  html {\n    color-scheme: light;").unwrap().1;
+        let print = print.split_once("\n}\n").unwrap().0;
+        for decl in ["--reading-ink: #242424;", "--reading-paper: #fff;"] {
+            assert!(print.contains(decl), "{decl}");
+        }
+
+        // A light page prints as it is: its drawing holds the colours themselves.
+        opts.theme = marklore_core::export::ExportTheme::Light;
+        let (_, svg) = drawing(&opts);
+        assert!(svg.contains(&ThemeVars::for_theme(Theme::Light).fg.css()), "{svg}");
+        assert!(!svg.contains("var(--"), "{svg}");
     }
 
     #[test]

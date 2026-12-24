@@ -217,7 +217,7 @@ pub(super) fn row_control(
                     width,
                     disabled,
                     focus,
-                    |shell, _, cx| shell.update_action(cx),
+                    |shell, window, cx| shell.update_action(window, cx),
                     cx,
                 );
             }
@@ -231,7 +231,7 @@ pub(super) fn row_control(
                 half,
                 disabled,
                 focus,
-                |shell, _, cx| shell.update_action(cx),
+                |shell, window, cx| shell.update_action(window, cx),
                 cx,
             );
             let action_el = match action_tip {
@@ -568,6 +568,31 @@ mod tests {
         let mut restart = download;
         restart.ready = Some("99.0.0-preview.2".into());
         assert_eq!(update_action_button_text(&restart), ("立即重启".into(), None));
+    }
+
+    #[test]
+    fn the_version_row_tells_what_goes_on_and_is_quiet_at_rest() {
+        let version = env!("CARGO_PKG_VERSION");
+        let mut assoc = AssociationStatus::default();
+        let line = |assoc: &AssociationStatus| crate::settings_ui::widgets::row_subtitle("update", assoc);
+        assert_eq!(line(&assoc), None);
+
+        assoc.update.checking = true;
+        assert_eq!(line(&assoc), Some("正在检查…".into()));
+        assoc.update.checking = false;
+        assoc.update.set_fake_release(None, true);
+        assert_eq!(line(&assoc), None);
+        assoc.update.error = Some("timeout".into());
+        assert_eq!(line(&assoc), Some(format!("v{version} · timeout")));
+        assoc.update.error = None;
+
+        assoc.update.set_fake_release(Some("99.0.0"), true);
+        assert_eq!(line(&assoc), Some(format!("v{version}，有新版本 v99.0.0；更新后自动重新打开")));
+        assoc.update.downloading = Some(42);
+        assert_eq!(line(&assoc), Some("正在下载 v99.0.0… 42%".into()));
+        assoc.update.downloading = None;
+        assoc.update.ready = Some("99.0.0".into());
+        assert_eq!(line(&assoc), Some(format!("v{version}，v99.0.0 已下载；重新启动后生效")));
     }
 
     #[test]

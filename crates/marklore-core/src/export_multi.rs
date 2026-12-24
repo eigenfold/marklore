@@ -13,7 +13,7 @@ use crate::excluded::{excluded_keys, is_excluded_by_keys};
 use crate::export::{
     CachedExportImage, CodeHighlighter, ExportAssets, ExportContext, ExportError, ExportOptions,
     FormulaRenderer, HeadingEntry, LinkAction, MAX_EXPORT_BYTES, MAX_IMAGES, PreparedExport,
-    assemble_html_document, build_toc_with_title, escape_html, front_matter_length,
+    assemble_html_document, build_toc_with_title, escape_html, front_matter_length, html_too_large,
     heading_plain_text, is_anchor_only_inline,
     render_markdown_body, render_properties_card_with_title_mode, skip_event, split_tags_and_text,
     unmask, with_export_events,
@@ -1392,10 +1392,10 @@ pub fn export_multi_html_document_with_assets(
     let mut article_html = String::new();
     let mut all_headings: Vec<HeadingEntry> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut left_out_images = 0usize;
     let mut embedded_images = 0usize;
     let mut unique_image_reads = 0usize;
     let mut out_of_set_links = 0usize;
-    let mut total_html_bytes = 0usize;
     let mut image_cache: HashMap<PathBuf, CachedExportImage> = HashMap::new();
     let mut emitted_top_unit = false;
     let mut done_notes = 0usize;
@@ -1529,10 +1529,11 @@ pub fn export_multi_html_document_with_assets(
                     assets,
                     slugger: Slugger::default(),
                     headings: Vec::new(),
-                    warnings: Vec::new(),
+                    warnings: std::mem::take(&mut warnings),
+                    left_out_images,
                     embedded_images,
                     unique_image_reads,
-                    total_html_bytes,
+                    total_html_bytes: article_html.len(),
                     seen_first_non_anchor: false,
                     single_h1: false,
                     starts_with_h1: false,
@@ -1548,7 +1549,6 @@ pub fn export_multi_html_document_with_assets(
                     media_root_prefix: String::new(),
                     max_images: MAX_IMAGES,
                     max_html_bytes: MAX_EXPORT_BYTES,
-                    continue_on_image_error: true,
                     note_label: Some(n.title.clone()),
                     left_out_closers: Vec::new(),
                     section_spans: crate::export::body_section_spans(&note_opts, source, rest_src),
@@ -1568,9 +1568,9 @@ pub fn export_multi_html_document_with_assets(
 
                 embedded_images = ctx.embedded_images;
                 unique_image_reads = ctx.unique_image_reads;
-                total_html_bytes = ctx.total_html_bytes;
                 out_of_set_links += ctx.out_of_set_links;
-                warnings.extend(ctx.warnings);
+                warnings = ctx.warnings;
+                left_out_images = ctx.left_out_images;
 
                 if let Some(entry) = synthesized_entry {
                     all_headings.push(entry);
@@ -1640,13 +1640,10 @@ pub fn export_multi_html_document_with_assets(
                     "<section class=\"export-note depth-{}{first_cls}{break_cls}\" id=\"{prefix}\">\n{crumb_html}{fm_html}{synthesized_heading_html}{body_html}{pager_html}</section>\n",
                     n.depth
                 );
-                total_html_bytes = total_html_bytes.saturating_add(section.len());
-                if total_html_bytes > MULTI_MAX_BYTES {
-                    return Err(ExportError::new(
-                        t("导出内容过大（上限 96 MB），请减少所选笔记数量后重试"),
-                    ));
-                }
                 article_html.push_str(&section);
+                if article_html.len() > MULTI_MAX_BYTES {
+                    return Err(html_too_large(false));
+                }
 
                 done_notes += 1;
                 on_progress(done_notes, plan.note_count);
@@ -1670,6 +1667,7 @@ pub fn export_multi_html_document_with_assets(
     let body_extra_str = body_extra_parts.join(" ");
     let body_extra = (!body_extra_str.is_empty()).then_some(body_extra_str.as_str());
     let html = assemble_html_document(
+        false,
         &opts.title,
         &article_html,
         &nav_html,
@@ -2448,6 +2446,71 @@ mod tests {
         assert!(!res.html.contains("nonexistent.invalid\\share\\b.md"));
         assert_eq!(res.embedded_images, 0);
         assert_eq!(res.warnings.len(), 2);
+    }
+
+    #[test]
+    fn pictures_left_out_are_named_before_the_other_warnings_of_all_notes() {
+        let dir = std::env::temp_dir().join(format!("marklore-multi-left-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["big1.png", "big2.png", "big3.png"] {
+            fs::File::create(dir.join(name)).unwrap().set_len(crate::export::MAX_IMAGE_BYTES as u64 + 1).unwrap();
+        }
+        let remote = "![r](https://example.com/a.png)\n\n";
+        let plan = plan_tab_group_export(vec![
+            (Some(dir.join("a.md")), "A".into(), format!("{remote}![1](big1.png)\n\n![2](big2.png)\n")),
+            (Some(dir.join("b.md")), "B".into(), format!("{remote}![3](big3.png)\n")),
+        ]);
+        let res = export_multi_html_document_with_assets(
+            &plan,
+            &HashMap::new(),
+            &test_multi_opts("合集", &dir),
+            &mut PlainFormulaRenderer,
+            &NoopHighlighter,
+            &mut (),
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(
+            res.warnings,
+            [
+                "A：单张导出图片上限为 20 MB：big1.png",
+                "A：单张导出图片上限为 20 MB：big2.png",
+                "B：单张导出图片上限为 20 MB：big3.png",
+                "A：r（远程图片默认禁用）",
+                "B：r（远程图片默认禁用）",
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_counts_once_against_the_size_limit() {
+        let dir = std::env::temp_dir().join(format!("marklore-multi-size-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // About 26 MB each in the page, which may hold 96 MB.
+        let picture = fs::File::create(dir.join("near.png")).unwrap();
+        picture.set_len(crate::export::MAX_IMAGE_BYTES as u64 - 1).unwrap();
+        let export = |pictures: usize| {
+            let notes = (0..pictures).map(|i| {
+                (Some(dir.join(format!("{i}.md"))), i.to_string(), "![N](near.png)\n".to_string())
+            });
+            export_multi_html_document_with_assets(
+                &plan_tab_group_export(notes.collect()),
+                &HashMap::new(),
+                &test_multi_opts("合集", &dir),
+                &mut PlainFormulaRenderer,
+                &NoopHighlighter,
+                &mut (),
+                None,
+                |_, _| {},
+            )
+        };
+        assert_eq!(export(3).unwrap().embedded_images, 3);
+        assert_eq!(export(4).unwrap_err().0, html_too_large(false).0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -213,7 +213,11 @@ impl Shell {
         if folder.is_some() || initial_cfg.library_roots.is_some() || file.is_none() || !crate::appshell::scripted() {
             let mut roots = initial_cfg.library_roots.unwrap_or_default().canonicalized();
             if let Some(folder) = folder {
-                roots.add(folder.canonicalize().unwrap_or_else(|_| folder.clone()));
+                let root = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+                // As in `open_library`: a library added anew is not open to AI.
+                if roots.add(root.clone()) {
+                    crate::ai_settings::close_library(&root);
+                }
             }
             let mut tree = Tree::new(roots, cx);
             tree.refresh_all(&[], cx);
@@ -476,6 +480,7 @@ impl Shell {
             crate::editor::EditorEvent::ManualScroll => {
                 self.outline_view.update(cx, |ov, cx| ov.release_pin(cx));
             }
+            crate::editor::EditorEvent::Zoomed => self.follow_zoom(editor, cx),
         }
     }
 
@@ -898,7 +903,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<Editor> {
         let cfg = crate::settings::current();
-        let zoom = self.editor().map(|e| e.read(cx).zoom_pct).unwrap_or(cfg.zoom);
         let mut style = self.style.clone();
         crate::settings::apply_to_text_style(&mut style, &cfg, self.style.dpr, self.last_vp_w, cx);
         crate::theme::apply_to_text_style(&mut style, crate::theme::palette());
@@ -909,7 +913,7 @@ impl Shell {
                 library_root,
                 style,
                 self.backend,
-                zoom,
+                cfg.zoom,
                 self.settings.clone(),
                 cx,
             )
@@ -1264,7 +1268,7 @@ impl Shell {
             editor.update(cx, |e, cx| e.commit_before_leaving(window, cx));
         }
         let _ = self.flush_session_for_close(cx);
-        self.save_window_bounds(window);
+        self.save_window_bounds(window, cx);
         self.disk.closing = true;
     }
 
@@ -1296,7 +1300,7 @@ impl Shell {
             self.open_quit_prompt(crate::session::QuitPrompt::Dirty, window, cx);
             return false;
         }
-        self.save_window_bounds(window);
+        self.save_window_bounds(window, cx);
         self.disk.closing = true;
         true
     }
@@ -2009,13 +2013,7 @@ impl Shell {
         let Some(anchor) = panel.select_anchors.borrow().get(key).copied() else {
             return;
         };
-        panel.open_select = Some(OpenSelect {
-            row_key: key,
-            options,
-            selected_ix,
-            highlighted_ix: selected_ix,
-            anchor,
-        });
+        panel.open_select = Some(OpenSelect::new(key, options, selected_ix, anchor));
         cx.notify();
     }
 

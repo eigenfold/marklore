@@ -1125,23 +1125,23 @@ mod tests {
             painted.size.width
         );
 
-        // Short sibling rows (4 = NewGroup, 8 = CloseTab) stretch across the wider panel.
+        // Short sibling rows (6 = NewGroup, 10 = CloseTab) stretch across the wider panel.
         let view = vcx.update(|_, cx| host.read(cx).0.clone());
         let right_x = painted.right() - px(PAD + space::S2);
         assert!(right_x > painted.left() + expected_sz.width);
         let close_row = point(
             right_x,
-            painted.top() + px(PAD + 6.0 * ROW_H + 2.0 * SEP_H + ROW_H * 0.5),
+            painted.top() + px(PAD + 8.0 * ROW_H + 2.0 * SEP_H + ROW_H * 0.5),
         );
         vcx.simulate_mouse_move(close_row, None, gpui::Modifiers::default());
-        assert_eq!(vcx.update(|_, cx| view.read(cx).state().0), Some(8));
+        assert_eq!(vcx.update(|_, cx| view.read(cx).state().0), Some(10));
 
         let new_group_row = point(
             right_x,
-            painted.top() + px(PAD + 3.0 * ROW_H + SEP_H + ROW_H * 0.5),
+            painted.top() + px(PAD + 5.0 * ROW_H + SEP_H + ROW_H * 0.5),
         );
         vcx.simulate_mouse_move(new_group_row, None, gpui::Modifiers::default());
-        assert_eq!(vcx.update(|_, cx| view.read(cx).state().0), Some(4));
+        assert_eq!(vcx.update(|_, cx| view.read(cx).state().0), Some(6));
     }
 
     #[cfg(feature = "shot")]
@@ -1203,14 +1203,14 @@ mod tests {
         });
         let close_row = point(
             painted.center().x,
-            painted.top() + px(PAD + 4.0 * ROW_H + 2.0 * SEP_H + ROW_H * 0.5),
+            painted.top() + px(PAD + 6.0 * ROW_H + 2.0 * SEP_H + ROW_H * 0.5),
         );
         let disabled_row = point(
             painted.center().x,
-            painted.top() + px(PAD + 5.0 * ROW_H + 2.0 * SEP_H + ROW_H * 0.5),
+            painted.top() + px(PAD + 7.0 * ROW_H + 2.0 * SEP_H + ROW_H * 0.5),
         );
 
-        // Pressing on enabled CloseTab row (6) and releasing off the row cancels activation.
+        // Pressing on enabled CloseTab row (8) and releasing off the row cancels activation.
         vcx.simulate_mouse_down(close_row, MouseButton::Left, gpui::Modifiers::default());
         assert!(vcx.update(|_, cx| shell.read(cx).tab_ext.menu.is_some()));
         vcx.simulate_mouse_move(disabled_row, MouseButton::Left, gpui::Modifiers::default());

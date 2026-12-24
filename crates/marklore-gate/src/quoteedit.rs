@@ -851,7 +851,8 @@ impl Editor {
     /// walking out through enclosing containers as ProseMirror `GapCursor.valid` does.
     pub(crate) fn has_valid_block_gap(&self, path: &TextPath, after: bool) -> bool { self.editable && self.block_gap_fits(path, after) }
 
-    /// `has_valid_block_gap` for the note alone, in every view.
+    /// `has_valid_block_gap` for the note alone, in every view. A rule that ends a list item
+    /// has a place below it in that item, whatever the next item starts with.
     pub(crate) fn block_gap_fits(&self, path: &TextPath, after: bool) -> bool {
         if (!after && matches!(path.steps.last(), Some(Step::Details(0))))
             || matches!(self.doc.node(path), None | Some(Block::Paragraph(_) | Block::Heading { .. }))
@@ -874,7 +875,7 @@ impl Editor {
                         if let Some(j) = adj
                             && let Some(b) = if after { items[j].blocks.first() } else { items[j].blocks.last() }
                         {
-                            return !matches!(b, Block::Paragraph(_) | Block::Heading { .. });
+                            return (after && self.rule_at(path)) || !matches!(b, Block::Paragraph(_) | Block::Heading { .. });
                         }
                     }
                 }

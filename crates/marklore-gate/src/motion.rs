@@ -522,16 +522,27 @@ pub struct Transition<F: FnOnce(f32) -> AnyElement + 'static> {
     pub draw: F,
 }
 
-pub fn segment_indicator(index: usize, width: f32, fill: Hsla) -> impl IntoElement {
+/// Left edge and width of the pill at `index` in a row of segments; between two
+/// segments it takes on the width of the next as it reaches it.
+fn segment_pill(index: f32, widths: &[f32]) -> (f32, f32) {
+    let at = (index.max(0.0) as usize).min(widths.len().saturating_sub(1));
+    let width = widths.get(at).copied().unwrap_or(0.0);
+    let next = widths.get(at + 1).copied().unwrap_or(width);
+    let part = index - at as f32;
+    (widths.iter().take(at).sum::<f32>() + part * width, mix_number(width, next, part))
+}
+
+pub fn segment_indicator(index: usize, widths: Vec<f32>, fill: Hsla) -> impl IntoElement {
     Transition {
         id: "mode-indicator".into(),
         target: index as f32,
         duration: Duration::from_millis(SEGMENT_MS),
         draw: move |index| {
             let inset = crate::shell_style::space::INSET_HAIR;
+            let (left, width) = segment_pill(index, &widths);
             gpui::div()
                 .absolute()
-                .left(gpui::px(inset + index * width))
+                .left(gpui::px(inset + left))
                 .top(gpui::px(inset))
                 .bottom(gpui::px(inset))
                 .w(gpui::px(width))
@@ -2520,6 +2531,21 @@ mod tests {
 
     fn tick(seq: u64, refreshes: u64, period: Duration) -> FrameTick {
         FrameTick { seq, time: period.mul_f64(refreshes as f64), period }
+    }
+
+    #[test]
+    fn the_mode_pill_is_as_wide_as_the_segment_it_is_on() {
+        let even = [48.0, 48.0, 48.0];
+        assert_eq!(segment_pill(0.0, &even), (0.0, 48.0));
+        assert_eq!(segment_pill(1.25, &even), (60.0, 48.0));
+        assert_eq!(segment_pill(2.0, &even), (96.0, 48.0));
+
+        let wide_last = [48.0, 48.0, 56.0];
+        assert_eq!(segment_pill(1.0, &wide_last), (48.0, 48.0));
+        assert_eq!(segment_pill(1.5, &wide_last), (72.0, 52.0));
+        assert_eq!(segment_pill(2.0, &wide_last), (96.0, 56.0));
+        // The segment it leaves is gone.
+        assert_eq!(segment_pill(2.0, &wide_last[..2]), (96.0, 48.0));
     }
 
     #[test]

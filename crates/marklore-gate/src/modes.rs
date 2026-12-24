@@ -1319,7 +1319,7 @@ impl Editor {
             to => {
                 let was_split = self.is_split_shown();
                 let mut mode_pin = self.capture_mode_reading_pin();
-                let back_pin = self
+                let mut back_pin = self
                     .modes
                     .return_pin
                     .take()
@@ -1338,7 +1338,19 @@ impl Editor {
                         }
                         self.modes.source = None;
                     }
+                    let boxed = self.math_pop.as_ref().map(|p| p.target.path().block);
+                    let count = self.doc.blocks.len();
                     self.leave_tab(window, cx);
+                    if self.doc.blocks.len() != count {
+                        back_pin = None;
+                    }
+                    // A formula box left empty takes its block along: the line read below it keeps its place.
+                    if let (Some(ix), Some(pin)) = (boxed, &mut mode_pin)
+                        && pin.path.block > ix
+                    {
+                        pin.path.block = (pin.path.block + self.doc.blocks.len()).saturating_sub(count);
+                        self.reveal = 0;
+                    }
                     self.anchor = None;
                 }
                 self.modes.mode = to;
@@ -1919,21 +1931,38 @@ pub(crate) fn visible_modes_for(is_diff: bool, is_gen: bool, show_source: bool) 
     })
 }
 
-pub(crate) fn mode_switch(editor: Option<&Entity<Editor>>, cx: &App) -> Option<AnyElement> {
-    use crate::shell_style::{radius, space, typography};
+/// The segments of the switch for this note, each with its width: the label
+/// between its paddings, and never less than `SEGMENT_MIN`.
+fn switch_segments(ed: &Editor, window: &Window, cx: &App) -> (Vec<Mode>, Vec<f32>) {
+    use crate::shell_style::{chrome_text_width, space, typography};
     const SEGMENT_MIN: f32 = 48.0;
+    let show_source = crate::settings::with_current(|s| s.show_source_button);
+    visible_modes_for(ed.is_diff(), ed.is_generated_index(), show_source)
+        .map(|m| {
+            let label = chrome_text_width(m.label(), typography::CHROME_SM, window, cx);
+            (m, (label + 2.0 * space::S2).max(SEGMENT_MIN))
+        })
+        .unzip()
+}
+
+/// Width of `mode_switch`, its padding and edge included.
+pub(crate) fn mode_switch_width(editor: &Entity<Editor>, window: &Window, cx: &App) -> f32 {
+    use crate::shell_style::{space, tabs};
+    let (_, widths) = switch_segments(editor.read(cx), window, cx);
+    widths.iter().sum::<f32>() + 2.0 * (space::INSET_HAIR + tabs::BORDER)
+}
+
+pub(crate) fn mode_switch(editor: Option<&Entity<Editor>>, window: &Window, cx: &App) -> Option<AnyElement> {
+    use crate::shell_style::{radius, space, typography};
     let ed = editor?.clone();
     let ed_r = ed.read(cx);
     let current = ed_r.modes.mode;
-    let is_diff = ed_r.is_diff();
-    let is_gen = ed_r.is_generated_index();
-    let show_source = crate::settings::with_current(|s| s.show_source_button);
-    let visible: Vec<Mode> = visible_modes_for(is_diff, is_gen, show_source).collect();
+    let (visible, widths) = switch_segments(ed_r, window, cx);
     let p = crate::theme::palette();
     let sm = typography::CHROME_SM;
     let animate = crate::motion::enabled(cx);
     let indicator = visible.iter().position(|&m| m == current);
-    let segment = |m: Mode| {
+    let segment = |(m, width): (Mode, f32)| {
         let on = m == current;
         let ed = ed.clone();
         let label = m.label();
@@ -1942,8 +1971,7 @@ pub(crate) fn mode_switch(editor: Option<&Entity<Editor>>, cx: &App) -> Option<A
         div()
             .id(("mode-switch", m as usize))
             .h_full()
-            .min_w(px(SEGMENT_MIN))
-            .px(px(space::S2))
+            .w(px(width))
             .flex()
             .items_center()
             .justify_center()
@@ -1973,9 +2001,9 @@ pub(crate) fn mode_switch(editor: Option<&Entity<Editor>>, cx: &App) -> Option<A
             .border_1()
             .border_color(p.line)
             .when_some(indicator.filter(|_| animate), |d, ix| {
-                d.child(crate::motion::segment_indicator(ix, SEGMENT_MIN, p.hover))
+                d.child(crate::motion::segment_indicator(ix, widths.clone(), p.hover))
             })
-            .children(visible.into_iter().map(segment))
+            .children(visible.into_iter().zip(widths).map(segment))
             .into_any_element(),
     )
 }
@@ -3430,6 +3458,76 @@ mod tests {
 
         switch_and_check_every_frame(vcx, &ed, Mode::Read, &p50, y0, "long list Edit -> Read");
         switch_and_check_every_frame(vcx, &ed, Mode::Edit, &p50, y0, "long list Read -> Edit");
+    }
+
+    /// An empty formula box goes when Read opens, and its block with it: the
+    /// line read below it stays where it was.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn edit_read_switch_keeps_the_line_below_an_empty_formula_box() {
+        use gpui::size;
+        use marklore_core::edit::{Caret, TextPath};
+        use std::path::PathBuf;
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let text: String = (0..60).map(|i| format!("Paragraph {i} here\n\n")).collect();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text(PathBuf::from("Note.md"), text, None, modepin_style(), "test", 100, PathBuf::new(), cx)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.set_mode(Mode::Edit, w, cx);
+                let at = e.doc.flat(&TextPath::top(20)).unwrap().text.len();
+                e.move_to(Caret { path: TextPath::top(20), at }, false, cx);
+                e.apply_inline_math(cx);
+                assert!(e.upgrade_math_pop_to_display(cx));
+                e.reveal = 0;
+            });
+        });
+        settle_mode_pin(vcx, &ed);
+
+        let line = |e: &Editor| {
+            let at = |ix: &usize| e.doc.flat(&TextPath::top(*ix)).is_some_and(|f| f.text == "Paragraph 21 here");
+            TextPath::top((0..e.doc.blocks.len()).find(at).expect("the line below the box"))
+        };
+        let with_box = vcx.update(|_, cx| line(ed.read(cx)));
+        assert_eq!(with_box, TextPath::top(22));
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.list.scroll_to(ListOffset { item_ix: with_box.block, offset_in_item: px(0.0) });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                let eff_top = e.effective_drag_viewport().top();
+                let b = e.painted.get(&with_box).expect("the line painted at the top").0;
+                e.list.scroll_by(b.top() - eff_top - px(12.0));
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let y0 = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.math_pop.is_some());
+            e.painted.get(&with_box).expect("the line painted in Edit").0.top()
+        });
+
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(Mode::Read, w, cx));
+        });
+        settle_mode_pin(vcx, &ed);
+        let y_read = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(!e.has_pending_pin());
+            let path = line(e);
+            assert_eq!(path, TextPath::top(21));
+            e.painted.get(&path).expect("the line painted in Read").0.top()
+        });
+        assert!(f32::from(y_read - y0).abs() <= 1.0, "the line moved: y0={y0:?} y_read={y_read:?}");
     }
 
     #[test]

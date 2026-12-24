@@ -121,7 +121,7 @@ pub(crate) fn build_menus() -> Vec<gpui::Menu> {
             MenuItem::action(t("下一个标签页"), NextTab),
             MenuItem::action(t("上一个标签页"), PreviousTab),
         ]),
-        Menu::new(t("帮助")).items([MenuItem::action(t("打开示例笔记库"), OpenShowcase)]),
+        Menu::new(t("帮助")).items([MenuItem::action(t("打开示例库"), OpenShowcase)]),
     ]
 }
 
@@ -230,7 +230,7 @@ pub(crate) fn register_global_actions(cx: &mut App) {
 mod tests {
     use super::*;
     use gpui::{MenuItem, OsAction, SystemMenuType};
-    use marklore_core::i18n::lookup_en;
+    use marklore_core::i18n::{lookup_en, t};
 
     #[cfg(feature = "shot")]
     #[test]
@@ -287,5 +287,10 @@ mod tests {
         let en_names: Vec<&str> =
             zh_names.iter().map(|name| lookup_en(name).unwrap_or(name)).collect();
         assert_eq!(en_names, vec!["Marklore", "File", "Edit", "View", "Window", "Help"]);
+
+        // The start page's name for the same command.
+        assert!(zh[5].items.iter().any(
+            |item| matches!(item, MenuItem::Action { name, .. } if **name == *t("打开示例库"))
+        ));
     }
 }

@@ -245,6 +245,12 @@ impl UpdateStatus {
         }
     }
 
+    /// The note as the row's second line: only while something goes on, was found
+    /// or failed. At rest the row stays quiet (DESIGN.md §11, info icons).
+    pub(crate) fn row_line(&self) -> Option<String> {
+        (self.busy() || self.error.is_some() || self.ready.is_some() || self.offer().is_some()).then(|| self.note())
+    }
+
     pub(crate) fn action_label(&self) -> String {
         match self.action() {
             UpdateAction::Restart => t("立即重启").into(),

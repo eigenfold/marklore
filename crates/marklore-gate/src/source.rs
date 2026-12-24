@@ -36,7 +36,7 @@ use crate::sourceedit::Format;
 
 gpui::actions!(source, [FormatCode, IndentLines, OutdentLines, SelectPageUp, SelectPageDown, SourceSave]);
 
-/// Bumped when the find bar moves to a match: the view brings it into sight.
+/// The last number [`next_find_reveal`] gave out.
 static FIND_REVEAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[cfg(feature = "shot")]
@@ -47,8 +47,10 @@ pub(crate) fn source_shape_count() -> u64 {
     SOURCE_SHAPE_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(crate) fn reveal_find_match() {
-    FIND_REVEAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+/// A number above all earlier ones, for a note's find bar that moves to a
+/// match: that note's source view brings the match into sight.
+pub(crate) fn next_find_reveal() -> u64 {
+    FIND_REVEAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 /// Ctrl+E (inline code), Ctrl+]/Ctrl+[ (indent/outdent), and Shift+PageUp/PageDown
@@ -603,8 +605,8 @@ impl SourceView {
     /// into view after the bar moved to it.
     fn pull_find(&mut self, cx: &App) {
         self.find_hits = self.editor.upgrade().and_then(|e| e.read(cx).find.as_ref().and_then(|f| f.source.clone().map(|h| (h, f.current))));
-        let seen = FIND_REVEAL.load(std::sync::atomic::Ordering::Relaxed);
-        if seen != self.find_seen {
+        let seen = self.editor.upgrade().and_then(|e| e.read(cx).find.as_ref().map(|f| f.source_reveal)).unwrap_or(0);
+        if seen > self.find_seen {
             self.find_seen = seen;
             if let Some(at) = self.find_hits.as_ref().and_then(|(h, c)| h.get((*c)?)).map(|r| r.start.min(self.buf.text.len())) {
                 self.find_reveal = Some(at);
@@ -3126,6 +3128,20 @@ mod tests {
         vcx.run_until_parked();
         vcx.update(|w, cx| w.draw(cx).clear(cx));
         vcx.run_until_parked();
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn the_shown_source_takes_a_changed_zoom_at_once() {
+        let mut cx = gpui::TestAppContext::single();
+        let (src, vcx) = source_window(&mut cx, "one\n\ntwo\n");
+        let ed = src.read_with(vcx, |s, _| s.editor.upgrade().unwrap());
+        let before = src.read_with(vcx, |s, _| s.style.size);
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_zoom(150, w, cx)));
+        vcx.run_until_parked();
+        let wanted = ed.read_with(vcx, |e, _| e.style.size);
+        assert!(wanted > before);
+        assert_eq!(src.read_with(vcx, |s, _| s.style.size), wanted);
     }
 
     /// Presses in the view, then holds the button 200 px below its bottom edge.

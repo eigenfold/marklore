@@ -136,6 +136,8 @@ pub enum TabMenuAction {
     RevealInExplorer,
     CopyPath,
     ReloadFromDisk,
+    Export,
+    ToggleWide,
     NewGroup,
     AddToGroup(String),
     RemoveFromGroup,
@@ -227,6 +229,25 @@ pub fn build_tab_menu_entries_for(
             dot_color: None,
             action: TabMenuAction::ReloadFromDisk,
             disabled: !has_path,
+        },
+        // A narrow top bar leaves out its buttons for these two.
+        TabMenuEntry::Item {
+            id: "tab-ctx-export".into(),
+            label: t("导出…").into(),
+            dot_color: None,
+            action: TabMenuAction::Export,
+            disabled: false,
+        },
+        TabMenuEntry::Item {
+            id: "tab-ctx-width".into(),
+            label: if crate::settings::with_current(|s| s.wide) {
+                t("切换为窄版").into()
+            } else {
+                t("切换为宽版").into()
+            },
+            dot_color: None,
+            action: TabMenuAction::ToggleWide,
+            disabled: false,
         },
         TabMenuEntry::Separator,
         TabMenuEntry::Item {
@@ -780,11 +801,12 @@ impl TabExtraState {
 
 /// The name a tab goes by: its file name, but an index page goes by its
 /// folder (the page's own heading, else the folder's name on disk).
+/// Without a file: `appshell::untitled_name`.
 pub(crate) fn tab_display_name(tab: &Tab) -> String {
     if tab.is_start() {
         marklore_core::i18n::t("起始页").to_string()
     } else if tab.untitled {
-        marklore_core::i18n::t(UNTITLED).to_string()
+        crate::appshell::untitled_name(&tab.path)
     } else if tab.is_index_page()
         && let Some(name) = tab
             .index_heading
@@ -1530,6 +1552,7 @@ impl Shell {
             TabMenuAction::RevealInExplorer
                 | TabMenuAction::CopyPath
                 | TabMenuAction::ReloadFromDisk
+                | TabMenuAction::ToggleWide
                 | TabMenuAction::AddToGroup(_)
                 | TabMenuAction::RemoveFromGroup
                 | TabMenuAction::ToggleGroupCollapsed(_)
@@ -1601,6 +1624,17 @@ impl Shell {
                     self.refresh_tab_disk(tab_ix, window, cx);
                 }
             }
+            TabMenuAction::Export => {
+                if let TabMenuTarget::Tab(tab_id) = target
+                    && let Some(tab_ix) = self.index_of_tab(tab_id)
+                {
+                    self.activate(tab_ix, window, cx);
+                    if self.active_tab().is_some_and(|t| t.id == tab_id) {
+                        self.export_from_button(window, cx);
+                    }
+                }
+            }
+            TabMenuAction::ToggleWide => self.toggle_wide(window, cx),
             TabMenuAction::NewGroup => {
                 if let TabMenuTarget::Tab(tab_id) = target {
                     self.open_group_dialog(GroupDialogMode::CreateForTab(tab_id), window, cx);
@@ -1626,19 +1660,6 @@ impl Shell {
                 self.ungroup_tabs(&gid, window, cx);
             }
             TabMenuAction::ExportGroup(gid) => {
-                let lazy_ids: Vec<TabId> = self
-                    .tabs
-                    .iter()
-                    .filter(|t| t.group_id.as_deref() == Some(gid.as_str()) && t.is_lazy())
-                    .map(|t| t.id)
-                    .collect();
-                for tid in lazy_ids {
-                    if let Some(ix) = self.index_of_tab(tid)
-                        && let Err(e) = self.hydrate_tab(ix, window, cx)
-                    {
-                        self.show_toast(e, false, cx);
-                    }
-                }
                 self.open_multi_export_group(&gid, window, cx);
             }
             TabMenuAction::CloseGroup(gid) => {
@@ -2324,6 +2345,40 @@ mod tests {
         shift_bounds_x(&mut cached, px(20.0));
         let after_left = drop_target(&to_strip(&cached), 245.0, None);
         assert_eq!(after_left.before_id, Some(2));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_tab_menu_exports_the_note_and_changes_the_text_width() {
+        use super::TabMenuAction;
+
+        let mut cx = gpui::TestAppContext::single();
+        let path = std::env::temp_dir().join(format!("marklore-tab-menu-width-{}.cfg", std::process::id()));
+        let shell = crate::showcase::tests::headless_shell(&mut cx, path.clone(), None, false);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.new_note(w, cx);
+                s.new_note(w, cx);
+                let id = s.tabs[0].id;
+                let at = gpui::point(gpui::px(40.0), gpui::px(40.0));
+                let run = |s: &mut crate::shell::Shell, wanted: TabMenuAction, w: &mut gpui::Window, cx: &mut gpui::Context<crate::shell::Shell>| {
+                    s.open_tab_menu(id, at, w, cx);
+                    let ix = s.tab_ext.menu.as_ref().unwrap().items.iter().position(|it| {
+                        matches!(it, TabMenuEntry::Item { action, disabled: false, .. } if *action == wanted)
+                    });
+                    assert!(s.activate_tab_menu_entry(ix.unwrap(), w, cx));
+                };
+                run(s, TabMenuAction::ToggleWide, w, cx);
+                assert!(crate::settings::current().wide);
+                run(s, TabMenuAction::ToggleWide, w, cx);
+                assert!(!crate::settings::current().wide);
+                assert_eq!(s.active, Some(1));
+                run(s, TabMenuAction::Export, w, cx);
+                assert_eq!(s.active, Some(0));
+                assert!(s.multi_export_dialog().is_some());
+            })
+            .unwrap();
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

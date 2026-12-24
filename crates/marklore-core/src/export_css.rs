@@ -1707,7 +1707,7 @@ div[align="right" i] :is(td, th) img {
 "#####;
 
 pub const RATEX_SVG_CSS: &str =
-    "\n.ratex-svg{display:inline-block;vertical-align:baseline;overflow:visible}\n.katex-display{display:block;text-align:center}";
+    "\n.ratex-svg{display:inline-block;vertical-align:baseline;overflow:visible}\n.katex-display{display:block;text-align:center}\n.katex-tagged>.katex{display:grid;grid-template-columns:1fr auto 1fr}\n.katex-tagged .ratex-svg:first-child{grid-column:2}\n.katex-tagged .ratex-svg:last-child{justify-self:end}";
 
 pub const SERIF_STACK: &str =
     r#""Marklore Serif Latin","Marklore Serif SC","Songti SC",SimSun,serif"#;

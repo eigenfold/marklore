@@ -1007,6 +1007,7 @@ pub(crate) fn stage_html_folder_with_assets(
     let mut used_text: BTreeSet<char> = BTreeSet::new();
     let mut heavy_text: BTreeSet<char> = BTreeSet::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut left_out_images = 0usize;
     let mut out_of_set_links = 0usize;
     let mut unique_image_reads = 0usize;
     let mut html_files = 0usize;
@@ -1124,7 +1125,8 @@ pub(crate) fn stage_html_folder_with_assets(
             assets,
             slugger: Slugger::default(),
             headings: Vec::new(),
-            warnings: Vec::new(),
+            warnings: std::mem::take(&mut warnings),
+            left_out_images,
             embedded_images: 0,
             unique_image_reads,
             total_html_bytes: 0,
@@ -1143,7 +1145,6 @@ pub(crate) fn stage_html_folder_with_assets(
             media_root_prefix: root_prefix.clone(),
             max_images: usize::MAX,
             max_html_bytes: MAX_EXPORT_BYTES,
-            continue_on_image_error: true,
             note_label: Some(meta.note.title.clone()),
             left_out_closers: Vec::new(),
             section_spans: crate::export::body_section_spans(&note_opts, source, rest_src),
@@ -1152,7 +1153,8 @@ pub(crate) fn stage_html_folder_with_assets(
         let body_html = render_markdown_body(rest_src, &mut ctx)?;
         unique_image_reads = ctx.unique_image_reads;
         out_of_set_links += ctx.out_of_set_links;
-        warnings.append(&mut ctx.warnings);
+        warnings = std::mem::take(&mut ctx.warnings);
+        left_out_images = ctx.left_out_images;
         let mut page_headings = Vec::new();
         if let Some(entry) = synthesized_entry {
             page_headings.push(entry);
@@ -1295,6 +1297,10 @@ pub(crate) fn stage_html_folder_with_assets(
                 LinkAction::Unwrap
             };
 
+            // An index exported as a page of its own has told already what it leaves out.
+            let told = in_set_notes
+                .contains_key(&path_key(&idx_path))
+                .then(|| (warnings.clone(), left_out_images));
             let prev_media_written = media_state.written_bytes;
             let mut idx_opts = opts.export.clone();
             idx_opts.note_path = Some(idx_path.clone());
@@ -1309,7 +1315,8 @@ pub(crate) fn stage_html_folder_with_assets(
                 assets,
                 slugger: Slugger::default(),
                 headings: Vec::new(),
-                warnings: Vec::new(),
+                warnings: std::mem::take(&mut warnings),
+                left_out_images,
                 embedded_images: 0,
                 unique_image_reads,
                 total_html_bytes: 0,
@@ -1328,17 +1335,20 @@ pub(crate) fn stage_html_folder_with_assets(
                 media_root_prefix: root_prefix.clone(),
                 max_images: usize::MAX,
                 max_html_bytes: MAX_EXPORT_BYTES,
-                continue_on_image_error: true,
                 note_label: Some(fm.title.clone()),
                 left_out_closers: Vec::new(),
                 section_spans: crate::export::body_section_spans(&idx_opts, source, rest_src),
             };
             let body_html = render_markdown_body(rest_src, &mut ctx)?;
             unique_image_reads = ctx.unique_image_reads;
-            warnings.append(&mut ctx.warnings);
+            warnings = std::mem::take(&mut ctx.warnings);
+            left_out_images = ctx.left_out_images;
             let starts_h1 = ctx.starts_with_h1;
             let mut idx_headings = std::mem::take(&mut ctx.headings);
             drop(ctx);
+            if let Some(told) = told {
+                (warnings, left_out_images) = told;
+            }
             total_bytes = total_bytes.saturating_add(media_state.written_bytes - prev_media_written);
             if total_bytes > MULTI_FOLDER_MAX_BYTES {
                 return Err(ExportError::new(
@@ -1881,6 +1891,49 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pictures_left_out_of_a_folder_come_first_and_count_once_for_an_index() {
+        let root = std::env::temp_dir().join(format!("marklore-folder-left-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        for name in ["big1.png", "big2.png"] {
+            fs::File::create(src.join(name)).unwrap().set_len(crate::export::MAX_IMAGE_BYTES as u64 + 1).unwrap();
+        }
+        let index = "# Index\n\n![r](https://example.com/a.png)\n\n![1](big1.png)\n";
+        fs::write(src.join("_目录.md"), index).unwrap();
+        let note = "# Note\n\n![2](big2.png)\n";
+        let export = |out: &str, notes: Vec<(&str, &str)>| {
+            let tabs = notes.into_iter().map(|(name, md)| (Some(src.join(name)), name.into(), md.into())).collect();
+            export_multi_html_folder_with_assets(
+                &plan_tab_group_export(tabs),
+                &HashMap::new(),
+                &root.join(out),
+                &folder_test_opts("合集", &src),
+                None,
+                &[],
+                &mut PlainFormulaRenderer,
+                &NoopHighlighter,
+                &mut (),
+                None,
+                |_, _| {},
+            )
+            .unwrap()
+            .warnings
+        };
+        assert_eq!(
+            export("both", vec![("_目录.md", index), ("n.md", note)]),
+            [
+                "Index：单张导出图片上限为 20 MB：big1.png",
+                "Note：单张导出图片上限为 20 MB：big2.png",
+                "Index：r（远程图片默认禁用）",
+            ]
+        );
+        // The index stands on the start page only: what is missing there is told too.
+        assert_eq!(export("one", vec![("n.md", note)]).len(), 3);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -24,11 +24,13 @@ pub(super) struct LoadFailure {
     pub reason: String,
     pub path: Option<PathBuf>,
     pub needs_grant: bool,
+    /// The app cannot show this kind of picture, so trying again does not help.
+    pub unsupported: bool,
 }
 
 impl From<String> for LoadFailure {
     fn from(reason: String) -> Self {
-        Self { reason, path: None, needs_grant: false }
+        Self { reason, path: None, needs_grant: false, unsupported: false }
     }
 }
 
@@ -175,11 +177,13 @@ pub(super) fn load_local(
         reason: image_error(error),
         path: Some(source.path.canonicalize().unwrap_or_else(|_| source.path.clone())),
         needs_grant: false,
+        unsupported: false,
     })?;
     let failure = |reason, needs_grant| LoadFailure {
         reason,
         path: Some(info.path.clone()),
         needs_grant,
+        unsupported: false,
     };
     if !info.authorized {
         return Err(failure(marklore_core::i18n::t("图片位于当前授权目录之外。").into(), true));
@@ -204,7 +208,14 @@ pub(super) fn load_local(
     } else {
         decode_local_raster(renderer, bytes, target, decoded_budget)
     };
-    decoded.map_err(|reason| failure(reason, false))
+    decoded.map_err(|reason| {
+        // No decoder for AVIF is built in.
+        if info.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("avif")) {
+            LoadFailure { unsupported: true, ..failure(image_error(LocalImageError::Extension), false) }
+        } else {
+            failure(reason, false)
+        }
+    })
 }
 
 /// A shown image whose file changed, read again: what takes its place.

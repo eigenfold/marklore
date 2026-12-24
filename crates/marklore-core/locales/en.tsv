@@ -358,7 +358,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 加入目录	Add to index
 加入笔记库	Add to library
 加入锚点并复制	Add anchor and copy
-加粗	Bold
 加载磁盘版本	Load disk version
 加载磁盘版本？	Load disk version?
 助手连接	Assistant connections
@@ -366,7 +365,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 包括未列入目录的笔记 ({})	Include unlisted notes ({})
 区分大小写	Match case
 单击图标查看全部	Click icon to view all
-单张导出图片上限为 20 MB	Each exported image is limited to 20 MB
 单张导出图片上限为 20 MB：{}	Each exported image is limited to 20 MB: {}
 压缩 ZIP 条目失败：{}	Failed to compress ZIP entry: {}
 原位置已不存在，显示开头	Original spot no longer exists; showing the start
@@ -505,9 +503,11 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 导出 ZIP 压缩包	Export ZIP archive
 导出 ZIP…	Export ZIP…
 导出“{}”	Export “{}”
+导出…	Export…
 导出内容包含符号链接或联接点，已中止	Export aborted: source contains a symlink or junction
 导出内容总体积超过 1 GB 上限，请减少所选笔记数量后重试	Total export size exceeds the 1 GB limit; select fewer notes and try again
 导出内容过大（上限 96 MB）	The export content is too large (limit 96 MB)
+导出内容过大（上限 96 MB），请减少或压缩笔记中的图片后重试	Export content is too large (limit 96 MB); use fewer or smaller images in the note and try again
 导出内容过大（上限 96 MB），请减少所选笔记数量后重试	Export content is too large (limit 96 MB); select fewer notes and try again
 导出分组…	Export group…
 导出图片数量超过上限（500 张）	Too many images to export (limit 500)
@@ -668,7 +668,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 当前笔记中无此标题	Heading not found in this note
 当前编辑草稿 · 未保存	Current draft · unsaved
 当前连接的是另一份 Marklore：{command}\n改连后将改为连接当前 Marklore，不再连接另一份\n设置文件：{file}	Connected to another Marklore: {command}\nSwitching connects this Marklore instead and disconnects the other\nSettings file: {file}
-当前顶栏已开启宽栏，正文宽度以宽栏为准	Wide mode is on in the toolbar and sets the column width
+当前顶栏已开启宽栏，正文宽度以宽栏为准	Wide mode is on in the top bar and sets the column width
 待办 → 已完成	To-do → Done
 微软雅黑（系统）	Microsoft YaHei (system)
 思源宋体	Noto Serif SC
@@ -807,7 +807,6 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 文字样式	Text style
 文字渲染	Text rendering
 文字颜色	Text color
-文字高亮	Highlight
 斜体	Italic
 断开	Disconnect
 新建分组	New group
@@ -1289,7 +1288,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 请输入有效的链接或本地路径	Enter a valid link or local path
 请选择 .pdf 导出文件	Choose a .pdf file to export to
 请选择 .{ext} 导出文件	Choose a .{ext} file to export to
-请选择 PNG、JPEG、GIF、WebP、BMP、AVIF 或 SVG 图片	Choose a PNG, JPEG, GIF, WebP, BMP, AVIF or SVG image
+请选择 PNG、JPEG、GIF、WebP、BMP 或 SVG 图片	Choose a PNG, JPEG, GIF, WebP, BMP or SVG image
 读不了它的设置文件：{}	Its settings file can't be read: {}
 读取临时导出文件失败：{}	Failed to read temporary export file: {}
 读取临时导出目录失败：{}	Failed to read temporary export directory: {}
@@ -1401,7 +1400,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 靠右	Align right
 靠左	Align left
 页面标题	Title
-顶栏开启宽栏时会覆盖此设置	Wide mode in the toolbar overrides this setting
+顶栏开启宽栏时会覆盖此设置	Wide mode in the top bar overrides this setting
 顶栏显示「源码」按钮	Show "Source" button in top bar
 预览向下 / 向上翻页	Page down / up in the preview
 预览搜索结果	Preview a search result
@@ -1461,5 +1460,5 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 下一个标签页	Next Tab
 上一个标签页	Previous Tab
 帮助	Help
-打开示例笔记库	Open Sample Library
 有新版本时打开 GitHub 发布页，由你下载安装	Opens the GitHub release page when a new version is out; you download and install it
+{n} 个标签页无法打开，未列入导出：{e}	{n} tab(s) could not be opened and are left out of the export: {e}

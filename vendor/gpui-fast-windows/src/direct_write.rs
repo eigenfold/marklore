@@ -1340,10 +1340,9 @@ impl DirectWriteState {
         ));
         // Fonts are found by their typographic family names too.
         for collection in [&self.system_font_collection, &self.custom_font_collection] {
-            result.extend(get_typographic_names_from_collection(
-                collection,
-                &components.locale,
-            ));
+            for locale in [&components.locale, windows::core::h!("en-US")] {
+                result.extend(get_typographic_names_from_collection(collection, locale));
+            }
         }
         result.sort_unstable();
         result.dedup();
@@ -2035,10 +2034,14 @@ fn get_font_names_from_collection(
             let Some(localized_family_name) = font_family.GetFamilyNames().log_err() else {
                 continue;
             };
-            let Some(family_name) = get_name(localized_family_name, locale).log_err() else {
-                continue;
-            };
-            result.push(family_name);
+            // Marklore: the English name too, which fonts are saved and asked for by
+            // ("Microsoft YaHei" is listed as "微软雅黑" on a Chinese Windows).
+            for locale in [locale, windows::core::h!("en-US")] {
+                if let Some(family_name) = get_name(localized_family_name.clone(), locale).log_err()
+                {
+                    result.push(family_name);
+                }
+            }
         }
 
         result
@@ -2313,8 +2316,11 @@ mod tests {
     use crate::direct_write::{StringIndexConverter, glyph_utf16_start_indices};
     use anyhow::Result;
     use gpui::{Font, FontRun, FontWeight, GlyphId, PlatformTextSystem, RenderGlyphParams, px};
-    use windows::Win32::Graphics::DirectWrite::{
-        DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
+    use windows::{
+        Win32::Graphics::DirectWrite::{
+            DWRITE_FONT_STRETCH_NORMAL, DWRITE_TEXT_METRICS, DWRITE_UNICODE_RANGE,
+        },
+        core::h,
     };
 
     #[test]
@@ -2400,6 +2406,30 @@ mod tests {
                 })?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn families_are_listed_by_their_english_name_in_every_language() -> Result<()> {
+        let mut fonts = DirectWriteTextSystem::new()?;
+        let english = {
+            let state = fonts.state.read();
+            get_font_names_from_collection(&state.system_font_collection, h!("en-US"))
+        };
+        let mut translated = 0;
+        for locale in [h!("zh-CN"), h!("ja-JP"), h!("ko-KR")] {
+            fonts.components.locale = locale.clone();
+            let listed = fonts.all_font_names();
+            for family in &english {
+                assert!(listed.contains(family), "{family} is not listed in {locale}");
+            }
+            translated += listed.iter().filter(|name| !english.contains(name)).count();
+            let mut once = listed.clone();
+            once.dedup();
+            assert_eq!(once, listed);
+        }
+        // Windows has fonts for these languages, which keep their own names as well.
+        assert!(translated > 0);
         Ok(())
     }
 

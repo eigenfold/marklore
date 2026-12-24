@@ -125,6 +125,38 @@ mod suite {
         granted.files.insert(ext_info.path.clone());
         assert!(ext_local.info(&granted).expect("granted info").authorized);
 
+        // A copy names the file only where the note shows it without asking.
+        let url = |src: &str, grants: &ImageGrants| imggrants::shown_file_url(&target_note, Some(&lib), src, grants);
+        assert_eq!(url("assets/photo.png", &grants), marklore_core::paths::file_url(&sub_info.path));
+        assert!(url("assets/photo.png", &grants).is_some_and(|url| url.starts_with("file:///") && url.ends_with("/assets/photo.png")));
+        assert_eq!(url("../../outside/ext.png", &grants), None);
+        assert_eq!(url("../../outside/ext.png", &granted), marklore_core::paths::file_url(&ext_info.path));
+        std::fs::write(sub.join("photo.avif"), [0u8; 8]).unwrap();
+        for src in ["photo.avif", "missing.png", "target.md", "https://example.com/a.png", "data:image/png;base64,AAAA"] {
+            assert_eq!(url(src, &grants), None, "{src}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_avif_picture_is_an_unsupported_kind_and_a_broken_png_is_not() {
+        let base = std::env::temp_dir().join(format!("marklore-avif-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let load = |name: &str| {
+            std::fs::write(base.join(name), b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf").unwrap();
+            let local = resolve_local_for_note(&base.join("note.md"), None, name)
+                .unwrap_or_else(|_| panic!("expected a local picture"));
+            let (renderer, target) = (SvgRenderer::new(Arc::new(())), DecodeTarget::DeviceDim(100));
+            load_local(&local, &ImageGrants::default(), renderer, target, usize::MAX).err().expect("no picture")
+        };
+        let avif = load("a.avif");
+        assert!(avif.unsupported && !avif.needs_grant);
+        assert_eq!(avif.reason, "不支持的图片类型");
+        let png = load("a.png");
+        assert!(!png.unsupported);
+        assert_eq!(png.reason, "图片解码失败，请检查文件内容或同步状态。");
         let _ = std::fs::remove_dir_all(&base);
     }
 

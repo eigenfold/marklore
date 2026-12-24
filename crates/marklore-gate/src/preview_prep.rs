@@ -160,7 +160,7 @@ pub(super) fn preview_name_with_heading(path: &Path, heading: Option<&str>) -> S
     marklore_core::library::index_page_name(path, heading)
         .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| crate::appshell::UNTITLED.to_string())
+        .unwrap_or_else(|| marklore_core::i18n::t(crate::appshell::UNTITLED).to_string())
 }
 
 /// The name while the note's heading is not known.

@@ -593,13 +593,19 @@ impl Shell {
         );
     }
 
+    /// Whether a question, the settings or a running export keep the export
+    /// dialog from opening.
+    fn export_dialog_blocked(&self) -> bool {
+        self.has_pending_confirm() || self.settings_panel.is_some() || self.exporting
+    }
+
     fn open_multi_export_dialog(
         &mut self,
         source: MultiExportSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.has_pending_confirm() || self.settings_panel.is_some() || self.exporting {
+        if self.export_dialog_blocked() {
             return;
         }
         self.tree_menu = None;
@@ -740,6 +746,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.export_dialog_blocked() {
+            return;
+        }
         let Some(group_name) = self
             .tab_groups
             .iter()
@@ -748,14 +757,15 @@ impl Shell {
         else {
             return;
         };
+        let failed = self.load_lazy_tabs(Some(group_id), window, cx);
         let (tabs, live): (Vec<(Option<PathBuf>, String, String)>, Vec<LiveNote>) = self
             .tabs
             .iter()
-            .filter(|t| !t.is_start() && t.group_id.as_deref() == Some(group_id))
+            .filter(|t| !t.is_start() && t.editor().is_some() && t.group_id.as_deref() == Some(group_id))
             .map(|t| tab_export_entry(t, cx))
             .unzip();
         if tabs.is_empty() {
-            self.show_toast(t("当前分组没有可导出的笔记"), false, cx);
+            self.show_toast(failed.unwrap_or_else(|| t("当前分组没有可导出的笔记").to_string()), false, cx);
             return;
         }
         self.open_multi_export_dialog(
@@ -763,6 +773,38 @@ impl Shell {
             window,
             cx,
         );
+        // Opening the dialog clears the message shown before it.
+        if let Some(e) = failed {
+            self.show_toast(e, false, cx);
+        }
+    }
+
+    /// Loads the tabs restored at start and not opened yet (of one group, or
+    /// all), without showing them. Returns how many could not be loaded, and
+    /// why the first of them could not.
+    pub(crate) fn load_lazy_tabs(
+        &mut self,
+        group_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (mut failed, mut first) = (0, String::new());
+        for ix in 0..self.tabs.len() {
+            let tab = &self.tabs[ix];
+            if tab.is_lazy()
+                && (group_id.is_none() || tab.group_id.as_deref() == group_id)
+                && let Err(e) = self.hydrate_tab(ix, window, cx)
+            {
+                failed += 1;
+                if failed == 1 {
+                    // Most of these errors begin with the path.
+                    let path = &self.tabs[ix].path;
+                    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+                    first = if e.contains(name.as_ref()) { e } else { format!("{name}: {e}") };
+                }
+            }
+        }
+        (failed > 0).then(|| tf!("{n} 个标签页无法打开，未列入导出：{e}", n => failed, e => first))
     }
 
     pub(crate) fn open_multi_export_picker(
@@ -770,7 +812,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.export_dialog_blocked() {
+            return;
+        }
         let roots = self.roots();
+        // Without a library the list is made of the open tabs.
+        let failed = if roots.is_empty() { self.load_lazy_tabs(None, window, cx) } else { None };
         let (open_tabs, open_live): (Vec<(Option<PathBuf>, String, String)>, Vec<LiveNote>) = self
             .tabs
             .iter()
@@ -778,7 +825,7 @@ impl Shell {
             .map(|t| tab_export_entry(t, cx))
             .unzip();
         if roots.is_empty() && open_tabs.is_empty() {
-            self.show_toast(t("没有可导出的笔记"), false, cx);
+            self.show_toast(failed.unwrap_or_else(|| t("没有可导出的笔记").to_string()), false, cx);
             return;
         }
         let initial_active = self.editor().and_then(|ed| {
@@ -795,6 +842,10 @@ impl Shell {
             window,
             cx,
         );
+        // Opening the dialog clears the message shown before it.
+        if let Some(e) = failed {
+            self.show_toast(e, false, cx);
+        }
     }
 
     pub(crate) fn close_multi_export(
@@ -1047,6 +1098,105 @@ mod tests {
         assert!(md_pdf_kept.contains("<details open>"), "{md_pdf_kept}");
         assert!(opts_pdf_kept.interactive_folds);
         assert_eq!(opts_pdf_kept.folded_headings, [0].into_iter().collect());
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_notes_to_export_include_tabs_not_loaded_yet() {
+        let dir = std::env::temp_dir().join(format!("marklore-export-lazy-tabs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = ["a.md", "b.md", "c.md"].map(|name| dir.join(name));
+        for path in &notes {
+            std::fs::write(path, format!("# {}\n", path.file_stem().unwrap().to_string_lossy())).unwrap();
+        }
+        let gone = dir.join("gone.md");
+        let diff = dir.join("old.diff");
+        std::fs::write(&diff, "--- a\n+++ b\n").unwrap();
+        let state = |path: &Path, group_id: Option<String>| crate::session::TabState {
+            path: path.to_path_buf(),
+            mode: crate::modes::Mode::Read,
+            block: 0,
+            offset_y: 0.0,
+            caret: None,
+            source_top: None,
+            folds: Vec::new(),
+            details: None,
+            generated: false,
+            group_id,
+            draft: None,
+            file_draft: None,
+        };
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings"), Some(Vec::new()), false);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![notes[1].clone()], w, cx);
+                let at = s.tabs.iter().position(|t| t.path.ends_with("b.md")).unwrap();
+                let active = s.tabs[at].id;
+                s.tab_groups.push(crate::tabgroups::TabGroup {
+                    id: "g".into(),
+                    name: "G".into(),
+                    color: Default::default(),
+                    collapsed: false,
+                });
+                for (ix, path, group) in
+                    [(at, &notes[0], None), (at + 2, &notes[2], Some("g")), (at + 3, &gone, Some("g"))]
+                {
+                    let tab = s.make_lazy_tab(path.clone(), state(path, group.map(String::from)), cx);
+                    s.tabs.insert(ix, tab);
+                }
+                s.active = s.index_of_tab(active);
+                assert!(s.roots().is_empty());
+
+                // Nothing loads while an export keeps the dialog closed.
+                s.exporting = true;
+                s.open_multi_export_group("g", w, cx);
+                s.open_multi_export_picker(w, cx);
+                assert!(s.multi_export_dialog().is_none());
+                assert_eq!(s.tabs.iter().filter(|t| t.is_lazy()).count(), 3);
+                s.exporting = false;
+
+                // A group: its missing file is named in the message and not exported as an empty note.
+                s.open_multi_export_group("g", w, cx);
+                let dialog = s.multi_export_dialog().unwrap();
+                let MultiExportSource::TabGroup { tabs, live, .. } = &dialog.read(cx).source else {
+                    panic!("the notes of the group");
+                };
+                let listed: Vec<&str> = tabs.iter().map(|(_, _, markdown)| markdown.as_str()).collect();
+                assert_eq!(listed, ["# c\n"]);
+                assert_eq!(live.len(), 1);
+                assert!(s.toast.as_ref().is_some_and(|toast| toast.message.contains("gone.md")));
+                assert!(s.tabs[at].is_lazy());
+                s.close_multi_export(None, w, cx);
+
+                // Two that cannot be opened: how many, and the first by its name.
+                let other = crate::settings::Settings { other_formats: false, ..crate::settings::current() };
+                crate::settings::set(other);
+                let tab = s.make_lazy_tab(diff.clone(), state(&diff, Some("g".into())), cx);
+                s.tabs.insert(at + 2, tab);
+                s.open_multi_export_group("g", w, cx);
+                let message = s.toast.as_ref().map(|toast| toast.message.to_string()).unwrap();
+                assert!(message.starts_with("2 个标签页无法打开，未列入导出：old.diff: "), "{message}");
+                s.close_multi_export(None, w, cx);
+                s.tabs.remove(at + 2);
+
+                s.open_multi_export_picker(w, cx);
+
+                let dialog = s.multi_export_dialog().unwrap();
+                let MultiExportSource::LibraryPicker { open_tabs, open_live, .. } = &dialog.read(cx).source else {
+                    panic!("the list of notes");
+                };
+                // Without a library, all tabs in their order.
+                let listed: Vec<&str> = open_tabs.iter().map(|(_, _, markdown)| markdown.as_str()).collect();
+                assert_eq!(listed, ["# a\n", "# b\n", "# c\n"]);
+                assert_eq!(open_live.len(), 3);
+                assert_eq!(s.active, s.index_of_tab(active));
+                assert!(s.toast.as_ref().is_some_and(|toast| toast.message.contains("gone.md")));
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "shot")]

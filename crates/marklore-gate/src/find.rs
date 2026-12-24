@@ -110,6 +110,9 @@ pub struct FindState {
     /// Whether this find session targets the source buffer (`Source` mode,
     /// split source pane, or plain Edit where `rich_active` is false).
     pub(crate) source_target: bool,
+    /// Rises when the bar moves to a match in the source, which is then
+    /// brought into sight; 0 before the first ([`crate::source::next_find_reveal`]).
+    pub(crate) source_reveal: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +254,7 @@ impl FindState {
             last_bar_sig: Cell::new(0),
             source: None,
             source_target: false,
+            source_reveal: 0,
         }
     }
 
@@ -1789,7 +1793,7 @@ impl Editor {
                 let end = flat_range.end.min(max_len);
                 self.anchor = Some(Caret { path: path.clone(), at: start });
                 self.caret = Caret { path: path.clone(), at: end };
-                self.drop_stray_gap();
+                self.block_gap = None;
                 self.upstream = false;
                 self.active = None;
                 self.settle();
@@ -2534,7 +2538,7 @@ impl Editor {
                 path,
                 at: (flat_range.start + clean_len).min(max_len),
             };
-            self.drop_stray_gap();
+            self.block_gap = None;
             self.anchor = None;
             self.settle();
             self.refresh_find(true, cx);
@@ -2704,8 +2708,8 @@ impl Editor {
     }
 
     pub(crate) fn scroll_to_current_match(&mut self, window: &mut Window) {
-        if self.find.as_ref().is_some_and(|f| f.source.is_some()) {
-            crate::source::reveal_find_match();
+        if let Some(f) = self.find.as_mut().filter(|f| f.source.is_some()) {
+            f.source_reveal = crate::source::next_find_reveal();
             window.refresh();
             return;
         }

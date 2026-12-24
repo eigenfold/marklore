@@ -56,6 +56,16 @@ pub(crate) fn known_roots() -> Vec<PathBuf> {
     ROOTS.with(|r| r.borrow().clone())
 }
 
+/// Takes a library that is being removed or added anew off the list of those
+/// open to AI, so adding a folder again does not open it by itself. The caller
+/// saves the settings.
+pub(crate) fn close_library(root: &Path) {
+    let key = excluded_key(&plain(root));
+    let mut next = crate::settings::current();
+    next.ai_libraries.retain(|p| excluded_key(p) != key);
+    crate::settings::set(next);
+}
+
 pub(crate) fn sync_access_for(roots: &[PathBuf], s: &Settings) {
     let chosen: Vec<String> = s.ai_libraries.iter().map(|p| excluded_key(p)).collect();
     let libraries: Vec<Value> = roots

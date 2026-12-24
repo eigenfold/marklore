@@ -248,6 +248,15 @@ pub fn track_bounds(
     .into_any_element()
 }
 
+/// Width of `window_controls` in the top bar; nothing where the system draws its own.
+pub fn window_controls_width(fullscreen: bool) -> f32 {
+    if !own_window_controls() {
+        return 0.0;
+    }
+    let buttons = if fullscreen { 2.0 } else { 4.0 };
+    css::GROUP_ML + css::GROUP_PL + css::GROUP_BORDER + buttons * css::CONTROL_W
+}
+
 /// Renders the right-hand Windows title-bar controls (`fullScreen`, `min`,
 /// `max`/`restore`, `close`). In full screen only `fullScreen` (exit) and
 /// `close` remain, matching Electron (`src/layout.css`).

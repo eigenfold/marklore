@@ -667,6 +667,21 @@ impl Editor {
         (range.start.at == off && range.end.at == end).then(|| at.clone())
     }
 
+    /// When the picked image alone is selected, as a press on it or its caption leaves it: writes
+    /// what is typed in its box and puts the caret after it, for a block or formula that goes
+    /// beside the image and not in its place.
+    pub(crate) fn step_off_picked_image(&mut self, cx: &mut Context<Self>) {
+        if self.selected_image_only().is_none() {
+            return;
+        }
+        self.leave_image_box(cx);
+        if let Some(range) = self.selection_range() {
+            self.move_to(range.end, false, cx);
+        }
+        self.img_edit.selected = None;
+        self.img_edit.selected_id = None;
+    }
+
     /// Deletes the active selection (copying it first when `copy` is true) with
     /// one undo step. When the selection is exactly the selected image, uses
     /// `imglayout::remove_image` so result, refusal, undo and clipboard match
@@ -955,7 +970,7 @@ impl Editor {
     /// Selects image `index` of block `block`; installs an editing selection
     /// over that image's inline atom (or its node when HTML-only) so Backspace/Delete
     /// deletes the selected image rather than the block before it.
-    fn select_image(&mut self, at: ImagePlace, cx: &mut Context<Self>) {
+    pub(crate) fn select_image(&mut self, at: ImagePlace, cx: &mut Context<Self>) {
         if self.current_image() != Some(&at) && let Some(bx) = &mut self.img_edit.box_inputs {
             bx.loaded = None;
         }
@@ -2914,6 +2929,44 @@ mod tests {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn a_copied_image_names_its_file_and_is_pasted_with_the_note_address() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-copy-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a b.png"), "png").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            crate::editor::enable_test_clipboard();
+            let editor = crate::editor::state_tests::test_editor(dir.join("note.md"), "![A](a%20b.png)\n", cx);
+            for with_markdown in [true, false] {
+                editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                    if with_markdown {
+                        assert!(ed.copy_with_html(cx));
+                    } else {
+                        ed.copy_rendered(cx);
+                    }
+                });
+                let html = crate::htmlclip::read_test_clipboard_html().unwrap();
+                assert!(html.contains("<img src=\"file://") && html.contains("/a%20b.png\" "), "{html}");
+                assert!(!crate::editor::read_test_clipboard_text().unwrap().contains("file:"));
+
+                let other = crate::editor::state_tests::test_editor(dir.join("other.md"), "Text\n", cx);
+                other.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.paste_clipboard(window, cx);
+                    let text = ed.file_text();
+                    let pasted = if with_markdown { "![A](a%20b.png)" } else { "<img src=\"a%20b.png\" alt=\"A\">" };
+                    assert!(text.contains(pasted) && !text.contains("file:"), "{text}");
+                });
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn the_caret_stays_where_a_deleted_image_was() {
         use marklore_core::edit::Step;
         let mut cx = gpui::TestAppContext::single();
@@ -3627,9 +3680,9 @@ mod tests {
             ("the window", true, |shell, window, cx| assert!(!shell.request_window_close(window, cx))),
             ("to the tray", false, |shell, window, cx| assert!(shell.hide_to_tray_with_flush(window, cx))),
             ("the app", false, |shell, window, cx| shell.flush_for_app_quit(window, cx)),
-            ("an update", false, |shell, _, cx| {
+            ("an update", false, |shell, window, cx| {
                 // Nothing is ready to start: only what comes before that is looked at.
-                assert!(!shell.restart_for_update(cx));
+                shell.restart_for_update(window, cx);
             }),
         ];
         let dir = std::env::temp_dir().join(format!("marklore-box-close-{}", std::process::id()));
