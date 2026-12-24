@@ -1478,9 +1478,19 @@ impl Document {
         let mut blocks = vec![Block::Paragraph(right.to_inlines())];
         blocks.extend(moved);
         // A task item's box is on its first line: only splitting that line
-        // gives the new item an (unchecked) box.
-        let task = if child_ix == 0 { item.task.map(|_| false) } else { None };
-        items.insert(item_ix + 1, ListItem::new(task, blocks));
+        // gives the new item an (unchecked) box. Before the first letter the
+        // text moves down with its own box and the empty item above it gets
+        // the unchecked one.
+        let new_item = if child_ix == 0 && caret.at == 0 {
+            let moved = ListItem { task: item.task, task_gap_removed: item.task_gap_removed, blocks };
+            item.task = item.task.map(|_| false);
+            item.task_gap_removed = false;
+            moved
+        } else {
+            let task = if child_ix == 0 { item.task.map(|_| false) } else { None };
+            ListItem::new(task, blocks)
+        };
+        items.insert(item_ix + 1, new_item);
         let mut steps = parent_steps;
         steps.push(Step::List(item_ix + 1, 0));
         Caret { path: TextPath { block: top, steps, cell: None }, at: 0 }
@@ -2576,6 +2586,19 @@ mod tests {
         let mut doc = Document::open("- [x] done\n");
         doc.enter(&caret(&doc, 0, 4));
         assert_eq!(doc.save(), "- [x] done\n- [ ] \n");
+    }
+
+    #[test]
+    fn enter_before_a_finished_task_adds_an_unticked_task_above_it() {
+        let mut doc = Document::open("- [x] done\n");
+        let c = doc.enter(&caret(&doc, 0, 0));
+        assert_eq!(c.path.steps, vec![Step::List(1, 0)]);
+        assert_eq!(c.at, 0);
+        assert_eq!(doc.save(), "- [ ] \n- [x] done\n");
+        // In the middle the text keeps its tick and the new item is unticked.
+        let mut doc = Document::open("- [x] done\n");
+        doc.enter(&caret(&doc, 0, 2));
+        assert_eq!(doc.save(), "- [x] do\n- [ ] ne\n");
     }
 
     #[test]
