@@ -1747,6 +1747,43 @@ mod tests {
         }
     }
 
+    /// Below a new rule at the end of a list item that another item follows,
+    /// typing goes on in that item, also after the tab was left.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_goes_on_below_a_new_rule_in_a_list_item_before_another() {
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::Caret;
+        for left in [false, true] {
+            let source = "- one\n- three\n";
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        let first = e.doc.text_paths()[0].clone();
+                        e.move_to(Caret { path: first, at: 3 }, false, cx);
+                        Action::Rule.run(e, w, cx);
+                        if left {
+                            e.leave_tab(w, cx);
+                            e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        }
+                        assert_eq!(e.block_gap, Some((e.caret.path.clone(), true)), "{left}");
+                        e.replace_text_in_range(None, "two", w, cx);
+                        let saved = e.doc.save();
+                        let lines: Vec<_> = saved.lines().filter(|l| !l.trim().is_empty()).collect();
+                        assert_eq!(lines, ["- one", "  ---", "  two", "- three"], "{left}: {saved:?}");
+                        e.undo(&crate::editor::Undo, w, cx);
+                        e.undo(&crate::editor::Undo, w, cx);
+                        assert_eq!(e.doc.save(), source, "{left}");
+                    });
+                })
+                .unwrap();
+        }
+    }
+
     /// The place below a new rule or formula holds when the tab or the view is
     /// left, for a dialog too: what is typed later does not replace the block.
     #[cfg(feature = "shot")]
