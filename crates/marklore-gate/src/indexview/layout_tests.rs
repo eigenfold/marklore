@@ -124,6 +124,54 @@ mod suite {
         assert!((f32::from(top.offset_in_item) - offset).abs() < 0.5, "{:?}", top.offset_in_item);
     }
 
+    /// The rows that replace the placeholder of a folder being read are a new
+    /// list, and a held thumb is let go; a refresh of the same list keeps it.
+    #[test]
+    fn a_held_thumb_is_let_go_when_the_rows_replace_the_placeholder() {
+        let folder = PathBuf::from("Folder");
+        let mut view = view_of(&folder, Vec::new());
+        let info = view.folder.as_mut().unwrap();
+        info.status = LoadStatus::Loading;
+        info.has_presented = false;
+        let text: String = (0..30).map(|n| format!("- [Note{n:03}](n{n:03}.md)\n")).collect();
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_index(&mut cx, folder.join("_目录.md"), text, view, Mode::Read);
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                let loading = |e: &Editor| {
+                    e.index_view.as_ref().unwrap().slots.iter().any(|s| matches!(s, IndexSlot::Loading))
+                };
+                assert!(loading(e));
+                e.scrollbar.hold_for_test(&e.list, &e.smooth_scroll);
+                let ix = e.index_view.as_mut().unwrap();
+                let info = ix.folder.as_mut().unwrap();
+                info.status = LoadStatus::Ready;
+                info.has_presented = true;
+                ix.mark_dirty();
+                super::super::load::sync_index_view(e, cx);
+                assert!(!loading(e));
+                assert!(!e.scrollbar.is_held(), "the rows it was held among are gone");
+
+                e.scrollbar.hold_for_test(&e.list, &e.smooth_scroll);
+                let rows = e.list.item_count();
+                let ix = e.index_view.as_mut().unwrap();
+                ix.folder.as_mut().unwrap().set_children(vec![FolderChild {
+                    name: "new.md".into(),
+                    path: folder.join("new.md"),
+                    directory: false,
+                    title: None,
+                    heading: None,
+                    excerpt: None,
+                    page_count: None,
+                }]);
+                ix.mark_dirty();
+                super::super::load::sync_index_view(e, cx);
+                assert!(e.list.item_count() > rows, "the page left out is listed");
+                assert!(e.scrollbar.is_held(), "the same list goes on");
+            });
+        });
+    }
+
     #[test]
     fn a_row_whose_excerpt_takes_fewer_lines_in_a_wider_window_stays_at_the_top() {
         let mut settings = crate::settings::current();
