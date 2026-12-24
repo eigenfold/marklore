@@ -45,17 +45,14 @@ $LogPath = [IO.Path]::GetFullPath($LogPath)
 $logDir = Split-Path $LogPath -Parent
 if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Force $logDir | Out-Null }
 
-$rawName = "Marklore-v$version-win-x64.exe"
 $zipName = "Marklore-v$version-win-x64-portable.zip"
 $setupName = "Marklore-Setup-v$version-x64.exe"
 $sumsName = "SHA256SUMS-v$version.txt"
 
-$rawPath = Join-Path $OutDir $rawName
 $zipPath = Join-Path $OutDir $zipName
 $setupPath = Join-Path $OutDir $setupName
 $sumsPath = Join-Path $OutDir $sumsName
 
-if (-not (Test-Path -LiteralPath $rawPath)) { throw "Missing raw exe asset: $rawPath" }
 if (-not (Test-Path -LiteralPath $zipPath)) { throw "Missing portable zip asset: $zipPath" }
 
 $nsisExe = Resolve-Makensis $Makensis
@@ -69,12 +66,16 @@ New-Item -ItemType Directory -Force $tempDir | Out-Null
 
 try {
     $noticesPath = Join-Path $tempDir "THIRD-PARTY-NOTICES.txt"
+    $appExePath = Join-Path $tempDir "Marklore.exe"
     $mcpExePath = Join-Path $tempDir "marklore-mcp.exe"
     $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
     try {
         $entry = $zip.GetEntry("THIRD-PARTY-NOTICES.txt")
         if (-not $entry) { throw "THIRD-PARTY-NOTICES.txt not found inside $zipPath" }
         [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $noticesPath, $true)
+        $appEntry = $zip.GetEntry("Marklore.exe")
+        if (-not $appEntry) { throw "Marklore.exe not found inside $zipPath" }
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($appEntry, $appExePath, $true)
         $mcpEntry = $zip.GetEntry("marklore-mcp.exe")
         if (-not $mcpEntry) { throw "marklore-mcp.exe not found inside $zipPath" }
         [System.IO.Compression.ZipFileExtensions]::ExtractToFile($mcpEntry, $mcpExePath, $true)
@@ -83,10 +84,10 @@ try {
         $zip.Dispose()
     }
 
-    $rawVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($rawPath)
+    $appVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($appExePath)
     $mcpVer = [Diagnostics.FileVersionInfo]::GetVersionInfo($mcpExePath)
-    if ($rawVer.ProductVersion -ne $version -or $rawVer.FileVersion -ne $versionQuad) {
-        throw "Marklore.exe version mismatch: got ProductVersion='$($rawVer.ProductVersion)' FileVersion='$($rawVer.FileVersion)', expected '$version' / '$versionQuad'"
+    if ($appVer.ProductVersion -ne $version -or $appVer.FileVersion -ne $versionQuad) {
+        throw "Marklore.exe version mismatch: got ProductVersion='$($appVer.ProductVersion)' FileVersion='$($appVer.FileVersion)', expected '$version' / '$versionQuad'"
     }
     if ($mcpVer.ProductVersion -ne $version -or $mcpVer.FileVersion -ne $versionQuad) {
         throw "marklore-mcp.exe version mismatch: got ProductVersion='$($mcpVer.ProductVersion)' FileVersion='$($mcpVer.FileVersion)', expected '$version' / '$versionQuad'"
@@ -101,7 +102,7 @@ try {
         "/INPUTCHARSET", "UTF8",
         "/DAPP_VERSION=$version",
         "/DAPP_VERSION_QUAD=$versionQuad",
-        "/DAPP_EXE=$rawPath",
+        "/DAPP_EXE=$appExePath",
         "/DAPP_MCP_EXE=$mcpExePath",
         "/DAPP_LICENSE=$licensePath",
         "/DAPP_NOTICES=$noticesPath",
@@ -129,7 +130,7 @@ finally {
     if (Test-Path -LiteralPath $tempDir) { Remove-Item -Recurse -Force $tempDir }
 }
 
-$sumTargets = @($setupName, $zipName, $rawName) | Sort-Object
+$sumTargets = @($setupName, $zipName) | Sort-Object
 $sumLines = foreach ($name in $sumTargets) {
     $p = Join-Path $OutDir $name
     $hash = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -138,7 +139,7 @@ $sumLines = foreach ($name in $sumTargets) {
 [IO.File]::WriteAllText($sumsPath, (($sumLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
 
 Write-Host "Packaged assets in ${OutDir}:"
-foreach ($name in @($rawName, $setupName, $zipName, $sumsName)) {
+foreach ($name in @($setupName, $zipName, $sumsName)) {
     $info = Get-Item -LiteralPath (Join-Path $OutDir $name)
     $mib = [Math]::Round($info.Length / 1048576, 2)
     Write-Host ("  {0,-42} {1,10} bytes ({2:N2} MiB)" -f $name, $info.Length, $mib)

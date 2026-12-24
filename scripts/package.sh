@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Package native Windows distribution assets on the Linux build host:
-#   1. Marklore-v{version}-win-x64.exe (standalone raw binary for self-update)
-#   2. Marklore-v{version}-win-x64-portable.zip (Marklore.exe + marklore-mcp.exe + LICENSE + THIRD-PARTY-NOTICES.txt + README.txt)
-#   3. SHA256SUMS-v{version}.txt (initial sums; package-win.ps1 adds the NSIS setup)
+#   1. Marklore-v{version}-win-x64-portable.zip (Marklore.exe + marklore-mcp.exe + LICENSE + THIRD-PARTY-NOTICES.txt + README.txt)
+#   2. SHA256SUMS-v{version}.txt (initial sums; package-win.ps1 adds the NSIS setup)
 #
 # Usage: bash scripts/package.sh [OUT_DIR]
 set -euo pipefail
@@ -48,11 +47,8 @@ cp -f "$MCP_SRC" "$STAGE/marklore-mcp.exe"
 cp -f "$ROOT/LICENSE" "$STAGE/LICENSE"
 cp -f "$ROOT/installer/README.txt" "$STAGE/README.txt"
 
-RAW_ASSET="Marklore-v${VERSION}-win-x64.exe"
 ZIP_ASSET="Marklore-v${VERSION}-win-x64-portable.zip"
 SUMS_ASSET="SHA256SUMS-v${VERSION}.txt"
-
-cp -f "$EXE_SRC" "$OUT_DIR/$RAW_ASSET"
 
 python3 -c '
 import os, sys, zipfile
@@ -65,9 +61,9 @@ with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compressle
 
 (
   cd "$OUT_DIR"
-  sha256sum "$ZIP_ASSET" "$RAW_ASSET" | LC_ALL=C sort -k2 > "$SUMS_ASSET"
+  sha256sum "$ZIP_ASSET" > "$SUMS_ASSET"
 )
 
 echo "package.sh: wrote assets in $OUT_DIR:"
-ls -lh "$OUT_DIR/$RAW_ASSET" "$OUT_DIR/$ZIP_ASSET" "$OUT_DIR/$SUMS_ASSET"
+ls -lh "$OUT_DIR/$ZIP_ASSET" "$OUT_DIR/$SUMS_ASSET"
 cat "$OUT_DIR/$SUMS_ASSET"

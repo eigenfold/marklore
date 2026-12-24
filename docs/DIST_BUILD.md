@@ -67,7 +67,6 @@ pwsh -File scripts\smoke-install.ps1 -OutDir <dist-out>
 
 ## Release assets
 
-- `Marklore-v{version}-win-x64.exe` — standalone single-file binary (used by in-app self-update).
 - `Marklore-Setup-v{version}-x64.exe` — per-user NSIS installer (`%LOCALAPPDATA%\Programs\Marklore Preview`, side by side with Electron).
-- `Marklore-v{version}-win-x64-portable.zip` — portable archive (`Marklore.exe`, `LICENSE`, `THIRD-PARTY-NOTICES.txt`, `README.txt`; distinct from Electron's `Marklore-v{version}-win-x64.zip`).
-- `SHA256SUMS-v{version}.txt` — SHA-256 checksums covering the exe, setup, and portable zip.
+- `Marklore-v{version}-win-x64-portable.zip` — portable archive (`Marklore.exe`, `LICENSE`, `THIRD-PARTY-NOTICES.txt`, `README.txt`; also what the in-app update downloads; distinct from Electron's `Marklore-v{version}-win-x64.zip`).
+- `SHA256SUMS-v{version}.txt` — SHA-256 checksums covering the setup and portable zip.
