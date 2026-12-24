@@ -3175,11 +3175,9 @@ mod tests {
             let mut cx = gpui::TestAppContext::single();
             let text: String = (0..400).map(|i| format!("line {i}\n")).collect();
             let (src, vcx) = source_window(&mut cx, &text);
-            if way == "window" {
-                // Only the test platform's simulated window is activated.
-                vcx.update(|w, _| w.activate_window());
-                vcx.run_until_parked();
-            }
+            // Only the test platform's simulated window is activated: an inactive one tells no focus change.
+            vcx.update(|w, _| w.activate_window());
+            vcx.run_until_parked();
             hold_below(&src, vcx);
             for _ in 0..3 {
                 frame(vcx);
