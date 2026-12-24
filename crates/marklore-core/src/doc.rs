@@ -520,16 +520,21 @@ impl Document {
     }
 
     /// Removes the block at `p` as `remove_text_block` does. When that takes
-    /// a whole top-level block, its slot and place go into `lost`.
+    /// a whole top-level block, its slot and place go into `lost`, which stays
+    /// in the order the blocks had.
     pub(crate) fn remove_noting_defs(&mut self, p: &crate::edit::TextPath, lost: &mut LostDefs) -> crate::edit::TextPath {
         let origin = self.blocks[p.block].origin;
         let before = self.blocks.len();
         let cut = self.remove_text_block(p);
         if self.blocks.len() < before {
-            for (_, at) in lost.iter_mut().filter(|(_, at)| *at > p.block) {
+            // Those at `p.block` or before it stood before this one.
+            let next = lost.partition_point(|&(_, at)| at <= p.block);
+            for (_, at) in &mut lost[next..] {
                 *at -= 1;
             }
-            lost.extend(origin.map(|k| (k, p.block)));
+            if let Some(k) = origin {
+                lost.insert(next, (k, p.block));
+            }
         }
         cut
     }
@@ -538,7 +543,6 @@ impl Document {
     /// those blocks stood, as far as a remaining link or image still means
     /// them. Returns how many blocks went in at `cut` or before it.
     pub(crate) fn restore_used_defs(&mut self, mut lost: LostDefs, cut: usize) -> usize {
-        lost.sort_unstable_by_key(|&(_, at)| at);
         let mut seen = std::collections::HashSet::new();
         lost.retain(|&(k, _)| seen.insert(k) && self.blocks.iter().all(|e| e.origin != Some(k)));
         let found: Vec<(usize, String)> =

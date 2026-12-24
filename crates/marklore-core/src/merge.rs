@@ -2680,6 +2680,48 @@ mod tests {
     }
 
     #[test]
+    fn definitions_of_blocks_deleted_together_keep_their_order() {
+        use crate::edit::{Caret, TextPath};
+        for (src, want, dest) in [
+            (
+                "Top\n\n- [r]: /one\n  A\n\n1. [s]: /two\n   B\n\nEnd\n\n[go][r] [go][s]",
+                "TopEnd\n\n[r]: /one\n\n[s]: /two\n\n[go][r] [go][s]",
+                "/one",
+            ),
+            // The same definition written twice comes back as the first one was.
+            (
+                "Top\n\n- [R]: /url\n  A\n\n1. [r]: </url>\n   B\n\nEnd\n\n[go][r]",
+                "TopEnd\n\n[R]: /url\n\n[go][r]",
+                "/url",
+            ),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let mut doc = crate::Document::open(&src.replace('\n', eol));
+                let start = Caret { path: TextPath::top(0), at: 3 };
+                doc.delete_between(&start, &Caret { path: TextPath::top(3), at: 0 });
+                assert_saved_link(&doc, &want.replace('\n', eol), dest);
+            }
+        }
+    }
+
+    #[test]
+    fn a_definition_block_neither_hides_a_deleted_one_nor_comes_back_itself() {
+        use crate::edit::TextPath;
+        for eol in ["\n", "\r\n"] {
+            // The hidden one came first, so the link means it.
+            let src = "- [r]: /one\n  A\n\n[r]: /two\n\n[go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            doc.delete_node(&TextPath::top(0)).unwrap();
+            assert_saved_link(&doc, &"[r]: /one\n\n[r]: /two\n\n[go][r]".replace('\n', eol), "/one");
+
+            let src = "Above\n\n[r]: /url\n\n[go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            doc.delete_node(&TextPath::top(1)).unwrap();
+            assert_eq!(doc.save(), "Above\n\n[go][r]".replace('\n', eol));
+        }
+    }
+
+    #[test]
     fn a_link_joined_out_of_a_deleted_list_keeps_its_definition() {
         use crate::edit::{Caret, TextPath};
         let mut doc = crate::Document::open("Top\n\n- [r]: /url\n  A\n- B [go][r]\n\nEnd");
