@@ -474,7 +474,7 @@ impl Editor {
         }
         let dpr = window.scale_factor();
         (dpr > 0.0 && (dpr - self.drag.last_scale_factor).abs() > 0.001)
-            || self.drag.row_ys_stale(&self.list, self.doc.blocks.len(), dpr)
+            || self.drag.row_ys_stale(&self.list, dpr)
     }
 }
 
