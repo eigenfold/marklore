@@ -32,8 +32,9 @@ step() {
     echo "== $name"
     if ! "$@" > "$logs/$name.log" 2>&1; then
         fail=$((fail + 1))
-        # A panic's message is on the lines after it.
-        awk '/^error|^ERROR|FAILED|^FAIL|^assertion|^ +(left|right):/ { print; next } /panicked/ { print; n = 2; next } n > 0 { print; n-- }' "$logs/$name.log" | head -30
+        # A panic's message is on the lines after it, a compiler error's place on the next line.
+        # The panic names the test, so the runner's own "... FAILED" lines would only use up the space.
+        awk '/^test .* FAILED$|--- FAILED$/ { next } /^error\[/ { print; n = 1; next } /^error|^ERROR|FAILED|^FAIL|^assertion|^ +(left|right):/ { print; next } /panicked/ { print; n = 2; next } n > 0 { print; n-- }' "$logs/$name.log" | head -30
         grep -qE "^error|^ERROR|FAILED|panicked|^FAIL" "$logs/$name.log" || tail -5 "$logs/$name.log"
     fi
 }
@@ -45,18 +46,39 @@ esac
 
 # A baseline line is "<key> <count>". A key that is new, or a count that grew, since the merge base fails.
 baselines_shrink_only() {
-    local mb f
+    local mb f old_bl="$logs/old.bl" cur_bl="$logs/cur.bl"
     mb=$(git merge-base HEAD "$base_ref") || { echo "ERROR baselines: no merge base with $base_ref"; return 1; }
     local bad=0
     for f in scripts/*-baseline.txt; do
         git cat-file -e "$mb:$f" 2>/dev/null || { echo "ERROR baselines: $f is new since $base_ref"; bad=1; continue; }
+        git show "$mb:$f" | tr -d '\r' > "$old_bl" || { echo "ERROR baselines: failed to read $mb:$f"; bad=1; continue; }
+        tr -d '\r' < "$f" > "$cur_bl" || { echo "ERROR baselines: failed to read $f"; bad=1; continue; }
         if ! awk -v file="$f" '
             /^[[:space:]]*(#|$)/ { next }
-            NR == FNR { old[$1] = $2; next }
+            NF != 2 || $2 !~ /^[0-9]+$/ {
+                printf "ERROR baselines: %s:%d: invalid baseline line (expected KEY COUNT)\n", file, FNR
+                bad = 1
+                next
+            }
+            NR == FNR {
+                if ($1 in old) {
+                    printf "ERROR baselines: %s:%d: duplicate key '\''%s'\'' in base\n", file, FNR, $1
+                    bad = 1
+                    next
+                }
+                old[$1] = $2 + 0
+                next
+            }
+            ($1 in seen) {
+                printf "ERROR baselines: %s:%d: duplicate key '\''%s'\''\n", file, FNR, $1
+                bad = 1
+                next
+            }
+            { seen[$1] = 1 }
             !($1 in old) { print "ERROR baselines: " file ": new entry " $1 " " $2; bad = 1; next }
             $2 + 0 > old[$1] + 0 { print "ERROR baselines: " file ": " $1 " grew from " old[$1] " to " $2; bad = 1 }
             END { exit bad }
-        ' <(git show "$mb:$f" | tr -d '\r') <(tr -d '\r' < "$f"); then
+        ' "$old_bl" "$cur_bl"; then
             bad=1
         fi
     done
@@ -73,6 +95,8 @@ if [ "$only" != scripts ]; then
     step shot bash scripts/cargo-test-nonzero.sh -- cargo test -q --locked --no-fail-fast -p marklore-gate --bin marklore-gate --features shot
     step windows "${win_cargo[@]}" clippy -q --locked --profile gate --target x86_64-pc-windows-msvc --features shot \
         -p marklore-gate -- -A clippy::all -D clippy::disallowed_methods
+    step windows-mcp "${win_cargo[@]}" build -q --locked --profile gate --target x86_64-pc-windows-msvc \
+        -p marklore-ai --bin marklore-mcp
 fi
 if [ "$only" != build ] && [ "$only" != quick ]; then
     step arch bash scripts/arch-check.sh

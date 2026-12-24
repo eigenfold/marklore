@@ -159,6 +159,8 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
         let sh_click = shell.clone();
         div()
             .id((id_prefix, ix))
+            .relative()
+            .children(crate::dialog::focus_target(active))
             .w_full()
             .px(px(crate::shell_style::space::S2))
             .py(px(crate::shell_style::space::S1))
@@ -168,7 +170,7 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
             .justify_between()
             .gap(px(crate::shell_style::space::S2))
             .cursor_pointer()
-            .when(active, |d| d.bg(p.accent_soft))
+            .when(active, |d| d.bg(p.accent_soft).debug_selector(|| "tree-active-row".into()))
             .when(!active, |d| d.hover(move |s| s.bg(p.hover)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |ev, w, cx| {
@@ -262,6 +264,8 @@ pub(super) fn render_tree_dialog(this_shell: &Shell, cx: &Context<Shell>) -> Opt
             )
             .control_height()
             .render(cx)
+            .debug_selector(|| "pick-folder-filter-box".into())
+            .children(crate::dialog::focus_target(*kb_focus == PickFolderFocus::Input))
             .w_full()
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 let _ = sh_in.update(cx, |s, cx| {

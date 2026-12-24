@@ -91,14 +91,18 @@ pub(super) fn full_width(key: &str) -> bool {
     matches!(key, "ai-libraries" | "ai-connect")
 }
 
+pub(super) fn server_line(setup: &marklore_ai::connect::Setup) -> String {
+    if setup.args.is_empty() {
+        tf!("服务器：{command}", command => setup.command)
+    } else {
+        tf!("服务器：{command} {args}", command => setup.command, args => setup.args.join(" "))
+    }
+}
+
 pub(super) fn info_note(key: &str, note: &'static str) -> Cow<'static, str> {
     match key {
         "ai-copy-json" => match ai_settings::setup() {
-            Some(setup) => format!(
-                "{note}\n{}",
-                tf!("服务器：{command} {args}", command => setup.command, args => setup.args.join(" "))
-            )
-            .into(),
+            Some(setup) => format!("{note}\n{}", server_line(&setup)).into(),
             None => note.into(),
         },
         CLAUDE_INFO_KEY | CODEX_INFO_KEY => {
@@ -378,4 +382,30 @@ fn connections(
         list = list.child(row);
     }
     list.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::server_line;
+    use marklore_ai::connect::Setup;
+
+    #[test]
+    fn server_line_omits_trailing_space_without_args() {
+        let no_args = Setup {
+            command: r"C:\Apps\Marklore\marklore-mcp.exe".into(),
+            args: Vec::new(),
+            env: Vec::new(),
+        };
+        assert_eq!(server_line(&no_args), r"服务器：C:\Apps\Marklore\marklore-mcp.exe");
+
+        let with_args = Setup {
+            command: r"C:\Apps\Marklore\marklore-gate.exe".into(),
+            args: vec!["--mcp".into()],
+            env: Vec::new(),
+        };
+        assert_eq!(
+            server_line(&with_args),
+            r"服务器：C:\Apps\Marklore\marklore-gate.exe --mcp"
+        );
+    }
 }

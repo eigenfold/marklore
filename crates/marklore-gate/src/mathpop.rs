@@ -1633,7 +1633,6 @@ mod tests {
     use crate::settings_ui::TemplateInput;
     use crate::sourcebuf::Buffer;
     use gpui::{Bounds, point, px, size};
-    use std::ops::Range;
 
     #[test]
     fn math_input_ime_navigation_commits_and_escape_cancels() {

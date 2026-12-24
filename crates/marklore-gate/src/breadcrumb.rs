@@ -285,6 +285,8 @@ pub(crate) struct BreadcrumbState {
     pub(crate) last_close_caller: Option<String>,
     #[cfg(feature = "shot")]
     pub(crate) layout_items: Rc<RefCell<Vec<(String, Option<Bounds<Pixels>>)>>>,
+    #[cfg(feature = "shot")]
+    pub(crate) menu_row_bounds: Rc<RefCell<Vec<Option<Bounds<Pixels>>>>>,
 }
 
 impl BreadcrumbState {
@@ -638,6 +640,7 @@ impl Editor {
         self.breadcrumb.selected = None;
         self.breadcrumb.menu_hovered = false;
         self.breadcrumb.menu_subs.clear();
+        self.close_contents_peek(crate::linkpreview::ContentsSurface::BreadcrumbMenu, cx);
         if let Some(prev) = self.breadcrumb.open_menu.take() {
             self.breadcrumb.pending_menu_focus_restore.set(Some(prev));
             #[cfg(feature = "shot")]
@@ -759,6 +762,8 @@ impl Editor {
             self.breadcrumb.last_close_caller = None;
         }
         if self.breadcrumb.open_menu != Some(seg_ix) {
+            self.close_contents_peek(crate::linkpreview::ContentsSurface::BreadcrumbMenu, cx);
+            self.dismiss_link_preview(false, cx);
             self.breadcrumb.open_menu = Some(seg_ix);
             self.breadcrumb.pinned = pin;
             self.breadcrumb.selected = focus_menu.then_some(0);
@@ -774,8 +779,16 @@ impl Editor {
         if focus_menu {
             let focus = self.breadcrumb.menu_focus_handle(cx);
             window.focus(&focus, cx);
-            let blur_sub = cx.on_blur(&focus, window, |ed, _, cx| {
-                ed.close_breadcrumb_menu(cx);
+            let blur_sub = cx.on_blur(&focus, window, |ed, w, cx| {
+                let in_preview = ed.note_peek().is_some_and(|pk| {
+                    let pk = pk.read(cx);
+                    pk.is_card_focused(w)
+                        && pk.is_surface_active(crate::linkpreview::ContentsSurface::BreadcrumbMenu)
+                        && pk.contents_row(cx.entity_id()).is_some()
+                });
+                if !in_preview {
+                    ed.close_breadcrumb_menu(cx);
+                }
             });
             let act_sub = cx.observe_window_activation(window, |ed, w, cx| {
                 if !w.is_window_active() {
@@ -783,6 +796,15 @@ impl Editor {
                 }
             });
             self.breadcrumb.menu_subs = vec![blur_sub, act_sub];
+            if let Some(pk) = self.note_peek() {
+                let card = pk.read(cx).card_focus_handle().clone();
+                let card_blur = cx.on_blur(&card, window, |ed, w, cx| {
+                    if !ed.breadcrumb.is_menu_focused(w) {
+                        ed.close_breadcrumb_menu(cx);
+                    }
+                });
+                self.breadcrumb.menu_subs.push(card_blur);
+            }
         }
         cx.notify();
     }
@@ -811,6 +833,8 @@ impl Editor {
         if self.breadcrumb.open_menu == Some(seg_ix) {
             self.close_breadcrumb_menu(cx);
         } else {
+            self.close_contents_peek(crate::linkpreview::ContentsSurface::BreadcrumbMenu, cx);
+            self.dismiss_link_preview(false, cx);
             #[cfg(feature = "shot")]
             {
                 self.breadcrumb.last_close_caller = None;
@@ -831,8 +855,14 @@ impl Editor {
                 .await;
             let _ = this.update(cx, |ed, cx| {
                 ed.breadcrumb.close_timer = None;
+                let peek_holding = ed.note_peek().is_some_and(|pk| {
+                    let p = pk.read(cx);
+                    p.is_surface_active(crate::linkpreview::ContentsSurface::BreadcrumbMenu)
+                        && !p.has_leave_timer()
+                });
                 if !ed.breadcrumb.pinned
                     && !ed.breadcrumb.menu_hovered
+                    && !peek_holding
                     && ed.breadcrumb.sep_hovered != ed.breadcrumb.open_menu
                 {
                     ed.close_breadcrumb_menu(cx);
@@ -841,11 +871,23 @@ impl Editor {
         }));
     }
 
+    pub(crate) fn on_breadcrumb_peek_closed(&mut self, cx: &mut Context<Self>) {
+        if !self.breadcrumb.pinned
+            && self.breadcrumb.has_open_menu()
+            && !self.breadcrumb.menu_hovered
+            && self.breadcrumb.sep_hovered != self.breadcrumb.open_menu
+        {
+            self.schedule_breadcrumb_close(cx);
+        }
+    }
+
     fn on_breadcrumb_sep_hover(&mut self, seg_ix: usize, hovered: bool, cx: &mut Context<Self>) {
         if hovered {
             self.breadcrumb.sep_hovered = Some(seg_ix);
             self.breadcrumb.close_timer = None;
             if self.breadcrumb.open_menu != Some(seg_ix) {
+                self.close_contents_peek(crate::linkpreview::ContentsSurface::BreadcrumbMenu, cx);
+                self.dismiss_link_preview(false, cx);
                 #[cfg(feature = "shot")]
                 {
                     self.breadcrumb.last_close_caller = None;
@@ -1405,10 +1447,37 @@ impl Editor {
         .flex()
         .flex_col();
 
+        #[cfg(feature = "shot")]
+        {
+            let mut rb = self.breadcrumb.menu_row_bounds.borrow_mut();
+            rb.clear();
+            rb.resize(seg.siblings.len(), None);
+        }
+        let peek_entity = self.note_peek();
+        let list_id = this.entity_id();
         for (sib_ix, sib) in seg.siblings.iter().enumerate() {
             let is_dir = matches!(sib.kind, SegmentKind::Root | SegmentKind::Folder);
             let ring = menu_focused && self.breadcrumb.selected == Some(sib_ix);
+            let (peek_row, peek_lit) = if sib.kind == SegmentKind::Note
+                && let Some(pk) = peek_entity
+                && let Some(path) = sib.path.as_deref()
+            {
+                let key = format!("breadcrumb:{seg_ix}:{sib_ix}:{}", sib.name);
+                let root = self.library_root_for_path(path, cx);
+                let row = crate::linkpreview::ContentsRow::new(pk, list_id, &key, path, root, cx).map(|r| {
+                    r.in_popup(
+                        crate::linkpreview::ContentsSurface::BreadcrumbMenu,
+                        self.breadcrumb.menu_bounds.clone(),
+                        None,
+                        false,
+                    )
+                });
+                (row, self.prose_peek.is_contents_source(&key))
+            } else {
+                (None, false)
+            };
             let ed = this.clone();
+            let ed_watch = this.downgrade();
             let mut item = div()
                 .id(("bc-menu-item", sib_ix))
                 .w_full()
@@ -1416,9 +1485,9 @@ impl Editor {
                 .relative()
                 .px(px(space::S2))
                 .rounded(px(radius::SM))
+                .when(ring || peek_lit, |d| d.bg(p.hover))
                 .when(ring, |d| {
-                    d.bg(p.hover)
-                        .child(crate::shell_style::focus::ring(radius::SM, crate::shell_style::focus::Kind::Row))
+                    d.child(crate::shell_style::focus::ring(radius::SM, crate::shell_style::focus::Kind::Row))
                 })
                 .flex()
                 .items_center()
@@ -1428,11 +1497,35 @@ impl Editor {
                 .line_height(px(typography::CHROME_MD.line_height))
                 .text_color(if sib.current { p.accent } else { p.ink })
                 .hover(move |s| s.bg(p.hover))
-                .tooltip(crate::tooltip::Tooltip::text(sib.name.clone()))
+                .when(!peek_lit, |d| d.tooltip(crate::tooltip::Tooltip::text(sib.name.clone())))
+                .when_some(peek_row, |d, pr| {
+                    pr.follow_with(d, move |on, _, cx| {
+                        if on {
+                            let _ = ed_watch.update(cx, |e, cx| e.watch_peek(cx));
+                        }
+                    })
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, window, cx| {
                     ed.update(cx, |e, cx| e.activate_breadcrumb_sibling(seg_ix, sib_ix, window, cx));
                 });
+
+            #[cfg(feature = "shot")]
+            {
+                let rb = self.breadcrumb.menu_row_bounds.clone();
+                item = item.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, _, _| {
+                            if let Some(slot) = rb.borrow_mut().get_mut(sib_ix) {
+                                *slot = Some(bounds);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
+            }
 
             if has_folders {
                 let icon_slot = div()
@@ -1886,5 +1979,218 @@ mod tests {
         vcx.run_until_parked();
         let short_bounds = vcx.update(|_, cx| ed.read(cx).breadcrumb.menu_bounds.get().unwrap());
         assert_eq!(short_bounds.origin.y, px(super::layout::POPUP_CLAMP_MARGIN));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn breadcrumb_menu_note_previews_skip_folders_close_with_menu_and_block_behind() {
+        use gpui::{Bounds, Modifiers, Pixels, ScrollDelta, ScrollEvent, TouchPhase, VisualTestContext, point, px, size};
+        use std::path::PathBuf;
+        use crate::linkpreview::ContentsSurface;
+        use crate::shell_style::motion;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "marklore-breadcrumb-peek-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )));
+        let lib = dir.0.join("Vault");
+        let other_dir = lib.join("other");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let lib = lib.canonicalize().unwrap_or(lib);
+        let alpha = lib.join("alpha.md");
+        let beta = lib.join("beta.md");
+        let other_dir = lib.join("other");
+        std::fs::write(&alpha, "# Alpha\n\nAlpha body.\n").unwrap();
+        std::fs::write(&beta, "# Beta\n\nBeta body.\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            super::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = dir.0.join("settings.cfg");
+        let beta_open = beta.clone();
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            window.set_script_active(true);
+            crate::shell::Shell::new(Some(beta_open), Default::default(), style, "test-breadcrumb-peek", 100, settings_path, window, cx)
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().expect("editor open"));
+        let lib_c = lib.clone();
+        let alpha_c = alpha.clone();
+        let beta_c = beta.clone();
+        let other_c = other_dir.clone();
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                let data = BreadcrumbData {
+                    root_name: "Vault".into(),
+                    root_path: lib_c.clone(),
+                    kind: SegmentKind::Note,
+                    segments: vec![
+                        seg("Vault", SegmentKind::Root, &[]),
+                        BreadcrumbSegment {
+                            name: "beta".into(),
+                            kind: SegmentKind::Note,
+                            path: Some(beta_c.clone()),
+                            file_name: Some("beta.md".into()),
+                            clickable: false,
+                            current: true,
+                            siblings: vec![
+                                SiblingItem { name: "other".into(), kind: SegmentKind::Folder, path: Some(other_c), file_name: Some("other".into()), current: false },
+                                SiblingItem { name: "alpha".into(), kind: SegmentKind::Note, path: Some(alpha_c), file_name: Some("alpha.md".into()), current: false },
+                                SiblingItem { name: "beta".into(), kind: SegmentKind::Note, path: Some(beta_c.clone()), file_name: Some("beta.md".into()), current: true },
+                            ],
+                        },
+                    ],
+                };
+                e.breadcrumb.set_sync_data(Some(beta_c), vec![lib_c], Some(data));
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.open_breadcrumb_menu(1, true, true, w, cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+
+        let overlaps = |a: Bounds<Pixels>, b: Bounds<Pixels>| {
+            a.left() < b.right() && a.right() > b.left() && a.top() < b.bottom() && a.bottom() > b.top()
+        };
+        let rest = |vcx: &mut VisualTestContext, time| {
+            vcx.executor().advance_clock(time);
+            vcx.run_until_parked();
+        };
+        let ctrl = Modifiers { control: true, ..Default::default() };
+        let (folder_row, alpha_row, menu_b) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let s = shell.read(cx);
+            assert!(s.is_peek_blocked(cx));
+            let rows = e.breadcrumb.menu_row_bounds.borrow();
+            let fr = rows[0].expect("folder row painted");
+            let ar = rows[1].expect("alpha row painted");
+            let mb = e.breadcrumb.menu_bounds.get().expect("menu painted");
+            assert!(!s.allows_contents_peek(ContentsSurface::Page, ar.center(), cx));
+            assert!(s.allows_contents_peek(ContentsSurface::BreadcrumbMenu, ar.center(), cx));
+            (fr, ar, mb)
+        });
+
+        // Folder siblings never open a preview card.
+        vcx.simulate_mouse_move(folder_row.center(), None, ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()));
+
+        // Note sibling opens beside the menu when Ctrl is held.
+        vcx.simulate_mouse_move(alpha_row.center(), None, ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let card_b = vcx.update(|_, cx| {
+            let pk = shell.read(cx).note_peek().read(cx);
+            assert!(pk.is_visible());
+            assert!(pk.is_surface_active(ContentsSurface::BreadcrumbMenu));
+            assert_eq!(pk.active_path(), Some(alpha.as_path()));
+            pk.card_bounds().expect("card painted")
+        });
+        assert!(!overlaps(card_b, menu_b));
+        assert!(!overlaps(card_b, alpha_row));
+
+        // The menu and its preview keep focus between them until the user leaves both.
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_keystrokes("f2");
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            assert!(shell.read(cx).note_peek().read(cx).is_card_focused(w));
+            assert_eq!(ed.read(cx).breadcrumb.open_menu, Some(1));
+        });
+        vcx.simulate_keystrokes("f2");
+        assert!(vcx.update(|w, cx| ed.read(cx).breadcrumb.is_menu_focused(w)));
+
+        // Escape closes the card first while keeping the menu open.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(!shell.read(cx).note_peek().read(cx).is_visible());
+            assert_eq!(ed.read(cx).breadcrumb.open_menu, Some(1));
+        });
+
+        // Scrolling over the menu closes an open card.
+        vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+        vcx.simulate_mouse_move(alpha_row.center(), None, ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        assert!(vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_surface_active(ContentsSurface::BreadcrumbMenu)));
+        vcx.simulate_event(ScrollEvent {
+            position: alpha_row.center(),
+            delta: ScrollDelta::Lines(point(0.0, -1.0)),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: Default::default(),
+        });
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()));
+
+        // Closing the menu closes a preview opened from it.
+        vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+        vcx.simulate_mouse_move(alpha_row.center(), None, ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        assert!(vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_surface_active(ContentsSurface::BreadcrumbMenu)));
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.close_breadcrumb_menu(cx)));
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()));
+
+        // A click outside the focused preview closes the keyboard menu too.
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_breadcrumb_menu(1, true, true, w, cx)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+        vcx.simulate_mouse_move(alpha_row.center(), None, ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_keystrokes("f2");
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            assert!(shell.read(cx).note_peek().read(cx).is_card_focused(w));
+            assert!(ed.read(cx).breadcrumb.has_open_menu());
+        });
+        vcx.simulate_click(point(px(640.0), px(720.0)), Modifiers::default());
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| ed.read(cx).breadcrumb.has_open_menu()));
+
+        // A modal dialog blocks BreadcrumbMenu previews as well.
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.open_breadcrumb_menu(1, true, true, w, cx);
+                e.open_dialog(
+                    crate::dialog::ModalDialog {
+                        title: "Wait".into(),
+                        message: "Modal".into(),
+                        buttons: Vec::new(),
+                        default_ix: 0,
+                        cancel_ix: 0,
+                    },
+                    w,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| shell.read(cx).allows_contents_peek(ContentsSurface::BreadcrumbMenu, alpha_row.center(), cx)));
     }
 }

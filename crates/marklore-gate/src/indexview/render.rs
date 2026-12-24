@@ -710,6 +710,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     let def_closed = row.default_closed;
     let child_folder = row.child_path.clone();
     let ed_click = this.clone();
+    let ed_tw_h = this.clone();
     let hover_tw = ix.hover.clone();
     #[cfg(feature = "shot")]
     let twisty_bounds: Option<Box<dyn Fn(Bounds<Pixels>)>> = {
@@ -730,8 +731,16 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         is_below_mode,
         z,
         p,
-        move |on, _, cx| {
-            hover::IndexHoverState::set_fold_hover(&hover_tw, &fk_h, on, false, cx);
+        move |on, window, cx| {
+            let under = on && {
+                let e = ed_tw_h.read(cx);
+                motion::pointer_under_toolbar_cover(
+                    window.mouse_position(),
+                    e.list.viewport_bounds(),
+                    e.toolbar_cover(),
+                )
+            };
+            hover::IndexHoverState::set_fold_hover(&hover_tw, &fk_h, on && !under, false, cx);
         },
         move |window, cx| {
             ed_click.update(cx, |e, cx| {
@@ -1339,11 +1348,25 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
     .when(is_drag_source, |d| d.opacity(DRAG_SOURCE_OPACITY))
     .when(hover_excerpt || peek.is_some(), |d| {
         d.on_hover(move |on, window, cx| {
+            let under = *on && {
+                let e = ed_peek.read(cx);
+                motion::pointer_under_toolbar_cover(
+                    window.mouse_position(),
+                    e.list.viewport_bounds(),
+                    e.toolbar_cover(),
+                )
+            };
             if let Some(row) = &peek {
-                hover_peek_row(&ed_peek, row, *on, window, cx);
+                hover_peek_row(&ed_peek, row, *on && !under, window, cx);
             }
             if hover_excerpt && !window.last_input_was_touch() {
-                hover::IndexHoverState::set_row_hover(&hover_row, &row_ix_id_hover, *on, cx);
+                hover::IndexHoverState::set_row_pointer_hover(
+                    &hover_row,
+                    &row_ix_id_hover,
+                    *on,
+                    under,
+                    cx,
+                );
             }
         })
     })
@@ -1506,6 +1529,7 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
 
     // 10. Continuous vertical guide rails for all open ancestors (to the left of row_div)
     let ed_r = this.clone();
+    let ed_r_h = this.clone();
     let hover_r = ix.hover.clone();
     #[cfg(feature = "shot")]
     let rail_bounds: Option<Rc<dyn Fn(String, Bounds<Pixels>)>> = {
@@ -1521,8 +1545,16 @@ pub(super) fn render_index_entry_row(this_ed: &Editor,
         None,
         z,
         p,
-        move |fk_h, on, _, cx| {
-            hover::IndexHoverState::set_fold_hover(&hover_r, &fk_h, on, true, cx);
+        move |fk_h, on, window, cx| {
+            let under = on && {
+                let e = ed_r_h.read(cx);
+                motion::pointer_under_toolbar_cover(
+                    window.mouse_position(),
+                    e.list.viewport_bounds(),
+                    e.toolbar_cover(),
+                )
+            };
+            hover::IndexHoverState::set_fold_hover(&hover_r, &fk_h, on && !under, true, cx);
         },
         move |fk, window, cx| {
             ed_r.update(cx, |e, cx| {

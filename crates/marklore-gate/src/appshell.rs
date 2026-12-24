@@ -352,6 +352,43 @@ impl Shell {
         }
     }
 
+    /// Whether a tab at or under `target` has unsaved changes, said in a
+    /// toast: such a note does not go to the Recycle Bin.
+    pub(crate) fn changes_keep_from_trash(&mut self, target: &Path, cx: &mut Context<Self>) -> bool {
+        let target = target.to_string_lossy();
+        let changed =
+            self.tabs.iter().find(|tab| treeops::is_under(&tab.path.to_string_lossy(), &target) && tab.has_changes(cx));
+        let Some(tab) = changed else { return false };
+        let tab_name = tab.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.show_toast(tf!("{tab_name} 有未保存的修改，请先保存或关闭", tab_name => tab_name), false, cx);
+        true
+    }
+
+    /// `target` went to the Recycle Bin: its tabs close, except one changed
+    /// while it was moved, whose text is nowhere else.
+    pub(crate) fn close_trashed_tabs(&mut self, target: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_peek().clone().update(cx, |pk, cx| pk.on_path_deleted(target, cx));
+        let target_str = target.to_string_lossy();
+        let gone = |tab: &&crate::tabs::Tab| {
+            !tab.is_start() && treeops::is_under(&tab.path.to_string_lossy(), &target_str)
+        };
+        let ids: Vec<_> = self.tabs.iter().rev().filter(gone).map(|tab| tab.id).collect();
+        for id in ids {
+            // Closing the last note takes the start page with it.
+            let Some(ix) = self.index_of_tab(id) else { continue };
+            if let Some(ed) = self.tabs[ix].editor().cloned() {
+                ed.update(cx, |ed, cx| if ed.can_save() { ed.commit_edits_quiet(cx) });
+            }
+            let tab = &self.tabs[ix];
+            if tab.has_changes(cx) {
+                let file_name = crate::tabbar_ext::tab_display_name(tab);
+                self.show_toast(tf!("保留当前内容：{file_name} 已不在磁盘上", file_name => file_name), false, cx);
+            } else {
+                self.remove(ix, window, cx);
+            }
+        }
+    }
+
     pub(crate) fn refresh_jump_list(&mut self) {
         if let Err(e) = self.desktop.refresh_jump_list(&self.recent.entries) {
             crate::log(&format!("jump list not updated: {e}"));
@@ -553,8 +590,7 @@ impl Shell {
             let text = crate::diffview::read_library_file(&root, target)?;
             self.make_editor(target.to_owned(), text, self.library_root_for(target).map(Path::to_owned), cx)
         } else {
-            let text = marklore_core::library::read_text_capped(target)
-                .map_err(|e| format!("{}: {e}", target.display()))?;
+            let text = crate::diffview::read_standalone_file(target)?;
             self.make_editor(target.to_owned(), text, None, cx)
         };
         Ok(self.make_editor_tab(target.to_owned(), editor, false, cx))
@@ -816,23 +852,64 @@ impl Shell {
         );
     }
 
+    pub(crate) fn finish_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.request_window_close(window, cx) {
+            self.finish_window_close(window, cx);
+        } else if self.disk.quit_prompt.is_none() {
+            self.cancel_save_close(true);
+        }
+    }
+
+    pub(crate) fn abort_save_close(
+        &mut self,
+        clear_modal: bool,
+        closing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if clear_modal {
+            self.dialog_focus.sync(false, &self.focus, window, cx);
+            if let Some(editor) = self.editor() {
+                editor.update(cx, |e, cx| e.set_shell_modal_open(false, cx));
+            }
+        }
+        if closing {
+            self.cancel_save_close(true);
+            self.restore_focus(window, cx);
+        }
+        if clear_modal || closing {
+            cx.notify();
+        }
+    }
+
     /// `Ctrl+Shift+S` (and saving an untitled note): asks where, then
     /// writes there; the tab then holds that file. `after`: a tab or the
     /// window closing once it is saved.
     pub(crate) fn save_as_dialog(&mut self, ix: usize, after: Option<AfterClose>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(ix) else { return };
+        let Some(tab) = self.tabs.get(ix) else {
+            self.abort_save_close(false, after.is_some(), window, cx);
+            return;
+        };
         if tab.is_generated_folder(cx) {
+            self.abort_save_close(false, after.is_some(), window, cx);
             self.show_toast(t("自动生成的目录为只读视图"), false, cx);
             return;
         }
         if tab.is_lazy()
             && let Err(e) = self.hydrate_tab(ix, window, cx)
         {
+            self.abort_save_close(false, after.is_some(), window, cx);
             self.show_toast(e, false, cx);
             return;
         }
-        let Some(tab) = self.tabs.get(ix) else { return };
-        let Some(ed) = tab.editor() else { return };
+        let Some(tab) = self.tabs.get(ix) else {
+            self.abort_save_close(false, after.is_some(), window, cx);
+            return;
+        };
+        let Some(ed) = tab.editor() else {
+            self.abort_save_close(false, after.is_some(), window, cx);
+            return;
+        };
         let id = ed.entity_id();
         let name = if tab.untitled { t(UNTITLED).to_string() } else { tab.path.file_name().unwrap_or_default().to_string_lossy().into_owned() };
         let req = self.save_as_request(ix, name, cx);
@@ -840,12 +917,11 @@ impl Shell {
             self.set_save_close_active(true);
         }
         self.ask_new_path(req, window, cx, move |s, chosen, overwrite, w, cx| {
-            s.set_save_close_active(false);
-            let Some(ix) = s.index_of(id) else { return };
-            let Some(chosen) = chosen else {
-                s.disk.closing = false;
-                s.disk.quit_after_close = false;
-                s.tab_ext.pending_batch_close.clear();
+            if after.is_some() {
+                s.set_save_close_active(false);
+            }
+            let (Some(ix), Some(chosen)) = (s.index_of(id), chosen) else {
+                s.cancel_save_close(after.is_some());
                 return s.restore_focus(w, cx);
             };
             s.enqueue_save_as_to(ix, &chosen, overwrite, after, w, cx);
@@ -858,6 +934,7 @@ impl Shell {
     pub(crate) fn render_start_header(
         shell: WeakEntity<Shell>,
         shown: &[PathBuf],
+        headings: &std::collections::HashMap<PathBuf, String>,
         library: bool,
         focused: Option<&crate::startcontents::StartFocus>,
         peek_row: impl Fn(&Path) -> Option<(crate::linkpreview::ContentsRow, bool)>,
@@ -994,12 +1071,7 @@ impl Shell {
                         .child(t("清除记录")),
                 );
             let rows = shown.iter().enumerate().map(|(i, path)| {
-                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                let folder = path
-                    .parent()
-                    .and_then(Path::file_name)
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let (name, folder) = recent_entry_display(path, headings.get(path).map(String::as_str));
                 let full = path.to_string_lossy().into_owned();
                 let sh_click = shell.clone();
                 let sh_aux = shell.clone();
@@ -1136,7 +1208,6 @@ impl Shell {
                         .pb(px(css::CONTENTS_HEAD_GAP))
                         .text_size(px(sm.size))
                         .line_height(px(sm.line_height))
-                        .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(p.muted)
                         .child(t("笔记库")),
                 )
@@ -1163,7 +1234,7 @@ impl Shell {
         let shell = cx.weak_entity();
         let peek = self.note_peek().clone();
         self.start_contents.update(cx, |s, cx| {
-            s.sync_page(roots, shown, shell);
+            s.sync_page(roots, shown, shell, cx);
             s.watch_peek(&peek, cx);
         });
         self.start_contents.clone().into_any_element()
@@ -1272,6 +1343,27 @@ impl Shell {
         self.save_recent();
         cx.notify();
     }
+}
+
+/// The name of a recent note and the folder it stands in. An index page goes by
+/// its `heading`, or its folder's name while that is not known.
+fn recent_entry_display(path: &Path, heading: Option<&str>) -> (String, String) {
+    if let Some(name) = marklore_core::library::index_page_name(path, heading) {
+        let folder = path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        return (name, folder);
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let folder = path
+        .parent()
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    (name, folder)
 }
 
 pub(crate) fn validate_open_path(path: &Path) -> Result<(), String> {
@@ -1955,5 +2047,15 @@ mod tests {
         assert!(err_dir.contains("不是普通文件"), "unexpected: {err_dir}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_entry_display_names_index_pages_by_heading_or_folder() {
+        let lib = Path::new("Library");
+        let shown = |path: &str, heading| recent_entry_display(&lib.join(path), heading);
+        let pair = |name: &str, folder: &str| (name.to_string(), folder.to_string());
+        assert_eq!(shown("Chapter1/_目录.md", Some("第一章")), pair("第一章", "Library"));
+        assert_eq!(shown("Chapter2/SUMMARY.md", None), pair("Chapter2", "Library"));
+        assert_eq!(shown("Chapter1/intro.md", None), pair("intro.md", "Chapter1"));
     }
 }

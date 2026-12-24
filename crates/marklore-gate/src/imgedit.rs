@@ -308,22 +308,21 @@ impl Editor {
         let mut hits_columns = std::mem::take(&mut *self.img_edit.hits.columns.borrow_mut());
         if self.image_editing() {
             let settings_rev = crate::settings::revision();
-            let same_epoch = self.img_edit.shown_doc_rev == self.doc_rev()
+            let cur_rev = self.doc_rev();
+            let same_epoch = self.img_edit.shown_doc_rev == cur_rev
                 && self.img_edit.shown_settings_rev == settings_rev;
             // An edit while the note changed (an undo, or another edit) may move or replace the image under a gesture.
-            if self.img_edit.shown_doc_rev != self.doc_rev() {
-                let mut cancelled = self.img_edit.drag.take().is_some();
-                cancelled |= self.img_edit.moving.take().is_some();
-                if let Some(drag) = self.img_edit.divider_drag.take() {
-                    self.img_edit.hits.preview.take();
-                    self.remeasure_doc_block(drag.start.divider.block());
-                    cancelled = true;
-                }
-                if cancelled {
-                    self.set_img_drag_fast(false);
-                }
+            let mut cancelled = self.img_edit.drag.take_if(|d| d.doc_rev != cur_rev).is_some();
+            cancelled |= self.img_edit.moving.take_if(|d| d.doc_rev != cur_rev).is_some();
+            if let Some(drag) = self.img_edit.divider_drag.take_if(|d| d.doc_rev != cur_rev) {
+                self.img_edit.hits.preview.take();
+                self.remeasure_doc_block(drag.start.divider.block());
+                cancelled = true;
             }
-            self.img_edit.shown_doc_rev = self.doc_rev();
+            if cancelled {
+                self.set_img_drag_fast(false);
+            }
+            self.img_edit.shown_doc_rev = cur_rev;
             self.img_edit.shown_settings_rev = settings_rev;
 
             let prev_shown = if same_epoch {
@@ -904,6 +903,21 @@ impl Editor {
         self.apply_node_landing(path, cx);
     }
 
+    /// Ends any open composition and writes typed image-box fields into the note before a
+    /// gesture starts, so the deferred blur does not bump `doc_rev` mid-drag.
+    fn commit_image_box_for_gesture(&mut self, cx: &mut Context<Self>) {
+        if let Some(bx) = &self.img_edit.box_inputs {
+            for input in [&bx.src, &bx.alt, &bx.title] {
+                if input.read(cx).marked.is_some() {
+                    input.update(cx, |input, cx| input.end_composition(cx));
+                }
+            }
+        }
+        if self.image_box_typed(cx) {
+            self.apply_image_box_inputs(cx);
+        }
+    }
+
     /// Writes what was typed for the picked image before a press picks image `at` and the box
     /// loads that one. This rewrites the picked image alone, so `at` still stands at its place;
     /// `false` if it does not after all.
@@ -912,7 +926,7 @@ impl Editor {
             return true;
         }
         let id = imglayout::image_identity(&self.doc, at);
-        self.apply_image_box_inputs(cx);
+        self.commit_image_box_for_gesture(cx);
         imglayout::image_identity(&self.doc, at) == id
     }
 
@@ -931,6 +945,7 @@ impl Editor {
             return None;
         }
         if let Some(start) = self.divider_at(pos) {
+            self.commit_image_box_for_gesture(cx);
             self.img_edit.divider_drag = Some(DividerDrag { start, x: pos.x, doc_rev: self.doc_rev() });
             self.set_img_drag_fast(true);
             cx.notify();
@@ -939,6 +954,7 @@ impl Editor {
         if let Some(sel) = self.selected_image() {
             for (k, h) in handles(sel.bounds).into_iter().enumerate() {
                 if grab(h).contains(&pos) {
+                    self.commit_image_box_for_gesture(cx);
                     let line = imglayout::document_line(&self.doc, &sel.place().line);
                     let alone = line.as_ref().is_some_and(|l| l.images.len() == 1);
                     let centred = line.is_some_and(|l| l.images.get(sel.index).is_some_and(|i| i.align.is_none()));
@@ -959,7 +975,9 @@ impl Editor {
         let shown = self.shown_images();
         if let Some(hit) = shown.iter().find(|s| s.bounds.contains(&pos)) {
             let source = hit.place();
-            if !self.commit_box_before_picking(&source, cx) {
+            if self.img_edit.selected.as_ref() == Some(&source) {
+                self.commit_image_box_for_gesture(cx);
+            } else if !self.commit_box_before_picking(&source, cx) {
                 return None;
             }
             self.select_image(source.clone(), cx);
@@ -3735,5 +3753,149 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].rel_y, px(5.0));
         assert_eq!(merged[1].rel_y, px(6.0));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn dragging_an_image_right_after_typing_in_its_box_keeps_text_and_finishes_drag() {
+        use gpui::Modifiers;
+
+        let refresh_twice = |vcx: &mut gpui::VisualTestContext| {
+            for _ in 0..2 {
+                vcx.run_until_parked();
+                vcx.update(|window, _| window.refresh());
+            }
+            vcx.run_until_parked();
+        };
+
+        // 1. Move drag of image A right after typing in A's alt box.
+        {
+            let mut cx = gpui::TestAppContext::single();
+            let (editor, win) = drawn_editor("![B](b.png)\n\n![A](a.png)\n", &mut cx);
+            let mut vcx = gpui::VisualTestContext::from_window(win, &cx);
+            vcx.update(|window, _| window.activate_window());
+            refresh_twice(&mut vcx);
+            let (alt, a_center, b_right) = vcx.update(|window, cx| {
+                let (a_center, b_right) = editor.update(cx, |ed, cx| {
+                    let shown = ed.shown_images();
+                    assert_eq!(shown.len(), 2);
+                    ed.select_image(shown[1].place(), cx);
+                    type_alt(ed, "Typed", cx);
+                    cx.notify();
+                    (
+                        shown[1].bounds.center(),
+                        point(shown[0].bounds.right() - px(8.0), shown[0].bounds.center().y),
+                    )
+                });
+                let alt = editor.read(cx).img_edit.box_inputs.as_ref().unwrap().alt.clone();
+                window.focus(&alt.read(cx).focus_handle(cx), cx);
+                (alt, a_center, b_right)
+            });
+            refresh_twice(&mut vcx);
+            vcx.update(|window, cx| assert!(alt.read(cx).is_focused(window)));
+
+            vcx.simulate_mouse_down(a_center, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|_, cx| assert!(editor.read(cx).img_edit.moving.is_some()));
+            vcx.simulate_mouse_move(b_right, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                assert!(
+                    editor
+                        .read(cx)
+                        .img_edit
+                        .moving
+                        .as_ref()
+                        .is_some_and(|m| m.active && m.marker.is_some())
+                );
+            });
+            vcx.simulate_mouse_up(b_right, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                assert_eq!(
+                    editor.read(cx).file_text(),
+                    "<img src=\"b.png\" alt=\"B\" width=\"49%\"> <img src=\"a.png\" alt=\"Typed\" width=\"49%\">\n"
+                );
+            });
+        }
+
+        // 2. Resize handle drag of image A right after typing in A's alt box.
+        {
+            let mut cx = gpui::TestAppContext::single();
+            let (editor, win) = drawn_editor("![A](a.png)\n\nText\n", &mut cx);
+            let mut vcx = gpui::VisualTestContext::from_window(win, &cx);
+            vcx.update(|window, _| window.activate_window());
+            refresh_twice(&mut vcx);
+            let (alt, handle) = vcx.update(|window, cx| {
+                let handle = editor.update(cx, |ed, cx| {
+                    let shown = ed.shown_images();
+                    assert_eq!(shown.len(), 1);
+                    ed.select_image(shown[0].place(), cx);
+                    type_alt(ed, "Resized", cx);
+                    cx.notify();
+                    ed.image_handle_center(true).expect("right handle")
+                });
+                let alt = editor.read(cx).img_edit.box_inputs.as_ref().unwrap().alt.clone();
+                window.focus(&alt.read(cx).focus_handle(cx), cx);
+                (alt, handle)
+            });
+            refresh_twice(&mut vcx);
+            vcx.update(|window, cx| assert!(alt.read(cx).is_focused(window)));
+
+            let moved = handle - point(px(80.0), px(0.0));
+            vcx.simulate_mouse_down(handle, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|_, cx| assert!(editor.read(cx).img_edit.drag.is_some()));
+            vcx.simulate_mouse_move(moved, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+            vcx.simulate_mouse_up(moved, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let text = editor.read(cx).file_text();
+                assert!(text.contains("alt=\"Resized\""), "{text:?}");
+                assert!(text.contains("width=\""), "{text:?}");
+            });
+        }
+
+        // 3. Move drag of image B right after typing in A's alt box.
+        {
+            let mut cx = gpui::TestAppContext::single();
+            let (editor, win) = drawn_editor("![B](b.png)\n\n![A](a.png)\n", &mut cx);
+            let mut vcx = gpui::VisualTestContext::from_window(win, &cx);
+            vcx.update(|window, _| window.activate_window());
+            refresh_twice(&mut vcx);
+            let (alt, b_center, a_left) = vcx.update(|window, cx| {
+                let (b_center, a_left) = editor.update(cx, |ed, cx| {
+                    let shown = ed.shown_images();
+                    assert_eq!(shown.len(), 2);
+                    ed.select_image(shown[1].place(), cx);
+                    type_alt(ed, "Kept", cx);
+                    cx.notify();
+                    (
+                        shown[0].bounds.center(),
+                        point(shown[1].bounds.left() + px(8.0), shown[1].bounds.center().y),
+                    )
+                });
+                let alt = editor.read(cx).img_edit.box_inputs.as_ref().unwrap().alt.clone();
+                window.focus(&alt.read(cx).focus_handle(cx), cx);
+                (alt, b_center, a_left)
+            });
+            refresh_twice(&mut vcx);
+            vcx.update(|window, cx| assert!(alt.read(cx).is_focused(window)));
+
+            vcx.simulate_mouse_down(b_center, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|_, cx| assert!(editor.read(cx).img_edit.moving.is_some()));
+            vcx.simulate_mouse_move(a_left, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+            vcx.simulate_mouse_up(a_left, MouseButton::Left, Modifiers::default());
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                assert_eq!(
+                    editor.read(cx).file_text(),
+                    "<img src=\"b.png\" alt=\"B\" width=\"49%\"> <img src=\"a.png\" alt=\"Kept\" width=\"49%\">\n"
+                );
+            });
+        }
     }
 }

@@ -183,14 +183,25 @@ pub(crate) struct FolderInfo {
     pub(crate) asked: HashSet<String>,
     pub(crate) statuses: HashMap<String, bool>,
     pub(crate) checking: HashSet<String>,
-    /// Display names of folders linked deeper than a direct child (#T308),
-    /// by status key: loaded with the status checks, kept until re-checked.
-    pub(crate) folder_names: HashMap<String, String>,
+    /// The folders linked deeper than a direct child (#T308), by status key:
+    /// loaded with the status checks, kept until re-checked.
+    pub(crate) linked_folders: HashMap<String, LinkedFolder>,
     /// The path each status key checks, lowercased: a change there, inside
     /// the folder or not, checks it again (#T349); the path itself, `file_only`,
-    /// and the monotonic observation generation for target polling (#T358, #T368).
-    pub(crate) status_targets: HashMap<String, (String, PathBuf, bool, u64)>,
+    /// the monotonic observation generation for target polling (#T358, #T368),
+    /// and whether a directory ancestor under a library root is a link.
+    pub(crate) status_targets: HashMap<String, (String, PathBuf, bool, u64, bool)>,
     pub(crate) version: u64,
+}
+
+/// What a status check learns of the folder its link reaches.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LinkedFolder {
+    /// Its own heading, else its disk name.
+    pub(crate) name: String,
+    /// Known only through a link to its index file: a change inside a folder without one does
+    /// not check the link again.
+    pub(crate) page_count: Option<usize>,
 }
 
 impl FolderInfo {
@@ -208,7 +219,7 @@ impl FolderInfo {
             asked: HashSet::new(),
             statuses: HashMap::new(),
             checking: HashSet::new(),
-            folder_names: HashMap::new(),
+            linked_folders: HashMap::new(),
             status_targets: HashMap::new(),
             version: 0,
         }
@@ -442,6 +453,19 @@ pub(crate) enum IndexSlot {
         display: String,
         can_unify: bool,
     },
+}
+
+impl IndexSlot {
+    pub(crate) fn block_ix(&self) -> Option<usize> {
+        match self {
+            Self::Prose { block_ix, .. } => Some(*block_ix),
+            Self::RunHeader { block_ix, .. }
+            | Self::RunFooter { block_ix, .. }
+            | Self::NewPageRow { block_ix, .. } => *block_ix,
+            Self::Entry(r) => r.block_ix,
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct TitleEditState {
@@ -779,7 +803,7 @@ impl IndexViewState {
             f.excerpts.clear();
             f.statuses.clear();
             f.checking.clear();
-            f.folder_names.clear();
+            f.linked_folders.clear();
             f.version += 1;
         }
         self.excerpt_queue.clear();
@@ -998,6 +1022,12 @@ impl IndexViewState {
                     }
                 }
                 LibraryChange::Notes(paths) => {
+                    // A folder linked deeper than a direct child shows its index's heading and count.
+                    let is_index = |p: &&PathBuf| {
+                        p.file_name().and_then(|n| n.to_str()).is_some_and(marklore_core::treeops::is_index_name)
+                    };
+                    let indexes: Vec<PathBuf> = paths.iter().filter(is_index).cloned().collect();
+                    touched |= self.recheck_link_targets(&indexes);
                     for p in paths {
                         let p_low = path_lower(p);
                         if p_low == self_lower {
@@ -1114,7 +1144,7 @@ const PREP_CHANGES_MAX: usize = 1024;
 fn stale_status_keys(info: &FolderInfo, changed: Option<&[String]>) -> Vec<String> {
     info.status_targets
         .iter()
-        .filter(|(_, (t, _, _, _))| changed.is_none_or(|c| c.iter().any(|c| is_same_or_under(t, c))))
+        .filter(|(_, (t, _, _, _, _))| changed.is_none_or(|c| c.iter().any(|c| is_same_or_under(t, c))))
         .map(|(k, _)| k.clone())
         .collect()
 }
@@ -1588,10 +1618,13 @@ impl Editor {
                 continue;
             };
             if b > head && b < end {
+                if matches!(slot, IndexSlot::Prose { .. }) && self.block_has_no_row_height(b) {
+                    continue;
+                }
                 slots_out.push(slot.clone());
-                if let Some(bounds) = self.list.bounds_for_item(slot_ix) {
+                if let Some((_, height)) = self.list.item_span(slot_ix) {
                     let pad = render::slot_bottom_pad(self.viewport_h, slot_ix, ix.slots.len());
-                    let h = f32::from(bounds.size.height - pad);
+                    let h = f32::from(height - pad);
                     if h > 0.5 {
                         sum_h += h;
                     } else {
@@ -1912,10 +1945,18 @@ impl Editor {
             div()
                 .absolute()
                 .inset_0()
-                .child(hover::render_hover_overlay(hover, self.list.clone(), list_gen, fold_moving))
+                .child(hover::render_hover_overlay(hover, self.list.clone(), list_gen, fold_moving, self.toolbar_cover()))
                 .children(popover)
                 .into_any_element(),
         )
+    }
+
+    pub(crate) fn cancel_index_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.index_view.as_mut().is_some_and(|ix| ix.drag.take().is_some()) {
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn handle_index_drag_move(&mut self, pos: Point<Pixels>, pressed_left: bool, cx: &mut Context<Self>) {
@@ -1925,8 +1966,8 @@ impl Editor {
         if self.index_view.as_ref().is_some_and(|ix| ix.drag.is_some()) {
             if pressed_left {
                 actions::index_drag_move(self, pos, cx);
-            } else if self.index_view.as_mut().is_some_and(|ix| ix.drag.take().is_some()) {
-                cx.notify();
+            } else {
+                self.cancel_index_drag(cx);
             }
         }
     }
@@ -2284,14 +2325,15 @@ impl Editor {
     }
 
     /// The paths this index page's link marks checked, with their rule,
-    /// observed status, and observation generation (#T358, #T368).
-    pub(crate) fn index_link_targets(&self) -> Vec<(PathBuf, crate::watch::TargetRule, bool, u64)> {
+    /// observed status, observation generation, and whether a directory
+    /// ancestor under a library root is a link (#T358, #T368).
+    pub(crate) fn index_link_targets(&self) -> Vec<(PathBuf, crate::watch::TargetRule, bool, u64, bool)> {
         let Some(f) = self.index_view.as_ref().filter(|_| self.is_index_view()).and_then(|ix| ix.folder.as_ref()) else {
             return Vec::new();
         };
         f.status_targets
             .iter()
-            .filter_map(|(key, (_, path, file_only, obs_gen))| {
+            .filter_map(|(key, (_, path, file_only, obs_gen, via_link))| {
                 f.statuses.get(key).map(|&was| {
                     (
                         path.clone(),
@@ -2301,6 +2343,7 @@ impl Editor {
                         },
                         was,
                         *obs_gen,
+                        *via_link,
                     )
                 })
             })
@@ -2525,7 +2568,7 @@ impl Editor {
     /// moving as a click on it does (#T318); `reset` first drops every
     /// group's own fold (fold all).
     fn fold_index_targets(&mut self, targets: Vec<(String, bool)>, closed: bool, reset: bool, cx: &mut Context<Self>) {
-        let moving = self
+        let (moving, changed_count) = self
             .index_view
             .as_ref()
             .map(|ix| actions::level_fold_moving(&ix.slots, &targets, closed))
@@ -2539,7 +2582,7 @@ impl Editor {
                 set_entry_closed(folded, &fk, def, closed);
             }
         };
-        actions::fold_index_level(self, &moving, closed, change, cx);
+        actions::fold_index_level(self, &moving, changed_count, closed, change, cx);
     }
     pub(crate) fn excerpt_prefix(&self, max_bytes: usize) -> String {
         let prefix_slice = |s: &str| -> String {

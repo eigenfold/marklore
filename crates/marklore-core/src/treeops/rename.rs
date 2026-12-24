@@ -104,6 +104,17 @@ pub(super) fn plan_saved_rename_inner(
     Ok(Some(plan))
 }
 
+pub(super) fn format_stranded_case_temps(stranded: &[(PathBuf, Option<String>)]) -> String {
+    stranded
+        .iter()
+        .map(|(p, orig)| match orig {
+            Some(name) => tf!("{tmp_s} (原文件名：{name})", tmp_s => crate::paths::display_path(p), name => name),
+            None => crate::paths::display_path(p),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub(super) fn plan_rename_with(
     root: &Path,
     folder: &Path,
@@ -123,15 +134,8 @@ pub(super) fn plan_rename_with(
         Ok(s) => s,
         Err(e) => {
             if !case_recovery.stranded.is_empty() {
-                let items: Vec<String> = case_recovery
-                    .stranded
-                    .iter()
-                    .map(|(p, orig)| match orig {
-                        Some(name) => tf!("{tmp_s} (原文件名：{name})", tmp_s => p.display(), name => name),
-                        None => p.display().to_string(),
-                    })
-                    .collect();
-                return Err(tf!("{e}；发现上次未完成改名的临时文件：{items}", e => e, items => items.join(", ")));
+                let items = format_stranded_case_temps(&case_recovery.stranded);
+                return Err(tf!("{e}；发现上次未完成改名的临时文件：{items}", e => e, items => items));
             }
             return Err(e);
         }
@@ -432,7 +436,7 @@ pub(super) fn format_rename_error(err: std::io::Error, to: &Path) -> String {
     }
 }
 
-pub(super) fn try_lock_exclusive(file: &File) -> bool {
+pub(crate) fn try_lock_exclusive(file: &File) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::io::AsRawHandle;
@@ -841,7 +845,7 @@ where
         return Err(tf!(
             "{err}；原文件已保留在临时路径：{path}",
             err => format_rename_error(e, to),
-            path => tmp.display()
+            path => crate::paths::display_path(&tmp)
         ));
     }
     drop(meta_file);
@@ -1104,7 +1108,13 @@ pub(super) fn execute_library_rename_with_hooks(
     let mut draft_map: HashMap<String, (PathBuf, String, String)> = HashMap::new();
 
     let transform_own_index = |idx_str: &str, t: &str| -> Option<(String, bool)> {
-        let step1 = rename_in_index(t, &plan.old_name, &plan.new_name, plan.entry_title.as_deref());
+        let step1 = rename_in_index_for_kind(
+            t,
+            &plan.old_name,
+            &plan.new_name,
+            plan.directory,
+            plan.entry_title.as_deref(),
+        );
         let base = step1.as_deref().unwrap_or(t);
         let final_s = if update_links {
             let res = rewrite_links_preserving_eol(
@@ -1118,9 +1128,11 @@ pub(super) fn execute_library_rename_with_hooks(
         } else {
             base.to_string()
         };
-        // The entry's own destination changed in step1, before reference rewriting.
-        let rewritten = final_s != base;
-        (final_s != t).then_some((final_s, rewritten))
+        // The index rename already updates plain references as well as the entry.
+        (final_s != t).then(|| {
+            let rewritten = index_text::index_references(t) != index_text::index_references(&final_s);
+            (final_s, rewritten)
+        })
     };
 
     let mut index_draft_links = false;

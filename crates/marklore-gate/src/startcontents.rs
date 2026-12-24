@@ -7,6 +7,7 @@
 //! off the UI thread, never all at once; folds are remembered
 //! (`marklore-gate.start-folds`, beside the session; not in scripted runs).
 
+use std::borrow::Cow;
 #[cfg(feature = "shot")]
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -486,6 +487,8 @@ pub(crate) struct StartContents {
     kb_focus: Option<StartFocus>,
     roots: Vec<PathBuf>,
     recent_shown: Vec<PathBuf>,
+    /// The headings of the index pages among them, which name them.
+    recent_headings: HashMap<PathBuf, String>,
     shell_weak: Option<WeakEntity<Shell>>,
     folds: HashMap<String, bool>,
     fold_writer: Arc<FoldWriter>,
@@ -537,15 +540,14 @@ fn merge_folder_children(nested: &[Node], own: &[Node], listed: &HashSet<String>
     fn left(rows: &[&Node], listed: &HashSet<String>) -> Vec<Node> {
         indexrow::rows_not_listed(rows, listed, &node_target, &node_children)
             .into_iter()
-            .map(|node| Node {
-                kind: node.kind.clone(),
-                title: node.title.clone(),
-                children: if node.kind == Kind::Group {
-                    node.children.clone()
-                } else {
-                    left(&node_children(node), listed)
-                },
-                page_count: node.page_count,
+            .filter_map(|node| {
+                let children = left(&node_children(node), listed);
+                (node.kind != Kind::Group || !children.is_empty()).then(|| Node {
+                    kind: node.kind.clone(),
+                    title: node.title.clone(),
+                    children,
+                    page_count: node.page_count,
+                })
             })
             .collect()
     }
@@ -590,6 +592,14 @@ fn flatten_subtree(
     let own_pages = if node.kind == Kind::Group { Vec::new() } else { node_children(node) };
     let listed = indexrow::also_listed(listed, &own_pages, &node_target, &node_children);
     let merged = known.as_ref().map(|(_, rows)| merge_folder_children(&node.children, rows, &listed));
+    // The pages nested here leave out what moved up beside them as well.
+    let beside = match &known {
+        Some((_, rows)) if !closed && !node.children.is_empty() => {
+            let own: Vec<&Node> = rows.iter().collect();
+            indexrow::joined(&listed, indexrow::moved_up_targets(&own, &listed, &node_target, &node_children))
+        }
+        _ => Cow::Borrowed(&*listed),
+    };
     let nested = count_descendants(&node.children);
     let count = match node.kind {
         Kind::Group => node.children.len(),
@@ -638,7 +648,7 @@ fn flatten_subtree(
                 &key,
                 format!("{id_path}.{i}"),
                 space::S0,
-                &listed,
+                if i < node.children.len() { &beside } else { &listed },
                 child_unlisted,
                 folds,
                 get_folder,
@@ -681,6 +691,7 @@ impl StartContents {
             kb_focus: None,
             roots: Vec::new(),
             recent_shown: Vec::new(),
+            recent_headings: HashMap::new(),
             shell_weak: None,
             folds,
             fold_writer: Arc::default(),
@@ -728,6 +739,7 @@ impl StartContents {
         roots: Vec<PathBuf>,
         recent: Vec<PathBuf>,
         shell: WeakEntity<Shell>,
+        cx: &mut Context<Self>,
     ) {
         if roots != self.roots {
             self.roots = roots;
@@ -737,12 +749,38 @@ impl StartContents {
             self.fold_rev = self.fold_rev.wrapping_add(1);
             self.rows_dirty = true;
         }
-        if recent != self.recent_shown {
+        let changed = recent != self.recent_shown;
+        if changed {
             self.recent_shown = recent;
             self.rows_dirty = true;
         }
+        if changed || self.stale {
+            self.read_recent_headings(cx);
+        }
         self.sanitize_kb_focus();
         self.shell_weak = Some(shell);
+    }
+
+    fn read_recent_headings(&self, cx: &mut Context<Self>) {
+        let is_index = |p: &&PathBuf| p.file_name().and_then(|n| n.to_str()).is_some_and(treeops::is_index_name);
+        let pages: Vec<PathBuf> = self.recent_shown.iter().filter(is_index).cloned().collect();
+        if pages.is_empty() {
+            return;
+        }
+        let shown = self.recent_shown.clone();
+        cx.spawn(async move |this, cx| {
+            let read = async move {
+                pages.into_iter().filter_map(|p| library::file_leading_heading(&p).map(|h| (p, h))).collect()
+            };
+            let headings: HashMap<PathBuf, String> = cx.background_executor().spawn(read).await;
+            let _ = this.update(cx, |s, cx| {
+                if s.recent_shown == shown && s.recent_headings != headings {
+                    s.recent_headings = headings;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Follows the preview card, for the row it is open for.
@@ -1695,6 +1733,7 @@ impl Render for StartContents {
                             Some(sh) => Shell::render_start_header(
                                 sh.clone(),
                                 &recent,
+                                &sc.recent_headings,
                                 library,
                                 sc.kb_focus.as_ref(),
                                 |path| sc.peek_row(owner, &format!("recent:{}", lower(path)), path, cx),
@@ -2353,7 +2392,8 @@ mod tests {
 
         let dir = fixture("peek");
         let lib = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
-        let recent = crate::appshell::Recent { entries: vec![lib.join("Extra.md")] };
+        let index = lib.join("_目录.md");
+        let recent = crate::appshell::Recent { entries: vec![lib.join("Extra.md"), index.clone()] };
 
         let mut cx = gpui::TestAppContext::single();
         cx.update(|cx| {
@@ -2379,6 +2419,9 @@ mod tests {
         vcx.update(|w, cx| w.draw(cx).clear(cx));
 
         let sc = vcx.update(|_, cx| shell.read(cx).start_contents.clone());
+        let heading = library::file_leading_heading(&index);
+        assert!(heading.is_some());
+        assert_eq!(vcx.update(|_, cx| sc.read(cx).recent_headings.get(&index).cloned()), heading);
         // The row the card is open for, and the one the page keeps lit.
         let shown = |vcx: &mut VisualTestContext| {
             vcx.update(|_, cx| {
@@ -2606,6 +2649,73 @@ mod tests {
             .map(|r| (r.title.as_str(), r.level))
             .collect();
         assert_eq!(listed, [("A", 2), ("Xx", 3), ("B", 3), ("Yy", 4)]);
+    }
+
+    #[test]
+    fn a_page_listed_above_is_left_out_of_the_unlisted_group() {
+        let dir = fixture("listed-above-group");
+        let root = dir.path();
+        let a = root.join("A");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(root.join("_目录.md"), "- [A](A/_目录.md)\n  - [Xx](A/Xx.md)\n").unwrap();
+        std::fs::write(a.join("_目录.md"), "- [Own](Own.md)\n").unwrap();
+        for name in ["Xx", "Own", "Zz"] {
+            std::fs::write(a.join(format!("{name}.md")), format!("# {name}\n")).unwrap();
+        }
+        let key = format!("folder:{}", lower(&a));
+        let group = format!("group:{key}");
+        let folds = HashMap::from([(key, false), (group.clone(), false)]);
+        let mut read = Read::new();
+        read_folder(&mut read, root);
+        read_folder(&mut read, &a);
+        let rows = library_rows(root, &folds, &read);
+        assert_eq!(rows.iter().filter(|r| r.title == "Xx").count(), 1);
+        assert_eq!(rows.iter().find(|r| r.fold_key == group).unwrap().count, 1);
+        assert!(rows.iter().any(|r| r.title == "Zz" && r.unlisted));
+
+        // Nothing is left for the group.
+        std::fs::remove_file(a.join("Zz.md")).unwrap();
+        read_folder(&mut read, &a);
+        let rows = library_rows(root, &folds, &read);
+        assert_eq!(rows.iter().filter(|r| r.title == "Xx").count(), 1);
+        assert!(rows.iter().all(|r| r.fold_key != group));
+    }
+
+    #[test]
+    fn a_page_moved_up_beside_a_deeper_folder_is_not_listed_in_it_again() {
+        let dir = fixture("moved-up");
+        let root = dir.path();
+        let (a, b) = (root.join("A"), root.join("A").join("B"));
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(root.join("_目录.md"), "- [A](A/_目录.md)\n  - [B](A/B/_目录.md)\n").unwrap();
+        std::fs::write(a.join("_目录.md"), "- [B](B/_目录.md)\n  - [Yy](B/Yy.md)\n").unwrap();
+        std::fs::write(b.join("_目录.md"), "- [Xx](Xx.md)\n- [Yy](Yy.md)\n").unwrap();
+        for name in ["Xx", "Yy"] {
+            std::fs::write(b.join(format!("{name}.md")), format!("# {name}\n")).unwrap();
+        }
+        let key = |folder: &Path| format!("folder:{}", lower(folder));
+        let count = |rows: &[FlatRow]| {
+            let row = rows.iter().find(|r| matches!(&r.kind, Kind::Folder(p) if *p == b)).unwrap();
+            assert!(row.closed);
+            row.count
+        };
+        let mut folds = HashMap::from([(key(&a), false)]);
+        let mut read = Read::new();
+        read_folder(&mut read, root);
+        read_folder(&mut read, &a);
+        // One of the two pages counted in B stands beside it.
+        assert_eq!(count(&library_rows(root, &folds, &read)), 0);
+        read_folder(&mut read, &b);
+        assert_eq!(count(&library_rows(root, &folds, &read)), 1);
+
+        folds.insert(key(&b), false);
+        let rows = library_rows(root, &folds, &read);
+        let listed: Vec<(&str, usize)> = rows
+            .iter()
+            .filter(|r| r.level > 1 && r.kind != Kind::Group)
+            .map(|r| (r.title.as_str(), r.level))
+            .collect();
+        assert_eq!(listed, [("A", 2), ("B", 3), ("Xx", 4), ("Yy", 3)]);
     }
 
     #[test]

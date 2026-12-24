@@ -17,6 +17,8 @@ pub mod columns;
 mod collate_data;
 #[allow(unsafe_code)]
 pub mod ctxanchor;
+#[cfg_attr(windows, allow(unsafe_code))]
+pub mod data_dir;
 pub mod details;
 pub mod diffview;
 pub mod doc;
@@ -58,7 +60,6 @@ pub mod refdefs;
 pub mod rules;
 pub mod select;
 pub mod selfupdate;
-#[cfg_attr(windows, allow(unsafe_code))]
 pub mod showcase;
 pub mod slug;
 pub mod system_fonts;

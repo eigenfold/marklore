@@ -1,104 +1,13 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod common;
+use common::rust_lex::{K_CHAR, K_IDENT, K_NUM, K_STR, K_STR_ESC, Tok, lex};
+
 const BASELINE_REL: &str = "scripts/arch-audit-baseline.txt";
 const REQUIRED_OWNERS: &[&str] = &["win-prefix", "lock-retry", "frontmatter"];
-
-const K_IDENT: u8 = 1;
-const K_STR: u8 = 2;
-const K_STR_ESC: u8 = 3;
-const K_NUM: u8 = 4;
-const K_CHAR: u8 = 5;
-
-#[derive(Clone, Copy)]
-struct Tok {
-    kind: u8,
-    pos: u32,
-    start: u32,
-    end: u32,
-}
-
-impl Tok {
-    #[inline]
-    fn slice<'a>(self, src: &'a str) -> &'a str {
-        &src[self.start as usize..self.end as usize]
-    }
-    #[inline]
-    fn is_ident(self, src: &str, want: &str) -> bool {
-        self.kind == K_IDENT && self.slice(src) == want
-    }
-    #[inline]
-    fn ident<'a>(self, src: &'a str) -> Option<&'a str> {
-        if self.kind == K_IDENT { Some(self.slice(src)) } else { None }
-    }
-    fn str_val<'a>(self, src: &'a str) -> Option<Cow<'a, str>> {
-        match self.kind {
-            K_STR => Some(Cow::Borrowed(self.slice(src))),
-            K_STR_ESC => Some(Cow::Owned(unescape_str(self.slice(src)))),
-            _ => None,
-        }
-    }
-    fn char_val<'a>(self, src: &'a str) -> Option<Cow<'a, str>> {
-        if self.kind != K_CHAR { return None; }
-        let s = self.slice(src);
-        Some(if s.contains('\\') { Cow::Owned(unescape_str(s)) } else { Cow::Borrowed(s) })
-    }
-}
-
-fn unescape_str(raw: &str) -> String {
-    let (mut out, b, mut i) = (String::with_capacity(raw.len()), raw.as_bytes(), 0);
-    while i < b.len() {
-        if b[i] != b'\\' || i + 1 >= b.len() {
-            if b[i] < 0x80 {
-                out.push(b[i] as char);
-                i += 1;
-            } else {
-                let ch = raw[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            continue;
-        }
-        i += 1;
-        match b[i] {
-            b'n' => { out.push('\n'); i += 1; }
-            b'r' => { out.push('\r'); i += 1; }
-            b't' => { out.push('\t'); i += 1; }
-            b'\\' | b'"' | b'\'' => { out.push(b[i] as char); i += 1; }
-            b'0' => { out.push('\0'); i += 1; }
-            b'\n' | b'\r' => {
-                i += 1;
-                while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') { i += 1; }
-            }
-            b'x' if i + 2 < b.len() => {
-                if let Ok(v) = u8::from_str_radix(&raw[i + 1..i + 3], 16) { out.push(v as char); i += 3; }
-                else { out.push_str("\\x"); i += 1; }
-            }
-            b'u' if i + 1 < b.len() && b[i + 1] == b'{' => {
-                if let Some(end) = raw[i + 2..].find('}')
-                    && let Ok(cp) = u32::from_str_radix(&raw[i + 2..i + 2 + end].replace('_', ""), 16)
-                    && let Some(ch) = char::from_u32(cp)
-                {
-                    out.push(ch);
-                    i += 3 + end;
-                } else {
-                    out.push_str("\\u");
-                    i += 1;
-                }
-            }
-            _ => {
-                out.push('\\');
-                let ch = raw[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    out
-}
 
 fn parse_int(raw: &str) -> Option<u64> {
     let mut s = raw.replace('_', "");
@@ -111,126 +20,49 @@ fn parse_int(raw: &str) -> Option<u64> {
     else { s.parse::<u64>().ok() }
 }
 
-#[inline]
-fn is_id_start(b: u8) -> bool { b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 }
-#[inline]
-fn is_id_cont(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80 }
+fn line_at(src: &str, byte_pos: u32) -> usize {
+    let end = (byte_pos as usize).min(src.len());
+    src.as_bytes()[..end].iter().filter(|&&b| b == b'\n').count() + 1
+}
 
-fn lex(src: &str, out: &mut Vec<Tok>) {
-    out.clear();
-    let (b, n, mut i) = (src.as_bytes(), src.len(), 0);
-    while i < n {
-        let c = b[i];
-        if c <= b' ' {
-            if matches!(c, b' ' | b'\n' | b'\r' | b'\t' | 0x0b | 0x0c) { i += 1; continue; }
-            i += 1;
-            continue;
-        }
-        if c == b'/' && i + 1 < n {
-            if b[i + 1] == b'/' {
-                i += 2;
-                while i < n && b[i] != b'\n' { i += 1; }
-                continue;
-            }
-            if b[i + 1] == b'*' {
-                let mut d = 1usize;
-                i += 2;
-                while i + 1 < n && d > 0 {
-                    if b[i] == b'/' && b[i + 1] == b'*' { d += 1; i += 2; }
-                    else if b[i] == b'*' && b[i + 1] == b'/' { d -= 1; i += 2; }
-                    else { i += 1; }
-                }
-                if d > 0 { break; }
-                continue;
-            }
-        }
-        if c == b'r' || ((c == b'b' || c == b'c') && i + 1 < n && b[i + 1] == b'r') {
-            let k = if c == b'r' { i + 1 } else { i + 2 };
-            let mut h = 0usize;
-            while k + h < n && b[k + h] == b'#' { h += 1; }
-            if k + h < n && b[k + h] == b'"' {
-                let (pos, p) = (i as u32, k + h + 1);
-                let mut q = p;
-                let mut end = None;
-                while q + h < n {
-                    if b[q] == b'"' {
-                        let mut ok = true;
-                        for j in 0..h { if b[q + 1 + j] != b'#' { ok = false; break; } }
-                        if ok { end = Some(q); break; }
+fn check_balanced_delims(rel: &str, src: &str, toks: &[Tok]) -> Result<(), String> {
+    let mut stack: Vec<(u8, u32)> = Vec::new();
+    for &t in toks {
+        match t.kind {
+            b'(' | b'[' | b'{' => stack.push((t.kind, t.pos)),
+            b')' | b']' | b'}' => {
+                let want = match t.kind { b')' => b'(', b']' => b'[', _ => b'{' };
+                match stack.pop() {
+                    Some((got, _)) if got == want => {}
+                    Some((got, open_pos)) => {
+                        return Err(format!(
+                            "{rel}:{}: unmatched bracket '{}' (opened '{}' at line {})",
+                            line_at(src, t.pos),
+                            t.kind as char,
+                            got as char,
+                            line_at(src, open_pos)
+                        ));
                     }
-                    q += 1;
-                }
-                let Some(q_end) = end else { break; };
-                out.push(Tok { kind: K_STR, pos, start: p as u32, end: q_end as u32 });
-                i = q_end + 1 + h;
-                continue;
-            }
-        }
-        if c == b'"' || ((c == b'b' || c == b'c') && i + 1 < n && b[i + 1] == b'"') {
-            let (pos, q) = (i as u32, if c == b'"' { i } else { i + 1 });
-            let mut p = q + 1;
-            let mut has_esc = false;
-            while p < n && b[p] != b'"' {
-                if b[p] == b'\\' { has_esc = true; p += 2; } else { p += 1; }
-            }
-            if p >= n { break; }
-            out.push(Tok { kind: if has_esc { K_STR_ESC } else { K_STR }, pos, start: (q + 1) as u32, end: p as u32 });
-            i = p + 1;
-            continue;
-        }
-        if c == b'\'' || (c == b'b' && i + 1 < n && b[i + 1] == b'\'') {
-            let (pos, q) = (i as u32, if c == b'\'' { i } else { i + 1 });
-            if q + 2 < n {
-                if b[q + 1] == b'\\' && q + 3 < n && b[q + 2] != b'\n' {
-                    let mut p = q + 3;
-                    while p < n && b[p] != b'\'' && b[p] != b'\n' { p += 1; }
-                    if p < n && b[p] == b'\'' {
-                        out.push(Tok { kind: K_CHAR, pos, start: (q + 1) as u32, end: p as u32 });
-                        i = p + 1;
-                        continue;
-                    }
-                } else if b[q + 1] != b'\\' && b[q + 1] < 0x80 {
-                    if b[q + 2] == b'\'' {
-                        out.push(Tok { kind: K_CHAR, pos, start: (q + 1) as u32, end: (q + 2) as u32 });
-                        i = q + 3;
-                        continue;
-                    }
-                } else if let Some(ch) = src[q + 1..].chars().next() {
-                    let close = q + 1 + ch.len_utf8();
-                    if close < n && b[close] == b'\'' {
-                        out.push(Tok { kind: K_CHAR, pos, start: (q + 1) as u32, end: close as u32 });
-                        i = close + 1;
-                        continue;
+                    None => {
+                        return Err(format!(
+                            "{rel}:{}: unmatched closing bracket '{}'",
+                            line_at(src, t.pos),
+                            t.kind as char
+                        ));
                     }
                 }
             }
+            _ => {}
         }
-        if c == b'r' && i + 2 < n && b[i + 1] == b'#' && is_id_start(b[i + 2]) {
-            let start = i;
-            i += 3;
-            while i < n && is_id_cont(b[i]) { i += 1; }
-            out.push(Tok { kind: K_IDENT, pos: start as u32, start: start as u32, end: i as u32 });
-            continue;
-        }
-        if is_id_start(c) {
-            let start = i;
-            i += 1;
-            while i < n && is_id_cont(b[i]) { i += 1; }
-            out.push(Tok { kind: K_IDENT, pos: start as u32, start: start as u32, end: i as u32 });
-            continue;
-        }
-        if c.is_ascii_digit() {
-            let start = i;
-            i += 1;
-            while i < n && is_id_cont(b[i]) { i += 1; }
-            out.push(Tok { kind: K_NUM, pos: start as u32, start: start as u32, end: i as u32 });
-            continue;
-        }
-        if c < 0x80 {
-            out.push(Tok { kind: c, pos: i as u32, start: i as u32, end: (i + 1) as u32 });
-        }
-        i += 1;
     }
+    if let Some((got, open_pos)) = stack.pop() {
+        return Err(format!(
+            "{rel}:{}: unmatched opening bracket '{}'",
+            line_at(src, open_pos),
+            got as char
+        ));
+    }
+    Ok(())
 }
 
 #[inline]
@@ -246,7 +78,7 @@ fn match_delim(toks: &[Tok], open_idx: usize, open_b: u8, close_b: u8) -> usize 
         }
         j += 1;
     }
-    toks.len().saturating_sub(1)
+    toks.len().saturating_sub(1).max(open_idx)
 }
 
 #[inline]
@@ -295,10 +127,19 @@ fn attr_cfg_and_path(src: &str, inner: &[Tok]) -> (bool, Option<String>) {
     (false, None)
 }
 
-fn resolve_ext_mod(cur_rel: &str, stack: &[String], path_ov: Option<&str>, ident: &str, all: &BTreeSet<String>) -> Option<String> {
+fn resolve_ext_mod(
+    cur_rel: &str,
+    stack: &[String],
+    path_ov: Option<&str>,
+    ident: &str,
+    all: &BTreeSet<String>,
+    cargo_roots: &BTreeSet<String>,
+) -> Option<String> {
     let cur = Path::new(cur_rel);
     let (parent, fname) = (cur.parent()?, cur.file_name()?.to_str()?);
-    let is_root = fname == "mod.rs" || (matches!(fname, "lib.rs" | "main.rs") && parent.file_name().and_then(|s| s.to_str()) == Some("src"));
+    let is_root = fname == "mod.rs"
+        || cargo_roots.contains(cur_rel)
+        || (matches!(fname, "lib.rs" | "main.rs") && parent.file_name().and_then(|s| s.to_str()) == Some("src"));
     let mut dir = if (stack.is_empty() && path_ov.is_some()) || is_root { parent.to_path_buf() } else { parent.join(fname.strip_suffix(".rs")?) };
     for seg in stack { dir.push(seg); }
     let norm = |sub: &str| {
@@ -338,16 +179,26 @@ struct FileScan {
     frontmatter: usize,
 }
 
-fn strip_cfg_test_mods(cur_rel: &str, src: &str, toks: &[Tok], out: &mut Vec<Tok>, all: &BTreeSet<String>, sc: &mut FileScan) {
+fn strip_cfg_test_mods(
+    cur_rel: &str,
+    src: &str,
+    toks: &[Tok],
+    out: &mut Vec<Tok>,
+    all: &BTreeSet<String>,
+    cargo_roots: &BTreeSet<String>,
+    sc: &mut FileScan,
+) {
     out.clear();
-    let (mut stack, mut depth, mut i): (Vec<(usize, String)>, usize, usize) = (Vec::new(), 0, 0);
+    let (mut stack, mut depth, mut test_depth, mut i): (Vec<(usize, String)>, usize, Option<usize>, usize) = (Vec::new(), 0, None, 0);
     let n = toks.len();
     while i < n {
         while stack.last().is_some_and(|(d, _)| depth < *d) { stack.pop(); }
         if i + 2 < n && toks[i].kind == b'#' && toks[i + 1].kind == b'!' && toks[i + 2].kind == b'[' {
             let end = match_delim(toks, i + 2, b'[', b']');
-            if depth == 0 && attr_cfg_and_path(src, &toks[i + 3..end]).0 { sc.file_cfg_test = true; return; }
-            out.extend_from_slice(&toks[i..=end]);
+            if test_depth.is_none() {
+                if depth == 0 && attr_cfg_and_path(src, &toks[i + 3..end]).0 { sc.file_cfg_test = true; return; }
+                out.extend_from_slice(&toks[i..=end]);
+            }
             i = end + 1;
             continue;
         }
@@ -362,22 +213,25 @@ fn strip_cfg_test_mods(cur_rel: &str, src: &str, toks: &[Tok], out: &mut Vec<Tok
             }
             if let Some((name, after)) = parse_mod_head(src, toks, k) && after < n {
                 if toks[after].kind == b'{' {
-                    let close = match_delim(toks, after, b'{', b'}');
-                    if is_test { i = close + 1; continue; }
-                    out.extend_from_slice(&toks[attr_start..=after]);
+                    let in_test = test_depth.is_some();
+                    if !in_test && !is_test { out.extend_from_slice(&toks[attr_start..=after]); }
                     depth += 1;
+                    if is_test && test_depth.is_none() { test_depth = Some(depth); }
                     stack.push((depth, path_ov.unwrap_or_else(|| name.strip_prefix("r#").unwrap_or(name).to_string())));
                     i = after + 1;
                     continue;
                 } else if toks[after].kind == b';' {
+                    let in_test = test_depth.is_some();
                     let s_names: Vec<String> = stack.iter().map(|(_, s)| s.clone()).collect();
-                    if let Some(t) = resolve_ext_mod(cur_rel, &s_names, path_ov.as_deref(), name, all) { sc.ext_mods.push((t, is_test)); }
-                    if !is_test { out.extend_from_slice(&toks[attr_start..=after]); }
+                    if let Some(t) = resolve_ext_mod(cur_rel, &s_names, path_ov.as_deref(), name, all, cargo_roots) {
+                        sc.ext_mods.push((t, in_test || is_test));
+                    }
+                    if !in_test && !is_test { out.extend_from_slice(&toks[attr_start..=after]); }
                     i = after + 1;
                     continue;
                 }
             }
-            out.extend_from_slice(&toks[attr_start..k]);
+            if test_depth.is_none() { out.extend_from_slice(&toks[attr_start..k]); }
             i = k;
             continue;
         }
@@ -386,13 +240,16 @@ fn strip_cfg_test_mods(cur_rel: &str, src: &str, toks: &[Tok], out: &mut Vec<Tok
             && after < n
         {
             if toks[after].kind == b';' {
+                let in_test = test_depth.is_some();
                 let s_names: Vec<String> = stack.iter().map(|(_, s)| s.clone()).collect();
-                if let Some(t) = resolve_ext_mod(cur_rel, &s_names, None, name, all) { sc.ext_mods.push((t, false)); }
-                out.extend_from_slice(&toks[i..=after]);
+                if let Some(t) = resolve_ext_mod(cur_rel, &s_names, None, name, all, cargo_roots) {
+                    sc.ext_mods.push((t, in_test));
+                }
+                if !in_test { out.extend_from_slice(&toks[i..=after]); }
                 i = after + 1;
                 continue;
             } else if toks[after].kind == b'{' {
-                out.extend_from_slice(&toks[i..=after]);
+                if test_depth.is_none() { out.extend_from_slice(&toks[i..=after]); }
                 depth += 1;
                 stack.push((depth, name.strip_prefix("r#").unwrap_or(name).to_string()));
                 i = after + 1;
@@ -400,8 +257,15 @@ fn strip_cfg_test_mods(cur_rel: &str, src: &str, toks: &[Tok], out: &mut Vec<Tok
             }
         }
         if toks[i].kind == b'{' { depth += 1; }
-        else if toks[i].kind == b'}' { depth = depth.saturating_sub(1); }
-        out.push(toks[i]);
+        else if toks[i].kind == b'}' {
+            depth = depth.saturating_sub(1);
+            if test_depth.is_some_and(|td| depth < td) {
+                test_depth = None;
+                i += 1;
+                continue;
+            }
+        }
+        if test_depth.is_none() { out.push(toks[i]); }
         i += 1;
     }
 }
@@ -422,8 +286,9 @@ fn is_crate_root(rel: &str) -> bool {
 }
 
 /// Counts the suppressions of guarded lints; `warn` lowers a denied lint too. A crate root may allow
-/// `unsafe_code` on a module file it declares at its top level; nothing else may allow it.
-fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool) -> usize {
+/// `unsafe_code` on a module file it declares at its top level; nothing else may allow it. A build script
+/// writes what it generates, so there `clippy::disallowed_methods` alone does not count.
+fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool, build_script: bool) -> usize {
     let (mut total, mut i, mut depth, n) = (0, 0, 0usize, toks.len());
     while i + 1 < n {
         match toks[i].kind {
@@ -452,7 +317,7 @@ fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool) -> usize {
                         } else if !prev_colons && matches!(id, "unsafe_code" | "deprecated" | "warnings") {
                             total += 1;
                         } else if id == "clippy" && adj2(toks, m + 1, b':', b':') && m + 3 < p_end
-                            && toks[m + 3].ident(src).map(strip_r).is_some_and(|l| l == "all" || l.starts_with("disallowed_"))
+                            && toks[m + 3].ident(src).map(strip_r).is_some_and(|l| l == "all" || (l.starts_with("disallowed_") && !(build_script && l == "disallowed_methods")))
                         {
                             total += 1;
                             m += 3;
@@ -474,12 +339,21 @@ fn is_comparison_or_match_span(src: &str, toks: &[Tok], mut s: usize, mut e: usi
     for _ in 0..4 {
         if e + 4 < toks.len() && toks[e + 1].kind == b'.' && toks[e + 2].ident(src).is_some_and(|m| matches!(m, "as_bytes" | "as_str")) && toks[e + 3].kind == b'(' && toks[e + 4].kind == b')' { e += 4; }
         else if s >= 1 && toks[s - 1].kind == b'&' { s -= 1; }
-        else if s >= 1 && toks[s - 1].kind == b'(' && e + 1 < toks.len() && toks[e + 1].kind == b')' {
-            if s >= 2 && toks[s - 2].kind == K_IDENT {
-                let id = toks[s - 2].slice(src).strip_prefix("r#").unwrap_or(toks[s - 2].slice(src));
-                let Some(ws) = path_start(toks, s - 2).filter(|_| id.as_bytes().first().is_some_and(u8::is_ascii_uppercase)) else { break; };
-                (s, e) = (ws, e + 1);
-            } else { (s, e) = (s - 1, e + 1); }
+        else if s >= 1 && toks[s - 1].kind == b'(' {
+            let close = if e + 1 < toks.len() && toks[e + 1].kind == b')' {
+                Some(e + 1)
+            } else if e + 2 < toks.len() && toks[e + 1].kind == b',' && toks[e + 2].kind == b')' {
+                Some(e + 2)
+            } else {
+                None
+            };
+            if let Some(close) = close {
+                if s >= 2 && toks[s - 2].kind == K_IDENT {
+                    let id = toks[s - 2].slice(src).strip_prefix("r#").unwrap_or(toks[s - 2].slice(src));
+                    let Some(ws) = path_start(toks, s - 2).filter(|_| id.as_bytes().first().is_some_and(u8::is_ascii_uppercase)) else { break; };
+                    (s, e) = (ws, close);
+                } else { (s, e) = (s - 1, close); }
+            } else { break; }
         } else { break; }
     }
     if (s >= 2 && (adj2(toks, s - 2, b'=', b'=') || adj2(toks, s - 2, b'!', b'=')))
@@ -506,6 +380,7 @@ fn is_comparison_or_match_span(src: &str, toks: &[Tok], mut s: usize, mut e: usi
                 }
             }
             b',' if depth == min_d => saw_comma = true,
+            K_IDENT if depth == min_d && !saw_comma && toks[k].is_ident(src, "if") => break,
             _ => {}
         }
     }
@@ -597,11 +472,98 @@ fn enclosing_if_diverges(src: &str, toks: &[Tok], lo: usize, pos: usize) -> Opti
     None
 }
 
+/// Whether the tests ending at `hi1` and starting at `lo2` belong to one condition. For `&&`, the body of an
+/// `if` counts as joined to its condition as long as no statement ends in between.
+fn same_bool_op(toks: &[Tok], hi1: usize, lo2: usize, want_and: bool) -> bool {
+    if hi1 > lo2 { return false; }
+    if toks[hi1..lo2].iter().any(|t| matches!(t.kind, b';' | b'}') || (t.kind == b'{' && !want_and)) {
+        return false;
+    }
+    let (mut dp, mut min_dp, mut saw_want, mut saw_other, mut bad_comma) = (0i32, 0i32, false, false, false);
+    let mut m = hi1;
+    while m < lo2 {
+        match toks[m].kind {
+            b'(' | b'[' => dp += 1,
+            b')' | b']' => {
+                dp -= 1;
+                if dp < min_dp {
+                    min_dp = dp;
+                    saw_want = false;
+                    saw_other = false;
+                    bad_comma = false;
+                }
+            }
+            b'{' if dp == min_dp => (saw_want, saw_other, bad_comma) = (true, false, false),
+            b',' if dp == min_dp => bad_comma = true,
+            _ if dp == min_dp && adj2(toks, m, b'&', b'&') => {
+                if want_and { saw_want = true; } else { saw_other = true; }
+                m += 1;
+            }
+            _ if dp == min_dp && adj2(toks, m, b'|', b'|') => {
+                if want_and { saw_other = true; } else { saw_want = true; }
+                m += 1;
+            }
+            _ => {}
+        }
+        m += 1;
+    }
+    saw_want && !saw_other && !bad_comma
+}
+
 fn is_indexed_win_prefix_at(src: &str, toks: &[Tok], q_idx: usize) -> bool {
     let clause = |a: usize, b: usize, lo: usize, hi: usize| {
         let (mut c_lo, mut c_hi) = (a, b);
-        while c_lo > lo && !matches!(toks[c_lo - 1].kind, b';' | b'{' | b'}') && !toks[c_lo - 1].is_ident(src, "if") && !(c_lo >= 2 && (adj2(toks, c_lo - 2, b'&', b'&') || adj2(toks, c_lo - 2, b'|', b'|'))) { c_lo -= 1; }
-        while c_hi < hi && !matches!(toks[c_hi].kind, b';' | b'{' | b'}') && !adj2(toks, c_hi, b'&', b'&') && !adj2(toks, c_hi, b'|', b'|') { c_hi += 1; }
+        let (mut pd, mut bd, mut extra_closes) = (0i32, 0i32, 0i32);
+        while c_lo > lo {
+            let p = c_lo - 1;
+            let t = toks[p];
+            if pd == 0 && bd == 0 {
+                if matches!(t.kind, b';' | b'{' | b'}' | b',') || t.is_ident(src, "if") { break; }
+                if p >= 1 && (adj2(toks, p - 1, b'&', b'&') || adj2(toks, p - 1, b'|', b'|')) { break; }
+            }
+            match t.kind {
+                b')' => pd += 1,
+                b']' => bd += 1,
+                b'(' => {
+                    if pd > 0 { pd -= 1; }
+                    else if p >= 1 && (toks[p - 1].kind == b'!' || toks[p - 1].ident(src).is_some_and(|m| matches!(m, "contains" | "Some" | "Ok"))) {
+                        extra_closes += 1;
+                    } else {
+                        break;
+                    }
+                }
+                b'[' => {
+                    if bd > 0 { bd -= 1; }
+                    else { break; }
+                }
+                _ => {}
+            }
+            c_lo = p;
+        }
+        let (mut rpd, mut rbd) = (0i32, 0i32);
+        while c_hi < hi {
+            let t = toks[c_hi];
+            if rpd == 0 && rbd == 0 {
+                if matches!(t.kind, b';' | b'{' | b'}') { break; }
+                if adj2(toks, c_hi, b'&', b'&') || adj2(toks, c_hi, b'|', b'|') { break; }
+                if t.kind == b',' && extra_closes == 0 { break; }
+            }
+            match t.kind {
+                b'(' => rpd += 1,
+                b'[' => rbd += 1,
+                b')' => {
+                    if rpd > 0 { rpd -= 1; }
+                    else if extra_closes > 0 { extra_closes -= 1; c_hi += 1; continue; }
+                    else { break; }
+                }
+                b']' => {
+                    if rbd > 0 { rbd -= 1; }
+                    else { break; }
+                }
+                _ => {}
+            }
+            c_hi += 1;
+        }
         (c_lo, c_hi)
     };
     let (qc_lo, qc_hi) = clause(q_idx, q_idx + 1, q_idx.saturating_sub(24), (q_idx + 24).min(toks.len()));
@@ -621,10 +583,22 @@ fn is_indexed_win_prefix_at(src: &str, toks: &[Tok], q_idx: usize) -> bool {
         match toks[blk_hi].kind { b'{' => fbd += 1, b'}' if fbd == 0 => break, b'}' => fbd -= 1, _ => {} }
         blk_hi += 1;
     }
-    let clause_neg = |lo: usize, hi: usize| (lo..hi).any(|m| adj2(toks, m, b'!', b'=') || (toks[m].kind == b'!' && m + 1 < hi && toks[m + 1].is_ident(src, "matches")));
+    let clause_neg = |lo: usize, hi: usize| (lo..hi).any(|m| {
+        adj2(toks, m, b'!', b'=')
+            || (toks[m].kind == b'!'
+                && !(m + 1 < hi && toks[m + 1].kind == b'=')
+                && !(m > lo
+                    && toks[m - 1].kind == K_IDENT
+                    && !matches!(toks[m - 1].slice(src), "if" | "while" | "match" | "return" | "let")
+                    && m + 1 < hi
+                    && matches!(toks[m + 1].kind, b'(' | b'[' | b'{')))
+    });
     let (is_neg_q, q_if) = (clause_neg(qc_lo, qc_hi), enclosing_if_diverges(src, toks, blk_lo, q_idx));
-    if is_neg_q && !q_if.is_some_and(|(_, _, div)| div) && !((qc_lo >= 2 && adj2(toks, qc_lo - 2, b'|', b'|')) || adj2(toks, qc_hi, b'|', b'|')) { return false; }
-    let mut mask = 0u8;
+    let q_div = q_if.is_some_and(|(_, _, div)| div);
+    let q_guard = is_neg_q && q_div;
+    if is_neg_q && !q_div && !((qc_lo >= 2 && adj2(toks, qc_lo - 2, b'|', b'|')) || adj2(toks, qc_hi, b'|', b'|')) { return false; }
+    let mut guard_mask = 0u8;
+    let mut pos_hits: Vec<(u64, usize, usize)> = Vec::new();
     for k in blk_lo..blk_hi {
         let Some((_, idx @ (0 | 1 | 3), after_k)) = indexed_slice_at(src, toks, k).filter(|&(r, _, _)| same_recv(r, recv)) else { continue; };
         let (c_lo, c_hi) = clause(k, after_k, k.saturating_sub(16).max(blk_lo), (after_k + 16).min(blk_hi));
@@ -632,15 +606,34 @@ fn is_indexed_win_prefix_at(src: &str, toks: &[Tok], q_idx: usize) -> bool {
         for &t in &toks[c_lo..c_hi] { if let Some(c) = t.char_val(src) { if c != "\\" && c != "/" { saw_sl = false; break; } saw_sl = true; } }
         if !saw_sl { continue; }
         let (neg_k, k_div) = (clause_neg(c_lo, c_hi), enclosing_if_diverges(src, toks, blk_lo, k).is_some_and(|(_, _, div)| div));
-        let q_div = q_if.is_some_and(|(_, _, div)| div);
-        if !q_div && !k_div && toks[k.min(q_idx)..k.max(q_idx)].iter().any(|t| t.kind == b';') { continue; }
+        let k_guard = neg_k && k_div;
         if is_neg_q && !neg_k && q_if.is_some_and(|(clo, chi, _)| clo <= k && k < chi) { return false; }
-        if (neg_k && (is_neg_q || k_div)) || (!neg_k && (!is_neg_q || q_if.is_some_and(|(_, chi, div)| div && k >= chi))) {
-            mask |= 1u8 << idx;
+        let (hi1, lo2) = if c_hi <= qc_lo { (c_hi, qc_lo) } else if qc_hi <= c_lo { (qc_hi, c_lo) } else { continue; };
+        if !is_neg_q {
+            if (k_guard && c_hi <= qc_lo) || (!neg_k && same_bool_op(toks, hi1, lo2, true)) {
+                guard_mask |= 1u8 << idx;
+            }
+        } else if k_guard || (neg_k && same_bool_op(toks, hi1, lo2, false)) {
+            guard_mask |= 1u8 << idx;
+        } else if q_guard && !neg_k && q_if.is_some_and(|(_, chi, _)| k >= chi) {
+            pos_hits.push((idx, c_lo, c_hi));
         }
     }
     let has_dbl_slash = toks[blk_lo..blk_hi].iter().any(|&t| t.str_val(src).as_deref().is_some_and(|s| s == r"\\" || s == "//"));
-    mask.count_ones() == 3 || (has_dbl_slash && (mask & (1u8 << 3)) != 0)
+    let ok_mask = |m: u8| m.count_ones() == 3 || (has_dbl_slash && (m & (1u8 << 3)) != 0);
+    if ok_mask(guard_mask) { return true; }
+    for (idx, a_lo, a_hi) in &pos_hits {
+        let mut m = guard_mask | (1u8 << idx);
+        for (idx2, b_lo, b_hi) in &pos_hits {
+            if *idx2 == *idx { continue; }
+            let (hi1, lo2) = if *a_hi <= *b_lo { (*a_hi, *b_lo) } else if *b_hi <= *a_lo { (*b_hi, *a_lo) } else { continue; };
+            if same_bool_op(toks, hi1, lo2, true) {
+                m |= 1u8 << idx2;
+            }
+        }
+        if ok_mask(m) { return true; }
+    }
+    false
 }
 
 fn collect_file_consts<'a>(src: &'a str, toks: &[Tok]) -> (BTreeSet<&'a str>, BTreeSet<&'a str>, BTreeSet<&'a str>) {
@@ -709,13 +702,22 @@ fn collect_file_consts<'a>(src: &'a str, toks: &[Tok]) -> (BTreeSet<&'a str>, BT
     (fm, win, lock)
 }
 
-fn scan_file(rel: &str, src: &str, raw_buf: &mut Vec<Tok>, stripped_buf: &mut Vec<Tok>, all_files: &BTreeSet<String>) -> FileScan {
+fn scan_file(
+    rel: &str,
+    src: &str,
+    raw_buf: &mut Vec<Tok>,
+    stripped_buf: &mut Vec<Tok>,
+    all_files: &BTreeSet<String>,
+    cargo_roots: &BTreeSet<String>,
+) -> Result<FileScan, String> {
     let mut sc = FileScan::default();
     lex(src, raw_buf);
-    strip_cfg_test_mods(rel, src, raw_buf, stripped_buf, all_files, &mut sc);
-    if sc.file_cfg_test { return sc; }
+    check_balanced_delims(rel, src, raw_buf)?;
+    strip_cfg_test_mods(rel, src, raw_buf, stripped_buf, all_files, cargo_roots, &mut sc);
+    if sc.file_cfg_test { return Ok(sc); }
     let toks = &stripped_buf[..];
-    sc.allow = count_guarded_allows(src, toks, is_crate_root(rel));
+    let build_script = cargo_roots.contains(rel) && rel.split('/').count() == 3 && rel.ends_with("/build.rs");
+    sc.allow = count_guarded_allows(src, toks, is_crate_root(rel), build_script);
     let (fm_consts, win_consts, lock_consts) = collect_file_consts(src, toks);
     for (i, &t) in toks.iter().enumerate() {
         if matches!(t.kind, K_STR | K_STR_ESC) && let Some(s) = t.str_val(src) {
@@ -747,7 +749,7 @@ fn scan_file(rel: &str, src: &str, raw_buf: &mut Vec<Tok>, stripped_buf: &mut Ve
             }
         }
     }
-    sc
+    Ok(sc)
 }
 
 fn exact_file_exists(root: &Path, rel: &str) -> bool {
@@ -792,14 +794,540 @@ fn parse_owners(root: &Path) -> Result<BTreeMap<String, BTreeSet<String>>, Vec<S
     if errs.is_empty() { Ok(map) } else { Err(errs) }
 }
 
+enum TomlVal {
+    Str(String),
+    Bool(bool),
+    Array(Vec<TomlVal>),
+    Table(BTreeMap<String, TomlVal>),
+    Other,
+}
+
+struct TomlParser<'a> {
+    src: &'a str,
+    pos: usize,
+    line: usize,
+}
+
+impl<'a> TomlParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src: src.strip_prefix('\u{feff}').unwrap_or(src), pos: 0, line: 1 }
+    }
+
+    fn peek(&self) -> Option<u8> { self.src.as_bytes().get(self.pos).copied() }
+    fn peek_at(&self, off: usize) -> Option<u8> { self.src.as_bytes().get(self.pos + off).copied() }
+
+    fn advance(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        if b == b'\n' { self.line += 1; }
+        Some(b)
+    }
+
+    fn err<T>(&self, msg: &str) -> Result<T, String> {
+        Err(format!("line {}: {msg}", self.line))
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t')) { self.advance(); }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            match self.peek() {
+                Some(b' ' | b'\t' | b'\r' | b'\n') => { self.advance(); }
+                Some(b'#') => {
+                    while let Some(b) = self.peek() {
+                        if b == b'\n' { break; }
+                        self.advance();
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn skip_to_eol(&mut self) -> Result<(), String> {
+        self.skip_ws();
+        if self.peek() == Some(b'#') {
+            while let Some(b) = self.peek() {
+                if b == b'\n' { break; }
+                self.advance();
+            }
+        }
+        match self.peek() {
+            None => Ok(()),
+            Some(b'\n') => { self.advance(); Ok(()) }
+            Some(b'\r') if self.peek_at(1) == Some(b'\n') => { self.advance(); self.advance(); Ok(()) }
+            Some(b) => self.err(&format!("unexpected character '{}' at end of line", b as char)),
+        }
+    }
+
+    fn parse_bare_key(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        while matches!(self.peek(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')) {
+            self.advance();
+        }
+        if self.pos == start { return self.err("expected key"); }
+        Ok(self.src[start..self.pos].to_string())
+    }
+
+    fn parse_hex_char(&mut self, digits: usize) -> Result<char, String> {
+        let start = self.pos;
+        for _ in 0..digits {
+            match self.advance() {
+                Some(b) if b.is_ascii_hexdigit() => {}
+                _ => return self.err("invalid unicode escape"),
+            }
+        }
+        let code = u32::from_str_radix(&self.src[start..self.pos], 16)
+            .map_err(|_| format!("line {}: invalid unicode escape", self.line))?;
+        char::from_u32(code).ok_or_else(|| format!("line {}: invalid unicode scalar", self.line))
+    }
+
+    fn parse_basic_escape(&mut self) -> Result<char, String> {
+        match self.advance() {
+            Some(b'b') => Ok('\u{0008}'),
+            Some(b't') => Ok('\t'),
+            Some(b'n') => Ok('\n'),
+            Some(b'f') => Ok('\u{000c}'),
+            Some(b'r') => Ok('\r'),
+            Some(b'"') => Ok('"'),
+            Some(b'\\') => Ok('\\'),
+            Some(b'u') => self.parse_hex_char(4),
+            Some(b'U') => self.parse_hex_char(8),
+            Some(b) => self.err(&format!("invalid escape '\\{}'", b as char)),
+            None => self.err("unterminated escape"),
+        }
+    }
+
+    fn parse_basic_str(&mut self) -> Result<String, String> {
+        self.advance(); // '"'
+        let mut out = String::new();
+        let mut seg = self.pos;
+        while let Some(b) = self.peek() {
+            match b {
+                b'"' => {
+                    out.push_str(&self.src[seg..self.pos]);
+                    self.advance();
+                    return Ok(out);
+                }
+                b'\\' => {
+                    out.push_str(&self.src[seg..self.pos]);
+                    self.advance();
+                    out.push(self.parse_basic_escape()?);
+                    seg = self.pos;
+                }
+                b'\r' | b'\n' => return self.err("unterminated basic string"),
+                _ => { self.advance(); }
+            }
+        }
+        self.err("unterminated basic string")
+    }
+
+    fn strip_leading_newline(&mut self) {
+        if self.peek() == Some(b'\r') && self.peek_at(1) == Some(b'\n') {
+            self.advance();
+            self.advance();
+        } else if self.peek() == Some(b'\n') {
+            self.advance();
+        }
+    }
+
+    fn parse_ml_basic_str(&mut self) -> Result<String, String> {
+        self.advance(); self.advance(); self.advance(); // '"""'
+        self.strip_leading_newline();
+        let mut out = String::new();
+        let mut seg = self.pos;
+        while let Some(b) = self.peek() {
+            match b {
+                b'"' => {
+                    let before = self.pos;
+                    let mut quotes = 0usize;
+                    while self.peek() == Some(b'"') { self.advance(); quotes += 1; }
+                    if quotes >= 3 {
+                        out.push_str(&self.src[seg..before]);
+                        if quotes > 5 { return self.err("too many consecutive quotes in multiline string"); }
+                        for _ in 0..(quotes - 3) { out.push('"'); }
+                        return Ok(out);
+                    }
+                }
+                b'\\' => {
+                    out.push_str(&self.src[seg..self.pos]);
+                    self.advance();
+                    let ws_start = self.pos;
+                    self.skip_ws();
+                    if self.peek() == Some(b'\n') || (self.peek() == Some(b'\r') && self.peek_at(1) == Some(b'\n')) {
+                        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) { self.advance(); }
+                    } else if self.pos == ws_start {
+                        out.push(self.parse_basic_escape()?);
+                    } else {
+                        return self.err("invalid escape in multiline basic string");
+                    }
+                    seg = self.pos;
+                }
+                _ => { self.advance(); }
+            }
+        }
+        self.err("unterminated multiline basic string")
+    }
+
+    fn parse_literal_str(&mut self) -> Result<String, String> {
+        self.advance(); // '\''
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            match b {
+                b'\'' => {
+                    let s = self.src[start..self.pos].to_string();
+                    self.advance();
+                    return Ok(s);
+                }
+                b'\r' | b'\n' => return self.err("unterminated literal string"),
+                _ => { self.advance(); }
+            }
+        }
+        self.err("unterminated literal string")
+    }
+
+    fn parse_ml_literal_str(&mut self) -> Result<String, String> {
+        self.advance(); self.advance(); self.advance(); // "'''"
+        self.strip_leading_newline();
+        let mut out = String::new();
+        let seg = self.pos;
+        while let Some(b) = self.peek() {
+            if b == b'\'' {
+                let before = self.pos;
+                let mut quotes = 0usize;
+                while self.peek() == Some(b'\'') { self.advance(); quotes += 1; }
+                if quotes >= 3 {
+                    out.push_str(&self.src[seg..before]);
+                    if quotes > 5 { return self.err("too many consecutive quotes in multiline literal string"); }
+                    for _ in 0..(quotes - 3) { out.push('\''); }
+                    return Ok(out);
+                }
+            } else {
+                self.advance();
+            }
+        }
+        self.err("unterminated multiline literal string")
+    }
+
+    fn parse_str(&mut self) -> Result<String, String> {
+        match (self.peek(), self.peek_at(1), self.peek_at(2)) {
+            (Some(b'"'), Some(b'"'), Some(b'"')) => self.parse_ml_basic_str(),
+            (Some(b'"'), _, _) => self.parse_basic_str(),
+            (Some(b'\''), Some(b'\''), Some(b'\'')) => self.parse_ml_literal_str(),
+            (Some(b'\''), _, _) => self.parse_literal_str(),
+            _ => self.err("expected string"),
+        }
+    }
+
+    fn parse_key_segment(&mut self) -> Result<String, String> {
+        match self.peek() {
+            Some(b'"') => self.parse_basic_str(),
+            Some(b'\'') => self.parse_literal_str(),
+            _ => self.parse_bare_key(),
+        }
+    }
+
+    fn parse_dotted_key(&mut self) -> Result<Vec<String>, String> {
+        let mut keys = vec![self.parse_key_segment()?];
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'.') { break; }
+            self.advance();
+            self.skip_ws();
+            keys.push(self.parse_key_segment()?);
+        }
+        Ok(keys)
+    }
+
+    fn parse_array(&mut self) -> Result<Vec<TomlVal>, String> {
+        self.advance(); // '['
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            if self.peek() == Some(b']') { self.advance(); return Ok(items); }
+            items.push(self.parse_value()?);
+            self.skip_ws_and_comments();
+            match self.advance() {
+                Some(b',') => continue,
+                Some(b']') => return Ok(items),
+                _ => return self.err("expected ',' or ']' in array"),
+            }
+        }
+    }
+
+    fn parse_inline_table(&mut self) -> Result<BTreeMap<String, TomlVal>, String> {
+        self.advance(); // '{'
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') { self.advance(); return Ok(map); }
+        loop {
+            self.skip_ws();
+            let keys = self.parse_dotted_key()?;
+            self.skip_ws();
+            if self.advance() != Some(b'=') { return self.err("expected '=' in inline table"); }
+            self.skip_ws();
+            let val = self.parse_value()?;
+            insert_dotted(&mut map, &keys, val)?;
+            self.skip_ws();
+            match self.advance() {
+                Some(b',') => continue,
+                Some(b'}') => return Ok(map),
+                _ => return self.err("expected ',' or '}' in inline table"),
+            }
+        }
+    }
+
+    fn parse_value(&mut self) -> Result<TomlVal, String> {
+        match self.peek() {
+            Some(b'"' | b'\'') => Ok(TomlVal::Str(self.parse_str()?)),
+            Some(b'[') => Ok(TomlVal::Array(self.parse_array()?)),
+            Some(b'{') => Ok(TomlVal::Table(self.parse_inline_table()?)),
+            Some(_) => {
+                let start = self.pos;
+                while let Some(b) = self.peek() {
+                    if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}' | b'#') { break; }
+                    self.advance();
+                }
+                let tok = &self.src[start..self.pos];
+                match tok {
+                    "true" => Ok(TomlVal::Bool(true)),
+                    "false" => Ok(TomlVal::Bool(false)),
+                    "" => self.err("expected value"),
+                    _ => Ok(TomlVal::Other),
+                }
+            }
+            None => self.err("expected value"),
+        }
+    }
+}
+
+fn insert_dotted(root: &mut BTreeMap<String, TomlVal>, keys: &[String], val: TomlVal) -> Result<(), String> {
+    let mut cur = root;
+    for k in &keys[..keys.len() - 1] {
+        let entry = cur.entry(k.clone()).or_insert_with(|| TomlVal::Table(BTreeMap::new()));
+        cur = match entry {
+            TomlVal::Table(t) => t,
+            TomlVal::Array(arr) => match arr.last_mut() {
+                Some(TomlVal::Table(t)) => t,
+                _ => return Err(format!("key '{k}' conflicts with non-table array")),
+            },
+            _ => return Err(format!("key '{k}' conflicts with scalar value")),
+        };
+    }
+    let last = &keys[keys.len() - 1];
+    if cur.contains_key(last) {
+        return Err(format!("duplicate key '{last}'"));
+    }
+    cur.insert(last.clone(), val);
+    Ok(())
+}
+
+fn ensure_table(root: &mut BTreeMap<String, TomlVal>, keys: &[String], is_array: bool) -> Result<(), String> {
+    let mut cur = root;
+    for k in &keys[..keys.len() - 1] {
+        let entry = cur.entry(k.clone()).or_insert_with(|| TomlVal::Table(BTreeMap::new()));
+        cur = match entry {
+            TomlVal::Table(t) => t,
+            TomlVal::Array(arr) => match arr.last_mut() {
+                Some(TomlVal::Table(t)) => t,
+                _ => return Err(format!("table '{k}' conflicts with non-table array")),
+            },
+            _ => return Err(format!("table '{k}' conflicts with scalar value")),
+        };
+    }
+    let last = &keys[keys.len() - 1];
+    if is_array {
+        let entry = cur.entry(last.clone()).or_insert_with(|| TomlVal::Array(Vec::new()));
+        match entry {
+            TomlVal::Array(arr) => { arr.push(TomlVal::Table(BTreeMap::new())); Ok(()) }
+            _ => Err(format!("array table '{last}' conflicts with non-array")),
+        }
+    } else {
+        match cur.entry(last.clone()).or_insert_with(|| TomlVal::Table(BTreeMap::new())) {
+            TomlVal::Table(_) => Ok(()),
+            _ => Err(format!("table '{last}' conflicts with non-table")),
+        }
+    }
+}
+
+fn get_table_mut<'a>(root: &'a mut BTreeMap<String, TomlVal>, keys: &[String]) -> Result<&'a mut BTreeMap<String, TomlVal>, String> {
+    let mut cur = root;
+    for k in keys {
+        cur = match cur.get_mut(k) {
+            Some(TomlVal::Table(t)) => t,
+            Some(TomlVal::Array(arr)) => match arr.last_mut() {
+                Some(TomlVal::Table(t)) => t,
+                _ => return Err(format!("table '{k}' conflicts with non-table array")),
+            },
+            _ => return Err(format!("missing table '{k}'")),
+        };
+    }
+    Ok(cur)
+}
+
+fn parse_toml_table(src: &str) -> Result<BTreeMap<String, TomlVal>, String> {
+    let mut p = TomlParser::new(src);
+    let mut root = BTreeMap::new();
+    let mut cur_path: Vec<String> = Vec::new();
+    loop {
+        p.skip_ws_and_comments();
+        if p.peek().is_none() { break; }
+        if p.peek() == Some(b'[') {
+            p.advance();
+            let is_arr = p.peek() == Some(b'[');
+            if is_arr { p.advance(); }
+            p.skip_ws();
+            let keys = p.parse_dotted_key()?;
+            p.skip_ws();
+            if p.advance() != Some(b']') { return p.err("expected ']'"); }
+            if is_arr && p.advance() != Some(b']') { return p.err("expected ']]'"); }
+            p.skip_to_eol()?;
+            ensure_table(&mut root, &keys, is_arr)?;
+            cur_path = keys;
+        } else {
+            let keys = p.parse_dotted_key()?;
+            p.skip_ws();
+            if p.advance() != Some(b'=') { return p.err("expected '='"); }
+            p.skip_ws();
+            let val = p.parse_value()?;
+            p.skip_to_eol()?;
+            let table = if cur_path.is_empty() { &mut root } else { get_table_mut(&mut root, &cur_path)? };
+            insert_dotted(table, &keys, val)?;
+        }
+    }
+    Ok(root)
+}
+
+fn norm_rel_path(base: &Path, sub: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for c in base.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => { parts.pop()?; }
+            std::path::Component::Normal(s) => parts.push(s.to_str()?.to_string()),
+            _ => return None,
+        }
+    }
+    for seg in sub.replace('\\', "/").split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => { parts.pop()?; }
+            x => parts.push(x.to_string()),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn collect_cargo_roots(
+    root: &Path,
+    crate_dir: &Path,
+    all_files: &mut BTreeSet<String>,
+    cargo_roots: &mut BTreeSet<String>,
+    errs: &mut Vec<String>,
+) {
+    let Ok(crate_rel) = crate_dir.strip_prefix(root) else { return; };
+    let manifest_path = crate_dir.join("Cargo.toml");
+    let toml_text = match fs::read_to_string(&manifest_path) {
+        Ok(text) => text,
+        Err(e) => {
+            errs.push(format!("{}: {e}", manifest_path.display()));
+            return;
+        }
+    };
+    let doc = match parse_toml_table(&toml_text) {
+        Ok(doc) => doc,
+        Err(e) => {
+            errs.push(format!("{}: {e}", manifest_path.display()));
+            return;
+        }
+    };
+
+    let mut auto_build = true;
+    let mut custom_build: Option<String> = None;
+    let mut custom_lib: Option<String> = None;
+    let mut explicit: Vec<String> = Vec::new();
+
+    if let Some(TomlVal::Table(pkg)) = doc.get("package")
+        && let Some(build) = pkg.get("build")
+    {
+        match build {
+            TomlVal::Bool(false) => { auto_build = false; custom_build = None; }
+            TomlVal::Bool(true) => { auto_build = true; custom_build = None; }
+            TomlVal::Str(s) => { auto_build = false; custom_build = Some(s.clone()); }
+            _ => {}
+        }
+    }
+    if let Some(TomlVal::Table(lib)) = doc.get("lib")
+        && let Some(TomlVal::Str(s)) = lib.get("path")
+    {
+        custom_lib = Some(s.clone());
+        explicit.push(s.clone());
+    }
+    if let Some(TomlVal::Array(bins)) = doc.get("bin") {
+        for item in bins {
+            if let TomlVal::Table(bin) = item
+                && let Some(TomlVal::Str(s)) = bin.get("path")
+            {
+                explicit.push(s.clone());
+            }
+        }
+    }
+
+    let mut add_root = |sub: &str| {
+        if let Some(rel) = norm_rel_path(crate_rel, sub) && root.join(&rel).is_file() {
+            all_files.insert(rel.clone());
+            cargo_roots.insert(rel);
+        }
+    };
+
+    if custom_lib.is_none() { add_root("src/lib.rs"); }
+    add_root("src/main.rs");
+    if let Some(b) = custom_build.as_deref() {
+        add_root(b);
+    } else if auto_build {
+        add_root("build.rs");
+    }
+    for sub in explicit { add_root(&sub); }
+    let bin_dir = crate_dir.join("src/bin");
+    match fs::read_dir(&bin_dir) {
+        Ok(rd) => {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("rs")
+                    && let Ok(rel) = p.strip_prefix(root)
+                {
+                    let rel_s = rel.to_string_lossy().replace('\\', "/");
+                    all_files.insert(rel_s.clone());
+                    cargo_roots.insert(rel_s);
+                } else if p.is_dir() && p.join("main.rs").is_file()
+                    && let Ok(rel) = p.join("main.rs").strip_prefix(root)
+                {
+                    let rel_s = rel.to_string_lossy().replace('\\', "/");
+                    all_files.insert(rel_s.clone());
+                    cargo_roots.insert(rel_s);
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => errs.push(format!("{}: {e}", bin_dir.display())),
+    }
+}
+
 fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> {
     let owners = parse_owners(root)?;
     let entries = fs::read_dir(root.join("crates")).map_err(|e| vec![format!("crates/: {e}")])?;
-    let (mut all_files, mut stack) = (BTreeSet::new(), Vec::new());
+    let (mut all_files, mut cargo_roots, mut stack, mut root_errs) =
+        (BTreeSet::new(), BTreeSet::new(), Vec::new(), Vec::new());
     for e in entries.flatten() {
-        let s = e.path().join("src");
+        let crate_dir = e.path();
+        if !crate_dir.is_dir() { continue; }
+        let s = crate_dir.join("src");
         if s.is_dir() { stack.push(s); }
+        collect_cargo_roots(root, &crate_dir, &mut all_files, &mut cargo_roots, &mut root_errs);
     }
+    if !root_errs.is_empty() { return Err(root_errs); }
     while let Some(dir) = stack.pop() {
         for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let p = e.path();
@@ -819,12 +1347,13 @@ fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> 
             .chunks(chunk_sz)
             .map(|chunk| {
                 let all_ref = &all_files;
+                let roots_ref = &cargo_roots;
                 s.spawn(move || {
                     let (mut raw_buf, mut stripped_buf) = (Vec::with_capacity(4096), Vec::with_capacity(4096));
                     let mut out = Vec::with_capacity(chunk.len());
                     for &rel in chunk {
                         let src = fs::read_to_string(root.join(rel)).map_err(|e| format!("read {rel}: {e}"))?;
-                        let sc = scan_file(rel, &src, &mut raw_buf, &mut stripped_buf, all_ref);
+                        let sc = scan_file(rel, &src, &mut raw_buf, &mut stripped_buf, all_ref, roots_ref)?;
                         out.push((rel.to_string(), sc));
                     }
                     Ok(out)
@@ -844,7 +1373,7 @@ fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> 
 
     let (mut prod, mut q) = (BTreeSet::new(), VecDeque::new());
     for (rel, sc) in &scans {
-        if !sc.file_cfg_test && !has_incoming.contains(rel) {
+        if !sc.file_cfg_test && (cargo_roots.contains(rel) || !has_incoming.contains(rel)) {
             prod.insert(rel.clone());
             q.push_back(rel.clone());
         }
@@ -868,12 +1397,18 @@ fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> 
     Ok(m)
 }
 
-fn parse_baseline(text: &str) -> Result<BTreeMap<String, usize>, String> {
+fn parse_baseline(path: &Path, text: &str) -> Result<BTreeMap<String, usize>, String> {
     let mut map = BTreeMap::new();
     for (idx, s) in text.lines().map(str::trim).enumerate() {
         if s.is_empty() || s.starts_with('#') { continue; }
-        let Some((k, v)) = s.rsplit_once(' ') else { return Err(format!("invalid baseline line {}: {s:?}", idx + 1)); };
-        map.insert(k.trim().to_string(), v.trim().parse().map_err(|e| format!("line {}: {e}", idx + 1))?);
+        let mut parts = s.split_whitespace();
+        let (Some(k), Some(v), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(format!("invalid baseline line {}:{}: {s:?}", path.display(), idx + 1));
+        };
+        let val = v.parse().map_err(|e| format!("{}:{}: {e}", path.display(), idx + 1))?;
+        if map.insert(k.to_string(), val).is_some() {
+            return Err(format!("{}:{}: duplicate baseline key '{k}'", path.display(), idx + 1));
+        }
     }
     Ok(map)
 }
@@ -883,7 +1418,7 @@ fn run_arch_audit(root: &Path, update: bool) -> Result<(), Vec<String>> {
     let base_path = root.join(BASELINE_REL);
     if update {
         let next = if base_path.is_file() {
-            let old = parse_baseline(&fs::read_to_string(&base_path).map_err(|e| vec![e.to_string()])?).map_err(|e| vec![e])?;
+            let old = parse_baseline(&base_path, &fs::read_to_string(&base_path).map_err(|e| vec![e.to_string()])?).map_err(|e| vec![e])?;
             old.into_iter().filter_map(|(k, bv)| { let v = current.get(&k).copied().unwrap_or(0).min(bv); (v > 0).then_some((k, v)) }).collect()
         } else {
             current
@@ -894,7 +1429,7 @@ fn run_arch_audit(root: &Path, update: bool) -> Result<(), Vec<String>> {
         fs::write(&base_path, out).map_err(|e| vec![e.to_string()])?;
         return Ok(());
     }
-    let base = parse_baseline(&fs::read_to_string(&base_path).map_err(|e| vec![format!("missing baseline {}: {e}", base_path.display())])?).map_err(|e| vec![e])?;
+    let base = parse_baseline(&base_path, &fs::read_to_string(&base_path).map_err(|e| vec![format!("missing baseline {}: {e}", base_path.display())])?).map_err(|e| vec![e])?;
     let mut errs = Vec::new();
     for (k, &cv) in &current {
         let bv = base.get(k).copied().unwrap_or(0);
@@ -958,6 +1493,15 @@ mod fixture_tests {
                 let p = dir.join(rel);
                 if let Some(parent) = p.parent() { fs::create_dir_all(parent).unwrap(); }
                 fs::write(p, body).unwrap();
+            }
+            if let Ok(rd) = fs::read_dir(dir.join("crates")) {
+                for e in rd.flatten() {
+                    let krate = e.path();
+                    let manifest = krate.join("Cargo.toml");
+                    if krate.is_dir() && !manifest.exists() {
+                        fs::write(manifest, "[package]\nname = \"demo\"\n").unwrap();
+                    }
+                }
             }
             Self(dir)
         }
@@ -1195,7 +1739,7 @@ pub fn copied_slice_pat(p: &str) -> bool {
 
         // Also verify against the real workspace owner file (`crates/marklore-core/src/paths.rs`) that its production byte-by-byte check counts 1.
         let real_paths = fs::read_to_string(workspace_root().join("crates/marklore-core/src/paths.rs")).unwrap();
-        let sc = scan_file("crates/marklore-core/src/paths.rs", &real_paths, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new());
+        let sc = scan_file("crates/marklore-core/src/paths.rs", &real_paths, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new(), &BTreeSet::new()).unwrap();
         assert_eq!(sc.win_prefix, 1, "real paths.rs owner byte-by-byte check must register 1 hit");
     }
 
@@ -1239,7 +1783,7 @@ pub fn bad_wrapped(s: &str) -> bool {
         assert!(errs.contains("pat:frontmatter:crates/demo/src/other.rs = 4"), "{errs}");
 
         let real_props = fs::read_to_string(workspace_root().join("crates/marklore-core/src/properties.rs")).unwrap();
-        let sc_props = scan_file("crates/marklore-core/src/properties.rs", &real_props, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new());
+        let sc_props = scan_file("crates/marklore-core/src/properties.rs", &real_props, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new(), &BTreeSet::new()).unwrap();
         assert_eq!(sc_props.frontmatter, 3, "real properties.rs frontmatter owner must still count 3");
     }
 
@@ -1309,11 +1853,11 @@ pub fn strip_guard_then_pos(p: &str) -> &str {
         assert!(errs.contains("pat:win-prefix:crates/demo/src/other.rs = 3"), "{errs}");
 
         let real_paths = fs::read_to_string(workspace_root().join("crates/marklore-core/src/paths.rs")).unwrap();
-        let sc_paths = scan_file("crates/marklore-core/src/paths.rs", &real_paths, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new());
+        let sc_paths = scan_file("crates/marklore-core/src/paths.rs", &real_paths, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new(), &BTreeSet::new()).unwrap();
         assert_eq!(sc_paths.win_prefix, 1, "real paths.rs win-prefix owner must still count 1");
 
         let real_lib = fs::read_to_string(workspace_root().join("crates/marklore-core/src/library.rs")).unwrap();
-        let sc_lib = scan_file("crates/marklore-core/src/library.rs", &real_lib, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new());
+        let sc_lib = scan_file("crates/marklore-core/src/library.rs", &real_lib, &mut Vec::new(), &mut Vec::new(), &BTreeSet::new(), &BTreeSet::new()).unwrap();
         assert_eq!(sc_lib.lock_retry, 1, "real library.rs lock-retry owner must still count 1");
     }
 
@@ -1387,5 +1931,223 @@ pub fn has_verbatim_str(p: &str) -> bool {
         let errs2 = run_arch_audit(&pos_both.0, false).unwrap_err().join("\n");
         assert!(errs2.contains("pat:win-prefix:crates/demo/src/other.rs = 2"), "{errs2}");
         assert!(errs2.contains("pat:win-prefix:crates/demo/src/other2.rs = 1"), "{errs2}");
+    }
+
+    #[test]
+    fn fixture_duplicate_baseline_key_fails() {
+        let dup_base = "# b\nallow:crates/demo/src/owners.rs 1\nallow:crates/demo/src/owners.rs 2\n";
+        let repo = ScratchRepo::new("dup-base", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, dup_base),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+        ]);
+        for update in [false, true] {
+            let errs = run_arch_audit(&repo.0, update).expect_err("duplicate baseline key must fail").join("\n");
+            assert!(errs.contains(BASELINE_REL), "{errs}");
+            assert!(errs.contains("duplicate baseline key 'allow:crates/demo/src/owners.rs'"), "{errs}");
+        }
+    }
+
+    #[test]
+    fn fixture_module_discovery_inline_test_helper_binary_and_build_rs() {
+        let lib_src = "\
+pub mod owners;
+#[cfg(test)]
+mod tests {
+    mod helper;
+    #[path = \"../bin/tool.rs\"]
+    mod bin_ref;
+    #[path = \"../../tools/extra_bin.rs\"]
+    mod extra_bin_ref;
+    #[path = \"../../build.rs\"]
+    mod build_ref;
+}
+";
+        let manifest = "\
+[package]
+name = \"demo\"
+[[bin]]
+name = \"extra_bin\"
+path = \"tools/extra_bin.rs\"
+";
+        let repo = ScratchRepo::new("mod-discovery", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/Cargo.toml", manifest),
+            ("crates/demo/src/lib.rs", lib_src),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+            ("crates/demo/src/tests/helper.rs", "#[allow(unsafe_code)]\npub fn h() {}\n"),
+            ("crates/demo/src/bin/tool.rs", "#[allow(deprecated)]\nfn main() {}\n"),
+            ("crates/demo/tools/extra_bin.rs", "#[allow(deprecated)]\nfn main() {}\n"),
+            ("crates/demo/build.rs", "#[allow(clippy::disallowed_methods)]\nfn write() {}\n#[allow(unsafe_code)]\nfn main() {}\n"),
+        ]);
+        let errs = run_arch_audit(&repo.0, false).expect_err("binaries and build.rs must remain scanned").join("\n");
+        assert!(!errs.contains("tests/helper.rs"), "inline cfg(test) helper must be excluded: {errs}");
+        assert!(errs.contains("allow:crates/demo/src/bin/tool.rs = 1"), "{errs}");
+        assert!(errs.contains("allow:crates/demo/tools/extra_bin.rs = 1"), "{errs}");
+        assert!(errs.contains("allow:crates/demo/build.rs = 1"), "{errs}");
+    }
+
+    #[test]
+    fn fixture_fence_trailing_comma_matches_guard_negated_contains_and_independent_flags() {
+        let neg_other = "\
+const MISSING: &str = \"---\";
+pub enum Ev { A, B }
+fn show(_: Option<&str>) -> bool { true }
+pub fn ok_cases(ev: Ev, p: &str, opt: Option<&str>) -> bool {
+    let g1 = matches!(ev, Ev::A if show(Some(MISSING)));
+    let g2 = matches!(ev, Ev::B if Some(MISSING).is_some());
+    let _ = opt;
+    let b = p.as_bytes();
+    let f0 = b[0] == b'\\\\';
+    let f1 = b[1] == b'\\\\';
+    let f2 = b[2] == b'?';
+    let f3 = b[3] == b'\\\\';
+    let tup = (b[0] == b'/', b[1] == b'/', b[2] == b'?', b[3] == b'/');
+    let any_or = b[0] == b'/' || b[1] == b'/' || b[2] == b'?' || b[3] == b'/';
+    if b[2] == b'?' { return g1; }
+    if b[0] == b'\\\\' { return g2; }
+    if b[1] == b'\\\\' { return f0; }
+    if b[3] == b'\\\\' { return f1; }
+    if b[2] != b'?' { return false; }
+    let s0 = b[0] == b'\\\\';
+    let s1 = b[1] == b'\\\\';
+    let s3 = b[3] == b'\\\\';
+    f2 || f3 || tup.0 || any_or || s0 || s1 || s3
+}
+";
+        let neg = ScratchRepo::new("item5-neg", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+            ("crates/demo/src/other.rs", neg_other),
+        ]);
+        assert!(run_arch_audit(&neg.0, false).is_ok());
+
+        let pos_other = "\
+const FENCE: &str = \"---\";
+pub fn bad_cases(s: &str, p: &str) -> bool {
+    let tc = s.lines().next() == Some(FENCE,);
+    let b = p.as_bytes();
+    if b.len() < 4 { return tc; }
+    if b[2] != b'?' { return tc; }
+    if ![b'\\\\', b'/'].contains(&b[0]) { return tc; }
+    if ![b'\\\\', b'/'].contains(&b[1]) { return tc; }
+    if ![b'\\\\', b'/'].contains(&b[3]) { return tc; }
+    true
+}
+";
+        let pos_nested = "\
+pub fn nested_if(p: &str) -> bool {
+    let b = p.as_bytes();
+    if b[0] == b'\\\\' && b[1] == b'\\\\' && b[2] == b'?' { if b[3] == b'\\\\' { return true; } }
+    false
+}
+pub fn body_after_or(p: &str) -> bool {
+    let b = p.as_bytes();
+    if b[2] == b'?' || b[2] == b'.' { return b[0] == b'\\\\' && b[1] == b'\\\\' && b[3] == b'\\\\'; }
+    false
+}
+";
+        let pos = ScratchRepo::new("item5-pos", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+            ("crates/demo/src/other.rs", pos_other),
+            ("crates/demo/src/nested.rs", pos_nested),
+        ]);
+        let errs = run_arch_audit(&pos.0, false).expect_err("trailing comma fence and negated contains must fail").join("\n");
+        assert!(errs.contains("pat:frontmatter:crates/demo/src/other.rs = 1"), "{errs}");
+        assert!(errs.contains("pat:win-prefix:crates/demo/src/other.rs = 1"), "{errs}");
+        assert!(errs.contains("pat:win-prefix:crates/demo/src/nested.rs = 2"), "{errs}");
+    }
+
+    #[test]
+    fn fixture_unmatched_bracket_reports_file_without_panicking() {
+        for (name, body, want) in [
+            ("open-bracket", "pub fn f() { let x = [1, 2; }\n", "unmatched"),
+            ("open-attr", "#[cfg(test)\npub fn f() {}\n", "unmatched"),
+            ("open-brace", "pub fn f() {\n", "unmatched opening bracket '{'"),
+            ("close-bracket", "pub fn f() {} ]\n", "unmatched closing bracket ']'"),
+        ] {
+            let repo = ScratchRepo::new(name, &[
+                ("AGENTS.md", VALID_AGENTS),
+                (BASELINE_REL, "# e\n"),
+                ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+                ("crates/demo/src/broken.rs", body),
+            ]);
+            let errs = run_arch_audit(&repo.0, false).expect_err("unmatched bracket must return Err").join("\n");
+            assert!(errs.contains("crates/demo/src/broken.rs"), "{name}: {errs}");
+            assert!(errs.contains(want), "{name}: {errs}");
+        }
+    }
+
+    #[test]
+    fn fixture_cargo_toml_single_quotes_multiline_and_errors() {
+        let manifest = "\
+[package]
+name = 'demo'
+build = 'scripts/custom_build.rs'
+[dependencies]
+dep = { path = 'x' }
+[lib]
+path = 'lib/custom_lib.rs'
+[[bin]]
+name = 'extra_bin'
+path = 'tools/extra_bin.rs'
+[[bin]]
+name = 'ml_bin'
+path = '''
+tools/ml_bin.rs'''
+";
+        let repo = ScratchRepo::new("toml-quotes", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/Cargo.toml", manifest),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+            ("crates/demo/lib/custom_lib.rs", "#[allow(deprecated)]\npub fn f() {}\n"),
+            ("crates/demo/scripts/custom_build.rs", "#[allow(deprecated)]\nfn main() {}\n"),
+            ("crates/demo/tools/extra_bin.rs", "#[allow(deprecated)]\nfn main() {}\n"),
+            ("crates/demo/tools/ml_bin.rs", "#[allow(deprecated)]\nfn main() {}\n"),
+            ("crates/demo/build.rs", "#[allow(deprecated)]\nfn main() {}\n"),
+        ]);
+        let errs = run_arch_audit(&repo.0, false).expect_err("single-quoted and multiline targets must be audited").join("\n");
+        assert!(errs.contains("allow:crates/demo/lib/custom_lib.rs = 1"), "{errs}");
+        assert!(errs.contains("allow:crates/demo/scripts/custom_build.rs = 1"), "{errs}");
+        assert!(errs.contains("allow:crates/demo/tools/extra_bin.rs = 1"), "{errs}");
+        assert!(errs.contains("allow:crates/demo/tools/ml_bin.rs = 1"), "{errs}");
+        assert!(!errs.contains("crates/demo/build.rs"), "custom build disables auto build.rs: {errs}");
+
+        // Missing Cargo.toml must fail instead of skipping silently.
+        let missing = ScratchRepo::new("toml-missing", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+        ]);
+        fs::remove_file(missing.0.join("crates/demo/Cargo.toml")).unwrap();
+        let errs = run_arch_audit(&missing.0, false).expect_err("missing Cargo.toml must fail").join("\n");
+        assert!(errs.contains("Cargo.toml"), "{errs}");
+
+        // Unreadable Cargo.toml (replaced by a directory) must fail.
+        let is_dir = ScratchRepo::new("toml-dir", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+        ]);
+        let manifest_path = is_dir.0.join("crates/demo/Cargo.toml");
+        fs::remove_file(&manifest_path).unwrap();
+        fs::create_dir(&manifest_path).unwrap();
+        let errs = run_arch_audit(&is_dir.0, false).expect_err("unreadable Cargo.toml must fail").join("\n");
+        assert!(errs.contains("Cargo.toml"), "{errs}");
+
+        // Malformed TOML must fail.
+        let bad_toml = ScratchRepo::new("toml-bad", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/Cargo.toml", "[package\nname = \"demo\"\n"),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+        ]);
+        let errs = run_arch_audit(&bad_toml.0, false).expect_err("malformed Cargo.toml must fail").join("\n");
+        assert!(errs.contains("Cargo.toml"), "{errs}");
     }
 }

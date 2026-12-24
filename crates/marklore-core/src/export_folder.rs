@@ -23,8 +23,8 @@ use crate::treeops::{find_index_file, parse_destination};
 
 use super::{
     MultiExportOptions, MultiExportPlan, NoteTitleSource, PlanItem, PlannedNote, PrescannedNote,
-    is_web_or_contact_href, prescan_note, read_text_with_draft, resolve_fragment,
-    resolve_local_target_keys,
+    is_web_or_contact_href, prescan_note, read_text_with_draft, require_note_text_with_draft,
+    resolve_fragment, resolve_local_target_keys,
 };
 
 pub const MULTI_FOLDER_MAX_NOTES: usize = 5_000;
@@ -1029,8 +1029,7 @@ pub(crate) fn stage_html_folder_with_assets(
         let markdown = if let Some(ref inline) = meta.note.inline_markdown {
             inline.clone()
         } else if let Some(ref p) = meta.note.path {
-            read_text_with_draft(p, open_drafts)
-                .ok_or_else(|| ExportError::new(tf!("无法读取笔记：{}", p.display())))?
+            require_note_text_with_draft(p, open_drafts)?
         } else {
             String::new()
         };
@@ -2452,5 +2451,49 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_note_error_strips_verbatim_prefix() {
+        let dir = std::env::temp_dir().join(format!("marklore-export-folder-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("out");
+        let missing = PathBuf::from(r"\\?\D:\nonexistent-marklore-export\note.md");
+        let plan = MultiExportPlan {
+            items: vec![PlanItem::Note(PlannedNote {
+                path: Some(missing),
+                title: "note".to_string(),
+                index_label: None,
+                depth: 0,
+                listed: true,
+                inline_markdown: None,
+                folded_headings: Default::default(),
+                est_bytes: 0,
+            })],
+            note_count: 1,
+            has_index: false,
+            unlisted_count: 0,
+            estimated_bytes: 0,
+        };
+        let err = match export_multi_html_folder_with_assets(
+            &plan,
+            &HashMap::new(),
+            &out,
+            &folder_test_opts("Book", &dir),
+            Some(&dir),
+            &[],
+            &mut PlainFormulaRenderer,
+            &NoopHighlighter,
+            &mut (),
+            None,
+            |_, _| {},
+        ) {
+            Ok(_) => panic!("expected read error for missing note"),
+            Err(e) => e.to_string(),
+        };
+        assert_eq!(err, r"无法读取笔记：D:\nonexistent-marklore-export\note.md");
+        assert!(!err.contains(r"\\?\"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

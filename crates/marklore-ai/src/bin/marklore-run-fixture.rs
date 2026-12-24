@@ -18,6 +18,7 @@ const PROMPT: &str = "The owner of a Marklore notebook handed you the marks they
 
 fn seed(data: &Path, notes: &Path) -> Result<()> {
     let note = notes.join("Plan.md");
+    fs::create_dir_all(data)?;
     fs::create_dir_all(notes)?;
     fs::write(&note, NOTE)?;
     let store = Store::beside_session(&data.join("marklore-gate.session"));
@@ -121,7 +122,16 @@ fn fake(args: &[String]) -> Result<()> {
     assert_eq!(servers.len(), 1);
     let server = &servers["marklore"];
     assert_eq!(server["type"], "stdio");
-    assert_eq!(server["args"], json!(["--mcp"]));
+    let server_args: Vec<String> = server["args"]
+        .as_array()
+        .ok_or("missing server args")?
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned).ok_or("non-string server arg"))
+        .collect::<std::result::Result<_, _>>()?;
+    assert!(
+        server_args.is_empty() || server_args == ["--mcp"],
+        "unexpected server args: {server_args:?}"
+    );
     let vars = server["env"].as_object().ok_or("missing MCP env")?;
     assert_eq!(
         vars["MARKLORE_RUN"].as_str(),
@@ -130,7 +140,7 @@ fn fake(args: &[String]) -> Result<()> {
     assert!(Path::new(vars["FOLIO_DATA_DIR"].as_str().unwrap()).is_absolute());
     let mut command = Command::new(server["command"].as_str().ok_or("missing server command")?);
     command
-        .arg("--mcp")
+        .args(&server_args)
         .envs(
             vars.iter()
                 .map(|(key, value)| (key, value.as_str().unwrap())),
@@ -225,7 +235,7 @@ fn main() -> Result<()> {
             assert!(
                 env::var_os("MARKLORE_RUN").is_some() && env::var_os("FOLIO_DATA_DIR").is_some()
             );
-            marklore_ai::mcp::run_stdio(Path::new("unused.session"), "fake");
+            marklore_ai::mcp::run_headless("fake");
             Ok(())
         }
         _ => fake(&args),

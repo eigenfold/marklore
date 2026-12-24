@@ -1056,6 +1056,7 @@ mod suite {
         let scan_root = index_list::scan_index(&fs::read_to_string(lib.join("_目录.md")).unwrap());
         let snap = prepare_index_snapshot_bg(PreparedIndexInput {
             library_root: Some(lib.clone()),
+            watch_roots: vec![lib.clone()],
             folder_path: lib.clone(),
             is_generated: false,
             scan_root,
@@ -1143,6 +1144,7 @@ mod suite {
         cached_subs.insert(path_lower(&sub_dir), (cached_sub_children, 42, true));
         let snap = prepare_index_snapshot_bg(PreparedIndexInput {
             library_root: Some(base.clone()),
+            watch_roots: vec![base.clone()],
             folder_path: base.clone(),
             is_generated: false,
             scan_root,
@@ -1253,6 +1255,7 @@ mod suite {
             index_list::scan_index(&fs::read_to_string(sibling_cjk.join("_目录.md")).unwrap());
         let snap = prepare_index_snapshot_bg(PreparedIndexInput {
             library_root: Some(sibling_cjk.clone()),
+            watch_roots: vec![sibling_cjk.clone()],
             folder_path: sibling_cjk.clone(),
             is_generated: false,
             scan_root: scan_cjk,
@@ -1338,6 +1341,7 @@ mod suite {
         let scan = index_list::scan_index(&idx);
         let snap = prepare_index_snapshot_bg(PreparedIndexInput {
             library_root: Some(base.clone()),
+            watch_roots: vec![base.clone()],
             folder_path: base.clone(),
             is_generated: false,
             scan_root: scan,
@@ -1632,6 +1636,7 @@ mod suite {
 
         let snap = prepare_index_snapshot_bg(PreparedIndexInput {
             library_root: Some(base.clone()),
+            watch_roots: vec![base.clone()],
             folder_path: plain.clone(),
             is_generated: true,
             scan_root: index_list::scan_index(""),
@@ -2291,12 +2296,25 @@ mod suite {
         ];
         let keys = |ids: &[&str]| ids.iter().map(|id| (format!("ix:{id}"), false)).collect::<Vec<_>>();
         // Fold a level: the deepest open groups.
-        assert_eq!(level_fold_moving(&slots, &keys(&["b"]), true), vec!["ix:b".to_string()]);
-        // Fold all: b goes inside a's clip; c is already closed.
-        assert_eq!(level_fold_moving(&slots, &keys(&["a", "b", "c"]), true), vec!["ix:a".to_string()]);
+        assert_eq!(level_fold_moving(&slots, &keys(&["b"]), true), (vec!["ix:b".to_string()], 1));
+        // Fold all: b goes inside a's clip; c is already closed, so 2 groups changed.
+        assert_eq!(level_fold_moving(&slots, &keys(&["a", "b", "c"]), true), (vec!["ix:a".to_string()], 2));
         // Unfold a level: the shallowest closed groups, each with its own motion.
-        assert_eq!(level_fold_moving(&slots, &keys(&["c"]), false), vec!["ix:c".to_string()]);
-        assert!(level_fold_moving(&slots, &keys(&["a"]), false).is_empty());
+        assert_eq!(level_fold_moving(&slots, &keys(&["c"]), false), (vec!["ix:c".to_string()], 1));
+        assert_eq!(level_fold_moving(&slots, &keys(&["a"]), false), (Vec::new(), 0));
+        // One open parent with FOLD_BULK_LIMIT open child groups counts every changed group.
+        let mut bulk_slots = vec![group("p", 1, false, &[])];
+        let mut bulk_ids = vec!["p".to_string()];
+        for k in 0..crate::motion::FOLD_BULK_LIMIT {
+            let id = format!("c{k}");
+            bulk_slots.push(group(&id, 2, false, &["p"]));
+            bulk_ids.push(id);
+        }
+        let bulk_targets: Vec<(String, bool)> = bulk_ids.iter().map(|id| (format!("ix:{id}"), false)).collect();
+        let (bulk_moving, bulk_count) = level_fold_moving(&bulk_slots, &bulk_targets, true);
+        assert_eq!(bulk_moving, vec!["ix:p".to_string()]);
+        assert_eq!(bulk_count, crate::motion::FOLD_BULK_LIMIT + 1);
+        assert!(crate::motion::fold_is_bulk(bulk_count));
         // More than eight groups at once is a bulk fold, shown at once.
         assert!(!crate::motion::fold_is_bulk(crate::motion::FOLD_BULK_LIMIT));
         assert!(crate::motion::fold_is_bulk(crate::motion::FOLD_BULK_LIMIT + 1));
@@ -2318,18 +2336,34 @@ mod suite {
         let scan = index_list::scan_index(index);
         let mut info = FolderInfo::new(dir.clone());
         seed_visible_status_checks_sync(Some(&dir), &scan, &mut info);
-        let name = |target: &str| info.folder_names.get(&status_check_key(&dir, target)).cloned();
+        let name = |target: &str| info.linked_folders.get(&status_check_key(&dir, target)).map(|f| f.name.clone());
         assert_eq!(name("a/b/_目录.md").as_deref(), Some("Own Heading"));
         assert_eq!(name("a/c/").as_deref(), Some("c"));
         assert_eq!(name("a/gone/_目录.md"), None);
         assert_eq!(name("a/n.md"), None);
+        let pages = |target: &str| info.linked_folders[&status_check_key(&dir, target)].page_count;
+        assert_eq!((pages("a/b/_目录.md"), pages("a/c/")), (Some(1), None));
         assert_eq!(info.statuses.get(&status_check_key(&dir, "a/gone/_目录.md")).copied(), Some(false));
 
         // The same name from the background check, and the outline takes it.
         let b_index = dir.join("a").join("b").join("_目录.md");
-        assert_eq!(checked_folder_name(&b_index, true).as_deref(), Some("Own Heading"));
-        assert_eq!(checked_folder_name(&dir.join("a").join("c"), false).as_deref(), Some("c"));
-        assert_eq!(checked_folder_name(&dir.join("a").join("n.md"), false), None);
+        let linked = |name: &str, page_count| Some(LinkedFolder { name: name.into(), page_count });
+        let key = status_check_key(&dir, "a/b/_目录.md");
+        assert_eq!(checked_folder(&key, &b_index, true), linked("Own Heading", Some(1)));
+        assert_eq!(checked_folder(&key, &dir.join("a").join("c"), false), linked("c", None));
+        assert_eq!(checked_folder(&key, &dir.join("a").join("n.md"), false), None);
+        // The listing of the folder above counts the pages, and a large index is not read whole.
+        let above = status_check_key(&dir.join("a"), "b/_目录.md");
+        assert_eq!(checked_folder(&above, &b_index, true), linked("Own Heading", None));
+        let roundabout = status_check_key(&dir.join("a"), "../a/b/_目录.md");
+        assert_eq!(checked_folder(&roundabout, &b_index, true), linked("Own Heading", Some(1)));
+        let large = format!("# Own Heading\n\n{}", "- [P](p.md)\n".repeat(6000));
+        fs::write(&b_index, large).unwrap();
+        assert_eq!(checked_folder(&key, &b_index, true), linked("Own Heading", None));
+        // A small second index does not get the large first one read.
+        let second = dir.join("a").join("b").join("SUMMARY.md");
+        fs::write(&second, "# Second\n\n- [P](p.md)\n").unwrap();
+        assert_eq!(checked_folder(&key, &second, true), linked("Own Heading", None));
         let mut row = make_entry_slot("alias", 1, true, false, "", None);
         if let IndexSlot::Entry(r) = &mut row {
             r.title = "Alias".into();
@@ -2338,11 +2372,19 @@ mod suite {
         let labels: Vec<String> = index_outline_entries(&[row], 100).into_iter().map(|e| e.label).collect();
         assert_eq!(labels, vec!["Own Heading".to_string()]);
 
-        // Re-invalidating the view forgets the names; they reload with the checks.
+        // A save of that index has its link checked again, one of a note does not.
         let mut ix = IndexViewState::new();
         ix.folder = Some(info);
+        let mut asks = |path: PathBuf| {
+            ix.apply_library_changes(&dir.join("_目录.md"), &[LibraryChange::Notes(vec![path])]);
+            !ix.folder.as_ref().unwrap().checking.contains(&key)
+        };
+        assert!(!asks(dir.join("a").join("b").join("p.md")));
+        assert!(asks(b_index));
+
+        // Re-invalidating the view forgets the names; they reload with the checks.
         ix.invalidate_folder();
-        assert!(ix.folder.as_ref().unwrap().folder_names.is_empty());
+        assert!(ix.folder.as_ref().unwrap().linked_folders.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2771,6 +2813,30 @@ mod suite {
         let msg = super::super::create::named_refusal("Chapter", "无效路径");
         assert_eq!(msg, marklore_core::i18n::tf!("{name}：{e}", name => "Chapter", e => "无效路径"));
         assert!(msg.contains("Chapter"));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_move_cannot_replace_the_index_while_a_new_page_name_is_being_typed() {
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, "settings.json".into(), None, false);
+        shell.update(&mut cx, |_, window, cx| {
+            let path = PathBuf::from("Folder/SUMMARY.md");
+            let ed = crate::editor::state_tests::test_editor(path, "- [A](a.md)\n", cx);
+            ed.update(cx, |e, cx| {
+                e.modes.mode = crate::modes::Mode::Edit;
+                sync_index_view(e, cx);
+                create::start_index_new_entry(e, NewEntryKind::Page, 0, None, window, cx);
+                let input = e.index_view.as_ref().unwrap().new_page.as_ref().unwrap().input.clone();
+                input.update(cx, |field, cx| field.set_text("Half typed", cx));
+                e.set_file_path(PathBuf::from("Moved/SUMMARY.md"), cx);
+                assert!(e.has_active_input(cx));
+                assert!(!e.reload_external_text("- [B](b.md)\n- [A](a.md)\n", cx));
+                sync_index_view(e, cx);
+                let page = e.index_view.as_ref().unwrap().new_page.as_ref().unwrap();
+                assert_eq!(page.input.read(cx).committed_text(), "Half typed");
+            });
+        }).unwrap();
     }
 
     /// Submitting the new-entry input while the folder listing refreshes
@@ -3444,6 +3510,325 @@ mod suite {
             vcx.debug_bounds("ix-hover-excerpt").is_some(),
             "hover excerpt overlay must paint on first hover without clicking"
         );
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn row_half_under_toolbar_is_not_hovered_above_cover_and_clips_overlay_below_it() {
+        use gpui::prelude::*;
+        use gpui::{Modifiers, size};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct RestoreExcerpt(IndexExcerptMode);
+        impl Drop for RestoreExcerpt {
+            fn drop(&mut self) {
+                let mut s = crate::settings::current();
+                s.index_excerpt = self.0;
+                crate::settings::set(s);
+            }
+        }
+        struct Host(Entity<Editor>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui::div().size_full().child(self.0.clone())
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "marklore-ix-hover-cover-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let folder = dir.0.join("LibraryRoot");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut text = String::from("# LibraryRoot\n\n");
+        for i in 0..20 {
+            let name = format!("N{i:02}");
+            std::fs::write(
+                folder.join(format!("{name}.md")),
+                format!("# {name}\n\nExcerpt text for note {name}.\n"),
+            )
+            .unwrap();
+            text.push_str(&format!("- [{name}]({name}.md)\n"));
+        }
+        let index_path = folder.join("_目录.md");
+        std::fs::write(&index_path, &text).unwrap();
+
+        let prev_mode = crate::settings::current().index_excerpt;
+        let _restore = RestoreExcerpt(prev_mode);
+        let mut cfg = crate::settings::current();
+        cfg.index_excerpt = IndexExcerptMode::Hover;
+        crate::settings::set(cfg);
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            super::super::bind_keys(cx);
+        });
+        let (host, vcx) = cx.add_window_view(move |_, cx| {
+            let ed = crate::editor::state_tests::test_editor(index_path, &text, cx);
+            ed.update(cx, |e, cx| {
+                e.index_view = Some(IndexViewState::new());
+                sync_index_view(e, cx);
+            });
+            cx.observe(&ed, |_, _, cx| cx.notify()).detach();
+            Host(ed)
+        });
+        vcx.simulate_resize(size(px(1100.0), px(400.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| host.read(cx).0.clone());
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx));
+        });
+        vcx.run_until_parked();
+
+        // Scroll so row N02 straddles the bottom edge of toolbar_cover().
+        let (target_id, row_bounds, raw_vp, cover) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let cover = e.toolbar_cover();
+            assert!(cover > px(0.0), "edit mode toolbar_cover must be positive");
+            let ix = e.index_view.as_ref().expect("index view");
+            let id = ix
+                .slots
+                .iter()
+                .find_map(|s| match s {
+                    IndexSlot::Entry(r) if r.title == "N02" => Some(r.ix_id.clone()),
+                    _ => None,
+                })
+                .expect("N02 row");
+            let bounds = ix.shot_bounds.borrow().rows.get(&id).copied().expect("N02 painted");
+            (id, bounds, e.list.viewport_bounds(), cover)
+        });
+        let uncovered_top = raw_vp.top() + cover;
+        let shift = row_bounds.center().y - uncovered_top;
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.list.scroll_by(shift);
+                cx.notify();
+            });
+            w.refresh();
+        });
+        vcx.run_until_parked();
+
+        let (row_bounds, raw_vp, cover) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let ix = e.index_view.as_ref().expect("index view");
+            let bounds = ix
+                .shot_bounds
+                .borrow()
+                .rows
+                .get(&target_id)
+                .copied()
+                .expect("N02 painted after scroll");
+            (bounds, e.list.viewport_bounds(), e.toolbar_cover())
+        });
+        let uncovered_top = raw_vp.top() + cover;
+        assert!(
+            row_bounds.top() < uncovered_top && row_bounds.bottom() > uncovered_top,
+            "expected N02 straddling toolbar cover: row={row_bounds:?} uncovered_top={uncovered_top:?}"
+        );
+
+        // Pointer in the covered top half (near the left edge, beside the centered toolbar pill).
+        let covered_pt = point(row_bounds.left() + px(4.0), (row_bounds.top() + uncovered_top) * 0.5);
+        vcx.simulate_mouse_move(covered_pt, None, Modifiers::default());
+        vcx.executor().advance_clock(
+            crate::shell_style::motion::INDEX_EXCERPT_HOVER + crate::shell_style::motion::FAST,
+        );
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert_eq!(ix.hover.borrow().hover_row_ix_id, None, "covered half must not hover row");
+            assert_eq!(
+                ix.hover.borrow().hover_excerpt_ix_id,
+                None,
+                "covered half must not arm excerpt"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("ix-hover-excerpt").is_none(),
+            "covered half must not paint excerpt"
+        );
+
+        // Pointer in the visible bottom half below the toolbar cover.
+        let visible_pt = point(row_bounds.left() + px(4.0), (uncovered_top + row_bounds.bottom()) * 0.5);
+        vcx.simulate_mouse_move(visible_pt, None, Modifiers::default());
+        vcx.executor().advance_clock(
+            crate::shell_style::motion::INDEX_EXCERPT_HOVER + crate::shell_style::motion::FAST,
+        );
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert_eq!(
+                ix.hover.borrow().hover_excerpt_ix_id.as_deref(),
+                Some(target_id.as_str()),
+                "visible half must arm excerpt"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("ix-hover-excerpt").is_some(),
+            "visible half must paint excerpt"
+        );
+        let clip_bounds = vcx
+            .debug_bounds("ix-hover-clip")
+            .expect("index hover overlay clip bounds");
+        assert!(
+            f32::from(clip_bounds.top() - uncovered_top).abs() <= 1.0,
+            "index hover clip top must exclude toolbar cover: clip={clip_bounds:?} uncovered_top={uncovered_top:?}"
+        );
+
+        // Moving back up into the covered half of the same row clears hover and excerpt.
+        vcx.simulate_mouse_move(covered_pt, None, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let ix = ed.read(cx).index_view.as_ref().expect("index view");
+            assert_eq!(ix.hover.borrow().hover_row_ix_id, None, "re-entering cover clears hover");
+            assert_eq!(
+                ix.hover.borrow().hover_excerpt_ix_id,
+                None,
+                "re-entering cover clears excerpt"
+            );
+        });
+        assert!(
+            vcx.debug_bounds("ix-hover-excerpt").is_none(),
+            "excerpt must disappear when pointer moves under toolbar cover"
+        );
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn other_mouse_buttons_end_index_row_drag_without_dropping() {
+        use gpui::prelude::*;
+        use gpui::{Modifiers, MouseButton, size};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct Host(Entity<Editor>);
+        impl gpui::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                gpui::div().size_full().child(self.0.clone())
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "marklore-ix-drag-cancel-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let folder = dir.0.join("LibraryRoot");
+        std::fs::create_dir_all(&folder).unwrap();
+        let text = "# LibraryRoot\n\n- [Alpha](Alpha.md)\n- [Beta](Beta.md)\n";
+        std::fs::write(folder.join("Alpha.md"), "# Alpha\n").unwrap();
+        std::fs::write(folder.join("Beta.md"), "# Beta\n").unwrap();
+        let index_path = folder.join("_目录.md");
+        std::fs::write(&index_path, text).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            super::super::bind_keys(cx);
+        });
+        let (host, vcx) = cx.add_window_view(move |w, cx| {
+            let ed = crate::editor::state_tests::test_editor(index_path, text, cx);
+            ed.update(cx, |e, cx| {
+                e.index_view = Some(IndexViewState::new());
+                e.set_mode(crate::modes::Mode::Edit, w, cx);
+                sync_index_view(e, cx);
+            });
+            cx.observe(&ed, |_, _, cx| cx.notify()).detach();
+            Host(ed)
+        });
+        vcx.simulate_resize(size(px(900.0), px(400.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| host.read(cx).0.clone());
+
+        let row_bounds = |vcx: &mut gpui::VisualTestContext, title: &str| {
+            vcx.update(|_, cx| {
+                let ix = ed.read(cx).index_view.as_ref().expect("index view");
+                let id = ix
+                    .slots
+                    .iter()
+                    .find_map(|s| match s {
+                        IndexSlot::Entry(r) if r.title == title => Some(r.ix_id.clone()),
+                        _ => None,
+                    })
+                    .expect("row slot");
+                ix.shot_bounds
+                    .borrow()
+                    .rows
+                    .get(&id)
+                    .copied()
+                    .expect("row painted")
+            })
+        };
+        let alpha_center = row_bounds(vcx, "Alpha").center();
+        let beta_bounds = row_bounds(vcx, "Beta");
+        let beta_drop = point(beta_bounds.center().x, beta_bounds.bottom() - px(2.0));
+
+        // 1. Right click during a left drag ends the drag, opens the menu, and a left release drops nothing.
+        vcx.simulate_mouse_down(alpha_center, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(beta_drop, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.is_moving_index_row());
+            assert!(e.index_view.as_ref().and_then(|ix| ix.drag.as_ref()).and_then(|d| d.drop.as_ref()).is_some());
+        });
+        vcx.simulate_mouse_down(beta_drop, MouseButton::Right, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.index_view.as_ref().is_some_and(|ix| ix.drag.is_none()));
+            assert!(e.ctx_menu.is_some());
+            assert_eq!(e.file_text(), text);
+        });
+        vcx.simulate_mouse_up(beta_drop, MouseButton::Right, Modifiers::default());
+        vcx.simulate_mouse_up(beta_drop, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                assert_eq!(e.file_text(), text);
+                e.close_ctx_menu(false, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        // 2. Middle click during a left drag ends the drag without opening a menu or dropping.
+        vcx.simulate_mouse_down(alpha_center, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(beta_drop, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert!(ed.read(cx).is_moving_index_row()));
+        vcx.simulate_mouse_down(beta_drop, MouseButton::Middle, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            assert!(e.index_view.as_ref().is_some_and(|ix| ix.drag.is_none()));
+            assert!(e.ctx_menu.is_none());
+            assert_eq!(e.file_text(), text);
+        });
+        vcx.simulate_mouse_up(beta_drop, MouseButton::Middle, Modifiers::default());
+        vcx.simulate_mouse_up(beta_drop, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert_eq!(ed.read(cx).file_text(), text));
+
+        // 3. Control: an uninterrupted left drag drops Alpha after Beta.
+        vcx.simulate_mouse_down(alpha_center, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_move(beta_drop, MouseButton::Left, Modifiers::default());
+        vcx.simulate_mouse_up(beta_drop, MouseButton::Left, Modifiers::default());
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert_ne!(ed.read(cx).file_text(), text);
+        });
     }
 
     #[cfg(feature = "shot")]

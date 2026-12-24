@@ -213,8 +213,9 @@ pub(super) fn set_level_fold_anchor(this_ed: &Editor, owner: gpui::EntityId, anc
 
 /// The groups an outline +/- step moves (#T318): of the `targets` it folds
 /// (`closed`) or unfolds, those whose state changes, less any inside another
-/// such group (that group's clip carries them). In row order.
-pub(super) fn level_fold_moving(slots: &[IndexSlot], targets: &[(String, bool)], closed: bool) -> Vec<String> {
+/// such group (that group's clip carries them), in row order, together with
+/// the total number of changed groups including inner ones.
+pub(super) fn level_fold_moving(slots: &[IndexSlot], targets: &[(String, bool)], closed: bool) -> (Vec<String>, usize) {
     let h = slots::project_index_hierarchy(slots);
     let wanted: HashSet<&str> = targets.iter().map(|(k, _)| k.as_str()).collect();
     let changing: Vec<(usize, &EntryRowData)> = slots
@@ -227,26 +228,30 @@ pub(super) fn level_fold_moving(slots: &[IndexSlot], targets: &[(String, bool)],
             _ => None,
         })
         .collect();
+    let changed_count = changing.len();
     let keys: HashSet<&str> = changing.iter().map(|(_, r)| r.fold_key.as_str()).collect();
-    changing
+    let moving = changing
         .into_iter()
         .filter(|(i, _)| !h.has_ancestor_fold_key(*i, &keys))
         .map(|(_, r)| r.fold_key.clone())
-        .collect()
+        .collect();
+    (moving, changed_count)
 }
 
 /// Folds (`closed`) or unfolds the `moving` groups of an outline +/- step
 /// with a single group's motion (#T318); `change` sets the folds. A bulk
-/// level, reduced motion and scripts show the final state at once.
+/// level (`changed_count` over the limit, inner groups included), reduced
+/// motion and scripts show the final state at once.
 pub(super) fn fold_index_level(
     this_ed: &mut Editor,
     moving: &[String],
+    changed_count: usize,
     closed: bool,
     change: impl FnOnce(&mut Editor),
     cx: &mut Context<Editor>,
 ) {
     let owner = cx.entity_id();
-    let animate = crate::motion::enabled(cx) && !crate::motion::fold_is_bulk(moving.len());
+    let animate = crate::motion::enabled(cx) && !crate::motion::fold_is_bulk(changed_count);
     let key_of = |fk: &str| crate::motion::FoldKey::IndexGroup(fk.to_string());
     let mut reversing = Vec::new();
     let mut snaps = Vec::new();
@@ -1022,10 +1027,14 @@ pub(super) fn focused_entry_row(this_ed: &Editor) -> Option<&EntryRowData> {
     }
 }
 
+impl IndexViewState {
+    pub(crate) fn has_inline_edit(&self) -> bool {
+        self.title_edit.is_some() || self.new_page.is_some()
+    }
+}
+
 pub(super) fn index_has_inline_edit(this_ed: &Editor) -> bool {
-    this_ed.index_view.as_ref().is_some_and(|ix| {
-        ix.title_edit.is_some() || ix.new_page.is_some()
-    })
+    this_ed.index_view.as_ref().is_some_and(IndexViewState::has_inline_edit)
 }
 
 pub(super) fn cancel_index_inline_edits(this_ed: &mut Editor,
@@ -1479,9 +1488,11 @@ pub(super) fn index_drag_move(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut
 }
 
 pub(super) fn index_drag_end(this_ed: &mut Editor, pos: Point<Pixels>, cx: &mut Context<Editor>) {
-    if this_ed.is_generated_index() {
-        if let Some(ix) = &mut this_ed.index_view {
-            ix.drag = None;
+    if this_ed.is_generated_index() || this_ed.ctx_menu.is_some() {
+        if let Some(ix) = &mut this_ed.index_view
+            && ix.drag.take().is_some()
+        {
+            cx.notify();
         }
         return;
     }
@@ -2192,7 +2203,7 @@ pub(super) fn step_index_outline_target(
                 this_ed.list.scroll_to(next);
             }
             cx.notify();
-            window.refresh();
+            window.request_animation_frame();
         }
         crate::editor::OutlineStep::Repaint => {
             target.tries -= 1;
@@ -2200,7 +2211,7 @@ pub(super) fn step_index_outline_target(
             target.last_adjust_top = None;
             this_ed.outline_target = Some(target);
             cx.notify();
-            window.refresh();
+            window.request_animation_frame();
         }
         crate::editor::OutlineStep::ScrollToBlock => {
             target.tries -= 1;
@@ -2213,7 +2224,7 @@ pub(super) fn step_index_outline_target(
                 offset_in_item: offset,
             });
             cx.notify();
-            window.refresh();
+            window.request_animation_frame();
         }
     }
 }

@@ -16,7 +16,7 @@ use super::float_win::{
     self, DragKind, DragSession, FloatRect, PeekHistoryEntry, PinnedSessionRect, ResizeEdge,
 };
 use super::interact;
-use super::prep::{preview_name, preview_path_label};
+use super::prep::{preview_name, preview_name_with_heading, preview_path_label};
 use super::{NotePeek, PeekLocation};
 
 impl NotePeek {
@@ -527,16 +527,16 @@ impl NotePeek {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         if self.source_deleted {
-            return false;
+            return;
         }
         let Some(target) = self.active_path.clone() else {
-            return false;
+            return;
         };
         let (active_note, can_insert, _) = (self.host.active_note_info)(cx);
         if !can_insert {
-            return false;
+            return;
         }
         let href = float_win::relative_markdown_href(
             active_note.as_deref(),
@@ -545,7 +545,10 @@ impl NotePeek {
         );
         let label = self.title.clone();
         self.close_ctx_menu(cx);
-        (self.host.on_insert_link)(label, href, window, cx)
+        let cb = self.host.on_insert_link.clone();
+        window.defer(cx, move |w, cx| {
+            cb(label, href, w, cx);
+        });
     }
 
     pub(crate) fn on_paths_moved(&mut self, moves: &[(PathBuf, PathBuf)], cx: &mut Context<Self>) {
@@ -574,7 +577,8 @@ impl NotePeek {
         }
         let next = PathBuf::from(&next_s);
         self.active_path = Some(next.clone());
-        self.title = preview_name(&next);
+        let heading = self.loaded.as_ref().and_then(|l| marklore_core::breadcrumb::leading_h1_title(&l.doc));
+        self.title = preview_name_with_heading(&next, heading.as_deref());
         let rel = preview_path_label(&next, self.library_root.as_deref());
         self.path_label = if Path::new(&rel).is_absolute() {
             preview_name(&next)

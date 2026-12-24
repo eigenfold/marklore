@@ -34,7 +34,7 @@ pub(crate) enum AfterClose {
 }
 
 pub(crate) struct Confirmation {
-    pub(crate) ix: usize,
+    pub(crate) id: TabId,
     pub(crate) after: AfterClose,
 }
 
@@ -246,14 +246,9 @@ impl Shell {
             };
             let peek = {
                 let s = shell_ent.read(cx);
-                if (ev.keystroke.key == "escape" && s.file_drop_over)
-                    || s.has_l3_modal(cx)
-                    || !s.note_peek.read(cx).is_visible()
-                {
-                    None
-                } else {
-                    Some(s.note_peek.clone())
-                }
+                let pk = s.note_peek.read(cx);
+                let allowed = pk.is_visible() && !pk.has_modal() && (!s.has_l3_modal(cx) || pk.is_above_modal());
+                (!(ev.keystroke.key == "escape" && s.file_drop_over) && allowed).then(|| s.note_peek.clone())
             };
             let Some(pk) = peek else {
                 return;
@@ -306,7 +301,7 @@ impl Shell {
                     shell.activate(0, window, cx);
                 }
                 Err(msg) => {
-                    crate::log(&format!("open refused: {}: {msg}", display_path.display()));
+                    crate::log(&format!("open refused: {}: {msg}", marklore_core::paths::display_path(&display_path)));
                     shell.show_toast(msg, false, cx);
                     window.focus(&shell.focus, cx);
                 }
@@ -830,8 +825,7 @@ impl Shell {
             }
             return Ok(());
         }
-        let text = marklore_core::library::read_text_capped(&target)
-            .map_err(|e| format!("{}: {e}", target.display()))?;
+        let text = crate::diffview::read_standalone_file(&target)?;
         let editor = self.make_editor(target.clone(), text, None, cx);
         if let Some(a) = &anchor {
             editor.update(cx, |e, _| e.set_pending_heading(a.clone()));
@@ -1149,16 +1143,14 @@ impl Shell {
 
     pub(super) fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.accepting_input() || self.has_pending_save_close() || ix >= self.tabs.len() { return; }
+        let id = self.tabs[ix].id;
         if let Some(ed) = self.tabs[ix].editor().cloned() {
             // A keyboard close can arrive while a field still has focus.
             ed.update(cx, |e, cx| e.commit_before_leaving(window, cx));
-            if ed.read(cx).has_changes() {
-                self.confirm(ix, AfterClose::Tab, window, cx);
-            } else {
-                self.remove(ix, window, cx);
-            }
-        } else if self.tabs[ix].has_changes(cx) {
-            self.confirm(ix, AfterClose::Tab, window, cx);
+        }
+        let Some(ix) = self.index_of_tab(id) else { return };
+        if self.tabs[ix].has_changes(cx) {
+            self.confirm(id, AfterClose::Tab, window, cx);
         } else {
             self.remove(ix, window, cx);
         }
@@ -1167,6 +1159,11 @@ impl Shell {
     pub(crate) fn remove(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(previous) = self.active else { return };
         let closing_id = self.tabs[ix].id;
+        if self.pending.as_ref().is_some_and(|p| p.id == closing_id) {
+            self.pending = None;
+            self.message = None;
+            self.abort_save_close(true, true, window, cx);
+        }
         let closing_ed = self.tabs[ix].editor_id();
         let closing_group = crate::tabgroups::GroupedTab::group_id(&self.tabs[ix]).map(str::to_owned);
         let menu_had_focus = self
@@ -1226,14 +1223,14 @@ impl Shell {
         }
     }
 
-    pub(crate) fn confirm(&mut self, ix: usize, after: AfterClose, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn confirm(&mut self, id: TabId, after: AfterClose, window: &mut Window, cx: &mut Context<Self>) {
         self.tree_menu = None;
         self.tab_ext.menu = None;
         self.hide_tab_preview(None, cx);
         if let Some(editor) = self.editor() {
             editor.update(cx, |e, cx| e.begin_shell_modal(window, cx));
         }
-        self.pending = Some(Confirmation { ix, after });
+        self.pending = Some(Confirmation { id, after });
         self.message = None;
         self.dialog_focus.sync(true, &self.focus, window, cx);
         cx.notify();
@@ -1330,25 +1327,24 @@ impl Shell {
     pub(super) fn answer(&mut self, choice: Choice, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pending) = self.pending.take() else { return };
         self.message = None;
+        let Some(ix) = self.index_of_tab(pending.id) else {
+            return self.abort_save_close(true, true, window, cx);
+        };
         if matches!(choice, Choice::Save) {
-            if let Err(e) = self.hydrate_tab(pending.ix, window, cx) {
-                self.dialog_focus.sync(false, &self.focus, window, cx);
-                if let Some(editor) = self.editor() {
-                    editor.update(cx, |e, cx| e.set_shell_modal_open(false, cx));
-                }
+            if let Err(e) = self.hydrate_tab(ix, window, cx) {
+                self.abort_save_close(true, true, window, cx);
                 self.show_toast(e, false, cx);
+                return;
+            }
+            if self.tabs[ix].untitled {
+                self.abort_save_close(true, false, window, cx);
+                self.save_as_dialog(ix, Some(pending.after), window, cx);
                 return cx.notify();
             }
-            if self.tabs[pending.ix].untitled {
-                self.dialog_focus.sync(false, &self.focus, window, cx);
-                if let Some(editor) = self.editor() {
-                    editor.update(cx, |e, cx| e.set_shell_modal_open(false, cx));
-                }
-                self.save_as_dialog(pending.ix, Some(pending.after), window, cx);
-                return cx.notify();
-            }
-            let Some(ed_id) = self.tabs[pending.ix].editor_id() else { return };
-            let rename_heading = !self.tabs[pending.ix].editor().is_some_and(|e| e.read(cx).is_diff());
+            let Some(ed_id) = self.tabs[ix].editor_id() else {
+                return self.abort_save_close(true, true, window, cx);
+            };
+            let rename_heading = !self.tabs[ix].editor().is_some_and(|e| e.read(cx).is_diff());
             self.enqueue_save_editor(
                 ed_id,
                 rename_heading,
@@ -1358,28 +1354,20 @@ impl Shell {
             );
             return cx.notify();
         }
-        self.dialog_focus.sync(false, &self.focus, window, cx);
-        if let Some(editor) = self.editor() {
-            editor.update(cx, |e, cx| e.set_shell_modal_open(false, cx));
-        }
         if matches!(choice, Choice::Cancel) {
-            self.disk.closing = false;
-            self.disk.quit_after_close = false;
-            self.disk.closing_session = None;
-            self.tab_ext.pending_batch_close.clear();
-            self.restore_focus(window, cx);
-            return cx.notify();
+            return self.abort_save_close(true, true, window, cx);
         }
+        self.abort_save_close(true, false, window, cx);
         match pending.after {
             AfterClose::Tab => {
-                self.remove(pending.ix, window, cx);
+                self.remove(ix, window, cx);
                 self.continue_batch_close(window, cx);
             }
             AfterClose::Window => {
-                let path = self.tabs[pending.ix].path.clone();
-                let untitled = self.tabs[pending.ix].untitled;
+                let path = self.tabs[ix].path.clone();
+                let untitled = self.tabs[ix].untitled;
                 self.clear_closing_draft(&path, untitled);
-                self.remove(pending.ix, window, cx);
+                self.remove(ix, window, cx);
                 if self.request_window_close(window, cx) {
                     self.finish_window_close(window, cx);
                 }
@@ -2060,7 +2048,7 @@ impl Shell {
             && !self.overlay_docks.iter().any(|cell| cell.get().is_some_and(|b| b.contains(&pos)))
     }
 
-    pub(crate) fn has_l3_modal(&self, cx: &gpui::App) -> bool {
+    pub(crate) fn has_shell_modal(&self, cx: &gpui::App) -> bool {
         self.pending.is_some()
             || self.disk.quit_prompt.is_some()
             || self.showcase.has_prompt()
@@ -2068,10 +2056,11 @@ impl Shell {
             || self.tab_ext.group_dialog.is_some()
             || self.multi_export.is_some()
             || self.note_peek.read(cx).has_modal()
-            || self
-                .tree_dialog
-                .as_ref()
-                .is_some_and(|d| !matches!(d, TreeDialog::NamePrompt { .. }))
+            || self.tree_dialog.as_ref().is_some_and(|d| !matches!(d, TreeDialog::NamePrompt { .. }))
+    }
+
+    pub(crate) fn has_l3_modal(&self, cx: &gpui::App) -> bool {
+        self.has_shell_modal(cx)
             || self.editor().is_some_and(|ed| {
                 let e = ed.read(cx);
                 e.modal_dialog.is_some() || e.backlinks.repair_dialog.is_some()
@@ -2887,25 +2876,15 @@ impl Render for Shell {
             if let Some(preview) = self.render_tab_preview(window, cx) {
                 shell = shell.child(preview);
             }
-            let peek_visible = {
-                let pk = self.note_peek.read(cx);
-                pk.is_visible() && !pk.is_above_modal()
-            };
-            if peek_visible
-                && let Some(preview) = crate::linkpreview::render_peek_card(&self.note_peek, window, cx)
-            {
-                shell = shell.child(preview);
-            }
-        } else {
-            let peek_visible = {
-                let pk = self.note_peek.read(cx);
-                pk.is_visible() && pk.is_above_modal()
-            };
-            if peek_visible
-                && let Some(preview) = crate::linkpreview::render_peek_card(&self.note_peek, window, cx)
-            {
-                shell = shell.child(preview);
-            }
+        }
+        let peek_visible = {
+            let pk = self.note_peek.read(cx);
+            pk.is_visible() && (!self.has_l3_modal(cx) || (pk.is_above_modal() && !pk.has_modal()))
+        };
+        if peek_visible
+            && let Some(preview) = crate::linkpreview::render_peek_card(&self.note_peek, window, cx)
+        {
+            shell = shell.child(preview);
         }
         if let Some(toast) = self.render_shell_toast(cx) {
             shell = shell.child(toast);
@@ -2920,8 +2899,8 @@ impl Render for Shell {
             shell = shell.child(self.build_quit_dialog(&quit_prompt, cx).render(&self.dialog_focus));
         } else if let Some(showcase_dlg) = self.render_showcase_dialog(cx) {
             shell = shell.child(showcase_dlg);
-        } else if let Some(pending) = &self.pending {
-            shell = shell.child(self.prompt(pending.ix, cx));
+        } else if let Some(ix) = self.pending.as_ref().and_then(|p| self.index_of_tab(p.id)) {
+            shell = shell.child(self.prompt(ix, cx));
         } else if let Some(tree_dlg) = self.render_tree_dialog(cx) {
             shell = shell.child(tree_dlg);
         } else if let Some(panel) = &self.settings_panel {

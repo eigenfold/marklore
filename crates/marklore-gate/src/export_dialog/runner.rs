@@ -16,8 +16,8 @@ use marklore_core::i18n::{t, t_plural, tf};
 
 use crate::export::{
     export_multi_to_file, export_multi_to_folder, export_multi_to_pdf, export_multi_to_zip,
-    export_note_to_file, export_note_to_pdf, export_options_for, pdf_print::find_chromium,
-    render_multi_pdf_html, render_pdf_html, LiveNote,
+    export_note_to_file, export_note_to_pdf, export_options_for, export_options_for_index_title,
+    pdf_print::find_chromium, render_multi_pdf_html, render_pdf_html, LiveNote,
 };
 use crate::export_ui::{
     ExportAction, finalize_export_path, finalize_export_path_ext, pick_export_folder_scripted,
@@ -201,8 +201,8 @@ impl MultiExportDialog {
         )
     }
 
-    fn build_single_export_options(&self, note_path: Option<&Path>, folded: HashSet<usize>) -> ExportOptions {
-        let mut export = export_options_for(note_path, &self.settings, self.dpr);
+    fn build_single_export_options(&self, note_path: Option<&Path>, title: &str, folded: HashSet<usize>) -> ExportOptions {
+        let mut export = export_options_for_index_title(note_path, Some(title), &self.settings, self.dpr);
         export.toc = self.include_toc;
         export.interactive_folds = self.effective_interactive_folds();
         export.pdf_expand_folds = self.pdf_expand_folds;
@@ -291,6 +291,7 @@ impl MultiExportDialog {
             MultiExportSource::SingleNote { note_path, title, .. } => note_path
                 .as_deref()
                 .filter(|p| !p.as_os_str().is_empty())
+                .filter(|p| marklore_core::library::index_page_name(p, None).is_none())
                 .and_then(Path::file_stem)
                 .map(|s| s.to_string_lossy().into_owned())
                 .filter(|s| !s.is_empty())
@@ -325,7 +326,7 @@ impl MultiExportDialog {
                 OutputKind::Pdf => {
                     let chromium = find_chromium()
                         .ok_or_else(|| t("找不到可用的 PDF 导出浏览器").to_string())?;
-                    let opts = self.build_single_export_options(note_path.as_deref(), folded);
+                    let opts = self.build_single_export_options(note_path.as_deref(), &title, folded);
                     return export_note_to_pdf(&chromium, &markdown, dest, &opts, &self.open_note_paths)
                         .map(|r| MultiExportSyncSummary {
                             bytes: r.html.len(),
@@ -338,7 +339,7 @@ impl MultiExportDialog {
                         .map_err(|e| e.0);
                 }
                 OutputKind::SingleHtml => {
-                    let opts = self.build_single_export_options(note_path.as_deref(), folded);
+                    let opts = self.build_single_export_options(note_path.as_deref(), &title, folded);
                     return export_note_to_file(&markdown, dest, &opts, &self.open_note_paths)
                         .map(|r| MultiExportSyncSummary {
                             bytes: r.html.len(),
@@ -483,8 +484,8 @@ impl MultiExportDialog {
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub(crate) fn export_pdf_html_sync_to_path(&self, dest: &Path) -> Result<MultiExportSyncSummary, String> {
         let interactive = self.effective_interactive_folds();
-        if let Some((note_path, _, markdown, folded)) = self.single_note_payload() {
-            let opts = self.build_single_export_options(note_path.as_deref(), folded);
+        if let Some((note_path, title, markdown, folded)) = self.single_note_payload() {
+            let opts = self.build_single_export_options(note_path.as_deref(), &title, folded);
             let res = render_pdf_html(&markdown, &opts).map_err(|e| e.0)?;
             marklore_core::export::validate_and_write_html(dest, &res.html, &self.open_note_paths)
                 .map_err(|e| e.0)?;
@@ -819,7 +820,7 @@ impl MultiExportDialog {
         let interactive = self.effective_interactive_folds();
         let single_opts = single_payload
             .as_ref()
-            .map(|(p, _, _, folded)| self.build_single_export_options(p.as_deref(), folded.clone()));
+            .map(|(p, title, _, folded)| self.build_single_export_options(p.as_deref(), title, folded.clone()));
         let multi_plan = if let Some((note_path, title, md, folded)) = &single_payload {
             single_note_plan(note_path.clone(), title.clone(), md.clone(), folded.clone())
         } else {

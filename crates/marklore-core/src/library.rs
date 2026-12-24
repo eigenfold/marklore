@@ -21,6 +21,13 @@ pub struct Entry {
     pub page_count: Option<usize>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadableEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub error: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct FolderListing {
     pub entries: Vec<Entry>,
@@ -33,6 +40,8 @@ pub struct FolderListing {
     /// The child folders this folder's own index lists: their rows show a
     /// page count.
     pub listed_folders: HashSet<PathBuf>,
+    /// Entries whose metadata could not be read while listing the folder.
+    pub unreadable: Vec<UnreadableEntry>,
 }
 
 /// An entry of a folder's index as its badge of missing entries checks it:
@@ -77,6 +86,7 @@ fn missing_links(links: &[IndexLink]) -> usize {
 
 const INDEX_NAMES: [&str; 2] = ["_目录.md", "SUMMARY.md"];
 const META_READ_BYTES: u64 = 4 * 1024;
+const META_READ_MAX_BYTES: u64 = 64 * 1024;
 
 pub fn hidden(name: &str) -> bool {
     name.starts_with('.') || name == "node_modules"
@@ -842,16 +852,49 @@ pub fn folder_page_count(folder: &Path) -> Option<usize> {
     folder_meta(folder, true).0
 }
 
-/// Leading `#` heading of a file, reading only the start (`META_READ_BYTES`).
-/// Returns `None` for non-files, links, unreadable files, or files without a leading heading.
+fn needs_more_for_heading(buf: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(buf);
+    let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    if crate::properties::has_unclosed_front(body) {
+        return true;
+    }
+    let after_front = crate::properties::split_front(body).map_or(0, |front| front.close_end);
+    // The last line may be cut off, and a heading may need the line below it.
+    let lines: Vec<&str> = body[after_front..].split('\n').collect();
+    let complete = lines.len() - 1;
+    let first = lines[..complete].iter().position(|line| !line.trim().is_empty()).unwrap_or(complete);
+    first + 1 >= complete
+}
+
+fn read_meta_prefix(file: &mut File) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let max = META_READ_MAX_BYTES as usize;
+    let mut limit = META_READ_BYTES as usize;
+    loop {
+        let want = limit.saturating_sub(buf.len());
+        if want == 0 {
+            break;
+        }
+        let before = buf.len();
+        Read::by_ref(file).take(want as u64).read_to_end(&mut buf)?;
+        if buf.len() - before < want || buf.len() >= max || !needs_more_for_heading(&buf) {
+            break;
+        }
+        limit = (limit * 2).min(max);
+    }
+    Ok(buf)
+}
+
+/// Leading `#` heading of a file, reading in bounded steps from `META_READ_BYTES`
+/// up to `META_READ_MAX_BYTES`. Returns `None` for non-files, links, unreadable
+/// files, or files without a leading heading in that prefix.
 pub fn file_leading_heading(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
     if link(&meta) || !meta.is_file() {
         return None;
     }
-    let file = File::open(path).ok()?;
-    let mut buf = Vec::new();
-    file.take(META_READ_BYTES).read_to_end(&mut buf).ok()?;
+    let mut file = File::open(path).ok()?;
+    let buf = read_meta_prefix(&mut file).ok()?;
     heading(&String::from_utf8_lossy(&buf))
 }
 
@@ -875,6 +918,40 @@ pub fn folder_heading(folder: &Path) -> Option<String> {
 /// (as a folder's `label` in a listing). Reads only the start of the index.
 pub fn folder_label(folder: &Path) -> String {
     folder_heading(folder).unwrap_or_else(|| path_display_name(folder))
+}
+
+/// Display name for an index page (`_目录.md`, `SUMMARY.md`): its leading
+/// heading if non-empty, else its parent folder's display name. Returns `None`
+/// for non-index files or when neither a heading nor a parent folder name exists.
+pub fn index_page_name(path: &Path, heading: Option<&str>) -> Option<String> {
+    if !path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(crate::treeops::is_index_name)
+    {
+        return None;
+    }
+    if let Some(h) = heading.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(h.to_string());
+    }
+    path.parent()
+        .map(path_display_name)
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// Display name for an index page on disk, reading its leading heading in
+/// bounded steps via [`file_leading_heading`]. Returns `None` for non-index
+/// files or when neither a heading nor a parent folder name exists.
+pub fn index_page_label(path: &Path) -> Option<String> {
+    if !path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(crate::treeops::is_index_name)
+    {
+        return None;
+    }
+    let h = file_leading_heading(path);
+    index_page_name(path, h.as_deref())
 }
 
 /// The folder a local link on an index page in `base` points to, at any
@@ -970,7 +1047,15 @@ fn child_folder_row(
     };
     let small = file.metadata().is_ok_and(|m| m.len() <= LARGE_INDEX_BYTES);
     let mut buf = Vec::new();
-    let read = if small { file.read_to_end(&mut buf) } else { file.take(META_READ_BYTES).read_to_end(&mut buf) };
+    let read = if small {
+        file.read_to_end(&mut buf)
+    } else {
+        read_meta_prefix(&mut file).map(|b| {
+            let n = b.len();
+            buf = b;
+            n
+        })
+    };
     if read.is_err() {
         return (count.then(|| folder_item_count(folder)).flatten(), None, Some((name, 0)));
     }
@@ -978,7 +1063,7 @@ fn child_folder_row(
     // size, as [`folder_heading`] reads it, so growing past the large size
     // keeps it (#T331); a listed one's from the whole small index.
     let start_heading = |bytes: &[u8]| {
-        let end = bytes.len().min(META_READ_BYTES as usize);
+        let end = bytes.len().min(META_READ_MAX_BYTES as usize);
         heading(&String::from_utf8_lossy(&bytes[..end]))
     };
     match String::from_utf8(buf) {
@@ -1065,6 +1150,15 @@ pub fn list_with_diffs_and_extras(
     folder: &Path,
     other_formats: bool,
 ) -> io::Result<FolderListing> {
+    list_with_diffs_and_extras_with_meta(root, folder, other_formats, |path| fs::symlink_metadata(path))
+}
+
+fn list_with_diffs_and_extras_with_meta(
+    root: &Path,
+    folder: &Path,
+    other_formats: bool,
+    mut stat: impl FnMut(&Path) -> io::Result<fs::Metadata>,
+) -> io::Result<FolderListing> {
     let relative = folder.strip_prefix(root).map_err(io::Error::other)?;
     let folder = resolve(root, relative)?;
     struct PendingItem {
@@ -1075,13 +1169,22 @@ pub fn list_with_diffs_and_extras(
         is_extra_note: bool,
     }
     let mut pending = Vec::new();
+    let mut unreadable = Vec::new();
     let mut dir_names = HashSet::new();
     for item in fs::read_dir(folder)? {
         let item = item?;
         let name = item.file_name().to_string_lossy().into_owned();
         let path = item.path();
         if hidden(&name) { continue; }
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        let meta = match stat(&path) {
+            Ok(meta) => meta,
+            // Deleted since the folder was read.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                unreadable.push(UnreadableEntry { name, path, error: err.to_string() });
+                continue;
+            }
+        };
         let is_dir = meta.is_dir();
         let is_file = meta.is_file();
         let is_md = is_file && note(&path);
@@ -1158,11 +1261,7 @@ pub fn list_with_diffs_and_extras(
                 listed_folders.insert(item.path.clone());
             }
         } else if !item.diff {
-            let mut buf = Vec::new();
-            if File::open(&item.path)
-                .and_then(|f| f.take(META_READ_BYTES).read_to_end(&mut buf))
-                .is_ok()
-            {
+            if let Ok(buf) = File::open(&item.path).and_then(|mut f| read_meta_prefix(&mut f)) {
                 let text = String::from_utf8_lossy(&buf);
                 label = heading(&text);
                 let lower = item.name.to_lowercase();
@@ -1196,7 +1295,7 @@ pub fn list_with_diffs_and_extras(
     }
     order(&mut entries, index.as_ref().map(|(n,s)| (n.as_str(), s.as_str())));
     extra_notes.sort_by(|a, b| name_order(&a.name, &b.name));
-    Ok(FolderListing { entries, extra_notes, child_indexes, child_index_links, listed_folders })
+    Ok(FolderListing { entries, extra_notes, child_indexes, child_index_links, listed_folders, unreadable })
 }
 
 #[cfg(test)]
@@ -1459,7 +1558,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let sub = dir.join("sub");
         fs::create_dir_all(&sub).unwrap();
-        for (front, title) in [(100, "Sub Heading"), (5 * 1024, "sub")] {
+        for (front, title) in [
+            (100, "Sub Heading"),
+            (5 * 1024, "Sub Heading"),
+            (META_READ_MAX_BYTES as usize + 1024, "sub"),
+        ] {
             let mut text = String::from("---\n");
             while text.len() < front {
                 text.push_str("note: a line of front matter\n");
@@ -1468,7 +1571,8 @@ mod tests {
             fs::write(sub.join("SUMMARY.md"), &text).unwrap();
             let small = folder_row_meta(&sub, false).label;
             assert_eq!(small, folder_label(&sub), "{front}");
-            while (text.len() as u64) <= LARGE_INDEX_BYTES {
+            let target_len = (text.len() as u64 + 4096).max(LARGE_INDEX_BYTES + 1);
+            while (text.len() as u64) <= target_len {
                 text.push_str("Body text that is not a list entry.\n");
             }
             fs::write(sub.join("SUMMARY.md"), &text).unwrap();
@@ -1826,11 +1930,11 @@ mod tests {
     #[test]
     fn save_note_handles_verbatim_root_and_plain_path() {
         assert_eq!(
-            relative_to_root(Path::new("//?/Lib"), Path::new("Lib/Sub/a.md")).unwrap(),
+            relative_to_root(Path::new("//?/C:/Lib"), Path::new("C:/Lib/Sub/a.md")).unwrap(),
             PathBuf::from("Sub/a.md")
         );
         assert_eq!(
-            relative_to_root(Path::new("Lib"), Path::new("//?/Lib/a.md")).unwrap(),
+            relative_to_root(Path::new("C:/Lib"), Path::new("//?/C:/Lib/a.md")).unwrap(),
             PathBuf::from("a.md")
         );
         #[cfg(windows)]
@@ -2524,6 +2628,115 @@ mod tests {
         let note = lib.join("folder").join("SUMMARY.md");
         assert_eq!(file_leading_heading(&note).as_deref(), Some("Outside"));
         assert_eq!(leading_heading_in(Some(&lib), &note), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_leading_heading_reads_past_4kib_frontmatter_in_bounded_steps() {
+        let dir = std::env::temp_dir().join(format!("marklore-file-heading-long-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_front = |min_len: usize, title: &str| {
+            let mut text = String::from("---\n");
+            while text.len() < min_len {
+                text.push_str("meta: a line of front matter\n");
+            }
+            text.push_str(&format!("---\n\n# {title}\n\n- [A](a.md)\n"));
+            text
+        };
+
+        let fm_6k = dir.join("fm6k.md");
+        fs::write(&fm_6k, make_front(6 * 1024, "Heading After 6K")).unwrap();
+        assert_eq!(file_leading_heading(&fm_6k).as_deref(), Some("Heading After 6K"));
+
+        let fm_20k = dir.join("fm20k.md");
+        fs::write(&fm_20k, make_front(20 * 1024, "Heading After 20K")).unwrap();
+        assert_eq!(file_leading_heading(&fm_20k).as_deref(), Some("Heading After 20K"));
+
+        let fm_over = dir.join("fmover.md");
+        fs::write(&fm_over, make_front(META_READ_MAX_BYTES as usize + 2048, "Too Far")).unwrap();
+        assert_eq!(file_leading_heading(&fm_over), None);
+
+        let large = dir.join("large.md");
+        let mut text = String::from("# Early Heading\n\n");
+        while text.len() < 128 * 1024 {
+            text.push_str("Body text line for large file prefix check.\n");
+        }
+        fs::write(&large, &text).unwrap();
+        let mut file = File::open(&large).unwrap();
+        let buf = read_meta_prefix(&mut file).unwrap();
+        assert_eq!(buf.len() as u64, META_READ_BYTES);
+        assert_eq!(heading(&String::from_utf8_lossy(&buf)).as_deref(), Some("Early Heading"));
+        assert_eq!(file_leading_heading(&large).as_deref(), Some("Early Heading"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_page_name_and_label_use_heading_then_folder() {
+        let dir = std::env::temp_dir().join(format!("marklore-index-page-label-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let titled = dir.join("Titled");
+        let plain_dir = dir.join("Plain");
+        let md_folder = dir.join("notes.md");
+        fs::create_dir_all(&titled).unwrap();
+        fs::create_dir_all(&plain_dir).unwrap();
+        fs::create_dir_all(&md_folder).unwrap();
+
+        let titled_idx = titled.join("_目录.md");
+        let plain_idx = plain_dir.join("_目录.md");
+        let summary_idx = plain_dir.join("SUMMARY.md");
+        let md_folder_idx = md_folder.join("_目录.md");
+        fs::write(&titled_idx, "# Custom Title\n\n- [A](a.md)\n").unwrap();
+        fs::write(&plain_idx, "- [A](a.md)\n").unwrap();
+        fs::write(&summary_idx, "- [A](a.md)\n").unwrap();
+        fs::write(&md_folder_idx, "- [A](a.md)\n").unwrap();
+
+        assert_eq!(index_page_name(&titled_idx, Some("  Explicit  ")).as_deref(), Some("Explicit"));
+        assert_eq!(index_page_name(&titled_idx, Some("   ")).as_deref(), Some("Titled"));
+        assert_eq!(index_page_name(&titled_idx, None).as_deref(), Some("Titled"));
+        assert_eq!(index_page_name(Path::new(r"\\?\UNC\srv\share\_目录.md"), None).as_deref(), Some("share"));
+        assert_eq!(index_page_name(Path::new("_目录.md"), None), None);
+        assert_eq!(index_page_name(Path::new("Guide/intro.md"), Some("Intro")), None);
+
+        assert_eq!(index_page_label(&titled_idx).as_deref(), Some("Custom Title"));
+        assert_eq!(index_page_label(&plain_idx).as_deref(), Some("Plain"));
+        assert_eq!(index_page_label(&summary_idx).as_deref(), Some("Plain"));
+        assert_eq!(index_page_label(&md_folder_idx).as_deref(), Some("notes.md"));
+        assert_eq!(index_page_label(Path::new("Guide/intro.md")), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_metadata_is_reported_instead_of_silently_dropped() {
+        let dir = std::env::temp_dir().join(format!("marklore-unreadable-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let kept = dir.join("kept.md");
+        let blocked = dir.join("blocked.md");
+        fs::write(&kept, "# Kept\n").unwrap();
+        fs::write(&blocked, "# Blocked\n").unwrap();
+        fs::write(dir.join("gone.md"), "# Gone\n").unwrap();
+
+        let listing = list_with_diffs_and_extras_with_meta(&dir, &dir, false, |path| {
+            if path.file_name().and_then(|n| n.to_str()) == Some("blocked.md") {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+            } else if path.file_name().and_then(|n| n.to_str()) == Some("gone.md") {
+                Err(io::ErrorKind::NotFound.into())
+            } else {
+                fs::symlink_metadata(path)
+            }
+        })
+        .unwrap();
+
+        let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["kept.md"]);
+        assert_eq!(listing.unreadable.len(), 1);
+        assert_eq!(listing.unreadable[0].name, "blocked.md");
+        assert!(listing.unreadable[0].error.contains("denied"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

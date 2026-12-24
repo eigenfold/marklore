@@ -91,7 +91,7 @@ pub(crate) fn quit_prompt_spec(prompt: &QuitPrompt) -> QuitPromptSpec {
 }
 
 pub fn session_path() -> PathBuf {
-    crate::desktop::data_path("marklore-gate.session")
+    crate::desktop::data_path(marklore_core::data_dir::SESSION_FILE)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1055,6 +1055,11 @@ impl Shell {
         );
         match res {
             Ok(plan) => {
+                // An undo matching the last completed snapshot must still
+                // supersede a move whose write is in flight.
+                if plan.is_some() {
+                    self.disk.session_written.clear();
+                }
                 self.disk.draft_over_cap = over_cap;
                 Ok(plan)
             }
@@ -1091,8 +1096,10 @@ impl Shell {
         clear_debounce: bool,
     ) -> bool {
         let Ok(prepared) = this.update(cx, |shell, cx| {
-            if clear_debounce {
-                shell.disk.session_debounce = None;
+            if clear_debounce && let Some(task) = shell.disk.session_debounce.take() {
+                // The timer has fired. Dropping its task here would cancel
+                // the save when it yields to the background writer.
+                task.detach();
             }
             if shell.disk.closing {
                 return None;
@@ -1311,7 +1318,7 @@ impl Shell {
         ix
     }
 
-    fn make_lazy_tab(
+    pub(crate) fn make_lazy_tab(
         &self,
         path: PathBuf,
         state: TabState,
@@ -1402,7 +1409,7 @@ impl Shell {
         let path = self.tabs[ix].path.clone();
         if st.generated {
             if !path.is_dir() {
-                return Err(tf!("{}: 文件夹不存在", path.display()));
+                return Err(tf!("{}: 文件夹不存在", marklore_core::paths::display_path(&path)));
             }
             let lib_root = self.tree_root_for(&path).map(Path::to_owned);
             let title = path
@@ -1496,7 +1503,7 @@ impl Shell {
             crate::diffview::read_library_file(&root, &path)?
         } else {
             marklore_core::library::read_text_capped(&path)
-                .map_err(|e| format!("{}: {e}", path.display()))?
+                .map_err(|e| format!("{}: {e}", marklore_core::paths::display_path(&path)))?
         };
         let ed = self.make_editor(path.clone(), text, lib_root, cx);
         self.install_hydrated_editor(ix, path, ed.clone(), false, cx);
@@ -1538,6 +1545,10 @@ impl Shell {
             match self.hydrate_tab(ix, window, cx) {
                 Ok(_) => return Some(ix),
                 Err(err) => {
+                    if self.tabs[ix].lazy_state().is_some_and(|st| st.file_draft.is_some()) {
+                        self.show_toast(err, false, cx);
+                        return None;
+                    }
                     let closing_group =
                         crate::tabgroups::GroupedTab::group_id(&self.tabs[ix]).map(str::to_owned);
                     self.show_toast(err, false, cx);
@@ -3129,6 +3140,32 @@ mod tests {
             &[PathBuf::from(r"D:\lib")],
             |_| false,
         ));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn undo_before_the_move_write_finishes_still_saves_the_original_tab_path() {
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, "settings.json".into(), None, false);
+        shell.update(&mut cx, |s, _, cx| {
+            let path = PathBuf::from("old.md");
+            let ed = crate::editor::state_tests::test_editor(path.clone(), "text\n", cx);
+            s.insert_tab(path, ed, false, cx);
+            let original = s.capture_session(cx).unwrap().encode();
+            s.disk.session_written = original.clone();
+            assert!(s.prepare_session_write(MAX_SESSION_BYTES, cx).unwrap().is_none());
+
+            for (from, to) in [("old.md", "new.md"), ("new.md", "old.md")] {
+                crate::treedialogs::remap_tabs_for_moves(
+                    s, &[(from.into(), to.into())], &Default::default(), &HashSet::new(), cx,
+                );
+                let plan = s.prepare_session_write(MAX_SESSION_BYTES, cx).unwrap().unwrap();
+                assert_eq!(Session::decode(&plan.text).unwrap().tabs[0].path, PathBuf::from(to));
+                if to == "old.md" {
+                    assert_eq!(plan.text, original);
+                }
+            }
+        }).unwrap();
     }
 
     #[test]

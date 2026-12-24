@@ -32,11 +32,12 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, CursorStyle, Div, ElementId, FocusHandle, Hsla, KeyBinding,
-    Bounds, GlobalElementId, InspectorElementId, LayoutId, MouseButton, Pixels, SharedString,
+    Bounds, GlobalElementId, InspectorElementId, KeyDownEvent, Keystroke, LayoutId, MouseButton, Pixels, SharedString,
     Stateful, Window, actions, deferred, div, px,
 };
 
 use crate::ctxmenu::{ListEdge, ListStep, step_list_cursor};
+use crate::floating::{BoundsCell, record_bounds};
 use crate::shell_style::space;
 use crate::smooth_scroll::{SmoothScroller, bring_into_view_shift, wheel_for_scroller};
 
@@ -433,6 +434,7 @@ pub struct Dialog {
     title: Option<AnyElement>,
     description: Option<SharedString>,
     footer: Option<AnyElement>,
+    bounds: Option<BoundsCell>,
     children: Vec<AnyElement>,
     close: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
     escape: Option<Box<dyn Fn(&mut Window, &mut App)>>,
@@ -473,6 +475,7 @@ impl Dialog {
             title: None,
             description: None,
             footer: None,
+            bounds: None,
             children: Vec::new(),
             close: None,
             escape: None,
@@ -496,6 +499,13 @@ impl Dialog {
 
     pub(crate) fn header(mut self, el: impl IntoElement) -> Self {
         self.title = Some(el.into_any_element());
+        self
+    }
+
+    /// Stores where the card was painted in `cell`. A child cannot do this: it
+    /// is laid out in a row of its own.
+    pub(crate) fn record_bounds(mut self, cell: BoundsCell) -> Self {
+        self.bounds = Some(cell);
         self
     }
 
@@ -560,6 +570,63 @@ impl Dialog {
     }
 }
 
+/// A control's absolute child lives only while that control has focus. The
+/// parent id distinguishes stops that share the card's GPUI focus handle.
+pub(crate) fn focus_target(focused: bool) -> Option<impl IntoElement> {
+    focus_target_for(focused, Some(()))
+}
+
+/// A choice can change or a popup reopen without leaving its control. A
+/// closed popup (None) must not pull its anchor back after a wheel turn.
+pub(crate) fn focus_target_for<T: PartialEq + 'static>(
+    focused: bool,
+    value: Option<T>,
+) -> Option<impl IntoElement> {
+    focused.then(|| focus_marker(value, |bounds, _, _| bounds))
+}
+
+/// Keep the cursor on the well: a virtual row can disappear and reappear
+/// under the wheel without a focus move. Read the offset after the inner
+/// list has revealed its row. On entry show the whole list if it fits.
+pub(crate) fn list_focus_target(
+    cursor: usize,
+    scroll: gpui::UniformListScrollHandle,
+    row_height: Pixels,
+) -> impl IntoElement {
+    focus_marker(Some(cursor), move |well, entered, window| {
+        if entered && well.size.height <= window.content_mask().bounds.size.height {
+            return well;
+        }
+        let state = scroll.0.borrow();
+        let mut row = state.base_handle.bounds();
+        row.origin.y += state.base_handle.offset().y + row_height * cursor;
+        row.size.height = row_height;
+        row
+    })
+}
+
+fn focus_marker<T: PartialEq + 'static>(
+    value: Option<T>,
+    target: impl FnOnce(Bounds<Pixels>, bool, &Window) -> Bounds<Pixels> + 'static,
+) -> impl IntoElement {
+    gpui::canvas(move |bounds, window, _| {
+        window.with_global_id("dialog-focus".into(), |id, w| {
+            w.with_element_state(id, |previous: Option<Option<T>>, w| {
+                let entered = previous.is_none();
+                if w.last_input_was_keyboard()
+                    && (entered || (value.is_some() && previous.as_ref() != Some(&value)))
+                {
+                    // A picker's initial selection must not displace its
+                    // newly focused filter. Later arrows move only the row.
+                    let reveal = w.take_autoscroll().unwrap_or_else(|| target(bounds, entered, w));
+                    w.request_autoscroll(reveal);
+                }
+                ((), value)
+            });
+        });
+    }, |_, _, _, _| {}).absolute().inset_0()
+}
+
 // Let flex size the controls first. The scrollbar and smooth wheel share one ListState
 // for the resulting column, including any overflow below the last flexible row.
 struct DialogBody {
@@ -599,6 +666,7 @@ impl Element for DialogBody {
         // The single row gives ListState the exact extent of the laid-out column.
         // Register its wheel before the controls so a nested list gets the event first.
         let mut viewport = div().w(bounds.size.width).h(bounds.size.height)
+            .debug_selector(|| "dialog-body".into())
             .child(gpui::list(list.clone(), move |_, _, _| div().h(height).into_any_element()).absolute().inset_0())
             .child(wheel_for_scroller("dialog-wheel", list.clone(), smooth.clone(), None))
             .child(bar.render(list.clone(), crate::theme::palette().ink, smooth.clone()))
@@ -611,7 +679,8 @@ impl Element for DialogBody {
             });
         });
         if let Some(target) = window.take_autoscroll() {
-            let dy = bring_into_view_shift(target.top(), target.bottom(), bounds.top(), bounds.bottom(), px(space::S1));
+            let margin = px(space::S1).min(((bounds.size.height - target.size.height) / 2.0).max(Pixels::ZERO));
+            let dy = bring_into_view_shift(target.top(), target.bottom(), bounds.top(), bounds.bottom(), margin);
             let next = (offset + dy).clamp(Pixels::ZERO, height - bounds.size.height);
             smooth.cancel();
             if next != offset {
@@ -638,6 +707,7 @@ impl RenderOnce for Dialog {
             title,
             description,
             footer,
+            bounds,
             mut children,
             close,
             escape,
@@ -690,6 +760,10 @@ impl RenderOnce for Dialog {
             d
         });
 
+        if let Some(cell) = bounds {
+            card = card.relative().child(record_bounds(cell, None));
+        }
+
         if let Some(on_close) = close {
             let hover_bg = p.hover;
             card = card.relative().child(
@@ -718,11 +792,28 @@ impl RenderOnce for Dialog {
                         accept(window, cx);
                     }
                 })
-                .on_key_down(|_, _, cx| cx.stop_propagation());
+                .on_key_down(keep_commands_inside);
         }
 
         card.style().refine(&caller);
         card
+    }
+}
+
+/// Whether pressing `key` types text into a focused field.
+fn types_text(key: &Keystroke) -> bool {
+    let m = &key.modifiers;
+    // Ctrl with Alt is AltGr on Windows.
+    let command = m.platform || m.function || (m.control && !m.alt);
+    !command && key.key_char.as_ref().is_some_and(|c| !c.is_empty() && !c.chars().any(char::is_control))
+}
+
+/// Key listener of a surface over the page: keys do not reach the page below,
+/// except those that type. macOS hands a key to the focused text field only
+/// after every listener let it pass, so stopping those would lose the text.
+pub(crate) fn keep_commands_inside(ev: &KeyDownEvent, _: &mut Window, cx: &mut App) {
+    if !types_text(&ev.keystroke) {
+        cx.stop_propagation();
     }
 }
 
@@ -954,7 +1045,9 @@ pub(crate) fn render_dialog_button(
         ButtonTone::Secondary => (p.paper, p.ink, p.line, p.hover),
     };
     let md = crate::shell_style::typography::CHROME_MD;
+    let id = id.into();
     div()
+        .debug_selector(|| id.to_string())
         .id(id)
         .h(px(crate::shell_style::layout::CONTROL_H))
         .px(px(crate::shell_style::space::S3))
@@ -981,6 +1074,25 @@ pub(crate) fn render_dialog_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_keys_that_type_pass_a_surface() {
+        let key = |text: &'static str, key_char: Option<&str>| {
+            let mut k = Keystroke::parse(text).unwrap();
+            k.key_char = key_char.map(str::to_string);
+            types_text(&k)
+        };
+        assert!(key("a", Some("a")));
+        assert!(key("shift-a", Some("A")));
+        assert!(key("space", Some(" ")));
+        assert!(key("alt-e", Some("é")));
+        assert!(key("ctrl-alt-q", Some("@")));
+        assert!(!key("down", None));
+        assert!(!key("enter", Some("\n")));
+        assert!(!key("tab", Some("\t")));
+        assert!(!key("ctrl-b", Some("b")));
+        assert!(!key("cmd-b", Some("b")));
+    }
 
     fn sample_dialog() -> ModalDialog {
         ModalDialog {
@@ -1226,6 +1338,182 @@ mod tests {
         assert_eq!(card.size.height, px(368.0));
         assert_eq!(footer.size.height, px(32.0));
         assert_eq!(footer.bottom(), card.bottom() - px(edge));
+    }
+
+    #[cfg(feature = "shot")]
+    mod short_window {
+        use super::*;
+        use crate::editor::{Editor, state_tests::test_style};
+        use crate::treedialogs::{PickFolderFocus, TreeDialog};
+        use gpui::{Focusable, Modifiers, ScrollDelta, ScrollEvent, VisualTestContext, point, size};
+        use std::path::PathBuf;
+
+        // Deliver only requested frames. A forced refresh here would hide
+        // both a missing repaint after scrolling and an endless redraw.
+        fn settle(vcx: &mut VisualTestContext) {
+            for _ in 0..8 {
+                vcx.run_until_parked();
+                if vcx.update(|w, cx| w.simulate_next_frame(cx)) == 0 {
+                    return;
+                }
+            }
+            panic!("the dialog kept requesting frames");
+        }
+
+        fn resize(vcx: &mut VisualTestContext, height: f32) {
+            vcx.simulate_resize(size(px(1000.0), px(height)));
+            vcx.update(|w, _| w.refresh());
+            settle(vcx);
+        }
+
+        fn visible(vcx: &mut VisualTestContext, area: Bounds<Pixels>, id: &'static str) {
+            let control = vcx.debug_bounds(id).unwrap();
+            assert!(control.size.height > Pixels::ZERO);
+            assert_eq!(area.intersect(&control), control, "{id} outside {area:?}");
+        }
+
+        #[test]
+        fn tab_in_both_directions_reveals_fields_and_checks_only_on_focus_changes() {
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| {
+                cx.set_reduce_motion(true);
+                crate::bind_all(cx);
+            });
+            let (editor, vcx) = cx.add_window_view(|_, cx| {
+                Editor::from_text("Note.md".into(), "Text".into(), None, test_style(),
+                    "test", 100, PathBuf::new(), cx)
+            });
+            vcx.update(|w, cx| editor.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
+            let focus = |vcx: &mut VisualTestContext| {
+                vcx.update(|w, cx| editor.read(cx).toolbar_form_focus_state(w, cx))
+            };
+            for kind in ["link", "table"] {
+                resize(vcx, 280.0);
+                vcx.update(|w, cx| editor.update(cx, |e, cx| {
+                    e.open_toolbar_form_by_name(kind, w, cx).unwrap();
+                }));
+                settle(vcx);
+                let card = vcx.debug_bounds("toolbar-form").unwrap();
+                let body = vcx.debug_bounds("dialog-body").unwrap();
+                let first = vcx.debug_bounds("toolbar-first").unwrap();
+                let mut stops = vec![("first", "toolbar-first"), ("second", "toolbar-second")];
+                if kind == "table" {
+                    stops.extend([("header", "toolbar-table-header"), ("row-header", "toolbar-table-row-header")]);
+                }
+                stops.extend([("cancel", "toolbar-cancel"), ("submit", "toolbar-insert")]);
+                // The link form starts in the destination, the table in the first field.
+                let mut ix = usize::from(kind == "link");
+                for key in ["tab", "shift-tab"] {
+                    for _ in 0..stops.len() {
+                        vcx.simulate_keystrokes(key);
+                        settle(vcx);
+                        ix = step_dialog_index(ix, stops.len(), if key == "tab" { 1 } else { -1 });
+                        let (name, id) = stops[ix];
+                        assert!(focus(vcx).starts_with(&format!("open focus={name} ")));
+                        let area = if ix < stops.len() - 2 { body } else { card };
+                        visible(vcx, area, id);
+                    }
+                }
+                if kind == "link" {
+                    let second = vcx.debug_bounds("toolbar-second").unwrap();
+                    assert!(vcx.debug_bounds("toolbar-first").unwrap().top() < first.top());
+                    vcx.simulate_mouse_move(body.center(), None, Modifiers::none());
+                    vcx.simulate_event(ScrollEvent {
+                        position: body.center(),
+                        delta: ScrollDelta::Pixels(point(px(0.0), px(360.0))),
+                        ..Default::default()
+                    });
+                    settle(vcx);
+                    let moved = vcx.debug_bounds("toolbar-second").unwrap();
+                    assert!(moved.top() > second.top() && moved.bottom() > body.bottom());
+                    vcx.simulate_keystrokes("left");
+                    settle(vcx);
+                    assert!(focus(vcx).starts_with("open focus=second "));
+                    assert_eq!(vcx.debug_bounds("toolbar-second"), Some(moved));
+                    vcx.simulate_click(first.center(), Modifiers::none());
+                    settle(vcx);
+                    assert!(focus(vcx).starts_with("open focus=first "));
+                    assert_eq!(vcx.debug_bounds("toolbar-second"), Some(moved));
+                }
+                resize(vcx, 800.0);
+                let at_rest = vcx.debug_bounds("toolbar-first").unwrap();
+                for _ in 0..stops.len() {
+                    vcx.simulate_keystrokes("tab");
+                    settle(vcx);
+                    assert!(vcx.debug_bounds("dialog-body").is_none());
+                    assert_eq!(vcx.debug_bounds("toolbar-first"), Some(at_rest));
+                }
+                vcx.simulate_keystrokes("escape");
+                settle(vcx);
+                assert_eq!(focus(vcx), "closed");
+            }
+        }
+
+        #[test]
+        fn folder_arrows_reveal_the_row_and_tab_returns_to_the_filter_from_either_side() {
+            use PickFolderFocus::{Cancel, Input, Move};
+            use marklore_core::treeops::FolderOption;
+
+            let mut cx = gpui::TestAppContext::single();
+            cx.update(|cx| {
+                cx.set_reduce_motion(true);
+                crate::bind_all(cx);
+            });
+            let (shell, vcx) = cx.add_window_view(|w, cx| {
+                crate::shell::Shell::new(None, Default::default(), test_style(), "test", 100,
+                    PathBuf::new(), w, cx)
+            });
+            resize(vcx, 280.0);
+            let folders: Vec<_> = (0..30).map(|i| {
+                let name = format!("Folder-{i}");
+                FolderOption { path: PathBuf::from(&name), rel: name.clone(), name }
+            }).collect();
+            let scroll = gpui::ScrollHandle::new();
+            vcx.update(|w, cx| shell.update(cx, |s, cx| {
+                s.tree_dialog = Some(TreeDialog::PickFolder {
+                    source_path: "Note.md".into(), source_name: "Note.md".into(),
+                    filtered: folders.clone(), all_folders: folders, selected_ix: 0,
+                    scroll: scroll.clone(), last_query: String::new(), kb_focus: Input,
+                });
+                let focus = s.tree_input.read(cx).focus_handle(cx);
+                w.focus(&focus, cx);
+                cx.notify();
+            }));
+            settle(vcx);
+            let card = vcx.debug_bounds("folder-picker-dialog").unwrap();
+            let body = vcx.debug_bounds("dialog-body").unwrap();
+            for reverse in [false, true] {
+                for _ in 0..12 {
+                    vcx.simulate_keystrokes("down");
+                    settle(vcx);
+                    visible(vcx, body.intersect(&scroll.bounds()), "tree-active-row");
+                }
+                assert!(scroll.offset().y < Pixels::ZERO);
+                assert!(vcx.debug_bounds("pick-folder-filter-box").unwrap().top() < body.top());
+                let inner = scroll.offset();
+                let mut order = vec![("tab", Cancel), ("tab", Move)];
+                if reverse {
+                    order.extend([("shift-tab", Cancel), ("shift-tab", Input)]);
+                } else {
+                    order.push(("tab", Input));
+                }
+                for (key, stop) in order {
+                    vcx.simulate_keystrokes(key);
+                    settle(vcx);
+                    vcx.update(|w, cx| {
+                        let s = shell.read(cx);
+                        assert!(matches!(&s.tree_dialog, Some(TreeDialog::PickFolder { kb_focus, .. }) if *kb_focus == stop));
+                        assert_eq!(s.tree_input.read(cx).is_focused(w), stop == Input);
+                    });
+                    match stop {
+                        Input => visible(vcx, body, "pick-folder-filter-box"),
+                        Cancel => visible(vcx, card, "tree-dlg-cancel"),
+                        Move => visible(vcx, card, "tree-dlg-ok"),
+                    }
+                    assert_eq!(scroll.offset(), inner);
+                }
+            }
+        }
     }
 
     /// The opacities the alert frame applies from opening until it settles

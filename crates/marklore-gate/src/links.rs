@@ -416,6 +416,32 @@ pub(crate) fn unsupported_link_message(target: &str) -> &'static str {
     }
 }
 
+/// Lexically resolves a note href (and optional `#anchor`) against `base_file`
+/// without touching the disk. Returns `None` for web URLs, unsupported schemes,
+/// non-note files, or same-note anchors when `base_file` is empty.
+pub(crate) fn resolve_note_target_lexical(base_file: &Path, href: &str) -> Option<(PathBuf, Option<String>)> {
+    let trimmed = href
+        .trim()
+        .strip_prefix('<')
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or(href.trim());
+    if trimmed.is_empty() || is_web_url(trimmed) {
+        return None;
+    }
+    let (target, anchor) = split_link(trimmed);
+    if target.is_empty() {
+        return (anchor.is_some() && !base_file.as_os_str().is_empty() && is_note_path(base_file))
+            .then(|| (base_file.to_path_buf(), anchor));
+    }
+    let local = strip_file_drive_prefix(&target);
+    if local.starts_with("//") || local.starts_with("\\\\") || has_uri_scheme(local) {
+        return None;
+    }
+    let base_dir = base_file.parent().unwrap_or_else(|| Path::new("."));
+    let path = normalize_path(base_dir, local);
+    is_note_path(&path).then_some((path, anchor))
+}
+
 pub fn resolve_link(base_file: &Path, href: &str) -> ResolvedLink {
     let trimmed = href
         .trim()
@@ -1050,6 +1076,10 @@ impl Editor {
         self.link_hover.pending = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |ed, cx| {
+                if ed.blocks_hover_peek() {
+                    ed.link_hover.pending = None;
+                    return;
+                }
                 let Some(cur) = ed.link_hover.hovered.as_ref() else {
                     return;
                 };
@@ -1064,6 +1094,16 @@ impl Editor {
         }));
     }
 
+    fn hide_link_tooltip_keep_hover(&mut self, cx: &mut Context<Self>) {
+        self.link_hover.pending = None;
+        if self.link_hover.visible {
+            self.link_hover.visible = false;
+            self.link_hover.tip = None;
+            self.link_hover.last_origin.set(None);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn on_link_pointer_move(
         &mut self,
         ev: &MouseMoveEvent,
@@ -1072,6 +1112,9 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         if self.on_preview_pointer_move(ev, over_editor, window, cx) {
+            if self.link_hover.is_pointer_active() {
+                self.dismiss_link_tooltip(false, cx);
+            }
             return;
         }
         if !over_editor {
@@ -1093,18 +1136,20 @@ impl Editor {
             return;
         }
 
-        let ctrl = crate::keys::primary_or_ctrl(&ev.modifiers);
-        if matches!(preview_mode, crate::settings::LinkPreviewMode::Ctrl) && !ctrl {
-            self.link_hover.dismissed_key = None;
-            self.dismiss_link_tooltip(false, cx);
-            return;
-        }
-
         let Some(hit) = self.link_at_point(ev.position) else {
             self.link_hover.dismissed_key = None;
             self.dismiss_link_tooltip(false, cx);
             return;
         };
+
+        let ctrl = crate::keys::primary_or_ctrl(&ev.modifiers);
+        if matches!(preview_mode, crate::settings::LinkPreviewMode::Ctrl) && !ctrl {
+            self.link_hover.dismissed_key = None;
+            self.hide_link_tooltip_keep_hover(cx);
+            self.link_hover.hovered = Some(hit);
+            self.link_hover.rest_from = Some(ev.position);
+            return;
+        }
 
         let key = (hit.path.clone(), hit.range.clone());
         if self.link_hover.dismissed_key.as_ref() == Some(&key) {
@@ -1154,9 +1199,28 @@ impl Editor {
         if matches!(preview_mode, crate::settings::LinkPreviewMode::Off) {
             return;
         }
+        if ctrl && pointer.is_none() {
+            self.link_hover.pending = None;
+            return;
+        }
         if !ctrl {
             if matches!(preview_mode, crate::settings::LinkPreviewMode::Ctrl) {
-                self.dismiss_link_tooltip(false, cx);
+                self.hide_link_tooltip_keep_hover(cx);
+            }
+            return;
+        }
+        if matches!(preview_mode, crate::settings::LinkPreviewMode::Ctrl) {
+            if self.link_hover.visible || self.link_hover.pending.is_some() {
+                return;
+            }
+            if let (Some(pos), Some(rested)) = (pointer, self.link_hover.hovered.as_ref())
+                && let Some(hit) = self.preview_link_at(pos, cx)
+                && hit.path == rested.path
+                && hit.range == rested.range
+                && !crate::linkpreview::is_preview_eligible(&hit.dest)
+            {
+                self.link_hover.dismissed_key = None;
+                self.arm_link_tooltip(hit, pos, true, cx);
             }
             return;
         }
@@ -1170,6 +1234,7 @@ impl Editor {
 
     pub(crate) fn blocks_hover_peek(&self) -> bool {
         self.dragging || self.has_l3_modal() || self.ctx_menu.is_some() || self.link_box.is_some()
+            || self.breadcrumb.has_open_menu()
             || self.index_view.as_ref().is_some_and(|ix| ix.drag.is_some() || ix.relocate.is_some())
     }
 
@@ -1184,13 +1249,36 @@ impl Editor {
 
     /// Whether a link or a row of the backlinks card waits for its preview.
     pub(crate) fn has_peek_wait(&self) -> bool {
-        self.prose_peek.has_pending() || self.backlinks.card.as_ref().is_some_and(|open| open.peek.is_waiting())
+        self.prose_peek.has_pending()
+            || self.link_hover.pending.is_some()
+            || self.backlinks.card.as_ref().is_some_and(|open| open.peek.is_waiting())
     }
 
     /// A shortcut with Ctrl or a press: Ctrl was not held to see a preview.
     pub(crate) fn stop_peek_waits(&mut self, cx: &mut Context<Self>) {
         self.stop_backlinks_wait();
         self.stop_hover_link_wait(cx);
+        self.link_hover.pending = None;
+    }
+
+    pub(crate) fn close_contents_peek(&self, surface: crate::linkpreview::ContentsSurface, cx: &mut Context<Self>) {
+        if let Some(pk) = self.note_peek().cloned() {
+            pk.update(cx, |p, cx| p.close_contents_surface(surface, cx));
+        }
+    }
+
+    pub(crate) fn library_root_for_path(&self, path: &Path, cx: &App) -> Option<PathBuf> {
+        self.library_index
+            .as_ref()
+            .and_then(|lib| {
+                lib.read(cx)
+                    .roots
+                    .iter()
+                    .filter(|r| path.starts_with(r))
+                    .max_by_key(|r| r.components().count())
+                    .cloned()
+            })
+            .or_else(|| self.library_root.clone())
     }
 
     pub(crate) fn dismiss_link_tooltip(&mut self, remember_dismissed: bool, cx: &mut Context<Self>) {
@@ -2092,6 +2180,37 @@ mod tests {
     }
 
     #[test]
+    fn resolve_note_target_lexical_handles_notes_anchors_uris_and_non_notes() {
+        let base = Path::new("/lib/sub/hub.md");
+        assert_eq!(
+            resolve_note_target_lexical(base, "alpha.md"),
+            Some((PathBuf::from("/lib/sub/alpha.md"), None))
+        );
+        assert_eq!(
+            resolve_note_target_lexical(base, "../top.md#sec"),
+            Some((PathBuf::from("/lib/top.md"), Some("sec".into())))
+        );
+        assert_eq!(
+            resolve_note_target_lexical(base, "#here"),
+            Some((base.to_path_buf(), Some("here".into())))
+        );
+        assert_eq!(resolve_note_target_lexical(Path::new(""), "#here"), None);
+        assert_eq!(resolve_note_target_lexical(base, "https://example.com/a.md"), None);
+        assert_eq!(resolve_note_target_lexical(base, "mailto:a@example.com"), None);
+        assert_eq!(resolve_note_target_lexical(base, "image.png"), None);
+        assert_eq!(resolve_note_target_lexical(base, ""), None);
+        assert_eq!(
+            resolve_note_target_lexical(base, "sub/note%201.md#h"),
+            Some((PathBuf::from("/lib/sub/sub/note 1.md"), Some("h".into())))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            resolve_note_target_lexical(base, "file:///E:/Other%20Drive/note%201.md#h"),
+            Some((PathBuf::from("E:/Other Drive/note 1.md"), Some("h".into())))
+        );
+    }
+
+    #[test]
     fn unsupported_link_messages_match_electron() {
         assert_eq!(unsupported_link_message(""), "无效链接");
         assert_eq!(unsupported_link_message("#"), "无效链接");
@@ -2141,5 +2260,105 @@ mod tests {
             "no default app"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn ctrl_mode_web_link_tooltip_opens_when_ctrl_pressed_at_rest() {
+        use gpui::{Modifiers, point, size};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        crate::settings::set(crate::settings::Settings {
+            link_preview: crate::settings::LinkPreviewMode::Ctrl,
+            ..crate::settings::current()
+        });
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "marklore-ctrl-web-tip-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("web.md");
+        std::fs::write(&path, "# Here\n\nSee [Example](https://example.com).\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            crate::find::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings = dir.0.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |w, cx| {
+            w.set_scroll_layers(false);
+            crate::shell::Shell::new(Some(path), Default::default(), style, "test-web-tip", 100, settings, w, cx)
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().unwrap());
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
+        vcx.run_until_parked();
+
+        let pos = vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let (bounds, layout) = &ed.read(cx).painted[&TextPath::top(1)];
+            bounds.origin + layout.rects(layout.links[0].0.clone())[0].center()
+        });
+        let ctrl = Modifiers { control: true, ..Default::default() };
+
+        // Resting without Ctrl shows nothing.
+        vcx.simulate_mouse_move(pos, None, Modifiers::default());
+        vcx.executor().advance_clock(DEFAULT_DELAY * 2);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let lh = &ed.read(cx).link_hover;
+            assert!(!lh.visible);
+            assert!(lh.pending.is_none());
+        });
+
+        // Ctrl pressed at rest arms the tooltip; another modifier does not restart the wait.
+        vcx.simulate_modifiers_change(ctrl);
+        vcx.update(|_, cx| assert!(ed.read(cx).link_hover.pending.is_some()));
+        vcx.simulate_modifiers_change(Modifiers { control: true, shift: true, ..Default::default() });
+        vcx.executor().advance_clock(CTRL_DELAY);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let lh = &ed.read(cx).link_hover;
+            assert!(lh.visible);
+            assert_eq!(lh.tip.as_ref().map(|t| t.target.as_str()), Some("https://example.com"));
+        });
+
+        // Releasing Ctrl hides it, and pressing Ctrl again at rest opens it again.
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.update(|_, cx| assert!(!ed.read(cx).link_hover.visible));
+        vcx.simulate_modifiers_change(ctrl);
+        vcx.executor().advance_clock(CTRL_DELAY);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert!(ed.read(cx).link_hover.visible));
+
+        // A context menu blocks opening on Ctrl.
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.open_ctx_menu(point(px(40.0), px(500.0)), w, cx)));
+        vcx.simulate_modifiers_change(ctrl);
+        vcx.update(|_, cx| assert!(ed.read(cx).link_hover.pending.is_none()));
+        vcx.executor().advance_clock(CTRL_DELAY);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert!(!ed.read(cx).link_hover.visible));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_ctx_menu(false, w, cx)));
+
+        // Moving away clears the hovered link so Ctrl opens nothing.
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+        vcx.simulate_modifiers_change(ctrl);
+        vcx.executor().advance_clock(CTRL_DELAY);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| assert!(!ed.read(cx).link_hover.visible));
     }
 }

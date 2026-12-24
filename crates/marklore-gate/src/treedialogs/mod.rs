@@ -32,7 +32,7 @@ use crate::ctxmenu::{BORDER, ListEdge, ListStep, PAD, ROW_H, SEP_H, step_list_cu
 use crate::find::SearchEvent;
 use crate::shell::Shell;
 
-pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveReport, ShellApply, TreeOpJob, TreeWriteQueue, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, remap_queued_paths, remap_tabs_for_moves, sync_ai_moves};
+pub(crate) use queue::{AiEditApply, AppliedOutcome, CreateIndexAfter, EditorApply, EditorWrite, IndexWritten, MovedSince, PendingDraftUndoUpdate, SaveAfter, SaveReport, ShellApply, TreeOpJob, TreeWriteQueue, enqueue_tree_op_deferred, not_linked_notice, open_create_index_for_editor, reload_clean_editor, remap_queued_paths, remap_tabs_for_moves, sync_ai_moves};
 
 pub(crate) fn should_stamp_save_as_target(target: &Path) -> bool {
     !crate::diffview::is_diff(target)
@@ -935,6 +935,8 @@ pub(super) fn render_checkbox(
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
+        .relative()
+        .children(crate::dialog::focus_target(focused))
         .child(box_el)
         .child(
             div()
@@ -1027,12 +1029,9 @@ impl Shell {
 
     pub(crate) fn collect_open_drafts(&self, cx: &gpui::App) -> std::collections::HashMap<String, String> {
         let mut drafts = std::collections::HashMap::new();
-        for (tab, ed) in self.tabs.iter().filter_map(|t| t.editor().map(|e| (t, e.read(cx)))) {
-            if ed.has_changes() {
-                drafts.insert(
-                    treeops::path_key(&tab.path.to_string_lossy()),
-                    ed.file_text(),
-                );
+        for tab in &self.tabs {
+            if let Some(text) = tab.open_draft_text(cx) {
+                drafts.insert(treeops::path_key(&tab.path.to_string_lossy()), text);
             }
         }
         drafts
@@ -1068,8 +1067,8 @@ impl Shell {
         let heading = if !is_dir && !is_index {
             self.tabs
                 .iter()
-                .find(|t| t.editor().is_some() && t.path == path)
-                .and_then(|t| t.editor().map(|e| e.read(cx).file_text()))
+                .find(|t| !t.untitled && !t.is_start() && t.path == path)
+                .and_then(|t| t.in_memory_text(cx))
                 .as_deref()
                 .and_then(treeops::leading_heading)
                 .map(|lh| lh.raw)
@@ -1103,8 +1102,8 @@ impl Shell {
             let open_index_text = tree.index_path_for_folder(&folder).and_then(|idx_p| {
                 self.tabs
                     .iter()
-                    .find(|t| t.editor().is_some() && t.path == idx_p)
-                    .and_then(|t| t.editor().map(|e| e.read(cx).file_text()))
+                    .find(|t| !t.untitled && !t.is_start() && t.path == idx_p)
+                    .and_then(|t| t.in_memory_text(cx))
             });
             open_index_text.is_some_and(|txt| {
                 marklore_core::index_list::scan_index(&txt)
@@ -1474,7 +1473,7 @@ impl Shell {
         }
     }
 
-    pub(in crate::treedialogs) fn open_name_prompt(
+    pub(crate) fn open_name_prompt(
         &mut self,
         kind: NamePromptKind,
         folder: PathBuf,
@@ -1622,6 +1621,15 @@ impl Shell {
         self.tree_queue.set_active_save_close(closing);
     }
 
+    pub(crate) fn cancel_save_close(&mut self, closing: bool) {
+        if closing {
+            self.disk.closing = false;
+            self.disk.quit_after_close = false;
+            self.disk.closing_session = None;
+            self.tab_ext.pending_batch_close.clear();
+        }
+    }
+
     pub(crate) fn record_marklore_save(
         &mut self,
         path: &Path,
@@ -1649,8 +1657,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ix) = self.index_of(editor_id) else { return };
+        let Some(ix) = self.index_of(editor_id) else {
+            self.abort_save_close(matches!(after, SaveAfter::ConfirmClose(_)), after.is_closing(), window, cx);
+            return;
+        };
         if self.tabs[ix].editor().is_none() {
+            self.abort_save_close(matches!(after, SaveAfter::ConfirmClose(_)), after.is_closing(), window, cx);
             return;
         }
         if self.tabs[ix].untitled && matches!(after, SaveAfter::None) {
@@ -1673,8 +1685,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.get(ix) else { return };
-        let Some(ed) = tab.editor().cloned() else { return };
+        let Some(tab) = self.tabs.get(ix) else {
+            self.abort_save_close(false, after.is_some(), window, cx);
+            return;
+        };
+        let Some(ed) = tab.editor().cloned() else {
+            self.abort_save_close(false, after.is_some(), window, cx);
+            return;
+        };
         let ed_id = ed.entity_id();
         let current = (!tab.untitled).then(|| tab.path.clone());
         let others: Vec<PathBuf> = self
@@ -1704,16 +1722,14 @@ impl Shell {
                 (t, overwrite_id)
             }
             Err(e) => {
-                self.disk.closing = false;
-                self.disk.quit_after_close = false;
+                self.cancel_save_close(after.is_some());
                 self.show_toast(tf!("保存失败：{}", e), false, cx);
                 self.restore_focus(window, cx);
                 return;
             }
         };
         let Some(folder) = t.parent().filter(|p| !p.as_os_str().is_empty()) else {
-            self.disk.closing = false;
-            self.disk.quit_after_close = false;
+            self.cancel_save_close(after.is_some());
             self.show_toast(marklore_core::i18n::t("保存失败：无效路径").to_string(), false, cx);
             self.restore_focus(window, cx);
             return;
@@ -1721,8 +1737,7 @@ impl Shell {
         let folder = match folder.canonicalize() {
             Ok(f) => f,
             Err(e) => {
-                self.disk.closing = false;
-                self.disk.quit_after_close = false;
+                self.cancel_save_close(after.is_some());
                 self.show_toast(
                     tf!(
                         "保存失败：{}：{}",
@@ -1737,8 +1752,7 @@ impl Shell {
             }
         };
         let Some(fname) = t.file_name() else {
-            self.disk.closing = false;
-            self.disk.quit_after_close = false;
+            self.cancel_save_close(after.is_some());
             self.show_toast(marklore_core::i18n::t("保存失败：无效路径").to_string(), false, cx);
             self.restore_focus(window, cx);
             return;
@@ -1864,27 +1878,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target_str = target_path.to_string_lossy().into_owned();
-        for tab in &self.tabs {
-            let tab_str = tab.path.to_string_lossy();
-            let inside = if is_dir {
-                treeops::is_under(&tab_str, &target_str)
-            } else {
-                treeops::path_key(&tab_str) == treeops::path_key(&target_str)
-            };
-            if inside && tab.has_changes(cx) {
-                let tab_name = tab
-                    .path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                self.show_toast(
-                    tf!("{tab_name} 有未保存的修改，请先保存或关闭", tab_name => tab_name),
-                    false,
-                    cx,
-                );
-                return;
-            }
+        if self.changes_keep_from_trash(target_path, cx) {
+            return;
         }
         self.tree_dialog = Some(TreeDialog::ConfirmTrash {
             target_path: target_path.to_path_buf(),
@@ -2516,15 +2511,49 @@ impl Shell {
     pub(in crate::treedialogs) fn apply_draft_patch(&mut self, patch: &treeops::DraftPatch, cx: &mut Context<Self>) -> usize {
         let key = treeops::path_key(&patch.path.to_string_lossy());
         let mut conflicts = 0usize;
-        for tab in &self.tabs {
-            if treeops::path_key(&tab.path.to_string_lossy()) == key
-                && let Some(ed) = tab.editor()
-            {
+        let mut lazy_changed = false;
+        for tab in &mut self.tabs {
+            if treeops::path_key(&tab.path.to_string_lossy()) != key {
+                continue;
+            }
+            if let Some(ed) = tab.editor().cloned() {
                 let applied = ed.update(cx, |ed, cx| ed.apply_draft_patch(patch, cx));
                 conflicts += applied.skipped_conflicts;
+            } else if let Some((_, applied)) = tab.apply_lazy_draft_patch(patch) {
+                conflicts += applied.skipped_conflicts;
+                lazy_changed |= !applied.applied_edits.is_empty();
             }
         }
+        if lazy_changed {
+            self.schedule_session_save(cx);
+            cx.notify();
+        }
         conflicts
+    }
+
+    fn remap_tree_paths(
+        &mut self,
+        moves: &[(PathBuf, PathBuf)],
+        twins: &treeops::CaseTwins,
+        rewritten: &std::collections::HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = queue::move_paths(moves);
+        queue::remap_tabs_for_moves(self, &paths, twins, rewritten, cx);
+        if !paths.is_empty() {
+            crate::tree::remap_name_prompt(&mut self.tree_dialog, &paths);
+            queue::remap_queued_paths(self, &paths, twins, cx);
+        }
+    }
+
+    fn remap_after_rollback(&mut self, error: &treeops::BatchError, cx: &mut Context<Self>) {
+        if let treeops::BatchError::Incomplete { moves, case_twins, .. } = error
+            && !moves.is_empty()
+        {
+            self.remap_tree_paths(moves, case_twins, &Default::default(), cx);
+            self.follow_disk(cx);
+            self.schedule_session_save(cx);
+        }
     }
 
     fn apply_outcome_with_reloads(
@@ -2534,16 +2563,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AppliedOutcome {
-        let mut patched_count = 0usize;
-        let mut patched_links = 0usize;
-        let mut skipped_conflicts = 0usize;
         self.recent_moved(&outcome.moves);
-        let moves_str = queue::outcome_move_paths(&outcome);
         let rewritten_keys = queue::outcome_rewritten_keys(&outcome);
-        queue::remap_tabs_for_moves(self, &moves_str, &outcome.case_twins, &rewritten_keys, cx);
-        if !moves_str.is_empty() {
-            queue::remap_queued_paths(self, &moves_str, &outcome.case_twins, cx);
-        }
+        self.remap_tree_paths(&outcome.moves, &outcome.case_twins, &rewritten_keys, cx);
         if !outcome.moves.is_empty() {
             let moves_for_peek = outcome.moves.clone();
             self.note_peek().clone().update(cx, |pk, cx| pk.on_paths_moved(&moves_for_peek, cx));
@@ -2562,45 +2584,20 @@ impl Shell {
             if excluded_changed || ai_changed || roots_changed {
                 self.apply_settings(next, window, cx);
             }
+            // Also schedules the session save after the tabs have followed the move.
             self.sync_library_services(cx);
             self.refresh_ai_marks(window, cx);
         }
         let undo = outcome.undo;
-        let mut pending_updates: Vec<PendingDraftUndoUpdate> = Vec::new();
-        let mut updated_keys = std::collections::HashSet::new();
-        let mut patched_keys = std::collections::HashSet::with_capacity(outcome.draft_patches.len());
-        for patch in &outcome.draft_patches {
-            let key = treeops::path_key(&patch.path.to_string_lossy());
-            patched_keys.insert(key.clone());
-            let mut live_before_and_applied: Option<(String, treeops::AppliedDraftPatch)> = None;
-            for ed in self.tabs.iter().filter_map(|t| (treeops::path_key(&t.path.to_string_lossy()) == key).then(|| t.editor()).flatten()) {
-                let live_before = ed.read(cx).file_text();
-                let applied = ed.update(cx, |ed, cx| ed.apply_draft_patch(patch, cx));
-                skipped_conflicts += applied.skipped_conflicts;
-                if live_before_and_applied.as_ref().is_none_or(|(_, kept)| kept.applied_edits.is_empty()) {
-                    live_before_and_applied = Some((live_before, applied));
-                }
-            }
-            // A draft closed while the operation ran took nothing: there is nothing to undo in it.
-            let (live_before, applied) = live_before_and_applied.unwrap_or_else(|| {
-                let text = patch.base_text.clone();
-                (text.clone(), treeops::AppliedDraftPatch { text, applied_edits: Vec::new(), skipped_conflicts: 0 })
-            });
-            if !applied.applied_edits.is_empty() {
-                patched_count += 1;
-                patched_links += usize::from(patch.applied_links(&live_before, &applied));
-            }
-            if undo.is_some()
-                && (applied.applied_edits.is_empty() || live_before != patch.base_text)
-                && updated_keys.insert(key)
-            {
-                pending_updates.push(PendingDraftUndoUpdate {
-                    path: patch.path.clone(),
-                    live_before,
-                    applied,
-                });
-            }
-        }
+        let (
+            patched_count,
+            patched_links,
+            mut skipped_conflicts,
+            patched_keys,
+            mut pending_updates,
+            mut updated_keys,
+            mut lazy_changed,
+        ) = self.apply_outcome_draft_patches(&outcome.draft_patches, undo.is_some(), cx);
         let disk_rewrite_map: std::collections::HashMap<String, (&PathBuf, &str, &str)> = outcome
             .disk_rewrites
             .iter()
@@ -2624,12 +2621,13 @@ impl Shell {
                     queue::RewrittenOpenNoteAction::ReloadAndClearId => {
                         if let Some((path, before, text)) = rewrite.filter(|(path, _, _)| *path == &tab.path) {
                             if ed_ent.update(cx, |ed, cx| queue::reload_clean_editor(ed, path, Some(before), text, cx)) {
-                                self.disk.conflicts.remove(&ed_id);
+                                self.disk.clear_conflict_and_reread(ed_id);
                             } else if ed_ent.read(cx).saved_text() != text {
                                 skipped_conflicts += 1;
                             }
                         } else {
-                            queue::reread_rewritten_editor(ed_id, tab.path.clone(), ed_ent.read(cx).file_text(), cx);
+                            let expected = ed_ent.read(cx).file_text();
+                            queue::reread_rewritten_editor(&mut self.disk, ed_id, tab.path.clone(), expected, cx);
                         }
                     }
                     queue::RewrittenOpenNoteAction::MarkSavedExternal => {
@@ -2679,14 +2677,25 @@ impl Shell {
                 }
             });
         }
+        let (lazy_conflicts, lazy_rw) = self.apply_lazy_outcome_rewrites(
+            &rewritten_keys,
+            &patched_keys,
+            &disk_rewrite_map,
+            undo.is_some(),
+            &mut updated_keys,
+            &mut pending_updates,
+        );
+        skipped_conflicts += lazy_conflicts;
+        lazy_changed |= lazy_rw;
+        if lazy_changed {
+            self.schedule_session_save(cx);
+            cx.notify();
+        }
         if let Some(tree) = &mut self.tree {
             tree.refresh_all(&outcome.moves, cx);
         }
         if let Some(lib) = self.library_index.clone() {
             lib.update(cx, |l, cx| l.on_folders_changed(None, cx));
-        }
-        if !outcome.moves.is_empty() && let Err(e) = self.save_session_now(cx) {
-            crate::log(&format!("session not written: {e}"));
         }
         // Only drafts were to change and none did: the record from before stays, and goes back to
         // disk over the one this operation saved.
@@ -2901,21 +2910,6 @@ impl Shell {
         );
     }
 
-    pub(in crate::treedialogs) fn close_trashed_tabs(&mut self, target: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        self.note_peek().clone().update(cx, |pk, cx| pk.on_path_deleted(target, cx));
-        let target_str = target.to_string_lossy().into_owned();
-        let indices: Vec<usize> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, tab)| {
-                (!tab.is_start() && treeops::is_under(&tab.path.to_string_lossy(), &target_str)).then_some(i)
-            })
-            .collect();
-        for ix in indices.into_iter().rev() {
-            self.remove(ix, window, cx);
-        }
-    }
     /// An index create, recycle or restore changed what is at `path`: notes
     /// open there or below forget their saved identity, as after a move.
     pub(crate) fn forget_saved_identities_under(&mut self, path: &Path, cx: &mut Context<Self>) {

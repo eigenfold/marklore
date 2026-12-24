@@ -160,4 +160,68 @@ if [[ "$(git -C "$repo" rev-parse ":0:$EN")" != "$(git -C "$repo" hash-object "$
 fi
 echo "ok   fixed-files-staged"
 
+# Backslash in TMPDIR must not be interpreted as an escape sequence by awk.
+bs_tmp="$work/a\\tb"
+mkdir -p "$bs_tmp"
+bs_repo="$work/bs-repo"
+mkdir -p "$bs_repo/crates/marklore-core/locales" "$bs_repo/scripts"
+git -C "$bs_repo" init -q
+git -C "$bs_repo" config user.name "smoke"
+git -C "$bs_repo" config user.email "smoke@example.invalid"
+git -C "$bs_repo" config core.autocrlf false
+git -C "$bs_repo" config core.hooksPath "$nohooks"
+printf '# h\n%s 5\n' "crates/marklore-gate/src/a.rs" > "$bs_repo/$BL"
+git -C "$bs_repo" add -- "$BL"
+git -C "$bs_repo" commit -q -m "base"
+bs_base="$(git -C "$bs_repo" symbolic-ref --short HEAD)"
+git -C "$bs_repo" checkout -q -b theirs-bs
+printf '# h\n%s 2\n' "crates/marklore-gate/src/a.rs" > "$bs_repo/$BL"
+git -C "$bs_repo" commit -q -am "theirs"
+git -C "$bs_repo" checkout -q "$bs_base"
+printf '# h\n%s 4\n' "crates/marklore-gate/src/a.rs" > "$bs_repo/$BL"
+git -C "$bs_repo" commit -q -am "ours"
+if git -C "$bs_repo" merge --no-ff --no-commit theirs-bs >/dev/null 2>&1; then
+  echo "FAIL: expected merge conflict for backslash TMPDIR" >&2
+  exit 1
+fi
+(cd "$bs_repo" && TMPDIR="$bs_tmp" bash "$SCRIPT")
+if [[ "$(cat "$bs_repo/$BL")" != $'# h\ncrates/marklore-gate/src/a.rs 2' ]]; then
+  echo "FAIL: backslash TMPDIR produced wrong baseline:" >&2
+  cat "$bs_repo/$BL" >&2
+  exit 1
+fi
+echo "ok   tmpdir-backslash"
+
+# Duplicate baseline key must fail cleanly, naming file and key.
+dup_repo="$work/dup-repo"
+mkdir -p "$dup_repo/crates/marklore-core/locales" "$dup_repo/scripts"
+git -C "$dup_repo" init -q
+git -C "$dup_repo" config user.name "smoke"
+git -C "$dup_repo" config user.email "smoke@example.invalid"
+git -C "$dup_repo" config core.autocrlf false
+git -C "$dup_repo" config core.hooksPath "$nohooks"
+printf '# h\n%s 5\n' "crates/marklore-gate/src/a.rs" > "$dup_repo/$BL"
+git -C "$dup_repo" add -- "$BL"
+git -C "$dup_repo" commit -q -m "base"
+dup_base="$(git -C "$dup_repo" symbolic-ref --short HEAD)"
+git -C "$dup_repo" checkout -q -b theirs-dup
+printf '# h\n%s 2\n' "crates/marklore-gate/src/a.rs" > "$dup_repo/$BL"
+git -C "$dup_repo" commit -q -am "theirs"
+git -C "$dup_repo" checkout -q "$dup_base"
+printf '# h\n%s 4\n%s 3\n' "crates/marklore-gate/src/a.rs" "crates/marklore-gate/src/a.rs" > "$dup_repo/$BL"
+git -C "$dup_repo" commit -q -am "ours"
+if git -C "$dup_repo" merge --no-ff --no-commit theirs-dup >/dev/null 2>&1; then
+  echo "FAIL: expected merge conflict for duplicate key" >&2
+  exit 1
+fi
+set +e
+dup_out="$(cd "$dup_repo" && bash "$SCRIPT" 2>&1)"
+dup_rc=$?
+set -e
+if (( dup_rc == 0 )) || [[ "$dup_out" != *"$BL"* || "$dup_out" != *"duplicate baseline key 'crates/marklore-gate/src/a.rs'"* ]]; then
+  echo "FAIL: expected duplicate key failure (rc=$dup_rc): $dup_out" >&2
+  exit 1
+fi
+echo "ok   duplicate-baseline-key"
+
 echo "merge-fixup-smoke: OK"

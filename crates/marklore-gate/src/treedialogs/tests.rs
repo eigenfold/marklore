@@ -897,6 +897,27 @@ mod suite {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn cancelling_an_ordinary_save_as_keeps_the_pending_close() {
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, "settings.json".into(), None, false);
+        shell.update(&mut cx, |s, window, cx| {
+            let path = PathBuf::from("note.md");
+            let ed = reload_test_editor(path.clone(), "text\n", cx);
+            let ix = s.insert_tab(path, ed, false, cx);
+            s.save_as_dialog(ix, None, window, cx);
+            s.set_save_close_active(true);
+            s.disk.quit_after_close = true;
+        }).unwrap();
+        cx.simulate_new_path_selection(|_| None);
+        cx.run_until_parked();
+        shell.update(&mut cx, |s, _, _| {
+            assert!(s.has_pending_save_close());
+            assert!(s.disk.quit_after_close);
+        }).unwrap();
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn save_as_resolves_breadcrumb_with_the_destination_root() {
         let _guard = tree_write_test_guard();
         let dir = std::env::temp_dir().join(format!("marklore-save-as-root-{}", std::process::id()));
@@ -1040,6 +1061,155 @@ mod suite {
             .unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn indent_rereads_an_index_when_the_watcher_has_not_loaded_the_external_edit() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-indent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("SUMMARY.md");
+        let stale = "- [A](a.md)\n- [B](b.md)\n";
+        let external = "- [Edited](a.md)\n- [B](b.md)\n";
+        std::fs::write(&path, external).unwrap();
+        std::fs::write(dir.join("a.md"), "a\n").unwrap();
+        std::fs::write(dir.join("b.md"), "b\n").unwrap();
+        let (index, text) = treeops::edit_tree_index(
+            &dir, &dir, "b.md", &treeops::IndexEdit::Indent, &Default::default(), &dir.join("backups"),
+        ).unwrap().unwrap();
+        let twins = treeops::CaseTwins::read([&index]);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(written, external);
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        let ed = shell.update(&mut cx, |s, _, cx| {
+            let ed = reload_test_editor(path.clone(), stale, cx);
+            s.insert_tab(path, ed.clone(), false, cx);
+            apply_tree_index_rewrite(s, &index, text, &twins, cx);
+            assert_eq!(ed.read(cx).file_text(), stale);
+            ed
+        }).unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(ed.read(cx).file_text(), written);
+            assert_eq!(ed.read(cx).saved_text(), &written);
+        });
+        drop(cx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn two_tree_edits_on_an_outdated_tab_keep_the_latest_reread_and_respect_user_edits() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-two-rereads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("SUMMARY.md");
+        let stale = "- [A](a.md)\n- [B](b.md)\n- [C](c.md)\n";
+        let external = "- [Edited](a.md)\n- [B](b.md)\n- [C](c.md)\n";
+        std::fs::write(&path, external).unwrap();
+        std::fs::write(dir.join("a.md"), "a\n").unwrap();
+        std::fs::write(dir.join("b.md"), "b\n").unwrap();
+        std::fs::write(dir.join("c.md"), "c\n").unwrap();
+        treeops::edit_tree_index(
+            &dir, &dir, "b.md", &treeops::IndexEdit::Indent, &Default::default(), &dir.join("backups"),
+        ).unwrap().unwrap();
+        let written1 = std::fs::read_to_string(&path).unwrap();
+        treeops::edit_tree_index(
+            &dir, &dir, "c.md", &treeops::IndexEdit::Indent, &Default::default(), &dir.join("backups"),
+        ).unwrap().unwrap();
+        let written2 = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(written1, external);
+        assert_ne!(written2, written1);
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        let ed = shell.update(&mut cx, |s, _, cx| {
+            let ed = reload_test_editor(path.clone(), stale, cx);
+            let id = ed.entity_id();
+            s.insert_tab(path.clone(), ed.clone(), false, cx);
+
+            let read1 = gpui::Task::ready(Some(written1.clone()));
+            crate::extsync::reread_rewritten_editor_from(&mut s.disk, id, path.clone(), stale.to_string(), read1, cx);
+            let timer = cx.background_executor().timer(crate::shell_style::motion::FAST);
+            let w2 = written2.clone();
+            let read2 = cx.background_executor().spawn(async move {
+                timer.await;
+                Some(w2)
+            });
+            crate::extsync::reread_rewritten_editor_from(&mut s.disk, id, path.clone(), stale.to_string(), read2, cx);
+            ed
+        }).unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(crate::shell_style::motion::FAST);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(ed.read(cx).file_text(), written2);
+            assert_eq!(ed.read(cx).saved_text(), &written2);
+        });
+
+        let user_edit = "- [User](a.md)\n- [B](b.md)\n- [C](c.md)\n";
+        shell.update(&mut cx, |s, _, cx| {
+            let id = ed.entity_id();
+            let timer = cx.background_executor().timer(crate::shell_style::motion::FAST);
+            let w1 = written1.clone();
+            let read3 = cx.background_executor().spawn(async move {
+                timer.await;
+                Some(w1)
+            });
+            crate::extsync::reread_rewritten_editor_from(&mut s.disk, id, path.clone(), written2.clone(), read3, cx);
+            ed.update(cx, |e, cx| {
+                e.apply_document_text(user_edit.to_string(), true, cx);
+            });
+        }).unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(crate::shell_style::motion::FAST);
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(ed.read(cx).file_text(), user_edit);
+            assert!(ed.read(cx).has_changes());
+        });
+        drop(cx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn immediate_tree_index_reload_clears_conflict_notice() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-clear-conflict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("SUMMARY.md");
+        let before = "- [A](a.md)\n- [B](b.md)\n";
+        std::fs::write(&path, before).unwrap();
+        std::fs::write(dir.join("a.md"), "a\n").unwrap();
+        std::fs::write(dir.join("b.md"), "b\n").unwrap();
+        let (index, text) = treeops::edit_tree_index(
+            &dir, &dir, "b.md", &treeops::IndexEdit::Indent, &Default::default(), &dir.join("backups"),
+        ).unwrap().unwrap();
+        let twins = treeops::CaseTwins::read([&index]);
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(written, before);
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, _, cx| {
+            let ed = reload_test_editor(path.clone(), before, cx);
+            let id = ed.entity_id();
+            s.insert_tab(path, ed.clone(), false, cx);
+            s.disk.conflicts.insert(
+                id,
+                crate::extsync::Conflict { disk: before.to_string(), hidden: false },
+            );
+            apply_tree_index_rewrite(s, &index, text, &twins, cx);
+            assert_eq!(ed.read(cx).file_text(), written);
+            assert!(!s.disk.conflicts.contains_key(&id));
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(feature = "shot")]
@@ -1353,11 +1523,9 @@ mod suite {
         let drafts = std::collections::HashMap::from([(treeops::path_key(&other.to_string_lossy()), draft.to_owned())]);
         let scope = treeops::LinkScope { roots: std::slice::from_ref(&dir), excluded: &[] };
         let plan = treeops::plan_library_move(&dir, &target, &dest, &drafts, scope).unwrap();
-        let mut outcome =
+        let outcome =
             treeops::execute_library_move_with_undo(scope, &plan, false, true, &drafts, &backups, Some(&last_move)).unwrap();
         assert_eq!(outcome.draft_patches.len(), 1);
-        // No open tab moves, and following a move would write the app's own session file.
-        outcome.moves.clear();
         let drafts = if open { drafts } else { Default::default() };
 
         let mut cx = gpui::TestAppContext::single();
@@ -1369,10 +1537,19 @@ mod suite {
                 ed.update(cx, |e, _| e.marked = Some(0..1));
                 ed
             });
+            // No open tab moves. The snapshot is unchanged, and the draft size
+            // check must wait for the scheduled save too.
+            s.disk.session_written = s.capture_session(cx).unwrap_or_default().encode();
+            s.disk.session_on = true;
+            if let Some(ed) = &ed {
+                s.disk.draft_over_cap.insert(ed.entity_id());
+            }
             let applied = s.apply_outcome_with_reloads(outcome, OutcomeReloads::new(), window, cx);
+            assert!(s.disk.session_debounce.take().is_some());
             assert!(applied.recorded_move);
             assert_eq!(applied.skipped_conflicts > 0, open);
             if let Some(ed) = ed {
+                assert!(s.disk.draft_over_cap.contains(&ed.entity_id()));
                 assert_eq!(ed.read(cx).file_text(), draft);
             }
             let batch = match applied.deferred_undo {
@@ -1387,6 +1564,9 @@ mod suite {
             assert_eq!(treeops::UndoBatch::load(&last_move).as_ref(), Some(&batch));
             let (undone, skipped) = treeops::undo_last_move_recoverable(&mut batch, &drafts, &backups).unwrap();
             assert!(undone.draft_patches.is_empty() && skipped.is_empty());
+            s.apply_outcome_with_reloads(undone, OutcomeReloads::new(), window, cx);
+            assert!(s.disk.session_debounce.take().is_some());
+            assert_eq!(s.disk.draft_over_cap.is_empty(), !open);
         }).unwrap();
         drop(cx);
         assert!(target.exists() && !dest.join("Target.md").exists());
@@ -1428,10 +1608,11 @@ mod suite {
             let mut earlier = ahead.clone();
             earlier.links = true;
             let id = s.tree_queue.record_move(earlier.clone());
+            s.set_save_close_active(true);
             s.show_toast("kept your input", false, cx);
             let (backups, last_move) = (dir.join("backups"), last_move.clone());
             cx.spawn_in(window, async move |this, cx| {
-                finish_deferred_undo(&this, Some((Some(earlier), id, Vec::new())), false, backups, last_move, cx).await;
+                finish_deferred_undo(&this, Some((Some(earlier), id, Vec::new())), None, backups, last_move, cx).await;
             }).detach();
         }).unwrap();
         cx.run_until_parked();
@@ -1442,6 +1623,7 @@ mod suite {
             assert!(message.starts_with("kept your input"), "{message}");
             assert!(message.len() > "kept your input".len(), "the failed save is not told");
             assert!(s.tree_queue.last_move().unwrap().links, "the earlier move can still be undone");
+            assert!(s.has_pending_save_close(), "the unrelated save dialog still owns the close");
         }).unwrap();
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1655,7 +1837,7 @@ mod suite {
             let outcome = treeops::execute_library_move_with_undo(
                 scope, &plan, false, true, &drafts, &root.join("backups"), None,
             ).unwrap();
-            let new_path = PathBuf::from(outcome.case_twins.moved_path(&old_path_str, &outcome_move_paths(&outcome)));
+            let new_path = PathBuf::from(outcome.case_twins.moved_path(&old_path_str, &move_paths(&outcome.moves)));
             assert_eq!(new_path, archive.join("Area").join("Note.md"));
             let (path, before, after) = outcome.disk_rewrites.iter()
                 .find(|(path, _, _)| path == &new_path).unwrap();
@@ -2125,7 +2307,7 @@ mod suite {
             report: Some(Box::new(|_: bool, _: &mut gpui::Window, _: &mut gpui::Context<crate::shell::Shell>| {})),
         });
         q.push_back(TreeOpJob::AiNewNote {
-            write: Box::new(|| {
+            write: Box::new(|_| {
                 Box::new(|_: &mut crate::shell::Shell, _: &mut gpui::Window, _: &mut gpui::Context<crate::shell::Shell>| {})
                     as crate::treedialogs::ShellApply
             }),
@@ -2137,6 +2319,35 @@ mod suite {
         assert!(!save.unwrap().is_save_close());
         assert!(matches!(q.pop_front(), Some(TreeOpJob::AiNewNote { .. })));
         assert!(!q.is_busy());
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn queued_ai_note_uses_the_nested_library_added_before_its_turn() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-ai-roots-{}", std::process::id()));
+        let outer = dir.join("Library");
+        let inner = outer.join("Nested");
+        std::fs::create_dir_all(&inner).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), Some(vec![outer.clone()]), false);
+        let (send, recv) = std::sync::mpsc::channel();
+        shell.update(&mut cx, |s, window, cx| {
+            let dest = inner.join("New.md");
+            assert_eq!(crate::aimarks::root_for_dest(&s.roots(), &dest), Some(outer));
+            s.tree_queue.push_back(TreeOpJob::AiNewNote {
+                write: Box::new(move |roots| {
+                    send.send(crate::aimarks::root_for_dest(&roots, &dest)).unwrap();
+                    Box::new(|_: &mut Shell, _: &mut Window, _: &mut Context<Shell>| {}) as ShellApply
+                }),
+            });
+            assert!(s.tree.as_mut().unwrap().roots.add(inner.clone()));
+            pump_tree_op_queue(s, window, cx);
+        }).unwrap();
+        cx.run_until_parked();
+        assert_eq!(recv.try_recv().unwrap(), Some(inner));
+        drop(cx);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Image import copies into `assets` without the tree write lock: only
@@ -2217,7 +2428,14 @@ mod suite {
 
         q.set_active_save_close(true);
         assert!(q.is_save_close());
+        q.begin_save(false);
+        q.clear_active(false);
+        assert!(q.is_save_close());
         q.set_active_save_close(false);
+        assert!(!q.is_save_close());
+        q.begin_save(true);
+        assert!(q.is_save_close());
+        q.clear_active(true);
         assert!(!q.is_save_close());
 
         let dummy_id = gpui::EntityId::from(1u64);
@@ -2287,7 +2505,9 @@ mod suite {
         assert_eq!(q.last_move_token(), Some(previous));
         let mut remaining = batch;
         remaining.links = true;
-        let incomplete = |undo| treeops::BatchError::Incomplete { message: "rollback".into(), undo };
+        let incomplete = |undo| treeops::BatchError::Incomplete {
+            message: "rollback".into(), undo, moves: Vec::new(), case_twins: Default::default(),
+        };
         assert!(q.apply_batch_error(incomplete(Some(Box::new(remaining.clone())))).1);
         assert_eq!(q.last_move(), Some(&remaining));
         assert_eq!(q.last_move_token(), Some(previous + 1));
@@ -2295,6 +2515,41 @@ mod suite {
         assert!(!q.apply_batch_error(incomplete(None)).1);
         assert_eq!(q.last_move_token(), None);
         assert_eq!(q.last_move_id(), previous + 2);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn tabs_follow_only_moves_left_after_rollback_even_without_an_undo_record() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-tab-rollback-{}", std::process::id()));
+        let from = dir.join("Folder");
+        let to = dir.join("Moved");
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, dir.join("settings.json"), None, false);
+        shell.update(&mut cx, |s, _, cx| {
+            let tabs = [
+                (from.join("A.md"), to.join("A.md")),
+                (dir.join("folder/B.md"), dir.join("folder/B.md")),
+                (dir.join("Restored.md"), dir.join("Restored.md")),
+            ].map(|(path, expected)| {
+                let ed = reload_test_editor(path.clone(), "draft\n", cx);
+                s.insert_tab(path, ed.clone(), false, cx);
+                (ed, expected)
+            });
+            show_batch_error(s, treeops::BatchError::Incomplete {
+                message: "rollback".into(),
+                undo: None,
+                moves: vec![(from, to)],
+                case_twins: treeops::CaseTwins::default().with(&dir, "folder"),
+            }, cx);
+            for (ed, expected) in tabs {
+                assert_eq!(s.tabs[s.index_of(ed.entity_id()).unwrap()].path, expected);
+                assert_eq!(ed.read(cx).file, expected);
+            }
+            assert!(s.tree_queue.last_move().is_none());
+        }).unwrap();
+        drop(cx);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -3124,5 +3379,481 @@ mod suite {
                 _ => panic!("expected PickFolder"),
             }
         });
+    }
+
+    #[cfg(feature = "shot")]
+    fn lazy_draft_state(path: PathBuf, text: &str, base: &str) -> crate::session::TabState {
+        crate::session::TabState {
+            path,
+            mode: crate::modes::Mode::Read,
+            block: 0,
+            offset_y: 0.0,
+            caret: None,
+            source_top: None,
+            folds: Vec::new(),
+            details: None,
+            generated: false,
+            group_id: None,
+            draft: None,
+            file_draft: Some(crate::session::FileDraftState {
+                text: text.to_string(),
+                base: base.to_string(),
+            }),
+        }
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn lazy_file_draft_participates_in_rename_move_trash_and_link_rewrite() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-lazy-draft-ops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        let sub = lib.join("sub");
+        let dest = lib.join("dest").join("deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let target = lib.join("target.md");
+        let other = lib.join("other.md");
+        let inside = sub.join("inside.md");
+        let sub_idx = sub.join("_目录.md");
+        let target_disk = "# Target\n\nbody\n";
+        let other_disk = "# Other\n\nplain\n";
+        let inside_disk = "# Inside\n\n[Ref](../other.md)\n";
+        let idx_disk = "# Sub\n\n- [Inside](inside.md)\n";
+        std::fs::write(&target, target_disk).unwrap();
+        std::fs::write(&other, other_disk).unwrap();
+        std::fs::write(&inside, inside_disk).unwrap();
+        std::fs::write(&sub_idx, idx_disk).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            dir.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let (target_tid, other_tid, inside_tid, idx_tid) = shell
+            .update(&mut cx, |s, _, cx| {
+                let target_tab = s.make_lazy_tab(
+                    target.clone(),
+                    lazy_draft_state(target.clone(), "# Target\n\nunsaved edit\n", target_disk),
+                    cx,
+                );
+                let other_tab = s.make_lazy_tab(
+                    other.clone(),
+                    lazy_draft_state(other.clone(), "# Other\n\n[T](target.md)\nunsaved note\n", other_disk),
+                    cx,
+                );
+                let inside_tab = s.make_lazy_tab(
+                    inside.clone(),
+                    lazy_draft_state(inside.clone(), "# Inside\n\n[Ref](../other.md)\nunsaved move\n", inside_disk),
+                    cx,
+                );
+                let idx_tab = s.make_lazy_tab(
+                    sub_idx.clone(),
+                    lazy_draft_state(sub_idx.clone(), "# Sub\n\n- [Inside](inside.md)\nunsaved index\n", idx_disk),
+                    cx,
+                );
+                let ids = (target_tab.id, other_tab.id, inside_tab.id, idx_tab.id);
+                s.tabs.push(target_tab);
+                s.tabs.push(other_tab);
+                s.tabs.push(inside_tab);
+                s.tabs.push(idx_tab);
+                let drafts = s.collect_open_drafts(cx);
+                assert_eq!(drafts.get(&treeops::path_key(&target.to_string_lossy())).map(String::as_str), Some("# Target\n\nunsaved edit\n"));
+                assert_eq!(drafts.get(&treeops::path_key(&other.to_string_lossy())).map(String::as_str), Some("# Other\n\n[T](target.md)\nunsaved note\n"));
+                ids
+            })
+            .unwrap();
+
+        // 1. Rename target.md while other.md links to it only in its lazy draft.
+        shell
+            .update(&mut cx, |s, w, cx| {
+                enqueue_tree_op(
+                    s,
+                    TreeOpJob::PlanRename {
+                        root: lib.clone(),
+                        folder: lib.clone(),
+                        old_name: "target.md".into(),
+                        typed: "Renamed".into(),
+                        shown: "Target".into(),
+                        origin: None,
+                    },
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                assert!(
+                    matches!(
+                        &s.tree_dialog,
+                        Some(TreeDialog::AskLinks { affected, .. })
+                            if affected.iter().any(|a| marklore_core::backlinks::same_path(&a.path, &other))
+                    ),
+                    "expected lazy draft linker in AskLinks dialog"
+                );
+                s.submit_tree_dialog(w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let renamed_path = shell
+            .update(&mut cx, |s, _, _| {
+                let t_tab = s.tabs.iter().find(|t| t.id == target_tid).unwrap();
+                assert!(t_tab.is_lazy());
+                assert_ne!(t_tab.path, target);
+                assert_eq!(t_tab.lazy_state().unwrap().path, t_tab.path);
+                let t_fd = t_tab.lazy_state().unwrap().file_draft.as_ref().unwrap();
+                assert!(t_fd.text.contains("# Renamed"), "{t_fd:?}");
+                assert!(t_fd.text.contains("unsaved edit"), "{t_fd:?}");
+
+                let o_tab = s.tabs.iter().find(|t| t.id == other_tid).unwrap();
+                assert!(o_tab.is_lazy());
+                let new_name = t_tab.path.file_name().unwrap().to_string_lossy().into_owned();
+                let o_fd = o_tab.lazy_state().unwrap().file_draft.as_ref().unwrap();
+                assert!(!o_fd.text.contains("(target.md)"), "{o_fd:?}");
+                assert!(o_fd.text.contains(&new_name), "{o_fd:?}");
+                assert!(o_fd.text.contains("unsaved note"), "{o_fd:?}");
+                t_tab.path.clone()
+            })
+            .unwrap();
+        assert!(renamed_path.exists());
+
+        // 2. Trash is refused for a lazy tab with unsaved text, and creating a sibling patches the lazy index draft.
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.toast = None;
+                s.start_trash(&inside, "inside.md", false, w, cx);
+                assert!(s.tree_dialog.is_none());
+                assert!(s.toast.is_some());
+                enqueue_tree_op(
+                    s,
+                    TreeOpJob::CreateEntry {
+                        root: lib.clone(),
+                        folder: sub.clone(),
+                        typed: "Added".into(),
+                        is_folder: false,
+                        under: None,
+                    },
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, _, _| {
+                let idx_tab = s.tabs.iter().find(|t| t.id == idx_tid).unwrap();
+                assert!(idx_tab.is_lazy());
+                let fd = idx_tab.lazy_state().unwrap().file_draft.as_ref().unwrap();
+                assert!(fd.text.contains("Added"), "{fd:?}");
+                assert!(fd.text.contains("unsaved index"), "{fd:?}");
+            })
+            .unwrap();
+
+        // 3. Move inside.md deeper into dest/deep so its relative link inside the lazy draft is rewritten.
+        shell
+            .update(&mut cx, |s, w, cx| {
+                enqueue_tree_op(
+                    s,
+                    TreeOpJob::PlanMove {
+                        bounds: lib.clone(),
+                        source_root: lib.clone(),
+                        source: inside.clone(),
+                        dest: dest.clone(),
+                        tree_drop: false,
+                    },
+                    w,
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                if matches!(s.tree_dialog, Some(TreeDialog::AskLinks { .. })) {
+                    s.submit_tree_dialog(w, cx);
+                }
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                let i_ix = s.tabs.iter().position(|t| t.id == inside_tid).unwrap();
+                let expected = dest.join("inside.md");
+                assert!(s.tabs[i_ix].is_lazy());
+                assert_eq!(s.tabs[i_ix].path, expected);
+                assert_eq!(s.tabs[i_ix].lazy_state().unwrap().path, expected);
+                let fd = s.tabs[i_ix].lazy_state().unwrap().file_draft.as_ref().unwrap();
+                assert!(fd.text.contains("../../other.md"), "{fd:?}");
+                assert!(fd.text.contains("unsaved move"), "{fd:?}");
+
+                // Hydrating renamed, linker, and moved tabs keeps user text without false conflicts.
+                for tid in [target_tid, other_tid, inside_tid] {
+                    let ix = s.tabs.iter().position(|t| t.id == tid).unwrap();
+                    let ed = s.hydrate_tab(ix, w, cx).unwrap();
+                    assert!(!s.disk.conflicts.contains_key(&ed.entity_id()));
+                    assert!(s.tabs[ix].dirty);
+                }
+                let t_ix = s.tabs.iter().position(|t| t.id == target_tid).unwrap();
+                let o_ix = s.tabs.iter().position(|t| t.id == other_tid).unwrap();
+                let i_ix = s.tabs.iter().position(|t| t.id == inside_tid).unwrap();
+                assert!(s.tabs[t_ix].editor().unwrap().read(cx).file_text().contains("unsaved edit"));
+                assert!(s.tabs[o_ix].editor().unwrap().read(cx).file_text().contains("unsaved note"));
+                assert!(s.tabs[i_ix].editor().unwrap().read(cx).file_text().contains("../../other.md"));
+            })
+            .unwrap();
+
+        // 4. A disk rewrite against the lazy draft's base advances both text and base without a conflict.
+        shell
+            .update(&mut cx, |s, _, cx| {
+                let p = lib.join("disk_rw.md");
+                let mut tab = s.make_lazy_tab(
+                    p.clone(),
+                    lazy_draft_state(p.clone(), "# Old\n\nuser\n", "# Old\n\norig\n"),
+                    cx,
+                );
+                let out = tab.apply_lazy_disk_rewrite(false, Some((&p, "# Old\n\norig\n", "# New\n\norig\n")));
+                assert!(out.changed);
+                assert_eq!(out.skipped_conflicts, 0);
+                let fd = tab.lazy_state().unwrap().file_draft.as_ref().unwrap();
+                assert_eq!(fd.base, "# New\n\norig\n");
+                assert_eq!(fd.text, "# New\n\nuser\n");
+                assert!(tab.dirty);
+            })
+            .unwrap();
+
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn text_typed_while_a_note_goes_to_the_recycle_bin_is_kept() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-typed-during-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        let folder = lib.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (kept, closed) = (folder.join("kept.md"), folder.join("closed.md"));
+        std::fs::write(&kept, "# Kept\n\nbody\n").unwrap();
+        std::fs::write(&closed, "# Closed\n\nbody\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            dir.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let open = |s: &Shell| s.tabs.iter().filter(|t| !t.is_start()).map(|t| t.path.clone()).collect::<Vec<_>>();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![closed.clone(), kept.clone()], w, cx);
+                let ed = s.editor().cloned().unwrap();
+                ed.update(cx, |e, cx| e.replace_text_in_memory("# Kept\n\nedited\n".into(), cx));
+                // Typed after the question was answered, before the move began: nothing goes.
+                enqueue_tree_op(s, TreeOpJob::TrashEntry { root: lib.clone(), target_path: folder.clone() }, w, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(kept.is_file() && closed.is_file());
+        shell
+            .update(&mut cx, |s, w, cx| {
+                assert!(!s.tree_ops_busy());
+                assert!(s.toast.as_ref().unwrap().message.contains("kept.md"));
+                assert_eq!(open(s), [closed.clone(), kept.clone()]);
+                // Typed during the move: the text stays open, the unchanged note closes.
+                s.close_trashed_tabs(&folder, w, cx);
+                assert_eq!(open(s), [kept.clone()]);
+                assert!(s.editor().unwrap().read(cx).file_text().contains("edited"));
+                // The start page before the only note goes with it.
+                s.remove(0, w, cx);
+                s.open_paths(vec![closed.clone()], w, cx);
+                s.open_start_tab(w, cx);
+                s.tabs.swap(0, 1);
+                assert!(s.tabs[0].is_start() && s.tabs.len() == 2);
+                s.close_trashed_tabs(&folder, w, cx);
+                assert!(s.tabs.is_empty() && s.active.is_none());
+            })
+            .unwrap();
+
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn save_before_close_waiting_behind_trash_clears_closing_state() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-save-behind-trash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("note.md");
+        let other = lib.join("other.md");
+        std::fs::write(&note, "# Note\n\nbody\n").unwrap();
+        std::fs::write(&other, "# Other\n\nbody\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            dir.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let ed_id = shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![other.clone(), note.clone()], w, cx);
+                let ed = s.editor().cloned().unwrap();
+                ed.update(cx, |e, cx| {
+                    e.replace_text_in_memory("# Note\n\nedited\n".into(), cx);
+                });
+                let ed_id = ed.entity_id();
+                s.disk.closing = true;
+                s.disk.quit_after_close = true;
+                s.disk.closing_session = Some(crate::session::Session::default());
+                let note_bg = note.clone();
+                let note_apply = note.clone();
+                enqueue_tree_op(
+                    s,
+                    TreeOpJob::AiNewNote {
+                        write: Box::new(move |_| {
+                            let _ = std::fs::remove_file(&note_bg);
+                            Box::new(move |s, w, cx| {
+                                let ix = s.tabs.iter().position(|t| t.path == note_apply).unwrap();
+                                s.remove(ix, w, cx);
+                            })
+                        }),
+                    },
+                    w,
+                    cx,
+                );
+                enqueue_tree_op(
+                    s,
+                    TreeOpJob::SaveNote {
+                        editor_id: ed_id,
+                        rename_heading: false,
+                        after: SaveAfter::ConfirmClose(crate::shell::AfterClose::Window),
+                        report: None,
+                    },
+                    w,
+                    cx,
+                );
+                ed_id
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                assert!(s.index_of(ed_id).is_none());
+                assert!(!s.disk.closing);
+                assert!(!s.disk.quit_after_close);
+                assert!(s.disk.closing_session.is_none());
+                assert!(s.tab_ext.pending_batch_close.is_empty());
+                assert!(!s.has_pending_save_close());
+                assert!(!s.tree_ops_busy());
+                assert!(s.request_window_close(w, cx));
+            })
+            .unwrap();
+
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn close_confirm_follows_tab_id_across_removal_and_move() {
+        let _guard = tree_write_test_guard();
+        let dir = marklore_core::paths::canonical_temp_dir()
+            .join(format!("marklore-close-confirm-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let first = lib.join("first.md");
+        let target = lib.join("target.md");
+        let keep = lib.join("keep.md");
+        std::fs::write(&first, "# First\n").unwrap();
+        std::fs::write(&target, "# Target\n").unwrap();
+        std::fs::write(&keep, "# Keep\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            dir.join("settings.json"),
+            Some(vec![lib.clone()]),
+            false,
+        );
+        let paths = |s: &Shell| s.tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>();
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.open_paths(vec![first.clone(), target.clone(), keep.clone()], w, cx);
+                let target_ed = s.tabs[1].editor().cloned().unwrap();
+                let keep_ed = s.tabs[2].editor().cloned().unwrap();
+                target_ed.update(cx, |e, cx| e.replace_text_in_memory("# Target\n\ndiscard\n".into(), cx));
+                keep_ed.update(cx, |e, cx| e.replace_text_in_memory("# Keep\n\nkeep edited\n".into(), cx));
+
+                // Another tab closes before the question is answered.
+                s.close(1, w, cx);
+                assert!(s.pending.is_some());
+                s.remove(0, w, cx);
+                assert!(s.pending.is_some());
+                s.answer(crate::shell::Choice::Discard, w, cx);
+                assert_eq!(paths(s), [keep.clone()]);
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+                assert!(s.accepting_input());
+
+                // Tabs swap positions while the question is open.
+                s.open_paths(vec![target.clone()], w, cx);
+                assert_eq!(paths(s), [keep.clone(), target.clone()]);
+                s.tabs[1].editor().cloned().unwrap().update(cx, |e, cx| {
+                    e.replace_text_in_memory("# Target\n\ndiscard 2\n".into(), cx);
+                });
+                s.close(1, w, cx);
+                s.tabs.swap(0, 1);
+                s.answer(crate::shell::Choice::Discard, w, cx);
+                assert_eq!(paths(s), [keep.clone()]);
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+                assert!(s.accepting_input());
+
+                // Removing the confirmed tab itself clears the question.
+                s.open_paths(vec![target.clone()], w, cx);
+                s.tabs[1].editor().cloned().unwrap().update(cx, |e, cx| {
+                    e.replace_text_in_memory("# Target\n\ndiscard 3\n".into(), cx);
+                });
+                s.close(1, w, cx);
+                s.remove(1, w, cx);
+                assert!(s.pending.is_none());
+                assert!(s.accepting_input());
+                assert_eq!(paths(s), [keep.clone()]);
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+
+                // Answering after the confirmed tab is already gone does nothing to other tabs.
+                s.open_paths(vec![target.clone()], w, cx);
+                s.tabs[1].editor().cloned().unwrap().update(cx, |e, cx| {
+                    e.replace_text_in_memory("# Target\n\ndiscard 4\n".into(), cx);
+                });
+                s.close(1, w, cx);
+                s.tabs.swap(0, 1);
+                s.tabs.remove(0);
+                s.active = Some(0);
+                s.answer(crate::shell::Choice::Discard, w, cx);
+                assert!(s.pending.is_none());
+                assert!(s.accepting_input());
+                assert_eq!(paths(s), [keep.clone()]);
+                assert_eq!(s.tabs[0].editor().unwrap().read(cx).file_text(), "# Keep\n\nkeep edited\n");
+            })
+            .unwrap();
+
+        drop(cx);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

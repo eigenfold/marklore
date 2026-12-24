@@ -46,6 +46,11 @@ impl TreeWriteQueue {
         self.active_save_close = closing;
     }
 
+    /// An ordinary save can run while a close waits for its path dialog.
+    pub(super) fn begin_save(&mut self, closing: bool) {
+        self.active_save_close |= closing;
+    }
+
     pub(crate) fn last_move(&self) -> Option<&treeops::UndoBatch> {
         self.last_move.as_ref()
     }
@@ -94,7 +99,7 @@ impl TreeWriteQueue {
     pub(super) fn apply_batch_error(&mut self, error: treeops::BatchError) -> (String, bool) {
         match error {
             treeops::BatchError::Failed(message) => (message, false),
-            treeops::BatchError::Incomplete { message, undo } => {
+            treeops::BatchError::Incomplete { message, undo, .. } => {
                 self.last_move = undo.map(|batch| *batch);
                 self.bump_move_id();
                 (message, self.last_move.is_some())
@@ -190,22 +195,16 @@ pub(crate) fn remap_tabs_for_moves(
 ) {
     let mut moved = false;
     for tab in &mut shell.tabs {
+        if tab.is_start() || tab.untitled {
+            continue;
+        }
         let old_str = tab.path.to_string_lossy().into_owned();
         // Matched without touching the disk: the case twins came from the worker.
         let next_str = case_twins.moved_path(&old_str, moves_str);
         let forget_id = open_note_identity_changed(&old_str, &next_str, rewritten_keys);
         if next_str != old_str {
-            let was_index = tab.is_index_page();
-            let next_path = PathBuf::from(&next_str);
-            tab.path = next_path.clone();
-            if let Some(ed) = tab.editor().cloned() {
-                ed.update(cx, |ed, cx| ed.set_file_path(next_path, cx));
-                tab.invalidate_index_heading();
-                tab.sync_index_heading(cx);
-            } else if was_index != tab.is_index_page() {
-                let root = shell.tree.as_ref().and_then(|tree| tree.roots.root_for(&tab.path));
-                tab.sync_lazy_index_heading(root);
-            }
+            let root = shell.tree.as_ref().and_then(|tree| tree.roots.root_for(&PathBuf::from(&next_str)));
+            tab.apply_tree_move(PathBuf::from(&next_str), root, cx);
             moved = true;
         }
         if forget_id && let Some(ed) = tab.editor() {
@@ -303,8 +302,8 @@ pub(super) fn open_note_identity_changed(
     now != tab_path || rewritten_keys.contains(&treeops::path_key(now))
 }
 
-pub(super) fn outcome_move_paths(outcome: &treeops::OpOutcome) -> Vec<(String, String)> {
-    outcome.moves.iter()
+pub(super) fn move_paths(moves: &[(PathBuf, PathBuf)]) -> Vec<(String, String)> {
+    moves.iter()
         .map(|(from, to)| (from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned()))
         .collect()
 }
@@ -333,7 +332,7 @@ fn read_outcome_reloads(
         return HashMap::new();
     }
     let rewritten = outcome_rewritten_keys(outcome);
-    let moves = outcome_move_paths(outcome);
+    let moves = move_paths(&outcome.moves);
     editors.into_iter().filter_map(|(id, original)| {
         let old = original.to_string_lossy();
         let next = outcome.case_twins.moved_path(&old, &moves);
@@ -346,7 +345,7 @@ fn read_outcome_reloads(
     }).collect()
 }
 
-pub(super) fn reload_clean_editor(
+pub(crate) fn reload_clean_editor(
     ed: &mut crate::editor::Editor,
     expected_path: &Path,
     expected_text: Option<&str>,
@@ -448,28 +447,49 @@ pub(super) fn rewrite_left_out(was_patched: bool, saved: &str, after: Option<&st
     usize::from(!was_patched && after != Some(saved))
 }
 
-/// Rereads a rewrite with no returned text, using the editor's text at dispatch as the baseline.
+pub(super) fn apply_tree_index_rewrite(
+    shell: &mut Shell,
+    index: &Path,
+    text: Option<(String, String)>,
+    twins: &treeops::CaseTwins,
+    cx: &mut Context<Shell>,
+) {
+    shell.forget_saved_identity_of(index, twins, cx);
+    let index_str = index.to_string_lossy();
+    let mut lazy_heading = false;
+    for tab in shell.tabs.iter_mut().filter(|tab| twins.under(&tab.path.to_string_lossy(), &index_str)) {
+        if tab.is_lazy() { lazy_heading |= tab.sync_lazy_index_text(text.as_ref()); continue; }
+        let Some(ed) = tab.editor() else { continue };
+        let id = ed.entity_id();
+        if let Some((before, after)) = &text
+            && ed.update(cx, |e, cx| reload_clean_editor(e, &tab.path, Some(before), after, cx))
+        {
+            shell.disk.clear_conflict_and_reread(id);
+            continue;
+        }
+        // The watcher may be behind or ahead of this edit. Only a fresh
+        // read can tell which text a still-clean tab should take.
+        let e = ed.read(cx);
+        if !crate::extsync::editor_dirty_for_sync(e, cx) && !e.has_changes() {
+            reread_rewritten_editor(&mut shell.disk, id, tab.path.clone(), e.file_text(), cx);
+        }
+    }
+    if lazy_heading { cx.notify(); }
+}
+
+/// Rereads a rewrite using the editor's text at dispatch as the baseline.
 pub(super) fn reread_rewritten_editor(
+    disk: &mut crate::extsync::DiskState,
     id: gpui::EntityId,
     path: PathBuf,
     expected_text: String,
     cx: &mut Context<Shell>,
 ) {
     let read_path = path.clone();
-    let read = cx.background_executor().spawn(async move { std::fs::read_to_string(read_path).ok() });
-    cx.spawn(async move |shell, cx| {
-        let Some(text) = read.await else { return };
-        let _ = shell.update(cx, |shell, cx| {
-            if let Some(ix) = shell.index_of(id)
-                && shell.tabs[ix].path == path
-                && let Some(ed) = shell.tabs[ix].editor()
-                && ed.update(cx, |ed, cx| reload_clean_editor(ed, &path, Some(&expected_text), &text, cx))
-            {
-                shell.disk.conflicts.remove(&id);
-                cx.notify();
-            }
-        });
-    }).detach();
+    let read = cx.background_executor().spawn(async move {
+        marklore_core::library::read_text_capped(&read_path).ok()
+    });
+    crate::extsync::reread_rewritten_editor_from(disk, id, path, expected_text, read, cx);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -574,7 +594,8 @@ fn with_ai_err(mut msg: String, ai_err: Option<&str>) -> String {
     msg
 }
 
-fn show_batch_error(shell: &mut Shell, error: treeops::BatchError, cx: &mut Context<Shell>) {
+pub(super) fn show_batch_error(shell: &mut Shell, error: treeops::BatchError, cx: &mut Context<Shell>) {
+    shell.remap_after_rollback(&error, cx);
     let (message, can_undo) = shell.tree_queue.apply_batch_error(error);
     shell.show_toast(message, can_undo, cx);
 }
@@ -645,7 +666,7 @@ impl AppliedOutcome {
 pub(super) async fn finish_deferred_undo(
     this: &gpui::WeakEntity<Shell>,
     deferred: Option<DeferredUndo>,
-    close_window: bool,
+    after_close: Option<crate::shell::AfterClose>,
     backups: PathBuf,
     last_move_path: PathBuf,
     cx: &mut gpui::AsyncWindowContext,
@@ -669,7 +690,7 @@ pub(super) async fn finish_deferred_undo(
                     shell.show_toast(warning, false, cx);
                 }
             }
-            finish_tree_op(shell, true, close_window, window, cx);
+            finish_tree_op(shell, after_close, window, cx);
         });
     }
 }
@@ -901,9 +922,8 @@ pub(crate) fn not_linked_notice(open: bool, unlinked: Option<String>) -> Option<
     unlinked.filter(|_| !open).map(|name| tf!("“{name}”已创建，但未加入目录", name => name))
 }
 pub(crate) type IndexWrite = Box<dyn FnOnce(&MovedSince) -> IndexWritten + Send>;
-/// The same for a Shell-side write: the apply runs on Shell before the queue
-/// moves on.
-pub(crate) type ShellWrite = Box<dyn FnOnce() -> ShellApply + Send>;
+/// A new note uses the library roots current at the start of its turn.
+pub(crate) type ShellWrite = Box<dyn FnOnce(Vec<PathBuf>) -> ShellApply + Send>;
 pub(crate) type ShellApply = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>) + Send>;
 /// An accepted AI edit: the background check, then the apply on Shell that
 /// applies the edit and returns the report its save must make, or None when
@@ -1274,6 +1294,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 .filter(|&ix| !this_shell.tabs[ix].untitled)
                 .and_then(|ix| Some((ix, this_shell.tabs[ix].editor().cloned()?)));
             let Some((ix, ed)) = tab_ed else {
+                this_shell.abort_save_close(matches!(after, SaveAfter::ConfirmClose(_)), after.is_closing(), window, cx);
                 if let Some(report) = report {
                     report(false, window, cx);
                 }
@@ -1292,13 +1313,14 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     }
                     SaveAfter::ConfirmClose(ac) => {
                         this_shell.message = Some(err);
-                        this_shell.pending = Some(crate::shell::Confirmation { ix, after: ac });
+                        this_shell.pending = Some(crate::shell::Confirmation {
+                            id: this_shell.tabs[ix].id,
+                            after: ac,
+                        });
                         cx.notify();
                     }
                     SaveAfter::SaveAsClose(_) => {
-                        this_shell.disk.closing = false;
-                        this_shell.disk.quit_after_close = false;
-                        this_shell.tab_ext.pending_batch_close.clear();
+                        this_shell.cancel_save_close(after.is_closing());
                         this_shell.show_toast(tf!("保存失败：{}", err), false, cx);
                         this_shell.restore_focus(window, cx);
                     }
@@ -1312,7 +1334,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             let (matching_undo, last_move_id_snap) =
                 this_shell.tree_queue.matching_draft_undo(&path);
             let closing = after.is_closing();
-            this_shell.tree_queue.set_active_save_close(closing);
+            this_shell.tree_queue.begin_save(closing);
             let task = cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
@@ -1345,7 +1367,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     })
                     .await;
                 let _ = this.update_in(cx, |shell, window, cx| {
-                    clear_active_task(shell, true);
+                    clear_active_task(shell, closing);
                     // The write's own result, told whether or not the tab
                     // is still open.
                     if let Some(report) = report {
@@ -1410,7 +1432,9 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 SaveAfter::SaveAsClose(ac) if cur_ix.is_some() => {
                                     finish_after_close(shell, cur_ix, ac, draft_unchanged, false, window, cx);
                                 }
-                                SaveAfter::SaveAsClose(_) => {}
+                                SaveAfter::SaveAsClose(ac) => {
+                                    shell.abort_save_close(false, ac.is_some(), window, cx);
+                                }
                             }
                         }
                         Err((baseline, err, conflict_disk)) => {
@@ -1431,15 +1455,13 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     SaveAfter::ConfirmClose(ac) => {
                                         shell.message = Some(err);
                                         shell.pending = Some(crate::shell::Confirmation {
-                                            ix: cur_ix,
+                                            id: shell.tabs[cur_ix].id,
                                             after: ac,
                                         });
                                         cx.notify();
                                     }
                                     SaveAfter::SaveAsClose(_) => {
-                                        shell.disk.closing = false;
-                                        shell.disk.quit_after_close = false;
-                                        shell.tab_ext.pending_batch_close.clear();
+                                        shell.cancel_save_close(closing);
                                         shell.show_toast(
                                             tf!("保存失败：{}", err),
                                             false,
@@ -1449,9 +1471,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     }
                                 }
                             } else {
-                                shell.disk.closing = false;
-                                shell.disk.quit_after_close = false;
-                                shell.tab_ext.pending_batch_close.clear();
+                                shell.abort_save_close(matches!(after, SaveAfter::ConfirmClose(_)), closing, window, cx);
                                 shell.show_toast(tf!("保存失败：{}", err), false, cx);
                             }
                         }
@@ -1464,7 +1484,8 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
         TreeOpJob::SaveAsOther { editor_id, target, folder, root, text, overwrite_id, after } => {
             let (matching_undo, last_move_id_snap) =
                 this_shell.tree_queue.matching_draft_undo(&target);
-            this_shell.tree_queue.set_active_save_close(after.is_some());
+            let closing = after.is_some();
+            this_shell.tree_queue.begin_save(closing);
             let task = cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
@@ -1483,7 +1504,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     })
                     .await;
                 let _ = this.update_in(cx, |shell, window, cx| {
-                    clear_active_task(shell, true);
+                    clear_active_task(shell, closing);
                     match res {
                         Ok((target, folder, root, text, wrote_disk, saved_id, updated_undo)) => {
                             if let Some(updated_batch) = updated_undo {
@@ -1543,13 +1564,13 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                 shell.recent_add(&target);
                                 let draft_unchanged = ed.read(cx).file_text() == text;
                                 finish_after_close(shell, Some(cur_ix), after, draft_unchanged, false, window, cx);
+                            } else if closing {
+                                shell.abort_save_close(false, true, window, cx);
                             }
                             cx.notify();
                         }
                         Err(err) => {
-                            shell.disk.closing = false;
-                            shell.disk.quit_after_close = false;
-                            shell.tab_ext.pending_batch_close.clear();
+                            shell.cancel_save_close(closing);
                             shell.show_toast(tf!("保存失败：{}", err), false, cx);
                             shell.restore_focus(window, cx);
                         }
@@ -1633,10 +1654,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         Err(e) => show_batch_error(shell, e, cx),
                     }
                     if deferred_undo.is_none() {
-                        finish_tree_op(shell, false, false, window, cx);
+                        finish_tree_op(shell, None, window, cx);
                     }
                 });
-                finish_deferred_undo(&this, deferred_undo, false, backups, last_move_path, cx).await;
+                finish_deferred_undo(&this, deferred_undo, None, backups, last_move_path, cx).await;
             });
             set_active_task(this_shell, task);
         }
@@ -1702,10 +1723,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         Err(e) => show_batch_error(shell, e, cx),
                     }
                     if deferred_undo.is_none() {
-                        finish_tree_op(shell, false, false, window, cx);
+                        finish_tree_op(shell, None, window, cx);
                     }
                 });
-                finish_deferred_undo(&this, deferred_undo, false, backups, last_move_path, cx).await;
+                finish_deferred_undo(&this, deferred_undo, None, backups, last_move_path, cx).await;
             });
             set_active_task(this_shell, task);
         }
@@ -1724,17 +1745,16 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                 .find(|t| !t.untitled && t.editor_id() == Some(editor_id))
                 .map(|t| t.path.clone())
                 .unwrap_or(fallback_path);
-            let close_window = matches!(after_close, Some(crate::shell::AfterClose::Window));
             let Some(root) = this_shell
                 .library_root_for(&path)
                 .or_else(|| path.parent())
                 .map(Path::to_owned)
             else {
-                finish_tree_op(this_shell, false, close_window, window, cx);
+                finish_tree_op(this_shell, after_close, window, cx);
                 return;
             };
             let roots = this_shell.roots();
-            this_shell.tree_queue.set_active_save_close(after_close.is_some());
+            this_shell.tree_queue.begin_save(after_close.is_some());
             let editors = open_editor_paths(this_shell);
             let task = cx.spawn_in(window, async move |this, cx| {
                 let (backups_bg, lmp_bg) = (backups.clone(), last_move_path.clone());
@@ -1782,10 +1802,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         Err(e) => show_batch_error(shell, e, cx),
                     }
                     if deferred_undo.is_none() {
-                        finish_tree_op(shell, true, close_window, window, cx);
+                        finish_tree_op(shell, after_close, window, cx);
                     }
                 });
-                finish_deferred_undo(&this, deferred_undo, close_window, backups, last_move_path, cx).await;
+                finish_deferred_undo(&this, deferred_undo, after_close, backups, last_move_path, cx).await;
             });
             set_active_task(this_shell, task);
         }
@@ -1856,7 +1876,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     .spawn(async move {
                         treeops::create_index(&root, &folder).and_then(|index_path| {
                             let text = marklore_core::library::read_text_capped(&index_path)
-                                .map_err(|e| format!("{}: {e}", index_path.display()))?;
+                                .map_err(|e| format!("{}: {e}", marklore_core::paths::display_path(&index_path)))?;
                             Ok((folder, index_path, text))
                         })
                     })
@@ -2102,10 +2122,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         Err(e) => show_batch_error(shell, e, cx),
                     }
                     if deferred_undo.is_none() {
-                        finish_tree_op(shell, false, false, window, cx);
+                        finish_tree_op(shell, None, window, cx);
                     }
                 });
-                finish_deferred_undo(&this, deferred_undo, false, backups, last_move_path, cx).await;
+                finish_deferred_undo(&this, deferred_undo, None, backups, last_move_path, cx).await;
             });
             set_active_task(this_shell, task);
         }
@@ -2135,18 +2155,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                     clear_active_task(shell, false);
                     match res {
                         Ok((folder, Some((index, text)), twins)) => {
-                            // The rewrite replaced the file: every open copy's saved
-                            // identity is stale, edited or not; only clean ones reload.
-                            shell.forget_saved_identity_of(&index, &twins, cx);
-                            let index_str = index.to_string_lossy();
-                            for tab in &shell.tabs {
-                                if let Some((before, text)) = &text
-                                    && twins.under(&tab.path.to_string_lossy(), &index_str)
-                                    && let Some(ed) = tab.editor()
-                                {
-                                    ed.update(cx, |ed, cx| reload_clean_editor(ed, &tab.path, Some(before), text, cx));
-                                }
-                            }
+                            apply_tree_index_rewrite(shell, &index, text, &twins, cx);
                             if let Some(tree) = &mut shell.tree {
                                 if keep_focus {
                                     tree.focus_after_index_edit(source, window, cx);
@@ -2179,6 +2188,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
             set_active_task(this_shell, task);
         }
         TreeOpJob::TrashEntry { root, target_path } => {
+            // Typed since the question was answered.
+            if this_shell.changes_keep_from_trash(&target_path, cx) {
+                return pump_tree_op_queue(this_shell, window, cx);
+            }
             let task = cx.spawn_in(window, async move |this, cx| {
                 let res = cx
                     .background_executor()
@@ -2338,10 +2351,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         Err(e) => show_batch_error(shell, e, cx),
                     }
                     if deferred_undo.is_none() {
-                        finish_tree_op(shell, false, false, window, cx);
+                        finish_tree_op(shell, None, window, cx);
                     }
                 });
-                finish_deferred_undo(&this, deferred_undo, false, backups, last_move_path, cx).await;
+                finish_deferred_undo(&this, deferred_undo, None, backups, last_move_path, cx).await;
             });
             set_active_task(this_shell, task);
         }
@@ -2529,10 +2542,10 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                         Err(e) => shell.show_toast(e, false, cx),
                     }
                     if deferred_undo.is_none() {
-                        finish_tree_op(shell, false, false, window, cx);
+                        finish_tree_op(shell, None, window, cx);
                     }
                 });
-                finish_deferred_undo(&this, deferred_undo, false, backups, last_move_path, cx).await;
+                finish_deferred_undo(&this, deferred_undo, None, backups, last_move_path, cx).await;
             });
             set_active_task(this_shell, task);
         }
@@ -2717,6 +2730,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             shell.show_toast(with_ai_err(applied.report(msg), ai_err.as_deref()), false, cx);
                         }
                         Err((batch, e)) => {
+                            shell.remap_after_rollback(&e, cx);
                             shell.tree_queue.restore_last_move(batch);
                             if let Some((ed_id, pending)) = index_origin
                                 && let Some(ed) =
@@ -2730,7 +2744,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                                     }
                                 });
                             }
-                            shell.show_toast(e, false, cx);
+                            shell.show_toast(e.to_string(), false, cx);
                         }
                     }
                     pump_tree_op_queue(shell, window, cx);
@@ -2842,7 +2856,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
         }
         TreeOpJob::AiNewNote { write } => {
             let task = cx.spawn_in(window, async move |this, cx| {
-                let apply = cx.background_executor().spawn(async move { write() }).await;
+                let apply = cx.background_executor().spawn(async move { write(ai_roots) }).await;
                 let _ = this.update_in(cx, |shell, window, cx| {
                     clear_active_task(shell, false);
                     apply(shell, window, cx);
@@ -2855,14 +2869,13 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
 }
 
 pub(super) fn finish_tree_op(this_shell: &mut Shell,
-    clear_save_close: bool,
-    close_window: bool,
+    after_close: Option<crate::shell::AfterClose>,
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) {
-    clear_active_task(this_shell, clear_save_close);
-    if close_window && this_shell.request_window_close(window, cx) {
-        this_shell.finish_window_close(window, cx);
+    clear_active_task(this_shell, after_close.is_some());
+    if matches!(after_close, Some(crate::shell::AfterClose::Window)) {
+        this_shell.finish_close_window(window, cx);
     }
     pump_tree_op_queue(this_shell, window, cx);
 }
@@ -2875,29 +2888,19 @@ pub(super) fn finish_after_close(this_shell: &mut Shell,
     window: &mut Window,
     cx: &mut Context<Shell>,
 ) {
-    if after.is_some() && !draft_unchanged {
-        this_shell.disk.closing = false;
-        this_shell.disk.quit_after_close = false;
-        this_shell.tab_ext.pending_batch_close.clear();
-        this_shell.restore_focus(window, cx);
-        return;
+    let Some(after) = after else { return this_shell.restore_focus(window, cx) };
+    if !draft_unchanged {
+        this_shell.cancel_save_close(true);
+        return this_shell.restore_focus(window, cx);
+    }
+    if let Some(ix) = cur_ix {
+        this_shell.remove(ix, window, cx);
     }
     match after {
-        Some(crate::shell::AfterClose::Tab) => {
-            if let Some(ix) = cur_ix {
-                this_shell.remove(ix, window, cx);
-            }
-            this_shell.continue_batch_close(window, cx);
+        crate::shell::AfterClose::Tab => this_shell.continue_batch_close(window, cx),
+        crate::shell::AfterClose::Window => {
+            if !defer_window_close { this_shell.finish_close_window(window, cx); }
         }
-        Some(crate::shell::AfterClose::Window) => {
-            if let Some(ix) = cur_ix {
-                this_shell.remove(ix, window, cx);
-            }
-            if !defer_window_close && this_shell.request_window_close(window, cx) {
-                this_shell.finish_window_close(window, cx);
-            }
-        }
-        None => this_shell.restore_focus(window, cx),
     }
 }
 
@@ -2913,7 +2916,7 @@ pub(crate) fn open_create_index_for_editor(
             Ok(text) => {
                 upgrade_generated_editor_tab(this_shell, editor_id, existing, text, window, cx);
             }
-            Err(e) => this_shell.show_toast(format!("{}: {e}", existing.display()), false, cx),
+            Err(e) => this_shell.show_toast(format!("{}: {e}", marklore_core::paths::display_path(&existing)), false, cx),
         }
         return;
     }

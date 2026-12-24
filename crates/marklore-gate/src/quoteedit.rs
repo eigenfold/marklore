@@ -1841,7 +1841,7 @@ impl Editor {
                             pin.wait_width_frames -= 1;
                             pin.attempts_left -= 1;
                             self.drag_state_mut().pending_pin = Some(pin);
-                            window.refresh();
+                            window.request_animation_frame();
                         }
                     } else if !(pin
                         .last_y
@@ -1853,7 +1853,7 @@ impl Editor {
                         let moved = self.list.logical_scroll_top() != before_top;
                         if moved {
                             self.sync_cached_hit_positions();
-                            window.refresh();
+                            window.request_animation_frame();
                         }
                         pin.last_y = Some(cur_y);
                         pin.attempts_left -= 1;
@@ -1863,7 +1863,7 @@ impl Editor {
                             } else if pin.wait_width_frames > 0 {
                                 pin.wait_width_frames -= 1;
                                 self.drag_state_mut().pending_pin = Some(pin);
-                                window.refresh();
+                                window.request_animation_frame();
                             }
                         }
                     }
@@ -1882,7 +1882,7 @@ impl Editor {
                             offset_in_item: px(0.0),
                         });
                         self.sync_cached_hit_positions();
-                        window.refresh();
+                        window.request_animation_frame();
                         pin.scrolled_to_block = true;
                         pin.last_y = None;
                         pin.attempts_left -= 1;
@@ -1891,7 +1891,7 @@ impl Editor {
                         pin.wait_width_frames -= 1;
                         pin.attempts_left -= 1;
                         self.drag_state_mut().pending_pin = Some(pin);
-                        window.refresh();
+                        window.request_animation_frame();
                     }
                 }
             }
@@ -1904,7 +1904,7 @@ impl Editor {
             self.apply_pointer_drag_at(pos, false, cx);
             let after = (&self.caret, &self.anchor, self.sel_edge(), &self.cells.sel);
             if (&before.0, &before.1, &before.2, &before.3) != after {
-                window.refresh();
+                window.request_animation_frame();
             }
         }
     }

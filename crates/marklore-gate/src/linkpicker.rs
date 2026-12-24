@@ -28,6 +28,8 @@ pub struct LinkPickerState {
     pub active: Option<usize>,
     pub scroll: ScrollHandle,
     pub bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    #[cfg(feature = "shot")]
+    pub(crate) row_bounds: Rc<std::cell::RefCell<Vec<Option<Bounds<Pixels>>>>>,
 }
 
 impl Default for LinkPickerState {
@@ -39,6 +41,8 @@ impl Default for LinkPickerState {
             active: None,
             scroll: ScrollHandle::new(),
             bounds: Rc::new(Cell::new(None)),
+            #[cfg(feature = "shot")]
+            row_bounds: Rc::new(std::cell::RefCell::new(Vec::new())),
         }
     }
 }
@@ -127,6 +131,7 @@ impl Editor {
     }
 
     pub(crate) fn refresh_link_picker(&mut self, cx: &mut Context<Self>) {
+        self.close_contents_peek(crate::linkpreview::ContentsSurface::LinkPicker, cx);
         let query = self.link_input.read(cx).committed_text().into_owned();
         let items = filter_link_picker(&self.link_picker.targets, &query);
         self.link_picker.open = !items.is_empty();
@@ -139,6 +144,7 @@ impl Editor {
     }
 
     pub(crate) fn close_link_picker(&mut self, cx: &mut Context<Self>) {
+        self.close_contents_peek(crate::linkpreview::ContentsSurface::LinkPicker, cx);
         if self.link_picker.open {
             self.link_picker.open = false;
             self.link_picker.active = None;
@@ -199,8 +205,21 @@ impl Editor {
     }
 
     /// The same keyboard-selected rows can also live inside the insert form.
-    pub(crate) fn render_link_picker_list(&self, max_h: f32, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    pub(crate) fn render_link_picker_list(
+        &self,
+        max_h: f32,
+        popup_bounds: crate::floating::BoundsCell,
+        avoid_bounds: Option<crate::floating::BoundsCell>,
+        above_modal: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let p = crate::theme::palette();
+        #[cfg(feature = "shot")]
+        {
+            let mut rb = self.link_picker.row_bounds.borrow_mut();
+            rb.clear();
+            rb.resize(self.link_picker.items.len(), None);
+        }
         let mut list = div()
             .id("link-picker-list")
             .max_h(px(max_h - crate::shell_style::space::S2))
@@ -211,6 +230,8 @@ impl Editor {
 
         let md = crate::shell_style::typography::CHROME_MD;
         let xs = crate::shell_style::typography::CHROME_XS;
+        let peek_entity = self.note_peek();
+        let list_id = cx.entity_id();
         for (ix, item) in self.link_picker.items.iter().enumerate() {
             let is_active = self.link_picker.active == Some(ix);
             let pad_l = crate::shell_style::space::S2
@@ -225,8 +246,32 @@ impl Editor {
             } else {
                 FontWeight::NORMAL
             };
+            let (peek_row, peek_lit) = if !item.unavailable
+                && let Some(pk) = peek_entity
+                && let Some((path, anchor)) = crate::links::resolve_note_target_lexical(&self.file, &item.href)
+            {
+                let key = format!("linkpicker:{ix}:{}", item.href);
+                let root = self.library_root_for_path(&path, cx);
+                let row = crate::linkpreview::ContentsRow::new(pk, list_id, &key, &path, root, cx).map(|r| {
+                    r.with_location(anchor.map_or(
+                        crate::linkpreview::PeekLocation::Top,
+                        crate::linkpreview::PeekLocation::Anchor,
+                    ))
+                    .in_popup(
+                        crate::linkpreview::ContentsSurface::LinkPicker,
+                        popup_bounds.clone(),
+                        avoid_bounds.clone(),
+                        above_modal,
+                    )
+                });
+                (row, self.prose_peek.is_contents_source(&key))
+            } else {
+                (None, false)
+            };
             let mut row = div()
                 .id(("link-option", ix))
+                .children(crate::dialog::focus_target(above_modal && is_active))
+                .relative()
                 .h(px(crate::shell_style::layout::ROW_H))
                 .pl(px(pad_l))
                 .pr(px(crate::shell_style::space::S2))
@@ -262,12 +307,36 @@ impl Editor {
                             .child(item.detail.clone()),
                     )
                 });
+            #[cfg(feature = "shot")]
+            {
+                let rb = self.link_picker.row_bounds.clone();
+                row = row.child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |bounds, _, _, _| {
+                            if let Some(slot) = rb.borrow_mut().get_mut(ix) {
+                                *slot = Some(bounds);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
+            }
             row = if item.unavailable {
                 row.opacity(0.45).cursor(gpui::CursorStyle::Arrow)
             } else {
+                let ed_weak = cx.weak_entity();
                 row.cursor_pointer()
-                    .when(is_active, |d| d.bg(p.hover))
+                    .when(is_active || peek_lit, |d| d.bg(p.hover))
                     .hover(move |s| s.bg(p.hover))
+                    .when_some(peek_row, |d, pr| {
+                        pr.follow_with(d, move |on, _, cx| {
+                            if on {
+                                let _ = ed_weak.update(cx, |e, cx| e.watch_peek(cx));
+                            }
+                        })
+                    })
                     .on_mouse_down(MouseButton::Left, cx.listener(move |e, _, window, cx| {
                         cx.stop_propagation();
                         e.choose_link_picker(ix, window, cx);
@@ -304,7 +373,13 @@ impl Editor {
             window.viewport_size(),
         );
 
-        let list = self.render_link_picker_list(max_h, cx);
+        let list = self.render_link_picker_list(
+            max_h,
+            self.link_picker.bounds.clone(),
+            Some(box_state.bounds.clone()),
+            false,
+            cx,
+        );
 
         let panel = elevation::apply_depth(
             div()
@@ -916,5 +991,185 @@ mod tests {
         vcx.simulate_keystrokes("shift-tab");
         vcx.run_until_parked();
         assert!(vcx.update(|w, cx| ed.read(cx).link_input.read(cx).is_focused(w)));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn link_picker_row_previews_beside_popup_keeps_keys_and_blocks_behind() {
+        use std::path::PathBuf;
+        use gpui::{Modifiers, VisualTestContext, size};
+        use crate::linkpreview::ContentsSurface;
+        use crate::shell_style::motion;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "marklore-linkpicker-peek-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )));
+        let folder = dir.0.join("Vault");
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap_or(folder);
+        let hub = folder.join("hub.md");
+        let a_path = folder.join("a.md");
+        std::fs::write(&hub, "# Hub\n\nBody word.\n").unwrap();
+        std::fs::write(&a_path, "# Alpha\n\nAlpha text.\n").unwrap();
+        std::fs::write(folder.join("b.md"), "# Beta\n\nBeta text.\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            crate::find::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings_path = dir.0.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            window.set_scroll_layers(false);
+            crate::shell::Shell::new(Some(hub), Default::default(), style, "test-linkpicker-peek", 100, settings_path, window, cx)
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+        let ed = vcx.update(|_, cx| shell.read(cx).editor().cloned().expect("editor open"));
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.set_mode(crate::modes::Mode::Edit, w, cx);
+                let p1 = marklore_core::edit::TextPath::top(1);
+                e.anchor = Some(marklore_core::edit::Caret { path: p1.clone(), at: 0 });
+                e.caret = marklore_core::edit::Caret { path: p1, at: 4 };
+                assert!(e.open_link_box(w, cx));
+                e.link_input.update(cx, |inp, cx| inp.set_text("", cx));
+                e.link_picker.targets = vec![
+                    LinkPickerNote { name: "a.md".into(), rel: "a.md".into(), anchors: Vec::new(), unavailable: false },
+                    LinkPickerNote { name: "b.md".into(), rel: "b.md".into(), anchors: Vec::new(), unavailable: false },
+                ];
+                e.refresh_link_picker(cx);
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+
+        let overlaps = |a: Bounds<Pixels>, b: Bounds<Pixels>| {
+            a.left() < b.right() && a.right() > b.left() && a.top() < b.bottom() && a.bottom() > b.top()
+        };
+        let rest = |vcx: &mut VisualTestContext, time| {
+            vcx.executor().advance_clock(time);
+            vcx.run_until_parked();
+        };
+        let ctrl = Modifiers { control: true, ..Default::default() };
+        let (row0, picker_b, box_b) = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let s = shell.read(cx);
+            assert!(s.is_peek_blocked(cx));
+            let r0 = e.link_picker.row_bounds.borrow()[0].expect("row 0 painted");
+            let pb = e.link_picker_bounds().expect("picker painted");
+            let bb = e.link_box.as_ref().unwrap().bounds.get().expect("link box painted");
+            assert!(!s.allows_contents_peek(ContentsSurface::Page, r0.center(), cx));
+            assert!(s.allows_contents_peek(ContentsSurface::LinkPicker, r0.center(), cx));
+            (r0, pb, bb)
+        });
+
+        // Hover without Ctrl opens nothing.
+        vcx.simulate_mouse_move(row0.center(), None, Modifiers::default());
+        rest(vcx, motion::LINK_PREVIEW_CTRL * 2);
+        assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()));
+
+        // Ctrl opens the preview beside the picker and link box, without stealing focus or keys.
+        vcx.simulate_modifiers_change(ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        let card_b = vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            let pk = s.note_peek().read(cx);
+            assert!(pk.is_visible());
+            assert!(pk.is_surface_active(ContentsSurface::LinkPicker));
+            assert_eq!(pk.active_path(), Some(a_path.as_path()));
+            let e = ed.read(cx);
+            assert!(e.link_input.read(cx).is_focused(w));
+            pk.card_bounds().expect("card painted")
+        });
+        assert!(!overlaps(card_b, picker_b));
+        assert!(!overlaps(card_b, box_b));
+        assert!(!overlaps(card_b, row0));
+
+        // Arrow keys keep stepping the picker while the preview is open.
+        vcx.simulate_keystrokes("down");
+        assert_eq!(vcx.update(|_, cx| ed.read(cx).link_picker.active), Some(0));
+        vcx.simulate_keystrokes("down");
+        assert_eq!(vcx.update(|_, cx| ed.read(cx).link_picker.active), Some(1));
+
+        // Escape closes the card first while keeping the picker open.
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(!shell.read(cx).note_peek().read(cx).is_visible());
+            assert!(ed.read(cx).link_picker.open);
+        });
+
+        // After visiting the card the same input receives the next character.
+        vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+        vcx.simulate_keystrokes("a");
+        let first = vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            let e = ed.read(cx);
+            assert_eq!(e.link_input.read(cx).text, "a");
+            e.link_picker.row_bounds.borrow()[0].expect("filtered row painted")
+        });
+        vcx.simulate_mouse_move(first.center(), None, ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        vcx.simulate_modifiers_change(Modifiers::default());
+        vcx.simulate_keystrokes("f2");
+        assert!(vcx.update(|w, cx| shell.read(cx).note_peek().read(cx).is_card_focused(w)));
+        vcx.simulate_keystrokes("escape");
+        vcx.update(|w, cx| {
+            w.draw(cx).clear(cx);
+            assert!(!shell.read(cx).note_peek().read(cx).is_visible());
+            assert!(ed.read(cx).link_input.read(cx).is_focused(w));
+        });
+        vcx.simulate_keystrokes(".");
+        assert_eq!(vcx.update(|_, cx| ed.read(cx).link_input.read(cx).text.clone()), "a.");
+        vcx.simulate_keystrokes("ctrl-a backspace");
+        vcx.run_until_parked();
+
+        // Closing the picker also closes an open card from its rows.
+        vcx.simulate_mouse_move(point(px(2.0), px(2.0)), None, Modifiers::default());
+        vcx.simulate_mouse_move(row0.center(), None, ctrl);
+        rest(vcx, motion::LINK_PREVIEW_CTRL);
+        assert!(vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_surface_active(ContentsSurface::LinkPicker)));
+        vcx.update(|_, cx| ed.update(cx, |e, cx| e.close_link_picker(cx)));
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| shell.read(cx).note_peek().read(cx).is_visible()));
+
+        // A modal dialog blocks LinkPicker previews as well.
+        vcx.update(|w, cx| {
+            ed.update(cx, |e, cx| {
+                e.refresh_link_picker(cx);
+                e.open_dialog(
+                    crate::dialog::ModalDialog {
+                        title: "Wait".into(),
+                        message: "Modal".into(),
+                        buttons: Vec::new(),
+                        default_ix: 0,
+                        cancel_ix: 0,
+                    },
+                    w,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        assert!(!vcx.update(|_, cx| shell.read(cx).allows_contents_peek(ContentsSurface::LinkPicker, row0.center(), cx)));
     }
 }
