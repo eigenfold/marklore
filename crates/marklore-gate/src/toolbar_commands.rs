@@ -135,6 +135,9 @@ impl Action {
         e.finish_math_pop(true, cx);
         e.focus_toolbar_target(window, cx);
         e.close_color_picker(false, window, cx);
+        if matches!(self, Math | Inline(BubbleAction::InlineMath)) && e.toolbar_source().is_none() {
+            e.step_off_picked_image(cx);
+        }
         match self {
             Inline(BubbleAction::Link) => {
                 // The whole note, and a place beside a block, take a new link (the
@@ -417,6 +420,7 @@ impl Editor {
         split: bool,
         cx: &mut Context<Self>,
     ) -> Option<TextPath> {
+        self.step_off_picked_image(cx);
         self.put_toolbar_block(block, split, true, cx)
     }
 

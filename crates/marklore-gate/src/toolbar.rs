@@ -2019,6 +2019,33 @@ mod tests {
         assert!(e.finish_math_pop(true, cx));
     }
 
+    /// With an image picked and its caption being typed in, a rule or a formula
+    /// goes beside the image, which stays.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_rule_or_formula_goes_beside_the_picked_image() {
+        use marklore_core::edit::TextPath;
+        use marklore_core::imglayout::ImagePlace;
+        for (action, saved) in [
+            (Action::Rule, "![p](a.png)\n\n---\n"),
+            (Action::Math, "![p](a.png)\n\n$$\nx\n$$\n"),
+            (Action::Inline(BubbleAction::InlineMath), "![p](a.png)$x$\n"),
+        ] {
+            in_edit("![p](a.png)\n", |e, w, cx| {
+                e.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                let (_, focus) = e.image_box_script_field("title", cx).unwrap();
+                w.focus(&focus, cx);
+                action.run(e, w, cx);
+                if !matches!(action, Action::Rule) {
+                    commit_formula(e, "x", cx);
+                }
+                assert_eq!(e.doc.save(), saved);
+                e.undo(&crate::editor::Undo, w, cx);
+                assert_eq!(e.doc.save(), "![p](a.png)\n");
+            });
+        }
+    }
+
     /// A rule over the whole note takes its place, blocks without text too, as
     /// one undo step, and the page has one row for each block that is left.
     #[cfg(feature = "shot")]
