@@ -873,6 +873,8 @@ impl Editor {
                 self.anchor = s.anchor.map(|a| crate::editor::sanitize_caret(&self.doc, a));
                 self.block_gap = s.block_gap;
                 self.drop_stray_gap();
+                let is_quote = |b: usize| matches!(self.doc.blocks.get(b), Some(e) if matches!(e.block, marklore_core::Block::Quote(_)));
+                self.quote_gap = s.quote_gap.filter(|(b, _)| is_quote(*b));
             }
         }
         if let (Some((a, h)), Some(src)) = (s.source_sel, self.modes.source.clone()) {

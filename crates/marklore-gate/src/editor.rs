@@ -341,8 +341,11 @@ impl Editor {
         let modes = crate::diffview::opening_checked(round_trip_ok, &src, diff_offsets.is_some());
         let editable = diff_offsets.is_none() && doc.editable();
         let first_text = doc.first_text_path();
+        // A note of properties and no text opens with the caret below them.
+        let initial_gap = (editable && first_text.is_none() && doc.has_frontmatter())
+            .then(|| (TextPath::top(0), true));
         let initial_path = first_text
-            .clone()
+            .or_else(|| initial_gap.as_ref().map(|(p, _)| p.clone()))
             .or_else(|| (0..doc.blocks.len()).find_map(|b| doc.places_in(b).into_iter().next()))
             .unwrap_or(TextPath::top(0));
         let caret = Caret { path: initial_path, at: 0 };
@@ -463,8 +466,6 @@ impl Editor {
                 bc_title.as_deref(),
             )
         });
-        let initial_gap = (editable && first_text.is_none() && doc.has_frontmatter())
-            .then(|| (TextPath::top(0), true));
         let initial_index_view = (diff_offsets.is_none() && crate::indexview::is_index_file(&file))
             .then(crate::indexview::IndexViewState::new);
         let undo = crate::undo::UndoLog::with_fresh_doc(&doc, diff_offsets.is_none(), 1);
