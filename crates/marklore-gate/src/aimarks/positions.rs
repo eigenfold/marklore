@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use marklore_core::edit::{ATOM, Caret, Step, TextPath};
+use marklore_core::quote::{MAX_QUOTE_DEPTH, quote_inner};
 use marklore_core::rawview::{self, RawView};
 use marklore_core::{Block, Document, RawKind};
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
@@ -18,6 +19,73 @@ pub(super) struct Positions {
 struct Leaf {
     path: TextPath,
     glyphs: Vec<(Range<usize>, Range<usize>)>,
+}
+
+/// A character a reader sees and the source it is written as.
+type Glyph = (char, Range<usize>);
+
+/// A block's source as it is read: the running text, and beside it the
+/// blocks whose text is shown as written.
+#[derive(Default)]
+struct Source {
+    text: Vec<Glyph>,
+    apart: Vec<Apart>,
+}
+
+/// Text that is no part of the running text; `at` is its place there.
+struct Apart {
+    kind: ApartKind,
+    at: usize,
+    glyphs: Vec<Glyph>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApartKind {
+    Code,
+    /// Any formula the parser takes for a display formula. One that stands
+    /// in a line of text is an atom of the running text as well.
+    Formula,
+    Summary,
+}
+
+impl Source {
+    /// Adds what a part of this source was read as, each range `placed`.
+    fn append(&mut self, part: Source, placed: impl Fn(Range<usize>) -> Range<usize>) {
+        let at = self.text.len();
+        self.text.extend(part.text.into_iter().map(|(c, r)| (c, placed(r))));
+        for apart in part.apart {
+            self.apart.push(Apart {
+                kind: apart.kind,
+                at: at + apart.at,
+                glyphs: apart.glyphs.into_iter().map(|(c, r)| (c, placed(r))).collect(),
+            });
+        }
+    }
+
+    /// The running text with code and summaries where they stand.
+    fn in_place(self) -> Vec<Glyph> {
+        let mut out = Vec::with_capacity(self.text.len());
+        let mut from = 0;
+        for apart in self.apart.into_iter().filter(|a| a.kind != ApartKind::Formula) {
+            out.extend_from_slice(&self.text[from..apart.at]);
+            from = apart.at;
+            out.extend(apart.glyphs);
+        }
+        out.extend_from_slice(&self.text[from..]);
+        out
+    }
+}
+
+/// How the text at `path` stands in the source, when it is not running text.
+fn apart_kind(doc: &Document, path: &TextPath) -> Option<ApartKind> {
+    if path.cell.is_some() {
+        return None;
+    }
+    match doc.node(path) {
+        Some(Block::MathDisplay { .. }) => Some(ApartKind::Formula),
+        Some(Block::Raw { kind: RawKind::Code, .. }) => Some(ApartKind::Code),
+        _ => marklore_core::details::is_details_summary(doc, path).then_some(ApartKind::Summary),
+    }
 }
 
 struct RawLeaf {
@@ -61,19 +129,33 @@ impl Positions {
                     Some(Leaf { path, glyphs: map })
                 }).collect();
             }
-            let glyphs = if matches!(
+            let source = if matches!(
                 doc.blocks.get(block).map(|e| &e.block),
                 Some(Block::Columns(_))
             ) {
-                columns_source_glyphs(&text[span.clone()])
+                read_columns(&text[span.clone()])
             } else {
-                source_glyphs(&text[span.clone()])
+                read_source(&text[span.clone()], 0)
             };
             let mut next = 0;
+            let mut taken = 0;
             paths.into_iter().filter_map(|path| {
+                let Some(kind) = apart_kind(doc, &path) else {
+                    let flat = doc.flat(&path)?;
+                    let (map, advanced) = match_glyphs(&flat.text, &source.text, span.start, next);
+                    next = advanced;
+                    return Some(Leaf { path, glyphs: map });
+                };
+                // A formula before `next` was an atom of the text before it.
+                taken += source.apart[taken..].iter().position(|a| {
+                    a.kind == kind && (kind != ApartKind::Formula || a.at >= next)
+                })?;
+                let apart = &source.apart[taken];
+                taken += 1;
+                // The text after it goes on from where it stands.
+                next = apart.at + usize::from(kind == ApartKind::Formula);
                 let flat = doc.flat(&path)?;
-                let (map, advanced) = match_glyphs(&flat.text, &glyphs, span.start, next);
-                next = advanced;
+                let map = match_glyphs(&flat.text, &apart.glyphs, span.start, 0).0;
                 Some(Leaf { path, glyphs: map })
             }).collect()
         })
@@ -181,7 +263,8 @@ fn editable_paths_in(doc: &Document, block: usize) -> Vec<TextPath> {
 
 fn collect_editable(doc: &Document, block: &Block, base: &TextPath, out: &mut Vec<TextPath>) {
     match block {
-        Block::Paragraph(_) | Block::Heading { .. } => out.push(base.clone()),
+        Block::Paragraph(_) | Block::Heading { .. } | Block::MathDisplay { .. }
+        | Block::Raw { kind: RawKind::Code, .. } => out.push(base.clone()),
         Block::List { items, .. } => {
             for (i, item) in items.iter().enumerate() {
                 for (c, child) in item.blocks.iter().enumerate() {
@@ -349,8 +432,10 @@ fn align_segment(
     match_glyphs(seg_text, glyphs, base, next)
 }
 
+/// `original` is `text` before its formulas were masked, byte for byte.
 fn push_cmark_event_glyphs(
     text: &str,
+    original: &str,
     event: Event<'_>,
     range: Range<usize>,
     atom_end: &mut usize,
@@ -381,6 +466,8 @@ fn push_cmark_event_glyphs(
                 } else {
                     range.clone()
                 };
+                let as_written = text.get(at.clone()).is_some_and(|s| s.len() == c.len_utf8() && s.starts_with(c));
+                let c = original.get(at.clone()).filter(|_| as_written).and_then(|s| s.chars().next()).unwrap_or(c);
                 out.push((c, at));
             }
         }
@@ -395,13 +482,94 @@ fn push_cmark_event_glyphs(
     }
 }
 
-fn source_glyphs(text: &str) -> Vec<(char, Range<usize>)> {
-    let mut out = Vec::new();
+fn source_glyphs(text: &str) -> Vec<Glyph> {
+    read_source(text, 0).in_place()
+}
+
+/// Reads `text` as the note reader does: formulas in all their forms, a
+/// quote by the lines inside it, a fold by its summary and its blocks.
+fn read_source(text: &str, quote_depth: usize) -> Source {
+    let mut out = Source::default();
+    let mut code: Option<Vec<Glyph>> = None;
     let mut atom_end = 0;
-    for (event, range) in Parser::new_ext(text, marklore_core::read::options()).into_offset_iter() {
-        push_cmark_event_glyphs(text, event, range, &mut atom_end, &mut out);
+    let masked = marklore_core::read::mask_formulas(text);
+    let src = masked.as_deref().unwrap_or(text);
+    for (event, range) in Parser::new_ext(src, marklore_core::read::options()).into_offset_iter() {
+        if range.start < atom_end {
+            continue;
+        }
+        match event {
+            Event::Start(Tag::BlockQuote(_)) => {
+                atom_end = range.end;
+                if quote_depth < MAX_QUOTE_DEPTH {
+                    let line_start = text[..range.start].rfind('\n').map_or(0, |k| k + 1);
+                    let raw = &text[range.clone()];
+                    let inner = quote_inner(raw, range.start - line_start);
+                    let places = quote_places(raw, &inner, range.start);
+                    out.append(read_source(&inner, quote_depth + 1), |r| {
+                        places[r.start]..places[r.end.max(r.start + 1) - 1] + 1
+                    });
+                }
+            }
+            Event::Start(Tag::FootnoteDefinition(_)) => atom_end = range.end,
+            Event::Start(Tag::HtmlBlock) => {
+                let raw = text[range].trim_end_matches(['\r', '\n']);
+                if let Some((head, summary, _)) = marklore_core::details::match_open(raw) {
+                    let from = raw.as_ptr() as usize - text.as_ptr() as usize + head.len();
+                    let glyphs = source_glyphs(&summary).into_iter()
+                        .map(|(c, r)| (c, from + r.start..from + r.end)).collect();
+                    out.apart.push(Apart { kind: ApartKind::Summary, at: out.text.len(), glyphs });
+                }
+            }
+            Event::Start(Tag::CodeBlock(_)) => code = Some(Vec::new()),
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(glyphs) = code.take() {
+                    out.apart.push(Apart { kind: ApartKind::Code, at: out.text.len(), glyphs });
+                }
+            }
+            Event::DisplayMath(_) => {
+                let glyphs = formula_glyphs(text, range.clone());
+                out.apart.push(Apart { kind: ApartKind::Formula, at: out.text.len(), glyphs });
+                out.text.push((ATOM, range));
+            }
+            event => match &mut code {
+                Some(glyphs) => glyphs.extend(written_glyphs(text, range)),
+                None => push_cmark_event_glyphs(src, text, event, range, &mut atom_end, &mut out.text),
+            },
+        }
     }
     out
+}
+
+/// For every byte of a quote's `inner` text, and for its end, the byte of the
+/// note it stands at. `raw` is the quote, `start` its place in the note.
+fn quote_places(raw: &str, inner: &str, start: usize) -> Vec<usize> {
+    let mut places = Vec::with_capacity(inner.len() + 1);
+    let mut line_start = start;
+    for (outer, line) in raw.split('\n').zip(inner.split('\n')) {
+        let end = line_start + outer.strip_suffix('\r').unwrap_or(outer).len();
+        // Only the start of a line was taken away, so both end together.
+        places.extend((0..line.len()).map(|i| (end + i).saturating_sub(line.len()).max(line_start)));
+        line_start += outer.len() + 1;
+        places.push(line_start - 1);
+    }
+    places
+}
+
+/// The text of `range` as it is written, line ends as the editor has them.
+fn written_glyphs(text: &str, range: Range<usize>) -> Vec<Glyph> {
+    let at = range.start;
+    text.get(range).unwrap_or_default().char_indices().filter(|(_, c)| *c != '\r')
+        .map(|(i, c)| (c, at + i..at + i + c.len_utf8())).collect()
+}
+
+/// The TeX of the formula at `range`, without its delimiters.
+fn formula_glyphs(text: &str, range: Range<usize>) -> Vec<Glyph> {
+    let raw = &text[range.clone()];
+    let delimiter = [("$$", "$$"), ("\\\\[", "\\\\]"), ("\\[", "\\]")].into_iter()
+        .find(|&(open, close)| raw.len() >= open.len() + close.len() && raw.starts_with(open) && raw.ends_with(close))
+        .map_or(0, |(open, _)| open.len());
+    written_glyphs(text, range.start + delimiter..range.end - delimiter)
 }
 
 fn table_cell_glyphs(text: &str) -> Vec<Vec<Vec<(char, Range<usize>)>>> {
@@ -409,7 +577,9 @@ fn table_cell_glyphs(text: &str) -> Vec<Vec<Vec<(char, Range<usize>)>>> {
     let mut row: Vec<Vec<(char, Range<usize>)>> = Vec::new();
     let mut cell: Option<Vec<(char, Range<usize>)>> = None;
     let mut atom_end = 0;
-    for (event, range) in Parser::new_ext(text, marklore_core::read::options()).into_offset_iter() {
+    let masked = marklore_core::read::mask_formulas(text);
+    let src = masked.as_deref().unwrap_or(text);
+    for (event, range) in Parser::new_ext(src, marklore_core::read::options()).into_offset_iter() {
         match event {
             Event::Start(Tag::TableHead | Tag::TableRow) => row.clear(),
             Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
@@ -426,7 +596,7 @@ fn table_cell_glyphs(text: &str) -> Vec<Vec<Vec<(char, Range<usize>)>>> {
             }
             other => {
                 if let Some(c) = cell.as_mut() {
-                    push_cmark_event_glyphs(text, other, range, &mut atom_end, c);
+                    push_cmark_event_glyphs(src, text, other, range, &mut atom_end, c);
                 }
             }
         }
@@ -438,7 +608,7 @@ fn raw_block_glyphs(kind: RawKind, source: &str) -> Vec<(char, Range<usize>)> {
     match rawview::parse(kind, source) {
         RawView::Html(_) => html_source_glyphs(source),
         RawView::Table(_) if kind == RawKind::Html => html_source_glyphs(source),
-        RawView::Columns(_) => columns_source_glyphs(source),
+        RawView::Columns(_) => read_columns(source).in_place(),
         RawView::Table(_) | RawView::Quote(_) => source_glyphs(source),
         RawView::Code { .. } | RawView::Rule | RawView::FrontMatter(_) | RawView::Fallback => {
             source.char_indices().map(|(i, c)| (c, i..i + c.len_utf8())).collect()
@@ -446,11 +616,11 @@ fn raw_block_glyphs(kind: RawKind, source: &str) -> Vec<(char, Range<usize>)> {
     }
 }
 
-fn columns_source_glyphs(source: &str) -> Vec<(char, Range<usize>)> {
+fn read_columns(source: &str) -> Source {
     let Some(cols) = marklore_core::columns::parse(source) else {
-        return source_glyphs(source);
+        return read_source(source, 0);
     };
-    let mut out = Vec::new();
+    let mut out = Source::default();
     let mut search = 0usize;
     for col in cols {
         if col.body.is_empty() {
@@ -459,9 +629,7 @@ fn columns_source_glyphs(source: &str) -> Vec<(char, Range<usize>)> {
         let Some(rel) = source[search..].find(&col.body) else { continue };
         let start = search + rel;
         search = start + col.body.len();
-        for (ch, range) in source_glyphs(&col.body) {
-            out.push((ch, start + range.start..start + range.end));
-        }
+        out.append(read_source(&col.body, 0), |r| start + r.start..start + r.end);
     }
     out
 }
@@ -585,6 +753,99 @@ mod tests {
         let a = Caret { path: path.clone(), at: 14 };
         let b = Caret { path, at: 15 };
         assert_eq!(map.selected(&doc, &a, &b), Some(amp..amp + 5));
+    }
+
+    /// The passage of `md` that selecting `shown` in the block at `path` gives,
+    /// after checking that the passage is found there again.
+    fn passage(md: &str, path: &TextPath, shown: &str) -> Range<usize> {
+        let doc = Document::open(md);
+        let mut map = Positions::new(&doc);
+        assert_eq!(map.text, md);
+        let flat = doc.flat(path).unwrap().text;
+        let at = flat.rfind(shown).unwrap_or_else(|| panic!("{shown:?} not in {flat:?}"));
+        let a = Caret { path: path.clone(), at };
+        let b = Caret { path: path.clone(), at: at + shown.len() };
+        let range = map.selected(&doc, &a, &b).unwrap();
+        assert_eq!(map.rich(&doc, range.clone()), vec![(path.clone(), at..at + shown.len())]);
+        range
+    }
+
+    fn inside(steps: Vec<Step>) -> TextPath {
+        TextPath { steps, ..TextPath::top(0) }
+    }
+
+    #[test]
+    fn text_after_code_in_a_list_quote_or_fold_maps_to_its_own_source() {
+        let code = "let total = first + second + third;";
+        let list = format!("- before\n\n  ```rust\n  {code}\n  {code}\n  ```\n\n  after it total\n- next total\n");
+        let last = list.rfind("total").unwrap();
+        let first = list[..last].rfind("total").unwrap();
+        assert_eq!(passage(&list, &inside(vec![Step::List(0, 2)]), "total"), first..first + 5);
+        assert_eq!(passage(&list, &inside(vec![Step::List(1, 0)]), "total"), last..last + 5);
+
+        for eol in ["\n", "\r\n"] {
+            let quote = format!("> before\n>\n> ```rust\n> {code}\n> {code}\n> ```\n>\n> after\n> it total\n").replace('\n', eol);
+            let last = quote.rfind("total").unwrap();
+            assert_eq!(passage(&quote, &inside(vec![Step::Quote(2)]), "total"), last..last + 5);
+        }
+
+        let fold = format!("<details>\n<summary>The total of it</summary>\n\n```rust\n{code}\n{code}\n```\n\nafter it total\n\n</details>\n");
+        let last = fold.rfind("total").unwrap();
+        assert_eq!(passage(&fold, &inside(vec![Step::Details(2)]), "total"), last..last + 5);
+        let summary = fold.find("total").unwrap();
+        assert_eq!(passage(&fold, &inside(vec![Step::Details(0)]), "total"), summary..summary + 5);
+    }
+
+    #[test]
+    fn text_after_a_formula_of_any_length_maps_to_its_own_source() {
+        let tex = "a_1 + b_2 + c_3 + d_4 + e_5 + f_6 + g_7";
+        let inline = format!("Take \\({tex}\\) and the end\n");
+        let end = inline.rfind("end").unwrap();
+        assert_eq!(passage(&inline, &TextPath::top(0), "end"), end..end + 3);
+
+        let list = format!("- before\n\n  \\[{tex} + {tex}\\]\n\n  after the end\n");
+        let end = list.rfind("end").unwrap();
+        assert_eq!(passage(&list, &inside(vec![Step::List(0, 2)]), "end"), end..end + 3);
+
+        for eol in ["\n", "\r\n"] {
+            let quote = format!("> before\n>\n> \\[\n> {tex}\n> + {tex}\n> \\]\n>\n> after the end\n").replace('\n', eol);
+            let end = quote.rfind("end").unwrap();
+            assert_eq!(passage(&quote, &inside(vec![Step::Quote(2)]), "end"), end..end + 3);
+        }
+
+        let table = format!("| \\({tex}\\) then end | b |\n| --- | --- |\n| c | d |\n");
+        let end = table.find("end").unwrap();
+        let cell = TextPath { cell: Some((0, 0)), ..TextPath::top(0) };
+        assert_eq!(passage(&table, &cell, "end"), end..end + 3);
+    }
+
+    #[test]
+    fn code_and_display_formulas_map_to_their_own_text() {
+        let md = "- one\n\n  ```rust\n  let a = 1;\n  let b = 2;\n  ```\n\n  \\[x + y\\]\n\n  $$u + v$$\n";
+        for (step, shown) in [(1, "let b = 2;"), (2, "x + y"), (3, "u + v")] {
+            let at = md.find(shown).unwrap();
+            assert_eq!(passage(md, &inside(vec![Step::List(0, step)]), shown), at..at + shown.len());
+        }
+        let quoted = "> ```\n> let a = 1;\n> let b = 2;\n> ```\n";
+        let from = quoted.find("a = 1").unwrap();
+        let to = quoted.find(" = 2;").unwrap();
+        assert_eq!(passage(quoted, &inside(vec![Step::Quote(0)]), "a = 1;\nlet b"), from..to);
+    }
+
+    #[test]
+    fn a_selection_may_begin_or_end_in_code_or_a_display_formula() {
+        let md = "Some text\n\n```rust\nlet a = 1;\n```\n\nMiddle\n\n\\[x + y\\]\n\nLast words\n";
+        let doc = Document::open(md);
+        let mut map = Positions::new(&doc);
+        let mut passage = |from: (usize, usize), to: (usize, usize)| {
+            let a = Caret { path: TextPath::top(from.0), at: from.1 };
+            let b = Caret { path: TextPath::top(to.0), at: to.1 };
+            map.selected(&doc, &a, &b).map(|r| md[r].to_owned())
+        };
+        assert_eq!(passage((0, 5), (1, 5)).as_deref(), Some("text\n\n```rust\nlet a"));
+        assert_eq!(passage((1, 4), (2, 6)).as_deref(), Some("a = 1;\n```\n\nMiddle"));
+        assert_eq!(passage((2, 0), (3, 1)).as_deref(), Some("Middle\n\n\\[x"));
+        assert_eq!(passage((3, 4), (4, 4)).as_deref(), Some("y\\]\n\nLast"));
     }
 
     #[test]

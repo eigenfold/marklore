@@ -190,7 +190,7 @@ pub(crate) struct EditorMarks {
 
 impl Editor {
     pub(crate) fn ai_mark_selection(&self) -> Option<(Caret, Caret)> {
-        if let Some(sel) = self.sel() {
+        if let Some(sel) = self.sel_with_blocks() {
             return Some(sel);
         }
         let rect = self.cells.sel.as_ref()?;
@@ -212,6 +212,25 @@ impl Editor {
             }
         }
         first.zip(last)
+    }
+
+    /// The selection by its carets. A code block or display formula at one of
+    /// its ends that is selected as a block counts with all its text.
+    fn sel_with_blocks(&self) -> Option<(Caret, Caret)> {
+        let Some(range) = self.selection_range() else { return self.sel() };
+        let shown_as_written = |path: &TextPath| self.doc.is_code(path) || self.doc.is_math_display(path);
+        let (mut a, mut b) = match self.sel() {
+            Some(sel) => sel,
+            None if shown_as_written(&range.start.path) => (range.start.clone(), range.end.clone()),
+            None => return None,
+        };
+        if range.start_before && shown_as_written(&a.path) {
+            a.at = 0;
+        }
+        if range.end_after && shown_as_written(&b.path) {
+            b.at = self.doc.flat(&b.path)?.text.len();
+        }
+        (a != b).then_some((a, b))
     }
 
     fn ai_mark_selection_rect(&self, end: &Caret) -> Option<Bounds<Pixels>> {
@@ -3078,6 +3097,39 @@ mod tests {
         assert!(vcx.update(|_, cx| shell.read(cx).ai_marks.lost.is_empty()));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A display formula selected as a block, alone or at an end of a longer
+    /// selection, is marked with all its text.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_display_formula_selected_as_a_block_is_marked_whole() {
+        use marklore_core::edit::{Caret, TextPath};
+
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let style = crate::editor::state_tests::test_style();
+            let text = "Take it\n\n\\[x + y\\]\n\nLast\n".to_owned();
+            crate::editor::Editor::from_text("a.md".into(), text, None, style, "test", 100, std::path::PathBuf::new(), cx)
+        });
+        vcx.run_until_parked();
+        let marked = |e: &crate::editor::Editor| {
+            let (a, b) = e.ai_mark_selection()?;
+            let mut map = super::Positions::new(&e.doc);
+            map.selected(&e.doc, &a, &b).map(|r| map.text[r].to_owned())
+        };
+        vcx.update(|_, cx| ed.update(cx, |e, _| {
+            let formula = Caret { path: TextPath::top(1), at: 0 };
+            e.anchor = Some(formula.clone());
+            e.caret = formula;
+            assert_eq!(marked(e), None);
+            e.sel_edge_mut().anchor_before = true;
+            e.sel_edge_mut().head_after = true;
+            assert_eq!(marked(e).as_deref(), Some("x + y"));
+            e.anchor = Some(Caret { path: TextPath::top(0), at: 5 });
+            e.sel_edge_mut().anchor_before = false;
+            assert_eq!(marked(e).as_deref(), Some("it\n\n\\[x + y"));
+        }));
     }
 
     /// The assistant reads the marked notes from their files, so a marked note

@@ -67,10 +67,15 @@ fn strip_quote_layer(source: &str) -> String {
     inner
 }
 
+/// The Markdown inside a blockquote's raw slice, line for line: each line of
+/// it ends as the line of `raw` does.
+pub fn quote_inner(raw: &str, col_indent: usize) -> String {
+    strip_quote_layer(&strip_col_indent(raw, col_indent))
+}
+
 /// Parses a blockquote's raw Markdown slice into its inner `Block` children.
 pub fn parse_quote_children(raw: &str, col_indent: usize, next_depth: usize) -> Vec<Block> {
-    let normalized = strip_col_indent(raw, col_indent);
-    let inner = strip_quote_layer(&normalized);
+    let inner = quote_inner(raw, col_indent);
     if inner.trim().is_empty() {
         return vec![Block::Paragraph(Vec::new())];
     }
