@@ -903,8 +903,10 @@ pub(crate) fn render_title(
     cx: &App,
 ) -> AnyElement {
     let accent = p.accent;
+    let debug_id = id.clone();
     div()
         .id(id)
+        .debug_selector(move || debug_id.to_string())
         .min_w_0()
         .flex_shrink(1.0)
         .overflow_hidden()

@@ -478,4 +478,38 @@ mod suite {
         fold(&ed, vcx, "B", true);
         assert_eq!(count(&ed, vcx, "B"), 1);
     }
+
+    #[test]
+    fn unlisted_item_title_aligns_with_listed_row_title() {
+        let dir = library(
+            "unlisted-border",
+            &[
+                ("_目录.md", "- [A](a.md)\n"),
+                ("a.md", "# A\n"),
+                ("extra.md", "# Extra\n"),
+            ],
+        );
+        let file = dir.0.join("_目录.md");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut view = IndexViewState::new();
+        view.tray_open = true;
+        let mut cx = TestAppContext::single();
+        let (_ed, vcx) = open_index(&mut cx, file, text, view, Mode::Read);
+        vcx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let listed = vcx
+            .debug_bounds("ix-title:own:0")
+            .expect("listed title painted");
+        let unlisted = vcx
+            .debug_bounds("ix-unlisted-link:extra.md")
+            .expect("unlisted title painted");
+        assert!(
+            (f32::from(listed.origin.x) - f32::from(unlisted.origin.x)).abs() < 0.1,
+            "listed x={} != unlisted x={}",
+            f32::from(listed.origin.x),
+            f32::from(unlisted.origin.x)
+        );
+    }
 }
