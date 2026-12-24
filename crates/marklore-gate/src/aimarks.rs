@@ -1882,7 +1882,7 @@ impl Shell {
                 }) as crate::treedialogs::ShellApply
             };
             self.enqueue_tree_op(
-                crate::treedialogs::TreeOpJob::AiNewNote { write: Box::new(write) },
+                crate::treedialogs::TreeOpJob::AiWrite { write: Box::new(write) },
                 window,
                 cx,
             );
