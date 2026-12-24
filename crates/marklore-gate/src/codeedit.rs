@@ -471,6 +471,41 @@ mod tests {
         }
     }
 
+    /// With the caret beside a code block, or beside a quote that ends in one,
+    /// Tab leaves the code as it is.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn tab_beside_a_code_block_leaves_the_code_alone() {
+        use marklore_core::edit::Step;
+        let in_quote = TextPath { steps: vec![Step::Quote(0)], ..TextPath::top(0) };
+        for (md, path, quoted) in [
+            ("```\n  a\n  b\n```\n", TextPath::top(0), false),
+            ("> ```\n>   a\n>   b\n> ```\n", in_quote, true),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), md, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        assert!(e.doc.is_code(&path), "{md:?}");
+                        for back in [false, true] {
+                            e.move_to(Caret { path: path.clone(), at: 0 }, false, cx);
+                            if quoted {
+                                e.quote_gap = Some((0, true));
+                            } else {
+                                e.block_gap = Some((path.clone(), true));
+                            }
+                            e.handle_tab(back, w, cx);
+                            assert_eq!(e.doc.save(), md);
+                        }
+                    });
+                })
+                .unwrap();
+        }
+    }
+
     fn assert_valid_spans(code: &str, spans: &[CodeSpan]) {
         let mut prev_end = 0usize;
         for sp in spans {

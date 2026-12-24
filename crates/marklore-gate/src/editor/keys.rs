@@ -478,7 +478,11 @@ impl Editor {
             return self.next_cell(!back, cx);
         }
         if self.doc.is_code(&self.caret.path) && !self.touches_raw_html_slot() {
-            return self.indent_code(back, cx);
+            // Beside the code there is no line to indent.
+            if self.gap_at_caret().is_none() && self.quote_gap.is_none() {
+                self.indent_code(back, cx);
+            }
+            return;
         }
         let in_raw_or_code = self.doc.is_code(&self.caret.path)
             || self.doc.is_frontmatter(&self.caret.path)
