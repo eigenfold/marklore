@@ -385,4 +385,42 @@ mod suite {
         fold(&ed, vcx, "B", true);
         assert_eq!(count(&ed, vcx, "B"), 1);
     }
+
+    #[test]
+    fn closed_folder_count_updates_after_its_index_changes_outside() {
+        let dir = library(
+            "stale-count",
+            &[
+                ("_目录.md", "- [Sub](Sub/_目录.md)\n"),
+                ("Sub/_目录.md", "- [A](A.md)\n- [B](B.md)\n"),
+                ("Sub/A.md", "# A\n"),
+                ("Sub/B.md", "# B\n"),
+            ],
+        );
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_library(&mut cx, &dir);
+        fold(&ed, vcx, "Sub", false);
+        assert_eq!(rows(&ed, vcx), named(&[("Sub", 1), ("A", 2), ("B", 2)]));
+        fold(&ed, vcx, "Sub", true);
+        assert_eq!(count(&ed, vcx, "Sub"), 2);
+
+        let sub = dir.0.join("Sub");
+        let sub_idx = sub.join("_目录.md");
+        std::fs::write(sub.join("C.md"), "# C\n").unwrap();
+        std::fs::write(&sub_idx, "- [A](A.md)\n- [B](B.md)\n- [C](C.md)\n").unwrap();
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.invalidate_index_from_changes(
+                    &[
+                        crate::backlinks::LibraryChange::Folders(vec![sub]),
+                        crate::backlinks::LibraryChange::Notes(vec![sub_idx]),
+                    ],
+                    cx,
+                );
+                super::super::load::sync_index_view(e, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(count(&ed, vcx, "Sub"), 3);
+    }
 }

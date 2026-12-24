@@ -231,7 +231,13 @@ pub(super) fn subfolder_count_and_empty(
     listed: &HashSet<String>,
 ) -> (usize, bool) {
     let folder = child.map(|c| path_lower(&c.path)).unwrap_or_default();
-    let count = indexrow::closed_count(nested, own, child.and_then(|c| c.page_count), &folder, listed);
+    let count = indexrow::closed_count(
+        nested,
+        own.filter(|_| !sub_is_stale),
+        child.and_then(|c| c.page_count),
+        &folder,
+        listed,
+    );
     (count, own == Some(0) && !sub_is_stale)
 }
 
@@ -448,7 +454,7 @@ pub(super) fn rebuild_index_slots(this_ed: &mut Editor, is_edit: bool, cx: &mut 
                 folder_display_name(
                     fname,
                     child.and_then(|c| c.title.as_deref()),
-                    raw_sub.and_then(|s| s.index_text.as_deref()),
+                    raw_sub.filter(|s| !s.stale).and_then(|s| s.index_text.as_deref()),
                 )
             })
             // A deeper folder not (yet) found keeps the entry text.

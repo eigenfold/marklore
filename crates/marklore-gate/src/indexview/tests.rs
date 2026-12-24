@@ -998,6 +998,11 @@ mod suite {
         assert_eq!(subfolder_count_and_empty(0, None, false, Some(&empty_dir), &none), (0, false));
         assert_eq!(subfolder_count_and_empty(0, Some(0), false, Some(&empty_dir), &none), (0, true));
         assert_eq!(subfolder_count_and_empty(0, Some(0), true, Some(&empty_dir), &none), (0, false));
+        let fresh_dir = FolderChild {
+            page_count: Some(3),
+            ..empty_dir
+        };
+        assert_eq!(subfolder_count_and_empty(0, Some(2), true, Some(&fresh_dir), &none), (3, false));
 
         assert_eq!(row_modality_flags(true, false, false), (true, false));
         assert_eq!(row_modality_flags(false, false, false), (false, true));
