@@ -1451,7 +1451,7 @@ impl SourceView {
         let top = (view.top() + self.toolbar_cover).min(view.bottom());
         let up = pos.y < top + px(1.0);
         let out = if up { (pos.y - top).min(px(-1.0)) } else { (pos.y - view.bottom()).max(px(1.0)) };
-        let step = crate::input_drag::step(out, seconds);
+        let step = crate::find::input_drag::step(out, seconds);
         let (_, content, shown) = self.list.estimated_scroll_metrics();
         let at_end = |list: &ListState| {
             let t = list.logical_scroll_top();
@@ -3155,7 +3155,7 @@ mod tests {
             frame(vcx);
         }
         let end = |s: &SourceView, at: usize| s.caret_bounds_for_offset(at).expect("a painted line");
-        let pace = crate::input_drag::step(px(200.0), 0.016);
+        let pace = crate::find::input_drag::step(px(200.0), 0.016);
         for i in 0..10 {
             let (head, before) = src.read_with(vcx, |s, _| (s.buf.head, end(s, s.buf.head)));
             frame(vcx);
