@@ -760,7 +760,7 @@ impl Editor {
         self.clear_image_drop_state(cx);
         self.stored_marks = None;
         self.quote_gap = None;
-        self.block_gap = None;
+        self.drop_stray_gap();
         if self.bubble.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
@@ -775,6 +775,15 @@ impl Editor {
             cx.notify();
         }
         self.stop_source_scrolling(cx);
+    }
+
+    /// Clears `block_gap` unless the caret is still at its block and the note
+    /// still has a place there. Without its gap that block counts as selected
+    /// whole, and typing replaces it.
+    pub(crate) fn drop_stray_gap(&mut self) {
+        if self.block_gap.as_ref().is_some_and(|(p, after)| *p != self.caret.path || !self.block_gap_fits(p, *after)) {
+            self.block_gap = None;
+        }
     }
 
     /// Ends the glide, the thumb drag and a held selection of the source pane.
@@ -2413,6 +2422,7 @@ impl Editor {
         }
         if let Some(caret) = resolve_nav_caret(&self.doc, anchor) {
             self.caret = caret;
+            self.drop_stray_gap();
             self.anchor = None;
         }
         if let Some(id) = &anchor.target_id {

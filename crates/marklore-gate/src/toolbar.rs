@@ -1747,6 +1747,118 @@ mod tests {
         }
     }
 
+    /// The place below a new rule or formula holds when the tab or the view is
+    /// left, for a dialog too: what is typed later does not replace the block.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_goes_on_below_a_new_block_after_leaving() {
+        use crate::modes::Mode;
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::{Caret, TextPath};
+        for (action, made) in [(Action::Rule, "one\n\n---\n"), (Action::Math, "one\n\n$$\nx\n$$\n")] {
+            for leave in ["tab", "dialog", "read", "read and tab", "source"] {
+                let mut cx = gpui::TestAppContext::single();
+                let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), "one\n", &mut cx, |_, _| {});
+                let window = cx.windows().last().copied().unwrap();
+                window
+                    .update(&mut cx, |_, w, cx| {
+                        ed.update(cx, |e, cx| {
+                            e.set_mode(Mode::Edit, w, cx);
+                            e.move_to(Caret { path: TextPath::top(0), at: 3 }, false, cx);
+                            action.run(e, w, cx);
+                            if let Some(pop) = &e.math_pop {
+                                pop.input.clone().update(cx, |input, _| input.buf.text = "x".into());
+                            }
+                            match leave {
+                                "tab" => e.leave_tab(w, cx),
+                                "dialog" => {
+                                    e.begin_shell_modal(w, cx);
+                                    e.set_shell_modal_open(false, cx);
+                                }
+                                "source" => e.set_mode(Mode::Source, w, cx),
+                                _ => e.set_mode(Mode::Read, w, cx),
+                            }
+                            if leave == "read and tab" {
+                                e.leave_tab(w, cx);
+                            }
+                            e.set_mode(Mode::Edit, w, cx);
+                            assert_eq!(e.note_text(), made, "{leave}");
+                            e.replace_text_in_range(None, "two", w, cx);
+                            let saved = e.doc.save();
+                            assert!(saved.starts_with(made) && saved.trim_end().ends_with("\ntwo"), "{leave}: {saved:?}");
+                        });
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    /// A formula begun below a new rule and cancelled leaves the place there.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_goes_on_below_a_new_rule_after_a_cancelled_formula() {
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::{Caret, TextPath};
+        for display in [false, true] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), "one\n", &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        e.move_to(Caret { path: TextPath::top(0), at: 3 }, false, cx);
+                        Action::Rule.run(e, w, cx);
+                        e.replace_text_in_range(None, "$", w, cx);
+                        assert!(e.math_pop.is_some());
+                        if display {
+                            assert!(e.upgrade_math_pop_to_display(cx));
+                        }
+                        assert!(e.finish_math_pop(false, cx));
+                        assert_eq!(e.doc.save(), "one\n\n---\n", "{display}");
+                        e.replace_text_in_range(None, "two", w, cx);
+                        let saved = e.doc.save();
+                        assert!(saved.starts_with("one\n\n---\n") && saved.trim_end().ends_with("\ntwo"), "{display}: {saved:?}");
+                    });
+                })
+                .unwrap();
+        }
+    }
+
+    /// The place below a new rule goes with the rule, and when a match found
+    /// takes the selection.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_place_below_a_new_rule_goes_with_the_rule_or_the_caret() {
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::{Caret, TextPath};
+        for (what, expected) in [("rule removed", "twoone\n"), ("found", "two\n\n---\n")] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), "one\n", &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        e.move_to(Caret { path: TextPath::top(0), at: 3 }, false, cx);
+                        Action::Rule.run(e, w, cx);
+                        assert!(e.block_gap.is_some());
+                        if what == "found" {
+                            e.reveal_find_match_at("one", None, w, cx);
+                            e.step_find(true, w, cx);
+                            e.close_find(w, cx);
+                        } else {
+                            e.replace_whole_document_text_from_source("one\n", cx);
+                        }
+                        assert!(e.block_gap.is_none(), "{what}");
+                        e.replace_text_in_range(None, "two", w, cx);
+                        assert_eq!(e.doc.save(), expected, "{what}");
+                    });
+                })
+                .unwrap();
+        }
+    }
+
     /// The Code form keeps the whole note selected until its block is really
     /// put in: closed, or refused for a picture, it leaves all as it was.
     #[cfg(feature = "shot")]
