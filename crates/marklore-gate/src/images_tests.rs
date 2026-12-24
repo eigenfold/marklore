@@ -131,7 +131,8 @@ mod suite {
         assert!(url("assets/photo.png", &grants).is_some_and(|url| url.starts_with("file:///") && url.ends_with("/assets/photo.png")));
         assert_eq!(url("../../outside/ext.png", &grants), None);
         assert_eq!(url("../../outside/ext.png", &granted), marklore_core::paths::file_url(&ext_info.path));
-        for src in ["missing.png", "target.md", "https://example.com/a.png", "data:image/png;base64,AAAA"] {
+        std::fs::write(sub.join("photo.avif"), [0u8; 8]).unwrap();
+        for src in ["photo.avif", "missing.png", "target.md", "https://example.com/a.png", "data:image/png;base64,AAAA"] {
             assert_eq!(url(src, &grants), None, "{src}");
         }
 

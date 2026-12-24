@@ -114,6 +114,12 @@ mod suite {
         for decl in ["--ondine-bg: var(--reading-paper);", "--ondine-fg: var(--reading-ink);"] {
             assert!(html.contains(decl), "{decl}");
         }
+        // Printed, the page's colours are the light ones.
+        let print = html.split_once("@media print {\n  html {\n    color-scheme: light;").unwrap().1;
+        let print = print.split_once("\n}\n").unwrap().0;
+        for decl in ["--reading-ink: #242424;", "--reading-paper: #fff;"] {
+            assert!(print.contains(decl), "{decl}");
+        }
 
         // A light page prints as it is: its drawing holds the colours themselves.
         opts.theme = marklore_core::export::ExportTheme::Light;

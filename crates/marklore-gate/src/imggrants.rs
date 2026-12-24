@@ -31,7 +31,7 @@ pub(crate) fn snapshot(cx: &mut App) -> Arc<ImageGrants> {
 }
 
 /// The `file:` address of the picture that `src` names in the note at
-/// `note_path`, when the note shows that file without asking.
+/// `note_path`, when the note shows that file without asking. It shows no AVIF.
 pub(crate) fn shown_file_url(
     note_path: &Path,
     library_root: Option<&Path>,
@@ -39,7 +39,8 @@ pub(crate) fn shown_file_url(
     grants: &ImageGrants,
 ) -> Option<String> {
     let info = super::resolve_local_for_note(note_path, library_root, src).ok()?.info(grants).ok()?;
-    info.authorized.then(|| marklore_core::paths::file_url(&info.path))?
+    let avif = info.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("avif"));
+    (info.authorized && !avif).then(|| marklore_core::paths::file_url(&info.path))?
 }
 
 pub(crate) fn allow_file(path: PathBuf, cx: &mut App) {
