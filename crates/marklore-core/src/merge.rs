@@ -1126,6 +1126,20 @@ pub(crate) fn split_ranges(origin: &Block, parts: &[&Block]) -> Vec<Option<Range
             _ => String::new(),
         }
     }
+    fn words(text: &str) -> Vec<&str> {
+        // Scripts without spaces are compared by character.
+        let joins = |c: char| c.is_alphanumeric() && c < '\u{2E80}';
+        let mut out = Vec::new();
+        let mut rest = text.trim_start();
+        while let Some(first) = rest.chars().next() {
+            let end = if joins(first) { rest.find(|c: char| !joins(c)).unwrap_or(rest.len()) } else { first.len_utf8() };
+            out.push(&rest[..end]);
+            rest = rest[end..].trim_start();
+        }
+        out
+    }
+    /// How many characters of `old` are still in `new`, 0 when that is less
+    /// than half of the shorter one.
     fn edit_overlap(old: &Block, new: &Block) -> usize {
         if std::mem::discriminant(old) != std::mem::discriminant(new) {
             return 0;
@@ -1135,8 +1149,9 @@ pub(crate) fn split_ranges(origin: &Block, parts: &[&Block]) -> Vec<Option<Range
         {
             return 0;
         }
-        let a: Vec<char> = leaf_text(old).chars().collect();
-        let b: Vec<char> = leaf_text(new).chars().collect();
+        let (was, now) = (leaf_text(old), leaf_text(new));
+        let a: Vec<char> = was.chars().collect();
+        let b: Vec<char> = now.chars().collect();
         let min = a.len().min(b.len());
         if min == 0 {
             return 0;
@@ -1145,7 +1160,14 @@ pub(crate) fn split_ranges(origin: &Block, parts: &[&Block]) -> Vec<Option<Range
         let suffix = a[prefix..].iter().rev().zip(b[prefix..].iter().rev())
             .take_while(|(x, y)| x == y)
             .count();
-        let shared = prefix + suffix;
+        let mut shared = prefix + suffix;
+        if shared < min {
+            // Edits at both ends leave the words between them.
+            let (a, b) = (words(&was), words(&now));
+            let kept = alignment(&a, &b, (a.len() + b.len()).min(100)).unwrap_or_default();
+            let kept = kept.into_iter().flat_map(|(from, to, _)| &a[from..to]).map(|w| w.chars().count()).sum();
+            shared = shared.max(kept);
+        }
         if shared * 2 >= min { shared } else { 0 }
     }
     fn match_edited(old: &[(usize, &Block)], new: &[(usize, &Block)]) -> Vec<(usize, usize)> {
@@ -1251,16 +1273,20 @@ pub(crate) fn split_ranges(origin: &Block, parts: &[&Block]) -> Vec<Option<Range
         *slot = slot.take().map(|r| r.start.max(taken)..r.end).filter(|r| !r.is_empty());
         taken = slot.as_ref().map_or(taken, |r| r.end);
     }
-    // Replaced or moved children stand beside the ones found; leave one child for each unplaced part between.
+    // Replaced or moved children stand beside the ones found. Unplaced parts between get one child
+    // each only when more are left: with fewer, the text of some part is new and has none.
+    let found = ranges.clone();
+    let left_out = |from: usize, to: usize, parts: usize| if to - from > parts { parts } else { 0 };
     for (i, part) in parts.iter().enumerate() {
+        let Some(own) = &found[i] else { continue };
         let len = split_len(origin, part);
-        let prev_idx = ranges[..i].iter().rposition(Option::is_some);
+        let prev_idx = found[..i].iter().rposition(Option::is_some);
+        let before = prev_idx.map_or(0, |k| found[k].as_ref().unwrap().end);
         let prev = prev_idx.map_or(0, |k| ranges[k].as_ref().unwrap().end)
-            + (i - prev_idx.map_or(0, |k| k + 1));
-        let next_idx = ranges[i + 1..].iter().position(Option::is_some).map(|k| i + 1 + k);
-        let next = next_idx
-            .map_or(split_len(origin, origin), |k| ranges[k].as_ref().unwrap().start)
-            .saturating_sub(next_idx.unwrap_or(parts.len()) - (i + 1));
+            + left_out(before, own.start, i - prev_idx.map_or(0, |k| k + 1));
+        let next_idx = found[i + 1..].iter().position(Option::is_some).map(|k| i + 1 + k);
+        let after = next_idx.map_or(split_len(origin, origin), |k| found[k].as_ref().unwrap().start);
+        let next = after - left_out(own.end, after, next_idx.unwrap_or(parts.len()) - (i + 1));
         if let Some(r) = &mut ranges[i] {
             r.end = r.end.max(next.min(r.start + len));
             r.start = r.start.min(prev.max(r.end.saturating_sub(len)));
@@ -2177,6 +2203,48 @@ mod tests {
             assert_eq!(back.ref_defs().get("d"), Some(("/two", "")));
             assert_eq!(back.save(), saved);
         }
+    }
+
+    #[test]
+    fn an_item_edited_at_both_ends_keeps_its_definition_beside_a_new_paragraph() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            let src = "- A\n- [b]: /one\n  see the plan\n\n[go][b]".replace('\n', eol);
+            let want = "- A\n- [b]: /one\n  See the plan.\n\nNew\n\n[go][b]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            let item = TextPath { steps: vec![Step::List(1, 0)], ..TextPath::top(0) };
+            let empty = doc.enter(&Caret { path: item.clone(), at: 12 });
+            let below = doc.enter(&empty);
+            assert_eq!(below.path, TextPath::top(1));
+            doc.insert_text(&below, "New");
+            doc.insert_text(&Caret { path: item.clone(), at: 12 }, ".");
+            let start = doc.delete_range(&item, 0, 1);
+            doc.insert_text(&start, "S");
+            let saved = doc.save();
+            assert_eq!(saved, want);
+            assert_eq!(crate::Document::open(&saved).ref_defs().get("b"), Some(("/one", "")));
+        }
+    }
+
+    #[test]
+    fn a_rewritten_item_keeps_its_place_unless_a_lifted_one_may_have_it() {
+        let ranges = |old: &str, parts: &[&str]| {
+            let origin = crate::read::parse_blocks(old).remove(0);
+            let parts: Vec<Block> = parts.iter().map(|p| crate::read::parse_blocks(p).remove(0)).collect();
+            split_ranges(&origin, &parts.iter().collect::<Vec<_>>())
+        };
+        // One child left and one part without any: the paragraph is the new text.
+        assert_eq!(ranges("- A\n- alpha", &["- A\n- one two", "New"]), [Some(0..2), None]);
+        // Two children left: the first is the lifted one.
+        assert_eq!(
+            ranges("- A\n- alpha\n- beta\n- D", &["- A", "one", "- two\n- N\n- D"]),
+            [Some(0..1), None, Some(2..4)]
+        );
+        // Both paragraphs come from the one lifted item.
+        assert_eq!(
+            ranges("- A\n- lifted\n\n  other\n- beta\n- D", &["- A", "lifted", "other", "- two\n- N\n- D"]),
+            [Some(0..1), Some(1..2), None, Some(2..4)]
+        );
     }
 
     #[test]
