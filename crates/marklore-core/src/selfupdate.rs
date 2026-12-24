@@ -1,8 +1,8 @@
 //! The files of a program update (the gate's `desktop_update.rs`; Electron's
 //! `desktop/updater.mjs`): a checked download is put in place of the program,
 //! and the folder it went through is cleared after the next start. Windows
-//! lets a running program be renamed but not replaced. Swap the companion
-//! first, then move the running app aside only for the final rename.
+//! lets a running program be renamed but not replaced under its only name.
+//! Swap the companion first, then the running app (`swap`).
 //! No network here: the caller downloads and checks the bytes.
 use std::fmt;
 use std::fs;
@@ -583,7 +583,7 @@ pub fn install(
     mcp: Option<&[u8]>,
     version: &str,
 ) -> io::Result<()> {
-    install_with(dir, exe, program, mcp, version, |from, to| fs::rename(from, to))
+    install_with(dir, exe, program, mcp, version, |from, to| fs::hard_link(from, to), |from, to| fs::rename(from, to))
 }
 
 // When overwriting a blocked companion rollback, keep the rollback target
@@ -620,12 +620,40 @@ fn carried_mcp_backup<'a>(
     Ok(None)
 }
 
+/// Puts `staged` at `target` and keeps the old file as `backup`. A second name for the old file
+/// lets one replacing rename do it, so the path is never empty. Where the disk has no links or
+/// Windows refuses the replace, the old file moves aside first; a stop between those two renames
+/// leaves the path empty until `settle`. `moved` says whether the backup has to come back.
+fn swap(
+    staged: &Path,
+    target: &Path,
+    backup: &Path,
+    prefix: &str,
+    link: &impl Fn(&Path, &Path) -> io::Result<()>,
+    rename: &impl Fn(&Path, &Path) -> io::Result<()>,
+    moved: &mut bool,
+) -> io::Result<()> {
+    let mut aside = backup.to_path_buf();
+    if link(target, backup).is_ok() {
+        if rename(staged, target).is_ok() {
+            *moved = true;
+            return Ok(());
+        }
+        // A rename onto another name of the same file may do nothing.
+        aside = previous_path(backup.parent().unwrap(), prefix)?;
+    }
+    rename(target, &aside)?;
+    *moved = true;
+    rename(staged, target)
+}
+
 fn install_with(
     dir: &Path,
     exe: &Path,
     program: &[u8],
     mcp: Option<&[u8]>,
     version: &str,
+    link: impl Fn(&Path, &Path) -> io::Result<()>,
     rename: impl Fn(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let name = app_name(exe)?;
@@ -707,18 +735,16 @@ fn install_with(
                 if plain_file(backup)? {
                     return Err(io::ErrorKind::AlreadyExists.into());
                 }
-                rename(&mcp_exe, backup)?;
-                mcp_moved = true;
+                swap(&mcp_new, &mcp_exe, backup, MCP_PREFIX, &link, &rename, &mut mcp_moved)?;
+            } else {
+                rename(&mcp_new, &mcp_exe)?;
+                mcp_added = true;
             }
-            rename(&mcp_new, &mcp_exe)?;
-            mcp_added = !mcp_existed;
         }
         if !plain_file(exe)? {
             return Err(io::ErrorKind::NotFound.into());
         }
-        rename(exe, &old)?;
-        app_moved = true;
-        rename(&new, exe)
+        swap(&new, exe, &old, APP_PREFIX, &link, &rename, &mut app_moved)
     })();
     let Err(error) = result else { return Ok(()) };
 
@@ -756,6 +782,11 @@ fn install_with(
             remove_plain(&dir.join(PENDING))?;
         }
     }
+    // Second names of programs that are at their paths again.
+    let _ = remove_plain(&old);
+    if let Some(backup) = &mcp_old {
+        let _ = remove_plain(backup);
+    }
     clear_staging(dir, false, false);
     Err(error)
 }
@@ -784,6 +815,105 @@ fn backup_for(dir: &Path, name: Option<&str>, prefix: &str) -> io::Result<Option
 
 fn matches_sum(path: &Path, sum: &str) -> io::Result<bool> {
     Ok(plain_file(path)? && sha256_hex(&fs::read(path)?) == sum)
+}
+
+/// A program at its path, compared with the sums in the record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Program {
+    New,
+    /// The one the update found there.
+    Old,
+    Other,
+    Missing,
+}
+
+/// The companion's way back named by the record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backup {
+    /// There was no companion: the way back is to remove it.
+    Added,
+    Differs,
+    /// Same bytes as the companion at its path.
+    InPlace,
+    Gone,
+    /// Several candidates, a name no update makes, or a companion that cannot be read.
+    Unclear,
+}
+
+/// What a start finds of the update in the record.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    /// At its path, or in its backup when the path is empty; `Missing` in neither.
+    app: Program,
+    app_moved: bool,
+    /// Whether the update brought a companion.
+    mcp_expected: bool,
+    mcp: Program,
+    /// The whole new companion still waits in the staging folder.
+    mcp_staged: bool,
+    mcp_backup: Backup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpStep {
+    Keep,
+    Finish,
+    PutBack,
+    Remove,
+    /// Not to be told now: the record stays for a later start.
+    Wait,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Repair {
+    app_back: bool,
+    mcp: McpStep,
+}
+
+/// How to end with two programs of one version. The app decides: the new one
+/// gets its companion, any other gets the old companion back. `None` when there
+/// is no app to start with.
+fn repair_for(seen: &Seen) -> Option<Repair> {
+    if seen.app == Program::Missing {
+        return None;
+    }
+    let app_new = seen.app == Program::New;
+    // This update's companion, or the one it found: an earlier update that was not
+    // undone left that one when the backup is the earlier update's. It is undone only
+    // beside the app this update found: a full setup of the earlier version since then
+    // brings the same companion with its own app. Any other program at this path was
+    // put there since then and stays.
+    let ours = !app_new
+        && (seen.mcp == Program::New || (seen.mcp == Program::Old && seen.app == Program::Old));
+    let missing = seen.mcp == Program::Missing;
+    let mcp = if !seen.mcp_expected {
+        McpStep::Keep
+    } else if app_new && seen.mcp_staged {
+        // Only finish over the old companion, never a later replacement.
+        if missing || seen.mcp == Program::Old { McpStep::Finish } else { McpStep::Keep }
+    } else {
+        match seen.mcp_backup {
+            Backup::Added if ours => McpStep::Remove,
+            Backup::Differs if missing || ours => McpStep::PutBack,
+            Backup::Unclear if missing || ours => McpStep::Wait,
+            _ => McpStep::Keep,
+        }
+    };
+    Some(Repair { app_back: seen.app_moved, mcp })
+}
+
+fn program_at(path: &Path, new_sum: &str, old_sum: Option<&str>) -> io::Result<Program> {
+    if !plain_file(path)? {
+        return Ok(Program::Missing);
+    }
+    let sum = sha256_hex(&fs::read(path)?);
+    Ok(if sum == new_sum {
+        Program::New
+    } else if old_sum == Some(sum.as_str()) {
+        Program::Old
+    } else {
+        Program::Other
+    })
 }
 
 /// At start, repair an interrupted swap before discarding its record.
@@ -817,54 +947,64 @@ fn settle_with(
     let named = lines.next().is_some();
     let old_mcp_sum = lines.next().filter(|sum| !sum.is_empty());
     let old_app_sum = lines.next().filter(|sum| !sum.is_empty());
-    if !plain_file(exe).ok()? {
-        let old = backup_for(dir, app_backup, APP_PREFIX).ok()??;
-        restore(&old, exe, &rename).ok()?;
-    }
-    let app_ok = matches_sum(exe, sum).ok()?;
-    let mut mcp_ok = true;
-    if let Some(expected) = mcp_sum {
-        let present = plain_file(&mcp).ok()?;
-        let staged = dir.join(NEW_MCP);
-        if named && app_ok && matches_sum(&staged, expected).ok()? {
-            // Only finish over the old companion, never a later replacement.
-            if !present || (old_mcp_sum != Some(expected)
-                && matches_sum(&mcp, old_mcp_sum.unwrap_or_default()).ok()?)
-            {
-                restore(&staged, &mcp, &rename).ok()?;
-            }
-        } else {
-            // This update's companion, or the one it found: an earlier update that was not
-            // undone left that one when the backup is the earlier update's. It is undone only
-            // beside the app this update found: a full setup of the earlier version since then
-            // brings the same companion with its own app. Any other program at this path was
-            // put there since then and stays.
-            let ours = !app_ok && (matches_sum(&mcp, expected).ok()?
-                || match (old_mcp_sum, old_app_sum) {
-                    (Some(found), Some(app)) => {
-                        matches_sum(&mcp, found).ok()? && matches_sum(exe, app).ok()?
-                    }
-                    _ => false,
-                });
-            if mcp_backup == Some("added") {
-                if ours {
-                    remove_plain(&mcp).ok()?;
-                }
-            } else if (!present || ours)
-                && let Some(old) = backup_for(dir, mcp_backup, MCP_PREFIX).ok()?
-            {
-                restore(&old, &mcp, &rename).ok()?;
-            }
+
+    let app_moved = !plain_file(exe).ok()?;
+    let app_old = if app_moved { backup_for(dir, app_backup, APP_PREFIX).ok()? } else { None };
+    let app = program_at(app_old.as_deref().unwrap_or(exe), sum, old_app_sum).ok()?;
+    let staged = dir.join(NEW_MCP);
+    let mut mcp_old = None;
+    let companion = |expected: &str| -> io::Result<(Program, bool, Backup)> {
+        let at_path = program_at(&mcp, expected, old_mcp_sum)?;
+        let waiting = named && matches_sum(&staged, expected)?;
+        if mcp_backup == Some("added") {
+            return Ok((at_path, waiting, Backup::Added));
         }
-        mcp_ok = matches_sum(&mcp, expected).ok()?;
+        mcp_old = match backup_for(dir, mcp_backup, MCP_PREFIX) {
+            Ok(old) => old,
+            Err(_) => return Ok((at_path, waiting, Backup::Unclear)),
+        };
+        let backup = match &mcp_old {
+            None => Backup::Gone,
+            Some(old) if app != Program::New && at_path != Program::Missing
+                && matches_sum(&mcp, &sha256_hex(&fs::read(old)?))? => Backup::InPlace,
+            Some(_) => Backup::Differs,
+        };
+        Ok((at_path, waiting, backup))
+    };
+    let (at_path, mcp_staged, mcp_backup_state) = match mcp_sum.map(companion) {
+        Some(Ok(state)) => state,
+        Some(Err(_)) => (Program::Missing, false, Backup::Unclear),
+        None => (Program::Missing, false, Backup::Gone),
+    };
+    let repair = repair_for(&Seen {
+        app,
+        app_moved,
+        mcp_expected: mcp_sum.is_some(),
+        mcp: at_path,
+        mcp_staged,
+        mcp_backup: mcp_backup_state,
+    })?;
+    if repair.app_back {
+        restore(&app_old?, exe, &rename).ok()?;
     }
+    match repair.mcp {
+        McpStep::Keep => {}
+        McpStep::Finish => restore(&staged, &mcp, &rename).ok()?,
+        McpStep::PutBack => restore(&mcp_old?, &mcp, &rename).ok()?,
+        McpStep::Remove => remove_plain(&mcp).ok()?,
+        McpStep::Wait => return None,
+    }
+    let mcp_ok = match mcp_sum {
+        Some(expected) => matches_sum(&mcp, expected).ok()?,
+        None => true,
+    };
     fs::remove_file(pending).ok()?;
     clear_staging(
         dir,
         plain_file(exe).unwrap_or(false),
         plain_file(&mcp).unwrap_or(false) || mcp_backup == Some("added"),
     );
-    Some(Settled { version: version.to_string(), updated: app_ok && mcp_ok })
+    Some(Settled { version: version.to_string(), updated: app == Program::New && mcp_ok })
 }
 
 #[cfg(test)]
@@ -901,6 +1041,10 @@ mod tests {
         }
     }
 
+    fn no_link(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     #[test]
     fn install_swaps_and_the_next_start_reports_and_clears() {
         let f = Fixture::new();
@@ -935,7 +1079,7 @@ mod tests {
             calls.set(calls.get() + 1);
             if calls.get() == 2 { Err(io::Error::other("in use")) } else { fs::rename(from, to) }
         };
-        assert!(install_with(&f.dir(), &f.exe(), b"new program", None, "1.2.3", second_fails).is_err());
+        assert!(install_with(&f.dir(), &f.exe(), b"new program", None, "1.2.3", no_link, second_fails).is_err());
         assert_eq!(calls.get(), 3);
         assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
         assert!(!f.dir().exists());
@@ -946,7 +1090,7 @@ mod tests {
         let only_first = |from: &Path, to: &Path| {
             if from == f.exe() { fs::rename(from, to) } else { Err(io::Error::other("in use")) }
         };
-        let error = install_with(&f.dir(), &f.exe(), b"new program", None, "1.2.3", only_first).unwrap_err();
+        let error = install_with(&f.dir(), &f.exe(), b"new program", None, "1.2.3", no_link, only_first).unwrap_err();
         assert!(error.to_string().contains("previous-"));
         assert!(f.dir().exists());
     }
@@ -1041,7 +1185,7 @@ mod tests {
                 }
             };
             assert!(
-                install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", fail_step).is_err(),
+                install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", no_link, fail_step).is_err(),
                 "expected failure at rename {fail_at}"
             );
             assert_eq!(fs::read(f.exe()).unwrap(), b"old program", "app at fail_at={fail_at}");
@@ -1062,7 +1206,7 @@ mod tests {
                 }
             };
             assert!(
-                install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", fail_step).is_err(),
+                install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", no_link, fail_step).is_err(),
                 "expected failure at add rename {fail_at}"
             );
             assert_eq!(fs::read(f.exe()).unwrap(), b"old program", "app at add fail_at={fail_at}");
@@ -1085,7 +1229,7 @@ mod tests {
                 fs::rename(from, to)
             }
         };
-        let err = install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", strand_mcp).unwrap_err();
+        let err = install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", no_link, strand_mcp).unwrap_err();
         assert!(err.to_string().contains("previous-mcp-"), "{err}");
         assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
         assert!(f.dir().exists());
@@ -1105,7 +1249,7 @@ mod tests {
                 fs::rename(from, to)
             }
         };
-        let err = install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", strand_both).unwrap_err();
+        let err = install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", no_link, strand_both).unwrap_err();
         let msg = err.to_string();
         assert!(!f.exe().exists());
         assert_eq!(fs::read(f.mcp()).unwrap(), b"new mcp");
@@ -1122,7 +1266,7 @@ mod tests {
     fn stop_after(f: &Fixture, step: usize) {
         let stopped = std::panic::catch_unwind(|| {
             let calls = std::cell::Cell::new(0);
-            install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", |from, to| {
+            install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", no_link, |from, to| {
                 fs::rename(from, to)?;
                 calls.set(calls.get() + 1);
                 if calls.get() == step {
@@ -1175,6 +1319,178 @@ mod tests {
     }
 
     #[test]
+    fn with_links_no_stop_leaves_a_path_empty() {
+        for existed in [true, false] {
+            // Link and rename for each program, a missing companion is only renamed in.
+            let last = if existed { 4 } else { 3 };
+            for step in 1..=last {
+                let f = Fixture::new();
+                if existed {
+                    fs::write(f.mcp(), b"old mcp").unwrap();
+                }
+                let empty = AtomicU32::new(0);
+                let stopped = std::panic::catch_unwind(|| {
+                    let calls = std::cell::Cell::new(0);
+                    let done = || {
+                        if !f.exe().is_file() || (existed && !f.mcp().is_file()) {
+                            empty.fetch_add(1, Ordering::Relaxed);
+                        }
+                        calls.set(calls.get() + 1);
+                        if calls.get() == step {
+                            panic!("process exit");
+                        }
+                    };
+                    install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", |from, to| {
+                        fs::hard_link(from, to)?;
+                        done();
+                        Ok(())
+                    }, |from, to| {
+                        fs::rename(from, to)?;
+                        done();
+                        Ok(())
+                    })
+                });
+                assert!(stopped.is_err(), "did not reach step {step}");
+                assert_eq!(empty.load(Ordering::Relaxed), 0, "empty path up to step {step}");
+                let landed = step == last;
+                let app: &[u8] = if landed { b"new program" } else { b"old program" };
+                assert_eq!(fs::read(f.exe()).unwrap(), app, "step {step}");
+                assert_eq!(settle(&f.dir(), &f.exe()).unwrap().updated, landed);
+                assert_eq!(fs::read(f.exe()).unwrap(), app, "step {step}");
+                let mcp = if landed { Some(b"new mcp".to_vec()) } else { existed.then(|| b"old mcp".to_vec()) };
+                assert_eq!(fs::read(f.mcp()).ok(), mcp, "step {step}");
+                assert!(!f.dir().exists(), "step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_replace_moves_the_old_program_aside() {
+        for lands in [true, false] {
+            let f = Fixture::new();
+            fs::write(f.mcp(), b"old mcp").unwrap();
+            let refuse = |from: &Path, to: &Path| {
+                let new_app = from.file_name().is_some_and(|name| name == NEW);
+                if (from.starts_with(f.dir()) && to.exists() && from.file_name().is_some_and(|name| name == NEW || name == NEW_MCP))
+                    || (new_app && !lands)
+                {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    fs::rename(from, to)
+                }
+            };
+            let result = install_with(
+                &f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3",
+                |from, to| fs::hard_link(from, to), refuse,
+            );
+            assert_eq!(result.is_ok(), lands);
+            let expected: [&[u8]; 2] = if lands { [b"new program", b"new mcp"] } else { [b"old program", b"old mcp"] };
+            assert_eq!([fs::read(f.exe()).unwrap(), fs::read(f.mcp()).unwrap()], expected);
+            assert_eq!(settle(&f.dir(), &f.exe()).is_some_and(|settled| settled.updated), lands);
+            assert_eq!([fs::read(f.exe()).unwrap(), fs::read(f.mcp()).unwrap()], expected);
+            assert!(!f.dir().exists());
+        }
+    }
+
+    #[test]
+    fn every_stop_point_has_its_repair() {
+        use super::Backup::{Added, Differs, Gone, InPlace, Unclear};
+        use super::McpStep::{Finish, Keep, PutBack, Remove, Wait};
+        use super::Program::{Missing, New, Old, Other};
+
+        // App, whether its path is empty, companion, staged companion, its backup.
+        let cases = [
+            ("record written", Old, false, Old, true, Gone, Keep),
+            ("companion linked", Old, false, Old, true, InPlace, Keep),
+            ("companion moved aside", Old, false, Missing, true, Differs, PutBack),
+            ("companion replaced", Old, false, New, false, Differs, PutBack),
+            ("app moved aside", Old, true, New, false, Differs, PutBack),
+            ("app replaced", New, false, New, false, Differs, Keep),
+            ("companion to add, record written", Other, false, Missing, true, Added, Keep),
+            ("companion added", Other, false, New, false, Added, Remove),
+            ("companion added, app moved aside", Other, true, New, false, Added, Remove),
+            ("companion added, app replaced", New, false, New, false, Added, Keep),
+            ("same app, companion was busy", New, false, Old, true, Gone, Finish),
+            ("same app, companion moved aside", New, false, Missing, true, Differs, Finish),
+            ("new app, companion lost", New, false, Missing, false, Differs, PutBack),
+            ("new app, another companion since", New, false, Other, true, Differs, Keep),
+            ("another pair since", Other, false, Other, false, Differs, Keep),
+            ("earlier update's companion beside another app", Other, false, Old, false, Differs, Keep),
+            ("earlier update's companion, second update stopped", Old, false, Old, true, Differs, PutBack),
+            ("companion to undo, backup unclear", Old, false, New, false, Unclear, Wait),
+            ("app moved aside, backup unclear", Old, true, New, false, Unclear, Wait),
+            ("nothing to undo, backup unclear", Other, false, Other, false, Unclear, Keep),
+        ];
+        for (stop, app, app_moved, mcp, mcp_staged, mcp_backup, step) in cases {
+            let seen = Seen { app, app_moved, mcp_expected: true, mcp, mcp_staged, mcp_backup };
+            assert_eq!(repair_for(&seen), Some(Repair { app_back: app_moved, mcp: step }), "{stop}");
+            // No program at the path or in its backup: nothing may be decided.
+            assert_eq!(repair_for(&Seen { app: Missing, ..seen }), None, "{stop}");
+        }
+        // An update without a companion leaves the one that is there.
+        for (app, app_moved) in [(Other, false), (Other, true), (New, false)] {
+            let seen = Seen { app, app_moved, mcp_expected: false, mcp: Missing, mcp_staged: false, mcp_backup: Gone };
+            assert_eq!(repair_for(&seen), Some(Repair { app_back: app_moved, mcp: Keep }));
+        }
+    }
+
+    #[cfg(windows)]
+    const WAITING_PROGRAM: &str = "MARKLORE_TEST_WAITING_PROGRAM";
+
+    // Started from a copy of this test program, it runs until its input closes.
+    #[cfg(windows)]
+    #[test]
+    fn waiting_program() {
+        if std::env::var_os(WAITING_PROGRAM).is_some() {
+            println!("waiting");
+            let _ = io::stdin().read_to_end(&mut Vec::new());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_running_pair_is_replaced_without_an_empty_path() {
+        use std::process::{Command, Stdio};
+
+        let f = Fixture::new();
+        let this = std::env::current_exe().unwrap();
+        let mut running = Vec::new();
+        for exe in [f.exe(), f.mcp()] {
+            fs::copy(&this, &exe).unwrap();
+            let mut child = Command::new(&exe)
+                .args(["--exact", "selfupdate::tests::waiting_program", "--nocapture"])
+                .env(WAITING_PROGRAM, "1")
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            // Its first output: the program is loaded and runs.
+            child.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+            running.push(child);
+        }
+        let empty = std::cell::Cell::new(false);
+        let note = || empty.set(empty.get() || !f.exe().is_file() || !f.mcp().is_file());
+        install_with(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3", |from, to| {
+            let done = fs::hard_link(from, to);
+            note();
+            done
+        }, |from, to| {
+            let done = fs::rename(from, to);
+            note();
+            done
+        }).unwrap();
+        assert_eq!(fs::read(f.exe()).unwrap(), b"new program");
+        assert_eq!(fs::read(f.mcp()).unwrap(), b"new mcp");
+        for child in &mut running {
+            assert!(child.try_wait().unwrap().is_none(), "the old programs still run");
+        }
+        for mut child in running {
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        }
+        assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.3".into(), updated: true }));
+        assert!(!f.dir().exists());
+        assert!(!empty.get(), "Windows refused the replace, so a path was empty for a moment");
+    }
+
+    #[test]
     fn unnamed_five_line_record_still_selects_its_own_backup() {
         let f = Fixture::new();
         fs::create_dir(f.dir()).unwrap();
@@ -1209,7 +1525,7 @@ mod tests {
             let f = Fixture::new();
             fs::write(f.mcp(), b"old mcp").unwrap();
             let busy = |_: &Path, _: &Path| Err(io::Error::other("busy"));
-            assert!(install_with(&f.dir(), &f.exe(), b"old program", Some(b"new mcp"), "1.2.3", busy).is_err());
+            assert!(install_with(&f.dir(), &f.exe(), b"old program", Some(b"new mcp"), "1.2.3", no_link, busy).is_err());
             assert_eq!(settle_with(&f.dir(), &f.exe(), busy), None);
             assert!(f.dir().join(PENDING).exists());
             if replaced {
@@ -1230,7 +1546,7 @@ mod tests {
         let busy = |_: &Path, _: &Path| Err(io::Error::other("busy"));
         assert_eq!(settle_with(&f.dir(), &f.exe(), busy), None);
         let record = fs::read(f.dir().join(PENDING)).unwrap();
-        assert!(install_with(&f.dir(), &f.exe(), b"next", Some(b"next mcp"), "1.2.4", busy).is_err());
+        assert!(install_with(&f.dir(), &f.exe(), b"next", Some(b"next mcp"), "1.2.4", no_link, busy).is_err());
         assert_eq!(fs::read(f.dir().join(PENDING)).unwrap(), record);
         install(&f.dir(), &f.exe(), b"next", Some(b"next mcp"), "1.2.4").unwrap();
         assert_eq!(settle(&f.dir(), &f.exe()), Some(Settled { version: "1.2.4".into(), updated: true }));
@@ -1347,7 +1663,7 @@ mod tests {
             stop_after(&f, if existed { 2 } else { 1 });
             let stopped = std::panic::catch_unwind(|| {
                 let calls = std::cell::Cell::new(0);
-                install_with(&f.dir(), &f.exe(), b"next app", Some(b"next mcp"), "1.2.4", |from, to| {
+                install_with(&f.dir(), &f.exe(), b"next app", Some(b"next mcp"), "1.2.4", no_link, |from, to| {
                     if calls.get() == renames {
                         panic!("process exit");
                     }
@@ -1379,7 +1695,7 @@ mod tests {
             }
             stop_after(&f, if existed { 2 } else { 1 });
             let stopped = std::panic::catch_unwind(|| {
-                install_with(&f.dir(), &f.exe(), b"next app", Some(b"next mcp"), "1.2.4", |_, _| {
+                install_with(&f.dir(), &f.exe(), b"next app", Some(b"next mcp"), "1.2.4", no_link, |_, _| {
                     panic!("process exit")
                 })
             });
@@ -1442,7 +1758,7 @@ mod tests {
         fs::create_dir(f.mcp()).unwrap();
         let note = f.mcp().join("keep.md");
         fs::write(&note, b"keep").unwrap();
-        assert!(install_with(&f.dir(), &f.exe(), b"new", Some(b"mcp"), "1.2.3", |_, _| {
+        assert!(install_with(&f.dir(), &f.exe(), b"new", Some(b"mcp"), "1.2.3", no_link, |_, _| {
             panic!("unexpected rename")
         }).is_err());
         assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
