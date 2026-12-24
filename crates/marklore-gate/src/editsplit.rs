@@ -1197,6 +1197,46 @@ pub fn preview_path_range_to_source_range_with_ranges(
     path: &TextPath,
     flat_range: Range<usize>,
 ) -> Option<Range<usize>> {
+    map_to_source(doc, source_text, ranges, path, flat_range).map(|(range, _)| range)
+}
+
+/// Where a caret of the editing view stands in `source_text`. A text without
+/// glyphs (an empty item or quote line) or one the mapping does not know (in a
+/// column) is found by writing the note with a mark at the caret; `None` where
+/// that finds no place of its own, and for a picture, a table cell or a formula.
+pub fn caret_source_offset(doc: &Document, source_text: &str, ranges: &[Range<usize>], caret: &Caret) -> Option<usize> {
+    const MARK: char = '\u{E000}';
+    let (range, by_glyph) = map_to_source(doc, source_text, ranges, &caret.path, caret.at..caret.at)?;
+    let plain = caret.path.steps.is_empty() && matches!(doc.blocks[caret.path.block].block, Block::Paragraph(_));
+    if by_glyph || (plain && range.is_empty()) {
+        return Some(range.start);
+    }
+    if !range.is_empty() {
+        return None;
+    }
+    let mut marked = doc.clone();
+    marked.insert_text(caret, MARK.encode_utf8(&mut [0; 4]));
+    let saved = marked.save();
+    let (before, after) = saved.split_once(MARK)?;
+    let head = source_text.strip_suffix(after)?;
+    // The mark may change the blank lines above it; an empty paragraph the note
+    // is written without has other marks or another line end before it.
+    if !before.split_whitespace().eq(head.split_whitespace()) || before.ends_with('\n') != head.ends_with('\n') {
+        return None;
+    }
+    let rest = source_text[head.len()..].lines().next().unwrap_or("");
+    Some(head.len() + if rest.trim().is_empty() { rest.len() } else { 0 })
+}
+
+/// The source range of `flat_range` in the text at `path`, and whether its
+/// glyphs gave it: else the range of what stands there, or the block's start.
+fn map_to_source(
+    doc: &Document,
+    source_text: &str,
+    ranges: &[Range<usize>],
+    path: &TextPath,
+    flat_range: Range<usize>,
+) -> Option<(Range<usize>, bool)> {
     let raw_range = ranges.get(path.block)?;
     let r0 = floor_char_boundary(source_text, raw_range.start);
     let r1 = ceil_char_boundary(source_text, raw_range.end.max(r0));
@@ -1221,20 +1261,20 @@ pub fn preview_path_range_to_source_range_with_ranges(
                 .filter(|(f, _)| f.start < flat_range.end && flat_range.start < f.end);
             if let Some((_, first_s)) = covered.next() {
                 let last_s = covered.next_back().map_or(first_s.clone(), |(_, s)| s.clone());
-                return Some(first_s.start..last_s.end);
+                return Some((first_s.start..last_s.end, true));
             }
         }
         if let Some((_, s)) = leaf.glyphs.iter().find(|(f, _)| f.start >= flat_range.start) {
-            return Some(s.start..s.start);
+            return Some((s.start..s.start, true));
         }
         if let Some((_, s)) = leaf.glyphs.last() {
-            return Some(s.end..s.end);
+            return Some((s.end..s.end, true));
         }
     }
     if let Some(nt) = non_text.iter().find(|n| &n.path == path) {
-        return Some(nt.source_range.clone());
+        return Some((nt.source_range.clone(), false));
     }
-    Some(block_range.start..block_range.start)
+    Some((block_range.start..block_range.start, false))
 }
 
 fn trimmed_source_span(source_text: &str, r: Range<usize>) -> Range<usize> {

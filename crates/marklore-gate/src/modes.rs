@@ -1093,7 +1093,7 @@ impl Editor {
     }
 
     /// The editing view's selection (anchor, head) as offsets in the source `text`,
-    /// by the split's mapping (`cached_source_map`, no parse). `None` where it gives
+    /// by the split's mapping (`cached_source_map`). `None` where it gives
     /// no text place: a picture, table cells, a block or the whole note selected, a gap.
     fn rich_sel_in_source(&self, text: &str) -> Option<(usize, usize)> {
         if self.node_selection().is_some() || self.cells.sel.is_some() || self.image_owns_selection()
@@ -1107,9 +1107,7 @@ impl Editor {
         }
         let offset = |c: &marklore_core::edit::Caret| {
             let c = crate::editor::sanitize_caret(&self.doc, c.clone());
-            crate::editsplit::preview_path_range_to_source_range_with_ranges(&self.doc, text, &ranges, &c.path, c.at..c.at)
-                .filter(|r| r.is_empty())
-                .map(|r| r.start)
+            crate::editsplit::caret_source_offset(&self.doc, text, &ranges, &c)
         };
         let head = offset(&self.caret)?;
         Some((self.anchor.as_ref().map_or(Some(head), |a| offset(a))?, head))
@@ -2888,6 +2886,27 @@ mod tests {
             assert_eq!((e.anchor.clone(), e.caret.clone()), (Some(Caret { path: path.clone(), at: 10 }), Caret { path, at: 12 }));
             assert_eq!(e.list.logical_scroll_top().item_ix, e.block_for_source_offset(byte, text.len()));
         });
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn switching_to_source_from_an_empty_item_puts_the_caret_after_its_own_mark() {
+        use marklore_core::edit::{Caret, Step, TextPath};
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text("Note.md".into(), "- a\n- \n".into(), None, modepin_style(), "test", 100, Default::default(), cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+        settle_mode_pin(vcx, &ed);
+        let path = TextPath { block: 0, steps: vec![Step::List(1, 0)], cell: None };
+        ed.update(vcx, |e, cx| e.move_to_opts(Caret { path, at: 0 }, false, false, false, cx));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Source, w, cx)));
+        settle_mode_pin(vcx, &ed);
+        let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+        src.read_with(vcx, |s, _| assert_eq!((s.buf.anchor, s.buf.head), (6, 6)));
     }
 
     #[test]
