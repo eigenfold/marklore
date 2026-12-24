@@ -231,8 +231,17 @@ impl Action {
                 // A blank line ends a formula.
                 let text = e.toolbar_block_text(cx);
                 let tex = text.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
+                let made = crate::settings::current().formula_edit.display_uses_popover().then(|| e.snapshot());
                 if let Some(path) = e.insert_toolbar_block(Block::MathDisplay { tex }, false, cx) {
-                    e.open_math_block(path, true, cx);
+                    if made.is_some() {
+                        e.open_math_display(path, made, cx);
+                        if let Some(pop) = e.math_pop.as_mut() {
+                            pop.empty_restores_made = true;
+                        }
+                        e.request_reveal();
+                    } else {
+                        e.open_math_block(path, true, cx);
+                    }
                 }
             }
             Rule => {
@@ -431,7 +440,9 @@ impl Editor {
         self.reset_toolbar_edit();
         let cell = self.doc.table_at(&path).is_some().then_some((0, 0));
         self.caret = if is_rule {
+            // Typing goes on below the rule, in a new paragraph after the last text.
             self.caret_next_to(&path)
+                .filter(|c| c.path > path)
                 .unwrap_or_else(|| self.doc.insert_paragraph_beside_block(&path, true))
         } else {
             Caret {

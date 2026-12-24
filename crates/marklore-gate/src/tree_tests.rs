@@ -789,9 +789,11 @@ mod suite {
 
     #[test]
     fn the_key_for_one_folder_is_known_with_shift_used_up_or_not() {
-        let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
-        for (key, wanted) in [("shift-.", true), (">", true), (".", false), ("alt-shift-.", false)] {
-            let stroke = gpui::Keystroke::parse(&format!("{primary}-{key}")).unwrap();
+        for (key, wanted) in [("ctrl-shift-.", true), ("ctrl->", true), ("ctrl-.", false), ("ctrl-alt-shift-.", false)] {
+            let mut stroke = gpui::Keystroke::parse(key).unwrap();
+            if cfg!(target_os = "macos") {
+                std::mem::swap(&mut stroke.modifiers.control, &mut stroke.modifiers.platform);
+            }
             assert_eq!(tree_keys::shows_only_folder(&stroke), wanted, "{key}");
         }
         assert!(!tree_keys::shows_only_folder(&gpui::Keystroke::parse(">").unwrap()));

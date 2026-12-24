@@ -28,6 +28,7 @@ A page of keyboard shortcuts, note previews in more places, images you can edit 
 
 - **Saving**: editing a list, a quote or a fold leaves the parts you did not touch as they were written, including hidden link definitions, numbering and blank lines.
 - **Links, code and math on a larger selection**: adding a link to several blocks, or using Code or Math after `Ctrl+A`, no longer replaces the text.
+- **Toolbar**: the two formula buttons open the formula box ready for typing, and after a divider added at the end of a note, a list item or a quote you go on typing below it.
 - **Caret**: Up and Down keep their column across shorter lines, and the arrow keys, `Backspace` and `Delete` treat an emoji or accented letter as one character.
 - **Enter**: adding a task above a finished one keeps its tick, and a row added at the end of a sorted table goes to the end.
 - **Renaming, moving and deleting**: open tabs, unsaved text and undo follow notes through renames, also when another program renames or replaces a file; a notice now says what a rename really changed.
@@ -91,6 +92,7 @@ The [known limits of 0.7.0-preview.1](https://github.com/eigenfold/marklore/blob
 
 - **保存**：编辑列表、引用或折叠块时，没有改动的部分保持原来的写法，包括隐藏的链接定义、编号和空行。
 - **对较大选区使用链接、代码和公式**：给多个段落加链接，或用 `Ctrl+A` 全选后使用代码、公式，不再把原有文字替换掉。
+- **工具栏**：两个公式按钮会直接弹出公式编辑框，可以马上输入；在笔记、列表项或引用的末尾插入分割线后，光标停在线的下方。
 - **光标**：上下移动经过较短的行时保持原来的列；方向键、`Backspace` 和 `Delete` 把一个表情符号或带重音的字母当作一个字符。
 - **回车**：在已完成的任务上方新增任务时，原任务的勾选不会丢失；在排序后的表格末行新增的行会放在表格末尾。
 - **重命名、移动和删除**：打开的标签页、未保存的文字和撤销都会跟随笔记，其他程序重命名或替换文件时也一样；提示会说明重命名实际改动了什么。

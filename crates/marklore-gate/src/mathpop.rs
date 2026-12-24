@@ -121,9 +121,9 @@ pub struct MathPop {
     /// that line comes back rather than nothing.
     pub fresh: bool,
     /// Upgraded from an inline `$` on a line that already held other content
-    /// (splitting it into text + display math): committing empty restores
-    /// `made` rather than leaving a dangling empty line.
-    pub split_from_inline: bool,
+    /// (splitting it into text + display math), or put in from the toolbar:
+    /// committing empty restores `made` rather than leaving a dangling empty line.
+    pub empty_restores_made: bool,
     /// The box holds no source (the formula goes on commit).
     pub empty: bool,
     /// The formula's box: relative to its text block (inline), its size
@@ -203,7 +203,7 @@ impl Editor {
             &typed,
             &pop.original,
             pop.fresh,
-            pop.split_from_inline,
+            pop.empty_restores_made,
         )
     }
 
@@ -355,7 +355,7 @@ impl Editor {
             draft,
             error,
             fresh,
-            split_from_inline: false,
+            empty_restores_made: false,
             made,
             undo_before,
             anchor: Rc::new(Cell::new(anchor)),
@@ -433,7 +433,7 @@ impl Editor {
             typed.replace(['\r', '\n'], " ")
         };
         let fresh = pop.fresh;
-        let split_from_inline = pop.split_from_inline;
+        let empty_restores_made = pop.empty_restores_made;
         let undo_snap = pop.undo_before.or(pop.made);
         let had_made = undo_snap.is_some();
         let before = undo_snap.unwrap_or_else(|| self.snapshot());
@@ -461,7 +461,7 @@ impl Editor {
             PopTarget::Display(path) => {
                 self.anchor = None;
                 if tex.trim().is_empty() {
-                    if fresh && split_from_inline && had_made {
+                    if fresh && empty_restores_made && had_made {
                         self.restore_made(before, block, cx);
                         return true;
                     } else if fresh {
@@ -591,7 +591,7 @@ impl Editor {
         if crate::settings::current().formula_edit.display_uses_popover() {
             let opened = self.open_math_display(display_path, Some(made), cx);
             if let Some(p) = self.math_pop.as_mut() {
-                p.split_from_inline = !was_sole;
+                p.empty_restores_made = !was_sole;
             }
             self.request_reveal();
             opened
@@ -1587,7 +1587,7 @@ pub(crate) fn apply_pending_math_to_doc(
     typed: &str,
     original: &str,
     fresh: bool,
-    split_from_inline: bool,
+    empty_restores_made: bool,
 ) -> Option<String> {
     let display = matches!(target, PopTarget::Display(_));
     let tex = if display {
@@ -1609,7 +1609,7 @@ pub(crate) fn apply_pending_math_to_doc(
         }
         PopTarget::Display(path) => {
             if tex.trim().is_empty() {
-                if fresh && split_from_inline {
+                if fresh && empty_restores_made {
                     return None;
                 } else if fresh {
                     next_doc.empty_math_display(path);
