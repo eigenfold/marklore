@@ -1021,6 +1021,13 @@ mod suite {
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Source, w, cx)));
         vcx.run_until_parked();
         let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+        // The caret comes into view over several frames.
+        let settle = |vcx: &mut VisualTestContext| {
+            for _ in 0..10 {
+                vcx.update(|w, _| w.refresh());
+                vcx.run_until_parked();
+            }
+        };
         let place = |vcx: &mut VisualTestContext| src.read_with(vcx, |s, _| (s.buf.sel(), s.top_line()));
         let step = |vcx: &mut VisualTestContext| {
             vcx.update(|w, cx| {
@@ -1029,11 +1036,11 @@ mod suite {
                     e.step_find(true, w, cx);
                 })
             });
-            vcx.run_until_parked();
+            settle(vcx);
         };
         let close = |vcx: &mut VisualTestContext| {
             vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_find(w, cx)));
-            vcx.run_until_parked();
+            settle(vcx);
         };
 
         step(&mut *vcx);
@@ -1050,7 +1057,7 @@ mod suite {
                     _ => s.edit_history(false, cx),
                 })
             });
-            vcx.run_until_parked();
+            settle(&mut *vcx);
             let here = place(&mut *vcx);
             let caret = if what == "typed" { far + "new ".len() } else { far };
             assert_eq!(here.0, caret..caret, "{what}");
