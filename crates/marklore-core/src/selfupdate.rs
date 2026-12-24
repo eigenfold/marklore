@@ -581,7 +581,14 @@ fn clear_staging(dir: &Path, names: BTreeSet<String>, app: bool, mcp: bool) {
         }
     }
     let list = dir.join(OWNED);
-    let _ = if left.is_empty() { remove_plain(&list) } else { fs::write(&list, left) };
+    let _ = if left.is_empty() {
+        remove_plain(&list)
+    } else {
+        // Whole or not at all: a file missing from the list would stay for good. The staged name
+        // is one that an update lists itself.
+        let next = dir.join(NEXT_PENDING);
+        write_staged(&next, left.as_bytes()).and_then(|_| fs::rename(&next, &list))
+    };
 }
 
 // The lock lives in the shared staging directory, independent of the data
@@ -866,11 +873,13 @@ fn install_with(
 
     // Two releases can have the same app bytes. Keep a verified companion
     // in place, or leave its staged file for startup if it was busy.
-    if recorded && mcp.is_some() && matches_sum(exe, &app_sum)? {
-        if matches_sum(&mcp_exe, &mcp_sum)? {
+    // A file that cannot be read must not keep the old pair from going back.
+    let holds = |path: &Path, sum: &str| matches_sum(path, sum).unwrap_or(false);
+    if recorded && mcp.is_some() && holds(exe, &app_sum) {
+        if holds(&mcp_exe, &mcp_sum) {
             return Ok(());
         }
-        if matches_sum(&mcp_new, &mcp_sum)? {
+        if holds(&mcp_new, &mcp_sum) {
             return Err(error);
         }
     }
