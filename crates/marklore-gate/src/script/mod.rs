@@ -1400,7 +1400,7 @@ fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App) -> Option
             .update(cx, |s, window, cx| {
                 let ver = arg.trim();
                 s.desktop.status.update.ready = Some(if ver.is_empty() { "0.9.9" } else { ver }.into());
-                let restarted = s.restart_for_update(window, cx);
+                let restarted = s.restart_when_saved(window, cx);
                 let toast = s.toast.as_ref().map(|t| t.message.as_str()).unwrap_or("");
                 format!("restarted={restarted} toast={toast}")
             })
