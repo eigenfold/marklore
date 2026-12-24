@@ -2220,7 +2220,7 @@ pub(super) fn pump_tree_op_queue(this_shell: &mut Shell, window: &mut Window, cx
                             shell.close_trashed_tabs(&target_path, window, cx);
                             shell.refresh_ai_marks(window, cx);
                             if let Some(tree) = &mut shell.tree {
-                                tree.refresh_all(&[], cx);
+                                tree.relist(None, cx);
                             }
                             if let Some(lib) = shell.library_index.clone()
                                 && let Some(parent) = target_path.parent()

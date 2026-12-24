@@ -389,6 +389,9 @@ impl Shell {
                 && *field != self.split_drag.divider_focus
                 && self.tab_ext.menu.as_ref().is_none_or(|menu| menu.focus != *field)
         });
+        if let Some(tree) = self.tree.as_mut().filter(|tree| held.as_ref() == Some(&tree.focus)) {
+            tree.keep_selected_in_view();
+        }
         for id in ids {
             // Closing the last note takes the start page with it.
             let Some(ix) = self.index_of_tab(id) else { continue };

@@ -359,6 +359,7 @@ pub(super) struct Tree {
     relisting_folders: HashMap<PathBuf, usize>,
     focus_after_relist: Option<PathBuf>,
     pub selected_row: Option<PathBuf>,
+    selected_place: tree_badges::SelectedPlace,
     selected_unlisted: Option<PathBuf>,
     focus_index_btn: bool,
     pub focus: FocusHandle,
@@ -539,6 +540,7 @@ impl Tree {
             relisting_folders: HashMap::new(),
             focus_after_relist: None,
             selected_row: None,
+            selected_place: Default::default(),
             selected_unlisted: None,
             focus_index_btn: false,
             focus: cx.focus_handle(),
@@ -668,6 +670,7 @@ impl Tree {
             .map(|p| PathBuf::from(treeops::moved_path_of(&p.to_string_lossy(), moves_str)))
             .collect();
         self.remap_unlisted(moves_str);
+        self.reselect_moved(moves_str);
         if let Some(sel) = self.selected_row.take() {
             self.selected_row = Some(PathBuf::from(treeops::moved_path_of(
                 &sel.to_string_lossy(),
@@ -956,7 +959,7 @@ impl Tree {
             self.root = first.unwrap_or_default();
         }
         let top: Vec<_> = self.top_folders().map(|p| (p.to_owned(), self.top_folded(p))).collect();
-        self.rows.clear();
+        let before = std::mem::take(&mut self.rows);
         if let Some(folder) = self.focused_folder.clone() {
             Self::visit_folder(&folder, 0, &self.expanded, &self.folded_pages, &self.unlisted_open, &self.children, &mut self.rows);
         } else {
@@ -1010,6 +1013,7 @@ impl Tree {
         }
         let rows = project_rows(&self.rows, |r| self.is_row_expanded(r));
         self.hierarchy = HierarchyList::uniform(self.scroll.clone(), rows);
+        self.keep_selected_place(before);
     }
 
     /// Starts or ends a name typed in place; a new entry's folder is opened.
