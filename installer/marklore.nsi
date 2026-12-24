@@ -103,23 +103,67 @@ Function un.onInit
   SetShellVarContext current
 FunctionEnd
 
+; Every file that a setup or uninstall makes beside the live names. The names
+; are fixed, so that the next run knows what a killed one left:
+; -old-<name>.tmp is a whole copy of a live file, -new-<name>.tmp waits to
+; take a live name, -part.tmp is a copy being written.
+!define SETUP_FILE "$INSTDIR\marklore-setup"
+
 ; Keep a copy on the same volume until the last operation succeeds.
 ; An assistant can reopen a file at any time after the probes.
-!macro markloreSaveFile SRC DST FAIL
+!macro markloreSaveFile SRC NAME DST FAIL
   StrCpy ${DST} ""
-  ClearErrors
-  GetTempFileName ${DST} "$INSTDIR"
-  IfErrors ${FAIL}
-  System::Call 'kernel32::CopyFileW(w "${SRC}", w "${DST}", i 0) i .r0 ?e'
+  System::Call 'kernel32::CopyFileW(w "${SRC}", w "${SETUP_FILE}-part.tmp", i 0) i .r0 ?e'
   Pop $2
-  ${If} $0 == 0
-    !insertmacro markloreDeleteChecked "${DST}" ${FAIL}
-    StrCpy ${DST} ""
-    ${If} $2 != 2
-    ${AndIf} $2 != 3
+  ${If} $0 != 0
+    ; On the disk before it gets the name that says it is whole.
+    System::Call 'kernel32::CreateFileW(w "${SETUP_FILE}-part.tmp", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p .r1'
+    System::Call 'kernel32::FlushFileBuffers(p r1)'
+    System::Call 'kernel32::CloseHandle(p r1)'
+    System::Call 'kernel32::MoveFileExW(w "${SETUP_FILE}-part.tmp", w "${SETUP_FILE}-old-${NAME}.tmp", i 1) i .r0'
+    ${If} $0 == 0
+      Delete "${SETUP_FILE}-part.tmp"
       Goto ${FAIL}
     ${EndIf}
+    StrCpy ${DST} "${SETUP_FILE}-old-${NAME}.tmp"
+  ${ElseIf} $2 != 2
+  ${AndIf} $2 != 3
+    Delete "${SETUP_FILE}-part.tmp"
+    Goto ${FAIL}
   ${EndIf}
+!macroend
+
+!macro markloreRecoverFile NAME TARGET FAIL
+  ${If} ${FileExists} "${SETUP_FILE}-old-${NAME}.tmp"
+    System::Call 'kernel32::MoveFileExW(w "${SETUP_FILE}-old-${NAME}.tmp", w "$INSTDIR\${TARGET}", i 1) i .r0'
+    StrCmp $0 0 ${FAIL}
+  ${EndIf}
+!macroend
+
+; Put back or remove what a killed setup or uninstall left.
+!macro markloreRecover FAIL
+  ; A new companion that still waits, or no app: the pair was not complete, so
+  ; the old app goes back beside the old companion. Else the new pair stays.
+  ${If} ${FileExists} "${SETUP_FILE}-new-mcp.tmp"
+  ${OrIfNot} ${FileExists} "$INSTDIR\Marklore.exe"
+    !insertmacro markloreRecoverFile "app" "Marklore.exe" ${FAIL}
+  ${EndIf}
+  ; Only a first setup copies these, and it writes the uninstaller last.
+  ${IfNot} ${FileExists} "$INSTDIR\${UNINST_EXE}"
+    !insertmacro markloreRecoverFile "mcp" "marklore-mcp.exe" ${FAIL}
+    !insertmacro markloreRecoverFile "license" "LICENSE" ${FAIL}
+    !insertmacro markloreRecoverFile "notices" "THIRD-PARTY-NOTICES.txt" ${FAIL}
+  ${EndIf}
+  Delete "${SETUP_FILE}-part.tmp"
+  Delete "${SETUP_FILE}-old-app.tmp"
+  Delete "${SETUP_FILE}-old-mcp.tmp"
+  Delete "${SETUP_FILE}-old-license.tmp"
+  Delete "${SETUP_FILE}-old-notices.tmp"
+  Delete "${SETUP_FILE}-new-app.tmp"
+  Delete "${SETUP_FILE}-new-mcp.tmp"
+  Delete "${SETUP_FILE}-new-license.tmp"
+  Delete "${SETUP_FILE}-new-notices.tmp"
+  Delete "${SETUP_FILE}-new-uninstaller.tmp"
 !macroend
 
 !macro markloreRestoreFile BACKUP TARGET ATTR
@@ -134,11 +178,9 @@ FunctionEnd
 !macroend
 
 ; Copy an extracted file beside its live name.
-!macro markloreStageFile NAME DST FAIL
-  ClearErrors
-  GetTempFileName ${DST} "$INSTDIR"
-  IfErrors ${FAIL}
-  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\${NAME}", w "${DST}", i 0) i .r0'
+!macro markloreStageFile FILE NAME DST FAIL
+  StrCpy ${DST} "${SETUP_FILE}-new-${NAME}.tmp"
+  System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\${FILE}", w "${DST}", i 0) i .r0'
   StrCmp $0 0 ${FAIL}
 !macroend
 
@@ -196,6 +238,7 @@ Section "$(SEC_MAIN_NAME)" SecMain
   IfErrors denied_inst
   SetOutPath "$INSTDIR"
   !insertmacro markloreEnsureNotRunning "inst"
+  !insertmacro markloreRecover denied_inst
   StrCpy $R2 ""
   StrCpy $R3 ""
   StrCpy $R4 ""
@@ -205,25 +248,24 @@ Section "$(SEC_MAIN_NAME)" SecMain
   StrCpy $6 ""
   StrCpy $7 ""
   StrCpy $8 ""
-  !insertmacro markloreSaveFile "$INSTDIR\Marklore.exe" $R2 stage_failed
+  !insertmacro markloreSaveFile "$INSTDIR\Marklore.exe" "app" $R2 stage_failed
   StrCpy $R8 "$R2" ; empty: there was neither an app nor an uninstaller here
   ${If} ${FileExists} "$INSTDIR\${UNINST_EXE}"
     StrCpy $R8 "installed"
   ${EndIf}
   ${If} $R8 == ""
     ; Files of these names are not from a setup. They come back if this one stops.
-    !insertmacro markloreSaveFile "$INSTDIR\marklore-mcp.exe" $6 stage_failed
-    !insertmacro markloreSaveFile "$INSTDIR\LICENSE" $7 stage_failed
-    !insertmacro markloreSaveFile "$INSTDIR\THIRD-PARTY-NOTICES.txt" $8 stage_failed
+    !insertmacro markloreSaveFile "$INSTDIR\marklore-mcp.exe" "mcp" $6 stage_failed
+    !insertmacro markloreSaveFile "$INSTDIR\LICENSE" "license" $7 stage_failed
+    !insertmacro markloreSaveFile "$INSTDIR\THIRD-PARTY-NOTICES.txt" "notices" $8 stage_failed
   ${EndIf}
   ; Write every file in full before any live name changes.
-  !insertmacro markloreStageFile "Marklore.exe" $R3 stage_failed
-  !insertmacro markloreStageFile "marklore-mcp.exe" $R4 stage_failed
-  !insertmacro markloreStageFile "LICENSE" $R5 stage_failed
-  !insertmacro markloreStageFile "THIRD-PARTY-NOTICES.txt" $R6 stage_failed
+  !insertmacro markloreStageFile "Marklore.exe" "app" $R3 stage_failed
+  !insertmacro markloreStageFile "marklore-mcp.exe" "mcp" $R4 stage_failed
+  !insertmacro markloreStageFile "LICENSE" "license" $R5 stage_failed
+  !insertmacro markloreStageFile "THIRD-PARTY-NOTICES.txt" "notices" $R6 stage_failed
+  StrCpy $R7 "${SETUP_FILE}-new-uninstaller.tmp"
   ClearErrors
-  GetTempFileName $R7 "$INSTDIR"
-  IfErrors stage_failed
   WriteUninstaller "$R7"
   IfErrors stage_failed
   ; Allow rename but prevent the new app from starting before the pair is ready.
@@ -334,7 +376,8 @@ SectionEnd
 Section "Uninstall"
   SetShellVarContext current
   !insertmacro markloreEnsureNotRunning "un"
-  !insertmacro markloreSaveFile "$INSTDIR\Marklore.exe" $R2 denied_un
+  !insertmacro markloreRecover denied_un
+  !insertmacro markloreSaveFile "$INSTDIR\Marklore.exe" "app" $R2 denied_un
   !insertmacro markloreDeleteChecked "$INSTDIR\Marklore.exe" app_remains
   !insertmacro markloreDeleteChecked "$INSTDIR\marklore-mcp.exe" mcp_remains
   StrCpy $AppAttrs ""
