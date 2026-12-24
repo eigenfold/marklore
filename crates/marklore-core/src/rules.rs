@@ -19,7 +19,8 @@ pub enum FormatMark {
 }
 
 impl FormatMark {
-    fn get(self, m: Marks) -> bool {
+    /// Whether `m` has this mark.
+    pub fn get(self, m: Marks) -> bool {
         match self {
             FormatMark::Strong => m.strong,
             FormatMark::Em => m.em,
@@ -181,11 +182,11 @@ pub fn toggle_format_selection(doc: &mut Document, a: &Caret, b: &Caret, kind: F
 }
 
 /// The text places from `s` to `e` that take inline marks (not code, front
-/// matter, raw blocks or display math), each with its selected byte range.
-fn selected_spans(doc: &Document, s: &Caret, e: &Caret) -> Vec<(TextPath, Range<usize>)> {
+/// matter, raw blocks or display math), found one block at a time.
+fn selected_places(doc: &Document, s: &Caret, e: &Caret) -> impl Iterator<Item = TextPath> {
     (s.path.block..=e.path.block)
-        .flat_map(|b| doc.places_in(b))
-        .filter(|p| {
+        .flat_map(move |b| doc.places_in(b))
+        .filter(move |p| {
             *p >= s.path
                 && *p <= e.path
                 && !doc.is_code(p)
@@ -193,11 +194,78 @@ fn selected_spans(doc: &Document, s: &Caret, e: &Caret) -> Vec<(TextPath, Range<
                 && !doc.is_local_raw_block(p)
                 && !doc.is_math_display(p)
         })
-        .filter_map(|p| {
-            let range = block_selection_slice(&doc.flat(&p)?, &p, s, e);
-            Some((p, range))
-        })
-        .collect()
+}
+
+/// `selected_places`, each with its text and its selected byte range.
+fn selected_flats(doc: &Document, s: &Caret, e: &Caret) -> impl Iterator<Item = (TextPath, Flat, Range<usize>)> {
+    selected_places(doc, s, e).filter_map(move |p| {
+        let flat = doc.flat(&p)?;
+        let range = block_selection_slice(&flat, &p, s, e);
+        Some((p, flat, range))
+    })
+}
+
+fn selected_spans(doc: &Document, s: &Caret, e: &Caret) -> Vec<(TextPath, Range<usize>)> {
+    selected_flats(doc, s, e).map(|(p, _, range)| (p, range)).collect()
+}
+
+/// Whether toggling `kind` over `a..b` takes it off: bold, italic and strike
+/// when all the text there has it (`toggle_format_selection`), inline code
+/// when any of it is code (`toggle_code_selection`).
+pub fn format_on_selection(doc: &Document, a: &Caret, b: &Caret, kind: FormatMark) -> bool {
+    let (s, e) = ordered(a, b);
+    if s == e {
+        return false;
+    }
+    let mut spans = selected_flats(doc, s, e).map(|(_, flat, range)| (flat, range));
+    match kind {
+        FormatMark::Code => spans.any(|(flat, range)| {
+            let mut end = 0;
+            flat.marks.iter().any(|&(len, m)| {
+                let start = end;
+                end += len;
+                m.code && start.max(range.start) < end.min(range.end)
+            })
+        }),
+        _ => all_marked(spans, kind) == Some(true),
+    }
+}
+
+/// Whether `toggle_format_places` takes `kind` off `places`: all their text has it.
+pub fn format_on_places(doc: &Document, places: &[TextPath], kind: FormatMark) -> bool {
+    let spans = places.iter().filter_map(|p| {
+        let flat = doc.flat(p)?;
+        let range = 0..flat.text.len();
+        Some((flat, range))
+    });
+    all_marked(spans, kind) == Some(true)
+}
+
+/// Whether all the text in `spans` that takes marks has `kind` (white space
+/// and objects do not count against it); `None` when no text there has it or
+/// lacks it. Stops at the first text without it.
+fn all_marked(spans: impl Iterator<Item = (Flat, Range<usize>)>, kind: FormatMark) -> Option<bool> {
+    let mut found = None;
+    for (flat, range) in spans {
+        let mut end = 0;
+        for &(len, m) in &flat.marks {
+            let from = end.max(range.start);
+            end += len;
+            let to = end.min(range.end);
+            if from >= to || m.src {
+                continue;
+            }
+            if kind.get(m) {
+                found = Some(true);
+            } else if flat.text[from..to]
+                .char_indices()
+                .any(|(i, ch)| !ch.is_whitespace() && !(ch == ATOM && flat.is_object(from + i)))
+            {
+                return Some(false);
+            }
+        }
+    }
+    found
 }
 
 /// Toggles `kind` over the whole text of each of `places` (the selected
@@ -209,28 +277,8 @@ pub fn toggle_format_places(doc: &mut Document, places: &[TextPath], kind: Forma
 }
 
 fn toggle_format_spans(doc: &mut Document, spans: &[(TextPath, Range<usize>)], kind: FormatMark) -> bool {
-    let mut add = false;
-    for (p, range) in spans {
-        let Some(flat) = doc.flat(p) else { continue };
-        let range = range.clone();
-        if range.start >= range.end {
-            continue;
-        }
-        let objects: std::collections::HashSet<usize> = flat.objects().map(|(at, _)| at).collect();
-        for (rel, ch) in flat.text[range.clone()].char_indices() {
-            let at = range.start + rel;
-            if !objects.contains(&at) && !ch.is_whitespace() {
-                let m = flat.marks_at(at + ch.len_utf8());
-                if !m.src && !kind.get(m) {
-                    add = true;
-                    break;
-                }
-            }
-        }
-        if add {
-            break;
-        }
-    }
+    let flats = spans.iter().filter_map(|(p, range)| Some((doc.flat(p)?, range.clone())));
+    let add = all_marked(flats, kind) == Some(false);
 
     let mut changed = false;
     for (p, range) in spans {
@@ -257,28 +305,12 @@ pub fn toggle_code_selection(doc: &mut Document, a: &Caret, b: &Caret) -> Option
     if s == e {
         return None;
     }
-    let paths: Vec<TextPath> = (s.path.block..=e.path.block)
-        .flat_map(|b| doc.places_in(b))
-        .filter(|p| {
-            *p >= s.path
-                && *p <= e.path
-                && !doc.is_code(p)
-                && !doc.is_frontmatter(p)
-                && !doc.is_local_raw_block(p)
-                && !doc.is_math_display(p)
-        })
-        .collect();
+    let paths: Vec<TextPath> = selected_places(doc, s, e).collect();
     if paths.is_empty() {
         return None;
     }
 
-    let has_code = paths.iter().any(|p| {
-        let Some(flat) = doc.flat(p) else { return false };
-        let range = block_selection_slice(&flat, p, s, e);
-        flat.text[range.clone()].char_indices().any(|(at, ch)| {
-            flat.marks_at(range.start + at + ch.len_utf8()).code
-        })
-    });
+    let has_code = format_on_selection(doc, s, e, FormatMark::Code);
     let mut new_s = s.clone();
     let mut new_e = e.clone();
     let mut changed = false;
@@ -1245,6 +1277,41 @@ mod tests {
         let b = caret_at(&d, "second", true);
         assert!(toggle_format_selection(&mut d, &a, &b, FormatMark::Strike));
         assert_eq!(d.save(), "~~first~~\n\n~~second~~\n");
+    }
+
+    #[test]
+    fn a_format_is_on_exactly_when_toggling_takes_it_off() {
+        let on = |md: &str, from: &str, to: &str, kind| {
+            let mut d = Document::open(md);
+            let (a, b) = (caret_at(&d, from, false), caret_at(&d, to, true));
+            let on = format_on_selection(&d, &a, &b, kind);
+            assert_eq!(format_on_selection(&d, &b, &a, kind), on, "{md:?} selected backwards");
+            if kind == FormatMark::Code {
+                toggle_code_selection(&mut d, &a, &b);
+            } else {
+                toggle_format_selection(&mut d, &a, &b, kind);
+            }
+            if on {
+                assert!(!format_on_selection(&d, &a, &b, kind), "{md:?} still on after the toggle");
+            }
+            on
+        };
+        use FormatMark::{Code, Em, Strike, Strong};
+        assert!(on("a **bold** c\n", "bold", "bold", Strong));
+        assert!(!on("a **bold** c\n", "bold", "bold", Em));
+        assert!(!on("a **bold** c\n", "a", "bold", Strong));
+        // White space around the bold text does not count against it.
+        assert!(on("a **bold** c\n", " bold ", " bold ", Strong));
+        assert!(!on("a   b\n", "   ", "   ", Strong));
+        // Over several blocks all text counts, but not that of a code block.
+        assert!(on("~~one~~\n\n```\ncode\n```\n\n- ~~two~~\n", "one", "two", Strike));
+        assert!(!on("~~one~~\n\nplain\n\n~~two~~\n", "one", "two", Strike));
+        // Inline code goes when any of the selection is code.
+        assert!(on("a `code` c\n", "a", "code", Code));
+        assert!(!on("a `code` c\n", "a", "a", Code));
+        let d = Document::open("**bold**\n");
+        let a = caret_at(&d, "bold", false);
+        assert!(!format_on_selection(&d, &a, &a, Strong));
     }
 
     #[test]

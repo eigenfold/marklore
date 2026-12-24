@@ -52,6 +52,27 @@ impl Document {
         changed
     }
 
+    /// Whether both ends stand in text a list or quote can go round.
+    fn takes_structure(&self, a: &Caret, b: &Caret) -> bool {
+        [a, b].into_iter().all(|c| {
+            c.path.cell.is_none()
+                && matches!(
+                    self.node(&c.path),
+                    Some(Block::Paragraph(_) | Block::Heading { .. })
+                )
+        })
+    }
+
+    /// Whether `toggle_structure` takes `kind` off `a..b`.
+    pub fn has_structure(&self, a: &Caret, b: &Caret, kind: Structure) -> bool {
+        let (a, b) = crate::select::ordered(a, b);
+        self.takes_structure(a, b)
+            && enclosing(&a.path, &b.path, kind).is_some_and(|(container, start, end)| {
+                self.node(&container)
+                    .is_some_and(|block| holds(block, start..end + 1, kind))
+            })
+    }
+
     /// Wraps the selected siblings, or lifts the selected children of the
     /// nearest matching container. Text leaves keep their order and offsets.
     pub fn toggle_structure(
@@ -61,17 +82,7 @@ impl Document {
         kind: Structure,
     ) -> Option<(Caret, Caret)> {
         let (a, b) = crate::select::ordered(a, b);
-        if a.path.cell.is_some()
-            || b.path.cell.is_some()
-            || !matches!(
-                self.node(&a.path),
-                Some(Block::Paragraph(_) | Block::Heading { .. })
-            )
-            || !matches!(
-                self.node(&b.path),
-                Some(Block::Paragraph(_) | Block::Heading { .. })
-            )
-        {
+        if !self.takes_structure(a, b) {
             return None;
         }
         let lo = a.path.block;
@@ -89,6 +100,7 @@ impl Document {
         if let Some((container, start, end)) = enclosing(&a.path, &b.path, kind) {
             let end = end + 1;
             let block = self.node_mut(&container)?;
+            let held = holds(block, start..end, kind);
             match block {
                 Block::Quote(children) => {
                     let after = children.split_off(end);
@@ -110,18 +122,17 @@ impl Document {
                     items,
                 } => {
                     if kind == Structure::Task {
-                        let checked = items[start..end].iter().all(|item| item.task.is_some());
                         for item in &mut items[start..end] {
-                            if checked || item.task.is_none() {
+                            if held || item.task.is_none() {
                                 item.task_gap_removed = false;
                             }
-                            item.task = if checked {
+                            item.task = if held {
                                 None
                             } else {
                                 item.task.or(Some(false))
                             };
                         }
-                    } else if number.is_some() != (kind == Structure::Ordered) {
+                    } else if !held {
                         *number = (kind == Structure::Ordered).then_some(1);
                         *marker = if number.is_some() { '.' } else { '-' };
                     } else {
@@ -633,6 +644,21 @@ fn enclosing(a: &TextPath, b: &TextPath, kind: Structure) -> Option<(TextPath, u
     nearest
 }
 
+/// Whether the `picked` children of `block`, as `enclosing` finds them, are in a
+/// `kind` already: a bullet list is not yet a numbered one, nor its items tasks.
+fn holds(block: &Block, picked: Range<usize>, kind: Structure) -> bool {
+    match (block, kind) {
+        (Block::Quote(_), Structure::Quote) => true,
+        (Block::List { items, .. }, Structure::Task) => {
+            items[picked].iter().all(|item| item.task.is_some())
+        }
+        (Block::List { start, .. }, Structure::Bullet | Structure::Ordered) => {
+            start.is_some() == (kind == Structure::Ordered)
+        }
+        _ => false,
+    }
+}
+
 fn siblings(block: &mut Block, first: Step, last: Step) -> Option<(&mut Vec<Block>, Range<usize>)> {
     match (block, first, last) {
         (Block::Quote(children), Step::Quote(i), Step::Quote(j)) => Some((children, i..j + 1)),
@@ -692,6 +718,43 @@ mod tests {
         assert_eq!(doc.save(), "pre  \n\n### **keep**\n\npost  \n");
         assert!(doc.set_heading(&path, &path, 3));
         assert_eq!(doc.save(), "pre  \n\n**keep**\n\npost  \n");
+    }
+
+    #[test]
+    fn a_structure_is_on_exactly_when_toggling_takes_it_off() {
+        const KINDS: [Structure; 4] = [
+            Structure::Bullet,
+            Structure::Ordered,
+            Structure::Task,
+            Structure::Quote,
+        ];
+        // Bullet, numbered, task, quote at the text `here`.
+        let on = |md: &str| {
+            KINDS.map(|kind| {
+                let mut doc = Document::open(md);
+                let at_here = |doc: &Document| {
+                    let path = doc
+                        .text_paths()
+                        .into_iter()
+                        .find(|p| doc.flat(p).is_some_and(|f| f.text == "here"))
+                        .unwrap();
+                    Caret { path, at: 0 }
+                };
+                let c = at_here(&doc);
+                let on = doc.has_structure(&c, &c, kind);
+                // The first paragraph of a list item takes no quote of its own.
+                let toggled = doc.toggle_structure(&c, &c, kind).is_some();
+                assert!(toggled || !on, "{md:?} is on but not taken off");
+                let c = at_here(&doc);
+                assert_eq!(doc.has_structure(&c, &c, kind), on != toggled, "{md:?} after the toggle");
+                on
+            })
+        };
+        assert_eq!(on("here\n"), [false; 4]);
+        assert_eq!(on("- here\n"), [true, false, false, false]);
+        assert_eq!(on("1. here\n"), [false, true, false, false]);
+        assert_eq!(on("- [x] here\n"), [true, false, true, false]);
+        assert_eq!(on("> here\n"), [false, false, false, true]);
     }
 
     #[test]
