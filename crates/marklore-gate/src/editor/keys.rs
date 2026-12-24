@@ -740,7 +740,27 @@ impl Editor {
         true
     }
 
+    /// The x (in the window) Up and Down keep: the column the first of them
+    /// started from, while the caret stands where the last one left it in
+    /// the note as it was; else the caret's own.
+    pub(crate) fn vertical_x(&self) -> Option<Pixels> {
+        if let Some((x, caret, rev)) = &self.goal_x
+            && *caret == self.caret
+            && *rev == self.doc_rev
+        {
+            return Some(*x);
+        }
+        self.active_layout().map(|(b, lay)| b.origin.x + lay.caret_rect(self.caret.at, self.upstream).origin.x)
+    }
+
     fn vertical(&mut self, down: bool, select: bool, cx: &mut Context<Self>) {
+        let goal = self.vertical_x();
+        self.vertical_step(down, select, cx);
+        // Every other caret move (`move_to_opts`) and every edit ends it.
+        self.goal_x = goal.map(|x| (x, self.caret.clone(), self.doc_rev));
+    }
+
+    fn vertical_step(&mut self, down: bool, select: bool, cx: &mut Context<Self>) {
         if self.try_index_vertical(down, select, cx) { return; }
         if self.marked.is_some() {
             return;
@@ -763,8 +783,9 @@ impl Editor {
         {
             return;
         }
-        if let Some((_, lay)) = self.active_layout() {
-            if let Some((at, upstream)) = lay.vertical(self.caret.at, down, self.upstream) {
+        if let Some((b, lay)) = self.active_layout() {
+            let goal_x = self.vertical_x().map(|x| x - b.origin.x);
+            if let Some((at, upstream)) = lay.vertical(self.caret.at, down, self.upstream, goal_x) {
                 self.move_to(Caret { path: self.caret.path.clone(), at }, select, cx);
                 self.upstream = upstream;
                 return;
@@ -1379,5 +1400,39 @@ mod tests {
                 });
             })
             .unwrap();
+    }
+
+    /// Up and Down, with Shift too, keep the column the first press started
+    /// from over a shorter block between; a move to the side ends it.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn up_and_down_keep_the_column_over_a_short_block() {
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let style = crate::editor::state_tests::test_style();
+            Editor::from_text("a.md".into(), "abcdefgh\n\nab\n\nabcdefgh\n".into(), None, style, "test", 100, std::path::PathBuf::new(), cx)
+        });
+        vcx.simulate_resize(gpui::size(gpui::px(1000.0), gpui::px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
+        vcx.run_until_parked();
+        let mut press = |f: &dyn Fn(&mut Editor, &mut Context<Editor>)| {
+            vcx.update(|_, cx| ed.update(cx, |e, cx| f(e, cx)));
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                (e.anchor.as_ref().map(|a| (a.path.block, a.at)), e.caret.path.block, e.caret.at)
+            })
+        };
+        press(&|e, cx| e.move_to(Caret { path: TextPath::top(0), at: 6 }, false, cx));
+        assert_eq!(press(&|e, cx| e.vertical(true, false, cx)), (None, 1, 2));
+        assert_eq!(press(&|e, cx| e.vertical(true, false, cx)), (None, 2, 6));
+        assert_eq!(press(&|e, cx| e.vertical(false, false, cx)), (None, 1, 2));
+        assert_eq!(press(&|e, cx| e.vertical(false, false, cx)), (None, 0, 6));
+        assert_eq!(press(&|e, cx| e.vertical(true, true, cx)), (Some((0, 6)), 1, 2));
+        assert_eq!(press(&|e, cx| e.vertical(true, true, cx)), (Some((0, 6)), 2, 6));
+        press(&|e, cx| e.move_to(Caret { path: TextPath::top(2), at: 6 }, false, cx));
+        assert_eq!(press(&|e, cx| e.step(false, false, cx)), (None, 2, 5));
+        assert_eq!(press(&|e, cx| e.vertical(false, false, cx)), (None, 1, 2));
+        assert_eq!(press(&|e, cx| e.vertical(false, false, cx)), (None, 0, 5));
     }
 }
