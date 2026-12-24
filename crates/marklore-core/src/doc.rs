@@ -569,7 +569,12 @@ impl Document {
         let mut added = 0;
         let mut before_cut = 0;
         for (at, defs) in found {
-            let Some(source) = crate::refdefs::defs_in_use(&defs, &rest, &self.ref_defs) else { continue };
+            let Some(source) = crate::refdefs::defs_in_use(
+                &defs,
+                &rest,
+                self.blocks.iter().map(|e| &e.block),
+                &self.ref_defs,
+            ) else { continue };
             // Seen by the next one: a definition goes back only once.
             rest = format!("{source}\n\n{rest}");
             let place = (at + added).min(self.blocks.len());

@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 
 use pulldown_cmark::{Event, LinkType, Parser, Tag};
 
-use crate::model::{Block, RawKind};
+use crate::model::{Block, Inline, RawKind};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefDefs {
@@ -280,19 +280,101 @@ pub(crate) fn hidden_defs_block(source: &str, origin: &Block) -> Option<String> 
     (!defs.is_empty()).then_some(defs)
 }
 
-/// The definitions in `defs` that a reference link or image in `rest` still
-/// means, going by `meant`, and that `rest` does not define itself.
-pub(crate) fn defs_in_use(defs: &str, rest: &str, meant: &RefDefs) -> Option<String> {
-    let own = extract(rest);
-    // `defs` first: `rest` can end inside an unclosed fence.
-    let text = format!("{defs}\n\n{rest}");
-    let mut used = std::collections::HashSet::new();
+fn collect_used_from_md(defs: &str, md: &str, used: &mut std::collections::HashSet<String>) {
+    // `defs` first: `md` can end inside an unclosed fence.
+    let text = format!("{defs}\n\n{md}");
     for event in Parser::new_ext(&text, crate::read::options()) {
         if let Event::Start(Tag::Link { link_type, id, .. } | Tag::Image { link_type, id, .. }) = event
             && matches!(link_type, LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut)
         {
             used.insert(normalize_label(&id));
         }
+    }
+}
+
+fn collect_used_in_inlines(
+    inlines: &[Inline],
+    in_html_container: bool,
+    defs: &str,
+    used: &mut std::collections::HashSet<String>,
+) {
+    for inline in inlines {
+        match inline {
+            Inline::Link { ref_label, children, .. } => {
+                if let Some(label) = ref_label {
+                    used.insert(normalize_label(label.label()));
+                }
+                collect_used_in_inlines(children, in_html_container, defs, used);
+            }
+            Inline::Html { children, .. } => {
+                collect_used_in_inlines(children, in_html_container, defs, used);
+            }
+            Inline::Raw { source } if in_html_container && source.contains('[') && !source.trim_start().starts_with('<') => {
+                // Prefix keeps inline images or footnotes from starting a block.
+                collect_used_from_md(defs, &format!("x {source}"), used);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_used_in_block(
+    block: &Block,
+    in_html_container: bool,
+    defs: &str,
+    used: &mut std::collections::HashSet<String>,
+) {
+    match block {
+        Block::Paragraph(inlines) | Block::Heading { content: inlines, .. } => {
+            collect_used_in_inlines(inlines, in_html_container, defs, used);
+        }
+        Block::List { items, .. } => {
+            for item in items {
+                for child in &item.blocks {
+                    collect_used_in_block(child, in_html_container, defs, used);
+                }
+            }
+        }
+        Block::Quote(children) => {
+            for child in children {
+                collect_used_in_block(child, in_html_container, defs, used);
+            }
+        }
+        Block::Details { children, .. } => {
+            for child in children {
+                collect_used_in_block(child, true, defs, used);
+            }
+        }
+        Block::Columns(cols) => {
+            for col in cols {
+                for child in &col.blocks {
+                    collect_used_in_block(child, true, defs, used);
+                }
+            }
+        }
+        Block::Raw { source, kind: RawKind::Table | RawKind::Quote | RawKind::Other | RawKind::IndexRun }
+            if in_html_container && source.contains('[') =>
+        {
+            collect_used_from_md(defs, source, used);
+        }
+        _ => {}
+    }
+}
+
+/// The definitions in `defs` that a reference link or image in `rest` (or
+/// inside a parsed fold summary or column in `blocks`) still means, going by
+/// `meant`, and that `rest` does not define itself.
+pub(crate) fn defs_in_use<'a>(
+    defs: &str,
+    rest: &str,
+    blocks: impl IntoIterator<Item = &'a Block>,
+    meant: &RefDefs,
+) -> Option<String> {
+    let own = extract(rest);
+    let mut used = std::collections::HashSet::new();
+    collect_used_from_md(defs, rest, &mut used);
+    for block in blocks {
+        collect_used_in_block(block, false, defs, &mut used);
     }
     let mut kept = String::new();
     for Definition { target: (key, dest, title), span, .. } in definitions(defs) {
@@ -503,5 +585,59 @@ mod tests {
         assert!(is_link_ref_def_source("[a b]: area.md \"Area Title\"\n[p]: <my dir/plot.png>"));
         assert!(!is_link_ref_def_source("[^a]: footnote body"));
         assert!(!is_link_ref_def_source("[a]: area.md\nTrailing paragraph"));
+    }
+
+    #[test]
+    fn deleting_a_block_keeps_definitions_used_in_fold_summaries_and_columns() {
+        use crate::edit::TextPath;
+        for (src, want, kept) in [
+            (
+                "Above\n\n- [r]: /url\n  A\n\n<details><summary>[go][r]</summary>\n\nBody\n\n</details>",
+                "Above\n\n[r]: /url\n\n<details><summary>[go][r]</summary>\n\nBody\n\n</details>",
+                Some(("/url", "")),
+            ),
+            (
+                "Above\n\n- [r]: /img.png\n  A\n\n<details><summary>![go][r]</summary>\n\nBody\n\n</details>",
+                "Above\n\n[r]: /img.png\n\n<details><summary>![go][r]</summary>\n\nBody\n\n</details>",
+                Some(("/img.png", "")),
+            ),
+            (
+                "Above\n\n- [r]: /url\n  A\n\n<div class=\"columns\">\n<div class=\"column\">\n[go][r]\n</div>\n</div>",
+                "Above\n\n[r]: /url\n\n<div class=\"columns\">\n<div class=\"column\">\n[go][r]\n</div>\n</div>",
+                Some(("/url", "")),
+            ),
+            (
+                "Above\n\n- [r]: /img.png\n  A\n\n<div class=\"columns\">\n<div class=\"column\">\n![go][r]\n</div>\n</div>",
+                "Above\n\n[r]: /img.png\n\n<div class=\"columns\">\n<div class=\"column\">\n![go][r]\n</div>\n</div>",
+                Some(("/img.png", "")),
+            ),
+            (
+                "Above\n\n- [r]: /url\n  A\n\n<div class=\"columns\">\n<div class=\"column\">\n| H |\n| --- |\n| [go][r] |\n</div>\n</div>",
+                "Above\n\n[r]: /url\n\n<div class=\"columns\">\n<div class=\"column\">\n| H |\n| --- |\n| [go][r] |\n</div>\n</div>",
+                Some(("/url", "")),
+            ),
+            (
+                "Above\n\n- [r]: /url\n  A\n\n<details><summary>`[r]`</summary>\n\nBody\n\n</details>",
+                "Above\n\n<details><summary>`[r]`</summary>\n\nBody\n\n</details>",
+                None,
+            ),
+            (
+                "Above\n\n- [r]: /url\n  A\n\n<div class=\"columns\">\n<div class=\"column\">\n```\n[r]\n```\n</div>\n</div>",
+                "Above\n\n<div class=\"columns\">\n<div class=\"column\">\n```\n[r]\n```\n</div>\n</div>",
+                None,
+            ),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let src = src.replace('\n', eol);
+                let want = want.replace('\n', eol);
+                let mut doc = crate::Document::open(&src);
+                doc.delete_node(&TextPath::top(1)).unwrap();
+                let saved = doc.save();
+                assert_eq!(saved, want, "{src:?}");
+                let back = crate::Document::open(&saved);
+                assert_eq!(back.ref_defs().get("r"), kept, "{saved:?}");
+                assert_eq!(back.save(), saved);
+            }
+        }
     }
 }
