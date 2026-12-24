@@ -523,7 +523,8 @@ pub struct SourceView {
     reveal_center: bool,
     reveal_tries: u8,
     sync: Option<Task<()>>,
-    blur_sub: Option<gpui::Subscription>,
+    /// The view losing the keys, and the window going inactive.
+    leave_subs: Option<[gpui::Subscription; 2]>,
     pub(crate) scrollbar: Rc<crate::scrollbar::Scrollbar>,
     pub(crate) smooth: Rc<crate::smooth_scroll::SmoothScroller>,
     /// The find bar's matches and the current one, as the editor last had them.
@@ -589,7 +590,7 @@ impl SourceView {
             reveal_center: false,
             reveal_tries: 0,
             sync: None,
-            blur_sub: None,
+            leave_subs: None,
             scrollbar: Rc::new(crate::scrollbar::Scrollbar::default()),
             smooth,
             find_hits: None,
@@ -1333,10 +1334,8 @@ impl SourceView {
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_drag = None;
-        self.dragging = false;
+        self.end_drag();
         self.following_scroll = false;
-        self.edge_drag = None;
         self.press_no += 1;
         self.drag_pos = ev.position;
         window.focus(&self.focus, cx);
@@ -1496,7 +1495,14 @@ impl SourceView {
         if self.dragging && moved && queued.is_none_or(|(rev, ..)| rev == self.rev) {
             self.drag_to(ev.position, cx);
         }
+        self.end_drag();
+    }
+
+    /// Lets go of a held selection and its edge scroll; what is selected stays.
+    pub(crate) fn end_drag(&mut self) {
         self.dragging = false;
+        self.pending_drag = None;
+        self.edge_drag = None;
     }
 
     /// Keeps the selection's end at the pointer while the page glides under a
@@ -2009,9 +2015,10 @@ impl Element for SourceLine {
 
 impl Render for SourceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.blur_sub.is_none() {
+        if self.leave_subs.is_none() {
             let focus = self.focus.clone();
-            self.blur_sub = Some(cx.on_blur(&focus, window, |v, window, cx| {
+            let blur = cx.on_blur(&focus, window, |v, window, cx| {
+                v.end_drag();
                 let committed = v.commit_composition(cx);
                 if v.sync.take().is_some() || committed {
                     let ed = v.editor.clone();
@@ -2021,7 +2028,13 @@ impl Render for SourceView {
                         });
                     });
                 }
-            }));
+            });
+            let activation = cx.observe_window_activation(window, |v, window, _| {
+                if !window.is_window_active() {
+                    v.end_drag();
+                }
+            });
+            self.leave_subs = Some([blur, activation]);
         }
         if let Some((style, inset, cover)) = self
             .editor
@@ -3152,6 +3165,42 @@ mod tests {
             assert!(caret.top() < view.bottom() && caret.bottom() > view.top(), "frame {i}: {caret:?} in {view:?}");
             let moved = before.top() - after.top();
             assert!(moved > px(0.0) && moved <= pace + px(1.0), "frame {i}: {moved:?}, pace {pace:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn a_held_selection_ends_with_the_focus_the_window_or_the_tab_and_stays_as_made() {
+        for way in ["focus", "window", "tab"] {
+            let mut cx = gpui::TestAppContext::single();
+            let text: String = (0..400).map(|i| format!("line {i}\n")).collect();
+            let (src, vcx) = source_window(&mut cx, &text);
+            if way == "window" {
+                // Only the test platform's simulated window is activated.
+                vcx.update(|w, _| w.activate_window());
+                vcx.run_until_parked();
+            }
+            hold_below(&src, vcx);
+            for _ in 0..3 {
+                frame(vcx);
+            }
+            assert!(src.read_with(vcx, |s, _| s.dragging && s.edge_drag.is_some()), "{way}");
+            match way {
+                "focus" => vcx.update(|w, cx| w.blur(cx)),
+                "window" => vcx.deactivate_window(),
+                _ => {
+                    let ed = src.read_with(vcx, |s, _| s.editor.upgrade().unwrap());
+                    vcx.update(|w, cx| ed.update(cx, |e, cx| e.leave_tab(w, cx)));
+                }
+            }
+            frame(vcx);
+            let state = |s: &SourceView| (s.top_line(), s.buf.anchor, s.buf.head);
+            let left = src.read_with(vcx, |s, _| state(s));
+            assert_ne!(left.1, left.2, "{way}: the selection stays");
+            for _ in 0..5 {
+                frame(vcx);
+            }
+            assert_eq!(src.read_with(vcx, |s, _| state(s)), left, "{way}");
         }
     }
 
