@@ -463,10 +463,14 @@ try {
         Copy-Item -LiteralPath $installedMcp -Destination $backup
         [IO.File]::WriteAllText((Join-Path $updateDir 'previous-123.exe'), "old program")
         $pending = Join-Path $updateDir 'pending'
-        [IO.File]::WriteAllText($pending, "pending update")
-        foreach ($file in @('new.exe', 'new-mcp.exe', 'pending.next', 'update.lock')) {
+        # The list names all but previous-123.exe, which only the record names.
+        [IO.File]::WriteAllText($pending, "$version`n$('0' * 64)`n`nprevious-123.exe`nunchanged`nMarklore.exe`n`n`n")
+        $updateList = Join-Path $updateDir 'marklore-update-files.txt'
+        [IO.File]::WriteAllText($updateList, "previous-mcp-123-1.exe`nnew.exe`nnew-mcp.exe`npending.next`n")
+        foreach ($file in @('new.exe', 'new-mcp.exe', 'pending.next')) {
             [IO.File]::WriteAllText((Join-Path $updateDir $file), "staged file")
         }
+        [IO.File]::WriteAllText((Join-Path $updateDir 'update.lock'), "")
         (Get-Item -LiteralPath $backup).IsReadOnly = $true
         (Get-Item -LiteralPath $uninstExe).IsReadOnly = $true
         $locked = [IO.File]::Open($pending, 'Open', 'Read', 'None')
@@ -487,6 +491,7 @@ try {
             $renamedProc = Start-McpProcess $installedMcp (Join-Path $runDir "mcp-renamed")
             Send-McpInitialize $renamedProc "before rename"
             $renamedBackup = Join-Path $updateDir "previous-mcp-$($renamedProc.Id).exe"
+            [IO.File]::AppendAllText($updateList, "previous-mcp-$($renamedProc.Id).exe`n")
             [IO.File]::Move($installedMcp, $renamedBackup)
             Copy-Item -LiteralPath $portMcp -Destination $installedMcp
             foreach ($path in @($installedExe, $installedMcp, $uninstExe) + $texts) {
@@ -522,6 +527,20 @@ try {
         Check "HKCU uninstall entry removed" (-not (Test-Path -LiteralPath $uninstKey))
         Check "Start menu shortcut removed" (-not (Test-Path -LiteralPath $shortcut))
         if (-not $gone) { Write-Host "      uninstall did not finish within 60 s" }
+
+        # 5. Files that no update made stay, whatever their names. The exit code
+        # says nothing here: the uninstall entry is gone already.
+        $otherUpdate = Join-Path $runDir 'other files\marklore-gate-update'
+        [void][IO.Directory]::CreateDirectory($otherUpdate)
+        $others = @('new.exe', 'pending', 'previous-7.exe', 'previous-mcp-9.exe', 'update.lock')
+        foreach ($file in $others + 'previous-8.exe') {
+            [IO.File]::WriteAllText((Join-Path $otherUpdate $file), "other file")
+        }
+        # The last line was cut short, so no update made that file.
+        [IO.File]::WriteAllText((Join-Path $otherUpdate 'marklore-update-files.txt'), "previous-8.exe`nprevious-mcp-9.exe")
+        [void](Start-Process -FilePath $uninstallCopy -ArgumentList "/S", "_?=$(Split-Path $otherUpdate -Parent)" -PassThru -Wait)
+        $kept = @(Get-ChildItem -LiteralPath $otherUpdate -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Sort-Object)
+        Check "uninstall keeps files that no update made" (($kept -join '|') -eq ($others -join '|')) ($kept -join ', ')
     } else {
         Check "registered quiet uninstaller found" $false "$($reg.QuietUninstallString)"
     }

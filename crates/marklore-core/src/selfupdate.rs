@@ -4,9 +4,10 @@
 //! lets a running program be renamed but not replaced under its only name.
 //! Swap the companion first, then the running app (`swap`).
 //! No network here: the caller downloads and checks the bytes.
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::Crc;
@@ -22,6 +23,9 @@ const NEW: &str = "new.exe";
 const NEW_MCP: &str = "new-mcp.exe";
 const PENDING: &str = "pending";
 const NEXT_PENDING: &str = "pending.next";
+/// The names of the files updates made in the staging folder, one a line, for the next start and
+/// the uninstaller (`un.UpdateFiles`). Any other file there is somebody else's.
+const OWNED: &str = "marklore-update-files.txt";
 
 /// Executable entry inside the portable Windows release archive.
 pub const PROGRAM_ENTRY: &str = "Marklore.exe";
@@ -470,19 +474,114 @@ fn publish_pending(dir: &Path, record: &str) -> io::Result<()> {
     fs::rename(next, pending)
 }
 
-fn clear_staging(dir: &Path, app: bool, mcp: bool) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
+/// The names in the list. A last line without its end was cut short, before its file was made.
+/// Any other line that no update writes: the list is not ours.
+fn owned(dir: &Path) -> io::Result<BTreeSet<String>> {
+    let list = dir.join(OWNED);
+    if !plain_file(&list)? {
+        return Ok(BTreeSet::new());
+    }
+    let text = String::from_utf8_lossy(&fs::read(&list)?).into_owned();
+    let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+    whole
+        .lines()
+        .map(|name| {
             if matches!(name, NEW | NEW_MCP | NEXT_PENDING)
-                || (app && backup_name(name, APP_PREFIX))
-                || (mcp && backup_name(name, MCP_PREFIX))
+                || backup_name(name, APP_PREFIX)
+                || backup_name(name, MCP_PREFIX)
             {
-                let _ = remove_plain(&entry.path());
+                Ok(name.to_string())
+            } else {
+                Err(io::Error::new(io::ErrorKind::InvalidData, list.display().to_string()))
+            }
+        })
+        .collect()
+}
+
+/// Lists names before their files are made, so that no stop leaves a file unlisted.
+fn own<'a>(dir: &Path, names: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
+    let known = owned(dir)?;
+    let mut lines = String::new();
+    for name in names {
+        if !known.contains(name) {
+            lines.push_str(name);
+            lines.push('\n');
+        }
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let mut file = fs::OpenOptions::new()
+        .read(true).write(true).create(true).truncate(false).open(dir.join(OWNED))?;
+    let mut text = Vec::new();
+    file.read_to_end(&mut text)?;
+    let whole = text.iter().rposition(|&b| b == b'\n').map_or(0, |at| at as u64 + 1);
+    file.set_len(whole)?;
+    file.seek(SeekFrom::Start(whole))?;
+    file.write_all(lines.as_bytes())?;
+    file.sync_all()
+}
+
+/// A record, or the start of one that a stop cut short.
+fn record_text(text: &str) -> bool {
+    let text = text.trim_end_matches('\0');
+    let mut lines = text.lines();
+    let version = lines.next().unwrap_or_default();
+    let sum = lines.next().unwrap_or_default();
+    text.is_empty()
+        || (version.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit())
+            && version.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+            && sum.len() <= 64
+            && sum.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The files updates made in the folder: the listed ones, and those known by the record or as
+/// one, as versions without the list left them.
+fn update_files(dir: &Path, record: Option<&str>) -> io::Result<BTreeSet<String>> {
+    let mut names = owned(dir)?;
+    let next = dir.join(NEXT_PENDING);
+    if plain_file(&next).unwrap_or(false) && fs::read_to_string(&next).is_ok_and(|text| record_text(&text)) {
+        names.insert(NEXT_PENDING.into());
+    }
+    let mut lines = record.unwrap_or_default().lines().skip(1);
+    let Some(app_sum) = lines.next() else { return Ok(names) };
+    let mcp_sum = lines.next().filter(|sum| !sum.is_empty());
+    let mut found = vec![backup_for(dir, lines.next(), APP_PREFIX)];
+    if matches_sum(&dir.join(NEW), app_sum).unwrap_or(false) {
+        names.insert(NEW.into());
+    }
+    if let Some(mcp_sum) = mcp_sum {
+        found.push(backup_for(dir, lines.next(), MCP_PREFIX));
+        if matches_sum(&dir.join(NEW_MCP), mcp_sum).unwrap_or(false) {
+            names.insert(NEW_MCP.into());
+        }
+    }
+    for path in found.into_iter().filter_map(|found| found.ok().flatten()) {
+        names.extend(path.file_name().map(|name| name.to_string_lossy().into_owned()));
+    }
+    Ok(names)
+}
+
+/// Removes the update's files; `app` and `mcp` say whether that program's backups may go. What
+/// stays, such as a backup that still runs, stays listed for the next start.
+fn clear_staging(dir: &Path, names: BTreeSet<String>, app: bool, mcp: bool) {
+    let mut left = String::new();
+    for name in names {
+        let path = dir.join(&name);
+        let kept = (!app && backup_name(&name, APP_PREFIX)) || (!mcp && backup_name(&name, MCP_PREFIX));
+        match plain_file(&path) {
+            Ok(false) => {}
+            // A folder or a link took the name since.
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {}
+            Ok(true) if !kept && fs::remove_file(&path).is_ok() => {}
+            _ => {
+                left.push_str(&name);
+                left.push('\n');
             }
         }
     }
+    let list = dir.join(OWNED);
+    let _ = if left.is_empty() { remove_plain(&list) } else { fs::write(&list, left) };
 }
 
 // The lock lives in the shared staging directory, independent of the data
@@ -516,7 +615,10 @@ impl UpdateLock {
 impl Drop for UpdateLock {
     fn drop(&mut self) {
         // Unlink while still locked. No staging operations after this point.
-        let _ = fs::remove_file(&self.path);
+        // The lock is an empty file; one with contents is somebody else's.
+        if self.file.as_ref().is_some_and(|file| file.metadata().is_ok_and(|meta| meta.len() == 0)) {
+            let _ = fs::remove_file(&self.path);
+        }
         drop(self.file.take());
         let _ = fs::remove_dir(self.path.parent().unwrap());
     }
@@ -640,7 +742,9 @@ fn swap(
             return Ok(());
         }
         // A rename onto another name of the same file may do nothing.
-        aside = previous_path(backup.parent().unwrap(), prefix)?;
+        let dir = backup.parent().unwrap();
+        aside = previous_path(dir, prefix)?;
+        own(dir, aside.file_name().and_then(|name| name.to_str()))?;
     }
     rename(target, &aside)?;
     *moved = true;
@@ -682,8 +786,15 @@ fn install_with(
         {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
-        remove_plain(&new)?;
-        remove_plain(&mcp_new)?;
+    }
+    let mut files = update_files(dir, previous.as_deref())?;
+    for name in [NEW, NEW_MCP, NEXT_PENDING] {
+        let path = dir.join(name);
+        if plain_file(&path)? && !files.contains(name) {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, path.display().to_string()));
+        }
+        remove_plain(&path)?;
+        files.insert(name.into());
     }
     let old = previous_path(dir, APP_PREFIX)?;
     let mcp_old = if mcp.is_some() && mcp_existed {
@@ -715,12 +826,17 @@ fn install_with(
         "{version}\n{app_sum}\n{mcp_sum}\n{}\n{mcp_backup}\n{name}\n{old_mcp_sum}\n{old_app_sum}\n",
         old.file_name().unwrap().to_string_lossy(),
     );
-    write_staged(&new, program)?;
+    files.extend(
+        [Some(&old), mcp_old.as_ref()].into_iter().flatten()
+            .filter_map(|path| Some(path.file_name()?.to_str()?.to_string())),
+    );
     let mut recorded = false;
     let mut app_moved = false;
     let mut mcp_moved = false;
     let mut mcp_added = false;
     let result = (|| {
+        own(dir, files.iter().map(String::as_str))?;
+        write_staged(&new, program)?;
         if let Some(bytes) = mcp {
             write_staged(&mcp_new, bytes)?;
         }
@@ -776,8 +892,8 @@ fn install_with(
         return Err(io::Error::new(error.kind(), format!("{error}; {}", notes.join("; "))));
     }
     if recorded {
-        if let Some(record) = previous {
-            publish_pending(dir, &record)?;
+        if let Some(record) = &previous {
+            publish_pending(dir, record)?;
         } else {
             remove_plain(&dir.join(PENDING))?;
         }
@@ -787,7 +903,11 @@ fn install_with(
     if let Some(backup) = &mcp_old {
         let _ = remove_plain(backup);
     }
-    clear_staging(dir, false, false);
+    // The earlier record still needs its backups.
+    let done = previous.is_none();
+    if let Ok(names) = owned(dir) {
+        clear_staging(dir, names, done, done && plain_file(&mcp_exe).unwrap_or(false));
+    }
     Err(error)
 }
 
@@ -930,15 +1050,28 @@ fn settle_with(
     let _lock = UpdateLock::acquire(dir).ok()?;
     let mcp = exe.with_file_name(MCP_EXE_NAME);
     let pending = dir.join(PENDING);
+    let clear = |names: io::Result<BTreeSet<String>>, added: bool| {
+        if let Ok(names) = names {
+            clear_staging(
+                dir,
+                names,
+                plain_file(exe).unwrap_or(false),
+                plain_file(&mcp).unwrap_or(false) || added,
+            );
+        }
+    };
     let Some(text) = pending_for(dir, exe).ok()? else {
-        clear_staging(dir, plain_file(exe).unwrap_or(false), plain_file(&mcp).unwrap_or(false));
+        clear(update_files(dir, None), false);
         return None;
     };
+    if !record_text(&text) {
+        return None;
+    }
     let mut lines = text.lines();
     let (Some(version), Some(sum)) = (lines.next(), lines.next()) else {
         // Cut off while the record was written, so before the first rename.
         fs::remove_file(&pending).ok()?;
-        clear_staging(dir, plain_file(exe).unwrap_or(false), plain_file(&mcp).unwrap_or(false));
+        clear(update_files(dir, None), false);
         return None;
     };
     let mcp_sum = lines.next().filter(|line| !line.is_empty());
@@ -948,6 +1081,7 @@ fn settle_with(
     let old_mcp_sum = lines.next().filter(|sum| !sum.is_empty());
     let old_app_sum = lines.next().filter(|sum| !sum.is_empty());
 
+    let files = update_files(dir, Some(&text));
     let app_moved = !plain_file(exe).ok()?;
     let app_old = if app_moved { backup_for(dir, app_backup, APP_PREFIX).ok()? } else { None };
     let app = program_at(app_old.as_deref().unwrap_or(exe), sum, old_app_sum).ok()?;
@@ -998,12 +1132,9 @@ fn settle_with(
         Some(expected) => matches_sum(&mcp, expected).ok()?,
         None => true,
     };
+    // First the files, whose names an older version left in the record alone.
+    clear(files, mcp_backup == Some("added"));
     fs::remove_file(pending).ok()?;
-    clear_staging(
-        dir,
-        plain_file(exe).unwrap_or(false),
-        plain_file(&mcp).unwrap_or(false) || mcp_backup == Some("added"),
-    );
     Some(Settled { version: version.to_string(), updated: app == Program::New && mcp_ok })
 }
 
@@ -1032,6 +1163,13 @@ mod tests {
         }
         fn dir(&self) -> PathBuf {
             self.0.join("app-update")
+        }
+        /// Names in the staging folder.
+        fn left(&self) -> Vec<String> {
+            let mut names: Vec<_> = fs::read_dir(self.dir()).unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
         }
     }
 
@@ -1503,7 +1641,7 @@ mod tests {
         )).unwrap();
         assert!(!settle(&f.dir(), &f.exe()).unwrap().updated);
         assert_eq!(fs::read(f.mcp()).unwrap(), b"old mcp");
-        assert!(!f.dir().exists());
+        assert_eq!(f.left(), ["previous-mcp-1.exe"]);
     }
 
     #[test]
@@ -1637,11 +1775,13 @@ mod tests {
         fs::create_dir_all(f.dir()).unwrap();
         let app_backup = f.dir().join("previous-7.exe");
         fs::write(&app_backup, b"old program").unwrap();
+        own(&f.dir(), ["previous-7.exe"]).unwrap();
         assert_eq!(settle(&f.dir(), &f.exe()), None);
         assert!(!app_backup.exists());
         assert!(!f.dir().exists());
 
         fs::create_dir_all(f.dir()).unwrap();
+        own(&f.dir(), ["previous-7.exe", "previous-mcp-7.exe"]).unwrap();
         let mcp_backup = f.dir().join("previous-mcp-7.exe");
         fs::write(&app_backup, b"old program").unwrap();
         fs::write(&mcp_backup, b"old mcp").unwrap();
@@ -1724,6 +1864,7 @@ mod tests {
         fs::create_dir(f.dir()).unwrap();
         let lock = UpdateLock::acquire(&f.dir()).unwrap();
         assert!(install(&f.dir(), &f.exe(), b"new", None, "1.2.3").is_err());
+        own(&f.dir(), [NEW]).unwrap();
         fs::write(f.dir().join(NEW), b"writing").unwrap();
         assert_eq!(settle(&f.dir(), &f.exe()), None);
         assert_eq!(fs::read(f.dir().join(NEW)).unwrap(), b"writing");
@@ -1749,7 +1890,8 @@ mod tests {
         assert_eq!(fs::read(first).unwrap(), b"earlier mcp");
         assert!(!settle(&f.dir(), &f.exe()).unwrap().updated);
         assert_eq!(fs::read(f.mcp()).unwrap(), b"old mcp");
-        assert!(!f.dir().exists());
+        // Nothing told that the earlier file came from an update.
+        assert_eq!(f.left(), [format!("previous-mcp-{}.exe", std::process::id())]);
     }
 
     #[test]
@@ -1771,6 +1913,7 @@ mod tests {
         fs::write(backup.join("keep.md"), b"keep").unwrap();
         let old = f.dir().join("previous-mcp-8.exe");
         fs::write(&old, b"old mcp").unwrap();
+        own(&f.dir(), ["previous-mcp-7.exe", "previous-mcp-8.exe"]).unwrap();
         assert_eq!(settle(&f.dir(), &f.exe()), None);
         assert_eq!(fs::read(&old).unwrap(), b"old mcp");
         fs::write(f.mcp(), b"mcp").unwrap();
@@ -1780,10 +1923,97 @@ mod tests {
     }
 
     #[test]
+    fn files_of_others_in_the_folder_stay() {
+        let f = Fixture::new();
+        fs::write(f.mcp(), b"old mcp").unwrap();
+        fs::create_dir(f.dir()).unwrap();
+        let theirs = [NEW, NEW_MCP, NEXT_PENDING, "previous-3.exe", "previous-mcp-4.exe", "update.lock"];
+        for name in theirs {
+            fs::write(f.dir().join(name), format!("their {name}")).unwrap();
+        }
+        let check = |names: &[&str]| {
+            for name in names {
+                assert_eq!(fs::read_to_string(f.dir().join(name)).unwrap(), format!("their {name}"));
+            }
+            assert_eq!(f.left().len(), names.len(), "{:?}", f.left());
+        };
+        assert_eq!(settle(&f.dir(), &f.exe()), None);
+        check(&theirs);
+        // A name the update needs is taken: it does not start.
+        for name in &theirs[..3] {
+            let error = install(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
+            assert_eq!(fs::read(f.mcp()).unwrap(), b"old mcp");
+            check(&theirs[theirs.iter().position(|n| n == name).unwrap()..]);
+            fs::remove_file(f.dir().join(name)).unwrap();
+        }
+        install(&f.dir(), &f.exe(), b"new program", Some(b"new mcp"), "1.2.3").unwrap();
+        assert!(settle(&f.dir(), &f.exe()).unwrap().updated);
+        check(&theirs[3..]);
+
+        for name in [PENDING, OWNED] {
+            let f = Fixture::new();
+            fs::create_dir(f.dir()).unwrap();
+            fs::write(f.dir().join(name), "my notes\nabout updates\n").unwrap();
+            assert_eq!(settle(&f.dir(), &f.exe()), None);
+            assert!(install(&f.dir(), &f.exe(), b"new program", None, "1.2.3").is_err());
+            assert_eq!(fs::read(f.exe()).unwrap(), b"old program");
+            assert_eq!(fs::read(f.dir().join(name)).unwrap(), b"my notes\nabout updates\n");
+            assert_eq!(f.left(), [name]);
+        }
+    }
+
+    #[test]
+    fn the_list_of_files_survives_a_cut_off_line() {
+        let f = Fixture::new();
+        fs::create_dir(f.dir()).unwrap();
+        let list = f.dir().join(OWNED);
+        own(&f.dir(), [NEW, "previous-1.exe"]).unwrap();
+        assert_eq!(fs::read(&list).unwrap(), b"new.exe\nprevious-1.exe\n");
+        fs::write(&list, "new.exe\nprevious-1.exe\nprevious-2.e").unwrap();
+        assert_eq!(owned(&f.dir()).unwrap(), BTreeSet::from([NEW.to_string(), "previous-1.exe".to_string()]));
+        own(&f.dir(), [NEW, "previous-3.exe"]).unwrap();
+        assert_eq!(fs::read(&list).unwrap(), b"new.exe\nprevious-1.exe\nprevious-3.exe\n");
+    }
+
+    #[test]
+    fn only_records_and_their_beginnings_are_records() {
+        let sum = sha256_hex(b"new program");
+        for text in ["", "\0\0", "0.7", "0.7.0-preview.2\n", "v1.2.3\r\n", "1.2.3\nab12", &format!("1.2.3\n{sum}\nx\n")] {
+            assert!(record_text(text), "{text:?}");
+        }
+        for text in ["\n", "my notes", "2 notes\n", "1.2.3\nnotes\n", &format!("1.2.3\n{sum}0\n")] {
+            assert!(!record_text(text), "{text:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_backup_in_use_is_cleared_at_a_later_start() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let f = Fixture::new();
+        install(&f.dir(), &f.exe(), b"new program", None, "1.2.3").unwrap();
+        let backup = format!("previous-{}.exe", std::process::id());
+        // Shared for reading only, as a running program is.
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(f.dir().join(&backup)).unwrap();
+        assert!(settle(&f.dir(), &f.exe()).unwrap().updated);
+        assert_eq!(f.left(), [OWNED.to_string(), backup.clone()]);
+        assert_eq!(fs::read_to_string(f.dir().join(OWNED)).unwrap(), format!("{backup}\n"));
+        // A name no longer listed may be used by somebody else.
+        fs::write(f.dir().join(NEW), b"theirs").unwrap();
+        drop(held);
+        assert_eq!(settle(&f.dir(), &f.exe()), None);
+        assert_eq!(f.left(), [NEW]);
+    }
+
+    #[test]
     fn a_cut_off_record_is_dropped_and_programs_installed_since_stay() {
         let f = Fixture::new();
         for record in ["", "1.2.3", "1.2.3\n"] {
             fs::create_dir_all(f.dir()).unwrap();
+            own(&f.dir(), [NEW]).unwrap();
             fs::write(f.dir().join(NEW), b"part").unwrap();
             fs::write(f.dir().join(PENDING), record).unwrap();
             assert_eq!(settle(&f.dir(), &f.exe()), None, "{record:?}");

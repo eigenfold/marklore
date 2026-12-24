@@ -44,6 +44,8 @@
 ; Keep the result of all probes in $R0. Only FILE_NOT_FOUND and
 ; PATH_NOT_FOUND mean there is nothing to replace.
 !define UPDATE_DIR "$INSTDIR\marklore-gate-update"
+; Must match OWNED in crates/marklore-core/src/selfupdate.rs.
+!define UPDATE_LIST "marklore-update-files.txt"
 
 Var AppAttrs
 Var McpAttrs
@@ -136,52 +138,49 @@ Var UpdatePath
   !insertmacro markloreRequireGone "${FILE}" ${FAIL}
 !macroend
 
-!macro markloreUpdateFile FILE
-  StrCpy $UpdatePath "${FILE}"
+; Probe the file named $4 in the update folder, and delete it when $R1 is
+; "delete" and nothing was in the way so far.
+Function un.UpdateFile
+  ${If} $4 == ""
+    Return
+  ${EndIf}
+  StrCpy $UpdatePath "${UPDATE_DIR}\$4"
   !insertmacro markloreProbeLocked "$UpdatePath" $UpdateAttrs
   ${If} $R1 == "delete"
   ${AndIf} $R0 == "ready"
-    !insertmacro markloreDeleteChecked "${FILE}" delete_failed
+    !insertmacro markloreDeleteChecked "$UpdatePath" delete_failed
     StrCpy $UpdateAttrs ""
-  ${Else}
-    !insertmacro markloreRestoreAttrs "$UpdatePath" $UpdateAttrs
+    Return
+    delete_failed:
+    StrCpy $R0 "denied"
   ${EndIf}
-!macroend
+  !insertmacro markloreRestoreAttrs "$UpdatePath" $UpdateAttrs
+FunctionEnd
 
-; Only previous-<pid>[-<n>].exe and previous-mcp-<pid>[-<n>].exe
-; belong to the updater. Use the same selection for probing and deleting.
-Function un.UpdateFiles
-  System::Call 'kernel32::GetFileAttributesW(w "${UPDATE_DIR}") i .r0 ?e'
-  Pop $1
-  ${If} $0 == -1
-    ${If} $1 != 2
-    ${AndIf} $1 != 3
-      StrCpy $R0 "denied"
-    ${EndIf}
+; Turn the line in $4 into the name on it, or into nothing when an update
+; gives no such name: previous-<pid>[-<n>].exe, previous-mcp-<pid>[-<n>].exe
+; and the three staged files.
+Function un.UpdateName
+  StrCpy $5 $4 "" -1
+  ${If} $5 == "$\n"
+    StrCpy $4 $4 -1
+  ${EndIf}
+  ${If} $4 == "new.exe"
+  ${OrIf} $4 == "new-mcp.exe"
+  ${OrIf} $4 == "pending.next"
     Return
   ${EndIf}
-  IntOp $0 $0 & 0x410
-  ${If} $0 != 16 ; a directory without the reparse attribute
-    StrCpy $R0 "denied"
-    Return
-  ${EndIf}
-  ; Check list permission separately. FindFirst also fails on no matches.
-  System::Call 'kernel32::CreateFileW(w "${UPDATE_DIR}", i 1, i 7, p 0, i 3, i 0x2200000, p 0) p .r0'
-  ${If} $0 == -1
-    StrCpy $R0 "denied"
-    Return
-  ${EndIf}
-  System::Call 'kernel32::CloseHandle(p r0)'
-  FindFirst $3 $4 "${UPDATE_DIR}\previous-*.exe"
-  ${While} $4 != ""
-    StrCpy $5 $4 "" 9
+  StrCpy $7 0 ; digits in current part
+  StrCpy $5 $4 9
+  StrCpy $6 $4 "" -4
+  ${If} $5 == "previous-"
+  ${AndIf} $6 == ".exe"
+    StrCpy $5 $4 -4 9
     StrCpy $6 $5 4
     ${If} $6 == "mcp-"
       StrCpy $5 $5 "" 4
     ${EndIf}
-    StrCpy $5 $5 -4
     StrCpy $6 0 ; number of dashes
-    StrCpy $7 0 ; digits in current part
     ${While} $5 != ""
       StrCpy $8 $5 1
       ${If} $8 == "-"
@@ -199,26 +198,109 @@ Function un.UpdateFiles
       ${EndIf}
       StrCpy $5 $5 "" 1
     ${EndWhile}
-    ${If} $7 != 0
-      !insertmacro markloreUpdateFile "${UPDATE_DIR}\$4"
-    ${EndIf}
-    FindNext $3 $4
-  ${EndWhile}
-  FindClose $3
-  StrCpy $3 ""
-  !insertmacro markloreUpdateFile "${UPDATE_DIR}\new.exe"
-  !insertmacro markloreUpdateFile "${UPDATE_DIR}\new-mcp.exe"
-  !insertmacro markloreUpdateFile "${UPDATE_DIR}\update.lock"
-  !insertmacro markloreUpdateFile "${UPDATE_DIR}\pending.next"
-  !insertmacro markloreUpdateFile "${UPDATE_DIR}\pending"
-  Return
-
-  delete_failed:
-  !insertmacro markloreRestoreAttrs "$UpdatePath" $UpdateAttrs
-  ${If} $3 != ""
-    FindClose $3
   ${EndIf}
-  StrCpy $R0 "denied"
+  ${If} $7 == 0
+    StrCpy $4 ""
+  ${EndIf}
+FunctionEnd
+
+; Open a file of the update folder in $3, or leave that empty. The probe
+; notices one that is in use.
+!macro markloreOpenUpdate NAME
+  StrCpy $UpdatePath "${UPDATE_DIR}\${NAME}"
+  !insertmacro markloreProbeLocked "$UpdatePath" $UpdateAttrs
+  !insertmacro markloreRestoreAttrs "$UpdatePath" $UpdateAttrs
+  ClearErrors
+  FileOpen $3 "$UpdatePath" r
+  ${If} ${Errors}
+    StrCpy $3 ""
+  ${EndIf}
+!macroend
+
+; Only what an update made, known by its list and its record. Other files in
+; the folder stay. Use the same selection for probing and deleting.
+Function un.UpdateFiles
+  System::Call 'kernel32::GetFileAttributesW(w "${UPDATE_DIR}") i .r0 ?e'
+  Pop $1
+  ${If} $0 == -1
+    ${If} $1 != 2
+    ${AndIf} $1 != 3
+      StrCpy $R0 "denied"
+    ${EndIf}
+    Return
+  ${EndIf}
+  IntOp $0 $0 & 0x410
+  ${If} $0 != 16 ; a directory without the reparse attribute
+    StrCpy $R0 "denied"
+    Return
+  ${EndIf}
+  ; An update lists its files before it makes them.
+  StrCpy $R4 ""
+  !insertmacro markloreOpenUpdate "${UPDATE_LIST}"
+  ${If} $3 != ""
+    StrCpy $R4 "ours"
+    ${Do}
+      ClearErrors
+      FileRead $3 $4
+      StrCpy $5 $4 "" -1
+      ${If} $5 != "$\n" ; the end, or a line cut short before its file was made
+        ${ExitDo}
+      ${EndIf}
+      Call un.UpdateName
+      ${If} $4 == ""
+        StrCpy $R4 ""
+        ${ExitDo}
+      ${EndIf}
+      Call un.UpdateFile
+    ${Loop}
+    FileClose $3
+  ${EndIf}
+  ; Versions without the list name the backups on lines 4 and 5 of the record,
+  ; and cleared the staged names before they wrote it.
+  StrCpy $R5 ""
+  !insertmacro markloreOpenUpdate "pending"
+  ${If} $3 != ""
+    FileRead $3 $4
+    FileRead $3 $4
+    StrLen $5 $4
+    ${If} $5 == 65 ; a SHA-256 sum and its line end
+      StrCpy $R5 "ours"
+      FileRead $3 $4
+      FileRead $3 $4
+      FileRead $3 $R6
+      Call un.UpdateName
+      Call un.UpdateFile
+      StrCpy $4 $R6
+      Call un.UpdateName
+      Call un.UpdateFile
+      StrCpy $4 "new.exe"
+      Call un.UpdateFile
+      StrCpy $4 "new-mcp.exe"
+      Call un.UpdateFile
+      StrCpy $4 "pending.next"
+      Call un.UpdateFile
+    ${EndIf}
+    FileClose $3
+  ${EndIf}
+  ; Last, for another try: what names the files.
+  ${If} $R4 != ""
+    StrCpy $4 "${UPDATE_LIST}"
+    Call un.UpdateFile
+  ${EndIf}
+  ${If} $R5 != ""
+    StrCpy $4 "pending"
+    Call un.UpdateFile
+  ${EndIf}
+  ; The lock of an update is empty.
+  !insertmacro markloreOpenUpdate "update.lock"
+  ${If} $3 != ""
+    FileSeek $3 0 END $5
+    FileClose $3
+    ${If} $5 == 0
+      StrCpy $4 "update.lock"
+      Call un.UpdateFile
+    ${EndIf}
+  ${EndIf}
 FunctionEnd
 
 !macro markloreProbePrograms TAG
