@@ -2200,7 +2200,9 @@ impl crate::shell::Shell {
                             }
                         }
                         Err(error) => {
-                            status.error = Some(error.clone());
+                            crate::log(&format!("update: check failed: {error}"));
+                            // Nobody asked for a quiet check: the version row stays as it is.
+                            status.error = (!quiet).then(|| error.clone());
                             (!quiet).then_some(error)
                         }
                     };
