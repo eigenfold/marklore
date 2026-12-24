@@ -516,6 +516,9 @@ pub struct SourceView {
     following_scroll: bool,
     /// Counts presses: `follow_scroll` ends with the drag it was asked for in.
     press_no: u64,
+    /// A drag held at or past the top or bottom edge: where, and whether its next frame is asked for.
+    edge_drag: Option<Point<Pixels>>,
+    edge_frame: bool,
     reveal: bool,
     reveal_center: bool,
     reveal_tries: u8,
@@ -580,6 +583,8 @@ impl SourceView {
             drag_pos: Point::default(),
             following_scroll: false,
             press_no: 0,
+            edge_drag: None,
+            edge_frame: false,
             reveal: false,
             reveal_center: false,
             reveal_tries: 0,
@@ -1331,6 +1336,7 @@ impl SourceView {
         self.pending_drag = None;
         self.dragging = false;
         self.following_scroll = false;
+        self.edge_drag = None;
         self.press_no += 1;
         self.drag_pos = ev.position;
         window.focus(&self.focus, cx);
@@ -1419,6 +1425,67 @@ impl SourceView {
         {
             self.drag_to(pos, cx);
         }
+    }
+
+    /// Every move in the window during a drag, also outside the view and the
+    /// window, where no element of the view sees it: the selection's end follows,
+    /// and held at or past the top or bottom edge the page scrolls that way.
+    fn drag_edge(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dragging {
+            return;
+        }
+        self.mouse_move(ev, window, cx);
+        let view = self.list.viewport_bounds();
+        let top = (view.top() + self.toolbar_cover).min(view.bottom());
+        let y = ev.position.y;
+        let held = self.dragging && view.size.height > px(0.0) && (y < top + px(1.0) || y >= view.bottom() - px(1.0));
+        self.edge_drag = held.then_some(ev.position);
+        self.edge_scroll(0.0, window, cx);
+    }
+
+    /// A held edge drag, frame by frame until the pointer comes back, the button
+    /// is let go or the note ends: the editing view's pace (`input_drag::step`)
+    /// for the time since the last frame; the selection's end follows after the paint.
+    fn edge_scroll(&mut self, seconds: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pos) = self.edge_drag.filter(|_| self.dragging) else { return };
+        let view = self.list.viewport_bounds();
+        let top = (view.top() + self.toolbar_cover).min(view.bottom());
+        let up = pos.y < top + px(1.0);
+        let out = if up { (pos.y - top).min(px(-1.0)) } else { (pos.y - view.bottom()).max(px(1.0)) };
+        let step = crate::input_drag::step(out, seconds);
+        let (_, content, shown) = self.list.estimated_scroll_metrics();
+        let at_end = |list: &ListState| {
+            let t = list.logical_scroll_top();
+            if up { t.item_ix == 0 && t.offset_in_item <= px(0.0) } else {
+                content <= shown || list.is_scrolled_to_end() == Some(true) || t.item_ix >= list.item_count()
+            }
+        };
+        if at_end(&self.list) {
+            self.edge_drag = None;
+        } else if step != px(0.0) {
+            let before = self.list.logical_scroll_top();
+            self.stop_scrolling();
+            self.list.scroll_by(step);
+            if self.list.logical_scroll_top() == before || at_end(&self.list) {
+                self.edge_drag = None;
+            }
+            if !self.following_scroll {
+                self.follow_scroll(None, window, cx);
+            }
+            cx.notify();
+        }
+        if self.edge_drag.is_none() || self.edge_frame {
+            return;
+        }
+        self.edge_frame = true;
+        let (this, since) = (cx.weak_entity(), cx.background_executor().now());
+        window.on_next_frame(move |window, cx| {
+            let _ = this.update(cx, |v, cx| {
+                v.edge_frame = false;
+                let seconds = (cx.background_executor().now() - since).as_secs_f32();
+                v.edge_scroll(seconds, window, cx);
+            });
+        });
     }
 
     fn mouse_up(&mut self, ev: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -2129,6 +2196,12 @@ impl Render for SourceView {
                         if focus.is_focused(window) {
                             window.handle_input(&focus, ElementInputHandler::new(bounds, post.clone()), cx);
                         }
+                        let mover = post.downgrade();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                            if crate::smooth_scroll::is_capture(phase) {
+                                let _ = mover.update(cx, |v, cx| v.drag_edge(ev, window, cx));
+                            }
+                        });
                         post.update(cx, |v, cx| v.after_paint(window, cx));
                     },
                 )
@@ -3004,6 +3077,51 @@ mod tests {
         vcx.run_until_parked();
         let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
         (src, vcx)
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn a_drag_held_past_the_bottom_edge_keeps_scrolling_until_the_button_is_let_go() {
+        fn frame(vcx: &mut gpui::VisualTestContext) {
+            vcx.executor().advance_clock(std::time::Duration::from_millis(16));
+            vcx.update(|w, cx| w.simulate_next_frame(cx));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| w.draw(cx).clear(cx));
+            vcx.run_until_parked();
+        }
+        let mut cx = gpui::TestAppContext::single();
+        let text: String = (0..400).map(|i| format!("line {i}\n")).collect();
+        let (src, vcx) = source_window(&mut cx, &text);
+        vcx.update(|w, cx| w.draw(cx).clear(cx));
+        vcx.run_until_parked();
+        let view = src.read_with(vcx, |s, _| s.list.viewport_bounds());
+        assert!(view.size.height > px(0.0));
+        let m = gpui::Modifiers::default();
+        let from = point(view.left() + px(120.0), view.top() + px(200.0));
+        vcx.simulate_mouse_move(from, None, m);
+        vcx.simulate_mouse_down(from, MouseButton::Left, m);
+        vcx.run_until_parked();
+        let anchor = src.read_with(vcx, |s, _| s.buf.anchor);
+        // Below the view and the window, the button held, the pointer still.
+        let below = point(from.x, view.bottom() + px(200.0));
+        vcx.simulate_mouse_move(below, MouseButton::Left, m);
+        vcx.run_until_parked();
+        let first = src.read_with(vcx, |s, _| (s.top_line(), s.buf.head));
+        for _ in 0..10 {
+            frame(vcx);
+        }
+        let held = src.read_with(vcx, |s, _| (s.top_line(), s.buf.head, s.buf.anchor));
+        assert!(held.0 > first.0, "the page scrolls with no further move: {first:?} {held:?}");
+        assert!(held.1 > first.1, "the selection's end follows: {first:?} {held:?}");
+        assert_eq!(held.2, anchor);
+        // Let go out there: the page stops.
+        vcx.simulate_mouse_up(below, MouseButton::Left, m);
+        vcx.run_until_parked();
+        let stopped = src.read_with(vcx, |s, _| s.top_line());
+        for _ in 0..5 {
+            frame(vcx);
+        }
+        assert_eq!(src.read_with(vcx, |s, _| s.top_line()), stopped);
     }
 
     #[test]
