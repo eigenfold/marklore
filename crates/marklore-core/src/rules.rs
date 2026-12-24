@@ -300,6 +300,18 @@ pub fn toggle_code_selection(doc: &mut Document, a: &Caret, b: &Caret) -> Option
     changed.then_some((new_s, new_e))
 }
 
+/// Links the text from `a` to `b` to `dest` in every place there that takes
+/// inline marks, replacing no text: a selection over several blocks, or the
+/// whole note, keeps its blocks and their marks.
+pub fn set_link_selection(doc: &mut Document, a: &Caret, b: &Caret, dest: &str) -> bool {
+    let (s, e) = ordered(a, b);
+    let mut changed = false;
+    for (p, range) in selected_spans(doc, s, e) {
+        changed |= doc.set_link(&p, range.start, range.end, dest, "");
+    }
+    changed
+}
+
 /// Wraps the single-block selection (or inserts `$x$` at an empty caret) as an
 /// open inline formula (`Marks { src: true }`), matching `commands.js::inlineMath`.
 /// Returns the inner TeX range `(start, end)` so the caret stays inside `$…$`.
@@ -1233,6 +1245,19 @@ mod tests {
         let b = caret_at(&d, "second", true);
         assert!(toggle_format_selection(&mut d, &a, &b, FormatMark::Strike));
         assert_eq!(d.save(), "~~first~~\n\n~~second~~\n");
+    }
+
+    #[test]
+    fn a_link_over_several_blocks_goes_on_their_text_and_replaces_none() {
+        // The code block between keeps its text unlinked.
+        let mut d = Document::open("one **two**\n\n```\ncode\n```\n\n- three\n");
+        let a = caret_at(&d, "ne", false);
+        let b = caret_at(&d, "three", true);
+        assert!(set_link_selection(&mut d, &a, &b, "https://example.com"));
+        assert_eq!(
+            d.save(),
+            "o[ne **two**](https://example.com)\n\n```\ncode\n```\n\n- [three](https://example.com)\n"
+        );
     }
 
     #[test]
