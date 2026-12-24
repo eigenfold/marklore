@@ -132,9 +132,15 @@ impl Action {
         }
         e.toolbar.style_menu = None;
         let picker_was_open = e.toolbar.table_picker.take().is_some();
-        e.finish_math_pop(true, cx);
+        // Undo with a new formula's box still empty takes back that box alone.
+        let empty_box = matches!(self, Undo)
+            && e.math_pop.as_ref().is_some_and(|p| p.fresh && p.input.read(cx).buf.text.trim().is_empty());
+        e.finish_math_pop(!empty_box, cx);
         e.focus_toolbar_target(window, cx);
         e.close_color_picker(false, window, cx);
+        if empty_box {
+            return;
+        }
         if matches!(self, Math | Inline(BubbleAction::InlineMath)) && e.toolbar_source().is_none() {
             e.step_off_picked_image(cx);
         }

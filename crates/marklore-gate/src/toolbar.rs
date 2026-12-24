@@ -2151,6 +2151,26 @@ mod tests {
         }
     }
 
+    /// Undo with a new formula's box still empty closes the box; the edit
+    /// before it goes with the next press.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn undo_with_an_empty_formula_box_closes_the_box_alone() {
+        use gpui::EntityInputHandler as _;
+        for action in [Action::Math, Action::Inline(BubbleAction::InlineMath)] {
+            in_edit("one\n", |e, w, cx| {
+                e.replace_text_in_range(None, "two", w, cx);
+                action.run(e, w, cx);
+                assert!(e.math_pop.is_some());
+                Action::Undo.run(e, w, cx);
+                assert!(e.math_pop.is_none());
+                assert_eq!(e.doc.save(), "twoone\n");
+                Action::Undo.run(e, w, cx);
+                assert_eq!(e.doc.save(), "one\n");
+            });
+        }
+    }
+
     /// `$` typed at the place below a block opens the formula box there,
     /// whatever that block is.
     #[cfg(feature = "shot")]
