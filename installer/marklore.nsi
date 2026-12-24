@@ -109,6 +109,16 @@ FunctionEnd
 ; take a live name, -part.tmp is a copy being written.
 !define SETUP_FILE "$INSTDIR\marklore-setup"
 
+; A name must not reach the disk before what it names. $0 is 0 on failure.
+!macro markloreFlush FILE
+  StrCpy $0 0
+  System::Call 'kernel32::CreateFileW(w "${FILE}", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p .r1'
+  ${If} $1 != -1
+    System::Call 'kernel32::FlushFileBuffers(p r1) i .r0'
+    System::Call 'kernel32::CloseHandle(p r1)'
+  ${EndIf}
+!macroend
+
 ; Keep a copy on the same volume until the last operation succeeds.
 ; An assistant can reopen a file at any time after the probes.
 !macro markloreSaveFile SRC NAME DST FAIL
@@ -116,11 +126,10 @@ FunctionEnd
   System::Call 'kernel32::CopyFileW(w "${SRC}", w "${SETUP_FILE}-part.tmp", i 0) i .r0 ?e'
   Pop $2
   ${If} $0 != 0
-    ; On the disk before it gets the name that says it is whole.
-    System::Call 'kernel32::CreateFileW(w "${SETUP_FILE}-part.tmp", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p .r1'
-    System::Call 'kernel32::FlushFileBuffers(p r1)'
-    System::Call 'kernel32::CloseHandle(p r1)'
-    System::Call 'kernel32::MoveFileExW(w "${SETUP_FILE}-part.tmp", w "${SETUP_FILE}-old-${NAME}.tmp", i 1) i .r0'
+    !insertmacro markloreFlush "${SETUP_FILE}-part.tmp"
+    ${If} $0 != 0
+      System::Call 'kernel32::MoveFileExW(w "${SETUP_FILE}-part.tmp", w "${SETUP_FILE}-old-${NAME}.tmp", i 1) i .r0'
+    ${EndIf}
     ${If} $0 == 0
       Delete "${SETUP_FILE}-part.tmp"
       Goto ${FAIL}
@@ -135,6 +144,8 @@ FunctionEnd
 
 !macro markloreRecoverFile NAME TARGET FAIL
   ${If} ${FileExists} "${SETUP_FILE}-old-${NAME}.tmp"
+    ; The probes are over: a read-only file could not be replaced any more.
+    SetFileAttributes "${SETUP_FILE}-old-${NAME}.tmp" NORMAL
     System::Call 'kernel32::MoveFileExW(w "${SETUP_FILE}-old-${NAME}.tmp", w "$INSTDIR\${TARGET}", i 1) i .r0'
     StrCmp $0 0 ${FAIL}
   ${EndIf}
@@ -181,6 +192,8 @@ FunctionEnd
 !macro markloreStageFile FILE NAME DST FAIL
   StrCpy ${DST} "${SETUP_FILE}-new-${NAME}.tmp"
   System::Call 'kernel32::CopyFileW(w "$PLUGINSDIR\${FILE}", w "${DST}", i 0) i .r0'
+  StrCmp $0 0 ${FAIL}
+  !insertmacro markloreFlush "${DST}"
   StrCmp $0 0 ${FAIL}
 !macroend
 
@@ -268,6 +281,8 @@ Section "$(SEC_MAIN_NAME)" SecMain
   ClearErrors
   WriteUninstaller "$R7"
   IfErrors stage_failed
+  !insertmacro markloreFlush "$R7"
+  StrCmp $0 0 stage_failed
   ; Allow rename but prevent the new app from starting before the pair is ready.
   System::Call 'kernel32::CreateFileW(w "$R3", i 0x40000000, i 4, p 0, i 3, i 0, p 0) p .r5'
   StrCmp $5 -1 stage_failed
