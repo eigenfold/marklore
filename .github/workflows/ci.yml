@@ -1,10 +1,11 @@
 name: Checks
 run-name: "Checks (${{ inputs.scope || github.event_name }})"
 
-# Every push to main and every pull request runs scripts/check.sh in two jobs at once:
+# Every push to main and every pull request runs scripts/check.sh in three jobs at once:
 # on Windows the tests of every crate, the gate's screenshot tests and clippy on the
 # Windows build; on Linux the architecture and design checks and the shrink-only
-# baselines, which need no build. Pushes to main also build e2e-exes to keep its cache
+# baselines, which need no build, and beside them the crates without a window, tested on
+# Linux and type-checked for macOS. Pushes to main also build e2e-exes to keep its cache
 # warm. Changes that touch only unread documentation skip it.
 # Started by hand it also builds the test executables for tests/e2e (window scripts on)
 # and runs the window suites with them (tests/e2e/ci.sh) when its scope is full. Its scope is quick
@@ -111,6 +112,24 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || (github.event_name == 'push' && !startsWith(github.event.before, '0000000') && github.event.before) || 'origin/main' }}
         run: bash scripts/check.sh --only scripts "$BASE"
+
+  # The crates without a window, built for the systems the Windows job never compiles for.
+  unix:
+    needs: prior
+    if: ${{ !cancelled() && needs.prior.outputs.run == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target aarch64-apple-darwin
+          rustup default "$RUST_TOOLCHAIN"
+          rustc -V
+
+      - name: Checks
+        run: bash scripts/check.sh --only unix
 
   windows:
     needs: prior
