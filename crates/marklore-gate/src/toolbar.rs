@@ -1700,8 +1700,14 @@ mod tests {
     #[cfg(feature = "shot")]
     #[test]
     fn typing_goes_on_below_a_new_rule() {
+        use gpui::EntityInputHandler as _;
         use marklore_core::edit::Caret;
-        for (source, indent) in [("one\n", ""), ("one\n\nthree\n", ""), ("- one\n", "  "), ("> one\n", "> ")] {
+        for (source, ruled, indent) in [
+            ("one\n", "one\n\n---\n", ""),
+            ("one\n\nthree\n", "one\n\n---\n\nthree\n", ""),
+            ("- one\n", "- one\n\n  ---\n", "  "),
+            ("> one\n", "> one\n>\n> ---\n", "> "),
+        ] {
             let mut cx = gpui::TestAppContext::single();
             let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
             let window = cx.windows().last().copied().unwrap();
@@ -1712,13 +1718,14 @@ mod tests {
                         let first = e.doc.text_paths()[0].clone();
                         e.move_to(Caret { path: first.clone(), at: 3 }, false, cx);
                         Action::Rule.run(e, w, cx);
-                        assert!(e.caret.path > first, "{source}");
-                        let mut typed = e.doc.clone();
-                        typed.insert_text(&e.caret, "two");
-                        let saved = typed.save();
+                        assert_eq!(e.doc.save(), ruled);
+                        e.replace_text_in_range(None, "two", w, cx);
+                        let saved = e.doc.save();
                         let lines: Vec<_> = saved.lines().filter(|l| l.contains("---") || l.contains("two")).collect();
                         assert_eq!(lines[0], format!("{indent}---"), "{saved}");
                         assert!(lines[1].starts_with(&format!("{indent}two")), "{saved}");
+                        e.undo(&crate::editor::Undo, w, cx);
+                        assert_eq!(e.doc.save(), ruled);
                         e.undo(&crate::editor::Undo, w, cx);
                         assert_eq!(e.doc.save(), source);
                     });

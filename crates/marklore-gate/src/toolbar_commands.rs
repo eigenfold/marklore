@@ -451,11 +451,11 @@ impl Editor {
         }
         self.reset_toolbar_edit();
         let cell = self.doc.table_at(&path).is_some().then_some((0, 0));
-        self.caret = if is_rule {
-            // Typing goes on below the rule, in a new paragraph after the last text.
-            self.caret_next_to(&path)
-                .filter(|c| c.path > path)
-                .unwrap_or_else(|| self.doc.insert_paragraph_beside_block(&path, true))
+        // Typing goes on below the rule: in the text there, else in a
+        // paragraph that is made only when something is typed.
+        let below_rule = is_rule && self.has_valid_block_gap(&path, true);
+        self.caret = if let Some(next) = (is_rule && !below_rule).then(|| self.caret_next_to(&path)).flatten() {
+            next
         } else {
             Caret {
                 path: TextPath {
@@ -470,6 +470,9 @@ impl Editor {
             self.push_undo(snap);
         }
         self.edited_span(a.path.block, b.path.block + 1, cx);
+        if below_rule {
+            self.block_gap = Some((path.clone(), true));
+        }
         Some(path)
     }
 
