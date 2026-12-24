@@ -166,8 +166,8 @@ pub(crate) fn timeout_ms_for_notes(note_count: usize) -> u32 {
         .min(120_000)
 }
 
-pub(super) fn print(chromium: &Path, html: &str) -> Result<Vec<u8>, ExportError> {
-    print_with_options(chromium, html, 30_000, None)
+pub(super) fn print(chromium: &Path, html: &str, cancel: Option<&AtomicBool>) -> Result<Vec<u8>, ExportError> {
+    print_with_options(chromium, html, 30_000, cancel)
 }
 
 pub(super) fn print_with_options(
@@ -274,6 +274,67 @@ mod tests {
         ExportDestination::capture(&output, &[]).unwrap().write(b"pdf").unwrap();
         assert_eq!(fs::read(&output).unwrap(), b"pdf");
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_cancelled_html_export_of_one_note_writes_nothing() {
+        use crate::export::{export_note_to_file, export_options_for};
+        use crate::settings::Settings;
+
+        let dir = PrintDir::new().unwrap();
+        let opts = export_options_for(None, &Settings::default(), 1.0);
+        let cancel = AtomicBool::new(true);
+        let new = dir.0.join("new.html");
+        let err = export_note_to_file("# Note\n", &new, &opts, &[], Some(&cancel)).unwrap_err();
+        assert!(err.is_cancelled());
+        assert!(!new.exists());
+
+        let there = dir.0.join("there.html");
+        fs::write(&there, b"original").unwrap();
+        let err = export_note_to_file("# Note\n", &there, &opts, &[], Some(&cancel)).unwrap_err();
+        assert!(err.is_cancelled());
+        assert_eq!(fs::read(&there).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+
+        let going = AtomicBool::new(false);
+        export_note_to_file("# Note\n", &there, &opts, &[], Some(&going)).unwrap();
+        assert_ne!(fs::read(&there).unwrap(), b"original");
+    }
+
+    /// The browser hangs until it is stopped, so the export comes back early
+    /// only if the cancel reaches it.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_pdf_export_of_one_note_stops_the_browser_and_writes_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        use crate::export::{export_note_to_pdf, export_options_for};
+        use crate::settings::Settings;
+
+        let dir = PrintDir::new().unwrap();
+        let started = dir.0.join("started");
+        let browser = dir.0.join("hang-browser");
+        fs::write(&browser, format!("#!/bin/sh\n: > \"{}\"\nsleep 60\n", started.display())).unwrap();
+        fs::set_permissions(&browser, fs::Permissions::from_mode(0o755)).unwrap();
+        let dest = dir.0.join("note.pdf");
+        fs::write(&dest, b"original").unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (seen, flag) = (started.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline && !seen.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            flag.store(true, Ordering::Relaxed);
+        });
+        let opts = export_options_for(None, &Settings::default(), 1.0);
+        let err = export_note_to_pdf(&browser, "# Note\n", &dest, &opts, &[], Some(&cancel)).unwrap_err();
+        assert!(err.is_cancelled());
+        assert_eq!(fs::read(&dest).unwrap(), b"original");
     }
 
     #[cfg(unix)]

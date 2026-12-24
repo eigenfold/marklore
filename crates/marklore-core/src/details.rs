@@ -13,6 +13,7 @@ use crate::doc::Document;
 use crate::edit::{Caret, Step, TextPath, block_at_mut, is_text};
 use crate::model::{Block, Inline, RawKind};
 use crate::read::Span;
+use std::ops::Range;
 
 /// A fold's tags as written, and whether it is folded in the editor (not
 /// part of the note: two folds differing only in it are equal).
@@ -757,6 +758,263 @@ pub fn next_shown_text_path(doc: &Document, here: &TextPath, forward: bool) -> O
     }
 }
 
+/// Where a fold's parts stand in its text: the end of its label's line, its blocks, and the start
+/// of its closing line.
+pub(crate) struct FoldText {
+    label: usize,
+    pub(crate) blocks: Vec<Range<usize>>,
+    close: usize,
+}
+
+/// `None` where the blocks of the body (`children` after the label) are not found one by one.
+/// Link definitions between them have no block.
+pub(crate) fn fold_text(source: &str, children: &[Block]) -> Option<FoldText> {
+    let head = summary_head_len(source)?;
+    let label = head + source[head..].find('\n')?;
+    let label = label - usize::from(source[..label].ends_with('\r'));
+    let close = source.trim_end().rfind('\n')? + 1;
+    if close <= label || match_open(&source[..label]).is_none() || !is_close(&source[close..]) {
+        return None;
+    }
+    let body = &source[label..close];
+    let mut rest = children.get(1..)?.iter();
+    let mut blocks = Vec::new();
+    for span in crate::read::split(body) {
+        let text = &body[span.from..span.to];
+        if crate::refdefs::is_link_ref_def_source(text) {
+            continue;
+        }
+        if !crate::write::reads_as(text, rest.next()?) {
+            return None;
+        }
+        blocks.push(label + span.from..label + span.to);
+    }
+    rest.next().is_none().then_some(FoldText { label, blocks, close })
+}
+
+/// Takes the empty paragraphs out of a fold's body: they are lines to type on and never written.
+pub(crate) fn drop_empty_lines(block: &mut Block) {
+    let Block::Details { children, .. } = block else { return };
+    let mut label = true;
+    children.retain(|child| std::mem::take(&mut label) || *child != Block::empty_paragraph());
+    children.iter_mut().for_each(drop_empty_lines);
+}
+
+/// The edited fold's text: the edit carried over by one splice, or block by block where one
+/// splice would write again what no edit touched.
+pub(crate) fn merge_details(
+    source: &str,
+    origin: &Block,
+    node: &Block,
+    pairing: Option<&crate::merge::ListPairing<'_>>,
+) -> String {
+    let mut node = node.clone();
+    drop_empty_lines(&mut node);
+    let spliced = crate::merge::splice_regular(source, origin, &node, pairing);
+    let lost = spliced.as_deref().is_none_or(|text| {
+        source.contains("]:") && !crate::refdefs::same_definitions(source, text)
+    });
+    if let (Block::Details { children: was, .. }, Block::Details { children: now, .. }) = (origin, &node)
+        && changed_apart(was, now, lost)
+        && let Some(kept) = merge_by_blocks(source, origin, &node)
+    {
+        return kept;
+    }
+    spliced.unwrap_or_else(|| crate::match_crlf(source, &crate::write::write_block(&node)))
+}
+
+/// How many blocks two bodies share at their start and at their end.
+fn same_ends(was: &[Block], now: &[Block]) -> (usize, usize) {
+    let head = was.iter().zip(now).take_while(|(a, b)| a == b).count();
+    let tail = was[head..].iter().rev().zip(now[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    (head, tail)
+}
+
+fn is_image_line(block: &Block) -> bool {
+    crate::imglayout::line_of(block).is_some()
+}
+
+/// Whether some line of images in `from` is not in `to`, not even within another block's text.
+fn image_went(from: &[Block], to: &[Block]) -> bool {
+    let mut written: Option<Vec<String>> = None;
+    from.iter().filter(|block| is_image_line(block) && !to.contains(block)).any(|image| {
+        let written = written.get_or_insert_with(|| to.iter().map(crate::write::write_block).collect());
+        let image = crate::write::write_block(image);
+        !written.iter().any(|text| text.contains(image.trim()))
+    })
+}
+
+/// Whether a fold changed in several places with something between them or in a line of images
+/// beside other blocks, or in any way at all when the splice `lost` a link definition or failed.
+/// Text split or joined around an image is one change: both halves are in the splice.
+fn changed_apart(was: &[Block], now: &[Block], lost: bool) -> bool {
+    let ([label, was @ ..], [label_now, now @ ..]) = (was, now) else { return false };
+    let (head, tail) = same_ends(was, now);
+    let (was, now) = (&was[head..was.len() - tail], &now[head..now.len() - tail]);
+    let has_fold = |blocks: &[Block]| blocks.iter().any(|b| matches!(b, Block::Details { .. }));
+    let others = |blocks: &[Block]| blocks.iter().filter(|b| !is_image_line(b)).count();
+    match (was, now) {
+        ([], []) => false,
+        _ if label != label_now || lost => true,
+        ([], _) | (_, []) => false,
+        ([Block::Details { children: was, .. }], [Block::Details { children: now, .. }]) => {
+            changed_apart(was, now, lost)
+        }
+        ([_], [_]) => false,
+        _ => {
+            now.iter().any(|b| was.contains(b))
+                || (has_fold(was) && has_fold(now))
+                || (others(was) == others(now) && (image_went(was, now) || image_went(now, was)))
+        }
+    }
+}
+
+/// For each block of `now`, the block of `was` it comes from, and whether that one keeps its
+/// place among the others. An image counts as moved rather than the text it passed.
+fn pair_blocks(was: &[Block], now: &[Block]) -> Vec<(Option<usize>, bool)> {
+    let (head, tail) = same_ends(was, now);
+    let (was_end, now_end) = (was.len() - tail, now.len() - tail);
+    let mut pairs: Vec<(Option<usize>, bool)> = vec![(None, false); now.len()];
+    for (j, pair) in pairs.iter_mut().enumerate() {
+        if j < head {
+            *pair = (Some(j), true);
+        } else if j >= now_end {
+            *pair = (Some(was_end + (j - now_end)), true);
+        }
+    }
+    // The same block, then a changed one of its kind in its place, then any other of its kind;
+    // text and a line of images are the same kind only when nothing else is left.
+    let mut free: Vec<usize> = (head..was_end).collect();
+    for pass in 0..4 {
+        for j in head..now_end {
+            if pairs[j].0.is_some() {
+                continue;
+            }
+            let found = free.iter().position(|&i| {
+                if pass == 0 {
+                    return was[i] == now[j];
+                }
+                let images = (is_image_line(&was[i]), is_image_line(&now[j]));
+                let same_type = std::mem::discriminant(&was[i]) == std::mem::discriminant(&now[j]);
+                (images == (true, true) || (same_type && (pass == 3 || images == (false, false))))
+                    && (pass == 2
+                        || pairs.iter().enumerate().all(|(l, p)| p.0.is_none_or(|k| (l < j) == (k < i))))
+            });
+            if let Some(at) = found {
+                pairs[j].0 = Some(free.remove(at));
+            }
+        }
+    }
+    // The heaviest run of blocks still in their old order stays.
+    let weight = |i: usize| if is_image_line(&was[i]) { 1 } else { was.len() + 1 };
+    let found: Vec<(usize, usize)> = (head..now_end).filter_map(|j| Some((j, pairs[j].0?))).collect();
+    let mut best: Vec<(usize, Option<usize>)> = Vec::with_capacity(found.len());
+    for (k, &(_, i)) in found.iter().enumerate() {
+        let before = (0..k).filter(|&l| found[l].1 < i).max_by_key(|&l| best[l].0);
+        let total = weight(i) + before.map_or(0, |l| best[l].0);
+        best.push((total, before));
+    }
+    let mut last = (0..found.len()).max_by_key(|&k| best[k].0);
+    while let Some(k) = last {
+        pairs[found[k].0].1 = true;
+        last = best[k].1;
+    }
+    pairs
+}
+
+/// The label's text `written` with the edit from `was` to `now` carried over, or written anew. It
+/// is inline text: a `#` or `1.` at its start opens no block and needs no escape.
+fn merge_label(written: &str, was: &[Inline], now: &[Inline]) -> String {
+    use crate::write::write_inlines;
+    let now_block = [Block::Paragraph(now.to_vec())];
+    let reads_back = |text: &String| {
+        crate::write::same_blocks(&now_block, &[Block::Paragraph(summary_inlines(text))])
+    };
+    for escaping in [false, true] {
+        let after = write_inlines(now, escaping);
+        let spliced = crate::merge::splices(written, &write_inlines(was, escaping), &after);
+        if let Some(text) = spliced.into_iter().chain([after]).find(reads_back) {
+            return text;
+        }
+    }
+    write_inlines(now, true)
+}
+
+/// The fold with every block that is still there in its own text, and what stood between two
+/// blocks (blank lines, link definitions) left where it was.
+fn merge_by_blocks(source: &str, origin: &Block, node: &Block) -> Option<String> {
+    let (Block::Details { fold, children: was }, Block::Details { fold: fold_now, children: now }) = (origin, node)
+    else {
+        return None;
+    };
+    if fold != fold_now {
+        return None;
+    }
+    let text = fold_text(source, was)?;
+    let (was_all, now_all) = (was.as_slice(), now.as_slice());
+    let ([label, was @ ..], [label_now, now @ ..]) = (was_all, now_all) else { return None };
+    let mut out = if label == label_now {
+        source[..text.label].to_owned()
+    } else {
+        let (head, written, tail) = match_open(&source[..text.label])?;
+        format!("{head}{}{tail}", merge_label(&written, parts(was_all).0, parts(now_all).0))
+    };
+    let gap = |k: usize| {
+        let from = k.checked_sub(1).map_or(text.label, |k| text.blocks[k].end);
+        &source[from..text.blocks.get(k).map_or(text.close, |r| r.start)]
+    };
+    let is_blank = |s: &str| s.trim().is_empty();
+    let has_blank = crate::doc::has_blank_line;
+    const LINE_BREAKS: [char; 2] = ['\r', '\n'];
+    let starts_blank = |s: &str| has_blank(&s[..s.len() - s.trim_start().len()]);
+    let ends_blank = |s: &str| has_blank(&s[s.trim_end().len()..]);
+    // The gaps `from..=to`, once the blocks between them are gone.
+    let between = |from: usize, to: usize| {
+        (from + 1..=to).fold(gap(from).to_owned(), |before, k| {
+            let after = gap(k);
+            match (is_blank(&before), is_blank(after)) {
+                (true, true) if has_blank(&before) || !has_blank(after) => before,
+                (_, false) if ends_blank(&before) && !starts_blank(after) => {
+                    before + after.trim_start_matches(LINE_BREAKS)
+                }
+                (true, _) => after.to_owned(),
+                (false, true) if ends_blank(&before) || !has_blank(after) => before,
+                (false, _) => before.trim_end_matches(LINE_BREAKS).to_owned() + after,
+            }
+        })
+    };
+    let blank = crate::match_crlf(source, "\n\n");
+    let (mut next, mut after_new) = (0, false);
+    let keep_gaps = |out: &mut String, next: usize, to: usize, after_new: bool| {
+        let mut gaps = between(next, to);
+        if after_new && !starts_blank(&gaps) {
+            // What stands there, a link definition, stays below the new block.
+            gaps = if is_blank(&gaps) { blank.clone() } else { blank.clone() + gaps.trim_start_matches(LINE_BREAKS) };
+        }
+        out.push_str(&gaps);
+    };
+    for (block, (from, stays)) in now.iter().zip(pair_blocks(was, now)) {
+        if let Some(k) = from.filter(|_| stays) {
+            keep_gaps(&mut out, next, k, after_new);
+            next = k + 1;
+        } else {
+            out.push_str(&blank);
+        }
+        after_new = !stays;
+        match from {
+            Some(k) if was[k] == *block => out.push_str(&source[text.blocks[k].clone()]),
+            Some(k) => {
+                let merged = crate::merge::merge(&source[text.blocks[k].clone()], &was[k], block);
+                out.push_str(&crate::match_crlf(source, &merged));
+            }
+            None => out.push_str(&crate::match_crlf(source, &crate::write::write_block(block))),
+        }
+    }
+    keep_gaps(&mut out, next, was.len(), after_new);
+    out.push_str(&source[text.close..]);
+    (crate::write::reads_as(&out, node) && crate::refdefs::same_definitions(source, &out)).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1110,6 +1368,100 @@ Body.
         dt.insert_text(&Caret { path: dpath(0, &[Step::List(0, 1), Step::Details(1)]), at: 7 }, " Done");
         let expected_task = "- [ ] todo\n\n  <details>\n  <summary>TaskSum</summary>\n\n  Inside. Done\n\n  </details>\n";
         assert_eq!(dt.save(), expected_task);
+    }
+
+    /// `edit` made to a note with LF and to the same note with CRLF.
+    fn check_edit(src: &str, edit: impl Fn(&mut Document), expected: &str) {
+        for eol in ["\n", "\r\n"] {
+            let (src, expected) = (src.replace('\n', eol), expected.replace('\n', eol));
+            let mut doc = Document::open(&src);
+            assert_eq!(doc.save(), src);
+            edit(&mut doc);
+            assert_eq!(doc.save(), expected);
+            assert_eq!(Document::open(&expected).save(), expected);
+        }
+    }
+
+    fn body_of(doc: &mut Document) -> &mut Vec<Block> {
+        let Some(Block::Details { children, .. }) = doc.node_mut(&TextPath::top(0)) else { panic!("a fold") };
+        children
+    }
+
+    fn type_at(doc: &mut Document, child: usize, at: usize, text: &str) {
+        doc.insert_text(&Caret { path: dpath(0, &[Step::Details(child)]), at }, text);
+    }
+
+    #[test]
+    fn an_edit_beside_an_image_that_goes_or_comes_leaves_the_other_text_alone() {
+        let fold = |body: &str| format!("<details open>\n<summary>S</summary>\n\n{body}\n\n</details>\n");
+        check_edit(&fold("_One_\n\n![A](a.png)\n\n__Two__"), |doc| {
+            type_at(doc, 3, 1, "-");
+            body_of(doc).remove(2);
+        }, &fold("_One_\n\n__T-wo__"));
+        check_edit(&fold("![A](a.png)\n\n_Two_ ok"), |doc| {
+            type_at(doc, 2, 6, "!");
+            body_of(doc).remove(1);
+        }, &fold("_Two_ ok!"));
+        check_edit(&fold("_One_\n\n_Two_ ok"), |doc| {
+            type_at(doc, 2, 6, "!");
+            let image = crate::read::parse_blocks("![A](a.png)").remove(0);
+            body_of(doc).insert(2, image);
+        }, &fold("_One_\n\n![A](a.png)\n\n_Two_ ok!"));
+    }
+
+    #[test]
+    fn text_split_or_joined_around_an_image_keeps_its_spelling() {
+        let fold = |body: &str| format!("<details open>\n<summary>S</summary>\n\n{body}\n\n</details>\n");
+        check_edit(&fold("One,two __three__ end"), |doc| {
+            let image = crate::imginsert::ImportedImage { url: "a.png".into(), label: "A".into() };
+            doc.insert_images(&Caret { path: dpath(0, &[Step::Details(1)]), at: 4 }, &[image]);
+        }, &fold("One,\n\n![A](a.png)\n\ntwo __three__ end"));
+        check_edit(&fold("One\n\n![A](a.png)\n\nTwo __three__ end"), |doc| {
+            let place = |child: usize, at: usize| Caret { path: dpath(0, &[Step::Details(child)]), at };
+            doc.delete_between(&place(1, 3), &place(3, 0));
+        }, &fold("OneTwo __three__ end"));
+    }
+
+    #[test]
+    fn an_image_joined_with_the_text_after_it_did_not_go() {
+        let blocks = |text: &str| crate::read::parse_blocks(text);
+        let was = blocks("S\n\n![A](a.png)\n\n_Two_ ok");
+        assert!(!changed_apart(&was, &blocks("S\n\n![A](a.png)_Two_ ok"), false));
+        assert!(changed_apart(&was, &blocks("S\n\n_Two_ ok!"), false));
+        assert!(changed_apart(&was, &blocks("S\n\n![A](a.png)_Two_ ok"), true));
+    }
+
+    #[test]
+    fn a_label_edited_with_the_body_is_not_escaped_like_a_block() {
+        for label in ["# Title", "- Title", "1. Title", "__Title__ x"] {
+            let fold = |mark: &str| format!("<details open>\n<summary>{label}{mark}</summary>\n\n_One_ x\n\nEnd{mark}\n\n</details>\n");
+            check_edit(&fold(""), |doc| {
+                let end = doc.flat(&dpath(0, &[Step::Details(0)])).unwrap().text.len();
+                type_at(doc, 0, end, "!");
+                type_at(doc, 2, 3, "!");
+            }, &fold("!"));
+        }
+    }
+
+    #[test]
+    fn a_line_break_in_a_fold_has_the_line_end_of_the_note() {
+        check_edit("<details open>\n<summary>S</summary>\n\nOne\n\n</details>\n", |doc| {
+            type_at(doc, 0, 1, "!");
+            let end = Caret { path: dpath(0, &[Step::Details(1)]), at: 3 };
+            let next = crate::rules::insert_hard_break(doc, &end).expect("a line break");
+            doc.insert_text(&next, "Two");
+        }, "<details open>\n<summary>S!</summary>\n\nOne\\\nTwo\n\n</details>\n");
+    }
+
+    #[test]
+    fn a_definition_right_beside_a_block_that_goes_stays_a_definition() {
+        let fold = |label: &str, body: &str| format!("<details open>\n<summary>{label}</summary>\n\n{body}\n\n</details>\n\n[y][r]\n");
+        let without_the_heading = |doc: &mut Document| {
+            type_at(doc, 0, 1, "!");
+            body_of(doc).retain(|block| !matches!(block, Block::Heading { .. }));
+        };
+        check_edit(&fold("S", "_One_\n\n# H\n[r]: /u\n\n[x][r]"), without_the_heading, &fold("S!", "_One_\n\n[r]: /u\n\n[x][r]"));
+        check_edit(&fold("S", "_One_\n\n[r]: /u\n# H\n\n__Two__"), without_the_heading, &fold("S!", "_One_\n\n[r]: /u\n\n__Two__"));
     }
 
     #[test]

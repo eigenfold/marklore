@@ -1933,14 +1933,14 @@ mod tests {
             .collect();
         assert_eq!(root_sibs, vec![("Library Alpha", true), ("Library Beta", false)]);
 
-        // Verbatim prefix mismatch on root vs note path still resolves.
-        let verbatim_note = PathBuf::from(format!("//?/{}", note.to_string_lossy()));
-        let bc_verb = resolve_breadcrumb_with_roots(&roots, &verbatim_note, None, Some(&cache)).unwrap();
-        assert_eq!(bc_verb.segments.len(), 3);
-        assert_eq!(bc_verb.segments[0].siblings.len(), 2);
-
         #[cfg(windows)]
         {
+            // Verbatim prefix mismatch on root vs note path still resolves.
+            let verbatim_note = PathBuf::from(format!("//?/{}", note.to_string_lossy()));
+            let bc_verb = resolve_breadcrumb_with_roots(&roots, &verbatim_note, None, Some(&cache)).unwrap();
+            assert_eq!(bc_verb.segments.len(), 3);
+            assert_eq!(bc_verb.segments[0].siblings.len(), 2);
+
             let upper_root_a = PathBuf::from(root_a.to_string_lossy().to_uppercase());
             let lower_note = PathBuf::from(format!(r"\\?\{}", note.to_string_lossy().to_lowercase()));
             let bc_win = resolve_breadcrumb_with_roots(

@@ -952,6 +952,10 @@ impl SmoothScroller {
         {
             ed.update(cx, |e, cx| e.drag_after_scroll(cx));
         }
+        if step_px != 0.0 && editor.as_ref().is_some_and(|e| e.read(cx).is_moving_image()) {
+            // The drop line is the editor's to draw.
+            cx.notify(view);
+        }
         if step_px != 0.0
             && let Some(ed_weak) = &self.editor
         {

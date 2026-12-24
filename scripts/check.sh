@@ -2,11 +2,13 @@
 # Every check a branch passes before it is merged:
 #   tests of every workspace crate, the gate's shot tests, the Windows build with the disk-write lint,
 #   the architecture checks (and their self-test), the design lint, and the shrink-only baselines.
-# Usage: bash scripts/check.sh [--only build|quick|scripts] [BASE]
+# Usage: bash scripts/check.sh [--only build|quick|scripts|unix] [BASE]
 #   --only build: only the checks that compile (test, shot, windows);
 #   --only quick: like build, but the gate is compiled for tests once (with shot) and only type-checked
 #     without it; for fix rounds on a temporary branch, never instead of a full run before a merge;
-#   --only scripts: only the script checks (arch, arch-selftest, test-nonzero-selftest, design, baselines), which need no Rust.
+#   --only scripts: only the script checks (arch, arch-selftest, test-nonzero-selftest, design, baselines), which need no Rust;
+#   --only unix: the crates without a window ($unix_crates) tested on this Linux and type-checked for macOS, since
+#     the checks on Windows never compile what is written for other systems.
 #   BASE (default origin/main): the baselines may not grow relative to the merge base with BASE.
 # Prints "== step" per check, the failing lines of each failed step, and "RESULT fail=N".
 # Exits 0 only when every check passed. Runs on Linux (Windows build via cargo xwin) and on Windows.
@@ -16,8 +18,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 only=all
 if [ "${1:-}" = --only ]; then
     case "${2:-}" in
-        build | quick | scripts) only=$2 ;;
-        *) echo "usage: bash scripts/check.sh [--only build|quick|scripts] [BASE]" >&2; exit 2 ;;
+        build | quick | scripts | unix) only=$2 ;;
+        *) echo "usage: bash scripts/check.sh [--only build|quick|scripts|unix] [BASE]" >&2; exit 2 ;;
     esac
     shift 2
 fi
@@ -87,6 +89,15 @@ baselines_shrink_only() {
     done
     return $bad
 }
+
+unix_crates=(-p marklore-core -p marklore-index -p marklore-ai)
+if [ "$only" = unix ]; then
+    step test-linux bash scripts/cargo-test-nonzero.sh -- cargo test -q --locked --no-fail-fast "${unix_crates[@]}"
+    step check-macos cargo check -q --locked --tests --target aarch64-apple-darwin "${unix_crates[@]}"
+    echo "RESULT fail=$fail"
+    [ "$fail" -eq 0 ]
+    exit
+fi
 
 if [ "$only" = quick ]; then
     step test bash scripts/cargo-test-nonzero.sh -- cargo test -q --locked --no-fail-fast --workspace --exclude marklore-gate

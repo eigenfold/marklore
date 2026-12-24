@@ -71,7 +71,7 @@ pub struct Document {
     html_details_open: std::collections::HashMap<(crate::edit::TextPath, usize), bool>,
 }
 
-fn has_blank_line(gap: &str) -> bool {
+pub(crate) fn has_blank_line(gap: &str) -> bool {
     let mut seen_break = false;
     for c in gap.chars() {
         match c {

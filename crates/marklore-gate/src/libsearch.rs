@@ -599,7 +599,10 @@ fn project_search_rows(results: &[NoteResult], notes: &[NoteView], rows: &[Row])
         .collect()
 }
 
+/// `Esc`: gives up an `Enter` still waiting for its results and folds the
+/// expanded notes; false when none was expanded.
 fn collapse_expanded(s: &mut LibrarySearch) -> bool {
+    s.enter_waits = None;
     if s.expanded.is_empty() {
         return false;
     }
@@ -624,6 +627,9 @@ pub(crate) struct LibrarySearch {
     /// The trimmed query typed, and its generation.
     query: String,
     epoch: u64,
+    /// `Enter` pressed before the results of `query` were there: they open their
+    /// first row in this window. Leaving the box or the list drops it.
+    enter_waits: Option<(gpui::AnyWindowHandle, gpui::Subscription)>,
     /// The results shown; they stay until the next ones arrive.
     shown: Option<Shown>,
     expanded: HashSet<String>,
@@ -805,6 +811,7 @@ impl Shell {
             hierarchy,
             query: String::new(),
             epoch: 0,
+            enter_waits: None,
             shown: None,
             expanded: HashSet::new(),
             selected: None,
@@ -885,6 +892,7 @@ impl Shell {
         if let Some(s) = self.search.as_mut() {
             s.input.update(cx, |i, cx| i.set_text("", cx));
             s.epoch += 1;
+            s.enter_waits = None;
             s._type_pause = None;
             s._query = None;
             s.expanded.clear();
@@ -905,7 +913,7 @@ impl Shell {
     fn on_library_search_input(&mut self, ev: SearchEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             SearchEvent::Query(_) | SearchEvent::Cleared => self.library_search_typed(cx),
-            SearchEvent::Submit(_) => self.open_library_result(0, window, cx),
+            SearchEvent::Submit(_) => self.enter_library_result(0, window, cx),
             SearchEvent::StepList(true) => self.select_library_result(Some(0), window, cx),
             SearchEvent::Cancel => {
                 if self.search.as_mut().is_some_and(collapse_expanded) {
@@ -930,6 +938,7 @@ impl Shell {
         }
         let q = js::trim(&s.input.read(cx).text).to_string();
         s.epoch += 1;
+        s.enter_waits = None;
         s._type_pause = None;
         s._query = None;
         s.expanded.clear();
@@ -1101,6 +1110,14 @@ impl Shell {
         rebuild_shown_rows(&mut shown, &s.expanded);
         s.shown = Some(shown);
         s.sync_hierarchy();
+        if let Some((handle, _)) = s.enter_waits.take() {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = weak.update(cx, |shell, cx| shell.open_awaited_result(window, cx));
+                });
+            });
+        }
         if keep {
             s.selected = s.selected.filter(|&i| i < s.hierarchy.len());
         } else {
@@ -1352,10 +1369,43 @@ impl Shell {
         self.search.as_ref()?.peek_btn_bounds.borrow().get(&ix).copied()
     }
 
+    /// `Enter`: opens row `row` of the results of the query in the box. While
+    /// the list still shows another query's, the first new one opens instead,
+    /// once they are there.
+    fn enter_library_result(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let list = focus_state(self, window, cx).list;
+        let Some(s) = self.search.as_mut() else { return };
+        if s.query.is_empty() || s.shown.as_ref().is_some_and(|sh| sh.query == s.query) {
+            self.open_library_result(row, window, cx);
+            return;
+        }
+        let focus = if list { s.list_focus.clone() } else { s.input.read(cx).focus_handle(cx) };
+        let left = cx.on_blur(&focus, window, |shell, _, _| {
+            if let Some(s) = shell.search.as_mut() {
+                s.enter_waits = None;
+            }
+        });
+        s.enter_waits = Some((window.window_handle(), left));
+    }
+
+    /// The results `Enter` waited for are there: opens the first one, unless
+    /// the search was left or its box holds other text by now.
+    fn open_awaited_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = focus_state(self, window, cx);
+        let current = self
+            .search
+            .as_ref()
+            .is_some_and(|s| js::trim(&s.input.read(cx).text) == s.query);
+        if current && self.sidebar_visible && (focus.input || focus.list) {
+            self.open_library_result(0, window, cx);
+        }
+    }
+
     /// Opens row `row`: expands `+N 更多`, collapses an expanded note on name
     /// click, or opens the note (and find bar on hit).
     pub(crate) fn open_library_result(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = self.search.as_mut() else { return };
+        s.enter_waits = None;
         let is_open_note = s.hierarchy.row(row).is_some_and(|r| r.disclosure == Disclosure::Open);
         let Some(shown) = &mut s.shown else { return };
         let Some(&Row { note, kind }) = shown.rows.get(row) else { return };
@@ -1506,7 +1556,7 @@ fn results(shell: &Shell, s: &LibrarySearch, shown: &Shown, focus: SearchFocus, 
         .on_action(cx.listener(|shell, _: &ResultUp, w, cx| shell.step_library_result(false, w, cx)))
         .on_action(cx.listener(|shell, _: &ResultOpen, w, cx| {
             if let Some(row) = shell.search.as_ref().and_then(|s| s.selected) {
-                shell.open_library_result(row, w, cx);
+                shell.enter_library_result(row, w, cx);
             }
         }))
         .on_action(cx.listener(|shell, _: &ResultPeek, w, cx| {
@@ -2633,6 +2683,150 @@ mod tests {
             assert!(!fs.input && !fs.list);
             assert!(shell.read(cx).editor().unwrap().read(cx).focus.is_focused(w));
         });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Enter` opens a result of the query in the box only: before its results
+    /// are there it waits for them, and typing, `Esc` or leaving gives it up.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn enter_waits_for_the_results_of_the_query_in_the_box() {
+        use gpui::{EntityInputHandler as _, VisualTestContext, px, size};
+
+        let dir = std::env::temp_dir().join(format!(
+            "marklore-libsearch-enter-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [p_alpha, p_beta, p_home] = [("Alpha.md", "alpha"), ("Beta.md", "beta"), ("Home.md", "home")].map(|(name, word)| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("# Note\n\nthe {word} line\n")).unwrap();
+            p
+        });
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::shell::bind_keys(cx);
+            crate::find::bind_keys(cx);
+            super::bind_keys(cx);
+        });
+        let settings_path = dir.join("settings.cfg");
+        let open_dir = dir.clone();
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            crate::shell::Shell::new(
+                Some(open_dir),
+                Default::default(),
+                crate::editor::state_tests::test_style(),
+                "test",
+                100,
+                settings_path,
+                window,
+                cx,
+            )
+        });
+        vcx.simulate_resize(size(px(1280.0), px(800.0)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            shell.update(cx, |s, _| {
+                let ls = s.search.as_mut().unwrap();
+                ls.roots = vec![dir.canonicalize().unwrap_or_else(|_| dir.clone())];
+                let mut store = Store::default();
+                for p in [&p_alpha, &p_beta, &p_home] {
+                    let cp = p.canonicalize().unwrap_or_else(|_| p.clone());
+                    let body = std::fs::read_to_string(&cp).unwrap();
+                    let n = marklore_index::store::Note::searchable(&cp.to_string_lossy(), 0.0, body);
+                    store.notes.insert(n.key.clone(), Arc::new(n));
+                }
+                ls.store = Arc::new(RwLock::new(store));
+            })
+        });
+
+        let home = |vcx: &mut VisualTestContext| {
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_paths(vec![p_home.clone()], w, cx)));
+            vcx.run_until_parked();
+        };
+        let type_query = |vcx: &mut VisualTestContext, text: &str| {
+            vcx.update(|w, cx| {
+                let input = shell.read(cx).search.as_ref().unwrap().input.clone();
+                let focus = input.read(cx).focus_handle(cx);
+                w.focus(&focus, cx);
+                input.update(cx, |f, cx| {
+                    f.select_all_text(cx);
+                    f.replace_text_in_range(None, text, w, cx);
+                });
+            });
+            vcx.run_until_parked();
+        };
+        let results_in = |vcx: &mut VisualTestContext| {
+            vcx.executor().advance_clock(Duration::from_millis(css::TYPE_PAUSE_MS + 20));
+            vcx.run_until_parked();
+        };
+        let open_note = |vcx: &mut VisualTestContext| {
+            vcx.update(|_, cx| {
+                shell.read(cx).active_path().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())
+            })
+        };
+
+        // The first query: nothing is listed yet.
+        home(vcx);
+        type_query(vcx, "alpha");
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(open_note(vcx).as_deref(), Some("Home.md"));
+        results_in(vcx);
+        assert_eq!(open_note(vcx).as_deref(), Some("Alpha.md"));
+
+        // The next one: the last query's results are still listed.
+        home(vcx);
+        type_query(vcx, "beta");
+        vcx.update(|_, cx| assert_eq!(shell.read(cx).search.as_ref().unwrap().shown.as_ref().unwrap().query, "alpha"));
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(open_note(vcx).as_deref(), Some("Home.md"), "a result of another query");
+        results_in(vcx);
+        assert_eq!(open_note(vcx).as_deref(), Some("Beta.md"));
+
+        // `Enter` in the list of the last query waits as well.
+        home(vcx);
+        type_query(vcx, "alpha");
+        vcx.simulate_keystrokes("down");
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(open_note(vcx).as_deref(), Some("Home.md"), "a result of another query");
+        results_in(vcx);
+        assert_eq!(open_note(vcx).as_deref(), Some("Alpha.md"));
+
+        // Typing again, `Esc`, or leaving the search gives it up.
+        for give_up in ["type", "escape", "leave"] {
+            home(vcx);
+            type_query(vcx, "beta");
+            vcx.simulate_keystrokes("enter");
+            match give_up {
+                "type" => type_query(vcx, "alpha"),
+                "escape" => vcx.simulate_keystrokes("escape"),
+                _ => vcx.update(|w, cx| {
+                    let focus = shell.read(cx).editor().unwrap().read(cx).focus.clone();
+                    w.focus(&focus, cx);
+                }),
+            }
+            results_in(vcx);
+            assert_eq!(open_note(vcx).as_deref(), Some("Home.md"), "{give_up}");
+            type_query(vcx, "alpha");
+            results_in(vcx);
+            assert_eq!(open_note(vcx).as_deref(), Some("Home.md"), "{give_up}: the next query");
+        }
+
+        // No result: nothing opens, now or with the next query.
+        type_query(vcx, "zzzz");
+        vcx.simulate_keystrokes("enter");
+        results_in(vcx);
+        type_query(vcx, "beta");
+        results_in(vcx);
+        assert_eq!(open_note(vcx).as_deref(), Some("Home.md"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
