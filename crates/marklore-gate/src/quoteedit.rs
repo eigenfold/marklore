@@ -149,6 +149,7 @@ pub(crate) struct DragState {
     pub(crate) pending_pin: Option<ReadingPin>,
     pub(crate) list_bounds: std::cell::Cell<Bounds<Pixels>>,
     pub(crate) diagram_open: Option<TextPath>,
+    pub(crate) diagram_bodies: std::rc::Rc<std::cell::RefCell<Vec<(TextPath, Bounds<Pixels>)>>>,
 }
 
 pub(crate) struct DragMove {
@@ -2709,6 +2710,7 @@ impl Editor {
         self.footnote_bounds.borrow_mut().clear();
         let d = self.drag_state_mut();
         d.code_clips.borrow_mut().clear();
+        d.diagram_bodies.borrow_mut().clear();
         d.row_ys.clear();
         d.fresh_blocks.borrow_mut().clear();
     }
@@ -2752,6 +2754,7 @@ impl Editor {
         self.task_hits.borrow_mut().retain(|(p, _, _)| p.block != ix);
         self.fold_hits.borrow_mut().retain(|(p, _)| p.block != ix);
         self.drag_state().code_clips.borrow_mut().retain(|p, _| p.block != ix);
+        self.drag_state().diagram_bodies.borrow_mut().retain(|(p, _)| p.block != ix);
         self.backlinks.badge_hits.borrow_mut().remove(&ix);
         if ix == 0 {
             *self.prop_card.hits.borrow_mut() = Default::default();
@@ -2868,6 +2871,7 @@ impl Editor {
             sync_path_vec(&self.math_edit.hits);
             sync_path_vec(&self.math_edit.atom_hits);
             sync_path_vec(&self.fold_hits);
+            sync_path_vec(&self.drag_state().diagram_bodies);
             {
                 let mut hits = self.task_hits.borrow_mut();
                 if after_paint {

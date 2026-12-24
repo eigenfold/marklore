@@ -88,17 +88,10 @@ fn inline_zoom_step(ed: &Entity<Editor>, path: &TextPath, base_fit_scale: f32, d
     set_inline_zoom(ed, path, Some(next), cx);
 }
 
-#[allow(dead_code)]
-pub(crate) fn diagram_takes_scroll(editor_id: EntityId, pos: Point<Pixels>, ctrl: bool) -> bool {
-    if !ctrl {
-        return false;
-    }
-    STORE.with(|s| {
-        s.borrow()
-            .inline_scroll_bounds
-            .iter()
-            .any(|((eid, _), b)| *eid == editor_id && b.contains(&pos))
-    })
+/// Whether the wheel at `pos` zooms one of the diagrams drawn at `bodies`,
+/// not the note.
+pub(crate) fn diagram_takes_scroll(bodies: &[(TextPath, Bounds<Pixels>)], pos: Point<Pixels>, ctrl: bool) -> bool {
+    ctrl && bodies.iter().any(|(_, b)| b.contains(&pos))
 }
 
 /// A 16 px glyph: `muted`, `ink` while the pointer is over its 28 px button.
@@ -356,13 +349,12 @@ pub(super) fn host_card(
     if let (Some(ed), Some(at)) = (editor.as_ref(), path.as_ref()) {
         let (ed_w, at_w) = (ed.downgrade(), at.clone());
         let ed_id = ed.entity_id();
-        let at_b = at.clone();
         body = body.child(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, _window, cx| {
-                    STORE.with(|s| {
-                        s.borrow_mut().inline_scroll_bounds.insert((ed_id, at_b.clone()), bounds);
+                    let _ = ed_w.update(cx, |e, _| {
+                        e.drag_state().diagram_bodies.borrow_mut().push((at_w.clone(), bounds));
                     });
                     if record_host_width(ed_id, &at_w, f32::from(bounds.size.width)) {
                         let waiter = Waiter::row(&ed_w, at_w.block);
@@ -528,10 +520,11 @@ pub(crate) fn diagram_ctrl_wheel_step(
     cx: &mut App,
 ) -> Result<String, String> {
     let ed_id = ent.entity_id();
-    let body_b = STORE.with(|s| s.borrow().inline_scroll_bounds.get(&(ed_id, path.clone())).copied())
+    let bodies = ent.read(cx).drag_state().diagram_bodies.borrow().clone();
+    let (_, body_b) = bodies.iter().find(|(p, _)| p == path)
         .ok_or_else(|| "diagram body bounds not recorded".to_string())?;
-    let takes_ctrl = diagram_takes_scroll(ed_id, body_b.center(), true);
-    let takes_plain = diagram_takes_scroll(ed_id, body_b.center(), false);
+    let takes_ctrl = diagram_takes_scroll(&bodies, body_b.center(), true);
+    let takes_plain = diagram_takes_scroll(&bodies, body_b.center(), false);
     let fit_scale = ent.read(cx).diagram_info_inputs(n)
         .ok()
         .and_then(|(src, fpx, iw, vh, _)| match lookup_compiled(&src, fpx, iw) {
