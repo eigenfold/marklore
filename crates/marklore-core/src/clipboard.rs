@@ -717,6 +717,56 @@ fn render_img_html(src: &str, alt: &str, title: Option<&str>) -> String {
     format!(r#"<img src="{}" alt="{}"{t_attr}>"#, escape_html(src), escape_html(alt))
 }
 
+const IMG_SRC: &str = "<img src=\"";
+/// Between a changed address and the one the note has, which stays on the
+/// picture for pasting back into Marklore.
+const NOTE_SRC: &str = "\" data-marklore-src=\"";
+
+/// Rendered HTML of a copy for other programs: the address of a picture that
+/// `file_url` names a file for becomes that file's address, since theirs has
+/// no note to be relative to.
+pub fn with_picture_files(html: &str, file_url: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find(IMG_SRC) {
+        let start = at + IMG_SRC.len();
+        let Some(len) = rest[start..].find('"') else { break };
+        let written = &rest[start..start + len];
+        out.push_str(&rest[..start]);
+        if let Some(url) = file_url(&rawview::decode_entities(written)) {
+            out.push_str(&escape_html(&url));
+            out.push_str(NOTE_SRC);
+        }
+        out.push_str(written);
+        rest = &rest[start + len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Clipboard HTML with the pictures' addresses as the note they were copied
+/// from has them (undoes [`with_picture_files`]).
+pub fn with_note_picture_addresses(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(at) = rest.find(IMG_SRC) {
+        let start = at + IMG_SRC.len();
+        let Some(len) = rest[start..].find('"') else { break };
+        out.push_str(&rest[..start]);
+        let shown = &rest[start..start + len];
+        rest = &rest[start + len..];
+        match rest.strip_prefix(NOTE_SRC).and_then(|tail| Some((tail, tail.find('"')?))) {
+            Some((tail, end)) => {
+                out.push_str(&tail[..end]);
+                rest = &tail[end..];
+            }
+            None => out.push_str(shown),
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn render_inlines_rendered(inlines: &[Inline], html: &mut String, text: &mut String) {
     for inline in inlines {
         match inline {
@@ -2931,6 +2981,28 @@ mod tests {
         );
         assert_eq!(rc.html, "<p><a>click</a></p>");
         assert_eq!(rc.text, "click");
+    }
+
+    #[test]
+    fn copied_pictures_name_their_files_and_get_the_note_address_back() {
+        let doc = Document::open(
+            "![A \"q\"](a%20b.png \"T\") and ![web](https://example.com/w.png) and ![gone](gone.png) and \\<img src=\"x.png\">\n",
+        );
+        let copied = doc.copy_node_rendered(None, &|_| None).html;
+        let asked = std::cell::RefCell::new(Vec::new());
+        let html = with_picture_files(&copied, |src| {
+            asked.borrow_mut().push(src.to_string());
+            (src == "a%20b.png").then(|| "file:///C:/Notes/a%20b&c.png".to_string())
+        });
+        assert_eq!(*asked.borrow(), ["a%20b.png", "https://example.com/w.png", "gone.png"]);
+        assert!(
+            html.contains(r#"<img src="file:///C:/Notes/a%20b&amp;c.png" data-marklore-src="a%20b.png" alt="#),
+            "{html}"
+        );
+        assert!(html.contains(r#"<img src="https://example.com/w.png" alt="web">"#), "{html}");
+        assert!(html.contains(r#"<img src="gone.png" alt="gone">"#), "{html}");
+        assert_eq!(with_note_picture_addresses(&html), copied);
+        assert_eq!(with_note_picture_addresses(&copied), copied);
     }
 
     #[test]

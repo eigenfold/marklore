@@ -125,6 +125,16 @@ mod suite {
         granted.files.insert(ext_info.path.clone());
         assert!(ext_local.info(&granted).expect("granted info").authorized);
 
+        // A copy names the file only where the note shows it without asking.
+        let url = |src: &str, grants: &ImageGrants| imggrants::shown_file_url(&target_note, Some(&lib), src, grants);
+        assert_eq!(url("assets/photo.png", &grants), marklore_core::paths::file_url(&sub_info.path));
+        assert!(url("assets/photo.png", &grants).is_some_and(|url| url.starts_with("file:///") && url.ends_with("/assets/photo.png")));
+        assert_eq!(url("../../outside/ext.png", &grants), None);
+        assert_eq!(url("../../outside/ext.png", &granted), marklore_core::paths::file_url(&ext_info.path));
+        for src in ["missing.png", "target.md", "https://example.com/a.png", "data:image/png;base64,AAAA"] {
+            assert_eq!(url(src, &grants), None, "{src}");
+        }
+
         let _ = std::fs::remove_dir_all(&base);
     }
 

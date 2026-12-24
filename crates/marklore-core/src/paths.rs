@@ -57,6 +57,31 @@ pub fn display_path(path: &Path) -> String {
     strip_verbatim_prefix(&path.to_string_lossy())
 }
 
+/// `path` as a percent-encoded `file:` address without a verbatim prefix:
+/// `file:///C:/…` for a drive, `file://server/share/…` for a network share.
+/// None for a relative path, a device path and one that is not UTF-8.
+pub fn file_url(path: &Path) -> Option<String> {
+    let plain = strip_verbatim_prefix(path.to_str()?);
+    let b = plain.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let share = plain.starts_with(r"\\") || plain.starts_with("//");
+    let slashes = if drive || share { plain.replace('\\', "/") } else { plain };
+    if slashes.starts_with("//?/") || slashes.starts_with("//./") {
+        return None;
+    }
+    let scheme = if drive {
+        "file:///"
+    } else if share {
+        "file:"
+    } else if slashes.starts_with('/') {
+        "file://"
+    } else {
+        return None;
+    };
+    let encoded = crate::ctxanchor::js_encode_uri(&slashes).replace('#', "%23").replace('?', "%3F");
+    Some(format!("{scheme}{encoded}"))
+}
+
 /// Adds Windows' extended-length prefix (`\\?\` or `\\?\UNC\`) to an absolute
 /// UTF-16 path so Win32 APIs handle paths longer than 260 characters.
 #[cfg(any(windows, test))]
@@ -194,6 +219,23 @@ mod tests {
         let volume = r"\\?\Volume{0a1b2c3d-0000-0000-0000-100000000000}\a.md";
         assert_eq!(display_path(Path::new(volume)), volume);
         assert_eq!(display_path(Path::new("/tmp/a.md")), "/tmp/a.md");
+    }
+
+    #[test]
+    fn file_url_encodes_drive_share_and_unix_paths() {
+        for (raw, expected) in [
+            (r"C:\Notes\a b.png", Some("file:///C:/Notes/a%20b.png")),
+            (r"\\?\C:\Notes\100%#1?.png", Some("file:///C:/Notes/100%25%231%3F.png")),
+            (r"D:\笔记\图.png", Some("file:///D:/%E7%AC%94%E8%AE%B0/%E5%9B%BE.png")),
+            (r"\\server\share\a b.png", Some("file://server/share/a%20b.png")),
+            (r"\\?\UNC\server\share\图.png", Some("file://server/share/%E5%9B%BE.png")),
+            ("/srv/notes/a b.png", Some("file:///srv/notes/a%20b.png")),
+            (r"\\?\Volume{0a1b2c3d-0000-0000-0000-100000000000}\a.png", None),
+            (r"\\.\pipe\a.png", None),
+            ("assets/a.png", None),
+        ] {
+            assert_eq!(file_url(Path::new(raw)).as_deref(), expected, "for {raw}");
+        }
     }
 
     #[test]

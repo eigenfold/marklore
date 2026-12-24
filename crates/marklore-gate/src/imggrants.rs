@@ -30,6 +30,18 @@ pub(crate) fn snapshot(cx: &mut App) -> Arc<ImageGrants> {
     cx.global::<GrantState>().0.clone()
 }
 
+/// The `file:` address of the picture that `src` names in the note at
+/// `note_path`, when the note shows that file without asking.
+pub(crate) fn shown_file_url(
+    note_path: &Path,
+    library_root: Option<&Path>,
+    src: &str,
+    grants: &ImageGrants,
+) -> Option<String> {
+    let info = super::resolve_local_for_note(note_path, library_root, src).ok()?.info(grants).ok()?;
+    info.authorized.then(|| marklore_core::paths::file_url(&info.path))?
+}
+
 pub(crate) fn allow_file(path: PathBuf, cx: &mut App) {
     Arc::make_mut(&mut cx.global_mut::<GrantState>().0).files.insert(path);
 }

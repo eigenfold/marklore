@@ -276,12 +276,14 @@ fn read_windows_html_clipboard() -> Option<String> {
     None
 }
 
+/// The HTML on the clipboard, a copy from Marklore with the picture addresses
+/// its note has.
 pub(crate) fn read_clipboard_html() -> Option<String> {
     #[cfg(feature = "shot")]
     if crate::editor::test_clipboard_active() {
-        return read_test_clipboard_html();
+        return read_test_clipboard_html().map(|html| marklore_core::clipboard::with_note_picture_addresses(&html));
     }
-    read_windows_html_clipboard()
+    read_windows_html_clipboard().map(|html| marklore_core::clipboard::with_note_picture_addresses(&html))
 }
 
 pub(crate) fn write_rich_clipboard(html_fragment: &str, plain_text: &str, cx: &mut Context<Editor>) {
