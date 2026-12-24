@@ -109,11 +109,26 @@ pub(crate) fn mono_font(cx: &App) -> Font {
     .clone()
 }
 
+/// OpenType features by tag and value (0 off, 1 on).
+#[cfg(feature = "fast")]
+pub(crate) fn font_features(features: &[([u8; 4], u32)]) -> gpui::FontFeatures {
+    gpui::FontFeatures::new(
+        features.iter().map(|&(tag, value)| (gpui::FontFeatureTag::expect_valid(tag), value)),
+    )
+}
+
+/// OpenType features by tag and value (0 off, 1 on).
+#[cfg(not(feature = "fast"))]
+pub(crate) fn font_features(features: &[([u8; 4], u32)]) -> gpui::FontFeatures {
+    gpui::FontFeatures(std::sync::Arc::new(
+        features.iter().map(|(tag, value)| (String::from_utf8_lossy(tag).into_owned(), *value)).collect(),
+    ))
+}
+
 /// OpenType tabular figures (`tnum=1`) for chrome numeric counters (`DESIGN.md` §4).
 pub(crate) fn tabular_nums() -> gpui::FontFeatures {
-    static TNUM: std::sync::LazyLock<gpui::FontFeatures> = std::sync::LazyLock::new(|| {
-        gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".to_string(), 1)]))
-    });
+    static TNUM: std::sync::LazyLock<gpui::FontFeatures> =
+        std::sync::LazyLock::new(|| font_features(&[(*b"tnum", 1)]));
     TNUM.clone()
 }
 
@@ -954,7 +969,9 @@ mod tests {
         assert_eq!(typography::CHROME_LG.weight, FontWeight::SEMIBOLD);
         assert_eq!(sidebar::HEADER_WEIGHT, FontWeight::NORMAL);
         assert_eq!(tabs::ACTIVE_WEIGHT, FontWeight::NORMAL);
-        assert_eq!(tabular_nums().tag_value_list(), &[("tnum".to_string(), 1)]);
+        let tnum = tabular_nums();
+        let [(tag, value)] = tnum.tag_value_list() else { panic!("one feature") };
+        assert_eq!((tag.to_string().as_str(), *value), ("tnum", 1));
 
         for s in [space::S0, space::S1, space::S2, space::S3, space::S4, space::S5, space::S6] {
             assert_eq!(s % 4.0, 0.0);

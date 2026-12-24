@@ -231,6 +231,8 @@ pub(super) fn try_step(
                     position: gpui::point(gpui::px(0.0), gpui::px(0.0)),
                     predicted_position: None,
                     force: None,
+                    #[cfg(feature = "fast")]
+                    timestamp: None,
                 }),
                 cx,
             )?;

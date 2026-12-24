@@ -495,6 +495,40 @@ mod drag {
         });
     }
 
+    /// Rows the scroll layer holds come into view without being painted again:
+    /// each one in view still has its place for the pointer, where it is drawn.
+    #[test]
+    fn rows_scrolled_into_view_keep_their_places() {
+        let text: String = (0..300).map(|i| format!("paragraph number {i} here\n\n")).collect();
+        for mode in [Mode::Edit, Mode::Read] {
+            in_note(&text, mode, |ed, vcx| {
+                for step in 0..24 {
+                    // Down, then back up.
+                    let dy = if step < 14 { px(300.0) } else { px(-300.0) };
+                    vcx.update(|w, cx| {
+                        let list = ed.read(cx).list.clone();
+                        list.scroll_by_as_wheel(dy, ed.entity_id(), w, cx);
+                    });
+                    vcx.run_until_parked();
+                    vcx.update(|_, cx| {
+                        let e = ed.read(cx);
+                        let visible = e.list.laid_out_item_range();
+                        assert!(visible.len() > 5, "{mode:?}, step {step}: {visible:?}");
+                        assert!(step != 13 || visible.start > 60, "{mode:?}: the page moved to {visible:?}");
+                        for ix in visible {
+                            let (row, height) = e.list.item_span_snapped_untracked(ix, 1.0).expect("a measured row");
+                            let (text, _) = e.painted.get(&TextPath::top(ix)).unwrap_or_else(|| panic!("{mode:?}, step {step}: row {ix} has no place"));
+                            assert!(
+                                row - px(1.0) <= text.top() && text.bottom() <= row + height + px(1.0),
+                                "{mode:?}, step {step}: row {ix} at {row:?} has its text at {text:?}",
+                            );
+                        }
+                    });
+                }
+            });
+        }
+    }
+
     /// Each frame of a wheel glide moves the page under a pointer that is held
     /// down and still: the selection's end is at the pointer in every one.
     #[test]

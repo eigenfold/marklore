@@ -1,4 +1,5 @@
-﻿use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+// Modified by Longbridge for gpui-fast.
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use gpui::WindowAppearance;
 use windows::Win32::Foundation::COLORREF;
@@ -19,7 +20,8 @@ pub fn generation() -> u64 {
     GEN.load(Ordering::Acquire)
 }
 
-pub(crate) fn opaque_clear_color() -> [f32; 4] {
+/// What an opaque window's frame is cleared to, as red, green, blue and alpha.
+pub fn opaque_clear_color() -> [f32; 4] {
     let rgb = BG_RGB.load(Ordering::Acquire);
     let r = ((rgb >> 16) & 0xff) as f32 / 255.0;
     let g = ((rgb >> 8) & 0xff) as f32 / 255.0;

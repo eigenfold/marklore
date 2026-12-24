@@ -1,6 +1,10 @@
 # Vendored crates and their patches
 
-## gpui-fast-d3d11 0.1.22 (Apache-2.0, longbridge/gpui-fast)
+The three gpui-fast crates below are upstream's main at 79323c8, eight commits
+after v0.1.24, with these patches. The crates.io 0.1.24 of the other
+gpui-fast crates goes with them.
+
+## gpui-fast-d3d11 0.1.24 (Apache-2.0, longbridge/gpui-fast)
 
 - `build.rs` `stage_prebuilt`, `prebuild-shaders.ps1`, `src/fast/dxbc/`,
   `src/directx_renderer.rs` (`#[cfg(gpui_runtime_shaders)]`): 16 run-time
@@ -13,7 +17,8 @@
   `prebuild-shaders.ps1 <OUT_DIR>\rounded_clip_shaders.hlsl` on Windows (same
   flags as the run-time compile, system `d3dcompiler_47.dll`) and commit the
   files it writes.
-- `src/directx_renderer.rs`, `src/present_stats.rs`, `src/gpui_d3d11.rs`
+- `src/directx_renderer.rs`, `src/present_stats.rs`,
+  `src/gpui_renderer_d3d11.rs`
   (marklore, re-exported by `gpui-fast-windows`): presents use sync interval 1
   (`MARKLORE_PRESENT_SYNC=0` restores upstream's 0, which lets a frame landing
   in the same refresh as the one before replace it, so the next refresh repeats
@@ -28,26 +33,14 @@
   swap-chain stats polling (`poll_live_stats`) for input-to-photon measurement,
   and the active frame's draw reason (`DrawReason`, `note_scheduled_draw`,
   `note_frame_begin`/`note_frame_end`, `active_draw_reason`) plus
-  `last_present_count` for `MARKLORE_FRAME_LOG=1`.
+  `last_present_count` for `MARKLORE_FRAME_LOG=1`,
+  and `last_present_qpc` for the frame pacing below.
 - `src/window_theme.rs`, `src/directx_renderer.rs`, `src/fast/partial.rs`,
-  `src/gpui_d3d11.rs` (marklore, re-exported by `gpui-fast-windows`):
+  `src/gpui_renderer_d3d11.rs` (marklore, re-exported by `gpui-fast-windows`):
   `window_theme::set` stores the theme clear colour and appearance override so
   opaque DirectX clear colour, initial `hbrBackground` brush, and DWM dark
   titlebar attribute match the app theme before opening and when switching
   themes at run time, preventing a white/light flash in dark mode.
-- `src/directx_atlas.rs`, `src/directx_renderer.rs` `present` (marklore):
-  pools unreferenced shared atlas textures per kind in `DirectXAtlasTextures`
-  (up to 8 polychrome / 4 monochrome textures <= 32 MiB, skipping dedicated
-  textures) for in-place reuse across tab switches instead of repeating
-  `CreateTexture2D`, uploads polychrome atlas tiles via a reusable
-  `D3D11_USAGE_STAGING` strip texture (`Map` + `CopySubresourceRegion`) instead
-  of `UpdateSubresource` so Intel UMD does not accumulate driver staging
-  allocations in GPU shared memory (keeping monochrome/subpixel glyph uploads
-  on `UpdateSubresource`), and unbinds SRV + `device_context.Flush()` +
-  `IDXGIDevice3::Trim()` on overflow.
-- `src/fast/rounded_clip.rs` `Masks::clip_view` (marklore): caches dynamic
-  `D3D11_USAGE_DYNAMIC` clip-geometry textures keyed by stack depth instead of
-  recreating a new immutable `ID3D11Texture2D` on every clipped draw call.
 - `src/directx_renderer.rs` `present_to_image` (marklore, `test-support` only):
   runs the real `DirectXRenderer::draw` path (latency waitable, `partial::draw`
   or full `render`, backbuffer readback before flip, and `swap_chain.Present`)
@@ -57,11 +50,14 @@
   `test-support` only): read-only `mem_stats()` / `gpu_mem_stats()` getters
   reporting DirectX atlas texture counts/bytes, dynamic texture bytes, and
   scroll-layer tile cache bytes.
+- `src/fast/frame.rs`, `src/headless.rs`, `src/fast/layers/tests.rs` (marklore,
+  tests only): the text gamma and contrast are one value per thread under test,
+  so a test that creates a renderer does not change what another one draws.
 
-## gpui-fast-windows 0.1.22 (Apache-2.0, longbridge/gpui-fast)
+## gpui-fast-windows 0.1.24 (Apache-2.0, longbridge/gpui-fast)
 
-- `src/gpui_windows.rs` (marklore): re-exports `gpui_d3d11::{present_stats,
-  window_theme}` (under `feature = "d3d11"`) and `SaveOverwriteInfo` /
+- `src/gpui_platform_windows.rs` (marklore): re-exports
+  `gpui_renderer_d3d11::{present_stats, window_theme}` (under `feature = "d3d11"`) and `SaveOverwriteInfo` /
   `take_save_dialog_overwrite` so downstream callers keep stable imports.
 - `src/window.rs` `render_to_image` and `present_to_image` (marklore,
   `test-support` only, used by the gate's scripted runs): a window that is
@@ -69,19 +65,10 @@
   read-back frame is one pixel; the patch sizes the renderer to the window's
   logical size times its scale first and forwards `present_to_image` to the
   D3D11 renderer.
-- `src/direct_write.rs` `apply_font_features` (marklore): adds `kern=1`
-  by default alongside `liga`/`clig`/`calt` (respecting an explicit `kern=0`),
-  because DirectWrite disables default kerning when an `IDWriteTypography`
-  only specifies ligature features.
 - `src/direct_write.rs` `recommended_rendering_mode_for_scale` + `gpui-fast`
   `PlatformTextSystem::recommended_rendering_mode_for_scale` (marklore): selects
   grayscale antialiasing at display scale >= 2.0 and ClearType subpixel below
   2.0 when `TextRenderingMode::PlatformDefault` is active.
-- `src/fast/custom_fallback.rs`, `src/fast/font_fallback.rs` (marklore):
-  `generate_font_fallbacks` checks the in-memory `custom_font_collection`
-  before `system_font_collection` and passes it to
-  `IDWriteFontFallbackBuilder::AddMapping` so bundled fallback families (such
-  as `"Marklore Serif SC"`) resolve from the custom collection.
 - `src/direct_write.rs` `rendering_mode` (marklore): glyphs are rasterised in
   `NATURAL_SYMMETRIC` mode with grid fitting off, instead of the font's
   recommended mode (hinted GDI modes for Microsoft YaHei UI looked thin and
@@ -91,16 +78,15 @@
 - `src/direct_write.rs` `system_font_rendering_params` (marklore, moved from
   `directx_renderer.rs` `get_font_info` in 0.1.22): enhanced contrast is fixed
   at 2.2 for grayscale and ClearType text instead of the system's value.
+  `MARKLORE_DW_CONTRAST` (a number, or `system`) and `MARKLORE_DW_GAMMA`
+  override it for comparisons.
 - `src/direct_write.rs` `force_emoji_presentation` (marklore): a cluster that
   asks for emoji presentation (a character followed by U+FE0F or U+20E3, with
   its modifiers and U+200D joins) is given to `Segoe UI Emoji`. DirectWrite
   kept it in the first font that had all its characters, so keycaps drew a
   monochrome frame apart from the digit, and U+00A9 + U+FE0F stayed a text glyph.
-  `MARKLORE_DW_CONTRAST` (a number, or `system`) and `MARKLORE_DW_GAMMA`
-  override it for comparisons.
 - `src/direct_write.rs` `layout_line` (marklore): cache `IDWriteTextFormat1`
-  by `(FontId, font_size, tab_interval)`, defer `GetLineMetrics` past `Draw` on
-  multi-run lines whose fonts share identical design metrics, and run cached
+  by `(FontId, font_size, tab_interval)` and reading direction, and run cached
   shaping under a shared read lock (`self.state.read()`) so off-thread
   pre-shaping runs concurrently with UI-thread text shaping and glyph
   rasterization.
@@ -126,17 +112,16 @@
   refresh to `present_stats`. A frame that asks for another without presenting
   (a finger resting on a touchpad) and a request dropped for a hidden window
   count like a present, so neither can wake the worker faster than the display.
-- `src/events.rs` (marklore): `WM_MOUSEWHEEL` deltas that are not a multiple
-  of `WHEEL_DELTA` (precision touchpads) are reported as
+  Upstream (0.1.23) also draws from idle at once, but calls idle only what lies
+  16.7 ms after the last frame: a frame of an earlier refresh then held back the
+  next input by up to a refresh. The rule above stays in `Pace::waits_for_vsync`.
+- `src/window.rs` (marklore, tests only): the sample path of the file drop test is
+  not one below `Users`, which our commit guard refuses.
+- `src/fast/page_wheel.rs`, `src/events.rs` (marklore): `WM_MOUSEWHEEL`
+  deltas that are not a multiple of `WHEEL_DELTA` (precision touchpads) are
+  reported as
   `ScrollDelta::Pixels` (100/3 px a line, as Chromium), whole notches still
   as `Lines`, so the gate smooths touchpad input as Electron does.
-- `src/window.rs`, `src/events.rs` (marklore): `WM_DESTROY` marks the window
-  destroyed (`fast_teardown`); GPUI removes it only on a later turn, so frames
-  drawn and placement read in between are skipped instead of logging
-  invalid-handle errors when a window closes. A window the user closed is
-  already destroyed when GPUI drops it, so the drop no longer hides, revokes or
-  destroys it again; the drop target is revoked on `WM_DESTROY` for both ways
-  of closing.
 - `src/window.rs`, `src/events.rs` (marklore): wires `window_theme` initial
   `hbrBackground` brush, DWM dark titlebar attribute, and theme-change
   refresh on `WM_PAINT`/`WM_ERASEBKGND`.
@@ -159,7 +144,7 @@
   (`replace_and_mark_text_in_range` with no text) instead of committing an
   empty string, so the input can restore the selection it replaced.
 
-## gpui-fast 0.1.22 (Apache-2.0, longbridge/gpui-fast)
+## gpui-fast 0.1.24 (Apache-2.0, longbridge/gpui-fast)
 
 - `src/elements/list.rs` (`quiet.md` 0007 `list-scroll-estimates`): adds
   `ListState::estimated_scroll_metrics`, `ListState::scroll_to_estimated_offset`,
@@ -216,11 +201,6 @@
   into active-window `on_focus`/`on_blur` dispatch and animated-image frame
   advancement without activating the OS window; normal builds and non-script
   windows keep `script_active = false`.
-- `src/window.rs` (`dispatch_event`, marklore): `FileDropEvent::Entered`,
-  `Pending`, and `Submit` switch `last_input_modality` to
-  `InputModality::Mouse` (matching the `MouseMove`/`MouseUp` events they
-  translate into), so OS file drops still hit `div::on_drop` targets after
-  keyboard input instead of being suppressed by `last_input_was_keyboard()`.
 - `src/text_system/line_layout.rs` (`compute_wrap_boundaries`, marklore): skips
   overflow breaks on ASCII spaces (`' '`), so a broken word followed by a space
   keeps the space hanging at the end of its line instead of starting the next
@@ -229,11 +209,6 @@
   against the final cluster's midpoint using `self.width` regardless of byte
   length instead of only when `self.len == 1`, so multi-byte final characters
   (CJK, emoji) hit their start on the left half and end on the right half.
-- `src/fast/layers/invalidate.rs` (`scrolled`, marklore): only treat a
-  container's version mismatch as a scroll when `source` is
-  `ScrollSource::Handle(_)`, so `ListState::remeasure_items` / `splice` on an
-  unscrolled list does not falsely count as scrolling and promote a scroll
-  layer (avoiding a full 2-viewport overscan repaint on keystroke 2).
 - `src/elements/div.rs`, `src/window.rs`, `src/fast/retained.rs`,
   `src/fast/splice.rs`, `src/fast/layers/reuse.rs`, `src/fast/layers/paint.rs`,
   `src/fast/layers/lists.rs` (marklore): record `Div::prepaint_listener`
@@ -246,16 +221,21 @@
   `src/fast/layers/policy.rs` (marklore): track `StateInner::content_gen`
   across `reset`/`splice`/`remeasure` so unpromoted lists do not promote a
   scroll layer on a frame whose list content just changed (e.g. Enter/paste
-  caret-reveal scroll); use `LIST_OVERSCAN_VIEWPORTS = 1.0`, cap offscreen
-  overscan prepaint to `OVERSCAN_PREPAINT_BUDGET = 1.5 ms` nearest-first
+  caret-reveal scroll); `App::set_list_overscan` (`ListOverscan`) sets how many
+  viewports of rows are kept ready past the viewport (upstream's 2 by default)
+  and an optional time budget a frame for them (the gate sets 1 viewport and
+  1.5 ms in `main.rs`); with a budget, offscreen prepaint goes nearest-first
   (shared with `List::prepaint` across visible+overscan, walking the scroll
   direction first and persisting overscan measurements into `StateInner::items`),
   skip dead tile-hashing/overlay splitting on replayed list layers
   (`insert_layer` replays `Row::whole_part` directly without tile textures),
   cap hidden overscan painting in `end_paint_list` to
-  `OVERSCAN_PREPAINT_BUDGET`, and prioritize unmeasured items within
-  `IDLE_LOOKAHEAD_VIEWPORTS = 1.0` around the viewport nearest-first in `1.5 ms`
-  idle frames (`has_idle_lookahead`).
+  the same budget, and prioritize unmeasured items within
+  `IDLE_LOOKAHEAD_VIEWPORTS = 2.0` around the viewport nearest-first in `1.5 ms`
+  idle frames (`has_idle_lookahead`). `snap_item_origin` settles its sums to
+  1/128 of a device pixel before it rounds them: the list also knows the heights
+  of rows kept past the viewport, and a sum over more rows differed in its last
+  bits, enough to move a row by a pixel at a scale of 1.25.
 - `src/elements/list.rs` (marklore): track `LayoutItemsResponse::visible_range`
   across scroll-layer-kept rows so `ListState::laid_out_item_range()` covers all
   visible viewport rows rather than collapsing to `0..0` or `k..k+1` during
@@ -278,17 +258,15 @@
   semantics. Full `refresh()` is preserved when view retention is off, no
   retained frame exists yet, or `rendered_frame.focus` is `None` (and on window
   activation / input modality changes).
-- `src/fast/splice.rs` (marklore): check `offset_read_changed`,
-  `hover_dependencies`, `dirty_subtrees`, and `dependencies` in
-  `Window::nested_record_needs_rebuild` inside `splice_layout` and
-  `splice_cached` so retained sibling overlays (such as `NoteHoverOverlay` and
-  `ImageOverlayView`) rebuild alongside list scroll changes instead of replaying
-  stale pre-scroll frames.
+- `src/fast/retained.rs` `warn_of_duplicates` (marklore, debug builds only): logs
+  once each id that several views or cached views of one frame share; none of
+  them can be kept for the next frame.
 - `src/fast/text.rs`, `src/text_system.rs`, `src/text_system/line_layout.rs`,
   `src/gpui.rs` (marklore): share `LineShaping` via `Arc` and expose
   `WindowTextSystem::background_shaper` (`BackgroundTextShaper`) to pre-shape
   upcoming lines off the UI thread into `RecentShapes` (generation capacity
-  `32 * 1024` glyphs).
+  `32 * 1024` glyphs) and to rasterize their glyphs there too, into
+  `PrerasterCache` (at most 3072 bitmaps or 3 MiB).
 - `src/window.rs` (marklore): add `Window::current_frame_hitboxes` and
   `Window::mouse_hit_test_hover_ids` so `NoteHoverOverlay` resolves hovered
   elements and their live bounds/masks directly from the presented frame's
@@ -321,6 +299,19 @@
   window is no longer in `App::windows`. macOS delivers a screen change after
   the window update that caused it, so a window closed in that update (at quit)
   is gone by then, and the update logged "window not found" as an error.
+
+## Dropped in the 0.1.24 rebase
+
+Upstream does these itself now:
+
+- `gpui-fast-d3d11`: the pool of unreferenced atlas textures and the staging
+  upload of colour tiles (upstream #288; without our `IDXGIDevice3::Trim()`),
+  and the reuse of clip textures (#281).
+- `gpui-fast-windows`: `kern` on by default (`DEFAULT_FEATURES`), the custom font
+  collection in fallbacks, and the guard for destroyed windows
+  (`src/fast/teardown.rs`).
+- `gpui-fast`: file drops after a key press, a content change taken for a scroll
+  (#282), and the checks of nested records in a splice (#257, #274, #289).
 
 ## Dropped in the 0.1.22 rebase
 

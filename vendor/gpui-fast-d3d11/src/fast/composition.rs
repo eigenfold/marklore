@@ -46,7 +46,7 @@ use windows::{
 
 use crate::D3D11Renderer as DirectXRenderer;
 use crate::directx_renderer::{
-    BUFFER_COUNT, DirectComposition, DirectXRendererDevices, RENDER_TARGET_FORMAT,
+    BUFFER_COUNT, DirectComposition, DirectXRendererDevices, RENDER_TARGET_FORMAT, clear_color,
     create_render_target_and_its_view, create_swap_chain_for_composition,
 };
 
@@ -257,14 +257,17 @@ fn draw(
             }
         };
         if layer.surface == base_surface {
-            renderer.render(surface_scene, background_appearance)?;
+            renderer.render(surface_scene, clear_color(background_appearance))?;
             continue;
         }
         // `render` draws into the window's render target view, which paths
         // also bind again after their intermediate pass; lend it the
         // surface's view for the draw.
         swap_render_target(renderer, layer.surface)?;
-        let drawn = renderer.render(surface_scene, WindowBackgroundAppearance::Transparent);
+        let drawn = renderer.render(
+            surface_scene,
+            clear_color(WindowBackgroundAppearance::Transparent),
+        );
         swap_render_target(renderer, layer.surface)?;
         drawn?;
     }
@@ -621,7 +624,7 @@ impl OverlayResources {
             height,
         )?;
         let (render_target, render_target_view) =
-            create_render_target_and_its_view(&swap_chain, &devices.device)?;
+            create_render_target_and_its_view(Some(&swap_chain), &devices.device, width, height)?;
         Ok(Self {
             swap_chain,
             render_target: Some(render_target),
@@ -641,8 +644,12 @@ impl OverlayResources {
                 DXGI_SWAP_CHAIN_FLAG(0),
             )?;
         }
-        let (render_target, render_target_view) =
-            create_render_target_and_its_view(&self.swap_chain, &devices.device)?;
+        let (render_target, render_target_view) = create_render_target_and_its_view(
+            Some(&self.swap_chain),
+            &devices.device,
+            width,
+            height,
+        )?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         Ok(())

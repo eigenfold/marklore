@@ -493,7 +493,7 @@ pub(super) fn try_step(handle: &ActiveWindow, cmd: &str, arg: &str, cx: &mut App
                     let shape_w = |text: &'static str, size: gpui::Pixels, kern: Option<u32>| -> f32 {
                         let mut f = gpui::font(family.clone());
                         if let Some(v) = kern {
-                            f.features = gpui::FontFeatures(std::sync::Arc::new(vec![("kern".to_string(), v)]));
+                            f.features = crate::shell_style::font_features(&[(*b"kern", v)]);
                         }
                         let run = gpui::TextRun {
                             len: text.len(),

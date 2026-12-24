@@ -7,6 +7,7 @@
 //! window-side half stays in `gpui_windows::fast` and reaches this one through
 //! the `pub` items re-exported from [`crate::fast`].
 
+pub(crate) mod atlas_pool;
 pub mod composition;
 pub(crate) mod composition_scene;
 pub mod device_recovery;
@@ -21,20 +22,62 @@ pub(crate) mod partial;
 pub mod popup_surface;
 pub(crate) mod rounded_clip;
 
+use windows::Win32::Graphics::Dxgi::DXGI_RGBA;
+
 /// The D3D11 device of a session, for the window side's device-removal wake
 /// (`gpui_windows::fast::frame_schedule`).
 pub fn device(session: &crate::D3D11Session) -> windows::Win32::Graphics::Direct3D11::ID3D11Device {
     session.devices.device.clone()
 }
 
-/// Releases the renderer's cached layer tiles, e.g. when the window's scale factor changes.
+/// Releases cached layer tiles and unused atlas resources on minimize or scale change.
 pub fn release_tiles(renderer: &mut crate::D3D11Renderer) {
     layers::release_tiles(renderer);
+    // A window message can re-enter an atlas build. Leave that case to the timer.
+    if let Some(mut state) = renderer.atlas.state.try_lock() {
+        state.backend.fast_pool.clear();
+        let context = state.backend.device_context.clone();
+        drop(state);
+        unsafe { context.Flush() };
+    }
 }
 
 /// Whether the renderer presents through DirectComposition, which popup surfaces need.
 pub fn composes(renderer: &crate::D3D11Renderer) -> bool {
     renderer.direct_composition.is_some()
+}
+
+/// Sets what a window's swap chain shows where the window is larger than its last frame. Only for
+/// windows drawn without DirectComposition, whose swap chain is not stretched. Set with every
+/// frame, since recovering a lost device replaces the swap chain; a failure is logged once.
+#[doc(hidden)]
+pub fn set_swap_chain_background(renderer: &crate::D3D11Renderer, color: gpui::Rgba) {
+    let Some(swap_chain) = renderer
+        .resources
+        .as_ref()
+        .and_then(|resources| resources.swap_chain.as_ref())
+    else {
+        return;
+    };
+    let color = DXGI_RGBA {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+        a: 1.,
+    };
+    if let Err(error) = unsafe { swap_chain.SetBackgroundColor(&color) } {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| log::error!("Setting the swap chain's background: {error:?}"));
+    }
+}
+
+/// The Windows platform dispatches these submissions on its foreground queue.
+#[doc(hidden)]
+pub fn set_idle_flush_hook(
+    session: &crate::D3D11Session,
+    post: impl Fn(Box<dyn FnOnce() -> bool + Send>) + Send + Sync + 'static,
+) {
+    atlas_pool::install(&session.fast_idle_flush, &session.devices.device_context, post);
 }
 
 /// The present trace `gpui_windows`' native tests install; `None` outside of them.
@@ -78,4 +121,14 @@ pub(crate) fn on_device_removed(status: i32) {
 /// headless (`fast::dynamic_textures::release_device`).
 pub fn release_dynamic_texture_device() {
     dynamic_textures::release_device();
+}
+
+/// The current back-buffer dimensions reported by the window's DXGI swap chain,
+/// for `gpui_windows` tests verifying swap-chain resizes.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn swap_chain_size(renderer: &crate::D3D11Renderer) -> Option<(u32, u32)> {
+    let resources = renderer.resources.as_ref()?;
+    let desc = unsafe { resources.swap_chain.as_ref()?.GetDesc1() }.ok()?;
+    Some((desc.Width, desc.Height))
 }

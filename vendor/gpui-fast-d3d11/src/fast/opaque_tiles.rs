@@ -53,14 +53,14 @@ impl OpaqueTiles {
 impl DirectXAtlas {
     /// Whether every pixel of `tile`, a polychrome tile, is opaque.
     pub(crate) fn is_opaque(&self, tile: &AtlasTile) -> bool {
-        let state = self.0.lock();
+        let state = self.state.lock();
         let opaque = &state.backend.fast_opaque_tiles;
         !opaque.off && opaque.tiles.contains(&(tile.texture_id, tile.tile_id.0))
     }
 
     /// Turns the recording of opaque tiles on or off (off forgets them).
     pub(crate) fn track_opaque_tiles(&self, on: bool) {
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         let opaque = &mut state.backend.fast_opaque_tiles;
         opaque.off = !on;
         if !on {

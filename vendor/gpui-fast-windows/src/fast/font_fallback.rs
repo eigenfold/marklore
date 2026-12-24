@@ -22,8 +22,8 @@ use windows::{
 };
 
 use crate::direct_write::{
-    DirectWriteComponents, DirectWriteState, FontInfo, apply_font_features, font_style_to_dwrite,
-    font_weight_to_dwrite,
+    DirectWriteComponents, DirectWriteState, FontInfo, apply_font_features, font_face_info,
+    font_style_to_dwrite, font_weight_to_dwrite,
 };
 
 /// Like upstream, the fonts the app loaded come before the system's.
@@ -96,6 +96,7 @@ fn family_font_info(
     log::warn!("font family {family:?} resolved through the legacy DirectWrite lookup");
     Ok(Some(FontInfo {
         font_family_h,
+        face_info: font_face_info(&font_face),
         font_face,
         features,
         fallbacks,
