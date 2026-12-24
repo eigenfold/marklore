@@ -982,6 +982,25 @@ fn has_inserted_table(origin: &Block, node: &Block) -> bool {
     }
 }
 
+/// Whether every table of `node` is one of `origin`: an item with a table can move without changing it.
+fn only_moves_tables(origin: &Block, node: &Block) -> bool {
+    fn tables<'a>(block: &'a Block, out: &mut Vec<&'a str>) {
+        match block {
+            Block::List { items, .. } => items.iter().flat_map(|item| &item.blocks).for_each(|b| tables(b, out)),
+            Block::Quote(children) | Block::Details { children, .. } => children.iter().for_each(|b| tables(b, out)),
+            Block::Columns(cols) => cols.iter().flat_map(|col| &col.blocks).for_each(|b| tables(b, out)),
+            _ => out.extend(raw_table(block)),
+        }
+    }
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    tables(origin, &mut old);
+    tables(node, &mut new);
+    new.into_iter().all(|table| {
+        let found = old.iter().position(|t| *t == table);
+        found.map(|i| old.swap_remove(i)).is_some()
+    })
+}
+
 fn list_items<'a>(block: &'a Block, quotes: usize, out: &mut Vec<(char, usize, &'a crate::model::ListItem)>) {
     match block {
         Block::List { marker, items: list, .. } => {
@@ -1161,14 +1180,26 @@ fn item_body(text: &str, quotes: usize) -> &str {
     text
 }
 
+/// Whether a quote opens the item and a list opens the quote: the writer puts both on one line.
+fn starts_with_quoted_list(blocks: &[Block]) -> bool {
+    match blocks.first() {
+        Some(Block::Quote(children)) => {
+            matches!(children.first(), Some(Block::List { .. })) || starts_with_quoted_list(children)
+        }
+        _ => false,
+    }
+}
+
+/// The text of item `i`, or with `own` (that item) only what stands above its nested lists.
 fn item_body_range(
-    text: &str, spans: &[Range<usize>], i: usize, quotes: usize, own_only: bool,
+    text: &str, spans: &[Range<usize>], i: usize, quotes: usize, own: Option<&crate::model::ListItem>,
 ) -> Option<Range<usize>> {
     let span = spans.get(i)?;
     let mut end = span.end;
-    if own_only && let Some(child) = spans.get(i + 1).filter(|c| c.start < end) {
+    if let Some(item) = own && let Some(child) = spans.get(i + 1).filter(|c| c.start < end) {
+        let head = text.get(span.start..child.start)?;
         // The next item starts the nested list. Its indent belongs to it.
-        end = span.start + text.get(span.start..child.start)?.rfind('\n')?;
+        end = span.start + if starts_with_quoted_list(&item.blocks) { head.len() } else { head.rfind('\n')? };
     }
     let slice = text.get(span.start..end)?;
     let trimmed = item_body(slice, quotes);
@@ -1263,11 +1294,11 @@ impl<'a> ListPairing<'a> {
                 if src_spans[i].start < src_end {
                     continue; // Already covered by its enclosing item.
                 }
-                let own_only = old[i] != new[j];
-                if own_only && matches!(old[i].2.blocks.first(), Some(Block::List { .. })) {
+                let own = (old[i] != new[j]).then_some(old[i].2);
+                if own.is_some_and(|item| matches!(item.blocks.first(), Some(Block::List { .. }))) {
                     continue; // No text of its own on a line of its own.
                 }
-                let Some(body) = item_body_range(source, &src_spans, i, old[i].1, own_only) else {
+                let Some(body) = item_body_range(source, &src_spans, i, old[i].1, own) else {
                     continue;
                 };
                 src_end = body.end;
@@ -1288,11 +1319,11 @@ impl<'a> ListPairing<'a> {
         let (mut src_end, mut bef_end, mut aft_end) = (0usize, 0usize, 0usize);
         let mut out = Vec::with_capacity(self.pairs.len());
         for &(i, j) in &self.pairs {
-            let own_only = self.old[i] != self.new[j];
+            let own = (self.old[i] != self.new[j]).then_some(self.old[i].2);
             let (Some(sr), Some(br), Some(ar)) = (
-                item_body_range(source, &self.src_spans, i, self.old[i].1, own_only),
-                item_body_range(before, &bef_spans, i, self.old[i].1, own_only),
-                item_body_range(after, &aft_spans, j, self.new[j].1, own_only),
+                item_body_range(source, &self.src_spans, i, self.old[i].1, own),
+                item_body_range(before, &bef_spans, i, self.old[i].1, own),
+                item_body_range(after, &aft_spans, j, self.new[j].1, own),
             ) else {
                 return Vec::new();
             };
@@ -1468,9 +1499,9 @@ fn keep_list_items(source: &str, written: &str, node: &Block, pairing: &ListPair
         if range.start < cursor {
             continue; // Already kept with its enclosing item.
         }
-        let own_only = old[i] != new[j];
-        let was = source.get(item_body_range(source, before, i, old[i].1, own_only)?)?;
-        let now = written.get(item_body_range(written, &after, j, new[j].1, own_only)?)?;
+        let own = (old[i] != new[j]).then_some(old[i].2);
+        let was = source.get(item_body_range(source, before, i, old[i].1, own)?)?;
+        let now = written.get(item_body_range(written, &after, j, new[j].1, own)?)?;
         let moved = marker_info(source, before[i].start, was, old[i].0, old[i].1)
             .zip(marker_info(written, range.start, now, new[j].0, new[j].1))
             .filter(|((prev, _, left), (next, _, right))| prev != next || left != right);
@@ -1686,7 +1717,7 @@ pub(crate) fn merge_with_defs(source: &str, origin: &Block, node: &Block, keep_d
         }
         return written;
     }
-    let pairing = (container && !inserting_table)
+    let pairing = (container && (!inserting_table || only_moves_tables(origin, node)))
         .then(|| ListPairing::new(source, origin, node))
         .flatten();
     let mut written = merge_regular(source, origin, node, pairing.as_ref());
@@ -1908,6 +1939,36 @@ mod tests {
                 }
                 assert_saved_link(&doc, &want, "/two");
             }
+        }
+    }
+
+    #[test]
+    fn an_item_that_opens_with_a_quoted_list_does_not_stop_the_pairing() {
+        for eol in ["\n", "\r\n"] {
+            let src = "- [r]: /url\n  > - q\n  - sub\n- _b_\n- Z\n\n[go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            for (steps, at) in [(vec![Step::List(0, 1), Step::List(0, 0)], 3), (vec![Step::List(2, 0)], 1)] {
+                let path = crate::edit::TextPath { block: 0, steps, cell: None };
+                doc.insert_text(&crate::edit::Caret { path, at }, "!");
+            }
+            let Block::List { items, .. } = &mut doc.blocks[0].block else { panic!() };
+            items.insert(0, crate::model::ListItem::new(None, crate::read::parse_blocks("N")));
+            let want = "- N\n- [r]: /url\n  > - q\n  - sub!\n- _b_\n- Z!\n\n[go][r]";
+            assert_saved_link(&doc, &want.replace('\n', eol), "/url");
+        }
+    }
+
+    #[test]
+    fn indenting_an_item_with_a_table_keeps_the_other_items() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            let src = "- A\n\n- B\n\n  | H |\n  | --- |\n\n- [r]: /url\n  _C_\n\n- D\n\n[go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            let at = |i| TextPath { steps: vec![Step::List(i, 0)], ..TextPath::top(0) };
+            doc.insert_text(&Caret { path: at(3), at: 1 }, "!");
+            doc.indent(&Caret { path: at(1), at: 0 }).unwrap();
+            let want = "- A\n\n  - B\n\n    | H |\n    | --- |\n\n- [r]: /url\n  _C_\n\n- D!\n\n[go][r]";
+            assert_saved_link(&doc, &want.replace('\n', eol), "/url");
         }
     }
 
