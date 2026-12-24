@@ -1407,9 +1407,12 @@ impl Document {
         if self.is_code(p) || self.is_frontmatter(p) || self.is_open_raw_block(p) || self.is_math_display(p) {
             let Some(mut f) = self.flat(p) else { return caret.clone() };
             let at = caret.at.min(f.text.len());
-            f.insert(at, "\n");
+            // A new line of code begins with the blanks of the line it leaves.
+            let blanks = if self.is_code(p) { crate::codeblock::leading_blanks(&f.text, at) } else { "" };
+            let line_break = format!("\n{blanks}");
+            f.insert(at, &line_break);
             self.set_flat(p, &f);
-            return Caret { path: p.clone(), at: at + 1 };
+            return Caret { path: p.clone(), at: at + line_break.len() };
         }
         if matches!(p.steps.last(), Some(Step::Quote(_))) {
             return self.enter_in_quote(caret);
