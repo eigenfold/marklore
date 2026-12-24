@@ -2304,7 +2304,7 @@ mod suite {
             editor_id: ed,
             rename_heading: false,
             after: SaveAfter::None,
-            report: Some(Box::new(|_: bool, _: &mut gpui::Window, _: &mut gpui::Context<crate::shell::Shell>| {})),
+            report: Some(Box::new(|_: SaveOutcome, _: &mut gpui::Window, _: &mut gpui::Context<crate::shell::Shell>| {})),
         });
         q.push_back(TreeOpJob::AiWrite {
             write: Box::new(|_| {

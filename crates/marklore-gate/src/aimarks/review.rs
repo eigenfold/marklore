@@ -32,8 +32,10 @@ use super::proposals::{
     self, ChangeState, Proposal, ProposalKind, RenderKind, ReviewState, ScopeKind,
 };
 use super::review_doc::{
-    self, ChangeKind, CompareDoc, ReviseDoc, ReviseRow, ReviewColors, SourceDoc,
+    self, ChangeKind, CompareDoc, ReviseDoc, ReviewColors, SourceDoc,
 };
+#[cfg(feature = "shot")]
+use super::review_doc::ReviseRow;
 use crate::ctxmenu::{ListEdge, ListStep, MenuRow, step_list_cursor};
 use crate::floating::{
     Align, FloatSpec, Side, mount_in_window, place_floating, record_bounds, record_scroll_bounds,
