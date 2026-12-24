@@ -22,6 +22,30 @@ mod suite {
     }
 
     #[test]
+    fn a_formula_with_a_number_is_centred_and_the_number_is_at_the_right_margin() {
+        let opts = export_options_for(None, &Settings::default(), 1.0);
+        let formula = marklore_math::layout(r"x = 1 \tag{1}", true).unwrap();
+        let tag = formula.tag.as_ref().unwrap();
+        let number_width = marklore_math::tag_gap_em(tag) + tag.width;
+        let tagged = "$$\nx = 1 \\tag{1}\n$$\n";
+        for res in [render_document(tagged, &opts).unwrap(), render_pdf_html(tagged, &opts).unwrap()] {
+            // The formula's own drawing is as wide as the formula alone, so it can be centred.
+            let at = res.html.find(r#"<span class="katex-display katex-tagged">"#).unwrap();
+            let block = &res.html[at..at + res.html[at..].find("</div>").unwrap()];
+            let drawings: Vec<&str> = block.split("<svg ").skip(1).collect();
+            assert_eq!(drawings.len(), 2, "{block}");
+            assert!(drawings[0].contains(&format!(r#" width="{:.4}em""#, formula.width())), "{block}");
+            assert!(drawings[1].contains(&format!(r#"aria-hidden="true" width="{number_width:.4}em""#)), "{block}");
+            assert!(res.html.contains(".katex-tagged>.katex{display:grid;grid-template-columns:1fr auto 1fr}"));
+            assert!(res.html.contains(".katex-tagged .ratex-svg:last-child{justify-self:end}"));
+        }
+
+        let plain = render_document("$$\nx = 1\n$$\n", &opts).unwrap().html;
+        assert!(plain.contains(r#"<span class="katex-display"><span class="katex"><svg class="ratex-svg" role="img""#));
+        assert_eq!(plain.matches(r#"<svg class="ratex-svg""#).count(), 1);
+    }
+
+    #[test]
     fn broken_formula_emits_math_error_and_warning() {
         let opts = export_options_for(None, &Settings::default(), 1.0);
         let bad = render_document("Broken $\\frac{1}$ here\n", &opts).unwrap();

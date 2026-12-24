@@ -391,34 +391,39 @@ impl FormulaRenderer for RatexFormulaRenderer {
         self.used_svg = true;
         let above = formula.height().max(formula.tag.as_ref().map_or(0.0, |t| t.height));
         let below = formula.depth().max(formula.tag.as_ref().map_or(0.0, |t| t.depth));
-        let w = match &formula.tag {
-            Some(tag) => (formula.width() + marklore_math::tag_gap_em(tag) + tag.width).max(0.001),
-            None => formula.width().max(0.001),
-        };
         let h = (above + below).max(0.001);
-        let vw = w * 1000.0;
-        let vh = h * 1000.0;
+        // Formula and number are as high as each other and share a baseline.
+        let open_svg = |svg: &mut String, label: &str, w: f64| {
+            let w = w.max(0.001);
+            let vw = w * 1000.0;
+            let vh = h * 1000.0;
+            let _ = write!(
+                svg,
+                r#"<svg class="ratex-svg" {label} width="{w:.4}em" height="{h:.4}em" viewBox="0 0 {vw:.2} {vh:.2}" style="vertical-align:{:.4}em;overflow:visible">"#,
+                -below
+            );
+        };
 
         let mut svg = String::new();
         let plain_label = self.pdf.then(|| formula.plain_text()).filter(|s| !s.is_empty());
         let aria_label = plain_label.as_deref().unwrap_or(tex);
-        let _ = write!(
-            svg,
-            r#"<svg class="ratex-svg" role="img" aria-label="{}" width="{w:.4}em" height="{h:.4}em" viewBox="0 0 {vw:.2} {vh:.2}" style="vertical-align:{:.4}em;overflow:visible">"#,
-            escape_html(aria_label),
-            -below
-        );
+        open_svg(&mut svg, &format!(r#"role="img" aria-label="{}""#, escape_html(aria_label)), formula.width());
 
         let cjk_div = if display { self.display_scale } else { self.inline_scale };
         self.write_svg_items(&mut svg, &formula.list.items, 0.0, above - formula.height(), cjk_div);
-        if let Some(tag) = &formula.tag {
-            let tag_dx = formula.width() + marklore_math::tag_gap_em(tag);
-            let tag_dy = above - tag.height;
-            self.write_svg_items(&mut svg, &tag.items, tag_dx, tag_dy, cjk_div);
-        }
         svg.push_str("</svg>");
+        // The number is a drawing of its own, which `RATEX_SVG_CSS` puts at the
+        // right margin; its left edge holds the gap to the formula.
+        let mut tagged = "";
+        if let Some(tag) = &formula.tag {
+            let gap = marklore_math::tag_gap_em(tag);
+            open_svg(&mut svg, r#"aria-hidden="true""#, gap + tag.width);
+            self.write_svg_items(&mut svg, &tag.items, gap, above - tag.height, cjk_div);
+            svg.push_str("</svg>");
+            tagged = " katex-tagged";
+        }
         let html = if display {
-            format!(r#"<span class="katex-display"><span class="katex">{svg}</span></span>"#)
+            format!(r#"<span class="katex-display{tagged}"><span class="katex">{svg}</span></span>"#)
         } else {
             format!(r#"<span class="katex">{svg}</span>"#)
         };
