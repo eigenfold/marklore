@@ -309,12 +309,12 @@ mod tests {
             req.filters,
             vec![FileFilter {
                 name: "图片",
-                extensions: &["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "svg"],
+                extensions: &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"],
             }]
         );
         assert_eq!(
             req.filters[0].win_spec(),
-            "*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.avif;*.svg"
+            "*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg"
         );
 
         let no_note = insert_image_request(None);
@@ -382,7 +382,7 @@ mod tests {
 
         let img_desc = insert_image_request(Some(&note)).describe();
         assert!(img_desc.contains("kind=insert-image"));
-        assert!(img_desc.contains("图片 (*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.avif;*.svg)"));
+        assert!(img_desc.contains("图片 (*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.svg)"));
 
         let save_desc = save_as_request(None, Some(&active), None, "未命名.md".into()).describe();
         assert!(save_desc.contains("kind=save-as name=\"未命名.md\""));

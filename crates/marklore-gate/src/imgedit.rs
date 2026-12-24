@@ -2913,6 +2913,44 @@ mod tests {
 
     #[cfg(feature = "shot")]
     #[test]
+    fn a_copied_image_names_its_file_and_is_pasted_with_the_note_address() {
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-copy-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a b.png"), "png").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        cx.add_empty_window().update(|window, cx| {
+            crate::editor::enable_test_clipboard();
+            let editor = crate::editor::state_tests::test_editor(dir.join("note.md"), "![A](a%20b.png)\n", cx);
+            for with_markdown in [true, false] {
+                editor.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.select_image(ImagePlace { line: TextPath::top(0), index: 0 }, cx);
+                    if with_markdown {
+                        assert!(ed.copy_with_html(cx));
+                    } else {
+                        ed.copy_rendered(cx);
+                    }
+                });
+                let html = crate::htmlclip::read_test_clipboard_html().unwrap();
+                assert!(html.contains("<img src=\"file://") && html.contains("/a%20b.png\" "), "{html}");
+                assert!(!crate::editor::read_test_clipboard_text().unwrap().contains("file:"));
+
+                let other = crate::editor::state_tests::test_editor(dir.join("other.md"), "Text\n", cx);
+                other.update(cx, |ed, cx| {
+                    ed.set_mode(crate::modes::Mode::Edit, window, cx);
+                    ed.paste_clipboard(window, cx);
+                    let text = ed.file_text();
+                    let pasted = if with_markdown { "![A](a%20b.png)" } else { "<img src=\"a%20b.png\" alt=\"A\">" };
+                    assert!(text.contains(pasted) && !text.contains("file:"), "{text}");
+                });
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
     fn the_caret_stays_where_a_deleted_image_was() {
         use marklore_core::edit::Step;
         let mut cx = gpui::TestAppContext::single();

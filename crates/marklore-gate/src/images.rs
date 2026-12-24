@@ -2252,8 +2252,15 @@ fn local_card_height(card: &LocalProblemCard, width: Pixels, window: &mut Window
             .unwrap_or(1);
         px(CARD_LINE * lines as f32)
     };
-    let reason = height(&card.failure.reason, if stacked { inner } else { inline_reason });
-    let footer = if stacked { reason + px(CARD_GAP_Y + CARD_BUTTON_H) } else { reason.max(px(CARD_BUTTON_H)) };
+    let without_button = card.failure.unsupported;
+    let reason = height(&card.failure.reason, if stacked || without_button { inner } else { inline_reason });
+    let footer = if without_button {
+        reason
+    } else if stacked {
+        reason + px(CARD_GAP_Y + CARD_BUTTON_H)
+    } else {
+        reason.max(px(CARD_BUTTON_H))
+    };
     px(2.0 * (CARD_PADDING + CARD_BORDER) + CARD_GAP_Y)
         + height(&card.title, inner) + footer
 }
@@ -2295,7 +2302,7 @@ fn render_local_problem_card(
                 .gap_y(px(CARD_GAP_Y))
                 .child(div().flex_1().min_w(px(CARD_REASON_MIN).min(inner)).text_color(p.muted)
                     .child(card.failure.reason.clone()))
-                .child(div()
+                .children((!card.failure.unsupported).then(|| div()
                     .id("image-problem-action")
                     .tab_index(0)
                     .flex_none()
@@ -2334,7 +2341,7 @@ fn render_local_problem_card(
                             ImageOwner::View(_) => {}
                         }
                     })
-                    .child(label)),
+                    .child(label))),
         )
         .into_any_element()
 }

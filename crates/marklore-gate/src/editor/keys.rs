@@ -1032,6 +1032,15 @@ impl Editor {
         }
     }
 
+    /// Copied HTML for other programs: the pictures this note shows name
+    /// their files.
+    fn html_with_picture_files(&self, html: &str, cx: &mut Context<Self>) -> String {
+        let grants = crate::images::grants_snapshot(cx);
+        marklore_core::clipboard::with_picture_files(html, |src| {
+            crate::images::imggrants::shown_file_url(&self.file, self.library_root.as_deref(), src, &grants)
+        })
+    }
+
     /// Copies the current selection as Markdown plain text plus a rendered
     /// HTML flavour (`Ctrl+C`, `Ctrl+X`).
     pub(crate) fn copy_with_html(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1053,7 +1062,7 @@ impl Editor {
             && let Some(rc) = self.rendered_selection()
             && !(rc.html.is_empty() && rc.text.is_empty())
         {
-            let wrapped = format!("<div {MARKLORE_MD_MARKER}>{}</div>", rc.html);
+            let wrapped = format!("<div {MARKLORE_MD_MARKER}>{}</div>", self.html_with_picture_files(&rc.html, cx));
             write_rich_clipboard(&wrapped, &text, cx);
             return true;
         }
@@ -1072,7 +1081,7 @@ impl Editor {
         if rc.html.is_empty() && rc.text.is_empty() {
             return;
         }
-        write_rich_clipboard(&rc.html, &rc.text, cx);
+        write_rich_clipboard(&self.html_with_picture_files(&rc.html, cx), &rc.text, cx);
         self.show_toast(marklore_core::i18n::t("已复制"), cx);
     }
 
