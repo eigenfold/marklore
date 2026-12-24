@@ -2104,6 +2104,7 @@ mod tests {
             assert!(e.cells.sel.is_none());
             assert!(e.finish_math_pop(false, cx));
             assert_eq!(e.doc.save(), source);
+            assert!(e.cells.sel.is_some());
         });
     }
 
