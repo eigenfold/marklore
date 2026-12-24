@@ -639,7 +639,8 @@ impl Editor {
             return false;
         }
 
-        let next = if forward { flat.next(at) } else { flat.prev(at) };
+        use crate::words::{grapheme_next, grapheme_prev};
+        let next = if forward { grapheme_next(&flat.text, at) } else { grapheme_prev(&flat.text, at) };
         let (left, right) = inline_code_sides(flat, next);
         if left.code == right.code {
             return false;
@@ -1407,6 +1408,32 @@ mod tests {
                     assert_eq!(e.caret.at, 1);
                     e.delete_forward(cx);
                     assert_eq!(e.doc.save(), "ab\n");
+                });
+            })
+            .unwrap();
+    }
+
+    /// Left over an emoji of two characters stops at the edge of the code
+    /// before it, still outside the code; Right the same from the other side.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn a_step_to_the_edge_of_inline_code_takes_one_visible_character() {
+        let heart = "\u{2764}\u{FE0F}";
+        let source = format!("{heart}`code`{heart}\n");
+        let n = heart.len();
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), &source, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    for (from, forward, edge) in [(2 * n + 4, false, n + 4), (0, true, n)] {
+                        e.move_to(Caret { path: TextPath::top(0), at: from }, false, cx);
+                        e.step(forward, false, cx);
+                        assert_eq!(e.caret.at, edge);
+                        assert!(e.stored_marks.is_some_and(|m| !m.code), "text typed at {edge} stays outside the code");
+                    }
                 });
             })
             .unwrap();
