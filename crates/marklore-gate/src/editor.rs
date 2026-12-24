@@ -861,17 +861,28 @@ impl Editor {
             let rel = y - view.origin.y;
             (view.size.height > px(0.0) && rel >= px(0.0) && rel <= view.size.height).then_some(rel)
         });
-        self.zoom_pct = clamped;
-        let vp_w = f32::from(window.viewport_size().width);
-        self.last_vp_w = vp_w;
-        self.style.size = px(crate::settings::note_size_px(
-            crate::settings::current().typeface,
-            clamped,
-            vp_w,
-        ));
+        self.take_zoom(clamped, f32::from(window.viewport_size().width), cx);
         if let Err(e) = crate::save_zoom(&self.settings_path, clamped) {
             self.show_toast(marklore_core::i18n::tf!("保存设置失败：{e}", e => e), cx);
         }
+        self.zoom_pin = pin;
+        self.zoom_pin_tries = 0;
+        self.emit_event(EditorEvent::Zoomed, cx);
+    }
+
+    /// Shows the note at a zoom that is already saved or about to be: the
+    /// text and the source view follow, the settings file is not written.
+    pub(crate) fn take_zoom(&mut self, zoom_pct: u16, vp_w: f32, cx: &mut Context<Self>) {
+        if zoom_pct == self.zoom_pct {
+            return;
+        }
+        self.zoom_pct = zoom_pct;
+        self.last_vp_w = vp_w;
+        self.style.size = px(crate::settings::note_size_px(
+            crate::settings::current().typeface,
+            zoom_pct,
+            vp_w,
+        ));
         self.active = None;
         self.places.clear();
         self.places_cache.invalidate();
@@ -881,8 +892,10 @@ impl Editor {
         self.smooth_scroll.cancel();
         self.scrollbar.cancel(&self.list);
         self.list.remeasure();
-        self.zoom_pin = pin;
-        self.zoom_pin_tries = 0;
+        // The source view is cached: it takes the new size only when it draws.
+        if let Some(src) = &self.modes.source {
+            src.update(cx, |_, cx| cx.notify());
+        }
         cx.notify();
     }
 

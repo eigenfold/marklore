@@ -38,6 +38,8 @@ pub(crate) enum EditorEvent {
     OutlineItems(Rc<Vec<OutlineItem>>),
     OutlineSpy(Option<usize>),
     ManualScroll,
+    /// The note's own keys or wheel changed the text size, which all notes share.
+    Zoomed,
 }
 
 impl EditorEvent {
@@ -62,6 +64,7 @@ impl EditorEvent {
             Self::OutlineItems(_) => "OutlineItems",
             Self::OutlineSpy(_) => "OutlineSpy",
             Self::ManualScroll => "ManualScroll",
+            Self::Zoomed => "Zoomed",
         }
     }
 }
@@ -171,6 +174,9 @@ mod tests {
 
         assert!(!EditorEvent::ManualScroll.needs_window());
         assert_eq!(EditorEvent::ManualScroll.kind_name(), "ManualScroll");
+
+        assert!(!EditorEvent::Zoomed.needs_window());
+        assert_eq!(EditorEvent::Zoomed.kind_name(), "Zoomed");
     }
 
     #[test]

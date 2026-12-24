@@ -476,6 +476,7 @@ impl Shell {
             crate::editor::EditorEvent::ManualScroll => {
                 self.outline_view.update(cx, |ov, cx| ov.release_pin(cx));
             }
+            crate::editor::EditorEvent::Zoomed => self.follow_zoom(editor, cx),
         }
     }
 
@@ -898,7 +899,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Entity<Editor> {
         let cfg = crate::settings::current();
-        let zoom = self.editor().map(|e| e.read(cx).zoom_pct).unwrap_or(cfg.zoom);
         let mut style = self.style.clone();
         crate::settings::apply_to_text_style(&mut style, &cfg, self.style.dpr, self.last_vp_w, cx);
         crate::theme::apply_to_text_style(&mut style, crate::theme::palette());
@@ -909,7 +909,7 @@ impl Shell {
                 library_root,
                 style,
                 self.backend,
-                zoom,
+                cfg.zoom,
                 self.settings.clone(),
                 cx,
             )
