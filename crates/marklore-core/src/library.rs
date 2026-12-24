@@ -2719,6 +2719,7 @@ mod tests {
         assert_eq!(index_page_name(&titled_idx, Some("  Explicit  ")).as_deref(), Some("Explicit"));
         assert_eq!(index_page_name(&titled_idx, Some("   ")).as_deref(), Some("Titled"));
         assert_eq!(index_page_name(&titled_idx, None).as_deref(), Some("Titled"));
+        #[cfg(windows)]
         assert_eq!(index_page_name(Path::new(r"\\?\UNC\srv\share\_目录.md"), None).as_deref(), Some("share"));
         assert_eq!(index_page_name(Path::new("_目录.md"), None), None);
         assert_eq!(index_page_name(Path::new("Guide/intro.md"), Some("Intro")), None);
