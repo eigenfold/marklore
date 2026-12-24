@@ -377,7 +377,8 @@ impl Proposals {
             return;
         };
         self.menu_index = next;
-        self.menu_scroll.scroll_to_item(self.menu_index);
+        // The heading is the menu's first child; the first row brings it back into view.
+        self.menu_scroll.scroll_to_item(if next == 0 { 0 } else { next + 1 });
         cx.notify();
     }
 
@@ -1303,10 +1304,12 @@ impl Proposals {
         .flex()
         .flex_col();
         let popup = build(
-            with_shot_probe(surface, id)
+            surface
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()),
-        )
+        );
+        // Last: a menu scrolls to its rows by their place among the children.
+        let popup = with_shot_probe(popup, id)
         .on_mouse_down_out(move |ev: &gpui::MouseDownEvent, w, cx| {
             if trigger_cell.get().is_none_or(|b| !b.contains(&ev.position)) {
                 let _ = weak.update(cx, |s, cx| {
@@ -3162,6 +3165,16 @@ mod tests {
         vcx.run_until_parked();
         let tall_h = vcx.update(|_, cx| shell.read(cx).ai_marks.proposals.read(cx).menu_bounds.get().unwrap().size.height);
         assert_eq!(tall_h, px(MENU_MAX_H));
+        // The keys bring the chosen row into view: the last one at the end of the list.
+        vcx.simulate_keystrokes("end");
+        vcx.run_until_parked();
+        let menu_b = vcx.update(|_, cx| shell.read(cx).ai_marks.proposals.read(cx).menu_bounds.get().unwrap());
+        let last_b = vcx.debug_bounds("proposal-menu-item:long-14").expect("the last row was painted");
+        assert!(last_b.top() > menu_b.top() && last_b.bottom() <= menu_b.bottom() + px(0.5));
+        vcx.simulate_keystrokes("home");
+        vcx.run_until_parked();
+        let first_b = vcx.debug_bounds("proposal-menu-item:long-0").expect("the first row was painted");
+        assert!(first_b.top() > menu_b.top() + px(space::S4), "the heading shows above the first row");
         vcx.simulate_resize(size(px(1000.0), px(400.0)));
         vcx.run_until_parked();
         let short_b = vcx.update(|_, cx| shell.read(cx).ai_marks.proposals.read(cx).menu_bounds.get().unwrap());
