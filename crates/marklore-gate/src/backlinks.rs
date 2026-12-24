@@ -27,6 +27,7 @@ use marklore_core::backlinks::{
     repair_options_with_renames_opts, scan_library_bfs_excluding, tidy_snippet,
 };
 use marklore_core::edit::{Flat, TextPath};
+use marklore_core::model::RawKind;
 use marklore_core::{Block, Document, Inline};
 use marklore_index::paths::path_key as index_path_key;
 use marklore_index::store::{Loaded, Note, Store, load_notes};
@@ -1083,6 +1084,9 @@ pub(crate) fn block_can_have_backlink_badge(doc: &Document, block_ix: usize) -> 
     if matches!(entry.block, Block::Heading { .. }) {
         return true;
     }
+    if first_text_block(doc) == Some(block_ix) && title_block_of(doc) == Some(block_ix) {
+        return true;
+    }
     if !block_anchor_ids(doc, block_ix).is_empty() {
         return true;
     }
@@ -1240,6 +1244,17 @@ impl BacklinksState {
     }
 }
 
+/// The first block that shows text; properties, rules and lone anchors show none.
+fn first_text_block(doc: &Document) -> Option<usize> {
+    doc.blocks.iter().position(|e| match &e.block {
+        // Asked for each block drawn: a long table or listing is not read for it.
+        Block::Raw { kind: RawKind::Code | RawKind::Table, .. } => true,
+        block => !marklore_core::ctxanchor::block_display_label(block).is_empty(),
+    })
+}
+
+/// Where the links to the whole note are counted: its first `#` heading, else its first
+/// heading, else its first text.
 fn title_block_of(doc: &Document) -> Option<usize> {
     let mut first_heading = None;
     for (ix, entry) in doc.blocks.iter().enumerate() {
@@ -1252,7 +1267,7 @@ fn title_block_of(doc: &Document) -> Option<usize> {
             }
         }
     }
-    first_heading
+    first_heading.or_else(|| first_text_block(doc))
 }
 
 /// Electron's `blockLabel` (`ctxanchor::block_display_label`), resolving
