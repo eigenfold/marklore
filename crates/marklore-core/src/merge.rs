@@ -600,6 +600,8 @@ enum TableAnchor {
     AfterFence,
     AfterTable,
     BeforeSibling,
+    /// Last in its container, below any other block.
+    AfterSibling,
 }
 
 fn is_fence(block: &Block) -> bool {
@@ -650,7 +652,7 @@ fn table_runs(origin: &Block, node: &Block, path: &mut Vec<Step>, runs: &mut Vec
                     } else if j + len < new.len() {
                         Some(TableAnchor::BeforeSibling)
                     } else {
-                        None
+                        previous.map(|_| TableAnchor::AfterSibling)
                     };
                     if let Some(anchor) = anchor {
                         path.push(step(j));
@@ -699,9 +701,10 @@ fn remove_run(block: &mut Block, run: &TableRun) -> Option<Vec<Block>> {
 
 type OffsetEvent<'a> = (Event<'a>, Range<usize>);
 
-/// Finds a sibling's event and source range. Tight list
-/// items emit their paragraph's inline events directly under the item.
-fn sibling_event<'s>(source: &'s str, path: &[Step]) -> Option<OffsetEvent<'s>> {
+/// Finds a sibling's event and source range, and the range of all that its
+/// item or quote holds. Tight list items emit their paragraph's inline events
+/// directly under the item.
+fn sibling_event<'s>(source: &'s str, path: &[Step]) -> Option<(Event<'s>, Range<usize>, Range<usize>)> {
     fn child<'a, 's>(mut events: &'a [OffsetEvent<'s>], index: usize, item: bool) -> Option<&'a [OffsetEvent<'s>]> {
         let mut count = 0;
         let mut inlines = false;
@@ -739,21 +742,29 @@ fn sibling_event<'s>(source: &'s str, path: &[Step]) -> Option<OffsetEvent<'s>> 
     }
     let events: Vec<_> = Parser::new_ext(source, crate::read::options()).into_offset_iter().collect();
     let mut at = events.as_slice();
+    let mut content = 0..source.len();
     for step in path {
         at = match (step, at.split_first()?) {
             (Step::List(item, i), ((Event::Start(Tag::List(_)), _), rest)) => {
-                let ((Event::Start(Tag::Item), _), blocks) = child(rest, *item, false)?.split_first()? else { return None };
+                let ((Event::Start(Tag::Item), range), blocks) = child(rest, *item, false)?.split_first()? else { return None };
+                // A task's box can come after its paragraph's start.
+                let first = blocks.iter().take(2).find(|(event, _)| matches!(event, Event::TaskListMarker(_)));
+                content = first.or(blocks.first())?.1.start..range.end;
                 child(blocks, *i, true)?
             }
-            (Step::Quote(i), ((Event::Start(Tag::BlockQuote(_)), _), rest)) => child(rest, *i, false)?,
+            (Step::Quote(i), ((Event::Start(Tag::BlockQuote(_)), range), rest)) => {
+                content = rest.first()?.1.start..range.end;
+                child(rest, *i, false)?
+            }
             _ => return None,
         };
     }
-    at.first().cloned()
+    let (event, range) = at.first()?.clone();
+    Some((event, range, content))
 }
 
 pub(crate) fn sibling_fence_range(source: &str, path: &[Step]) -> Option<Range<usize>> {
-    let (event, range) = sibling_event(source, path)?;
+    let (event, range, _) = sibling_event(source, path)?;
     matches!(event, Event::Start(Tag::CodeBlock(_))).then(|| range.start..range.start + 1)
 }
 
@@ -766,6 +777,7 @@ fn raw_table(block: &Block) -> Option<&str> {
 
 fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]) -> Option<String> {
     let (&step, parent) = run.path.split_last()?;
+    let indent: String;
     let (offset, prefix_line, ending, leading_blank) = if matches!(run.anchor, TableAnchor::BeforeSibling) {
         let start = sibling_event(source, &run.path)?.1.start;
         let (prev_line, _) = source[..start].rsplit_once('\n')?;
@@ -779,7 +791,7 @@ fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]
             _ => return None,
         };
         let prev_path = [&run.path[..parent.len()], &[prev]].concat();
-        let (event, range) = sibling_event(source, &prev_path)?;
+        let (event, range, content) = sibling_event(source, &prev_path)?;
         match (run.anchor, event) {
             (TableAnchor::AfterFence, Event::Start(Tag::CodeBlock(_))) => {
                 let Block::Raw { source: code, kind: RawKind::Code } = block_at(node, &prev_path)? else { return None };
@@ -792,6 +804,14 @@ fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]
                 let line_start = source[..range.start].rfind('\n').map_or(0, |i| i + 1);
                 let offset = range.start + source[range.clone()].trim_end_matches(['\r', '\n']).len();
                 (offset, &source[line_start..range.start], crate::codeblock::line_ending(&source[offset..]), true)
+            }
+            (TableAnchor::AfterSibling, _) => {
+                let line_start = source[..content.start].rfind('\n').map_or(0, |i| i + 1);
+                let last = source[..content.end].trim_end_matches([' ', '\t', '\r', '\n', '>']).len();
+                let offset = last + source[last..].find(['\r', '\n']).unwrap_or(source.len() - last);
+                // Below an item's marker its content is indented to the same column.
+                indent = source[line_start..content.start].replace(|c: char| !matches!(c, ' ' | '\t' | '>'), " ");
+                (offset, indent.as_str(), crate::codeblock::line_ending(&source[offset..]), true)
             }
             _ => return None,
         }
@@ -854,11 +874,16 @@ fn splice_table_run(source: &str, node: &Block, run: &TableRun, tables: &[Block]
 
 /// Strips new table runs once, then replays them in source order. The same
 /// paths locate each run on replay because its preceding runs are back in place.
-/// `any_gap` also takes tables that follow no fence, and merges the other
-/// edits item by item where one splice over them would lose hidden text.
+/// `any_gap` also takes tables that follow no fence and those last in their
+/// container, and merges the other edits item by item where one splice over
+/// them would lose hidden text.
 fn merge_table_after_code(source: &str, origin: &Block, node: &Block, any_gap: bool) -> Option<String> {
     let mut runs = Vec::new();
-    if !(table_runs(origin, node, &mut Vec::new(), &mut runs) || any_gap) || runs.is_empty() {
+    let after_fence = table_runs(origin, node, &mut Vec::new(), &mut runs);
+    if !any_gap {
+        runs.retain(|run| !matches!(run.anchor, TableAnchor::AfterSibling));
+    }
+    if !(after_fence || any_gap) || runs.is_empty() {
         return None;
     }
     let mut before = node.clone();
@@ -2700,6 +2725,22 @@ mod tests {
                 "- A\n\n  B\n\n- see [](/u) here\n\n- C\n",
                 0,
                 "- A!\n\n  | H |\n  | --- |\n\n  B\n\n- see [](/u) here\n\n- C!\n",
+            ),
+            // Last in its item, with no block after it to stand before.
+            (
+                "- A\n\n- see [](/u) here\n\n- C\n",
+                0,
+                "- A!\n\n  | H |\n  | --- |\n\n- see [](/u) here\n\n- C!\n",
+            ),
+            (
+                "1. A\n\n2. see [](/u) here\n\n3. C\n",
+                0,
+                "1. A!\n\n   | H |\n   | --- |\n\n2. see [](/u) here\n\n3. C!\n",
+            ),
+            (
+                "- [ ] A\n\n- [ ] see [](/u) here\n\n- [ ] C\n",
+                0,
+                "- [ ] A!\n\n  | H |\n  | --- |\n\n- [ ] see [](/u) here\n\n- [ ] C!\n",
             ),
         ] {
             for eol in ["\n", "\r\n"] {
