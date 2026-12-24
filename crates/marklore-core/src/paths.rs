@@ -66,7 +66,8 @@ pub fn file_url(path: &Path) -> Option<String> {
     let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
     let share = plain.starts_with(r"\\") || plain.starts_with("//");
     let slashes = if drive || share { plain.replace('\\', "/") } else { plain };
-    if slashes.starts_with("//?/") || slashes.starts_with("//./") {
+    let host = slashes.strip_prefix("//").and_then(|rest| rest.split('/').next());
+    if matches!(host, Some("?" | ".")) {
         return None;
     }
     let scheme = if drive {
