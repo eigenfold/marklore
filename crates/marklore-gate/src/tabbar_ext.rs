@@ -1516,7 +1516,37 @@ impl Shell {
         }) else {
             return false;
         };
+        // An entry that opens no dialog and opens or closes no tab gives the keys back to
+        // where they went before the menu, unless it focused something else itself.
+        let give_back = matches!(
+            action,
+            TabMenuAction::RevealInExplorer
+                | TabMenuAction::CopyPath
+                | TabMenuAction::ReloadFromDisk
+                | TabMenuAction::AddToGroup(_)
+                | TabMenuAction::RemoveFromGroup
+                | TabMenuAction::ToggleGroupCollapsed(_)
+                | TabMenuAction::Ungroup(_)
+        )
+        .then(|| self.tab_ext.menu.as_ref().map(|m| (m.focus.clone(), m.prev_focus.clone())))
+        .flatten();
         self.close_tab_menu(false, window, cx);
+        self.run_tab_menu_action(action, target, window, cx);
+        if let Some((menu_focus, Some(prev))) = give_back
+            && menu_focus.is_focused(window)
+        {
+            window.focus(&prev, cx);
+        }
+        true
+    }
+
+    fn run_tab_menu_action(
+        &mut self,
+        action: TabMenuAction,
+        target: TabMenuTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             TabMenuAction::RevealInExplorer => {
                 if let TabMenuTarget::Tab(tab_id) = target {
@@ -1550,7 +1580,7 @@ impl Shell {
                     {
                         self.show_toast(e, false, cx);
                         cx.notify();
-                        return true;
+                        return;
                     }
                     self.refresh_tab_disk(tab_ix, window, cx);
                 }
@@ -1639,7 +1669,6 @@ impl Shell {
                 }
             }
         }
-        true
     }
 
     pub(crate) fn continue_batch_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2978,5 +3007,37 @@ mod tests {
             assert_eq!(s.editor().map(Entity::entity_id), Some(b1_ed_id));
             assert!(b1_fh.is_focused(w));
         });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_tab_menu_entry_that_opens_nothing_gives_the_keys_back() {
+        use super::{GroupColor, TabGroup, TabMenuAction};
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, "settings.json".into(), None, false);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.new_note(w, cx);
+                s.tab_groups.push(TabGroup {
+                    id: "g".into(),
+                    name: "G".into(),
+                    color: GroupColor::Green,
+                    collapsed: false,
+                });
+                let id = s.active_tab().unwrap().id;
+                let ed_focus = s.editor().unwrap().read(cx).focus.clone();
+                w.focus(&ed_focus, cx);
+                s.open_tab_menu(id, gpui::point(gpui::px(40.0), gpui::px(40.0)), w, cx);
+                assert!(!ed_focus.is_focused(w));
+                let add = s.tab_ext.menu.as_ref().unwrap().items.iter().position(|it| {
+                    matches!(it, TabMenuEntry::Item { action: TabMenuAction::AddToGroup(_), .. })
+                });
+                assert!(s.activate_tab_menu_entry(add.unwrap(), w, cx));
+                assert!(s.tab_ext.menu.is_none());
+                assert_eq!(s.active_tab().unwrap().group_id.as_deref(), Some("g"));
+                assert!(ed_focus.is_focused(w));
+            })
+            .unwrap();
     }
 }

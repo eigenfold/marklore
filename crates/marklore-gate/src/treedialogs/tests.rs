@@ -3921,4 +3921,40 @@ mod suite {
         drop(cx);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_tree_menu_entry_that_opens_nothing_gives_the_keys_back() {
+        let mut cx = gpui::TestAppContext::single();
+        crate::editor::enable_test_clipboard();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, "settings.json".into(), None, false);
+        shell
+            .update(&mut cx, |s, window, cx| {
+                s.new_note(window, cx);
+                let ed_focus = s.editor().unwrap().read(cx).focus.clone();
+                window.focus(&ed_focus, cx);
+                let target = TreeMenuTarget {
+                    path: PathBuf::from("lib/a.md"),
+                    name: "a.md".into(),
+                    folder: PathBuf::from("lib"),
+                    is_dir: false,
+                    top: None,
+                    is_index: false,
+                    index_path: None,
+                    heading: Some("A".into()),
+                    mismatch: false,
+                    missing_count: 0,
+                    has_subpages: false,
+                };
+                s.open_tree_menu(target, gpui::point(gpui::px(40.0), gpui::px(40.0)), window, cx);
+                assert!(!ed_focus.is_focused(window));
+                let copy = s.tree_menu.as_ref().unwrap().items.iter().position(|e| {
+                    matches!(e, TreeMenuEntry::Item { action: TreeMenuAction::CopyLink, disabled: false, .. })
+                });
+                assert!(s.activate_tree_menu_entry(copy.unwrap(), window, cx));
+                assert!(s.tree_menu.is_none());
+                assert!(ed_focus.is_focused(window));
+            })
+            .unwrap();
+    }
 }
