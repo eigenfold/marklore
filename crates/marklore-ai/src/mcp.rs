@@ -871,6 +871,33 @@ mod tests {
     }
 
     #[test]
+    fn marks_and_the_selection_of_a_note_with_crlf_line_ends_are_found() -> Result<()> {
+        let fixture = setup()?;
+        let store = fixture.store;
+        let note = fixture.notes.join("Windows.md");
+        let text = "One.\r\n\r\nfirst\r\nsecond\r\n\r\nTwo.\r\n\r\nfirst\r\nsecond\r\n";
+        fs::write(&note, text)?;
+        let quote = "first\r\nsecond";
+        let at = text.rfind(quote).unwrap();
+        let anchor = crate::anchors::anchor_of(text, at..at + quote.len());
+        store.change_marks(&note, |marks| {
+            marks.push(json!({
+                "id": "a", "quote": anchor.quote, "prefix": anchor.prefix, "suffix": anchor.suffix, "text": "Join these.",
+            }));
+            Ok(())
+        })?;
+        store.write_context(&json!({"file": note, "selection": {"text": quote}}))?;
+        let mut ai = Server::new(store, "1", None);
+        request(&mut ai, "initialize", json!({}));
+        let context = call(&mut ai, "get_context", json!({}));
+        assert_eq!(context["selection"], json!({"text": "first\nsecond", "line": 3}));
+        assert_eq!(context["marks"][0]["quote"], "first\nsecond");
+        assert_eq!(context["marks"][0]["line"], 8);
+        assert!(context["marks"][0].get("anchor").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn serves_context_and_mark_replies_and_isolates_background_runs() -> Result<()> {
         let fixture = setup()?;
         let store = fixture.store;

@@ -26,6 +26,7 @@ use gpui::{
     Size, Stateful, Task, WeakEntity, Window, actions, anchored, deferred, div, point, px, size,
 };
 use marklore_ai::anchors::{self, Anchor as QuoteAnchor};
+use marklore_ai::edits::unix;
 use marklore_ai::marks::{self, Change, Mark, State};
 use marklore_ai::store::Store;
 use marklore_core::edit::{Caret, TextPath};
@@ -676,8 +677,9 @@ impl Shell {
             }
             let p = self.ai_marks.positions(editor.entity_id(), ed);
             let span = p.selected(&ed.doc, &a, &b)?;
-            let from = p.text[..span.start].encode_utf16().count();
-            Some((p.text[span].to_owned(), from))
+            // The assistant's tools count in the note's text with `\n` line ends.
+            let from = unix(&p.text[..span.start]).encode_utf16().count();
+            Some((unix(&p.text[span]).into_owned(), from))
         });
         Some((self.ai_marks.store.clone(), file, selection))
     }

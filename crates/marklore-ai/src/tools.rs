@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::{
     anchors::{line_at, locate_anchor},
-    edits::{Edit, MAX_EDITS},
+    edits::{Edit, MAX_EDITS, unix},
     library::{Access, Content, Library, Note, in_folder, markdown, parts, real, skipped},
     review::{self, Author},
     store::{Result, Store, is_lapsed, now, string, timestamp},
@@ -307,7 +307,7 @@ fn mark_view(
             .entry(found.file.clone())
             .or_insert_with(|| Content::read(&found.file).ok().map(|c| c.text));
         value["note"] = json!(found.name);
-        value["quote"] = json!(cap(string(&mark["quote"]), 500));
+        value["quote"] = json!(cap(&unix(string(&mark["quote"])), 500));
         if let Some((text, at)) = text
             .as_ref()
             .and_then(|t| {
@@ -398,7 +398,8 @@ fn context(store: &Store, run: Option<&str>) -> Result<Value> {
     };
     let content = Content::read(&found.file).ok().map(|c| c.text);
     let mut selection = Value::Null;
-    let chosen = string(&context["selection"]["text"]);
+    let chosen = unix(string(&context["selection"]["text"]));
+    let chosen = &*chosen;
     if let Some(content) = &content
         && !trim(chosen).is_empty()
     {
