@@ -1401,7 +1401,9 @@ impl NotePeek {
             self.timing = PreviewTiming::default();
         }
 
-        let (resolved_path, is_self) = match resolve_link(host_file, &hit.dest) {
+        let resolved = resolve_link(host_file, &hit.dest);
+        let shows_note = matches!(resolved, ResolvedLink::Note { .. });
+        let (resolved_path, is_self) = match resolved {
             ResolvedLink::Heading { .. } => (host_file.to_path_buf(), true),
             ResolvedLink::Note { path, .. } => {
                 let same = !host_file.as_os_str().is_empty()
@@ -1509,6 +1511,10 @@ impl NotePeek {
             return;
         }
 
+        if shows_note {
+            // Opening goes to the note the card shows (`open_current`), not to the link resolved again from there.
+            self.href.clear();
+        }
         self.visible = true;
         self.loading = true;
         self.loaded = None;
