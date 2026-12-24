@@ -409,11 +409,20 @@ mod tests {
             let mut linked_ai = Server::new(link_store.clone(), "1", None);
             request(&mut linked_ai, "initialize", json!({}));
             linked_ai.receive(r#"{"method":"notifications/initialized"}"#);
+            // The data folder may be a link to a folder on another drive.
+            assert!(linked_ai.session.is_some());
+            link_store.write_access(&json!({"libraries": []}))?;
+            assert!(target.read_dir()?.next().is_some());
+            // Pointed at another folder, it is another data folder.
+            let other = dir.path().join("other");
+            fs::create_dir(&other)?;
+            fs::remove_file(&linked)?;
+            std::os::unix::fs::symlink(&other, &linked)?;
+            assert_eq!(call(&mut linked_ai, "list_libraries", json!({}))["error"], t(RESTART));
             assert!(linked_ai.session.is_none());
             assert!(link_store.access().is_err());
             assert!(link_store.write_access(&json!({"libraries": []})).is_err());
-            assert_eq!(call(&mut linked_ai, "list_libraries", json!({}))["error"], t(RESTART));
-            assert!(target.read_dir()?.next().is_none());
+            assert!(other.read_dir()?.next().is_none());
         }
         Ok(())
     }
