@@ -1392,6 +1392,9 @@ mod tests {
         for query in ["粗体", "bold", if cfg!(target_os = "macos") { "⌘b" } else { "ctrl+b" }] {
             assert!(search_rows(query).iter().any(|g| g.page == PageId::Shortcuts && g.rows.iter().any(|r| r.key == "keys-bold")), "{query}");
         }
+        for key in ["当前顶栏已开启宽栏，正文宽度以宽栏为准", "顶栏开启宽栏时会覆盖此设置"] {
+            assert!(marklore_core::i18n::lookup_en(key).unwrap().contains("top bar"), "{key}");
+        }
         let cjk_hits = search_rows("中文旁的粗体与斜体");
         assert!(cjk_hits.iter().flat_map(|g| &g.rows).any(|r| r.key == "cjk-emphasis"));
     }

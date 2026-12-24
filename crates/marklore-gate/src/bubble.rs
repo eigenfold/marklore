@@ -147,7 +147,7 @@ impl BubbleAction {
     pub fn label(self) -> &'static str {
         use marklore_core::i18n::t;
         match self {
-            BubbleAction::Bold => t("加粗"),
+            BubbleAction::Bold => t("粗体"),
             BubbleAction::Italic => t("斜体"),
             BubbleAction::Strike => t("删除线"),
             BubbleAction::Highlight => t("高亮"),
@@ -170,7 +170,7 @@ impl BubbleAction {
     #[cfg_attr(not(feature = "shot"), allow(dead_code))]
     pub fn from_name(name: &str) -> Option<Self> {
         match name.trim() {
-            "bold" | "加粗" => Some(BubbleAction::Bold), // i18n-ignore
+            "bold" | "粗体" | "加粗" => Some(BubbleAction::Bold), // i18n-ignore
             "italic" | "斜体" => Some(BubbleAction::Italic), // i18n-ignore
             "strike" | "删除线" => Some(BubbleAction::Strike), // i18n-ignore
             "highlight" | "高亮" => Some(BubbleAction::Highlight), // i18n-ignore
