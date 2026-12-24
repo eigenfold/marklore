@@ -1319,7 +1319,7 @@ impl Editor {
             to => {
                 let was_split = self.is_split_shown();
                 let mut mode_pin = self.capture_mode_reading_pin();
-                let back_pin = self
+                let mut back_pin = self
                     .modes
                     .return_pin
                     .take()
@@ -1341,6 +1341,9 @@ impl Editor {
                     let boxed = self.math_pop.as_ref().map(|p| p.target.path().block);
                     let count = self.doc.blocks.len();
                     self.leave_tab(window, cx);
+                    if self.doc.blocks.len() != count {
+                        back_pin = None;
+                    }
                     // A formula box left empty takes its block along: the line read below it keeps its place.
                     if let (Some(ix), Some(pin)) = (boxed, &mut mode_pin)
                         && pin.path.block > ix
