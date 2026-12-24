@@ -189,14 +189,14 @@ fn strip_cfg_test_mods(
     sc: &mut FileScan,
 ) {
     out.clear();
-    let (mut stack, mut depth, mut test_depth, mut i): (Vec<(usize, String)>, usize, Option<usize>, usize) = (Vec::new(), 0, None, 0);
+    let (mut stack, mut depth, mut group_depth, mut test_depth, mut i): (Vec<(usize, String)>, usize, usize, Option<usize>, usize) = (Vec::new(), 0, 0, None, 0);
     let n = toks.len();
     while i < n {
         while stack.last().is_some_and(|(d, _)| depth < *d) { stack.pop(); }
         if i + 2 < n && toks[i].kind == b'#' && toks[i + 1].kind == b'!' && toks[i + 2].kind == b'[' {
             let end = match_delim(toks, i + 2, b'[', b']');
             if test_depth.is_none() {
-                if depth == 0 && attr_cfg_and_path(src, &toks[i + 3..end]).0 { sc.file_cfg_test = true; return; }
+                if depth == 0 && group_depth == 0 && attr_cfg_and_path(src, &toks[i + 3..end]).0 { sc.file_cfg_test = true; return; }
                 out.extend_from_slice(&toks[i..=end]);
             }
             i = end + 1;
@@ -264,6 +264,10 @@ fn strip_cfg_test_mods(
                 i += 1;
                 continue;
             }
+        } else if matches!(toks[i].kind, b'(' | b'[') {
+            group_depth += 1;
+        } else if matches!(toks[i].kind, b')' | b']') {
+            group_depth = group_depth.saturating_sub(1);
         }
         if test_depth.is_none() { out.push(toks[i]); }
         i += 1;
@@ -287,8 +291,9 @@ fn is_crate_root(rel: &str) -> bool {
 
 /// Counts the suppressions of guarded lints; `warn` lowers a denied lint too. A crate root may allow
 /// `unsafe_code` on a module file it declares at its top level; nothing else may allow it. A build script
-/// writes what it generates, so there `clippy::disallowed_methods` alone does not count.
-fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool, build_script: bool) -> usize {
+/// writes what it generates, so there `clippy::disallowed_methods` alone does not count. When `only_unsafe`
+/// is set (for integration tests under `crates/*/tests`), only `unsafe_code` suppressions count.
+fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool, build_script: bool, only_unsafe: bool) -> usize {
     let (mut total, mut i, mut depth, n) = (0, 0, 0usize, toks.len());
     while i + 1 < n {
         match toks[i].kind {
@@ -314,9 +319,9 @@ fn count_guarded_allows(src: &str, toks: &[Tok], crate_root: bool, build_script:
                         let id = strip_r(toks[m].slice(src));
                         let prev_colons = m >= 2 && adj2(toks, m - 2, b':', b':');
                         if !prev_colons && id == "unsafe_code" && unsafe_ok && !warns {
-                        } else if !prev_colons && matches!(id, "unsafe_code" | "deprecated" | "warnings") {
+                        } else if !prev_colons && (id == "unsafe_code" || (!only_unsafe && matches!(id, "deprecated" | "warnings"))) {
                             total += 1;
-                        } else if id == "clippy" && adj2(toks, m + 1, b':', b':') && m + 3 < p_end
+                        } else if !only_unsafe && id == "clippy" && adj2(toks, m + 1, b':', b':') && m + 3 < p_end
                             && toks[m + 3].ident(src).map(strip_r).is_some_and(|l| l == "all" || (l.starts_with("disallowed_") && !(build_script && l == "disallowed_methods")))
                         {
                             total += 1;
@@ -717,7 +722,7 @@ fn scan_file(
     if sc.file_cfg_test { return Ok(sc); }
     let toks = &stripped_buf[..];
     let build_script = cargo_roots.contains(rel) && rel.split('/').count() == 3 && rel.ends_with("/build.rs");
-    sc.allow = count_guarded_allows(src, toks, is_crate_root(rel), build_script);
+    sc.allow = count_guarded_allows(src, toks, is_crate_root(rel), build_script, false);
     let (fm_consts, win_consts, lock_consts) = collect_file_consts(src, toks);
     for (i, &t) in toks.iter().enumerate() {
         if matches!(t.kind, K_STR | K_STR_ESC) && let Some(s) = t.str_val(src) {
@@ -1225,6 +1230,7 @@ fn collect_cargo_roots(
     crate_dir: &Path,
     all_files: &mut BTreeSet<String>,
     cargo_roots: &mut BTreeSet<String>,
+    test_files: &mut BTreeSet<String>,
     errs: &mut Vec<String>,
 ) {
     let Ok(crate_rel) = crate_dir.strip_prefix(root) else { return; };
@@ -1274,6 +1280,17 @@ fn collect_cargo_roots(
             }
         }
     }
+    if let Some(TomlVal::Array(tests)) = doc.get("test") {
+        for item in tests {
+            if let TomlVal::Table(test) = item
+                && let Some(TomlVal::Str(s)) = test.get("path")
+                && let Some(rel) = norm_rel_path(crate_rel, s)
+                && root.join(&rel).is_file()
+            {
+                test_files.insert(rel);
+            }
+        }
+    }
 
     let mut add_root = |sub: &str| {
         if let Some(rel) = norm_rel_path(crate_rel, sub) && root.join(&rel).is_file() {
@@ -1318,14 +1335,16 @@ fn collect_cargo_roots(
 fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> {
     let owners = parse_owners(root)?;
     let entries = fs::read_dir(root.join("crates")).map_err(|e| vec![format!("crates/: {e}")])?;
-    let (mut all_files, mut cargo_roots, mut stack, mut root_errs) =
-        (BTreeSet::new(), BTreeSet::new(), Vec::new(), Vec::new());
+    let (mut all_files, mut cargo_roots, mut test_files, mut stack, mut test_stack, mut root_errs) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), Vec::new(), Vec::new(), Vec::new());
     for e in entries.flatten() {
         let crate_dir = e.path();
         if !crate_dir.is_dir() { continue; }
         let s = crate_dir.join("src");
         if s.is_dir() { stack.push(s); }
-        collect_cargo_roots(root, &crate_dir, &mut all_files, &mut cargo_roots, &mut root_errs);
+        let t = crate_dir.join("tests");
+        if t.is_dir() { test_stack.push(t); }
+        collect_cargo_roots(root, &crate_dir, &mut all_files, &mut cargo_roots, &mut test_files, &mut root_errs);
     }
     if !root_errs.is_empty() { return Err(root_errs); }
     while let Some(dir) = stack.pop() {
@@ -1334,6 +1353,15 @@ fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> 
             if p.is_dir() { stack.push(p); }
             else if p.extension().and_then(|s| s.to_str()) == Some("rs") && let Ok(rel) = p.strip_prefix(root) {
                 all_files.insert(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    while let Some(dir) = test_stack.pop() {
+        for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() { test_stack.push(p); }
+            else if p.extension().and_then(|s| s.to_str()) == Some("rs") && let Ok(rel) = p.strip_prefix(root) {
+                test_files.insert(rel.to_string_lossy().replace('\\', "/"));
             }
         }
     }
@@ -1393,6 +1421,15 @@ fn collect_metrics(root: &Path) -> Result<BTreeMap<String, usize>, Vec<String>> 
         if sc.win_prefix > 0 && !owners["win-prefix"].contains(rel) { m.insert(format!("pat:win-prefix:{rel}"), sc.win_prefix); }
         if sc.lock_retry > 0 && !owners["lock-retry"].contains(rel) { m.insert(format!("pat:lock-retry:{rel}"), sc.lock_retry); }
         if sc.frontmatter > 0 && !owners["frontmatter"].contains(rel) { m.insert(format!("pat:frontmatter:{rel}"), sc.frontmatter); }
+    }
+    let mut test_toks = Vec::with_capacity(4096);
+    for rel in &test_files {
+        if all_files.contains(rel) { continue; }
+        let src = fs::read_to_string(root.join(rel)).map_err(|e| vec![format!("read {rel}: {e}")])?;
+        lex(&src, &mut test_toks);
+        check_balanced_delims(rel, &src, &test_toks).map_err(|e| vec![e])?;
+        let allow = count_guarded_allows(&src, &test_toks, false, false, true);
+        if allow > 0 { m.insert(format!("allow:{rel}"), allow); }
     }
     Ok(m)
 }
@@ -2149,5 +2186,123 @@ tools/ml_bin.rs'''
         ]);
         let errs = run_arch_audit(&bad_toml.0, false).expect_err("malformed Cargo.toml must fail").join("\n");
         assert!(errs.contains("Cargo.toml"), "{errs}");
+    }
+
+    #[test]
+    fn fixture_macro_rules_bodies_are_scanned_for_allows_and_patterns() {
+        let ok_owners = r#"macro_rules! ok_body {
+    () => {
+        #[allow(dead_code)]
+        {
+            let _ = "---";
+        }
+    };
+}
+macro_rules! ok_paren ( () => ( #![cfg(test)] ); );
+pub fn ok() {}
+"#;
+        let ok = ScratchRepo::new("macro-ok", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", ok_owners),
+        ]);
+        assert_eq!(run_arch_audit(&ok.0, false), Ok(()));
+
+        let bad_lib = "\
+macro_rules! decl { () => { #[allow(unsafe_code)] pub mod owners; }; }
+pub mod owners;
+pub mod other;
+pub mod paren;
+";
+        let bad_other = r#"macro_rules! bad_body {
+    ($s:expr, $e:expr) => {
+        #[allow(unsafe_code)]
+        #[allow(clippy::disallowed_methods)]
+        {
+            let _ = r"\\?\C:\x";
+            let _ = $e.raw_os_error() == Some(32);
+            let _ = $s == "---";
+        }
+    };
+}
+"#;
+        let bad_paren = "\
+macro_rules! hide ( () => ( #![cfg(test)] ); );
+#[allow(unsafe_code)]
+pub fn sneaky() {}
+";
+        let bad = ScratchRepo::new("macro-bad", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/lib.rs", bad_lib),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+            ("crates/demo/src/other.rs", bad_other),
+            ("crates/demo/src/paren.rs", bad_paren),
+        ]);
+        let errs = run_arch_audit(&bad.0, false).expect_err("macro_rules! bodies must be audited").join("\n");
+        assert!(errs.contains("allow:crates/demo/src/lib.rs = 1"), "{errs}");
+        assert!(errs.contains("allow:crates/demo/src/other.rs = 2"), "{errs}");
+        assert!(errs.contains("pat:win-prefix:crates/demo/src/other.rs = 1"), "{errs}");
+        assert!(errs.contains("pat:lock-retry:crates/demo/src/other.rs = 1"), "{errs}");
+        assert!(errs.contains("pat:frontmatter:crates/demo/src/other.rs = 1"), "{errs}");
+        assert!(errs.contains("allow:crates/demo/src/paren.rs = 1"), "{errs}");
+    }
+
+    #[test]
+    fn fixture_integration_tests_forbid_unsafe_code_allows() {
+        let ok_it = r#"#[allow(dead_code)]
+#[allow(deprecated)]
+#[allow(clippy::disallowed_methods)]
+#[test]
+fn ok_case() {
+    let _ = r"\\?\C:\x";
+    let _ = "a" == "---";
+}
+"#;
+        let ok = ScratchRepo::new("it-ok", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+            ("crates/demo/tests/ok_it.rs", ok_it),
+        ]);
+        assert_eq!(run_arch_audit(&ok.0, false), Ok(()));
+
+        for body in [
+            "#[allow(unsafe_code)]\n#[test]\nfn t() {}\n",
+            "#![allow(unsafe_code)]\n#[test]\nfn t() {}\n",
+            "#[expect(unsafe_code)]\n#[test]\nfn t() {}\n",
+            "#[warn(unsafe_code)]\n#[test]\nfn t() {}\n",
+            "#[cfg_attr(all(), allow(unsafe_code))]\n#[test]\nfn t() {}\n",
+            "#[cfg(test)]\nmod inner {\n    #[allow(unsafe_code)]\n    fn t() {}\n}\n",
+            "#[allow(unsafe_code)]\nmod sub;\n",
+        ] {
+            let bad = ScratchRepo::new("it-bad", &[
+                ("AGENTS.md", VALID_AGENTS),
+                (BASELINE_REL, "# e\n"),
+                ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+                ("crates/demo/tests/it.rs", body),
+            ]);
+            let errs = run_arch_audit(&bad.0, false).expect_err("integration test unsafe_code allow must fail").join("\n");
+            assert!(errs.contains("allow:crates/demo/tests/it.rs = 1"), "{body}\n{errs}");
+        }
+
+        let manifest = "\
+[package]
+name = \"demo\"
+[[test]]
+name = \"extra_it\"
+path = \"extra_tests/it.rs\"
+";
+        let custom = ScratchRepo::new("it-custom", &[
+            ("AGENTS.md", VALID_AGENTS),
+            (BASELINE_REL, "# e\n"),
+            ("crates/demo/Cargo.toml", manifest),
+            ("crates/demo/src/owners.rs", "pub fn ok() {}\n"),
+            ("crates/demo/tests/common/helper.rs", "#[allow(unsafe_code)]\npub fn h() {}\n"),
+            ("crates/demo/extra_tests/it.rs", "#[warn(unsafe_code)]\n#[test]\nfn t() {}\n"),
+        ]);
+        let errs = run_arch_audit(&custom.0, false).expect_err("custom and helper test files must be scanned").join("\n");
+        assert!(errs.contains("allow:crates/demo/tests/common/helper.rs = 1"), "{errs}");
+        assert!(errs.contains("allow:crates/demo/extra_tests/it.rs = 1"), "{errs}");
     }
 }
