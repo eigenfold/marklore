@@ -1007,6 +1007,7 @@ impl StartContents {
 
     pub(crate) fn scroll_edge(&mut self, end: bool, _window: &mut Window, cx: &mut Context<Self>) {
         self.smooth.cancel();
+        self.scrollbar.cancel(&self.list);
         if end {
             self.list.scroll_to_end();
         } else {
@@ -1416,6 +1417,7 @@ impl StartContents {
             &anchors,
         );
         if rebuilt {
+            self.smooth.cancel();
             self.smooth = Rc::new(crate::smooth_scroll::SmoothScroller::for_view(
                 self.list.clone(),
                 cx.entity_id(),

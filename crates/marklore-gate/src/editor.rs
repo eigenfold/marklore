@@ -766,7 +766,22 @@ impl Editor {
         self.outline_target = None;
         self.outline_dirty = true;
         self.smooth_scroll.cancel();
-        self.scrollbar.cancel(&self.list);
+        if self.scrollbar.cancel(&self.list) {
+            cx.notify();
+        }
+        self.stop_source_scrolling(cx);
+    }
+
+    /// Ends the glide and the thumb drag of the source pane. Before the pane is
+    /// dropped too: its glide would go on asking for frames.
+    pub(crate) fn stop_source_scrolling(&self, cx: &mut Context<Self>) {
+        if let Some(src) = &self.modes.source {
+            src.update(cx, |s, cx| {
+                if s.stop_scrolling() {
+                    cx.notify();
+                }
+            });
+        }
     }
 
     pub(crate) fn mark_shell_wired(&mut self) {
@@ -2345,6 +2360,7 @@ impl Editor {
         self.outline_target = None;
         self.outline_dirty = true;
         self.smooth_scroll.cancel();
+        self.scrollbar.cancel(&self.list);
         if self.modes.is_source()
             && let Some(src) = self.modes.source.clone()
         {
@@ -2359,7 +2375,7 @@ impl Editor {
                     let Some(off) = clamp_scroll_offset(anchor.block, anchor.offset_y, s.list.item_count()) else {
                         return false;
                     };
-                    s.list.scroll_to(off);
+                    s.jump_to(off);
                     cx.notify();
                     true
                 });

@@ -16,8 +16,8 @@ use marklore_core::Inline;
 use marklore_core::edit::Flat;
 use marklore_core::tablesort::cell_text;
 use marklore_core::tablewidths::{
-    WidthOption, auto_layout, choose_column_widths, readable_cell_min, reading_step, sample_rows,
-    width_choices,
+    WidthOption, auto_layout, choose_column_widths, costs_by_width, readable_cell_min, reading_step,
+    sample_rows, width_choices,
 };
 
 use crate::images::ImageContext;
@@ -123,6 +123,15 @@ fn measure(
             let (natural, narrowest, atomic) = layout.intrinsic_widths(flat);
             Measure { natural: f32::from(natural), narrowest: f32::from(narrowest), atomic: f32::from(atomic), length }
         }
+    }
+}
+
+/// The lines a cell has before any wrapping.
+fn own_lines(content: &Content) -> usize {
+    1 + match content {
+        Content::Empty => 0,
+        Content::Runs(text, _) => text.matches('\n').count(),
+        Content::Rich(flat) => flat.objects().filter(|(_, a)| matches!(a, Inline::HardBreak)).count(),
     }
 }
 
@@ -294,18 +303,28 @@ pub(crate) fn columns(
     let line = |r: usize| f32::from(style_of(r).size) * style_of(r).line_height;
     let mut options: Vec<Vec<WidthOption>> = Vec::with_capacity(ncols);
     for c in 0..ncols {
-        let bases: Vec<f32> = samples[c].iter().map(|&r| height(&contents[r][c], style_of(r), 0.0, formulas, window)).collect();
-        let mut list = Vec::with_capacity(choices[c].len());
-        for &w in &choices[c] {
-            let cost: u32 = samples[c]
-                .iter()
-                .zip(&bases)
-                .map(|(&r, &base)| {
-                    let h = height(&contents[r][c], style_of(r), w as f32 - pads(r, c), formulas, window);
-                    ((h - base) / line(r)).round().max(0.0) as u32
-                })
-                .sum();
-            list.push(WidthOption { width: w, cost });
+        let mut list: Vec<WidthOption> = choices[c].iter().map(|&width| WidthOption { width, cost: 0 }).collect();
+        for &r in &samples[c] {
+            // Laying a cell out is what costs here (key caps, formulas).
+            let unwrapped = |w: f64| w as f32 - pads(r, c) > measures[r][c].natural + 1.0;
+            if choices[c].iter().all(|&w| unwrapped(w)) {
+                continue;
+            }
+            let base = height(&contents[r][c], style_of(r), 0.0, formulas, window);
+            let tall = base > own_lines(&contents[r][c]) as f32 * line(r) + 1.0;
+            let cost = |w: f64| {
+                if unwrapped(w) {
+                    return 0;
+                }
+                let h = height(&contents[r][c], style_of(r), w as f32 - pads(r, c), formulas, window);
+                ((h - base) / line(r)).round().max(0.0) as u32
+            };
+            // Two tall formulas can share a line in a narrow cell and stand on
+            // one each in a wider one: such a cell can grow with its width.
+            let costs: Vec<u32> = if tall { choices[c].iter().copied().map(cost).collect() } else { costs_by_width(&choices[c], cost) };
+            for (option, cost) in list.iter_mut().zip(costs) {
+                option.cost += cost;
+            }
         }
         options.push(list);
     }
