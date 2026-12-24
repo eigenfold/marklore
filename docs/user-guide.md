@@ -257,6 +257,8 @@ Local `.md` links open inside Marklore; common attachment types (PDF, Office doc
 
 ### Keyboard Shortcuts
 
+The complete list is under `Settings → Keyboard shortcuts`, with the keys of your system. The search box in Settings finds a shortcut by what it does or by its keys (such as `Ctrl+B`).
+
 | Action | Shortcut | Action | Shortcut |
 | --- | --- | --- | --- |
 | Open file / Open folder | `Ctrl+O` / `Ctrl+Shift+O` | Read / Edit / Source mode | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` |

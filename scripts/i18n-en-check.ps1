@@ -93,6 +93,7 @@ $expected = @(
     'settings-nav:settings-navigation="Navigation & files"',
     'settings-nav:settings-ai="AI assistant"',
     'settings-nav:settings-system="System & updates"',
+    'settings-nav:settings-shortcuts="Keyboard shortcuts"',
     'code:wrap="Wrap"',
     'code:copy="Copy"'
 )

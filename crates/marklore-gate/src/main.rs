@@ -2076,6 +2076,35 @@ mod keymap_tests {
     }
 
     #[test]
+    fn listed_shortcuts_are_registered() {
+        for os in [KeyOs::WindowsLinux, KeyOs::Mac] {
+            let cx = gpui::TestAppContext::single();
+            cx.update(|cx| {
+                cx.set_global(KeyOsOverride(os));
+                bind_all(cx);
+            });
+            let keymap = cx.update(|cx| cx.key_bindings());
+            let keymap = keymap.borrow();
+            for entry in crate::settings_ui::SHORTCUTS {
+                for (spec, action) in entry.keys.iter().filter(|(_, action)| !action.is_empty()) {
+                    let strokes = crate::keys::binding_strokes(spec, action, os);
+                    assert!(!strokes.is_empty(), "{os:?}: {spec}");
+                    for stroke in strokes {
+                        assert!(
+                            keymap.bindings().any(|b| {
+                                b.action().name() == *action
+                                    && matches!(b.keystrokes(), [k] if *k.modifiers() == stroke.modifiers && k.key() == stroke.key)
+                            }),
+                            "{os:?}: {} lists {stroke:?}, but {action} has no such key",
+                            entry.key
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn windows_linux_bindings_are_unchanged_byte_for_byte() {
         let cx = gpui::TestAppContext::single();
         cx.update(|cx| {

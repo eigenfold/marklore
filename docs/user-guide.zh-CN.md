@@ -257,6 +257,8 @@ Source Serif 4、JetBrains Mono、Inter 与 KaTeX 数学字体已随 `Marklore.e
 
 ### 常用快捷键
 
+完整清单见 `设置 → 快捷键`，按键随系统显示；在设置的搜索框里输入功能名称或按键（如 `Ctrl+B`）都能找到。
+
 | 操作 | 快捷键 | 操作 | 快捷键 |
 | --- | --- | --- | --- |
 | 打开文件／打开文件夹 | `Ctrl+O`／`Ctrl+Shift+O` | 阅读／编辑／源码模式 | `Ctrl+1`／`Ctrl+2`／`Ctrl+3` |
