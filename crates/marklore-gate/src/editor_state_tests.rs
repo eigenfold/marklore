@@ -215,8 +215,8 @@ mod outside_presses {
     use super::*;
     use crate::modes::Mode;
     use gpui::{
-        Context, InteractiveElement, IntoElement, ListOffset, Modifiers, MouseButton, ParentElement, Pixels, Point, Render,
-        Styled, VisualTestContext, Window, div, point, px,
+        Context, InteractiveElement, IntoElement, Modifiers, MouseButton, ParentElement, Pixels, Point, Render, Styled,
+        VisualTestContext, Window, div, point, px,
     };
     use marklore_core::edit::{Caret, TextPath};
 
@@ -275,14 +275,15 @@ mod outside_presses {
         vcx.simulate_resize(gpui::size(px(1000.0), px(HEIGHT)));
         vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
         vcx.run_until_parked();
-        vcx.update(|w, cx| {
-            ed.update(cx, |e, cx| {
-                e.list.scroll_to(ListOffset { item_ix: 30, offset_in_item: px(0.0) });
-                cx.notify();
+        // Rows go on being painted above the note only while it scrolls as by the wheel.
+        for _ in 0..6 {
+            vcx.update(|w, cx| {
+                let list = ed.read(cx).list.clone();
+                list.scroll_by_as_wheel(px(200.0), ed.entity_id(), w, cx);
             });
-            w.refresh();
-        });
-        vcx.run_until_parked();
+            vcx.run_until_parked();
+        }
+        ed.update(vcx, |e, _| e.sync_cached_hit_positions());
 
         let state = |vcx: &mut VisualTestContext| {
             vcx.update(|_, cx| {
