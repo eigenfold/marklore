@@ -1306,14 +1306,18 @@ impl Element for PreviewFlatElement {
         let note_path = self.note_path.clone();
         let ed_weak = self.ed_weak.clone();
         // Only the part shown takes a click (not a table's part scrolled out
-        // of view or past the card's edge); drawn with the card showing, a
-        // press after the card went (the editor's capture) does nothing.
+        // of view or past the card's edge, nor one under a panel); drawn with
+        // the card showing, a press after the card went (the editor's capture)
+        // does nothing.
         let shown = bounds.intersect(&window.content_mask().bounds);
+        let links: Vec<_> =
+            cursors.iter().filter(|(style, _)| *style == CursorStyle::PointingHand).map(|(_, hit)| hit.clone()).collect();
         let card_shown = ed_weak.upgrade().is_some_and(|ed| ed.read(cx).is_preview_visible(cx));
         window.on_mouse_event(move |ev: &gpui::MouseDownEvent, phase, window, cx| {
             if phase == gpui::DispatchPhase::Bubble
                 && ev.button == MouseButton::Left
                 && shown.contains(&ev.position)
+                && links.iter().any(|link| link.is_hovered_at(ev.position, window))
             {
                 if let Some((_, meta, _)) = lay.link_at(ev.position - bounds.origin) {
                     let dest = meta.dest.clone();

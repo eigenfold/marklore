@@ -202,7 +202,6 @@ impl Editor {
                 let raw_marks = self.ai_marks.raw.get(path).map(|spans| crate::rawdraw::RawMarksCtx {
                     spans,
                     editor: this.clone(),
-                    list: self.list.clone(),
                     popup: self.ai_marks.popup.clone(),
                     rects: self.ai_marks.raw_rects.clone(),
                     pressed: self.ai_marks.pressed_raw.clone(),
