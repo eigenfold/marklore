@@ -365,7 +365,8 @@ impl Shell {
     }
 
     /// `target` went to the Recycle Bin: its tabs close, except one changed
-    /// while it was moved, whose text is nowhere else.
+    /// while it was moved, whose text is nowhere else. The keys stay where they
+    /// are unless that place closes too.
     pub(crate) fn close_trashed_tabs(&mut self, target: &Path, window: &mut Window, cx: &mut Context<Self>) {
         self.note_peek().clone().update(cx, |pk, cx| pk.on_path_deleted(target, cx));
         let target_str = target.to_string_lossy();
@@ -373,6 +374,21 @@ impl Shell {
             !tab.is_start() && treeops::is_under(&tab.path.to_string_lossy(), &target_str)
         };
         let ids: Vec<_> = self.tabs.iter().rev().filter(gone).map(|tab| tab.id).collect();
+        let held = window.focused(cx).filter(|field| {
+            let closes = self.tabs.iter().any(|tab| {
+                tab.focus.contains_focused(window, cx)
+                    || ids.contains(&tab.id)
+                        && tab.editor().is_some_and(|ed| {
+                            let ed = ed.read(cx);
+                            ed.focus.contains_focused(window, cx)
+                                || crate::breadcrumb::note_focus_handles(ed, cx).contains(field)
+                        })
+            });
+            !closes
+                && *field != self.focus
+                && *field != self.split_drag.divider_focus
+                && self.tab_ext.menu.as_ref().is_none_or(|menu| menu.focus != *field)
+        });
         for id in ids {
             // Closing the last note takes the start page with it.
             let Some(ix) = self.index_of_tab(id) else { continue };
@@ -384,7 +400,7 @@ impl Shell {
                 let file_name = crate::tabbar_ext::tab_display_name(tab);
                 self.show_toast(tf!("保留当前内容：{file_name} 已不在磁盘上", file_name => file_name), false, cx);
             } else {
-                self.remove(ix, window, cx);
+                self.remove_beside(ix, held.as_ref(), window, cx);
             }
         }
     }

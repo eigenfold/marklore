@@ -1156,6 +1156,16 @@ impl Shell {
         }
     }
 
+    /// `remove`; keys held in a field that stays, `held`, are there afterwards, not in the note shown next.
+    pub(crate) fn remove_beside(&mut self, ix: usize, held: Option<&FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
+        let origin = self.focus_origin.clone();
+        self.remove(ix, window, cx);
+        if let Some(held) = held {
+            window.focus(held, cx);
+            self.focus_origin = origin;
+        }
+    }
+
     pub(crate) fn remove(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(previous) = self.active else { return };
         let closing_id = self.tabs[ix].id;
