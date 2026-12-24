@@ -2979,7 +2979,7 @@ impl Element for TextBlock {
         {
             let (editor, path, lay) = (editor.clone(), path.clone(), lay.clone());
             window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left {
+                if phase != DispatchPhase::Bubble || ev.button != MouseButton::Left || !editor.read(cx).takes_press_at(ev.position, window) {
                     return;
                 }
                 editor.update(cx, |e, _| e.sync_cached_hit_positions());

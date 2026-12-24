@@ -2709,8 +2709,9 @@ fn summary_canvas(ed: Entity<Editor>, s: usize, head: usize, count: usize, lit: 
             let _ = shaped.paint(point(x, y), line_h, gpui::TextAlign::Left, None, window, cx);
             let hit = Bounds { origin: point(x, y), size: gpui::size(shaped.width(), line_h) };
             let ed = ed.clone();
-            window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
-                if phase == gpui::DispatchPhase::Bubble && ev.button == MouseButton::Left && hit.contains(&ev.position) {
+            window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Bubble && ev.button == MouseButton::Left && hit.contains(&ev.position)
+                    && ed.read(cx).takes_press_at(ev.position, window) {
                     cx.stop_propagation();
                     ed.update(cx, |e, cx| {
                         if !e.preview_hit_is_stale(paint_rev) {

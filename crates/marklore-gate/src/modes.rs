@@ -202,6 +202,8 @@ pub struct ModeState {
     pub(crate) press_change: Option<Range<usize>>,
     pub(crate) dropped_preview_click: Option<(MouseButton, usize)>,
     pub(crate) last_preview_click_count: usize,
+    /// The note's own hitbox as last painted (`takes_press_at`).
+    page_hit: RefCell<Option<gpui::Hitbox>>,
     pub(crate) window_live_resize: Cell<bool>,
     /// The next preview frame completes a width change and must not request another.
     pub(crate) width_follow_up: bool,
@@ -262,6 +264,7 @@ impl Default for ModeState {
             press_change: None,
             dropped_preview_click: None,
             last_preview_click_count: 0,
+            page_hit: RefCell::new(None),
             window_live_resize: Cell::new(false),
             width_follow_up: false,
             pending_fluid_vp_w: Cell::new(None),
@@ -378,6 +381,10 @@ impl ModeState {
             preview_click_count_after_drop(self.dropped_preview_click, button, raw_count).1;
     }
 
+    pub(crate) fn note_page_hit(&self, hit: gpui::Hitbox) {
+        *self.page_hit.borrow_mut() = Some(hit);
+    }
+
     pub(crate) fn end_preview_press(&mut self) {
         self.press_arrival_rev = None;
         self.press_change = None;
@@ -425,6 +432,14 @@ impl ModeState {
 }
 
 impl Editor {
+    /// Whether a press at `pos` is on the note as shown. Rows are painted past
+    /// the note's edges, under the tab bar for one, and hear every press in the
+    /// window; what lies over the note takes its own presses.
+    pub(crate) fn takes_press_at(&self, pos: gpui::Point<gpui::Pixels>, window: &gpui::Window) -> bool {
+        self.list.viewport_bounds().contains(&pos)
+            && self.modes.page_hit.borrow().as_ref().is_none_or(|hit| hit.is_hovered_at(pos, window))
+    }
+
     pub(crate) fn refresh_language(&mut self, cx: &mut Context<Self>) {
         use marklore_core::i18n::t;
         let find_ph = if self.modes.is_read() {

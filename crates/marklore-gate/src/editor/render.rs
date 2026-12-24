@@ -813,7 +813,8 @@ impl Render for Editor {
                 let ctx_mouse = this.clone();
                 canvas(
                     |area, window, _| window.insert_hitbox(area, gpui::HitboxBehavior::Normal),
-                    move |_, editor_hit, window, _| {
+                    move |_, editor_hit, window, cx| {
+                        ctx_mouse.read(cx).modes.note_page_hit(editor_hit.clone());
                         let ctx_mouse = ctx_mouse.clone();
                         let hit = editor_hit.clone();
                         window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
