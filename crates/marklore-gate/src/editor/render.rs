@@ -158,7 +158,7 @@ impl Editor {
             Block::Paragraph(_) => self.text_block(this, path.clone(), s.clone()),
             Block::Heading { level, .. } => self.text_block(this, path.clone(), s.heading(*level)),
             Block::List { start, marker, items, .. } => self.render_list(this, items, *start, *marker, path, max_width, window),
-            Block::MathDisplay { tex } => self.render_math_display(this, path, tex, window),
+            Block::MathDisplay { tex } => self.render_math_display(this, path, tex, max_width),
             Block::Quote(children) => self.render_quote_block(this, children, path, max_width, window),
             Block::Details { fold, children } => self.render_details_block(this, fold, children, path, max_width, window),
             Block::Columns(cols) => self.render_columns_block(this, cols, path, max_width, window),

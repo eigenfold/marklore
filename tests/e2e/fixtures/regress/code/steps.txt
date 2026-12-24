@@ -8,7 +8,7 @@ caret-after 42);
 wait 700
 key enter
 wait 700
-type     let y = 7;
+type let y = 7;
 save @OUT/e02.md
 shot @SHOT/c02-edited.png
 wait 700

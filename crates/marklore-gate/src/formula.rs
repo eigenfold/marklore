@@ -8,10 +8,13 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, Font, FontId, FontStyle, FontWeight, GlyphId, Hsla, IntoElement, ParentElement,
+    AnyElement, App, Bounds, ElementId, Font, FontId, FontStyle, FontWeight, GlyphId, Hsla, IntoElement, ParentElement,
     PathBuilder, Pixels, Point, SharedString, Styled, TextRun, Window, canvas, div, fill, point, px, size,
 };
 use marklore_math::{Color, DisplayItem, DisplayList, Formula, PathCommand, list_vertical_ink_bounds, tag_gap_em};
+
+use crate::rawdraw::hscroll::TableScrollFrame;
+use crate::textblock::TextStyle;
 
 pub fn math_scale(display: bool) -> f32 {
     let serif = crate::settings::current().typeface.is_serif_pairing();
@@ -335,6 +338,38 @@ pub fn formula_element(
     .into_any_element()
 }
 
+/// The width a display formula takes at body size `size` when a column
+/// `max_width` wide cannot hold it. A `\tag{…}` formula fits any column
+/// (`tagged_display_layout`).
+fn display_overflow(f: &Formula, size: Pixels, max_width: Pixels) -> Option<Pixels> {
+    let w = size * (f.width() as f32 * math_scale(true));
+    (f.tag.is_none() && w > max_width + px(0.5)).then_some(w)
+}
+
+/// A display formula in a column `max_width` wide: centred, or, when it is
+/// wider than the column, scrolled sideways in the frame wide tables use. `id`
+/// names the formula in its view, and keeps its scroll position.
+pub(crate) fn display_formula(f: Rc<Formula>, style: &TextStyle, max_width: Pixels, id: String) -> gpui::Div {
+    let wide = display_overflow(&f, style.size, max_width);
+    let el = formula_element(f, f32::from(style.size), true, style.color, style.cjk.clone());
+    let row = div().w_full();
+    let Some(w) = wide else {
+        return row.flex().justify_center().child(el);
+    };
+    // Air inside the frame, which cuts at its edges: glyphs reach a little
+    // past the box a formula is laid out in.
+    let pad = style.size * 0.125;
+    let inner_w = w + pad * 2.0;
+    row.child(TableScrollFrame {
+        scroll_id: ElementId::from(format!("math-scroll:{id}")),
+        shot_key: id,
+        inner_w,
+        inner: div().w(inner_w).flex_none().p(pad).child(el).into_any_element(),
+        ink: crate::theme::palette().reading_ink,
+        clip: None,
+    })
+}
+
 pub fn paint_formula(
     f: &Formula,
     body_px: f32,
@@ -469,6 +504,21 @@ mod tests {
         assert!(!math_error_text("\\bad").ends_with('$'));
         assert_eq!(math_error_inline_text("\\bad\ny"), "\\bad y");
         assert!(!math_error_inline_text("\\bad").contains('$'));
+    }
+
+    #[test]
+    fn only_a_formula_wider_than_its_column_and_without_a_tag_scrolls() {
+        let size = px(16.0);
+        let long = vec!["a"; 60].join("+");
+        let f = marklore_math::layout(&long, true).unwrap();
+        let w = size * (f.width() as f32 * math_scale(true));
+        assert!(w > px(300.0));
+        assert_eq!(display_overflow(&f, size, px(300.0)), Some(w));
+        assert_eq!(display_overflow(&f, size, w), None);
+        assert_eq!(display_overflow(&f, size, w + px(100.0)), None);
+        let tagged = marklore_math::layout(&format!("{long}\\tag{{1}}"), true).unwrap();
+        assert!(tagged.tag.is_some());
+        assert_eq!(display_overflow(&tagged, size, px(300.0)), None);
     }
 
     #[test]

@@ -1253,6 +1253,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 表格宽度	Table width
 表格范围：1–12 列，1–30 行	Table size: 1–12 columns, 1–30 rows
 表格风格	Table style
+表格正在排序，先恢复原始顺序再粘贴多行	The table is sorted. Return it to its original order, then paste several rows
 表格，可横向滚动	Table, scrolls horizontally
 被引用的位置	Linked places
 西文无衬线	Sans serif

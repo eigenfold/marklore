@@ -492,7 +492,9 @@ pub struct FoldState {
     /// fold state in the same step (e.g. Fold All), so the moving clip keeps
     /// drawing what was visible inside until the motion ends.
     clip_folded: HashMap<String, Rc<HashSet<String>>>,
-    code_open: HashSet<TextPath>,
+    pub(crate) code_open: HashSet<TextPath>,
+    /// The code blocks whose long lines run on instead of wrapping.
+    pub(crate) code_unwrapped: HashSet<TextPath>,
 }
 
 impl FoldState {
@@ -722,18 +724,6 @@ impl Editor {
         }
         if changed {
             self.folds_changed(&map);
-        }
-    }
-
-    pub(crate) fn is_code_open(&self, path: &TextPath) -> bool {
-        self.modes.folds.code_open.contains(path)
-    }
-
-    pub(crate) fn set_code_open(&mut self, path: &TextPath, open: bool) -> bool {
-        if open {
-            self.modes.folds.code_open.insert(path.clone())
-        } else {
-            self.modes.folds.code_open.remove(path)
         }
     }
 

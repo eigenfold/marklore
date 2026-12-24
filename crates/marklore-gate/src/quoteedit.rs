@@ -570,7 +570,7 @@ impl Editor {
 
     pub(crate) fn close_open_block_editors(&mut self) {
         self.close_frontmatter_source_quiet();
-        self.clear_raw_block_open();
+        self.leave_raw_block();
         self.close_math_quiet();
         self.close_diagram_quiet();
     }

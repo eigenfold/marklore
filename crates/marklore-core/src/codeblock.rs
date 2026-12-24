@@ -63,6 +63,15 @@ impl CodeBlock {
     }
 }
 
+/// The spaces and tabs the line of `pos` begins with, up to `pos`: what a
+/// plain line break in code carries to the new line.
+pub fn leading_blanks(text: &str, pos: usize) -> &str {
+    let pos = pos.min(text.len());
+    let start = text.as_bytes()[..pos].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+    let n = text.as_bytes()[start..pos].iter().take_while(|&&c| c == b' ' || c == b'\t').count();
+    &text[start..start + n]
+}
+
 fn strip_up_to_spaces(s: &str, max_spaces: usize) -> &str {
     let spaces = s.bytes().take(max_spaces).take_while(|&b| b == b' ').count();
     &s[spaces..]
@@ -926,6 +935,28 @@ mod tests {
         doc.insert_text(&c, "let z = 3;");
         // Review item 28: the new line is indented, the others untouched.
         assert_eq!(doc.save(), "    let x = 1;\n    let z = 3;\n    let y = 2;\n");
+    }
+
+    #[test]
+    fn enter_in_code_keeps_the_blanks_the_line_begins_with() {
+        let p = TextPath::top(0);
+        for (source, at, caret, saved) in [
+            ("```\n    foo\n```\n", 7, 12, "```\n    foo\n    x\n```\n"),
+            ("```\n\tfoo bar\n```\n", 5, 7, "```\n\tfoo \n\txbar\n```\n"),
+            // Only the blanks before the caret.
+            ("```\n    foo\n```\n", 2, 5, "```\n  \n  x  foo\n```\n"),
+            ("```\nfoo\n```\n", 3, 4, "```\nfoo\nx\n```\n"),
+        ] {
+            let mut doc = Document::open(source);
+            let c = doc.enter(&Caret { path: p.clone(), at });
+            assert_eq!(c.at, caret, "{source:?} at {at}");
+            doc.insert_text(&c, "x");
+            assert_eq!(doc.save(), saved, "{source:?} at {at}");
+        }
+        // The properties' source has no such rule.
+        let mut doc = Document::open("---\na:\n  - b\n---\n");
+        let at = doc.flat(&p).unwrap().text.find("- b").unwrap() + 3;
+        assert_eq!(doc.enter(&Caret { path: p, at }).at, at + 1);
     }
 
     #[test]

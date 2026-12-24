@@ -646,14 +646,8 @@ pub fn continue_markup(text: &str, pos: usize, eol: &str) -> Option<Change> {
     Some(combine(text, changes, caret))
 }
 
-/// The spaces and tabs the caret's line begins with, up to the caret: what
-/// a plain line break (no markup to go on with) carries to the new line.
-pub fn leading_blanks(text: &str, pos: usize) -> &str {
-    let pos = pos.min(text.len());
-    let start = text.as_bytes()[..pos].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
-    let n = text.as_bytes()[start..pos].iter().take_while(|&&c| is_sp(c)).count();
-    &text[start..start + n]
-}
+/// What a plain line break (no markup to go on with) carries to the new line.
+pub use marklore_core::codeblock::leading_blanks;
 
 /// Backspace right after list or quote markup (`deleteMarkupBackward`):
 /// one level of it taken away (a later item's mark becomes spaces first).
@@ -825,7 +819,7 @@ pub fn indent_lines(text: &str, anchor: usize, head: usize, indent: bool) -> Opt
     let mut edits = Vec::new();
     for r in &ls[first_li..=last_li] {
         if indent {
-            if multi && r.is_empty() {
+            if multi && text[r.clone()].trim().is_empty() {
                 continue;
             }
             edits.push((r.start..r.start, unit.to_string()));
@@ -1456,6 +1450,10 @@ mod tests {
         rbuf.apply(c.range, &c.insert, (c.anchor, c.head), Instant::now());
         assert_eq!(rbuf.text, "  alpha\n  beta\ngamma\n");
         assert_eq!((rbuf.anchor, rbuf.head), (gamma_start + 4, 4));
+
+        // A line of blanks only stays as it is, as an empty one does.
+        let c = indent_lines("a\n \nb\n", 0, 5, true).unwrap();
+        assert_eq!((c.range, c.insert.as_str()), (0..4, "  a\n \n  "));
 
         // 4-space note outdent, partial-indent outdent, tab-to-2-space outdent, and no-op.
         let four = "- top\n    - sub\n        - deep\n";

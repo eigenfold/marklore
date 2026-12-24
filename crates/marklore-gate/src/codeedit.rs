@@ -143,6 +143,30 @@ pub(crate) fn code_body_box_unwrapped(child: AnyElement) -> gpui::Div {
 }
 
 impl Editor {
+    pub(crate) fn is_code_open(&self, path: &TextPath) -> bool {
+        self.modes.folds.code_open.contains(path)
+    }
+
+    pub(crate) fn set_code_open(&mut self, path: &TextPath, open: bool) -> bool {
+        if open {
+            self.modes.folds.code_open.insert(path.clone())
+        } else {
+            self.modes.folds.code_open.remove(path)
+        }
+    }
+
+    pub(crate) fn is_code_wrapped(&self, path: &TextPath) -> bool {
+        !self.modes.folds.code_unwrapped.contains(path)
+    }
+
+    pub(crate) fn set_code_wrapped(&mut self, path: &TextPath, wrapped: bool) -> bool {
+        if wrapped {
+            self.modes.folds.code_unwrapped.remove(path)
+        } else {
+            self.modes.folds.code_unwrapped.insert(path.clone())
+        }
+    }
+
     /// Editable body renderer for a `Block::Raw { kind: RawKind::Code }` block.
     pub(crate) fn code_renderer(&self, this: &Entity<Editor>, path: &TextPath) -> Option<CodeBox> {
         let cb = self.doc.code_at(path)?;
@@ -344,6 +368,39 @@ impl Editor {
         true
     }
 
+    /// Tab and Shift+Tab in a code block: one indent put in at the caret or
+    /// before each selected line, or taken off those lines, by the rule of
+    /// the Source view, with the indent the block has.
+    pub(crate) fn indent_code(&mut self, back: bool, cx: &mut Context<Self>) {
+        let path = self.caret.path.clone();
+        let Some(cb) = self.doc.code_at(&path) else { return };
+        let head = self.caret.at;
+        let anchor = match &self.anchor {
+            Some(a) if a.path != path => return,
+            Some(a) => a.at,
+            None => head,
+        };
+        let change = if back || anchor != head {
+            crate::sourceedit::indent_lines(&cb.text, anchor, head, !back)
+        } else {
+            let unit = crate::sourceedit::indent_unit_of(&cb.text);
+            let at = head + unit.len();
+            Some(crate::sourceedit::Change { range: head..head, insert: unit.to_string(), anchor: at, head: at })
+        };
+        let Some(change) = change else { return };
+        let mut text = cb.text;
+        text.replace_range(change.range, &change.insert);
+        let snap = self.snapshot();
+        if !self.doc.set_code_text(&path, &text) {
+            return;
+        }
+        self.push_undo(snap);
+        let block = path.block;
+        self.anchor = self.anchor.is_some().then(|| Caret { path: path.clone(), at: change.anchor });
+        self.caret = Caret { path, at: change.head };
+        self.edited(block, cx);
+    }
+
     /// Shift+Enter / Mod-Enter in a code block: leaves it into a new paragraph
     /// right after it (Electron's `exitCode`).
     pub(crate) fn exit_code(&mut self, cx: &mut Context<Self>) {
@@ -370,6 +427,49 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tab and Shift+Tab in code, each taken back by one undo.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn tab_indents_code_at_the_caret_or_by_selected_lines() {
+        let block = |body: &str| format!("- one\n\n```python\n{body}\n```\n");
+        for (body, anchor, head, back, want, want_anchor, want_head) in [
+            // At the caret: two spaces, or the indent the block has.
+            ("def f():\n", None, 9, false, "def f():\n  ", None, 11),
+            ("a\n    b", None, 1, false, "a    \n    b", None, 5),
+            ("a\n\tb", None, 0, false, "\ta\n\tb", None, 1),
+            // Every selected line that is not blank, the selection on the same text.
+            ("a1\n\nb1\nc", Some(1), 5, false, "  a1\n\n  b1\nc", Some(3), 9),
+            ("a1\n  \nb1", Some(7), 0, false, "  a1\n  \n  b1", Some(11), 2),
+            ("abc", Some(1), 2, false, "  abc", Some(3), 4),
+            // Back: one indent off the caret's line, or off the selected ones.
+            ("a\n    b", None, 7, true, "a\nb", None, 3),
+            ("  a\n  b", Some(2), 7, true, "a\nb", Some(0), 3),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), &block(body), &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        let path = TextPath::top(1);
+                        let place = |at: usize| Caret { path: path.clone(), at };
+                        e.move_to(place(anchor.unwrap_or(head)), false, cx);
+                        if anchor.is_some() {
+                            e.move_to(place(head), true, cx);
+                        }
+                        e.handle_tab(back, w, cx);
+                        assert_eq!(e.doc.code_at(&path).unwrap().text, want, "{body:?}");
+                        assert_eq!(e.anchor.as_ref().map(|a| a.at), want_anchor, "{body:?}");
+                        assert_eq!(e.caret, place(want_head), "{body:?}");
+                        e.undo(&crate::editor::Undo, w, cx);
+                        assert_eq!(e.doc.save(), block(body));
+                    });
+                })
+                .unwrap();
+        }
+    }
 
     fn assert_valid_spans(code: &str, spans: &[CodeSpan]) {
         let mut prev_end = 0usize;

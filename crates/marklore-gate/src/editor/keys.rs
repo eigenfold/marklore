@@ -105,7 +105,7 @@ impl Editor {
                 self.close_frontmatter_source_quiet();
             }
             if self.raw_block_open.as_ref().is_some_and(|p| !self.doc.is_local_raw_block(p) || self.caret.path != *p) {
-                self.clear_raw_block_open();
+                self.leave_raw_block();
             }
             if self.math_edit.open.as_ref().is_some_and(|m| !self.doc.is_math_display(m) || self.caret.path != *m) {
                 self.close_math_quiet();
@@ -476,6 +476,9 @@ impl Editor {
         self.leave_cells_for(true);
         if self.caret.path.cell.is_some() {
             return self.next_cell(!back, cx);
+        }
+        if self.doc.is_code(&self.caret.path) && !self.touches_raw_html_slot() {
+            return self.indent_code(back, cx);
         }
         let in_raw_or_code = self.doc.is_code(&self.caret.path)
             || self.doc.is_frontmatter(&self.caret.path)

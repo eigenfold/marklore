@@ -1,6 +1,6 @@
 //! Horizontal scrollbar (`8 px` lane, `2 px` inset -> `4 px` pill thumb)
-//! matching Electron's `style.css` / `tables.css` for wide tables and
-//! unwrapped code blocks.
+//! matching Electron's `style.css` / `tables.css` for wide tables, wide
+//! display formulas and unwrapped code blocks.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -195,6 +195,12 @@ thread_local! {
 #[cfg(feature = "shot")]
 pub(crate) fn snapshot(key: &str) -> Option<HScrollSnapshot> {
     SHOT_HSCROLL.with(|m| m.borrow().get(key).cloned())
+}
+
+/// The bar of the first element whose key begins with `prefix`.
+#[cfg(all(test, feature = "shot"))]
+pub(crate) fn snapshot_with_prefix(prefix: &str) -> Option<HScrollSnapshot> {
+    SHOT_HSCROLL.with(|m| m.borrow().iter().find(|(k, _)| k.starts_with(prefix)).map(|(_, s)| s.clone()))
 }
 
 #[cfg(feature = "shot")]
@@ -401,7 +407,8 @@ impl RenderOnce for HScrollbar {
     }
 }
 
-/// Wraps a wide table's inner rows with a persistent horizontal `ScrollHandle`
+/// Wraps a wide table's inner rows (or a wide display formula, which has no
+/// `clip`) with a persistent horizontal `ScrollHandle`
 /// and an `8 px` `HScrollbar` directly underneath, preserving `TableHits::clip`
 /// on the table viewport bounds (excluding the scrollbar lane).
 #[derive(IntoElement)]

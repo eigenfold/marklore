@@ -927,6 +927,25 @@ impl Document {
         Some((p.block, p.block + 1, delta))
     }
 
+    /// The source of the footnote definition at `p` closes: what was typed
+    /// below its first paragraph becomes part of it (see
+    /// `footnotes::indented_def`). A definition that is as the file holds it
+    /// keeps its bytes. `true` if it changed.
+    pub fn close_footnote_def(&mut self, p: &TextPath) -> bool {
+        if !self.is_footnote_def(p) || self.matching_slot(p.block).is_some() {
+            return false;
+        }
+        let Some(Block::Raw { source, .. }) = self.node_mut(p) else {
+            return false;
+        };
+        let Some(closed) = crate::footnotes::indented_def(source) else {
+            return false;
+        };
+        *source = closed;
+        self.refresh_ref_defs();
+        true
+    }
+
     fn raw_block_flat(&self, p: &TextPath) -> Option<Flat> {
         if !self.is_open_raw_block(p) {
             return None;
@@ -1407,9 +1426,12 @@ impl Document {
         if self.is_code(p) || self.is_frontmatter(p) || self.is_open_raw_block(p) || self.is_math_display(p) {
             let Some(mut f) = self.flat(p) else { return caret.clone() };
             let at = caret.at.min(f.text.len());
-            f.insert(at, "\n");
+            // A new line of code begins with the blanks of the line it leaves.
+            let blanks = if self.is_code(p) { crate::codeblock::leading_blanks(&f.text, at) } else { "" };
+            let line_break = format!("\n{blanks}");
+            f.insert(at, &line_break);
             self.set_flat(p, &f);
-            return Caret { path: p.clone(), at: at + 1 };
+            return Caret { path: p.clone(), at: at + line_break.len() };
         }
         if matches!(p.steps.last(), Some(Step::Quote(_))) {
             return self.enter_in_quote(caret);

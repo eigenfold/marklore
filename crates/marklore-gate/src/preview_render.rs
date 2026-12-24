@@ -672,18 +672,9 @@ fn render_preview_block_node(
         }
         Block::MathDisplay { tex } => {
             if let Some(f) = crate::textblock::formula(ctx.formulas, tex, true) {
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
+                let id = format!("preview-math:{}:{path:?}", ctx.note_path.display());
+                crate::formula::display_formula(f, style, max_width, id)
                     .py(px(f32::from(style.size) * 0.125))
-                    .child(crate::formula::formula_element(
-                        f,
-                        f32::from(style.size),
-                        true,
-                        style.color,
-                        style.cjk.clone(),
-                    ))
                     .into_any_element()
             } else {
                 crate::formula::render_math_error_block(tex, style)

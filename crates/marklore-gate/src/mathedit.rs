@@ -15,7 +15,7 @@ use gpui::{
 use marklore_core::edit::{Caret, Flat, TextPath};
 
 use crate::editor::Editor;
-use crate::formula::formula_element;
+use crate::formula::display_formula;
 use crate::textblock::{TextBlock, formula};
 
 #[derive(Default)]
@@ -82,7 +82,7 @@ impl Editor {
         this: &Entity<Editor>,
         path: &TextPath,
         tex: &str,
-        _window: &Window,
+        max_width: Pixels,
     ) -> AnyElement {
         let s = &self.style;
         let pal = math_editor_palette_for(crate::theme::current());
@@ -192,13 +192,8 @@ impl Editor {
                 .min_h(px(f32::from(s.size) * s.line_height))
                 .into_any_element()
         } else if let Some(f) = formula(&self.formulas, shown_tex, true) {
-            div()
-                .w_full()
-                .flex()
-                .justify_center()
-                .items_center()
-                .child(formula_element(f, f32::from(s.size), true, s.color, s.cjk.clone()))
-                .into_any_element()
+            let id = format!("math:{}:{path:?}", self.table_hits.scope_id());
+            display_formula(f, s, max_width, id).into_any_element()
         } else {
             crate::formula::render_math_error_block(shown_tex, &s)
         };
@@ -390,6 +385,7 @@ impl Editor {
         if let Some(open) = &self.math_edit.open {
             if uses_pop || *open != self.caret.path || !self.doc.is_math_display(open) {
                 let old = self.math_edit.open.take().unwrap();
+                self.drop_blank_math_lines(&old);
                 self.remeasure_block_keeping_reading_line(old.block);
                 self.active = None;
             }
@@ -426,6 +422,15 @@ impl Editor {
     }
 
     pub(crate) fn close_math_quiet(&mut self) {
+        if let Some(old) = self.math_edit.open.clone() {
+            self.drop_blank_math_lines(&old);
+        }
+        self.close_math_as_it_is();
+    }
+
+    /// Closes the source without a change to its text: undo and redo put a
+    /// note back whole.
+    pub(crate) fn close_math_as_it_is(&mut self) {
         self.math_edit.pressed = None;
         if let Some(old) = self.math_edit.open.take() {
             self.remeasure_block_keeping_reading_line(old.block);
@@ -433,10 +438,35 @@ impl Editor {
         }
     }
 
+    /// The formula at `path` closes: its blank lines go, outside history as
+    /// the redrawing of an inline formula, so that it reads back as a formula.
+    fn drop_blank_math_lines(&mut self, path: &TextPath) {
+        if !self.doc.close_math_display(path) {
+            return;
+        }
+        self.caret = crate::editor::sanitize_caret(&self.doc, self.caret.clone());
+        self.anchor = self.anchor.take().map(|a| crate::editor::sanitize_caret(&self.doc, a));
+        self.bump_rev_keep_redo();
+        self.undo.sync_block(&self.doc, path.block, self.doc_rev());
+    }
+
+    /// The note's text as it is once the formula open in its place has
+    /// closed; `None` when that changes nothing.
+    pub(crate) fn pending_open_math_text(&self) -> Option<String> {
+        let open = self.math_edit.open.as_ref()?;
+        let tex = self.doc.math_display_tex(open)?;
+        if marklore_core::mathblock::without_blank_lines(tex) == tex {
+            return None;
+        }
+        let mut closed = self.doc.clone();
+        closed.close_math_display(open).then(|| closed.save())
+    }
+
     pub(crate) fn close_math_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.math_edit.open.take() else {
             return;
         };
+        self.drop_blank_math_lines(&open);
         self.remeasure_block_keeping_reading_line(open.block);
         self.anchor = None;
         self.stored_marks = None;
@@ -604,5 +634,127 @@ mod tests {
         assert_ne!(l.text_ink, d.text_ink);
         assert_ne!(l.delim_muted, d.delim_muted);
         assert_ne!(l.err_ink, d.err_ink);
+    }
+
+    /// Typed in its place or in its box: blank lines stay while the formula
+    /// is open, are not in the text saved meanwhile and go when it closes.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn blank_lines_of_a_formula_go_when_it_closes_or_is_saved() {
+        use crate::settings::FormulaEditMode;
+        use gpui::EntityInputHandler as _;
+
+        let source = "Before.\n\n$$\na\n$$\n\nAfter.\n";
+        let saved = "Before.\n\n$$\na\nb\n$$\n\nAfter.\n";
+        let path = TextPath::top(1);
+        let settings = crate::settings::current();
+        for mode in [FormulaEditMode::Inline, FormulaEditMode::Popover] {
+            let in_place = mode == FormulaEditMode::Inline;
+            let mut next = settings.clone();
+            next.formula_edit = mode;
+            crate::settings::set(next);
+            let mut cx = gpui::TestAppContext::single();
+            let (ed, vcx) = cx.add_window_view(|_, cx| {
+                let style = crate::editor::state_tests::test_style();
+                Editor::from_text("blank-lines.md".into(), source.to_string(), None, style, "test", 100, Default::default(), cx)
+            });
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                e.set_mode(crate::modes::Mode::Edit, w, cx);
+                if in_place {
+                    e.move_to(Caret { path: path.clone(), at: 1 }, false, cx);
+                    assert!(e.is_math_open(&path));
+                    e.paste_text("\n\nb", cx);
+                    assert_eq!(e.doc.math_display_tex(&path), Some("a\n\nb"));
+                } else {
+                    assert!(e.open_math_display(path.clone(), None, cx));
+                }
+            }));
+            if !in_place {
+                let input = vcx.update(|_, cx| ed.read(cx).math_pop_input()).expect("the box is open");
+                vcx.update(|w, cx| input.update(cx, |v, cx| v.replace_text_in_range(Some(0..1), "a\n\nb", w, cx)));
+            }
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                assert_eq!(e.note_text(), saved, "saved while it is open");
+                e.move_to(Caret { path: TextPath::top(0), at: 0 }, false, cx);
+                assert_eq!(e.doc.save(), saved);
+                assert!(e.has_changes());
+                e.undo(&crate::editor::Undo, w, cx);
+                assert_eq!(e.doc.save(), source);
+                e.redo(&crate::editor::Redo, w, cx);
+                assert_eq!(e.doc.save(), saved);
+            }));
+        }
+        crate::settings::set(settings);
+    }
+
+    /// In the note, in Read mode and in a footnote: a long formula scrolls to
+    /// its end by its bar, which a press on does not open it; a formula that
+    /// fits has no bar.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_formula_wider_than_the_column_scrolls_sideways_everywhere() {
+        use crate::modes::Mode;
+        use crate::rawdraw::hscroll::{snapshot, snapshot_with_prefix};
+        use gpui::Modifiers;
+
+        let long = vec!["a"; 120].join("+");
+        let text = format!(
+            "Words[^n].\n\n$$\n{long}\n$$\n\nMore.\n\n$$\nx=1\n$$\n\n[^n]: Note.\n\n    $$\n    {long}\n    $$\n"
+        );
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let style = crate::editor::state_tests::test_style();
+            Editor::from_text("wide-formula.md".into(), text, None, style, "test", 100, Default::default(), cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1000.0), px(900.0)));
+        let (wide, fits) = (TextPath::top(1), TextPath::top(3));
+        let key = |vcx: &mut gpui::VisualTestContext, path: &TextPath| {
+            vcx.update(|_, cx| format!("math:{}:{path:?}", ed.read(cx).table_hits.scope_id()))
+        };
+        let (wide_key, fits_key) = (key(&mut *vcx, &wide), key(&mut *vcx, &fits));
+
+        for mode in [Mode::Read, Mode::Edit] {
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(mode, w, cx)));
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+            let bar = snapshot(&wide_key).expect("the bar is painted");
+            assert!(bar.shown && bar.max_x > 100.0, "{mode:?}: {bar:?}");
+            assert!(snapshot(&fits_key).is_none(), "{mode:?}");
+            if mode == Mode::Read {
+                let note = snapshot_with_prefix("preview-math:wide-formula.md:").expect("the footnote's bar is painted");
+                assert!(note.shown && note.max_x > 100.0, "{note:?}");
+            }
+        }
+
+        let thumb = snapshot(&wide_key).and_then(|s| s.thumb).expect("a thumb").center();
+        let m = Modifiers::default();
+        vcx.simulate_mouse_move(thumb, None, m);
+        vcx.simulate_mouse_down(thumb, MouseButton::Left, m);
+        vcx.run_until_parked();
+        vcx.simulate_mouse_move(point(thumb.x + px(3000.0), thumb.y), MouseButton::Left, m);
+        vcx.simulate_mouse_up(point(thumb.x + px(3000.0), thumb.y), MouseButton::Left, m);
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        let bar = snapshot(&wide_key).unwrap();
+        assert!((bar.offset_x - bar.max_x).abs() < 1.0, "scrolled to the end: {bar:?}");
+        let opened = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let e = ed.read(cx);
+                e.on_math_pop_display(&wide) || e.is_math_open(&wide)
+            })
+        };
+        assert!(!opened(&mut *vcx));
+
+        let at = vcx.update(|_, cx| {
+            let e = ed.read(cx);
+            let hits = e.math_edit.hits.borrow();
+            let b = hits.iter().rev().find(|(p, _)| *p == wide).expect("the formula is painted").1;
+            point(b.center().x, b.top() + px(8.0))
+        });
+        vcx.simulate_mouse_move(at, None, m);
+        vcx.simulate_click(at, m);
+        vcx.run_until_parked();
+        assert!(opened(&mut *vcx));
     }
 }

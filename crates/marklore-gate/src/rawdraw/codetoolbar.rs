@@ -931,13 +931,17 @@ impl RenderOnce for CodeCard {
             SHOT_MENU.with(|m| *m.borrow_mut() = None);
         }
 
-        let (wrap, state_collapsed, hscroll, picker_open, diff_bg_cache) = {
+        let (state_wrap, state_collapsed, hscroll, picker_open, diff_bg_cache) = {
             let st = state.read(cx);
             (st.wrap, st.collapsed, st.hscroll.clone(), st.picker.is_some(), st.diff_bg.clone())
         };
         let collapsed_pref = match &editor {
             Some(ed) => !ed.read(cx).is_code_open(&path),
             None => state_collapsed,
+        };
+        let wrap = match &editor {
+            Some(ed) => ed.read(cx).is_code_wrapped(&path),
+            None => state_wrap,
         };
         let copied = copy_state.read(cx).copied;
         let lang_label = display_lang_label(&cb.params);
@@ -1102,23 +1106,22 @@ impl RenderOnce for CodeCard {
                 .active(move |s| s.bg(p.code_toolbar_press_bg))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, window, cx| {
-                    let now_wrap = st_wrap.update(cx, |st, _| {
-                        st.wrap = !st.wrap;
+                    st_wrap.update(cx, |st, _| {
+                        st.wrap = !wrap;
                         if st.wrap {
                             st.hscroll.set_offset(point(px(0.0), px(0.0)));
                         }
-                        st.wrap
                     });
                     if let Some(ed) = &ed_wrap {
                         let key = crate::motion::FoldKey::Code(path_wrap.clone());
                         ed.update(cx, |e, cx| {
+                            e.set_code_wrapped(&path_wrap, !wrap);
                             crate::motion::fold_cancel(cx.entity_id(), &key);
                             crate::motion::fold_clear_open_height(cx.entity_id(), &key);
                             e.remeasure_doc_block(block_ix);
                             cx.notify();
                         });
                     } else {
-                        let _ = now_wrap;
                         window.refresh();
                     }
                 })

@@ -783,6 +783,7 @@ impl Editor {
             None
         };
         if order.is_some() && is_multi_row_paste(parsed_cells.as_deref()) {
+            self.show_toast(marklore_core::i18n::t("表格正在排序，先恢复原始顺序再粘贴多行"), cx);
             return true;
         }
         self.checkpoint_isolated();
@@ -1105,6 +1106,32 @@ mod tests {
         assert_eq!(cells[2][1].text, "1");
         assert_eq!(cells[3][0].text, "X");
         assert_eq!(cells[3][1].text, "X");
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn several_rows_pasted_into_a_sorted_table_say_why_they_stay_out() {
+        let source = "| N | M |\n| --- | --- |\n| 3 | c |\n| 1 | a |\n| 2 | b |\n";
+        let rows = "| A | B |\n| --- | --- |\n| x | y |\n";
+        let mut cx = gpui::TestAppContext::single();
+        for sorted in [true, false] {
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        if sorted {
+                            e.sort_table(&TextPath::top(0), 0, cx);
+                        }
+                        e.caret = Caret { path: TextPath { cell: Some((1, 0)), ..TextPath::top(0) }, at: 0 };
+                        e.paste_text(rows, cx);
+                        assert_eq!(e.img_insert.toast.is_some(), sorted);
+                        assert_eq!(e.doc.save() == source, sorted, "sorted: {sorted}");
+                    });
+                })
+                .unwrap();
+        }
     }
 
     /// Sorted by its first column the table shows 1, 2, 3, so the row shown

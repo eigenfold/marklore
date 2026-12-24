@@ -179,7 +179,7 @@ pub fn slice_for_preview<'a>(source: &'a str, anchor: Option<&str>) -> ScanResul
     }
 }
 
-fn fence_marker(line: &str) -> Option<(u8, usize)> {
+pub(crate) fn fence_marker(line: &str) -> Option<(u8, usize)> {
     let trimmed = line.trim_start_matches(' ');
     let lead_spaces = line.len() - trimmed.len();
     if lead_spaces > 3 {
@@ -200,7 +200,7 @@ fn fence_marker(line: &str) -> Option<(u8, usize)> {
     Some((first, count))
 }
 
-fn is_closing_fence(line: &str, ch: u8, min_len: usize) -> bool {
+pub(crate) fn is_closing_fence(line: &str, ch: u8, min_len: usize) -> bool {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 {
         return false;
