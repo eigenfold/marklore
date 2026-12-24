@@ -2173,7 +2173,9 @@ impl crate::shell::Shell {
             return;
         }
         status.checking = true;
-        status.error = None;
+        if !quiet {
+            status.error = None;
+        }
         cx.notify();
         let task = cx.background_executor().spawn(async move {
             let release = update::fetch_release();
@@ -2191,6 +2193,7 @@ impl crate::shell::Shell {
                     status.checking = false;
                     let msg = match result {
                         Ok(release) => {
+                            status.error = None;
                             status.set_release(release, writable);
                             match status.offer() {
                                 // Electron reports a found version after the start-up check;
@@ -2202,7 +2205,9 @@ impl crate::shell::Shell {
                         Err(error) => {
                             crate::log(&format!("update: check failed: {error}"));
                             // Nobody asked for a quiet check: the version row stays as it is.
-                            status.error = (!quiet).then(|| error.clone());
+                            if !quiet {
+                                status.error = Some(error.clone());
+                            }
                             (!quiet).then_some(error)
                         }
                     };
