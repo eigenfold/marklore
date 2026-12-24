@@ -2228,7 +2228,7 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
         .child(div().flex_1().min_w_0().h_full().child(strip_el))
         .children(temporary_el)
         .when(has_note, |d| {
-            d.children(crate::modes::mode_switch(shell.editor(), cx).map(|el| {
+            d.children(crate::modes::mode_switch(shell.editor(), window, cx).map(|el| {
                 div()
                     .relative()
                     .flex_none()

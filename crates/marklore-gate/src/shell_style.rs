@@ -2,7 +2,7 @@
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use gpui::{App, BoxShadow, Font, FontFallbacks, Hsla, Styled, font, point, px};
+use gpui::{App, BoxShadow, Font, FontFallbacks, Hsla, Styled, TextRun, Window, font, point, px};
 use marklore_core::font_catalog::{
     FAMILY_SANS_SC, UI_MACOS_STACK, UI_WINDOWS_FALLBACKS, UI_WINDOWS_LATIN,
 };
@@ -130,6 +130,19 @@ pub(crate) fn tabular_nums() -> gpui::FontFeatures {
     static TNUM: std::sync::LazyLock<gpui::FontFeatures> =
         std::sync::LazyLock::new(|| font_features(&[(*b"tnum", 1)]));
     TNUM.clone()
+}
+
+/// Width one line of chrome text takes in a row: whole pixels, rounded up as its element does.
+pub(crate) fn chrome_text_width(text: &'static str, step: typography::TypeStep, window: &Window, cx: &App) -> f32 {
+    let run = TextRun {
+        len: text.len(),
+        font: Font { weight: step.weight, ..ui_font(cx) },
+        color: crate::theme::palette().ink,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    f32::from(window.text_system().shape_line(text.into(), px(step.size), &[run], None).width.ceil())
 }
 
 /// Chrome typography scale (`DESIGN.md` §4).
