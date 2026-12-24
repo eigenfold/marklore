@@ -1623,10 +1623,44 @@ mod tests {
                             assert_eq!(e.doc.save(), source, "{typed:?} {commit}");
                             assert_eq!(e.caret, Caret { path: first.clone(), at: 3 }, "{typed:?} {commit}");
                             assert!(e.undo.past.is_empty(), "{typed:?} {commit}");
+                            assert!(!e.is_dirty(), "{typed:?} {commit}");
                         }
                     });
                 })
                 .unwrap();
+        }
+    }
+
+    /// An empty formula box is no change of the note; leaving the tab or
+    /// closing the window takes in what is typed in it.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn leaving_with_the_formula_box_open_keeps_what_is_typed() {
+        use marklore_core::edit::{Caret, TextPath};
+        let source = "one\n";
+        for (typed, saved) in [("", source), ("x", "one\n\n$$\nx\n$$\n")] {
+            for leave in [Editor::leave_tab, Editor::commit_before_leaving] {
+                let mut cx = gpui::TestAppContext::single();
+                let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+                let window = cx.windows().last().copied().unwrap();
+                window
+                    .update(&mut cx, |_, w, cx| {
+                        ed.update(cx, |e, cx| {
+                            e.set_mode(crate::modes::Mode::Edit, w, cx);
+                            e.move_to(Caret { path: TextPath::top(0), at: 3 }, false, cx);
+                            Action::Math.run(e, w, cx);
+                            assert_eq!(e.note_text(), source);
+                            assert!(!e.has_changes());
+                            let input = e.math_pop.as_ref().expect("the box is open").input.clone();
+                            input.update(cx, |input, _| input.buf.text = typed.into());
+                            leave(e, w, cx);
+                            assert!(e.math_pop.is_none(), "{typed:?}");
+                            assert_eq!(e.note_text(), saved);
+                            assert_eq!(e.is_dirty(), saved != source);
+                        });
+                    })
+                    .unwrap();
+            }
         }
     }
 
@@ -1654,6 +1688,7 @@ mod tests {
                             e.undo(&crate::editor::Undo, w, cx);
                         }
                         assert_eq!(e.doc.save(), source, "{typed:?} {commit}");
+                        assert!(!e.is_dirty(), "{typed:?} {commit}");
                     }
                 });
             })

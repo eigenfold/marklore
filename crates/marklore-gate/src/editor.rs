@@ -735,6 +735,7 @@ impl Editor {
     pub(crate) fn note_peek(&self) -> Option<&Entity<crate::linkpreview::NotePeek>> { self.note_peek.as_ref() }
     pub(crate) fn leave_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_image_box(cx);
+        self.leave_math_pop(window, cx);
         self.end_source_composition(cx);
         self.close_editing_tools(window, cx);
         self.close_ctx_menu(false, window, cx);
@@ -2512,6 +2513,7 @@ impl Editor {
     /// Takes what is typed in an open field into the note before its tab or window closes.
     pub(crate) fn commit_before_leaving(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave_image_box(cx);
+        self.leave_math_pop(window, cx);
         self.commit_prop_edit(false, window, cx);
     }
 

@@ -197,6 +197,11 @@ impl Editor {
     pub(crate) fn pending_math_note_text(&self) -> Option<String> {
         let pop = self.math_pop.as_ref()?;
         let typed = pop.draft.borrow();
+        // Left empty, the formula goes again: the note is as it was before it.
+        if pop.fresh && pop.empty_restores_made && typed.trim().is_empty() {
+            let before = pop.undo_before.as_ref().or(pop.made.as_ref())?;
+            return Some(self.undo.snapshot_text(before, &mut self.doc.clone()));
+        }
         apply_pending_math_to_doc(
             &self.doc,
             &pop.target,
@@ -205,6 +210,14 @@ impl Editor {
             pop.fresh,
             pop.empty_restores_made,
         )
+    }
+
+    /// Before the tab, the view or the window is left: the box takes in what is typed.
+    pub(crate) fn leave_math_pop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.math_pop.as_ref().is_some_and(|p| p.input_focus.is_focused(window)) {
+            window.focus(&self.focus, cx);
+        }
+        self.finish_math_pop(true, cx);
     }
 
     /// Whether the press at `at` of `path` lands on the formula being edited.
@@ -521,6 +534,9 @@ impl Editor {
                 self.bump_rev_follow_shadow();
                 self.undo.sync_block(&self.doc, block, self.doc_rev());
             }
+            if had_made {
+                self.refresh_dirty(&self.doc.save());
+            }
             self.remeasure_block_keeping_reading_line(block);
             self.active = None;
             cx.notify();
@@ -539,7 +555,6 @@ impl Editor {
         self.caret = made.caret;
         self.anchor = made.anchor;
         self.active = None;
-        self.refresh_dirty(&self.doc.save());
         if old_len != self.doc.blocks.len() {
             self.edited_span(0, old_len, cx);
         } else {
@@ -547,6 +562,7 @@ impl Editor {
             self.bump_rev_follow_shadow();
             cx.notify();
         }
+        self.refresh_dirty(&self.doc.save());
         // The whole note was selected: it holds for the revision set just now.
         if made.node_sel == Some(None) {
             self.set_node_sel(None);
