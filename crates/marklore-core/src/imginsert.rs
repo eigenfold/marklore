@@ -26,7 +26,7 @@ pub const MAX_CLIPBOARD_PIXELS: u64 = 40_000_000;
 pub const MAX_DROPPED_FILES: usize = 100;
 
 /// Allowed image extensions (lowercase, without leading dot).
-pub const ALLOWED_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "avif", "svg"];
+pub const ALLOWED_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];
 /// Allowed Markdown / text extensions for non-image drops (`desktop/files.mjs` `markdownPath`).
 pub const MARKDOWN_EXTS: &[&str] = &["md", "markdown", "mdown", "mkd", "txt"];
 
@@ -195,9 +195,9 @@ pub fn import_image_bytes(
 pub fn import_image(note_path: &Path, source: &Path) -> Result<ImportedImage, String> {
     let _ = check_saved_note(note_path)?;
     let real = fs::canonicalize(source)
-        .map_err(|_| t("请选择 PNG、JPEG、GIF、WebP、BMP、AVIF 或 SVG 图片").to_string())?;
+        .map_err(|_| t("请选择 PNG、JPEG、GIF、WebP、BMP 或 SVG 图片").to_string())?;
     let Some(ext) = normalized_image_ext(&real) else {
-        return Err(t("请选择 PNG、JPEG、GIF、WebP、BMP、AVIF 或 SVG 图片").to_string());
+        return Err(t("请选择 PNG、JPEG、GIF、WebP、BMP 或 SVG 图片").to_string());
     };
     let meta = fs::metadata(&real)
         .map_err(|_| t("文件过大（上限 32 MB）或不是普通文件").to_string())?;
@@ -490,13 +490,15 @@ mod tests {
 
     #[test]
     fn extension_and_classification_helpers() {
-        for ext in ["png", "PNG", "jpg", "JPEG", "gif", "webp", "bmp", "avif", "svg"] {
+        for ext in ["png", "PNG", "jpg", "JPEG", "gif", "webp", "bmp", "svg"] {
             assert!(is_image_path(Path::new(&format!("dir/file.{ext}"))), "{ext}");
         }
         for ext in ["md", "markdown", "mdown", "mkd", "txt", "MD"] {
             assert!(is_markdown_path(Path::new(&format!("dir/note.{ext}"))), "{ext}");
             assert!(!is_image_path(Path::new(&format!("dir/note.{ext}"))), "{ext}");
         }
+        // AVIF cannot be shown, so it is not taken.
+        assert!(!is_image_path(Path::new("dir/file.avif")));
         assert!(!is_image_path(Path::new("dir/file.exe")));
         assert!(!is_markdown_path(Path::new("dir/file.pdf")));
     }
@@ -528,12 +530,14 @@ mod tests {
             "图片类型不支持或超过 32 MB"
         );
 
-        let bad_file = dir.join("bad.tiff");
-        fs::write(&bad_file, b"abc").unwrap();
-        assert_eq!(
-            import_image(&note, &bad_file).unwrap_err(),
-            "请选择 PNG、JPEG、GIF、WebP、BMP、AVIF 或 SVG 图片"
-        );
+        for name in ["bad.tiff", "bad.avif"] {
+            let bad_file = dir.join(name);
+            fs::write(&bad_file, b"abc").unwrap();
+            assert_eq!(
+                import_image(&note, &bad_file).unwrap_err(),
+                "请选择 PNG、JPEG、GIF、WebP、BMP 或 SVG 图片"
+            );
+        }
 
         // Over 32 MB
         let big_file = dir.join("big.png");
