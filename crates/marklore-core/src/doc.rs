@@ -519,6 +519,17 @@ impl Document {
         1
     }
 
+    /// Makes the top-level block at `p` a new one, its hidden definitions
+    /// right after it; a nested path changes nothing.
+    pub(crate) fn drop_origin(&mut self, p: &crate::edit::TextPath) {
+        if p.steps.is_empty()
+            && let Some(entry) = self.blocks.get_mut(p.block)
+        {
+            let origin = entry.origin.take();
+            self.rescue_hidden_defs(origin, p.block + 1);
+        }
+    }
+
     /// Removes the block at `p` as `remove_text_block` does. When that takes
     /// a whole top-level block, its slot and place go into `lost`, which stays
     /// in the order the blocks had.

@@ -797,11 +797,7 @@ pub fn apply_input_rule(doc: &mut Document, caret: &Caret, typed_len: usize) -> 
         }
         Match::DisplayMath => {
             doc.replace_block_with(p, vec![Block::MathDisplay { tex: String::new() }]);
-            if p.steps.is_empty() {
-                if let Some(entry) = doc.blocks.get_mut(p.block) {
-                    entry.origin = None;
-                }
-            }
+            doc.drop_origin(p);
             Some(RuleResult { caret: Caret { path: p.clone(), at: 0 }, lo: top, old_hi: top + 1 })
         }
         Match::BulletList { marker } => {

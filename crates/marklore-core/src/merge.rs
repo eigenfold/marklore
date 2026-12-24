@@ -2780,6 +2780,29 @@ mod tests {
     }
 
     #[test]
+    fn turning_a_lifted_paragraph_into_a_formula_and_back_keeps_its_definition() {
+        use crate::edit::{Caret, TextPath};
+        for eol in ["\n", "\r\n"] {
+            let src = "- [r]: /url\n  A\n\n[go][r]".replace('\n', eol);
+            let mut doc = crate::Document::open(&src);
+            let path = TextPath { block: 0, steps: vec![Step::List(0, 0)], cell: None };
+            let lifted = doc.outdent(&Caret { path, at: 0 }).unwrap();
+            let empty = doc.delete_range(&lifted.path, 0, 1);
+            let typed = doc.insert_text(&empty, "$$ ");
+            let rule = crate::rules::apply_input_rule(&mut doc, &typed, 1).unwrap();
+            assert_eq!(rule.caret, Caret { path: TextPath::top(0), at: 0 });
+            doc.insert_text(&rule.caret, "x");
+            assert_eq!(doc.save().replace("\r\n", "\n"), "$$\nx\n$$\n\n[r]: /url\n\n[go][r]");
+
+            let mut doc = crate::Document::open(&src);
+            doc.blocks[0].block = Block::MathDisplay { tex: String::new() };
+            assert!(doc.empty_math_display(&TextPath::top(0)));
+            doc.insert_text(&Caret { path: TextPath::top(0), at: 0 }, "B");
+            assert_saved_link(&doc, &"B\n\n[r]: /url\n\n[go][r]".replace('\n', eol), "/url");
+        }
+    }
+
+    #[test]
     fn a_table_between_edited_items_keeps_a_link_without_text() {
         use crate::edit::{Caret, TextPath};
         for (src, after, want) in [
