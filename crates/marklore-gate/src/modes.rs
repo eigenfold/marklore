@@ -605,6 +605,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> std::time::Duration {
         let undo_flipped = undo.is_some_and(|u| self.record_source_undo(u, || view.text().to_string()));
+        self.clear_find_navigated();
         apply(view);
         let toolbar_flipped = self.modes.mirror_source_toolbar(view.toolbar_state());
         self.source_text_followed(cx);
@@ -666,6 +667,7 @@ impl Editor {
     /// active pane follows.
     pub(crate) fn source_caret_moved(&mut self, toolbar: (usize, bool), cx: &mut Context<Self>) {
         let toolbar_flipped = self.modes.mirror_source_toolbar(toolbar);
+        self.clear_find_navigated();
         self.seal_source_undo();
         let pane_flipped = self.source_pane_used();
         if (toolbar_flipped && (self.modes.is_source() || self.is_split_shown())) || pane_flipped {
@@ -827,6 +829,7 @@ impl Editor {
             self.modes.edits_pending_since = None;
             self.modes.sync_echo_guard.set(true);
             self.clear_image_on_history(cx);
+            self.clear_find_navigated();
             self.replace_whole_document_text_from_source(&target, cx);
             self.modes.last_synced_doc_rev = self.doc_rev();
             self.modes.sync_echo_guard.set(false);

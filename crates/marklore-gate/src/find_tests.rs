@@ -1003,6 +1003,62 @@ mod suite {
         });
     }
 
+    /// Closing the bar selects the match stepped to, unless the caret was moved or
+    /// text typed in the source since: then both the caret and the page stay.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn closing_the_bar_leaves_a_caret_moved_in_the_source_where_it_is() {
+        use gpui::{EntityInputHandler as _, VisualTestContext};
+
+        let text: String = (0..200).map(|i| format!("line {i} needle\n\n")).collect();
+        let far = text.find("line 150 ").unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let style = crate::editor::state_tests::test_style();
+            Editor::from_text("find.md".into(), text.as_str().into(), None, style, "test", 100, Default::default(), cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Source, w, cx)));
+        vcx.run_until_parked();
+        let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+        let place = |vcx: &mut VisualTestContext| src.read_with(vcx, |s, _| (s.buf.sel(), s.top_line()));
+        let step = |vcx: &mut VisualTestContext| {
+            vcx.update(|w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.reveal_find_match_at("needle", None, w, cx);
+                    e.step_find(true, w, cx);
+                })
+            });
+            vcx.run_until_parked();
+        };
+        let close = |vcx: &mut VisualTestContext| {
+            vcx.update(|w, cx| ed.update(cx, |e, cx| e.close_find(w, cx)));
+            vcx.run_until_parked();
+        };
+
+        step(&mut *vcx);
+        close(&mut *vcx);
+        let second = text.match_indices("needle").nth(1).unwrap().0;
+        assert_eq!(place(&mut *vcx).0, second..second + "needle".len());
+
+        for what in ["moved", "typed", "undone"] {
+            step(&mut *vcx);
+            vcx.update(|w, cx| {
+                src.update(cx, |s, cx| match what {
+                    "moved" => s.go(far, false, cx),
+                    "typed" => s.replace_text_in_range(None, "new ", w, cx),
+                    _ => s.edit_history(false, cx),
+                })
+            });
+            vcx.run_until_parked();
+            let here = place(&mut *vcx);
+            let caret = if what == "typed" { far + "new ".len() } else { far };
+            assert_eq!(here.0, caret..caret, "{what}");
+            close(&mut *vcx);
+            assert_eq!(place(&mut *vcx), here, "{what}");
+        }
+    }
+
     /// Every field that hands its text to a host (insert form, code language): the host
     /// reads the field, which must not happen while the field handles the key.
     #[cfg(feature = "shot")]
