@@ -376,7 +376,8 @@ mod tests {
     fn an_image_alone_on_its_line_goes_to_another_gap_of_the_note() {
         let src = "Start  \n\n![A](a.png)\n\n_One_\n\n\n* End\n";
         check(src, image(1, &[], 0), Gap::in_note(0), "![A](a.png)\n\nStart  \n\n_One_\n\n\n* End\n");
-        check(src, image(1, &[], 0), Gap::in_note(3), "Start  \n\n_One_\n\n\n* End\n\n![A](a.png)\n");
+        check(src, image(1, &[], 0), Gap::in_note(3), "Start  \n\n_One_\n\n\n![A](a.png)\n\n* End\n");
+        check(src, image(1, &[], 0), Gap::in_note(4), "Start  \n\n_One_\n\n\n* End\n\n![A](a.png)\n");
     }
 
     #[test]
@@ -416,6 +417,9 @@ mod tests {
             "<details open>\n<summary>S</summary>\n\n_One_ [x][r]\n\n[r]: /u\n\n__Two__\n\n![A](a.png)\n\n</details>\n\nEnd\n");
         check("<details open>\n<summary>S</summary>\n\n![A](a.png)\n\n[r]: /u\n\n</details>\n\n[x][r]\n", image(0, &[1], 0), Gap::in_note(1),
             "<details open>\n<summary>S</summary>\n\n[r]: /u\n\n</details>\n\n![A](a.png)\n\n[x][r]\n");
+        // Below a heading and above the definition written right under it.
+        check("<details open>\n<summary>S</summary>\n\n_One_ [x][r]\n\n![A](a.png)\n\n# H\n[r]: /u\n</details>\n", image(0, &[2], 0), in_fold(0, &[], 3),
+            "<details open>\n<summary>S</summary>\n\n_One_ [x][r]\n\n# H\n\n![A](a.png)\n\n[r]: /u\n</details>\n");
     }
 
     #[test]
@@ -429,6 +433,19 @@ mod tests {
         let note = "ROW\n\n\n<details open>\n<summary>S</summary>\n\n_One_\n\n</details>\n".replace("ROW", row);
         check(&note, image(0, &[], 0), in_fold(1, &[], 1),
             "![B](b.png)\n\n\n<details open>\n<summary>S</summary>\n\n_One_\n\n![A](a.png)\n\n</details>\n");
+    }
+
+    #[test]
+    fn an_image_leaves_a_fold_past_text_edited_before() {
+        for eol in ["\n", "\r\n"] {
+            let src = FOLD_WITH_IMAGE.replace("\n\n\n* End", "\n\n* End").replace('\n', eol);
+            let mut doc = Document::open(&src);
+            let inside = crate::edit::Caret { path: image(1, &[3], 0).line, at: 1 };
+            doc.insert_text(&inside, "-");
+            moved(&doc, &image(1, &[2], 0), &Gap::in_note(2)).expect("a move").apply(&mut doc);
+            let expected = "Start  \n\n<details open>\n<summary>S</summary>\n\n_One_\n\n__T-wo__\n\n</details>\n\n![A](a.png)\n\n* End\n";
+            assert_eq!(doc.save(), expected.replace('\n', eol));
+        }
     }
 
     #[test]
