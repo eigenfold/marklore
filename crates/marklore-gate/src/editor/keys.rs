@@ -69,8 +69,7 @@ impl Editor {
         self.checkpoint(Kind::Deleting);
         let block = self.caret.path.block;
         if self.caret.at > 0 {
-            let f = self.flat();
-            let prev = f.prev(self.caret.at);
+            let prev = crate::words::grapheme_prev(&self.flat().text, self.caret.at);
             self.caret = self.doc.delete_range(&self.caret.path, prev, self.caret.at);
             return self.edited(block, cx);
         }
@@ -192,7 +191,7 @@ impl Editor {
         let block = self.caret.path.block;
         let f = self.flat();
         if self.caret.at < f.text.len() {
-            let next = f.next(self.caret.at);
+            let next = crate::words::grapheme_next(&f.text, self.caret.at);
             self.caret = self.doc.delete_range(&self.caret.path, self.caret.at, next);
             return self.edited(block, cx);
         }
@@ -586,7 +585,12 @@ impl Editor {
                 }
             }
         }
-        let next = if forward { (at < f.text.len()).then(|| f.next(at)) } else { (at > 0).then(|| f.prev(at)) };
+        // One visible character (grapheme cluster), as Backspace and Delete take.
+        let next = if forward {
+            (at < f.text.len()).then(|| crate::words::grapheme_next(&f.text, at))
+        } else {
+            (at > 0).then(|| crate::words::grapheme_prev(&f.text, at))
+        };
         match next {
             Some(n) => self.move_to(Caret { path: self.caret.path.clone(), at: n }, select, cx),
             None => {
@@ -1339,5 +1343,41 @@ impl EntityInputHandler for Editor {
         let (bounds, lay) = self.active.as_ref()?;
         let at = lay.index_for(p - bounds.origin);
         Some(Self::to_utf16(&self.flat().text, at))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shift+Right, Left, Backspace and Delete each take a whole emoji with
+    /// its skin tone.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn arrows_backspace_and_delete_take_one_visible_character() {
+        let thumbs = "\u{1F44D}\u{1F3FD}";
+        let n = thumbs.len();
+        let source = format!("a{thumbs}{thumbs}b\n");
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), &source, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    e.move_to(Caret { path: TextPath::top(0), at: 1 }, false, cx);
+                    e.step(true, true, cx);
+                    assert_eq!((e.anchor.as_ref().map(|a| a.at), e.caret.at), (Some(1), 1 + n));
+                    e.move_to(Caret { path: TextPath::top(0), at: 1 + 2 * n }, false, cx);
+                    e.step(false, false, cx);
+                    assert_eq!(e.caret.at, 1 + n);
+                    e.delete_back(cx);
+                    assert_eq!(e.doc.save(), format!("a{thumbs}b\n"));
+                    assert_eq!(e.caret.at, 1);
+                    e.delete_forward(cx);
+                    assert_eq!(e.doc.save(), "ab\n");
+                });
+            })
+            .unwrap();
     }
 }
