@@ -130,9 +130,13 @@ impl Action {
         e.finish_math_pop(true, cx);
         e.focus_toolbar_target(window, cx);
         e.close_color_picker(false, window, cx);
+        if matches!(self, Code | Math) && e.toolbar_source().is_none() {
+            e.select_whole_note_text();
+        }
         match self {
             Inline(BubbleAction::Link) => {
-                if !e.open_link_box(window, cx) {
+                // The whole note takes a new link (the form), not the one at the caret.
+                if e.node_selection() == Some(None) || !e.open_link_box(window, cx) {
                     e.open_toolbar_form(FormKind::Link, window, cx);
                 }
                 return;
@@ -308,6 +312,20 @@ impl Editor {
         cx.notify();
     }
 
+    /// The whole note (Ctrl+A) as the selection of its text from the first
+    /// letter to the last, for Code and Math, which take the selected text
+    /// into a new block instead of putting an empty one in place of the note.
+    fn select_whole_note_text(&mut self) {
+        if self.node_selection() == Some(None)
+            && let Some((a, b)) = self.whole_note_text_range()
+        {
+            self.clear_node_sel();
+            self.anchor = Some(a);
+            self.caret = b;
+            self.active = None;
+        }
+    }
+
     fn toolbar_range(&self) -> (Caret, Caret) {
         if self.node_selection() == Some(None)
             && let Some(r) = self.whole_note_text_range()
@@ -459,6 +477,20 @@ impl Editor {
     pub(super) fn insert_toolbar_link(&mut self, label: &str, dest: &str, cx: &mut Context<Self>) {
         let (a, b) = self.toolbar_range();
         let snap = self.snapshot();
+        // Over several blocks, or the whole note, the link goes on the text
+        // there and no text is replaced.
+        let whole = self.node_selection() == Some(None);
+        if whole || a.path != b.path {
+            if marklore_core::rules::set_link_selection(&mut self.doc, &a, &b, dest) {
+                self.stored_marks = None;
+                self.push_undo(snap);
+                self.edited_span(a.path.block, b.path.block + 1, cx);
+                if whole {
+                    self.set_node_sel(None);
+                }
+            }
+            return;
+        }
         self.take_selection();
         let start = self.caret.clone();
         self.caret = self.doc.insert_text(&start, label);
@@ -501,6 +533,9 @@ impl Editor {
                     || self.doc.is_local_raw_block(&self.caret.path)
                     || self.doc.is_math_display(&self.caret.path)))
         {
+            return;
+        }
+        if self.toggle_format_in_cells(marklore_core::rules::FormatMark::Code, cx) {
             return;
         }
         let sel = if whole {

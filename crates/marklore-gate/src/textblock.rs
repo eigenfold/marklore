@@ -1968,13 +1968,13 @@ impl BlockLayout {
         if end { l.range.end } else { l.range.start }
     }
 
-    /// The offset one line up or down from `at` at the same x, if that line
-    /// is in this block, and whether it belongs to that line's end (a wrap
-    /// offset ends one line and starts the next: landing at the target
-    /// line's end keeps the caret on that line, as in Chromium).
-    pub fn vertical(&self, at: usize, down: bool, upstream: bool) -> Option<(usize, bool)> {
+    /// The offset one line up or down from `at` at the same x (`goal_x`, the
+    /// column kept from the first press, else `at`'s), if that line is in this
+    /// block, and whether it belongs to that line's end (a wrap offset ends one
+    /// line and starts the next: landing there keeps it on that line, as in Chromium).
+    pub fn vertical(&self, at: usize, down: bool, upstream: bool, goal_x: Option<Pixels>) -> Option<(usize, bool)> {
         let k = self.line_of(at, upstream);
-        let x = self.x_in_line(k, at);
+        let x = goal_x.unwrap_or_else(|| self.x_in_line(k, at));
         let target = if down { k + 1 } else { k.checked_sub(1)? };
         let l = self.lines.get(target)?;
         let to = self.index_for(point(x, l.top + px(1.0)));

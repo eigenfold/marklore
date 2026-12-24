@@ -254,6 +254,9 @@ pub struct Editor {
     pending_heading: Option<String>,
     pub(crate) heading_refine: Option<(TextPath, u8)>,
     pub(crate) stored_marks: Option<marklore_core::Marks>,
+    /// The column Up and Down keep (`vertical_x`), with the caret and the
+    /// note revision it is good for.
+    goal_x: Option<(Pixels, Caret, u64)>,
     pub(crate) bubble: crate::bubble::BubbleState,
     pub(crate) toolbar: toolbar::ToolbarState,
     pub(crate) color_picker: crate::colorpicker::ColorPickerState,
@@ -545,6 +548,7 @@ impl Editor {
             pending_heading: None,
             heading_refine: None,
             stored_marks: None,
+            goal_x: None,
             bubble: crate::bubble::BubbleState::new(cx),
             toolbar: toolbar::ToolbarState::default(),
             color_picker: crate::colorpicker::ColorPickerState::default(),
@@ -1586,6 +1590,7 @@ impl Editor {
         reveal: bool,
         cx: &mut Context<Self>,
     ) {
+        self.goal_x = None;
         if select {
             let Some((anchor, ab, aa, ta, _)) = self.compute_prospective_anchor(&caret.path, Some(caret.at)) else {
                 return;
@@ -1635,6 +1640,7 @@ impl Editor {
         });
         self.clear_index_focus();
         self.clear_pointer_competing_scroll();
+        self.goal_x = None;
         self.drag.gap_origin = None;
         self.drag.last_pos = press_pos;
         self.drag.follows_page = false;

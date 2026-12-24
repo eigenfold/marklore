@@ -1047,6 +1047,9 @@ impl Editor {
         {
             return;
         }
+        if self.toggle_format_in_cells(kind, cx) {
+            return;
+        }
         let sel = if whole { self.whole_note_text_range() } else { self.sel() };
         if let Some((s, e)) = sel {
             self.stored_marks = None;
@@ -1460,6 +1463,52 @@ mod tests {
         assert_eq!(step_style_menu_selection(3, Some(false), false), 2);
         assert_eq!(step_style_menu_selection(4, None, false), 0);
         assert_eq!(step_style_menu_selection(2, None, true), 6);
+    }
+
+    /// Link over two paragraphs, or over the whole note, puts the link on
+    /// their text and replaces none of it; Math over the whole note takes
+    /// the note's text instead of putting an empty formula in its place.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn link_and_math_over_several_blocks_or_the_whole_note_keep_its_text() {
+        use marklore_core::edit::{Caret, TextPath};
+        let source = "One **two**\n\nThree\n";
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    // From "ne" in the first paragraph to the end of the second.
+                    e.move_to(Caret { path: TextPath::top(0), at: 1 }, false, cx);
+                    e.move_to(Caret { path: TextPath::top(1), at: 5 }, true, cx);
+                    assert!(e.insert_link_at_caret("label", "https://a.example", cx));
+                    assert_eq!(e.doc.save(), "O[ne **two**](https://a.example)\n\n[Three](https://a.example)\n");
+                    e.undo(&crate::editor::Undo, w, cx);
+                    assert_eq!(e.doc.save(), source);
+                    // The whole note (Ctrl+A).
+                    e.move_to(e.caret.clone(), false, cx);
+                    e.set_node_sel(None);
+                    assert!(e.insert_link_at_caret("", "https://b.example", cx));
+                    assert_eq!(e.doc.save(), "[One **two**](https://b.example)\n\n[Three](https://b.example)\n");
+                    assert_eq!(e.node_selection(), Some(None));
+                    e.undo(&crate::editor::Undo, w, cx);
+                    assert_eq!(e.doc.save(), source);
+                    e.move_to(e.caret.clone(), false, cx);
+                    e.set_node_sel(None);
+                    Action::Math.run(e, w, cx);
+                    assert!(
+                        e.doc.blocks.iter().any(|b| matches!(
+                            &b.block,
+                            marklore_core::Block::MathDisplay { tex } if tex.contains("two") && tex.contains("Three")
+                        )),
+                        "{}",
+                        e.doc.save()
+                    );
+                });
+            })
+            .unwrap();
     }
 
     #[cfg(feature = "shot")]

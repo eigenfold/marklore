@@ -227,17 +227,21 @@ impl Editor {
             }));
             return true;
         }
+        // The whole note (Ctrl+A) is painted over its text, as bold is.
+        let whole = self.node_selection() == Some(None);
         if !self.can_format()
             || self.marked.is_some()
             || self.modal_dialog.is_some()
             || self.link_box.is_some()
-            || self.doc.is_code(&self.caret.path)
-            || self.doc.is_frontmatter(&self.caret.path)
-            || self.doc.is_math_display(&self.caret.path)
+            || (!whole
+                && (self.doc.is_code(&self.caret.path)
+                    || self.doc.is_frontmatter(&self.caret.path)
+                    || self.doc.is_math_display(&self.caret.path)))
         {
             return false;
         }
-        let Some((s, e)) = self.sel() else { return false };
+        let sel = if whole { self.whole_note_text_range() } else { self.sel() };
+        let Some((s, e)) = sel else { return false };
         let normalized = match color {
             Some(raw) => {
                 let Some(hex) = validate_hex_color(raw) else {
@@ -257,6 +261,9 @@ impl Editor {
         if let Some(hex) = normalized {
             self.color_picker.set_remembered(kind, hex);
         }
+        if changed && whole {
+            self.set_node_sel(None);
+        }
         if !changed {
             cx.notify();
         }
@@ -270,7 +277,10 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if (self.toolbar_source().is_none() && (!self.can_format() || self.sel().is_none())) || self.has_l3_modal() {
+        let whole = self.node_selection() == Some(None);
+        if (self.toolbar_source().is_none() && (!self.can_format() || (self.sel().is_none() && !whole)))
+            || self.has_l3_modal()
+        {
             return;
         }
         if self.color_picker.open.as_ref().is_some_and(|o| o.kind == kind) {
@@ -860,5 +870,49 @@ mod tests {
         assert_eq!(step_picker_tab(PickerFocus::Swatch(0), 3, 1), PickerFocus::Input);
         assert_eq!(step_picker_tab(PickerFocus::Swatch(0), 3, -1), PickerFocus::Clear);
         assert_eq!(step_picker_tab(PickerFocus::Clear, 3, 0), PickerFocus::Swatch(3));
+    }
+
+    #[test]
+    #[cfg(feature = "shot")]
+    fn the_whole_note_takes_highlight_and_text_colour_and_stays_selected() {
+        use marklore_core::edit::{Caret, TextPath};
+        // The note painted from its first to its last letter, as a selection would be.
+        let painted = |src: &str, kind: PaintKind, color: Option<&str>| {
+            let mut doc = marklore_core::Document::open(src);
+            let end = doc.flat(&TextPath::top(1)).unwrap().text.len();
+            let (s, e) = (Caret { path: TextPath::top(0), at: 0 }, Caret { path: TextPath::top(1), at: end });
+            assert!(apply_paint_selection(&mut doc, &s, &e, kind, color));
+            doc.save()
+        };
+        let src = "One\n\nTwo\n";
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), src, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    e.move_to(e.caret.clone(), false, cx);
+                    e.set_node_sel(None);
+                    // The button.
+                    assert!(e.apply_paint(PaintKind::Highlight, Some("#ffeb3b"), cx));
+                    let highlighted = painted(src, PaintKind::Highlight, Some("#ffeb3b"));
+                    assert_eq!(e.doc.save(), highlighted);
+                    assert_eq!(e.node_selection(), Some(None));
+                    // The picker.
+                    let anchor = Bounds::new(point(px(0.0), px(0.0)), size(px(20.0), px(20.0)));
+                    e.open_color_picker(PaintKind::Color, anchor, w, cx);
+                    assert!(e.color_picker.open.is_some());
+                    assert!(e.pick_color_and_close(Some("#e53935"), w, cx));
+                    let coloured = painted(&highlighted, PaintKind::Color, Some("#e53935"));
+                    assert_eq!(e.doc.save(), coloured);
+                    assert_eq!(e.node_selection(), Some(None));
+                    // Removing the colour.
+                    assert!(e.apply_paint(PaintKind::Color, None, cx));
+                    assert_eq!(e.doc.save(), painted(&coloured, PaintKind::Color, None));
+                    assert_eq!(e.node_selection(), Some(None));
+                });
+            })
+            .unwrap();
     }
 }

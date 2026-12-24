@@ -659,6 +659,29 @@ impl Editor {
         true
     }
 
+    /// Bold, italic, strike or code with cells selected: toggled over the
+    /// whole text of every selected cell in one undo step, on when any of it
+    /// lacks the mark and off when all of it has it; the cells stay
+    /// selected. `false` when no cells are selected.
+    pub(crate) fn toggle_format_in_cells(&mut self, kind: marklore_core::rules::FormatMark, cx: &mut Context<Self>) -> bool {
+        let Some(sel) = self.valid_cell_sel() else { return false };
+        let order = self.sorted_order(&sel.table);
+        let places: Vec<TextPath> = selected_written_rows(&sel, order.as_deref())
+            .into_iter()
+            .flat_map(|r| sel.cols().map(move |c| (r, c)))
+            .map(|rc| sel.cell(rc))
+            .collect();
+        let snap = self.snapshot();
+        if marklore_core::rules::toggle_format_places(&mut self.doc, &places, kind) {
+            self.undo.isolated(snap);
+            self.stored_marks = None;
+            self.edited(sel.table.block, cx);
+            let still_sorted = self.sorted_order(&sel.table).is_some();
+            self.cells.sel = post_sorted_edit_selection(sel, order.is_some(), still_sorted);
+        }
+        true
+    }
+
     /// Up or Down out of a table's first or last row as shown: a gap cursor
     /// before or after it when no paragraph, heading or code is there
     /// (`cellVert`, `GapCursor.valid`); typing there starts a paragraph.
@@ -1102,6 +1125,56 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    /// Bold goes on when one selected cell lacks it and off when all have it;
+    /// code likewise; each is one undo step and the cells stay selected.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn formats_toggle_over_the_whole_text_of_the_selected_cells() {
+        use marklore_core::rules::FormatMark;
+        let source = "| A | B |\n| --- | --- |\n| **x** | y |\n| z | w |\n";
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    let rect = CellRect { table: TextPath::top(0), anchor: (1, 0), head: (1, 1) };
+                    // Whether every letter of the cell has the mark.
+                    let all = |e: &Editor, row: usize, col: usize, kind: FormatMark| {
+                        let f = e.doc.flat(&in_cell(&TextPath::top(0), row, col)).unwrap();
+                        !f.text.is_empty()
+                            && (1..=f.text.len()).all(|at| {
+                                let m = f.marks_at(at);
+                                match kind {
+                                    FormatMark::Strong => m.strong,
+                                    FormatMark::Code => m.code,
+                                    _ => unreachable!(),
+                                }
+                            })
+                    };
+                    e.select_cells(rect.clone(), cx);
+                    e.toggle_format(FormatMark::Strong, cx);
+                    assert!(all(e, 1, 0, FormatMark::Strong) && all(e, 1, 1, FormatMark::Strong));
+                    assert!(!all(e, 2, 0, FormatMark::Strong));
+                    assert_eq!(e.cells.sel, Some(rect.clone()));
+                    e.toggle_format(FormatMark::Strong, cx);
+                    assert!(!all(e, 1, 0, FormatMark::Strong) && !all(e, 1, 1, FormatMark::Strong));
+                    assert_eq!(e.cells.sel, Some(rect.clone()));
+                    e.toggle_code(cx);
+                    assert!(all(e, 1, 0, FormatMark::Code) && all(e, 1, 1, FormatMark::Code));
+                    assert_eq!(e.cells.sel, Some(rect.clone()));
+                    e.undo(&crate::editor::Undo, w, cx);
+                    assert!(!all(e, 1, 0, FormatMark::Code) && !all(e, 1, 1, FormatMark::Code));
+                    e.undo(&crate::editor::Undo, w, cx);
+                    e.undo(&crate::editor::Undo, w, cx);
+                    assert_eq!(e.doc.save(), source);
+                    assert_eq!(e.cells.sel, Some(rect));
+                });
+            })
+            .unwrap();
     }
 
     #[test]

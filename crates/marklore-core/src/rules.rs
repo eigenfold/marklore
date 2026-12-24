@@ -176,7 +176,14 @@ pub fn toggle_format_selection(doc: &mut Document, a: &Caret, b: &Caret, kind: F
     if s == e {
         return false;
     }
-    let paths: Vec<TextPath> = (s.path.block..=e.path.block)
+    let spans = selected_spans(doc, s, e);
+    toggle_format_spans(doc, &spans, kind)
+}
+
+/// The text places from `s` to `e` that take inline marks (not code, front
+/// matter, raw blocks or display math), each with its selected byte range.
+fn selected_spans(doc: &Document, s: &Caret, e: &Caret) -> Vec<(TextPath, Range<usize>)> {
+    (s.path.block..=e.path.block)
         .flat_map(|b| doc.places_in(b))
         .filter(|p| {
             *p >= s.path
@@ -186,15 +193,26 @@ pub fn toggle_format_selection(doc: &mut Document, a: &Caret, b: &Caret, kind: F
                 && !doc.is_local_raw_block(p)
                 && !doc.is_math_display(p)
         })
-        .collect();
-    if paths.is_empty() {
-        return false;
-    }
+        .filter_map(|p| {
+            let range = block_selection_slice(&doc.flat(&p)?, &p, s, e);
+            Some((p, range))
+        })
+        .collect()
+}
 
+/// Toggles `kind` over the whole text of each of `places` (the selected
+/// cells of a table), as `toggle_format_selection` does over a selection.
+pub fn toggle_format_places(doc: &mut Document, places: &[TextPath], kind: FormatMark) -> bool {
+    let spans: Vec<(TextPath, Range<usize>)> =
+        places.iter().filter_map(|p| Some((p.clone(), 0..doc.flat(p)?.text.len()))).collect();
+    toggle_format_spans(doc, &spans, kind)
+}
+
+fn toggle_format_spans(doc: &mut Document, spans: &[(TextPath, Range<usize>)], kind: FormatMark) -> bool {
     let mut add = false;
-    for p in &paths {
+    for (p, range) in spans {
         let Some(flat) = doc.flat(p) else { continue };
-        let range = block_selection_slice(&flat, p, s, e);
+        let range = range.clone();
         if range.start >= range.end {
             continue;
         }
@@ -215,9 +233,9 @@ pub fn toggle_format_selection(doc: &mut Document, a: &Caret, b: &Caret, kind: F
     }
 
     let mut changed = false;
-    for p in &paths {
+    for (p, range) in spans {
         let Some(mut flat) = doc.flat(p) else { continue };
-        let range = block_selection_slice(&flat, p, s, e);
+        let range = range.clone();
         let apply_range = if add {
             trim_ws_range(&flat.text, range)
         } else {
@@ -280,6 +298,18 @@ pub fn toggle_code_selection(doc: &mut Document, a: &Caret, b: &Caret) -> Option
         }
     }
     changed.then_some((new_s, new_e))
+}
+
+/// Links the text from `a` to `b` to `dest` in every place there that takes
+/// inline marks, replacing no text: a selection over several blocks, or the
+/// whole note, keeps its blocks and their marks.
+pub fn set_link_selection(doc: &mut Document, a: &Caret, b: &Caret, dest: &str) -> bool {
+    let (s, e) = ordered(a, b);
+    let mut changed = false;
+    for (p, range) in selected_spans(doc, s, e) {
+        changed |= doc.set_link(&p, range.start, range.end, dest, "");
+    }
+    changed
 }
 
 /// Wraps the single-block selection (or inserts `$x$` at an empty caret) as an
@@ -1215,6 +1245,19 @@ mod tests {
         let b = caret_at(&d, "second", true);
         assert!(toggle_format_selection(&mut d, &a, &b, FormatMark::Strike));
         assert_eq!(d.save(), "~~first~~\n\n~~second~~\n");
+    }
+
+    #[test]
+    fn a_link_over_several_blocks_goes_on_their_text_and_replaces_none() {
+        // The code block between keeps its text unlinked.
+        let mut d = Document::open("one **two**\n\n```\ncode\n```\n\n- three\n");
+        let a = caret_at(&d, "ne", false);
+        let b = caret_at(&d, "three", true);
+        assert!(set_link_selection(&mut d, &a, &b, "https://example.com"));
+        assert_eq!(
+            d.save(),
+            "o[ne **two**](https://example.com)\n\n```\ncode\n```\n\n- [three](https://example.com)\n"
+        );
     }
 
     #[test]

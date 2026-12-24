@@ -820,7 +820,7 @@ impl Editor {
     /// its first (down) or last line, as a browser keeps the column; its
     /// start or end when either is not painted.
     pub(crate) fn column_in(&self, next: &TextPath, down: bool) -> usize {
-        let x = self.active_layout().map(|(b, lay)| b.origin.x + lay.caret_rect(self.caret.at, self.upstream).origin.x);
+        let x = self.vertical_x();
         match (x, self.painted.get(next)) {
             (Some(x), Some((b, lay))) => {
                 let y: Pixels = if down { px(1.0) } else { (b.size.height - px(1.0)).max(px(1.0)) };
