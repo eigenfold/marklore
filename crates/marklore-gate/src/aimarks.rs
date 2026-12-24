@@ -1560,6 +1560,25 @@ impl Shell {
         }
     }
 
+    /// Ends the review shown in the tab `tab_id` when its note no longer holds
+    /// the text the proposal changes. The bar then offers to close the
+    /// proposal; the decisions made so far are kept, and so is the focus when
+    /// it was outside the review.
+    pub(crate) fn end_outdated_review(&mut self, tab_id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ed) = self.tabs.iter().find(|t| t.editor_id() == Some(tab_id)).and_then(|t| t.editor()) else {
+            return;
+        };
+        let proposals = self.ai_marks.proposals.read(cx);
+        if !proposals.is_reviewing(tab_id) || proposals.review_fits(&ed.read(cx).file_text()) {
+            return;
+        }
+        let elsewhere = window.focused(cx).filter(|focus| !proposals.review_holds(focus, cx));
+        self.leave_proposal_review(window, cx);
+        if let Some(focus) = elsewhere {
+            window.focus(&focus, cx);
+        }
+    }
+
     pub(crate) fn drop_proposal_tab(&mut self, tab_id: EntityId, cx: &mut Context<Self>) {
         self.ai_marks
             .proposals

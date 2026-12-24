@@ -791,6 +791,20 @@ impl Proposals {
         self.active.as_ref().is_some_and(|a| a.tab_id == tab_id)
     }
 
+    /// Whether the proposal under review still applies to `note_text`.
+    pub(crate) fn review_fits(&self, note_text: &str) -> bool {
+        self.active.as_ref().and_then(|a| self.proposal(&a.proposal_id)).is_none_or(|p| {
+            p.kind == ProposalKind::Note || proposals::locate_proposal(note_text, p).is_ok()
+        })
+    }
+
+    /// Whether `focus` belongs to something that closes with the review.
+    pub(crate) fn review_holds(&self, focus: &FocusHandle, cx: &App) -> bool {
+        self.active.as_ref().is_some_and(|a| a.focus == *focus)
+            || self.reject_menu_focus == *focus
+            || self.reason_popup.as_ref().is_some_and(|r| r.input.read(cx).focus == *focus)
+    }
+
     pub(crate) fn active_tab_id(&self) -> Option<EntityId> {
         self.active.as_ref().map(|a| a.tab_id)
     }
@@ -2395,6 +2409,71 @@ mod tests {
         assert_eq!(state(vcx), (Some(0), Some(0), false));
         switch(vcx, 1);
         assert_eq!(state(vcx), (Some(1), Some(1), false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_review_ends_once_the_note_on_disk_no_longer_fits_the_proposal() {
+        use crate::watch::{Action, Batch, Change};
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-outdated-{}", std::process::id()));
+        let filler: String = (0..60).map(|i| format!("Filler {i}.\n\n")).collect();
+        let text = format!("Alpha line.\n\n{filler}Beta line.\n");
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, note) = note_with_proposals(
+            &mut cx,
+            &dir,
+            &text,
+            &[&[("Alpha line.", "Alpha revised."), ("Beta line.", "Beta revised.")]],
+        );
+        vcx.update(|_, cx| {
+            let editor = shell.read(cx).editor().unwrap().clone();
+            editor.update(cx, |ed, cx| {
+                ed.list.scroll_to(ListOffset { item_ix: 20, offset_in_item: px(0.0) });
+                cx.notify();
+            });
+        });
+        vcx.run_until_parked();
+        let id = vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let id = s.ai_marks.proposals.read(cx).list()[0].id.clone();
+                s.enter_proposal_review(&id, w, cx);
+                s.ai_marks.proposals.update(cx, |p, cx| p.stage_one(Verdict::Accept, None, false, cx));
+                id
+            })
+        });
+        vcx.run_until_parked();
+
+        // Another program writes the note, and the watcher reports it: whether the review is still
+        // open, and the note's text.
+        let change = |vcx: &mut gpui::VisualTestContext, text: &str| {
+            std::fs::write(&note, text).unwrap();
+            let changes = vec![Change { path: note.clone(), action: Action::Modified }];
+            vcx.update(|w, cx| {
+                shell.update(cx, |s, cx| s.on_disk_batch(Batch { changes, ..Default::default() }, w, cx));
+            });
+            vcx.run_until_parked();
+            vcx.update(|_, cx| {
+                let s = shell.read(cx);
+                (s.ai_marks.proposals.read(cx).active.is_some(), s.editor().unwrap().read(cx).file_text())
+            })
+        };
+        let fits = format!("{text}\nLast line.\n");
+        assert_eq!(change(vcx, &fits), (true, fits));
+        let changed = text.replace("Beta line.", "Gamma line.");
+        assert_eq!(change(vcx, &changed), (false, changed));
+
+        vcx.update(|w, cx| {
+            let s = shell.read(cx);
+            let editor = s.editor().unwrap();
+            let ed = editor.read(cx);
+            assert_eq!(ed.list.logical_scroll_top().item_ix, 20, "the note is where it was before the review");
+            assert!(s.note_focus_handles(cx)[0].is_focused(w));
+            let p = s.ai_marks.proposals.read(cx);
+            assert!(p.has_bar_for_tab(editor.entity_id(), Some(&ed.file)));
+            assert!(p.note_decision(&id) == Some(Verdict::Accept), "the decision made is kept");
+        });
 
         let _ = std::fs::remove_dir_all(&dir);
     }

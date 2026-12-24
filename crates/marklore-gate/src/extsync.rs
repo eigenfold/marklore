@@ -1470,6 +1470,7 @@ impl Shell {
             }
             Decision::Missing | Decision::Unreadable(_) => {}
         }
+        self.end_outdated_review(id, window, cx);
         if let Some(msg) = toast {
             self.show_toast(msg, false, cx);
         }
@@ -1542,6 +1543,7 @@ impl Shell {
                     _ => c.disk,
                 };
                 reload_keeping_place(&ed, text, window, cx);
+                shell.end_outdated_review(id, window, cx);
                 shell.restore_focus(window, cx);
                 cx.notify();
             });
