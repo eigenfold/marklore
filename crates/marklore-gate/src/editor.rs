@@ -254,9 +254,9 @@ pub struct Editor {
     pending_heading: Option<String>,
     pub(crate) heading_refine: Option<(TextPath, u8)>,
     pub(crate) stored_marks: Option<marklore_core::Marks>,
-    /// The column Up and Down keep (`vertical_x`), with the caret and the
-    /// note revision it is good for.
-    goal_x: Option<(Pixels, Caret, u64)>,
+    /// The column Up and Down keep (`vertical_x`), with the place of the text
+    /// column, the caret and the note revision it is good for.
+    goal_x: Option<(Pixels, (Pixels, Pixels), Caret, u64)>,
     pub(crate) bubble: crate::bubble::BubbleState,
     pub(crate) toolbar: toolbar::ToolbarState,
     pub(crate) color_picker: crate::colorpicker::ColorPickerState,

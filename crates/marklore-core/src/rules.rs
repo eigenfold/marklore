@@ -1261,6 +1261,20 @@ mod tests {
     }
 
     #[test]
+    fn a_link_over_several_blocks_leaves_out_addresses_and_reads_back() {
+        let mut d = Document::open("see <https://x.org>\n\n- mail <a@b.org> now\n");
+        let a = caret_at(&d, "see", false);
+        let b = caret_at(&d, "now", true);
+        assert!(set_link_selection(&mut d, &a, &b, "c.md"));
+        let saved = d.save();
+        assert_eq!(saved, "[see ](c.md)<https://x.org>\n\n- [mail ](c.md)<a@b.org>[ now](c.md)\n");
+        let again = Document::open(&saved);
+        for p in d.text_paths() {
+            assert_eq!(again.flat(&p).unwrap().link_ranges(), d.flat(&p).unwrap().link_ranges());
+        }
+    }
+
+    #[test]
     fn toggle_code_and_stored_marks_match_electron() {
         let mut d = Document::open("hello world\n");
         let a = caret_at(&d, "world", false);
