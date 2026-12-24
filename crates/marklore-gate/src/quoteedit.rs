@@ -849,9 +849,11 @@ impl Editor {
     /// Whether a gap cursor can sit immediately before (`!after`) or after (`after`)
     /// `path`: valid only beside a container/note edge or another non-text block,
     /// walking out through enclosing containers as ProseMirror `GapCursor.valid` does.
-    pub(crate) fn has_valid_block_gap(&self, path: &TextPath, after: bool) -> bool {
-        if !self.editable
-            || (!after && matches!(path.steps.last(), Some(Step::Details(0))))
+    pub(crate) fn has_valid_block_gap(&self, path: &TextPath, after: bool) -> bool { self.editable && self.block_gap_fits(path, after) }
+
+    /// `has_valid_block_gap` for the note alone, in every view.
+    pub(crate) fn block_gap_fits(&self, path: &TextPath, after: bool) -> bool {
+        if (!after && matches!(path.steps.last(), Some(Step::Details(0))))
             || matches!(self.doc.node(path), None | Some(Block::Paragraph(_) | Block::Heading { .. }))
         {
             return false;
