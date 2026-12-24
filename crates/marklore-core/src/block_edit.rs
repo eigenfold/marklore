@@ -279,6 +279,29 @@ impl Document {
         self.finish_table_placement(placed, original, carried)
     }
 
+    /// Puts `block`, made from their text, in the place of the top-level
+    /// `blocks`. Refuses, changing nothing, when that text leaves out
+    /// something there (a picture, raw HTML, a quote kept as source) or would
+    /// not read back as the one formula made from it.
+    pub fn place_over_blocks(&mut self, blocks: Range<usize>, block: Block) -> Option<TextPath> {
+        let left_out = self.leaf_paths().iter().any(|p| {
+            blocks.contains(&p.block)
+                && matches!(self.node(p), Some(Block::Raw { kind: RawKind::Html | RawKind::Quote, .. }))
+        }) || blocks
+            .clone()
+            .any(|i| self.copy_node_rendered(Some(&TextPath::top(i)), &|_| None).html.contains("<img "));
+        let broken = matches!(&block, Block::MathDisplay { tex } if !tex.is_empty())
+            && !crate::write::reads_as(&crate::write::write_block(&block), &block);
+        if left_out || broken {
+            return None;
+        }
+        let first = blocks.start;
+        let lost = blocks.clone().filter_map(|i| Some((self.blocks[i].origin?, first + 1))).collect();
+        self.blocks.splice(blocks, [Entry { block, origin: None }]);
+        self.restore_used_defs(lost, first);
+        Some(TextPath::top(first))
+    }
+
     /// Places `block` right after the block at `path` (a table's own block
     /// for a path in one of its cells), in that block's own container,
     /// replacing nothing. Refuses missing paths and insertions that cannot
@@ -713,6 +736,24 @@ mod tests {
         let inserted = doc.place_toolbar_block(&caret, rule, true).unwrap();
         assert_eq!(inserted, TextPath::top(1));
         assert_eq!(doc.save(), "## one \n\n---\n\n## two\n\nlast  \n");
+    }
+
+    #[test]
+    fn a_block_over_several_blocks_stands_alone_in_their_place() {
+        let formula = |tex: &str| Block::MathDisplay { tex: tex.into() };
+        let mut doc = Document::open("keep  \n\n# A\n\n- b\n\nkeep *too*\n");
+        assert_eq!(doc.place_over_blocks(1..3, formula("A\nb")), Some(TextPath::top(1)));
+        assert_eq!(doc.save(), "keep  \n\n$$\nA\nb\n$$\n\nkeep *too*\n");
+        // What the text leaves out may not go: a picture anywhere, raw HTML.
+        for source in ["a ![p](a.png)\n", "- a\n- ![p](a.png)\n", "| ![p](a.png) |\n| --- |\n", "<div>a</div>\n"] {
+            let mut doc = Document::open(source);
+            assert_eq!(doc.place_over_blocks(0..1, formula("a")), None, "{source}");
+            assert_eq!(doc.save(), source);
+        }
+        // Nor may a formula go in that a blank line would end.
+        let mut doc = Document::open("a\n\nb\n");
+        assert_eq!(doc.place_over_blocks(0..2, formula("a\n\nb")), None);
+        assert_eq!(doc.save(), "a\n\nb\n");
     }
 
     #[test]

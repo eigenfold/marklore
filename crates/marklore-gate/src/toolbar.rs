@@ -1511,6 +1511,122 @@ mod tests {
             .unwrap();
     }
 
+    /// Math over the whole note puts one formula with its text in place of
+    /// its blocks, whatever they are, which saves and reads back as one; one
+    /// undo step brings the note and the selection back. Where that text
+    /// leaves something out, nothing changes.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn math_over_the_whole_note_is_one_formula_in_place_of_its_blocks() {
+        for (source, saved) in [
+            ("# Title\n\ntext\n", "$$\nTitle\ntext\n$$\n"),
+            ("- a\n- b\n", "$$\na\nb\n$$\n"),
+            ("> q\n\nend\n", "$$\nq\nend\n$$\n"),
+            ("| A | B |\n| --- | --- |\n| 1 | 2 |\n\nend\n", "$$\nA\tB\n1\t2\nend\n$$\n"),
+            ("---\ntitle: T\n---\n\none\n\ntwo\n", "---\ntitle: T\n---\n\n$$\none\ntwo\n$$\n"),
+            ("one\n\n```rust\nlet a = 1;\n```\n\n$$\nx\n$$\n\ntwo\n", "$$\none\nlet a = 1;\nx\ntwo\n$$\n"),
+            ("text ![p](a.png) tail\n\nmore\n", "text ![p](a.png) tail\n\nmore\n"),
+            ("a\n\n<div>raw</div>\n\nb\n", "a\n\n<div>raw</div>\n\nb\n"),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        e.move_to(e.caret.clone(), false, cx);
+                        e.set_node_sel(None);
+                        Action::Math.run(e, w, cx);
+                        assert_eq!(e.doc.save(), saved);
+                        if saved == source {
+                            assert!(e.undo.past.is_empty(), "{source}");
+                        } else {
+                            let formulas = marklore_core::Document::open(saved)
+                                .blocks
+                                .iter()
+                                .filter(|b| matches!(b.block, Block::MathDisplay { .. }))
+                                .count();
+                            assert_eq!(formulas, 1, "{source}");
+                            e.undo(&crate::editor::Undo, w, cx);
+                            assert_eq!(e.doc.save(), source);
+                        }
+                        assert_eq!(e.node_selection(), Some(None), "{source}");
+                    });
+                })
+                .unwrap();
+        }
+    }
+
+    /// Paragraphs selected by hand make one formula too: no blank line, which
+    /// would end it, goes into it.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn math_over_selected_paragraphs_reads_back_as_one_formula() {
+        use marklore_core::edit::{Caret, TextPath};
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), "one\n\ntwo\n", &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    e.move_to(Caret { path: TextPath::top(0), at: 0 }, false, cx);
+                    e.move_to(Caret { path: TextPath::top(1), at: 3 }, true, cx);
+                    Action::Math.run(e, w, cx);
+                    let reopened = marklore_core::Document::open(&e.doc.save());
+                    let formulas: Vec<_> = reopened
+                        .blocks
+                        .iter()
+                        .filter_map(|b| match &b.block {
+                            Block::MathDisplay { tex } => Some(tex.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(formulas, ["one\ntwo"]);
+                });
+            })
+            .unwrap();
+    }
+
+    /// The Code form keeps the whole note selected until its block is really
+    /// put in: closed, or refused for a picture, it leaves all as it was.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn code_over_the_whole_note_takes_the_selection_only_with_its_block() {
+        use marklore_core::edit::{Caret, TextPath};
+        for (source, saved) in [
+            ("# Title\n\ntext\n", "```\nTitle\n\ntext\n```\n"),
+            ("```\nx\n```\n\n![p](a.png)\n", "```\nx\n```\n\n![p](a.png)\n"),
+        ] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        e.move_to(Caret { path: TextPath::top(0), at: 0 }, false, cx);
+                        e.set_node_sel(None);
+                        Action::Code.run(e, w, cx);
+                        assert!(e.toolbar.form.is_some());
+                        e.close_editing_tools(w, cx);
+                        assert_eq!(e.node_selection(), Some(None), "{source}");
+                        Action::Code.run(e, w, cx);
+                        e.submit_toolbar_form(w, cx);
+                        assert_eq!(e.doc.save(), saved);
+                        if saved != source {
+                            assert!(e.sel().is_some());
+                            e.undo(&crate::editor::Undo, w, cx);
+                            assert_eq!(e.doc.save(), source);
+                        }
+                        assert_eq!(e.node_selection(), Some(None), "{source}");
+                    });
+                })
+                .unwrap();
+        }
+    }
+
     #[cfg(feature = "shot")]
     #[test]
     fn characterize_style_menu_window_geometry_keys_and_click_away() {

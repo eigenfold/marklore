@@ -630,9 +630,9 @@ impl Editor {
                 self.insert_toolbar_link(label, &dest, cx);
             }
             Insert::Code { language } => {
-                let text = self.toolbar_selected_text(cx);
+                let text = self.toolbar_block_text(cx);
                 let (source, _) = markdown::code(&language, &text, "\n");
-                self.insert_toolbar_block(
+                let placed = self.insert_toolbar_block(
                     Block::Raw {
                         source,
                         kind: RawKind::Code,
@@ -640,7 +640,7 @@ impl Editor {
                     false,
                     cx,
                 );
-                if self.doc.is_code(&self.caret.path) && !text.is_empty() {
+                if placed.is_some() && self.doc.is_code(&self.caret.path) && !text.is_empty() {
                     self.anchor = Some(self.caret.clone());
                     self.caret.at = self.doc.flat(&self.caret.path).map_or(0, |f| f.text.len());
                 }
