@@ -872,9 +872,9 @@ mod tests {
     #[cfg(unix)]
     mod unix_curl_tests {
         use std::fs;
-        use std::io::Read;
-        use std::os::unix::fs::PermissionsExt;
+        use std::io::{Read, Write};
         use std::path::PathBuf;
+        use std::process::{Command, Stdio};
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::time::{Duration, Instant};
 
@@ -895,8 +895,17 @@ mod tests {
 
             fn write_script(&self, name: &str, body: &str) -> PathBuf {
                 let path = self.0.join(name);
-                fs::write(&path, body).unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                // Written by a shell of its own: a child that another test starts
+                // meanwhile would inherit our handle on the file, and a file open
+                // for writing cannot be run ("text file busy").
+                let mut shell = Command::new("/bin/sh")
+                    .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+                    .arg(&path)
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                shell.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+                assert!(shell.wait().unwrap().success());
                 path
             }
         }
@@ -1099,7 +1108,7 @@ printf 'world'
                 Duration::from_millis(250),
                 Duration::from_millis(250),
             );
-            assert!(matches!(res, Err(HttpError::Offline(_))));
+            assert!(matches!(res, Err(HttpError::Offline(_))), "{:?}", res.err());
             let hpid: u32 = fs::read_to_string(&pid_hdr).unwrap().trim().parse().unwrap();
             assert!(wait_until_dead(hpid), "curl child {hpid} stayed alive after header timeout");
         }

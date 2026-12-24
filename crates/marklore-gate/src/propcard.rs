@@ -2453,6 +2453,6 @@ mod tests {
         let first_edit = PropEdit::First;
         assert_eq!(apply_pending_prop_to_doc(&plain, &first_edit, "", "v"), None);
         let with_fm = apply_pending_prop_to_doc(&plain, &first_edit, "tags", "alpha").unwrap();
-        assert!(with_fm.starts_with("---\ntags: alpha\n---"), "got {with_fm:?}");
+        assert!(with_fm.starts_with("---\ntags: [alpha]\n---"), "got {with_fm:?}");
     }
 }
