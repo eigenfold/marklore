@@ -139,6 +139,9 @@ pub(crate) struct SourceEntry {
     doc_rev: u64,
     /// The first laid-out position can differ from the requested one near EOF.
     top: Cell<Option<ListOffset>>,
+    /// The source selection (anchor, head) as it opened: not moved, the way
+    /// back leaves the editing view's own.
+    sel: (usize, usize),
 }
 
 /// The undo step of one Source edit (`Editor::source_edited`): `old_len`
@@ -1089,6 +1092,68 @@ impl Editor {
         self.set_location_highlight(loc, true, cx);
     }
 
+    /// The editing view's selection (anchor, head) as offsets in the source `text`,
+    /// by the split's mapping (`cached_source_map`, no parse). `None` where it gives
+    /// no text place: a picture, table cells, a block or the whole note selected, a gap.
+    fn rich_sel_in_source(&self, text: &str) -> Option<(usize, usize)> {
+        if self.node_selection().is_some() || self.cells.sel.is_some() || self.image_owns_selection()
+            || self.block_gap.is_some() || self.quote_gap.is_some()
+        {
+            return None;
+        }
+        let (mapped, ranges) = self.cached_source_map();
+        if mapped.as_str() != text {
+            return None;
+        }
+        let offset = |c: &marklore_core::edit::Caret| {
+            let c = crate::editor::sanitize_caret(&self.doc, c.clone());
+            crate::editsplit::preview_path_range_to_source_range_with_ranges(&self.doc, text, &ranges, &c.path, c.at..c.at)
+                .filter(|r| r.is_empty())
+                .map(|r| r.start)
+        };
+        let head = offset(&self.caret)?;
+        Some((self.anchor.as_ref().map_or(Some(head), |a| offset(a))?, head))
+    }
+
+    /// Puts the source selection at `sel` (anchor, head) without moving the page,
+    /// and notes how the source opened.
+    fn enter_source(&mut self, sel: Option<(usize, usize)>, cx: &mut Context<Self>) {
+        let Some(src) = self.modes.source.clone() else { return };
+        let sel = src.update(cx, |s, cx| {
+            if let Some((anchor, head)) = sel {
+                s.buf.move_to(anchor, false);
+                s.buf.move_to(head, true);
+                cx.notify();
+            }
+            (s.buf.anchor, s.buf.head)
+        });
+        self.modes.source_entry = Some(SourceEntry { doc_rev: self.doc_rev(), top: Cell::new(None), sel });
+    }
+
+    /// Puts the editing view's selection where the source one (anchor, head in
+    /// `text`) stands, by the split's mapping, without moving the page; as it was
+    /// where an end falls on no text (a picture, a rule, a table's rows).
+    fn carry_source_sel(&mut self, text: &str, (anchor, head): (usize, usize), cx: &mut Context<Self>) {
+        let (mapped, ranges) = self.cached_source_map();
+        if mapped.as_str() != text {
+            return;
+        }
+        let caret = |at: usize| match crate::editsplit::source_range_to_preview_location_with_ranges(&self.doc, text, &ranges, at..at)? {
+            crate::editsplit::PreviewLocation::Text { path, range } => {
+                // The glyph found stands before `at` at a line's end: the caret goes after it.
+                let back = crate::editsplit::preview_path_range_to_source_range_with_ranges(&self.doc, text, &ranges, &path, range.start..range.start);
+                let flat = if back.is_some_and(|r| r.start >= at) { range.start } else { range.end };
+                Some(marklore_core::edit::Caret { path, at: flat })
+            }
+            crate::editsplit::PreviewLocation::Block { .. } => None,
+        };
+        let (Some(a), Some(h)) = (caret(anchor), caret(head)) else { return };
+        self.move_to_opts(a, false, false, false, cx);
+        if anchor != head {
+            self.move_to_opts(h, false, true, false, cx);
+        }
+    }
+
     /// Switches the note to `want` (the switch, `Ctrl+1/2/3`, `mode` in scripts).
     pub(crate) fn set_mode(&mut self, want: Mode, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_diff() && want == Mode::Edit { return; }
@@ -1120,13 +1185,14 @@ impl Editor {
         if from == Mode::Source {
             let Some(src) = self.modes.source.clone() else { return };
             let _ = self.commit_pending_source(cx);
-            let (text, source_top, byte) = {
+            let (text, source_top, byte, sel) = {
                 let s = src.read(cx);
-                (s.text().to_string(), s.list.logical_scroll_top(), s.top_offset())
+                (s.text().to_string(), s.list.logical_scroll_top(), s.top_offset(), (s.buf.anchor, s.buf.head))
             };
             self.adopt_text(&text, cx);
             let to = resolve(want, self.modes.rich_ok);
-            let top = if self.modes.source_entry.take().is_some_and(|entry| {
+            let entry = self.modes.source_entry.take();
+            let top = if entry.as_ref().is_some_and(|entry| {
                 entry.doc_rev == self.doc_rev() && entry.top.get().is_none_or(|top| top == source_top)
             }) {
                 // The rich list retains its block and exact sub-block offset
@@ -1148,6 +1214,9 @@ impl Editor {
             self.editable = d.rich_active;
             if self.editable {
                 self.clear_fm_card_caret_for_edit();
+                if to == Mode::Edit && entry.is_none_or(|e| e.doc_rev != self.doc_rev() || e.sel != sel) {
+                    self.carry_source_sel(&text, sel, cx);
+                }
             }
             if d.source_pane_shown {
                 self.modes.last_synced_doc_rev = self.doc_rev();
@@ -1189,6 +1258,8 @@ impl Editor {
                         self.commit_pending_source(cx);
                     }
                     self.leave_tab(window, cx);
+                    // Worked in the editing pane: its caret goes along.
+                    let carry = self.editable && self.modes.last_pane == crate::editsplit::ActivePane::Preview;
                     if !pending_src {
                         if self.editable
                             && (self.modes.last_pane == crate::editsplit::ActivePane::Preview
@@ -1199,9 +1270,10 @@ impl Editor {
                             self.sync_from_source(cx);
                         }
                     }
+                    let sel = self.modes.source.clone().filter(|_| carry).and_then(|s| self.rich_sel_in_source(s.read(cx).text()));
                     self.modes.mode = Mode::Source;
                     self.editable = false;
-                    self.modes.source_entry = Some(SourceEntry { doc_rev: self.doc_rev(), top: Cell::new(None) });
+                    self.enter_source(sel, cx);
                     if let Some(src) = &self.modes.source {
                         let f = src.read(cx).focus.clone();
                         window.focus(&f, cx);
@@ -1211,8 +1283,9 @@ impl Editor {
                     let text = self.note_text();
                     let top = self.list.logical_scroll_top().item_ix;
                     let at = self.source_offset_for_block(top, text.len());
+                    let sel = if from == Mode::Edit { self.rich_sel_in_source(&text) } else { None };
                     self.open_source(text, at, cx);
-                    self.modes.source_entry = Some(SourceEntry { doc_rev: self.doc_rev(), top: Cell::new(None) });
+                    self.enter_source(sel, cx);
                     if let Some(src) = &self.modes.source {
                         let f = src.read(cx).focus.clone();
                         window.focus(&f, cx);
@@ -2750,6 +2823,71 @@ mod tests {
                 });
             }
         }
+    }
+
+    /// Editing to source and back takes the caret and the selection along, also
+    /// out of sight, and leaves the page where it was; back without a move in the
+    /// source the editing view's own stay.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn switching_between_editing_and_source_takes_the_selection_along_and_keeps_the_page() {
+        use marklore_core::edit::{Caret, TextPath};
+
+        let text: String = (0..200).map(|i| format!("Paragraph {i} here\n\n")).collect();
+        let at = |i: usize| text.find(&format!("Paragraph {i} here")).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            Editor::from_text("Note.md".into(), text.clone(), None, modepin_style(), "test", 100, Default::default(), cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+        settle_mode_pin(vcx, &ed);
+        ed.read_with(vcx, |e, _| {
+            for i in [40, 120, 150] {
+                assert_eq!(e.doc.flat(&TextPath::top(i)).unwrap().text, format!("Paragraph {i} here"));
+            }
+        });
+        // "here" in paragraph 150, far below the page's top at paragraph 40.
+        let (anchor, head) = (Caret { path: TextPath::top(150), at: 13 }, Caret { path: TextPath::top(150), at: 17 });
+        ed.update(vcx, |e, cx| {
+            e.list.scroll_to(ListOffset { item_ix: 40, offset_in_item: px(0.0) });
+            e.move_to_opts(anchor.clone(), false, false, false, cx);
+            e.move_to_opts(head.clone(), false, true, false, cx);
+            cx.notify();
+        });
+        settle_mode_pin(vcx, &ed);
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Source, w, cx)));
+        settle_mode_pin(vcx, &ed);
+        let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+        src.read_with(vcx, |s, _| {
+            assert_eq!((s.buf.anchor, s.buf.head), (at(150) + 13, at(150) + 17));
+            assert_eq!(s.top_offset(), at(40), "the page stays where the editing view showed it");
+        });
+        // Back with nothing moved: caret, selection and page as they were.
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+        settle_mode_pin(vcx, &ed);
+        ed.read_with(vcx, |e, _| {
+            assert_eq!((e.anchor.clone(), e.caret.clone()), (Some(anchor.clone()), head.clone()));
+            assert_eq!(e.list.logical_scroll_top().item_ix, 40);
+        });
+        // A selection made in the source comes back: "12" of paragraph 120.
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Source, w, cx)));
+        settle_mode_pin(vcx, &ed);
+        let src = ed.read_with(vcx, |e, _| e.modes.source.clone().unwrap());
+        src.update(vcx, |s, cx| {
+            s.go(at(120) + 10, false, cx);
+            s.go(at(120) + 12, true, cx);
+        });
+        settle_mode_pin(vcx, &ed);
+        let byte = src.read_with(vcx, |s, _| s.top_offset());
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(Mode::Edit, w, cx)));
+        settle_mode_pin(vcx, &ed);
+        ed.read_with(vcx, |e, _| {
+            let path = TextPath::top(120);
+            assert_eq!((e.anchor.clone(), e.caret.clone()), (Some(Caret { path: path.clone(), at: 10 }), Caret { path, at: 12 }));
+            assert_eq!(e.list.logical_scroll_top().item_ix, e.block_for_source_offset(byte, text.len()));
+        });
     }
 
     #[test]
