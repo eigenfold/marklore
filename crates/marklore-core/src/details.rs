@@ -846,11 +846,13 @@ fn image_went(from: &[Block], to: &[Block]) -> bool {
 
 /// Whether a fold changed in several places with something between them or in a line of images
 /// beside other blocks, or in any way at all when the splice `lost` a link definition or failed.
+/// Text split or joined around an image is one change: both halves are in the splice.
 fn changed_apart(was: &[Block], now: &[Block], lost: bool) -> bool {
     let ([label, was @ ..], [label_now, now @ ..]) = (was, now) else { return false };
     let (head, tail) = same_ends(was, now);
     let (was, now) = (&was[head..was.len() - tail], &now[head..now.len() - tail]);
     let has_fold = |blocks: &[Block]| blocks.iter().any(|b| matches!(b, Block::Details { .. }));
+    let others = |blocks: &[Block]| blocks.iter().filter(|b| !is_image_line(b)).count();
     match (was, now) {
         ([], []) => false,
         _ if label != label_now || lost => true,
@@ -862,8 +864,7 @@ fn changed_apart(was: &[Block], now: &[Block], lost: bool) -> bool {
         _ => {
             now.iter().any(|b| was.contains(b))
                 || (has_fold(was) && has_fold(now))
-                || image_went(was, now)
-                || image_went(now, was)
+                || (others(was) == others(now) && (image_went(was, now) || image_went(now, was)))
         }
     }
 }
@@ -1406,6 +1407,19 @@ Body.
             let image = crate::read::parse_blocks("![A](a.png)").remove(0);
             body_of(doc).insert(2, image);
         }, &fold("_One_\n\n![A](a.png)\n\n_Two_ ok!"));
+    }
+
+    #[test]
+    fn text_split_or_joined_around_an_image_keeps_its_spelling() {
+        let fold = |body: &str| format!("<details open>\n<summary>S</summary>\n\n{body}\n\n</details>\n");
+        check_edit(&fold("One,two __three__ end"), |doc| {
+            let image = crate::imginsert::ImportedImage { url: "a.png".into(), label: "A".into() };
+            doc.insert_images(&Caret { path: dpath(0, &[Step::Details(1)]), at: 4 }, &[image]);
+        }, &fold("One,\n\n![A](a.png)\n\ntwo __three__ end"));
+        check_edit(&fold("One\n\n![A](a.png)\n\nTwo __three__ end"), |doc| {
+            let place = |child: usize, at: usize| Caret { path: dpath(0, &[Step::Details(child)]), at };
+            doc.delete_between(&place(1, 3), &place(3, 0));
+        }, &fold("OneTwo __three__ end"));
     }
 
     #[test]
