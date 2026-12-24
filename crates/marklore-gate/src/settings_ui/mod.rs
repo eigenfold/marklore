@@ -412,6 +412,40 @@ pub struct OpenSelect {
     pub selected_ix: usize,
     pub highlighted_ix: usize,
     pub anchor: Bounds<Pixels>,
+    pub scroll: ScrollHandle,
+}
+
+impl OpenSelect {
+    /// A list opens with the current choice highlighted and in view.
+    pub fn new(row_key: &'static str, options: Vec<SelectOption>, selected_ix: usize, anchor: Bounds<Pixels>) -> Self {
+        let open = Self {
+            row_key,
+            options,
+            selected_ix,
+            highlighted_ix: selected_ix,
+            anchor,
+            scroll: ScrollHandle::new(),
+        };
+        open.reveal_highlighted();
+        open
+    }
+
+    /// Whether the heading of a group is drawn above the option.
+    fn starts_group(&self, ix: usize) -> bool {
+        self.options[ix].group.is_some() && (ix == 0 || self.options[ix].group != self.options[ix - 1].group)
+    }
+
+    /// Scrolls the highlighted line into view; the first line brings its heading along.
+    pub fn reveal_highlighted(&self) {
+        let ix = self.highlighted_ix;
+        let above = if ix == 0 {
+            0
+        } else {
+            ix + (0..=ix).filter(|&ix| self.starts_group(ix)).count()
+        };
+        // `render_select_popup` puts the font probe before the lines.
+        self.scroll.scroll_to_item(above + usize::from(cfg!(feature = "shot")));
+    }
 }
 
 pub struct SettingsPanelState {
@@ -2061,6 +2095,70 @@ mod tests {
             let row = panel.row_bounds.borrow()["keys-proposal-exit"];
             assert!(row.top() >= pane.top() && row.bottom() <= pane.bottom(), "{row:?} in {pane:?}");
         });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_long_select_list_opens_and_moves_with_the_highlighted_line_in_view() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::editor::bind_keys(cx);
+            crate::find::bind_keys(cx);
+        });
+        let style = crate::initial_text_style(&crate::settings::current(), 1280.0);
+        let settings = std::env::temp_dir().join(format!("marklore-settings-list-{}.cfg", std::process::id()));
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            crate::shell::Shell::new(None, Default::default(), style, "test", 100, settings, window, cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| s.open_settings(Some(PageId::Appearance), w, cx));
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                focus::apply_focus_target(s, focus::FocusTarget::Select("color-theme"), Some("color-theme"), w, cx);
+                let panel = s.settings_panel.as_mut().unwrap();
+                let anchor = panel.select_anchors.borrow()["color-theme"];
+                let options = (0..60)
+                    .map(|i| SelectOption::grouped(format!("v{i}"), format!("Line {i}"), format!("Group {}", i / 20), false))
+                    .collect();
+                panel.open_select = Some(OpenSelect::new("color-theme", options, 45, anchor));
+                cx.notify();
+            });
+        });
+        // Three groups of twenty lines; the font probe is the first child.
+        let assert_shown = |vcx: &mut gpui::VisualTestContext, line: usize| {
+            for _ in 0..2 {
+                vcx.update(|w, _| w.refresh());
+                vcx.run_until_parked();
+            }
+            vcx.update(|_, cx| {
+                let sel = shell.read(cx).settings_panel.as_ref().unwrap().open_select.as_ref().unwrap();
+                assert_eq!(sel.highlighted_ix, line);
+                let row = sel.scroll.bounds_for_item(1 + line + line / 20 + 1).unwrap() + sel.scroll.offset();
+                let list = sel.scroll.bounds();
+                let slack = px(0.5);
+                assert!(
+                    row.top() + slack >= list.top() && row.bottom() <= list.bottom() + slack,
+                    "{line}: {row:?} in {list:?}"
+                );
+            });
+        };
+        assert_shown(vcx, 45);
+        vcx.simulate_keystrokes("end");
+        assert_shown(vcx, 59);
+        for _ in 0..15 {
+            vcx.simulate_keystrokes("up");
+        }
+        assert_shown(vcx, 44);
+        vcx.simulate_keystrokes("home");
+        assert_shown(vcx, 0);
+        for _ in 0..25 {
+            vcx.simulate_keystrokes("down");
+        }
+        assert_shown(vcx, 25);
     }
 
     #[cfg(feature = "shot")]

@@ -368,6 +368,7 @@ pub(crate) fn on_key_down(
                     step_select_option(&disabled, sel.highlighted_ix, key == "down")
                 {
                     sel.highlighted_ix = next_ix;
+                    sel.reveal_highlighted();
                     cx.notify();
                 }
                 Some(None)
@@ -375,6 +376,7 @@ pub(crate) fn on_key_down(
             "home" | "end" => {
                 if let Some(next_ix) = edge_select_option(&disabled, key == "end") {
                     sel.highlighted_ix = next_ix;
+                    sel.reveal_highlighted();
                     cx.notify();
                 }
                 Some(None)
