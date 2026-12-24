@@ -602,7 +602,7 @@ pub(crate) struct IndexViewState {
     pub(crate) mode_is_edit: bool,
     pub(crate) scan: Rc<IndexScan>,
     pub(crate) folder: Option<FolderInfo>,
-    pub(crate) subfolders: HashMap<PathBuf, SubfolderInfo>,
+    pub(crate) subfolders: HashMap<String, SubfolderInfo>,
     pub(crate) sub_version: u64,
     pub(crate) slots: Vec<IndexSlot>,
     pub(crate) hierarchy: crate::indexrow::HierarchyList,
@@ -655,7 +655,7 @@ pub(crate) struct IndexViewState {
     pub(crate) status_queue: VecDeque<(String, PathBuf, bool)>,
     pub(crate) status_task: Option<Task<()>>,
     pub(crate) status_gen: u64,
-    pub(crate) sub_tasks: HashMap<PathBuf, Task<()>>,
+    pub(crate) sub_tasks: HashMap<String, Task<()>>,
     pub(crate) too_large_sig: Option<(String, usize)>,
     pub(crate) fold_clips: HashMap<crate::motion::FoldKey, Vec<IndexSlot>>,
     /// Rows of motions cut short, until the rebuilt list holds them again.
@@ -850,7 +850,8 @@ impl IndexViewState {
             }
         }
         let mut stale_sub_lowers: Vec<String> = Vec::new();
-        for (sub_path, sub) in &mut self.subfolders {
+        for sub in self.subfolders.values_mut() {
+            let sub_path = &sub.folder_path;
             if path_lower(sub_path) == folder_low
                 && sub
                     .seeded_tree_gen
@@ -1001,8 +1002,8 @@ impl IndexViewState {
                         self.status_task = None;
                         self.status_gen = self.status_gen.wrapping_add(1);
                     }
-                    for (sub_path, sub) in &mut self.subfolders {
-                        let s_low = path_lower(sub_path);
+                    for sub in self.subfolders.values_mut() {
+                        let s_low = path_lower(&sub.folder_path);
                         if dir_lowers
                             .iter()
                             .any(|d| is_same_or_under(&s_low, d) || is_same_or_under(d, &s_low))
@@ -1077,8 +1078,8 @@ impl IndexViewState {
                                 }
                             }
                         }
-                        for (sub_path, sub) in &mut self.subfolders {
-                            let s_low = path_lower(sub_path);
+                        for sub in self.subfolders.values_mut() {
+                            let s_low = path_lower(&sub.folder_path);
                             if parent_low.as_deref().is_some_and(|par| par == s_low) {
                                 sub.stale = true;
                                 self.sub_version += 1;
@@ -2320,7 +2321,7 @@ impl Editor {
     pub(crate) fn loaded_index_subfolders(&self) -> Vec<PathBuf> {
         self.index_view
             .as_ref()
-            .map(|ix| ix.subfolders.keys().cloned().collect())
+            .map(|ix| ix.subfolders.values().map(|sub| sub.folder_path.clone()).collect())
             .unwrap_or_default()
     }
 

@@ -954,18 +954,32 @@ pub fn index_page_label(path: &Path) -> Option<String> {
     index_page_name(path, h.as_deref())
 }
 
-/// The folder a local link on an index page in `base` points to, at any
-/// depth ([`crate::index_list::link_folder`]), when it is a folder on disk
-/// inside `base`: its path and display name ([`folder_label`]).
-pub fn linked_folder(base: &Path, href: &str) -> Option<(PathBuf, String)> {
+/// The folder on disk behind [`linked_folder`], with the link's own name for it.
+fn linked_folder_dir(base: &Path, href: &str) -> Option<(PathBuf, String)> {
     let target = crate::index_list::link_folder(href)?;
     let dir = resolve(base, &target.rel_path()).ok()?;
     let meta = fs::symlink_metadata(&dir).ok()?;
     if link(&meta) || !meta.is_dir() {
         return None;
     }
-    let name = folder_heading(&dir).unwrap_or_else(|| target.name().to_string());
+    Some((dir, target.name().to_string()))
+}
+
+/// The folder a local link on an index page in `base` points to, at any
+/// depth ([`crate::index_list::link_folder`]), when it is a folder on disk
+/// inside `base`: its path and display name ([`folder_label`]).
+pub fn linked_folder(base: &Path, href: &str) -> Option<(PathBuf, String)> {
+    let (dir, fallback) = linked_folder_dir(base, href)?;
+    let name = folder_heading(&dir).unwrap_or(fallback);
     Some((dir, name))
+}
+
+/// Like [`linked_folder`], also returning the folder's page count from the
+/// same read of its index file.
+pub fn linked_folder_with_count(base: &Path, href: &str) -> Option<(PathBuf, String, Option<usize>)> {
+    let (dir, fallback) = linked_folder_dir(base, href)?;
+    let (page_count, heading) = folder_meta(&dir, true);
+    Some((dir, heading.unwrap_or(fallback), page_count))
 }
 
 /// A child folder's index file larger than this is not read whole while its
@@ -1596,9 +1610,18 @@ mod tests {
         assert_eq!(linked_folder(&dir, "a/b/_目录.md"), titled);
         assert_eq!(linked_folder(&dir, "<a/b/>"), titled);
         assert_eq!(linked_folder(&dir, "a/c"), Some((c.clone(), "c".to_string())));
+        assert_eq!(
+            linked_folder_with_count(&dir, "a/b/_目录.md"),
+            Some((b.clone(), "Own Heading".to_string(), Some(1)))
+        );
+        assert_eq!(
+            linked_folder_with_count(&dir, "a/c"),
+            Some((c.clone(), "c".to_string(), Some(0)))
+        );
         assert_eq!(folder_label(&c), "c");
         for none in ["a/missing/_目录.md", "a/b.md", "../a/b/", "https://example.com/a/b/"] {
             assert_eq!(linked_folder(&dir, none), None, "{none}");
+            assert_eq!(linked_folder_with_count(&dir, none), None, "{none}");
         }
         let _ = fs::remove_dir_all(&dir);
     }

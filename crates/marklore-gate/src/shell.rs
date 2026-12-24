@@ -679,7 +679,7 @@ impl Shell {
                     .iter()
                     .filter(|(dir, _)| {
                         marklore_core::backlinks::same_path(dir, &f.folder_path)
-                            || ix.subfolders.keys().any(|sp| marklore_core::backlinks::same_path(dir, sp))
+                            || ix.subfolders.values().any(|sub| marklore_core::backlinks::same_path(dir, &sub.folder_path))
                             || f.children
                                 .iter()
                                 .any(|c| c.directory && marklore_core::backlinks::same_path(dir, &c.path))

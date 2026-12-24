@@ -566,6 +566,7 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 已接受	Accepted
 已接受 {accepted} 处并保存，拒绝 {rejected} 处	Accepted {accepted} and saved, rejected {rejected}
 已接受 {accepted} 处，写入草稿，按 Ctrl+S 保存	Accepted {accepted} into the draft; press Ctrl+S to save
+已接受 {accepted} 处，拒绝 {rejected} 处，内容无变化，未保存	Accepted {accepted}, rejected {rejected}; nothing changed on disk
 已撤销上次改名/移动	Last rename or move undone
 已撤销上次改名/移动；{} 个文件之后又有修改，未还原：{}	Last rename or move undone; {} file(s) changed since were left as they are: {}
 已将标题改为“{to_display}”	Title changed to “{to_display}”

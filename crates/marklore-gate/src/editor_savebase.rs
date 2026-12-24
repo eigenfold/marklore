@@ -10,16 +10,27 @@ use marklore_core::treeops::FileIdentity;
 
 pub(super) struct SaveBaseline {
     text: String,
+    /// Goes up with every new text.
+    rev: u64,
     saved_id: Option<FileIdentity>,
 }
 
 impl SaveBaseline {
     pub(super) fn new(text: String) -> Self {
-        Self { text, saved_id: None }
+        Self { text, rev: 0, saved_id: None }
     }
 
     pub(super) fn text(&self) -> &String {
         &self.text
+    }
+
+    pub(super) fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    fn set_text(&mut self, text: String) {
+        self.text = text;
+        self.rev += 1;
     }
 
     pub(super) fn saved_id(&self) -> Option<&FileIdentity> {
@@ -37,20 +48,20 @@ impl SaveBaseline {
         if let Some(id) = id {
             self.saved_id = id;
         }
-        self.text = text;
+        self.set_text(text);
     }
 
     /// A new baseline that keeps the file identity: a session draft restored
     /// against its base, a reload, a tree rename/move rewrite
     /// (treedialogs/mod.rs) and the generated index title.
     pub(super) fn rebase_keep_id(&mut self, text: String) {
-        self.text = text;
+        self.set_text(text);
     }
 
     /// Another writer changed the file (backlink repair in the tree-op queue):
     /// new baseline, and the identity is no longer the editor's own write.
     pub(super) fn mark_saved_external(&mut self, text: String) {
-        self.text = text;
+        self.set_text(text);
         self.saved_id = None;
     }
 

@@ -175,8 +175,7 @@ pub(crate) fn folder_data(folder: &Path) -> std::io::Result<FolderData> {
             }
             // A folder deeper than a direct child (`a/b/_目录.md`) goes by its
             // own heading, else its disk name; a missing one keeps the entry text.
-            if let Some((dir, name)) = library::linked_folder(folder, &entry.href) {
-                let page_count = library::folder_page_count(&dir);
+            if let Some((dir, name, page_count)) = library::linked_folder_with_count(folder, &entry.href) {
                 return Node { kind: Kind::Folder(dir), title: name, children: kids, page_count };
             }
             match deeper_path(folder, &entry.href).filter(|p| p.is_file()) {
@@ -225,8 +224,17 @@ fn unescape(label: &str) -> String {
 
 enum Loaded {
     Loading,
-    Ready { heading: Option<String>, rows: Rc<Vec<Node>>, at: Instant },
-    Failed,
+    Ready {
+        heading: Option<String>,
+        rows: Rc<Vec<Node>>,
+        at: Instant,
+        disk_gen: u64,
+        stale: bool,
+        refreshing: bool,
+    },
+    Failed {
+        disk_gen: u64,
+    },
 }
 
 /// What a click on a row asks the shell for.
@@ -492,7 +500,8 @@ pub(crate) struct StartContents {
     shell_weak: Option<WeakEntity<Shell>>,
     folds: HashMap<String, bool>,
     fold_writer: Arc<FoldWriter>,
-    loaded: HashMap<PathBuf, Loaded>,
+    loaded: HashMap<String, (PathBuf, Loaded)>,
+    disk_gen: u64,
     flat_rows: Vec<FlatRow>,
     hierarchy: HierarchyList,
     rows_dirty: bool,
@@ -641,6 +650,9 @@ fn flatten_subtree(
     {
         // What a folder lists is listed, whether or not the folder itself is.
         let child_unlisted = node.kind == Kind::Group || (unlisted && !lazy);
+        let siblings: Vec<&Node> = kids.iter().filter(|k| lazy && k.kind != Kind::Group).collect();
+        let under_nested = indexrow::also_listed(&beside, &siblings, &node_target, &node_children);
+        let under_own = indexrow::also_listed(&listed, &siblings, &node_target, &node_children);
         for (i, child) in kids.iter().enumerate() {
             flatten_subtree(
                 child,
@@ -648,7 +660,7 @@ fn flatten_subtree(
                 &key,
                 format!("{id_path}.{i}"),
                 space::S0,
-                if i < node.children.len() { &beside } else { &listed },
+                if i < node.children.len() { &under_nested } else { &under_own },
                 child_unlisted,
                 folds,
                 get_folder,
@@ -696,6 +708,7 @@ impl StartContents {
             folds,
             fold_writer: Arc::default(),
             loaded: HashMap::new(),
+            disk_gen: 0,
             flat_rows: Vec::new(),
             hierarchy,
             rows_dirty: true,
@@ -743,7 +756,7 @@ impl StartContents {
     ) {
         if roots != self.roots {
             self.roots = roots;
-            self.loaded.retain(|k, _| self.roots.iter().any(|r| k.starts_with(r)));
+            self.loaded.retain(|_, (p, _)| self.roots.iter().any(|r| marklore_core::backlinks::is_within(r, p)));
             self.fold_clips.clear();
             self.pending_expand_key = None;
             self.fold_rev = self.fold_rev.wrapping_add(1);
@@ -1092,53 +1105,155 @@ impl StartContents {
         cx.notify();
     }
 
-    /// The heading and rows of a folder, read in the background the first time it
-    /// is `open` (and again once shown after a while).
-    fn folder_entry(&mut self, folder: &Path, open: bool, cx: &mut Context<Self>) -> Option<(Option<String>, Rc<Vec<Node>>)> {
-        let (cached, read) = match self.loaded.get(folder) {
-            Some(Loaded::Ready { heading, rows, at }) => (
-                Some((heading.clone(), rows.clone())),
-                self.stale && at.elapsed().as_secs() >= FRESH_SECS,
-            ),
-            Some(Loaded::Loading) => (None, false),
-            Some(Loaded::Failed) => (None, self.stale),
-            None => (None, true),
-        };
-        if read && (open || cached.is_some()) {
-            if cached.is_none() {
-                self.loaded.insert(folder.to_path_buf(), Loaded::Loading);
+    /// Marks loaded folders and recent index headings affected by watcher events
+    /// stale so the open start page refreshes off the UI thread without polling.
+    pub(crate) fn on_disk_changes(
+        &mut self,
+        rescan: bool,
+        dirs: &[PathBuf],
+        notes: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        use marklore_core::backlinks::{is_within, same_path};
+        if self.roots.is_empty() && self.recent_shown.is_empty() {
+            return;
+        }
+        self.disk_gen = self.disk_gen.wrapping_add(1);
+        let mut any_marked = rescan;
+        let mut retry_failed = Vec::new();
+        for (key, (folder, entry)) in self.loaded.iter_mut() {
+            let hit = rescan
+                || dirs
+                    .iter()
+                    .any(|d| same_path(folder, d) || is_within(folder, d) || is_within(d, folder))
+                || notes
+                    .iter()
+                    .any(|n| n.parent().is_some_and(|p| same_path(folder, p)));
+            if !hit {
+                continue;
             }
+            match entry {
+                Loaded::Ready { stale, .. } => {
+                    *stale = true;
+                    any_marked = true;
+                }
+                Loaded::Failed { .. } => {
+                    retry_failed.push(key.clone());
+                    any_marked = true;
+                }
+                Loaded::Loading => {
+                    any_marked = true;
+                }
+            }
+        }
+        for key in retry_failed {
+            self.loaded.remove(&key);
+        }
+        if any_marked {
+            self.rows_dirty = true;
+            if !self.stale {
+                cx.notify();
+            }
+        }
+        if !self.stale {
+            let recent_hit = rescan
+                || self.recent_shown.iter().any(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(treeops::is_index_name)
+                        && (notes.iter().any(|n| same_path(p, n))
+                            || dirs.iter().any(|d| is_within(d, p)))
+                });
+            if recent_hit {
+                self.read_recent_headings(cx);
+            }
+        }
+    }
+
+    /// The heading and rows of a folder, read in the background the first time it
+    /// is `open` (and again once shown after a while or invalidated by the watcher).
+    fn folder_entry(&mut self, folder: &Path, open: bool, cx: &mut Context<Self>) -> Option<(Option<String>, Rc<Vec<Node>>)> {
+        let key = marklore_core::backlinks::path_key(folder);
+        let cur_gen = self.disk_gen;
+        let (cached, start_read) = match self.loaded.get_mut(&key) {
+            Some((_, Loaded::Ready { heading, rows, at, stale, refreshing, .. })) => {
+                if !open {
+                    if self.stale && at.elapsed().as_secs() >= FRESH_SECS {
+                        *stale = true;
+                    }
+                    return (!*stale).then(|| (heading.clone(), rows.clone()));
+                }
+                let need_read = *stale || (self.stale && at.elapsed().as_secs() >= FRESH_SECS);
+                let start = need_read && !*refreshing;
+                if start {
+                    *refreshing = true;
+                }
+                (Some((heading.clone(), rows.clone())), start)
+            }
+            Some((_, Loaded::Loading)) => return None,
+            Some((_, entry @ Loaded::Failed { .. })) => {
+                let Loaded::Failed { disk_gen } = *entry else { unreachable!() };
+                let start = open && (self.stale || disk_gen != cur_gen);
+                if start {
+                    *entry = Loaded::Loading;
+                }
+                (None, start)
+            }
+            None => {
+                if open {
+                    self.loaded.insert(key.clone(), (folder.to_path_buf(), Loaded::Loading));
+                }
+                (None, open)
+            }
+        };
+        if start_read {
             let path = folder.to_path_buf();
+            let req_gen = cur_gen;
             cx.spawn(async move |this, cx| {
                 let read = path.clone();
                 let result = cx.background_executor().spawn(async move { folder_data(&read) }).await;
                 let _ = this.update(cx, |s, cx| {
+                    let key = marklore_core::backlinks::path_key(&path);
+                    let changed_during_load = s.disk_gen != req_gen;
                     let next = match result {
                         Ok(data) => {
                             let same = matches!(
-                                s.loaded.get(&path),
-                                Some(Loaded::Ready { heading: old_h, rows: old_r, .. })
+                                s.loaded.get(&key),
+                                Some((_, Loaded::Ready { heading: old_h, rows: old_r, .. }))
                                     if *old_h == data.heading && **old_r == data.rows
                             );
                             let at = Instant::now();
                             if same {
-                                if let Some(Loaded::Ready { at: old, .. }) = s.loaded.get_mut(&path) {
+                                if let Some((_, Loaded::Ready { at: old, stale, refreshing, disk_gen, .. })) =
+                                    s.loaded.get_mut(&key)
+                                {
                                     *old = at;
+                                    *disk_gen = req_gen;
+                                    *refreshing = false;
+                                    let was_stale = *stale;
+                                    *stale = changed_during_load;
+                                    if was_stale || changed_during_load {
+                                        s.rows_dirty = true;
+                                        cx.notify();
+                                    }
+                                    return;
                                 }
-                                return;
                             }
                             Loaded::Ready {
                                 heading: data.heading,
                                 rows: Rc::new(data.rows),
                                 at,
+                                disk_gen: req_gen,
+                                stale: changed_during_load,
+                                refreshing: false,
                             }
                         }
                         Err(e) => {
                             crate::log(&format!("start contents: {}: {e}", path.display()));
-                            Loaded::Failed
+                            Loaded::Failed { disk_gen: req_gen }
                         }
                     };
-                    s.loaded.insert(path, next);
+                    s.loaded.insert(key, (path, next));
                     s.rows_dirty = true;
                     cx.notify();
                 });
@@ -1204,8 +1319,11 @@ impl StartContents {
                 self.pending_expand_key = None;
             } else {
                 let waiting_load = self.roots.iter().any(|r| {
-                    matches!(self.loaded.get(r), Some(Loaded::Loading))
-                }) || self.loaded.values().any(|l| matches!(l, Loaded::Loading));
+                    matches!(
+                        self.loaded.get(&marklore_core::backlinks::path_key(r)),
+                        Some((_, Loaded::Loading))
+                    )
+                }) || self.loaded.values().any(|(_, l)| matches!(l, Loaded::Loading));
                 if let Some((anchor_ix, desc)) = extract_start_descendants(&next_rows, &pend)
                     && !desc.is_empty()
                 {
@@ -1546,12 +1664,12 @@ impl StartContents {
         let loading = self
             .loaded
             .values()
-            .filter(|v| matches!(v, Loaded::Loading))
+            .filter(|(_, v)| matches!(v, Loaded::Loading))
             .count();
         let loaded = self
             .loaded
             .values()
-            .filter(|v| matches!(v, Loaded::Ready { .. }))
+            .filter(|(_, v)| matches!(v, Loaded::Ready { .. }))
             .count();
         let first = self.flat_rows.first().map_or("-", |r| r.title.as_str());
         let last = self.flat_rows.last().map_or("-", |r| r.title.as_str());
@@ -2491,6 +2609,14 @@ mod tests {
     fn closed_folders_carry_page_counts_and_unlisted_rows_are_tagged() {
         let dir = fixture("counts-unlisted");
         let root_path = dir.path().to_path_buf();
+        let plain = root_path.join("Plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("p.md"), "# P\n").unwrap();
+        let idx = root_path.join("_目录.md");
+        let mut idx_text = std::fs::read_to_string(&idx).unwrap();
+        idx_text.push_str("- [Plain](Plain/)\n");
+        std::fs::write(&idx, idx_text).unwrap();
+
         let root_data = folder_data(&root_path).unwrap();
         let part2_node = root_data.rows.iter().find(|n| n.title == "Part2").unwrap();
         assert_eq!(part2_node.page_count, Some(1));
@@ -2520,9 +2646,14 @@ mod tests {
             },
             &mut flat,
         );
+        // Sibling `Deep` points to Part2/Series.md, so Part2 hides its raw count until read.
         let part2_row = flat.iter().find(|r| r.title == "Part2").unwrap();
-        assert_eq!(part2_row.count, 1);
+        assert_eq!(part2_row.count, 0);
         assert!(!part2_row.unlisted);
+
+        let plain_row = flat.iter().find(|r| r.title == "Plain").unwrap();
+        assert_eq!(plain_row.count, 1);
+        assert!(!plain_row.unlisted);
 
         let group_row = flat.iter().find(|r| r.kind == Kind::Group).unwrap();
         assert_eq!(group_row.count, 1);
@@ -2530,6 +2661,45 @@ mod tests {
 
         let extra_row = flat.iter().find(|r| r.title == "Extra page").unwrap();
         assert!(extra_row.unlisted);
+    }
+
+    #[test]
+    fn a_page_listed_as_a_sibling_of_its_folder_is_deduplicated_and_excluded_from_count() {
+        let dir = fixture("sibling-dedup");
+        let root = dir.path();
+        let topic = root.join("Topic");
+        std::fs::create_dir_all(&topic).unwrap();
+        std::fs::write(
+            root.join("_目录.md"),
+            "- [Topic](Topic/_目录.md)\n- [Solo](Topic/Solo.md)\n",
+        )
+        .unwrap();
+        std::fs::write(topic.join("_目录.md"), "- [Solo](Solo.md)\n- [Own](Own.md)\n").unwrap();
+        std::fs::write(topic.join("Solo.md"), "# Solo\n").unwrap();
+        std::fs::write(topic.join("Own.md"), "# Own\n").unwrap();
+
+        let key = |folder: &Path| format!("folder:{}", lower(folder));
+        let count = |rows: &[FlatRow]| {
+            let row = rows.iter().find(|r| matches!(&r.kind, Kind::Folder(p) if *p == topic)).unwrap();
+            assert!(row.closed);
+            row.count
+        };
+        let mut folds = HashMap::new();
+        let mut read = Read::new();
+        read_folder(&mut read, root);
+        assert_eq!(count(&library_rows(root, &folds, &read)), 0);
+
+        read_folder(&mut read, &topic);
+        assert_eq!(count(&library_rows(root, &folds, &read)), 1);
+
+        folds.insert(key(&topic), false);
+        let rows = library_rows(root, &folds, &read);
+        let listed: Vec<(&str, usize)> = rows
+            .iter()
+            .filter(|r| r.level > 1 && r.kind != Kind::Group)
+            .map(|r| (r.title.as_str(), r.level))
+            .collect();
+        assert_eq!(listed, [("Topic", 2), ("Own", 3), ("Solo", 2)]);
     }
 
     type Read = HashMap<PathBuf, (Option<String>, Rc<Vec<Node>>)>;
@@ -2953,6 +3123,112 @@ mod tests {
                 (y_after - anchor_y_before).abs() < 1.0,
                 "anchor y drifted: before={anchor_y_before} after={y_after}"
             );
+        });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn open_start_page_counts_follow_outside_changes_for_closed_and_reclosed_folders() {
+        use gpui::size;
+
+        let dir = Fixture(
+            std::env::temp_dir().join(format!("marklore-start-watch-counts-{}", std::process::id())),
+        );
+        let _ = std::fs::remove_dir_all(dir.path());
+        let root = dir.path();
+        let plain = root.join("Plain");
+        let deep = root.join("A").join("B");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(
+            root.join("_目录.md"),
+            "# Root\n\n- [Plain](Plain/)\n- [Deep](A/B/_目录.md)\n",
+        )
+        .unwrap();
+        std::fs::write(plain.join("p1.md"), "# P1\n").unwrap();
+        std::fs::write(deep.join("_目录.md"), "# Deep\n\n- [d1](d1.md)\n").unwrap();
+        std::fs::write(deep.join("d1.md"), "# D1\n").unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let root_path = root.to_path_buf();
+        let (sc, vcx) = cx.add_window_view(move |_, cx| {
+            let mut s = StartContents::new(cx);
+            s.folds.clear();
+            s.roots = vec![root_path];
+            s
+        });
+        vcx.simulate_resize(size(px(900.0), px(400.0)));
+        vcx.run_until_parked();
+
+        let count_of = |vcx: &mut gpui::VisualTestContext, title: &str| {
+            vcx.update(|_, cx| {
+                sc.read(cx)
+                    .flat_rows
+                    .iter()
+                    .find(|r| r.title == title)
+                    .map(|r| r.count)
+            })
+        };
+        assert_eq!(count_of(vcx, "Plain"), Some(1));
+        assert_eq!(count_of(vcx, "Deep"), Some(1));
+
+        // Open and close Plain so it is cached in `loaded`, then add files to both folders.
+        let plain_key = format!("folder:{}", lower(&plain));
+        vcx.update(|_, cx| sc.update(cx, |s, cx| s.set_closed(plain_key.clone(), false, cx)));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| sc.update(cx, |s, cx| s.set_closed(plain_key, true, cx)));
+        vcx.run_until_parked();
+
+        std::fs::write(plain.join("p2.md"), "# P2\n").unwrap();
+        std::fs::write(deep.join("d2.md"), "# D2\n").unwrap();
+        std::fs::write(deep.join("_目录.md"), "# Deep\n\n- [d1](d1.md)\n- [d2](d2.md)\n").unwrap();
+        vcx.update(|_, cx| {
+            sc.update(cx, |s, cx| {
+                s.on_disk_changes(
+                    false,
+                    &[plain.clone(), deep.clone()],
+                    &[plain.join("p2.md"), deep.join("_目录.md")],
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+
+        assert_eq!(count_of(vcx, "Plain"), Some(2));
+        assert_eq!(count_of(vcx, "Deep"), Some(2));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn loaded_folder_cache_matches_case_insensitively() {
+        let mut cx = gpui::TestAppContext::single();
+        let (sc, _) = cx.add_window_view(|_, cx| StartContents::new(cx));
+        cx.update(|cx| {
+            sc.update(cx, |s, cx| {
+                let upper = PathBuf::from("/kb/Part2");
+                let lower_dir = PathBuf::from("/kb/part2");
+                s.roots = vec![PathBuf::from("/kb")];
+                s.loaded.insert(
+                    marklore_core::backlinks::path_key(&upper),
+                    (
+                        upper.clone(),
+                        Loaded::Ready {
+                            heading: None,
+                            rows: Rc::new(Vec::new()),
+                            at: Instant::now(),
+                            disk_gen: 0,
+                            stale: false,
+                            refreshing: false,
+                        },
+                    ),
+                );
+                assert!(s.loaded.contains_key(&marklore_core::backlinks::path_key(&lower_dir)));
+                assert!(s.folder_entry(&lower_dir, false, cx).is_some());
+                s.on_disk_changes(false, &[lower_dir.clone()], &[], cx);
+                assert!(s.folder_entry(&upper, false, cx).is_none());
+                assert!(s.loaded.len() == 1);
+            });
         });
     }
 }

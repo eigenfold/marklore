@@ -410,4 +410,131 @@ mod suite {
         fold(&ed, vcx, "B", true);
         assert_eq!(count(&ed, vcx, "B"), 1);
     }
+
+    #[test]
+    fn closed_folder_count_updates_after_its_index_changes_outside() {
+        let dir = library(
+            "stale-count",
+            &[
+                ("_目录.md", "- [Sub](Sub/_目录.md)\n"),
+                ("Sub/_目录.md", "- [A](A.md)\n- [B](B.md)\n"),
+                ("Sub/A.md", "# A\n"),
+                ("Sub/B.md", "# B\n"),
+            ],
+        );
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_library(&mut cx, &dir);
+        fold(&ed, vcx, "Sub", false);
+        assert_eq!(rows(&ed, vcx), named(&[("Sub", 1), ("A", 2), ("B", 2)]));
+        fold(&ed, vcx, "Sub", true);
+        assert_eq!(count(&ed, vcx, "Sub"), 2);
+
+        let sub = dir.0.join("Sub");
+        let sub_idx = sub.join("_目录.md");
+        std::fs::write(sub.join("C.md"), "# C\n").unwrap();
+        std::fs::write(&sub_idx, "- [A](A.md)\n- [B](B.md)\n- [C](C.md)\n").unwrap();
+        vcx.update(|_, cx| {
+            ed.update(cx, |e, cx| {
+                e.invalidate_index_from_changes(
+                    &[
+                        crate::backlinks::LibraryChange::Folders(vec![sub]),
+                        crate::backlinks::LibraryChange::Notes(vec![sub_idx]),
+                    ],
+                    cx,
+                );
+                super::super::load::sync_index_view(e, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(count(&ed, vcx, "Sub"), 3);
+    }
+
+    #[test]
+    fn a_page_listed_beside_its_folder_is_left_out_of_the_folder_and_count() {
+        for (name, root_index, expected_open, expected_order) in [
+            (
+                "sib-folder-first",
+                "- [Topic](Topic/_目录.md)\n- [Solo](Topic/Solo.md)\n",
+                vec![("Topic", 1), ("Own", 2), ("Solo", 1)],
+                true,
+            ),
+            (
+                "sib-page-first",
+                "- [Solo](Topic/Solo.md)\n- [Topic](Topic/_目录.md)\n",
+                vec![("Solo", 1), ("Topic", 1), ("Own", 2)],
+                false,
+            ),
+        ] {
+            let dir = library(
+                name,
+                &[
+                    ("_目录.md", root_index),
+                    ("Topic/_目录.md", "- [Solo](Solo.md)\n- [Own](Own.md)\n"),
+                    ("Topic/Solo.md", "# Solo\n"),
+                    ("Topic/Own.md", "# Own\n"),
+                ],
+            );
+            let mut cx = TestAppContext::single();
+            let (ed, vcx) = open_library(&mut cx, &dir);
+            assert_eq!(count(&ed, vcx, "Topic"), 0, "{name} order={expected_order}");
+            fold(&ed, vcx, "Topic", false);
+            assert_eq!(rows(&ed, vcx), named(&expected_open), "{name}");
+            fold(&ed, vcx, "Topic", true);
+            assert_eq!(count(&ed, vcx, "Topic"), 1, "{name}");
+        }
+
+        // Also inside a subfolder index `A/_目录.md`.
+        let dir = library(
+            "sib-nested",
+            &[
+                ("_目录.md", "- [A](A/_目录.md)\n"),
+                ("A/_目录.md", "- [B](B/_目录.md)\n- [Xx](B/Xx.md)\n"),
+                ("A/B/_目录.md", "- [Xx](Xx.md)\n- [Yy](Yy.md)\n"),
+                ("A/B/Xx.md", "# Xx\n"),
+                ("A/B/Yy.md", "# Yy\n"),
+            ],
+        );
+        let mut cx = TestAppContext::single();
+        let (ed, vcx) = open_library(&mut cx, &dir);
+        fold(&ed, vcx, "A", false);
+        assert_eq!(count(&ed, vcx, "B"), 0);
+        fold(&ed, vcx, "B", false);
+        assert_eq!(rows(&ed, vcx), named(&[("A", 1), ("B", 2), ("Yy", 3), ("Xx", 2)]));
+        fold(&ed, vcx, "B", true);
+        assert_eq!(count(&ed, vcx, "B"), 1);
+    }
+
+    #[test]
+    fn unlisted_item_title_aligns_with_listed_row_title() {
+        let dir = library(
+            "unlisted-border",
+            &[
+                ("_目录.md", "- [A](a.md)\n"),
+                ("a.md", "# A\n"),
+                ("extra.md", "# Extra\n"),
+            ],
+        );
+        let file = dir.0.join("_目录.md");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let mut view = IndexViewState::new();
+        view.tray_open = true;
+        let mut cx = TestAppContext::single();
+        let (_ed, vcx) = open_index(&mut cx, file, text, view, Mode::Read);
+        vcx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let listed = vcx
+            .debug_bounds("ix-title:own:0")
+            .expect("listed title painted");
+        let unlisted = vcx
+            .debug_bounds("ix-unlisted-link:extra.md")
+            .expect("unlisted title painted");
+        assert!(
+            (f32::from(listed.origin.x) - f32::from(unlisted.origin.x)).abs() < 0.1,
+            "listed x={} != unlisted x={}",
+            f32::from(listed.origin.x),
+            f32::from(unlisted.origin.x)
+        );
+    }
 }
