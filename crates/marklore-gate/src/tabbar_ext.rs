@@ -1626,18 +1626,8 @@ impl Shell {
                 self.ungroup_tabs(&gid, window, cx);
             }
             TabMenuAction::ExportGroup(gid) => {
-                let lazy_ids: Vec<TabId> = self
-                    .tabs
-                    .iter()
-                    .filter(|t| t.group_id.as_deref() == Some(gid.as_str()) && t.is_lazy())
-                    .map(|t| t.id)
-                    .collect();
-                for tid in lazy_ids {
-                    if let Some(ix) = self.index_of_tab(tid)
-                        && let Err(e) = self.hydrate_tab(ix, window, cx)
-                    {
-                        self.show_toast(e, false, cx);
-                    }
+                if let Some(e) = self.load_lazy_tabs(Some(&gid), window, cx) {
+                    self.show_toast(e, false, cx);
                 }
                 self.open_multi_export_group(&gid, window, cx);
             }
