@@ -120,13 +120,18 @@ impl SavedWindowBounds {
     }
 }
 
-/// Updates the saved window bounds and persists them to `path`.
-pub fn save_window_bounds(path: &Path, bounds: SavedWindowBounds) -> std::io::Result<()> {
+/// Updates the saved window bounds and the id of the monitor they are on, and persists them to `path`.
+pub fn save_window_bounds(
+    path: &Path,
+    bounds: SavedWindowBounds,
+    display: Option<String>,
+) -> std::io::Result<()> {
     let mut s = current();
-    if s.window_bounds == Some(bounds) {
+    if s.window_bounds == Some(bounds) && s.window_display == display {
         return Ok(());
     }
     s.window_bounds = Some(bounds);
+    s.window_display = display;
     set(s.clone());
     if path.as_os_str().is_empty() {
         Ok(())
@@ -1140,6 +1145,8 @@ pub struct Settings {
     pub text_color: Option<String>,
     /// Last window position, size, and maximized state across restarts.
     pub window_bounds: Option<SavedWindowBounds>,
+    /// Id of the monitor `window_bounds` was saved on; its coordinates alone can fit two monitors.
+    pub window_display: Option<String>,
     /// Library folders an AI may read (Settings → AI 助手; Electron `aiLibraries`).
     pub ai_libraries: Vec<String>,
     /// Unrecognized keys from disk preserved verbatim across save round trips.
@@ -1343,6 +1350,7 @@ impl Default for Settings {
             highlight_color: None,
             text_color: None,
             window_bounds: None,
+            window_display: None,
             ai_libraries: Vec::new(),
             unknown_keys: Vec::new(),
         }
@@ -1646,6 +1654,9 @@ impl Settings {
                 "window_bounds" | "windowBounds" => {
                     s.window_bounds = SavedWindowBounds::parse(val);
                 }
+                "window_display" => {
+                    s.window_display = (!val.is_empty()).then(|| val.to_string());
+                }
                 "search_exclude" | "searchExclude" => raw_excluded.push(val.to_string()),
                 "ai_libraries" | "aiLibraries" => raw_ai.push(val.to_string()),
                 _ => {
@@ -1808,6 +1819,9 @@ impl Settings {
         }
         if let Some(wb) = self.window_bounds {
             out.push_str(&format!("window_bounds={}\n", wb.serialize()));
+        }
+        if let Some(id) = &self.window_display {
+            out.push_str(&format!("window_display={id}\n"));
         }
         if let Some(ts) = self.last_update_check.filter(|&t| t > 0) {
             out.push_str(&format!("last_update_check={ts}\n"));
@@ -3164,8 +3178,17 @@ mod tests {
             height: 620,
             maximized: false,
         };
-        save_window_bounds(&path, wb).unwrap();
-        assert_eq!(Settings::load(&path).window_bounds, Some(wb));
+        let saved = |display: Option<&str>| {
+            save_window_bounds(&path, wb, display.map(str::to_string)).unwrap();
+            let read = Settings::load(&path);
+            assert_eq!(read.window_bounds, Some(wb));
+            read.window_display
+        };
+        assert_eq!(saved(None), None);
+        // The same bounds on another monitor are a change of their own.
+        assert_eq!(saved(Some("left-monitor")).as_deref(), Some("left-monitor"));
+        assert_eq!(saved(Some("right-monitor")).as_deref(), Some("right-monitor"));
+        assert_eq!(saved(None), None);
         let _ = std::fs::remove_dir_all(&dir);
         set(prev);
     }

@@ -233,7 +233,7 @@ const INLINE: &[Tool] = &[
     ),
     Tool::new(
         "highlight",
-        "文字高亮", // i18n-key
+        "高亮", // i18n-key
         "",
         Icon::Highlight,
         Inline(BubbleAction::Highlight),
@@ -1428,6 +1428,19 @@ mod tests {
     use super::*;
     #[cfg(feature = "shot")]
     use crate::shell_style::layout;
+
+    #[test]
+    fn a_text_style_has_one_name_in_the_toolbar_and_the_selection_bubble() {
+        let mut styles = 0;
+        for tool in INLINE {
+            if let Inline(action) = tool.action {
+                assert_eq!(t(tool.label), action.label(), "{}", tool.id);
+                styles += 1;
+            }
+        }
+        assert_eq!(styles, 7);
+        assert!(BubbleAction::from_name("加粗") == Some(BubbleAction::Bold));
+    }
 
     #[test]
     fn toolbar_indices_and_style_menu_step_wrap_cleanly() {

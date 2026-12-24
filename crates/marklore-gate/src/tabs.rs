@@ -1785,27 +1785,8 @@ impl Render for TabStripView {
             let fullscreen = shell.is_fullscreen_ui(window);
             let slot_strip = shell.win_chrome.bounds.clone();
             let entries = shell.strip_entries();
-            let mut minimum = 0.0f32;
-            let mut visible_count = 0usize;
-            let mut active_visible = false;
-            for entry in &entries {
-                visible_count += 1;
-                match entry {
-                    StripEntry::GroupHeader(_) => {
-                        minimum += css::GROUP_CHIP_MIN_W + css::GROUP_CHIP_ML;
-                    }
-                    StripEntry::Tab(ix) => {
-                        minimum += css::MIN;
-                        if shell.active == Some(*ix) {
-                            active_visible = true;
-                        }
-                    }
-                }
-            }
-            minimum += visible_count.saturating_sub(1) as f32 * css::GAP;
-            if active_visible {
-                minimum += css::min_width(true, viewport) - css::MIN;
-            }
+            let minimum = strip_minimum(&entries, shell.active, viewport);
+            let visible_count = entries.len();
             (
                 fullscreen,
                 slot_strip,
@@ -2119,6 +2100,41 @@ fn temporary_button(viewport: f32, cx: &Context<Shell>) -> AnyElement {
         .into_any_element()
 }
 
+/// Width of `temporary_button` at this window width.
+fn temporary_width(viewport: f32, window: &Window, cx: &App) -> f32 {
+    use crate::shell_style::{chrome_text_width, typography};
+    if viewport <= css::TEMPORARY_ICON_ONLY {
+        return icons::STANDARD_BOX;
+    }
+    let label = chrome_text_width(t("临时窗口"), typography::CHROME_SM, window, cx);
+    2.0 * space::S2 + icons::STANDARD_GLYPH + space::S1 + label
+}
+
+/// The narrowest the group chips and tabs of the strip can be, side by side.
+fn strip_minimum(entries: &[StripEntry], active: Option<usize>, viewport: f32) -> f32 {
+    let items: f32 = entries
+        .iter()
+        .map(|entry| match entry {
+            StripEntry::GroupHeader(_) => css::GROUP_CHIP_MIN_W + css::GROUP_CHIP_ML,
+            StripEntry::Tab(ix) => css::min_width(active == Some(*ix), viewport),
+        })
+        .sum();
+    items + entries.len().saturating_sub(1) as f32 * css::GAP
+}
+
+/// How many of the buttons in `optional` (their widths with the gap beside them,
+/// the least needed first) the top bar leaves out so that a row of `full` fits
+/// into `room`, and whether it is still too wide without them.
+fn topbar_left_out(full: f32, room: f32, optional: &[f32]) -> (usize, bool) {
+    let mut over = full - room;
+    let mut left_out = 0;
+    while over > 0.0 && left_out < optional.len() {
+        over -= optional[left_out];
+        left_out += 1;
+    }
+    (left_out, over > 0.0)
+}
+
 pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrome: crate::theme::ChromeColors, cx: &mut Context<Shell>) -> AnyElement {
     shell.win_chrome.reset_frame();
     let own = crate::winchrome::own_window_controls();
@@ -2139,23 +2155,56 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
             ..TopbarShotBounds::default()
         };
     });
-    let open_el = topbar_kb_wrap(
-        shell,
-        "topbar-open",
-        true,
-        wrap_topbar_shot_btn(Shell::open_button(cx), TopbarBtn::Open),
-        |s, w, cx| s.open_files_dialog(w, cx),
-        window,
-        cx,
-    );
-    let mut doc_tools = div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(css::GAP))
-        .child(open_el);
-    if has_note {
-        let save_el = topbar_kb_wrap(
+    let marks_el = shell.ai_marks_button(cx);
+    let proposals_el = shell.proposals_button(cx);
+    let temporary = shell.disk.kept_session.is_some();
+    let gap = css::bar_gap(viewport);
+    let inset = crate::winchrome::topbar_left_inset(fullscreen);
+    // What the row needs, in its order, comes from the window's width and from
+    // what is shown alone, so a window of one width always shows the same.
+    let button = icons::STANDARD_BOX;
+    let note_tools = if has_note { 2.0 * (css::GAP + button) } else { 0.0 };
+    let tabs_need = strip_minimum(&shell.strip_entries(), shell.active, viewport).min(2.0 * css::nav_width(viewport));
+    let row = [
+        cfg.show_history_buttons.then_some(2.0 * button),
+        Some(button + note_tools),
+        Some(tabs_need + button + css::GAP + css::SPACER_MIN),
+        temporary.then(|| temporary_width(viewport, window, cx)),
+        shell.editor().map(|ed| crate::modes::mode_switch_width(ed, window, cx)),
+        has_note.then_some(css::BORDER + 2.0 * css::RULE_MARGIN),
+        marks_el.is_some().then_some(button),
+        proposals_el.is_some().then_some(button),
+        Some(3.0 * button + 2.0 * gap),
+        own.then(|| crate::winchrome::window_controls_width(fullscreen)),
+    ];
+    let full = row.iter().flatten().map(|w| w + gap).sum::<f32>() - gap
+        + inset
+        + css::bar_padding(viewport) * if own { 1.0 } else { 2.0 };
+    // Theme, width, back and forward, export; then open and save, before a button is cut off.
+    let optional = [
+        button + gap,
+        button + gap,
+        if cfg.show_history_buttons { 2.0 * button + gap } else { 0.0 },
+        if has_note { button + css::GAP } else { 0.0 },
+        if has_note { button + css::GAP } else { button },
+        if has_note { button } else { 0.0 },
+    ];
+    let (left_out, too_narrow) = topbar_left_out(full, viewport, &optional);
+    let [show_theme, show_width, show_history, show_export, show_open, show_save]: [bool; 6] =
+        std::array::from_fn(|ix| ix >= left_out);
+    let open_el = show_open.then(|| {
+        topbar_kb_wrap(
+            shell,
+            "topbar-open",
+            true,
+            wrap_topbar_shot_btn(Shell::open_button(cx), TopbarBtn::Open),
+            |s, w, cx| s.open_files_dialog(w, cx),
+            window,
+            cx,
+        )
+    });
+    let save_el = (has_note && show_save).then(|| {
+        topbar_kb_wrap(
             shell,
             "topbar-save",
             true,
@@ -2163,8 +2212,10 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
             |s, w, cx| s.save_active(w, cx),
             window,
             cx,
-        );
-        let export_el = topbar_kb_wrap(
+        )
+    });
+    let export_el = (has_note && show_export).then(|| {
+        topbar_kb_wrap(
             shell,
             "topbar-export",
             true,
@@ -2175,30 +2226,40 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
             |s, w, cx| s.export_from_button(w, cx),
             window,
             cx,
-        );
-        doc_tools = doc_tools.child(save_el).child(export_el);
-    }
-    let history_el = cfg
-        .show_history_buttons
+        )
+    });
+    let doc_tools = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(css::GAP))
+        .children(open_el)
+        .children(save_el)
+        .children(export_el);
+    let history_el = (cfg.show_history_buttons && show_history)
         .then(|| history_controls(shell, window, cx));
-    let width_el = topbar_kb_wrap(
-        shell,
-        "width-toggle",
-        true,
-        wrap_topbar_shot_btn(Shell::width_toggle_button(cfg.wide, cx), TopbarBtn::WidthToggle),
-        |s, w, cx| s.toggle_wide(w, cx),
-        window,
-        cx,
-    );
-    let theme_el = topbar_kb_wrap(
-        shell,
-        "theme-toggle",
-        true,
-        wrap_topbar_shot_btn(Shell::theme_button(cx), TopbarBtn::Theme),
-        |s, w, cx| s.toggle_theme(w, cx),
-        window,
-        cx,
-    );
+    let width_el = show_width.then(|| {
+        topbar_kb_wrap(
+            shell,
+            "width-toggle",
+            true,
+            wrap_topbar_shot_btn(Shell::width_toggle_button(cfg.wide, cx), TopbarBtn::WidthToggle),
+            |s, w, cx| s.toggle_wide(w, cx),
+            window,
+            cx,
+        )
+    });
+    let theme_el = show_theme.then(|| {
+        topbar_kb_wrap(
+            shell,
+            "theme-toggle",
+            true,
+            wrap_topbar_shot_btn(Shell::theme_button(cx), TopbarBtn::Theme),
+            |s, w, cx| s.toggle_theme(w, cx),
+            window,
+            cx,
+        )
+    });
     let settings_el = topbar_kb_wrap(
         shell,
         "settings-open",
@@ -2208,7 +2269,7 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
         window,
         cx,
     );
-    let temporary_el = shell.disk.kept_session.is_some().then(|| {
+    let temporary_el = temporary.then(|| {
         topbar_kb_wrap(
             shell,
             "temporary-window",
@@ -2219,16 +2280,15 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
             cx,
         )
     });
-    div().id("app-topbar").relative().h(px(css::BAR_HEIGHT)).flex_none().w_full().flex().items_center().gap(px(css::bar_gap(viewport)))
-        .pl(px(css::bar_padding(viewport) + crate::winchrome::topbar_left_inset(fullscreen)))
-        .pr(px(if own { 0.0 } else { css::bar_padding(viewport) }))
-        .font(ui_font(cx)).bg(chrome.panel).border_b_1().border_color(chrome.line)
+    // Everything but the window's own buttons: a row still too wide is cut off here.
+    let tools = div().flex_1().min_w_0().h_full().flex().items_center().gap(px(gap))
+        .when(too_narrow, |d| d.overflow_hidden())
         .children(history_el)
         .child(doc_tools)
-        .child(div().flex_1().min_w_0().h_full().child(strip_el))
+        .child(div().flex_1().min_w_0().h_full().when(too_narrow, |d| d.overflow_hidden()).child(strip_el))
         .children(temporary_el)
         .when(has_note, |d| {
-            d.children(crate::modes::mode_switch(shell.editor(), cx).map(|el| {
+            d.children(crate::modes::mode_switch(shell.editor(), window, cx).map(|el| {
                 div()
                     .relative()
                     .flex_none()
@@ -2239,11 +2299,16 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
             }))
             .child(div().w(px(css::BORDER)).h(px(css::RULE_HEIGHT)).mx(px(css::RULE_MARGIN)).flex_none().bg(chrome.line))
         })
-        .children(shell.ai_marks_button(cx))
-        .children(shell.proposals_button(cx))
-        .child(width_el)
-        .child(theme_el)
-        .child(settings_el)
+        .children(marks_el)
+        .children(proposals_el)
+        .children(width_el)
+        .children(theme_el)
+        .child(settings_el);
+    div().id("app-topbar").relative().h(px(css::BAR_HEIGHT)).flex_none().w_full().flex().items_center().gap(px(gap))
+        .pl(px(css::bar_padding(viewport) + inset))
+        .pr(px(if own { 0.0 } else { css::bar_padding(viewport) }))
+        .font(ui_font(cx)).bg(chrome.panel).border_b_1().border_color(chrome.line)
+        .child(tools)
         .children(crate::winchrome::window_controls(shell, window, cx))
         .child(crate::winchrome::track_bounds(slot, |b, bounds| {
             b.topbar = Some(bounds);
@@ -2253,9 +2318,69 @@ pub(super) fn strip(shell: &mut Shell, viewport: f32, window: &mut Window, chrom
 
 #[cfg(test)]
 mod tests {
-    use super::{TabFaceSpec, TabIndicator, tab_entry_visible, tab_face_spec, title};
+    use super::{TabFaceSpec, TabIndicator, tab_entry_visible, tab_face_spec, title, topbar_left_out};
     use crate::icons::Icon;
     use gpui::{Bounds, point, px, size};
+
+    #[test]
+    fn the_top_bar_leaves_out_the_least_needed_buttons_until_the_row_fits() {
+        let optional = [32.0, 32.0, 60.0, 32.0, 32.0, 28.0];
+        assert_eq!(topbar_left_out(500.0, 500.0, &optional), (0, false));
+        assert_eq!(topbar_left_out(500.0, 499.0, &optional), (1, false));
+        assert_eq!(topbar_left_out(500.0, 468.0, &optional), (1, false));
+        assert_eq!(topbar_left_out(500.0, 467.0, &optional), (2, false));
+        assert_eq!(topbar_left_out(500.0, 376.0, &optional), (3, false));
+        assert_eq!(topbar_left_out(500.0, 344.0, &optional), (4, false));
+        assert_eq!(topbar_left_out(500.0, 284.0, &optional), (6, false));
+        assert_eq!(topbar_left_out(500.0, 283.0, &optional), (6, true));
+        // Back and forward are not shown: the next button goes in their place.
+        let no_history = [32.0, 32.0, 0.0, 32.0, 32.0, 28.0];
+        assert_eq!(topbar_left_out(500.0, 430.0, &no_history), (4, false));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_narrow_window_keeps_its_own_buttons_and_leaves_out_the_theme_button_first() {
+        let mut settings = crate::settings::current();
+        settings.show_history_buttons = true;
+        settings.show_source_button = true;
+        crate::settings::set(settings);
+        let mut cx = gpui::TestAppContext::single();
+        let font = gpui::font("sans");
+        let style = crate::textblock::TextStyle {
+            font: font.clone(),
+            mono: font,
+            size: px(16.0),
+            color: gpui::Hsla::default(),
+            muted: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            caret: gpui::Hsla::default(),
+            selection: gpui::Hsla::default(),
+            line_height: 1.7,
+            cjk: "".into(),
+            dpr: 1.0,
+        };
+        let path = std::env::temp_dir().join(format!("marklore-topbar-width-test-{}.cfg", std::process::id()));
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            crate::shell::Shell::new(None, Default::default(), style, "test", 100, path, window, cx)
+        });
+        vcx.update(|w, cx| shell.update(cx, |s, cx| s.new_note(w, cx)));
+        let mut shown_at = |width: f32| {
+            vcx.simulate_resize(size(px(width), px(600.0)));
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+            let bar = super::shot_topbar_bounds();
+            let own = vcx.update(|_, cx| shell.read(cx).win_chrome.bounds.borrow().clone());
+            let settings = bar.settings.expect("the settings button is always there");
+            assert!(settings.right() <= px(width), "{width}: {settings:?}");
+            crate::winchrome::check_no_overlap(&own, width).unwrap();
+            (bar.theme.is_some(), bar.open.is_some())
+        };
+        assert_eq!(shown_at(1200.0), (true, true));
+        assert!(!shown_at(480.0).0);
+        assert_eq!(shown_at(1200.0), (true, true));
+    }
 
     #[test]
     fn narrow_icon_tabs_keep_dirty_and_draft_over_cap_indicators() {

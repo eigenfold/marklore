@@ -1227,7 +1227,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> usize {
         self.untitled_seq += 1;
-        let path = crate::appshell::untitled_path_named(self.untitled_seq, title);
+        let name = crate::appshell::untitled_name(Path::new(title));
+        let path = crate::appshell::untitled_path_named(self.untitled_seq, &name);
         let ed = self.make_editor(path.clone(), text, None, cx);
         ed.update(cx, |e, _| {
             e.restore_draft_base(base);
@@ -1252,14 +1253,8 @@ impl Shell {
         let disk_text = match crate::extsync::read_disk(&t.path) {
             crate::extsync::Disk::Text(disk_text) => disk_text,
             crate::extsync::Disk::Missing | crate::extsync::Disk::Error(_) => {
-                let title = t
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| crate::appshell::UNTITLED.to_string());
                 return self.push_untitled_draft_tab(
-                    &title,
+                    &t.path.to_string_lossy(),
                     fd.text.clone(),
                     fd.base.clone(),
                     t,
@@ -1483,11 +1478,7 @@ impl Shell {
                     Ok(ed)
                 }
                 crate::extsync::Disk::Missing | crate::extsync::Disk::Error(_) => {
-                    let title = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| crate::appshell::UNTITLED.to_string());
+                    let title = crate::appshell::untitled_name(&path);
                     self.untitled_seq += 1;
                     let u_path = crate::appshell::untitled_path_named(self.untitled_seq, &title);
                     let ed = self.make_editor(u_path.clone(), fd.text.clone(), None, cx);
@@ -1916,7 +1907,7 @@ impl Shell {
         self.start_session_autosave(cx);
     }
 
-    pub(crate) fn save_window_bounds(&self, window: &Window) {
+    pub(crate) fn save_window_bounds(&self, window: &Window, cx: &gpui::App) {
         // A scripted run's window is hidden; saving it would move the next run's window.
         if crate::appshell::scripted() {
             return;
@@ -1924,7 +1915,8 @@ impl Shell {
         let Some(saved) = crate::settings::SavedWindowBounds::from_gpui(window.window_bounds()) else {
             return;
         };
-        if let Err(e) = crate::settings::save_window_bounds(self.settings_path(), saved) {
+        let display = window.display(cx).and_then(|d| d.uuid().ok()).map(|id| id.to_string());
+        if let Err(e) = crate::settings::save_window_bounds(self.settings_path(), saved, display) {
             crate::log(&format!("save window bounds failed: {e}"));
         }
     }
@@ -1967,7 +1959,7 @@ impl Shell {
                 cx.notify();
             }
             QuitChoice::Quit => {
-                self.save_window_bounds(window);
+                self.save_window_bounds(window, cx);
                 self.disk.closing = true;
                 self.finish_window_close(window, cx);
             }
@@ -3182,6 +3174,44 @@ mod tests {
             &[PathBuf::from(r"D:\lib")],
             |_| false,
         ));
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_restored_draft_goes_by_the_name_of_its_lost_note() {
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, "settings.json".into(), None, false);
+        let gone = std::env::temp_dir().join(format!("marklore-lost-note-{}", std::process::id())).join("Budget.md");
+        assert!(!gone.exists());
+        let tab = |path: PathBuf| TabState { path, folds: vec![], group_id: None, caret: None, block: 0, ..sample().tabs.remove(0) };
+        let untitled = |title: &str| TabState {
+            draft: Some(DraftState { title: title.into(), text: "text\n".into(), base: String::new() }),
+            ..tab(title.into())
+        };
+        let lost = TabState {
+            file_draft: Some(FileDraftState { text: "edited\n".into(), base: "saved\n".into() }),
+            ..tab(gone.clone())
+        };
+        // `Budget.md` as a second restart finds it, then new notes of either language.
+        let tabs = vec![lost.clone(), untitled("Budget.md"), untitled("未命名.md"), untitled("Untitled.md"), untitled("")];
+        shell
+            .update(&mut cx, |s, window, cx| {
+                s.restore_session(&Session { tabs, ..Session::default() }, window, cx);
+                let lazy = s.make_lazy_tab(gone.clone(), lost, cx);
+                s.tabs.push(lazy);
+                let last = s.tabs.len() - 1;
+                s.hydrate_tab(last, window, cx).unwrap();
+                let shown: Vec<_> = (0..s.tabs.len())
+                    .filter(|&ix| s.tabs[ix].untitled)
+                    .map(|ix| {
+                        let name = crate::tabbar_ext::tab_display_name(&s.tabs[ix]);
+                        assert_eq!(s.save_as_request(ix, cx).suggested_name, name);
+                        name
+                    })
+                    .collect();
+                assert_eq!(shown, ["Budget.md", "Budget.md", "未命名.md", "未命名.md", "未命名.md", "Budget.md"]);
+            })
+            .unwrap();
     }
 
     #[cfg(feature = "shot")]

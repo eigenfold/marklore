@@ -24,7 +24,7 @@ use gpui::{AnyElement, App, Bounds, Context, Entity, KeyBinding, MouseButton, Pi
 #[cfg(not(windows))]
 use gpui::PathPromptOptions;
 use marklore_core::backlinks::same_path;
-use marklore_core::i18n::{t, tf};
+use marklore_core::i18n::{lookup_en, t, tf};
 use marklore_core::treeops;
 
 use crate::icons::{self, Icon};
@@ -137,6 +137,18 @@ pub(crate) fn untitled_path_named(n: usize, title: &str) -> PathBuf {
 
 fn untitled_path(n: usize) -> PathBuf {
     untitled_path_named(n, t(UNTITLED))
+}
+
+/// The name a note without a file goes by: that of `path`, which a restored draft
+/// keeps from its lost note, or, for a note never saved, the default name in the
+/// language shown, whichever language `path` was made in.
+pub(crate) fn untitled_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if name.trim().is_empty() || name == UNTITLED || lookup_en(UNTITLED).is_some_and(|en| name == en) {
+        t(UNTITLED).to_string()
+    } else {
+        name.into_owned()
+    }
 }
 
 /// A Windows path from the root (`D:\`, `\\server`), as Electron's
@@ -470,7 +482,10 @@ impl Shell {
         .then_some(tab.path.as_path())
     }
 
-    fn save_as_request(&self, ix: usize, name: String, cx: &App) -> crate::pickers::SaveDialogRequest {
+    /// What Save As of the tab `ix` asks: where the picker opens and the name it proposes.
+    pub(crate) fn save_as_request(&self, ix: usize, cx: &App) -> crate::pickers::SaveDialogRequest {
+        let tab = &self.tabs[ix];
+        let name = if tab.untitled { untitled_name(&tab.path) } else { tab.path.file_name().unwrap_or_default().to_string_lossy().into_owned() };
         let target_note = self.saved_tab_path(ix, cx);
         let active_note = self.active.and_then(|active_ix| self.saved_tab_path(active_ix, cx));
         let first_root = self.tree.as_ref().and_then(|t| t.roots.paths().next());
@@ -933,8 +948,7 @@ impl Shell {
             return;
         };
         let id = ed.entity_id();
-        let name = if tab.untitled { t(UNTITLED).to_string() } else { tab.path.file_name().unwrap_or_default().to_string_lossy().into_owned() };
-        let req = self.save_as_request(ix, name, cx);
+        let req = self.save_as_request(ix, cx);
         if after.is_some() {
             self.set_save_close_active(true);
         }
