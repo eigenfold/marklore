@@ -2282,6 +2282,123 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A window with a note open that holds `text` and has one waiting proposal
+    /// for each of `proposals`: the old and the new text of its edits.
+    #[cfg(feature = "shot")]
+    fn note_with_proposals<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        dir: &Path,
+        text: &str,
+        proposals: &[&[(&str, &str)]],
+    ) -> (Entity<Shell>, &'a mut gpui::VisualTestContext, PathBuf) {
+        let _ = std::fs::remove_dir_all(dir);
+        let lib = dir.join("Notes");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("Note.md");
+        std::fs::write(&note, text).unwrap();
+        let store = Store::new(dir.join("ai"));
+        store.write_access(&serde_json::json!({"libraries": [{"path": lib}]})).unwrap();
+        for edits in proposals {
+            let edits: Vec<serde_json::Value> = edits
+                .iter()
+                .map(|(old, new)| serde_json::json!({"old_text": old, "new_text": new}))
+                .collect();
+            let proposal = serde_json::json!({
+                "kind": "edit",
+                "client": "claude-code",
+                "summary": "a change",
+                "file": note,
+                "note": "Notes/Note.md",
+                "edits": edits,
+            });
+            store.create_proposal(proposal, now()).unwrap();
+        }
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            crate::aimarks::bind_keys(cx);
+        });
+        let style = crate::editor::state_tests::test_style();
+        let settings_path = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(move |window, cx| {
+            Shell::new(None, Default::default(), style, "test", 100, settings_path, window, cx)
+        });
+        vcx.simulate_resize(size(px(1000.0), px(800.0)));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                s.open_note_link(note.clone(), None, w, cx);
+                s.ai_marks.watcher = None;
+                s.ai_marks.store = store.clone();
+                s.ai_marks.proposals.update(cx, |p, cx| p.set_store(store, cx));
+            });
+        });
+        vcx.run_until_parked();
+        (shell, vcx, note)
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn the_arrows_of_the_bar_open_a_review_only_from_a_review() {
+        use crate::modes::Mode;
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-proposal-arrows-{}", std::process::id()));
+        let mut cx = gpui::TestAppContext::single();
+        let (shell, vcx, _) = note_with_proposals(
+            &mut cx,
+            &dir,
+            "# Title\n\nAlpha line.\n\nBeta line.\n",
+            &[&[("Alpha line.", "Alpha revised.")], &[("Beta line.", "Beta revised.")]],
+        );
+        // The proposal the bar shows, the one under review, and whether the note is in Source mode.
+        let state = |vcx: &mut gpui::VisualTestContext| {
+            vcx.update(|_, cx| {
+                let s = shell.read(cx);
+                let editor = s.editor().unwrap();
+                let ed = editor.read(cx);
+                let p = s.ai_marks.proposals.read(cx);
+                let mine: Vec<&str> =
+                    p.for_tab(editor.entity_id(), Some(&ed.file)).into_iter().map(|p| p.id.as_str()).collect();
+                let place = |id: &str| mine.iter().position(|x| *x == id);
+                assert_eq!(mine.len(), 2);
+                let shown = p.chosen_for_tab(editor.entity_id(), Some(&ed.file)).and_then(|p| place(&p.id));
+                let reviewed = p.active.as_ref().and_then(|a| place(&a.proposal_id));
+                (shown, reviewed, ed.modes.is_source())
+            })
+        };
+        let switch = |vcx: &mut gpui::VisualTestContext, delta: isize| {
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.switch_review_proposal(delta, None, w, cx)));
+            vcx.run_until_parked();
+        };
+
+        vcx.update(|w, cx| {
+            let editor = shell.read(cx).editor().unwrap().clone();
+            editor.update(cx, |ed, cx| ed.set_mode(Mode::Source, w, cx));
+        });
+        vcx.run_until_parked();
+        assert_eq!(state(vcx), (Some(0), None, true));
+        switch(vcx, 1);
+        assert_eq!(state(vcx), (Some(1), None, true));
+        switch(vcx, -1);
+        assert_eq!(state(vcx), (Some(0), None, true));
+
+        vcx.update(|w, cx| {
+            shell.update(cx, |s, cx| {
+                let editor = s.editor().unwrap().clone();
+                let file = editor.read(cx).file.clone();
+                let id = {
+                    let p = s.ai_marks.proposals.read(cx);
+                    p.chosen_for_tab(editor.entity_id(), Some(&file)).unwrap().id.clone()
+                };
+                s.enter_proposal_review(&id, w, cx);
+            });
+        });
+        vcx.run_until_parked();
+        assert_eq!(state(vcx), (Some(0), Some(0), false));
+        switch(vcx, 1);
+        assert_eq!(state(vcx), (Some(1), Some(1), false));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A proposed change previews the note it is for; a proposed new note has
     /// no file to show yet.
     #[cfg(feature = "shot")]

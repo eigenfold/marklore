@@ -1488,9 +1488,14 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(tab_id) = self.marked_tab().and_then(crate::tabs::Tab::editor_id) else { return };
+        // The switch ends the review of the proposal shown so far.
+        let reviewing = self.ai_marks.proposals.read(cx).is_reviewing(tab_id);
         self.switch_proposal(delta, cx);
+        if !reviewing {
+            return;
+        }
         let Some(tab) = self.marked_tab() else { return };
-        let Some(tab_id) = tab.editor_id() else { return };
         let path = (!tab.untitled).then_some(tab.path.as_path());
         let Some(pid) = self.ai_marks.proposals.read(cx).chosen_for_tab(tab_id, path).map(|p| p.id.clone()) else {
             return;
