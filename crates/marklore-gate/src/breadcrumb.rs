@@ -1487,6 +1487,7 @@ impl Editor {
             let ed_watch = this.downgrade();
             let mut item = div()
                 .id(("bc-menu-item", sib_ix))
+                .flex_none()
                 .w_full()
                 .h(px(layout::ROW_H))
                 .relative()
@@ -1990,6 +1991,7 @@ mod tests {
                 painted.top() >= tall_bounds.top() - px(0.5) && painted.bottom() <= tall_bounds.bottom() + px(0.5),
                 "{key}"
             );
+            assert_eq!(painted.size.height, px(super::layout::ROW_H), "a long list does not squeeze its rows");
         }
 
         vcx.simulate_resize(size(px(1000.0), px(340.0)));
