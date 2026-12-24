@@ -13,6 +13,7 @@ use crate::doc::Document;
 use crate::edit::{Caret, Step, TextPath, block_at_mut, is_text};
 use crate::model::{Block, Inline, RawKind};
 use crate::read::Span;
+use std::ops::Range;
 
 /// A fold's tags as written, and whether it is folded in the editor (not
 /// part of the note: two folds differing only in it are equal).
@@ -755,6 +756,207 @@ pub fn next_shown_text_path(doc: &Document, here: &TextPath, forward: bool) -> O
             .and_then(|i| in_block.get(i).cloned())
             .or_else(|| (0..here.block).rev().find_map(|b| shown_block_places(doc, b).into_iter().last()))
     }
+}
+
+/// Where a fold's parts stand in its text: the end of its label's line, its blocks, and the start
+/// of its closing line.
+pub(crate) struct FoldText {
+    label: usize,
+    pub(crate) blocks: Vec<Range<usize>>,
+    close: usize,
+}
+
+/// `None` where the blocks of the body (`children` after the label) are not found one by one.
+/// Link definitions between them have no block.
+pub(crate) fn fold_text(source: &str, children: &[Block]) -> Option<FoldText> {
+    let head = summary_head_len(source)?;
+    let label = head + source[head..].find('\n')?;
+    let label = label - usize::from(source[..label].ends_with('\r'));
+    let close = source.trim_end().rfind('\n')? + 1;
+    if close <= label || match_open(&source[..label]).is_none() || !is_close(&source[close..]) {
+        return None;
+    }
+    let body = &source[label..close];
+    let mut rest = children.get(1..)?.iter();
+    let mut blocks = Vec::new();
+    for span in crate::read::split(body) {
+        let text = &body[span.from..span.to];
+        if crate::refdefs::is_link_ref_def_source(text) {
+            continue;
+        }
+        if !crate::write::reads_as(text, rest.next()?) {
+            return None;
+        }
+        blocks.push(label + span.from..label + span.to);
+    }
+    rest.next().is_none().then_some(FoldText { label, blocks, close })
+}
+
+/// Takes the empty paragraphs out of a fold's body: they are lines to type on and never written.
+pub(crate) fn drop_empty_lines(block: &mut Block) {
+    let Block::Details { children, .. } = block else { return };
+    let mut label = true;
+    children.retain(|child| std::mem::take(&mut label) || *child != Block::empty_paragraph());
+    children.iter_mut().for_each(drop_empty_lines);
+}
+
+/// The edited fold's text: the edit carried over by one splice, or block by block where one
+/// splice would write again what no edit touched.
+pub(crate) fn merge_details(
+    source: &str,
+    origin: &Block,
+    node: &Block,
+    pairing: Option<&crate::merge::ListPairing<'_>>,
+) -> String {
+    let mut node = node.clone();
+    drop_empty_lines(&mut node);
+    let spliced = crate::merge::splice_regular(source, origin, &node, pairing);
+    let lost = spliced.as_deref().is_none_or(|text| {
+        source.contains("]:") && !crate::refdefs::same_definitions(source, text)
+    });
+    if let (Block::Details { children: was, .. }, Block::Details { children: now, .. }) = (origin, &node)
+        && changed_apart(was, now, lost)
+        && let Some(kept) = merge_by_blocks(source, origin, &node)
+    {
+        return kept;
+    }
+    spliced.unwrap_or_else(|| crate::match_crlf(source, &crate::write::write_block(&node)))
+}
+
+/// How many blocks two bodies share at their start and at their end.
+fn same_ends(was: &[Block], now: &[Block]) -> (usize, usize) {
+    let head = was.iter().zip(now).take_while(|(a, b)| a == b).count();
+    let tail = was[head..].iter().rev().zip(now[head..].iter().rev()).take_while(|(a, b)| a == b).count();
+    (head, tail)
+}
+
+/// Whether a fold changed in several places with something between them, or, when the splice
+/// `lost` a link definition or failed, whether whole blocks came or went.
+fn changed_apart(was: &[Block], now: &[Block], lost: bool) -> bool {
+    let ([label, was @ ..], [label_now, now @ ..]) = (was, now) else { return false };
+    let (head, tail) = same_ends(was, now);
+    let (was, now) = (&was[head..was.len() - tail], &now[head..now.len() - tail]);
+    let has_fold = |blocks: &[Block]| blocks.iter().any(|b| matches!(b, Block::Details { .. }));
+    match (was, now) {
+        ([], []) => false,
+        _ if label != label_now => true,
+        ([], _) | (_, []) => lost,
+        ([Block::Details { children: was, .. }], [Block::Details { children: now, .. }]) => {
+            changed_apart(was, now, lost)
+        }
+        _ => now.iter().any(|b| was.contains(b)) || (has_fold(was) && has_fold(now)),
+    }
+}
+
+/// For each block of `now`, the block of `was` it comes from, and whether that one keeps its
+/// place among the others. An image counts as moved rather than the text it passed.
+fn pair_blocks(was: &[Block], now: &[Block]) -> Vec<(Option<usize>, bool)> {
+    let (head, tail) = same_ends(was, now);
+    let (was_end, now_end) = (was.len() - tail, now.len() - tail);
+    let mut pairs: Vec<(Option<usize>, bool)> = vec![(None, false); now.len()];
+    for (j, pair) in pairs.iter_mut().enumerate() {
+        if j < head {
+            *pair = (Some(j), true);
+        } else if j >= now_end {
+            *pair = (Some(was_end + (j - now_end)), true);
+        }
+    }
+    // The same block, then a changed one of its kind in its place, then any other of its kind.
+    let mut free: Vec<usize> = (head..was_end).collect();
+    for pass in 0..3 {
+        for j in head..now_end {
+            if pairs[j].0.is_some() {
+                continue;
+            }
+            let found = free.iter().position(|&i| {
+                if pass == 0 {
+                    return was[i] == now[j];
+                }
+                std::mem::discriminant(&was[i]) == std::mem::discriminant(&now[j])
+                    && (pass == 2
+                        || pairs.iter().enumerate().all(|(l, p)| p.0.is_none_or(|k| (l < j) == (k < i))))
+            });
+            if let Some(at) = found {
+                pairs[j].0 = Some(free.remove(at));
+            }
+        }
+    }
+    // The heaviest run of blocks still in their old order stays.
+    let weight = |i: usize| if crate::imglayout::line_of(&was[i]).is_some() { 1 } else { was.len() + 1 };
+    let found: Vec<(usize, usize)> = (head..now_end).filter_map(|j| Some((j, pairs[j].0?))).collect();
+    let mut best: Vec<(usize, Option<usize>)> = Vec::with_capacity(found.len());
+    for (k, &(_, i)) in found.iter().enumerate() {
+        let before = (0..k).filter(|&l| found[l].1 < i).max_by_key(|&l| best[l].0);
+        let total = weight(i) + before.map_or(0, |l| best[l].0);
+        best.push((total, before));
+    }
+    let mut last = (0..found.len()).max_by_key(|&k| best[k].0);
+    while let Some(k) = last {
+        pairs[found[k].0].1 = true;
+        last = best[k].1;
+    }
+    pairs
+}
+
+/// The fold with every block that is still there in its own text, and what stood between two
+/// blocks (blank lines, link definitions) left where it was.
+fn merge_by_blocks(source: &str, origin: &Block, node: &Block) -> Option<String> {
+    let (Block::Details { fold, children: was }, Block::Details { fold: fold_now, children: now }) = (origin, node)
+    else {
+        return None;
+    };
+    if fold != fold_now {
+        return None;
+    }
+    let text = fold_text(source, was)?;
+    let ([label, was @ ..], [label_now, now @ ..]) = (was.as_slice(), now.as_slice()) else { return None };
+    let mut out = if label == label_now {
+        source[..text.label].to_owned()
+    } else {
+        let (head, written, tail) = match_open(&source[..text.label])?;
+        format!("{head}{}{tail}", crate::merge::merge(&written, label, label_now))
+    };
+    let gap = |k: usize| {
+        let from = k.checked_sub(1).map_or(text.label, |k| text.blocks[k].end);
+        &source[from..text.blocks.get(k).map_or(text.close, |r| r.start)]
+    };
+    let is_blank = |s: &str| s.trim().is_empty();
+    let has_blank = crate::doc::has_blank_line;
+    // The gaps `from..=to`, once the blocks between them are gone.
+    let between = |from: usize, to: usize| {
+        (from + 1..=to).fold(gap(from).to_owned(), |before, k| {
+            let after = gap(k);
+            match (is_blank(&before), is_blank(after)) {
+                (true, true) if has_blank(&before) || !has_blank(after) => before,
+                (true, _) => after.to_owned(),
+                (false, true) => before,
+                (false, false) => before.trim_end_matches(['\r', '\n']).to_owned() + after,
+            }
+        })
+    };
+    let blank = crate::match_crlf(source, "\n\n");
+    let (mut next, mut after_new) = (0, false);
+    let keep_gaps = |out: &mut String, next: usize, to: usize, after_new: bool| {
+        let gaps = between(next, to);
+        out.push_str(if after_new && !has_blank(&gaps) { &blank } else { &gaps });
+    };
+    for (block, (from, stays)) in now.iter().zip(pair_blocks(was, now)) {
+        if let Some(k) = from.filter(|_| stays) {
+            keep_gaps(&mut out, next, k, after_new);
+            next = k + 1;
+        } else {
+            out.push_str(&blank);
+        }
+        after_new = !stays;
+        match from {
+            Some(k) if was[k] == *block => out.push_str(&source[text.blocks[k].clone()]),
+            Some(k) => out.push_str(&crate::merge::merge(&source[text.blocks[k].clone()], &was[k], block)),
+            None => out.push_str(&crate::match_crlf(source, &crate::write::write_block(block))),
+        }
+    }
+    keep_gaps(&mut out, next, was.len(), after_new);
+    out.push_str(&source[text.close..]);
+    (crate::write::reads_as(&out, node) && crate::refdefs::same_definitions(source, &out)).then_some(out)
 }
 
 #[cfg(test)]

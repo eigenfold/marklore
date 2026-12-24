@@ -1638,12 +1638,15 @@ fn merge_regular(
     if let (Block::Columns(orig), Block::Columns(now)) = (origin, node) {
         return crate::columns::merge_columns(source, orig, now);
     }
+    if let (Block::Details { .. }, Block::Details { .. }) = (origin, node) {
+        return crate::details::merge_details(source, origin, node, pairing);
+    }
     splice_regular(source, origin, node, pairing)
         .unwrap_or_else(|| crate::match_crlf(source, &write_block(node)))
 }
 
 /// The source with only the edit carried over, when that reads back as `node`.
-fn splice_regular(
+pub(crate) fn splice_regular(
     source: &str,
     origin: &Block,
     node: &Block,
