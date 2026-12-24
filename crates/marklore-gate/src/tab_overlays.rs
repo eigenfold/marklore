@@ -878,7 +878,7 @@ impl Render for TabMenuView {
                                     if let Some(shell) = sh_color.upgrade() {
                                         shell.update(cx, |s, cx| {
                                             s.set_group_color(&gid, color, w, cx);
-                                            s.close_tab_menu(false, w, cx);
+                                            s.close_tab_menu(true, w, cx);
                                         });
                                     }
                                 }),

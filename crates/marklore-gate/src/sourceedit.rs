@@ -646,6 +646,15 @@ pub fn continue_markup(text: &str, pos: usize, eol: &str) -> Option<Change> {
     Some(combine(text, changes, caret))
 }
 
+/// The spaces and tabs the caret's line begins with, up to the caret: what
+/// a plain line break (no markup to go on with) carries to the new line.
+pub fn leading_blanks(text: &str, pos: usize) -> &str {
+    let pos = pos.min(text.len());
+    let start = text.as_bytes()[..pos].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+    let n = text.as_bytes()[start..pos].iter().take_while(|&&c| is_sp(c)).count();
+    &text[start..start + n]
+}
+
 /// Backspace right after list or quote markup (`deleteMarkupBackward`):
 /// one level of it taken away (a later item's mark becomes spaces first).
 /// `None`: a plain Backspace.
@@ -1320,6 +1329,20 @@ mod tests {
         assert_eq!(enter("- a\n|"), None);
         assert_eq!(enter("# - a|"), None);
         assert_eq!(enter("---|"), None);
+    }
+
+    #[test]
+    fn a_plain_break_carries_the_blanks_before_the_caret() {
+        let blanks = |src: &str| {
+            let pos = src.find('|').unwrap();
+            leading_blanks(&src.replace('|', ""), pos).to_string()
+        };
+        assert_eq!(blanks("```\n    return x|\n```"), "    ");
+        assert_eq!(blanks("a\r\n \t b|"), " \t ");
+        assert_eq!(blanks("    |  x"), "    ");
+        assert_eq!(blanks("  |"), "  ");
+        assert_eq!(blanks("plain|"), "");
+        assert_eq!(blanks("|"), "");
     }
 
     #[test]

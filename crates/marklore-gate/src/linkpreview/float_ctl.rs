@@ -445,7 +445,7 @@ impl NotePeek {
         self.source_deleted = false;
         self.step = None;
         self.on_open = None;
-        self.href.clear();
+        self.href = None;
         self.generation = self.generation.wrapping_add(1);
         let gen_id = self.generation;
         self.active_path = Some(path.clone());
@@ -560,6 +560,10 @@ impl NotePeek {
             .map(|(f, t)| (f.to_string_lossy().into_owned(), t.to_string_lossy().into_owned()))
             .collect();
         self.history.follow_moves(&moves_str);
+        if let Some((base, _)) = &mut self.href {
+            let moved = treeops::moved_path_of(&base.to_string_lossy(), &moves_str);
+            *base = PathBuf::from(moved);
+        }
         // Drop cache entries whose paths moved so stale paths are never served.
         self.cache.retain(|b| {
             !moves.iter().any(|(from, _)| {

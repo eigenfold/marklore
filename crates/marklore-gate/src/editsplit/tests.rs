@@ -287,6 +287,41 @@ mod suite {
     }
 
     #[test]
+    fn a_caret_in_a_text_without_glyphs_stands_after_its_own_mark_in_the_source() {
+        let columns = "<div class=\"columns\">\n<div class=\"column\">\n\nleft\n\n</div>\n<div class=\"column\">\n\nright\n\n</div>\n</div>\n";
+        for (text, steps, at, want) in [
+            ("- a\n- \n", vec![Step::List(1, 0)], 0, "- a\n- ".len()),
+            ("- \n- _b_\n", vec![Step::List(0, 0)], 0, "- ".len()),
+            ("- a\n\n  - \n", vec![Step::List(0, 1), Step::List(0, 0)], 0, "- a\n\n  - ".len()),
+            ("> - \n> - _b_\n", vec![Step::Quote(0), Step::List(0, 0)], 0, "> - ".len()),
+            // In a column, where the mapping knows no text.
+            (columns, vec![Step::Column(1, 0)], 2, columns.find("right").unwrap() + 2),
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let want = text[..want].replace('\n', eol).len();
+                let text = text.replace('\n', eol);
+                let doc = Document::open(&text);
+                let caret = Caret { path: TextPath { block: 0, steps: steps.clone(), cell: None }, at };
+                assert!(doc.flat(&caret.path).is_some(), "{text:?}");
+                let ranges = block_source_ranges(&doc, &text);
+                assert_eq!(caret_source_offset(&doc, &text, &ranges, &caret), Some(want), "{text:?}");
+            }
+        }
+        // A quote line just added, which the note is written without, has no place.
+        let mut doc = Document::open("> a\n");
+        let caret = doc.enter(&Caret { path: TextPath { block: 0, steps: vec![Step::Quote(0)], cell: None }, at: 1 });
+        assert_eq!(doc.flat(&caret.path).unwrap().text, "");
+        let (text, ranges) = doc.save_with_ranges();
+        assert_eq!(caret_source_offset(&doc, &text, &ranges, &caret), None, "{text:?}");
+        // An empty paragraph of the note itself starts where its block does.
+        let mut doc = Document::open("a\n");
+        let caret = doc.enter(&Caret { path: TextPath::top(0), at: 1 });
+        assert_eq!(caret.path, TextPath::top(1));
+        let (text, ranges) = doc.save_with_ranges();
+        assert_eq!(caret_source_offset(&doc, &text, &ranges, &caret), Some(ranges[1].start));
+    }
+
+    #[test]
     fn location_highlight_lifetime_and_fade() {
         assert_eq!(location_highlight_alpha(0, false), 1.0);
         assert_eq!(location_highlight_alpha(600, false), 1.0);

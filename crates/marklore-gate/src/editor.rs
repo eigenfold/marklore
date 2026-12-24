@@ -776,11 +776,12 @@ impl Editor {
         self.stop_source_scrolling(cx);
     }
 
-    /// Ends the glide and the thumb drag of the source pane. Before the pane is
-    /// dropped too: its glide would go on asking for frames.
+    /// Ends the glide, the thumb drag and a held selection of the source pane.
+    /// Before the pane is dropped too: its glide would go on asking for frames.
     pub(crate) fn stop_source_scrolling(&self, cx: &mut Context<Self>) {
         if let Some(src) = &self.modes.source {
             src.update(cx, |s, cx| {
+                s.end_drag();
                 if s.stop_scrolling() {
                     cx.notify();
                 }

@@ -1145,6 +1145,7 @@ impl Shell {
         }
         let excluded = crate::settings::current().search_exclude;
         let items = build_tree_menu_entries(&target, self.tree_queue.last_move(), &excluded);
+        self.capture_focus_origin(window, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
@@ -1258,7 +1259,19 @@ impl Shell {
         }) else {
             return false;
         };
+        // An entry that opens no dialog, note or renaming gives the keys back to where they went before the menu.
+        let give_back = matches!(action, TreeMenuAction::CopyLink | TreeMenuAction::CopyIndexLink | TreeMenuAction::RevealInExplorer
+            | TreeMenuAction::RevealIndexInExplorer | TreeMenuAction::ToggleExclude | TreeMenuAction::UndoLastMove);
+        let menu_focus = self.tree_menu.as_ref().filter(|_| give_back).map(|m| m.focus.clone());
         self.close_tree_menu(false, window, cx);
+        self.run_tree_menu_action(action, target, window, cx);
+        if menu_focus.is_some_and(|f| f.is_focused(window)) {
+            self.restore_focus_origin(window, cx);
+        }
+        true
+    }
+
+    fn run_tree_menu_action(&mut self, action: TreeMenuAction, target: TreeMenuTarget, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             TreeMenuAction::Open => {
                 if !target.is_dir {
@@ -1404,7 +1417,6 @@ impl Shell {
                 self.start_trash(&target.path, &target.name, target.is_dir, window, cx);
             }
         }
-        true
     }
 
     pub(crate) fn trigger_tree_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {

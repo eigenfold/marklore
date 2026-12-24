@@ -1443,9 +1443,15 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.hide_tab_preview(quiet, cx);
-        self.tree_menu = None;
-        self.tab_ext.menu = None;
-        let prev_focus = window.focused(cx);
+        // Over an open menu, the keys go back to what had them before that one.
+        let prev_focus = if let Some(menu) = self.tab_ext.menu.take() {
+            menu.prev_focus
+        } else {
+            if self.tree_menu.take().is_some() {
+                self.restore_focus_origin(window, cx);
+            }
+            window.focused(cx)
+        };
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
@@ -1516,7 +1522,46 @@ impl Shell {
         }) else {
             return false;
         };
+        // An entry that opens no dialog and opens or closes no tab gives the keys back to
+        // where they went before the menu, unless it focused something else itself.
+        let give_back = matches!(
+            action,
+            TabMenuAction::RevealInExplorer
+                | TabMenuAction::CopyPath
+                | TabMenuAction::ReloadFromDisk
+                | TabMenuAction::AddToGroup(_)
+                | TabMenuAction::RemoveFromGroup
+                | TabMenuAction::ToggleGroupCollapsed(_)
+                | TabMenuAction::Ungroup(_)
+        )
+        .then(|| self.tab_ext.menu.as_ref().map(|m| (m.focus.clone(), m.prev_focus.clone())))
+        .flatten();
+        // The group whose chip had the keys: the entry may remove it.
+        let prev_group = give_back.as_ref().and_then(|(_, prev)| prev.as_ref()).and_then(|prev| {
+            let chips = self.tab_ext.group_focuses.borrow();
+            chips.iter().find(|(_, chip)| *chip == prev).map(|(gid, _)| gid.clone())
+        });
         self.close_tab_menu(false, window, cx);
+        self.run_tab_menu_action(action, target, window, cx);
+        if let Some((menu_focus, prev)) = give_back
+            && menu_focus.is_focused(window)
+        {
+            let gone = prev_group.is_some_and(|gid| self.group_by_id(&gid).is_none());
+            match prev.filter(|_| !gone) {
+                Some(prev) => window.focus(&prev, cx),
+                None => self.restore_focus(window, cx),
+            }
+        }
+        true
+    }
+
+    fn run_tab_menu_action(
+        &mut self,
+        action: TabMenuAction,
+        target: TabMenuTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             TabMenuAction::RevealInExplorer => {
                 if let TabMenuTarget::Tab(tab_id) = target {
@@ -1550,7 +1595,7 @@ impl Shell {
                     {
                         self.show_toast(e, false, cx);
                         cx.notify();
-                        return true;
+                        return;
                     }
                     self.refresh_tab_disk(tab_ix, window, cx);
                 }
@@ -1639,7 +1684,6 @@ impl Shell {
                 }
             }
         }
-        true
     }
 
     pub(crate) fn continue_batch_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2978,5 +3022,105 @@ mod tests {
             assert_eq!(s.editor().map(Entity::entity_id), Some(b1_ed_id));
             assert!(b1_fh.is_focused(w));
         });
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_tab_menu_entry_that_opens_nothing_gives_the_keys_back() {
+        use super::{GroupColor, TabGroup, TabMenuAction};
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, "settings.json".into(), None, false);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.new_note(w, cx);
+                s.tab_groups.push(TabGroup {
+                    id: "g".into(),
+                    name: "G".into(),
+                    color: GroupColor::Green,
+                    collapsed: false,
+                });
+                let id = s.active_tab().unwrap().id;
+                let ed_focus = s.editor().unwrap().read(cx).focus.clone();
+                w.focus(&ed_focus, cx);
+                s.open_tab_menu(id, gpui::point(gpui::px(40.0), gpui::px(40.0)), w, cx);
+                assert!(!ed_focus.is_focused(w));
+                let add = s.tab_ext.menu.as_ref().unwrap().items.iter().position(|it| {
+                    matches!(it, TabMenuEntry::Item { action: TabMenuAction::AddToGroup(_), .. })
+                });
+                assert!(s.activate_tab_menu_entry(add.unwrap(), w, cx));
+                assert!(s.tab_ext.menu.is_none());
+                assert_eq!(s.active_tab().unwrap().group_id.as_deref(), Some("g"));
+                assert!(ed_focus.is_focused(w));
+            })
+            .unwrap();
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_menu_opened_over_another_gives_the_keys_back_to_what_had_them_before_the_first() {
+        use super::{GroupColor, TabGroup, TabMenuAction};
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(&mut cx, "settings.json".into(), None, false);
+        shell
+            .update(&mut cx, |s, w, cx| {
+                s.new_note(w, cx);
+                s.tab_groups.push(TabGroup {
+                    id: "g".into(),
+                    name: "G".into(),
+                    color: GroupColor::Green,
+                    collapsed: false,
+                });
+                let id = s.active_tab().unwrap().id;
+                let ed_focus = s.editor().unwrap().read(cx).focus.clone();
+                let at = gpui::point(gpui::px(40.0), gpui::px(40.0));
+                w.focus(&ed_focus, cx);
+                // Escape in the second menu.
+                s.open_tab_menu(id, at, w, cx);
+                s.open_group_menu("g", at, w, cx);
+                s.close_tab_menu(true, w, cx);
+                assert!(ed_focus.is_focused(w));
+                // An entry of the second menu.
+                s.open_group_menu("g", at, w, cx);
+                s.open_tab_menu(id, at, w, cx);
+                let add = s.tab_ext.menu.as_ref().unwrap().items.iter().position(|it| {
+                    matches!(it, TabMenuEntry::Item { action: TabMenuAction::AddToGroup(_), .. })
+                });
+                assert!(s.activate_tab_menu_entry(add.unwrap(), w, cx));
+                assert_eq!(s.active_tab().unwrap().group_id.as_deref(), Some("g"));
+                assert!(ed_focus.is_focused(w));
+                // Over a menu of the file tree.
+                let target = crate::treedialogs::TreeMenuTarget {
+                    path: "a.md".into(),
+                    name: "a.md".into(),
+                    folder: PathBuf::new(),
+                    is_dir: false,
+                    top: None,
+                    is_index: false,
+                    index_path: None,
+                    heading: None,
+                    mismatch: false,
+                    missing_count: 0,
+                    has_subpages: false,
+                };
+                s.open_tree_menu(target, at, w, cx);
+                s.open_tab_menu(id, at, w, cx);
+                assert!(s.tree_menu.is_none());
+                s.close_tab_menu(true, w, cx);
+                assert!(ed_focus.is_focused(w));
+                // The chip that had the keys goes with its group.
+                let chip = s.group_focus_handle("g", cx);
+                w.focus(&chip, cx);
+                s.open_group_menu("g", at, w, cx);
+                let ungroup = s.tab_ext.menu.as_ref().unwrap().items.iter().position(|it| {
+                    matches!(it, TabMenuEntry::Item { action: TabMenuAction::Ungroup(_), .. })
+                });
+                assert!(s.activate_tab_menu_entry(ungroup.unwrap(), w, cx));
+                assert!(s.group_by_id("g").is_none());
+                assert!(!chip.is_focused(w));
+                assert!(s.editor().unwrap().read(cx).focus.is_focused(w));
+            })
+            .unwrap();
     }
 }
