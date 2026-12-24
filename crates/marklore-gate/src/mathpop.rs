@@ -1782,5 +1782,7 @@ mod tests {
         // Neither blank lines nor blanks at the ends keep a formula from being read again.
         let blank_line = apply_pending_math_to_doc(&doc, &display_target, "a\n\nb", "y^2", false, false).unwrap();
         assert!(blank_line.contains("$$\na\nb\n$$"), "got {blank_line:?}");
+        let end_blank = apply_pending_math_to_doc(&doc, &inline_target, "\\alpha ", "x+1", false, false).unwrap();
+        assert!(end_blank.contains("Text $\\alpha$ here."), "got {end_blank:?}");
     }
 }
