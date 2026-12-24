@@ -757,6 +757,7 @@ impl Editor {
         self.flush_source_before_save(cx);
         self.finish_composition(cx);
         self.finish_math_pop(true, cx);
+        self.take_away_emptied_frontmatter(cx);
     }
 
     /// Flushes any pending un-debounced source-pane edit before saving.
@@ -1340,6 +1341,7 @@ impl Editor {
                     }
                     let boxed = self.math_pop.as_ref().map(|p| p.target.path().block);
                     let count = self.doc.blocks.len();
+                    let had_card = self.doc.has_frontmatter();
                     self.leave_tab(window, cx);
                     if self.doc.blocks.len() != count {
                         back_pin = None;
@@ -1350,6 +1352,12 @@ impl Editor {
                     {
                         pin.path.block = (pin.path.block + self.doc.blocks.len()).saturating_sub(count);
                         self.reveal = 0;
+                    } else if had_card
+                        && !self.doc.has_frontmatter()
+                        && let Some(pin) = &mut mode_pin
+                    {
+                        // So does the line read below properties emptied in their source.
+                        pin.path.block = pin.path.block.saturating_sub(1);
                     }
                     self.anchor = None;
                 }

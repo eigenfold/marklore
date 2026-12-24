@@ -208,6 +208,9 @@ pub struct PropCardState {
     pub more_open: bool,
     pub editing: Option<PropEdit>,
     pub source_open: Option<usize>,
+    /// The source editor closed with nothing left in it, and the block is
+    /// still to be taken away (`take_away_emptied_frontmatter`).
+    pub(crate) source_emptied: bool,
     pub last_leading_h1: Option<bool>,
     pub edit_saw_focus: bool,
     pub edit_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -225,6 +228,7 @@ impl Default for PropCardState {
             more_open: false,
             editing: None,
             source_open: None,
+            source_emptied: false,
             last_leading_h1: None,
             edit_saw_focus: false,
             edit_bounds: Rc::new(Cell::new(None)),
@@ -456,7 +460,11 @@ impl Editor {
         }
         self.checkpoint_isolated();
         if self.doc.set_frontmatter_source(&p, candidate) {
-            self.edited_frontmatter(block, cx);
+            if self.doc.frontmatter_emptied() {
+                self.remove_frontmatter_block(cx);
+            } else {
+                self.edited_frontmatter(block, cx);
+            }
             true
         } else {
             false
@@ -846,7 +854,7 @@ impl Editor {
         self.finish_prop_edit(block, true, refocus, window, cx);
     }
 
-    fn remove_prop_row(&mut self, block: usize, key: &str, cx: &mut Context<Self>) {
+    fn remove_prop_row(&mut self, block: usize, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editable {
             return;
         }
@@ -857,6 +865,10 @@ impl Editor {
         let yaml = split_frontmatter_block(src).yaml.to_string();
         let next = remove_property(&yaml, key);
         self.apply_frontmatter_yaml(block, &next, cx);
+        // The card went with its last property: the keys go to the note.
+        if !self.doc.has_frontmatter() && self.prop_focus_handle(cx).is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
     }
 
     pub(crate) fn open_frontmatter_source(
@@ -889,6 +901,7 @@ impl Editor {
 
     pub(crate) fn close_frontmatter_source_quiet(&mut self) -> bool {
         if let Some(b) = self.prop_card.source_open.take() {
+            self.prop_card.source_emptied = self.doc.frontmatter_emptied();
             self.remeasure_doc_block(b);
             return true;
         }
@@ -909,6 +922,7 @@ impl Editor {
             self.caret = Caret { path: next, at: 0 };
         }
         self.remeasure_doc_block(block);
+        self.take_away_emptied_frontmatter(cx);
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1231,7 +1245,7 @@ impl Editor {
                 }
             }
             PropFocusTarget::Delete(key) => {
-                self.remove_prop_row(0, &key, cx);
+                self.remove_prop_row(0, &key, window, cx);
                 let next_order = self.prop_focus_order(0);
                 self.prop_card.focused_target = next_order
                     .get(cur_ix.min(next_order.len().saturating_sub(1)))
@@ -2043,10 +2057,10 @@ fn render_prop_card(
                         .group_hover(row_group, |s| s.opacity(1.0))
                         .hover(move |s| s.bg(del_hover).text_color(danger_col))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             ed_del.update(cx, |e, cx| {
                                 if !e.preview_hit_is_stale(paint_rev) {
-                                    e.remove_prop_row(block_ix, &key_del, cx);
+                                    e.remove_prop_row(block_ix, &key_del, window, cx);
                                 }
                             });
                         })
@@ -2456,5 +2470,125 @@ mod tests {
         assert_eq!(apply_pending_prop_to_doc(&plain, &first_edit, "", "v"), None);
         let with_fm = apply_pending_prop_to_doc(&plain, &first_edit, "tags", "alpha").unwrap();
         assert!(with_fm.starts_with("---\ntags: [alpha]\n---"), "got {with_fm:?}");
+    }
+
+    #[cfg(feature = "shot")]
+    fn editing_window<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        text: &str,
+    ) -> (gpui::Entity<Editor>, &'a mut gpui::VisualTestContext) {
+        let text = text.to_string();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let style = crate::editor::state_tests::test_style();
+            Editor::from_text("a.md".into(), text, None, style, "test", 100, std::path::PathBuf::new(), cx)
+        });
+        vcx.simulate_resize(gpui::size(px(1000.0), px(700.0)));
+        vcx.update(|w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx)));
+        vcx.run_until_parked();
+        (ed, vcx)
+    }
+
+    /// The last property takes the front matter along: the note begins with its
+    /// text, caret and selection stay on their words, and one undo brings the
+    /// property back.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn removing_the_last_property_takes_the_front_matter_away() {
+        let src = "---\na: 1\nb: 2\n---\n\n# Title\n\nBody.\n";
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = editing_window(&mut cx, src);
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.caret = Caret { path: TextPath::top(2), at: 3 };
+            e.anchor = Some(Caret { path: TextPath::top(1), at: 1 });
+            e.remove_prop_row(0, "a", w, cx);
+            assert_eq!(e.note_text(), "---\nb: 2\n---\n\n# Title\n\nBody.\n");
+            e.remove_prop_row(0, "b", w, cx);
+            assert_eq!(e.note_text(), "# Title\n\nBody.\n");
+            assert_eq!(e.caret, Caret { path: TextPath::top(1), at: 3 });
+            assert_eq!(e.anchor, Some(Caret { path: TextPath::top(0), at: 1 }));
+            assert_eq!(e.list.item_count(), e.doc.blocks.len());
+        }));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.undo(&crate::editor::Undo, w, cx);
+            assert_eq!(e.note_text(), "---\nb: 2\n---\n\n# Title\n\nBody.\n");
+            assert_eq!(e.caret, Caret { path: TextPath::top(2), at: 3 });
+            e.undo(&crate::editor::Undo, w, cx);
+            assert_eq!(e.note_text(), src);
+        }));
+    }
+
+    /// Removing it with the keys gives the note the focus the card had.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn the_keys_go_to_the_note_when_its_property_card_goes() {
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = editing_window(&mut cx, "---\na: 1\n---\n\nBody.\n");
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.prop_card.unfolded = true;
+            let del = PropFocusTarget::Delete("a".into());
+            assert_eq!(e.focus_prop_card(Some(del.clone()), w, cx), Some(del));
+            e.activate_prop_focus(w, cx);
+            assert_eq!(e.note_text(), "Body.\n");
+            assert!(e.focus.is_focused(w));
+        }));
+    }
+
+    /// A note of properties only is left with an empty line to type in.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn a_note_of_properties_only_stays_a_note_without_them() {
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = editing_window(&mut cx, "---\na: 1\n---\n");
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            e.remove_prop_row(0, "a", w, cx);
+            assert_eq!(e.note_text(), "\n");
+            assert_eq!(e.caret, Caret { path: TextPath::top(0), at: 0 });
+            assert_eq!(e.list.item_count(), 1);
+        }));
+        vcx.run_until_parked();
+        vcx.update(|w, cx| ed.update(cx, |e, cx| {
+            gpui::EntityInputHandler::replace_text_in_range(e, None, "x", w, cx);
+            assert_eq!(e.note_text(), "x\n");
+        }));
+    }
+
+    /// YAML emptied in the source editor goes when the editor is left, and with
+    /// a save while it is open; one undo brings the property back however many
+    /// steps emptied it.
+    #[test]
+    #[cfg(feature = "shot")]
+    fn front_matter_emptied_in_its_source_goes_away() {
+        let src = "---\na: 1\n---\n\nFirst.\n\nSecond.\n";
+        for by_save in [false, true] {
+            let mut cx = gpui::TestAppContext::single();
+            let (ed, vcx) = editing_window(&mut cx, src);
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                e.open_frontmatter_source(0, w, cx);
+                e.anchor = Some(Caret { path: TextPath::top(0), at: 4 });
+                e.caret = Caret { path: TextPath::top(0), at: 8 };
+                e.delete_back(cx);
+                assert_eq!(e.note_text(), "---\n\n---\n\nFirst.\n\nSecond.\n");
+                e.undo.close();
+                e.delete_back(cx);
+                assert_eq!(e.note_text(), "---\n---\n\nFirst.\n\nSecond.\n");
+                if by_save {
+                    e.commit_edits_quiet(cx);
+                    assert_eq!(e.caret, Caret { path: TextPath::top(0), at: 0 });
+                } else {
+                    e.move_to(Caret { path: TextPath::top(2), at: 2 }, false, cx);
+                }
+            }));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| ed.update(cx, |e, cx| {
+                assert_eq!(e.note_text(), "First.\n\nSecond.\n", "by_save {by_save}");
+                assert_eq!(e.prop_card.source_open, None);
+                if !by_save {
+                    assert_eq!(e.caret, Caret { path: TextPath::top(1), at: 2 });
+                }
+                e.undo(&crate::editor::Undo, w, cx);
+                assert_eq!(e.note_text(), src, "by_save {by_save}");
+            }));
+        }
     }
 }

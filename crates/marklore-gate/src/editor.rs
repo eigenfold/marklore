@@ -754,6 +754,9 @@ impl Editor {
         if self.close_frontmatter_source_quiet() {
             cx.notify();
         }
+        if self.prop_card.source_emptied {
+            self.take_away_emptied_frontmatter(cx);
+        }
         self.close_open_block_editors();
         self.close_all_open_inlines();
         self.close_dialog(window, cx);
