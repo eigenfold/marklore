@@ -15,7 +15,9 @@ use crate::images::parse_inline_image;
 use crate::model::{Block, Inline};
 use crate::read::parse_blocks;
 
+mod gaps;
 mod structure;
+pub use gaps::*;
 pub use structure::*;
 
 /// One image of a line, its attributes as Electron's tree holds them.
