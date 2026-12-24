@@ -500,8 +500,13 @@ impl Editor {
             self.anchor = self.anchor.is_some().then_some(na);
             self.caret = nc;
             // The place beside a block goes along with the block.
+            let beside = gap.is_some();
             self.block_gap = gap.map(|(_, after)| (self.caret.path.clone(), after));
             self.drop_stray_gap();
+            // No place there any more: the caret goes to the text next to the block.
+            if beside && self.block_gap.is_none() && let Some(next) = self.caret_next_to(&self.caret.path) {
+                self.caret = next;
+            }
             self.edited(block, cx);
             true
         } else {

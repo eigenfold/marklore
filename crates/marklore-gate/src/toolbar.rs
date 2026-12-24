@@ -1845,6 +1845,33 @@ mod tests {
         }
     }
 
+    /// A note of properties and a block without text opens with the caret
+    /// below the properties: what is typed at once starts a paragraph there.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_in_a_note_without_text_starts_below_its_properties() {
+        use gpui::EntityInputHandler as _;
+        for block in ["| A | B |\n| --- | --- |\n| 1 | 2 |\n", "```\ncode\n```\n", "$$\nx\n$$\n"] {
+            let mut cx = gpui::TestAppContext::single();
+            let source = format!("---\na: b\n---\n\n{block}");
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), &source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window.update(&mut cx, |_, w, cx| ed.update(cx, |e, cx| e.set_mode(crate::modes::Mode::Edit, w, cx))).unwrap();
+            // Drawn once: the place is still there.
+            window.update(&mut cx, |_, w, _| w.refresh()).unwrap();
+            cx.run_until_parked();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        assert!(e.block_gap.is_some(), "{block:?}");
+                        e.replace_text_in_range(None, "X", w, cx);
+                        assert_eq!(e.doc.save(), format!("---\na: b\n---\n\nX\n\n{block}"));
+                    });
+                })
+                .unwrap();
+        }
+    }
+
     /// Typing goes where the caret was put by a jump, not below the rule it
     /// was at; properties added above leave it below the rule.
     #[cfg(feature = "shot")]
