@@ -780,11 +780,12 @@ impl TabExtraState {
 
 /// The name a tab goes by: its file name, but an index page goes by its
 /// folder (the page's own heading, else the folder's name on disk).
+/// Without a file: `appshell::untitled_name`.
 pub(crate) fn tab_display_name(tab: &Tab) -> String {
     if tab.is_start() {
         marklore_core::i18n::t("起始页").to_string()
     } else if tab.untitled {
-        marklore_core::i18n::t(UNTITLED).to_string()
+        crate::appshell::untitled_name(&tab.path)
     } else if tab.is_index_page()
         && let Some(name) = tab
             .index_heading
