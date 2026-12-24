@@ -97,9 +97,9 @@ impl ExportAction {
             Self::Pdf => {
                 let chromium = find_chromium()
                     .ok_or_else(|| ExportError::new(t("找不到可用的 PDF 导出浏览器")))?;
-                export_note_to_pdf(&chromium, markdown, dest, options, open_paths)
+                export_note_to_pdf(&chromium, markdown, dest, options, open_paths, None)
             }
-            Self::Html => export_note_to_file(markdown, dest, options, open_paths),
+            Self::Html => export_note_to_file(markdown, dest, options, open_paths, None),
         }
     }
 }

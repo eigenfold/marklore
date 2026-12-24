@@ -327,7 +327,7 @@ impl MultiExportDialog {
                     let chromium = find_chromium()
                         .ok_or_else(|| t("找不到可用的 PDF 导出浏览器").to_string())?;
                     let opts = self.build_single_export_options(note_path.as_deref(), &title, folded);
-                    return export_note_to_pdf(&chromium, &markdown, dest, &opts, &self.open_note_paths)
+                    return export_note_to_pdf(&chromium, &markdown, dest, &opts, &self.open_note_paths, None)
                         .map(|r| MultiExportSyncSummary {
                             bytes: r.html.len(),
                             note_count: 1,
@@ -340,7 +340,7 @@ impl MultiExportDialog {
                 }
                 OutputKind::SingleHtml => {
                     let opts = self.build_single_export_options(note_path.as_deref(), &title, folded);
-                    return export_note_to_file(&markdown, dest, &opts, &self.open_note_paths)
+                    return export_note_to_file(&markdown, dest, &opts, &self.open_note_paths, None)
                         .map(|r| MultiExportSyncSummary {
                             bytes: r.html.len(),
                             note_count: 1,
@@ -862,12 +862,13 @@ impl MultiExportDialog {
                                 &dest,
                                 &opts,
                                 &open_paths,
+                                Some(&bg_cancel),
                             )
                             .map(ExportRunResult::SingleNote),
                             None => Err(ExportError::new(t("找不到可用的 PDF 导出浏览器"))),
                         },
                         OutputKind::SingleHtml => {
-                            export_note_to_file(&markdown, &dest, &opts, &open_paths)
+                            export_note_to_file(&markdown, &dest, &opts, &open_paths, Some(&bg_cancel))
                                 .map(ExportRunResult::SingleNote)
                         }
                         OutputKind::HtmlZip => export_multi_to_zip(

@@ -6,7 +6,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use marklore_core::export::{
     CodeHighlighter, ExportAssets, ExportDestination, ExportError, ExportFontFile, ExportOptions,
@@ -1031,13 +1031,23 @@ impl LiveNote {
     }
 }
 
+/// The last look at `cancel`, right before the destination is written.
+fn stop_if_cancelled(cancel: Option<&AtomicBool>) -> Result<(), ExportError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(ExportError::cancelled());
+    }
+    Ok(())
+}
+
 pub fn export_note_to_file(
     markdown: &str,
     dest: &Path,
     opts: &ExportOptions,
     open_note_paths: &[PathBuf],
+    cancel: Option<&AtomicBool>,
 ) -> Result<ExportResult, ExportError> {
     let result = render_document(markdown, opts)?;
+    stop_if_cancelled(cancel)?;
     validate_and_write_html(dest, &result.html, open_note_paths)?;
     Ok(result)
 }
@@ -1048,13 +1058,15 @@ pub fn export_note_to_pdf(
     dest: &Path,
     opts: &ExportOptions,
     open_note_paths: &[PathBuf],
+    cancel: Option<&AtomicBool>,
 ) -> Result<ExportResult, ExportError> {
     if !dest.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) {
         return Err(ExportError::new(t("请选择 .pdf 导出文件")));
     }
     let destination = ExportDestination::capture(dest, open_note_paths)?;
     let result = render_pdf_html(markdown, opts)?;
-    let bytes = pdf_print::print(chromium, &result.html)?;
+    let bytes = pdf_print::print(chromium, &result.html, cancel)?;
+    stop_if_cancelled(cancel)?;
     destination.write(&bytes)?;
     Ok(result)
 }
