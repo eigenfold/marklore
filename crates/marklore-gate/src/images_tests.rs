@@ -25,6 +25,7 @@ mod suite {
             raster_queue: RasterQueue::default(),
             outdated_rasters: HashSet::new(),
             upgrading: HashMap::new(),
+            rereading: HashMap::new(),
             cache: RefCell::new(ImageCache::new(target, max_parsed_svgs, VARIANT_BUDGET_BYTES)),
             defer_svg_raster: std::cell::Cell::new(false),
             svg_raster_deferred: std::cell::Cell::new(false),
@@ -218,15 +219,45 @@ mod suite {
         });
         write("new.svg", 60);
         std::fs::remove_file(lib.join("gone.svg")).unwrap();
+        ask(&mut cx);
         report(&mut cx, &[("new.svg", Action::Modified), ("gone.svg", Action::Removed)], false);
-        assert_eq!(look(&mut cx), [("unloaded", 40.0), ("loaded", 40.0), ("unloaded", 40.0)]);
+        assert_eq!(look(&mut cx), [("loaded", 40.0); 3], "the pictures stay until the files are read");
         cx.run_until_parked();
+        assert_eq!(look(&mut cx), [("loaded", 60.0), ("loaded", 40.0), ("loaded", 40.0)]);
         store.update(&mut cx, |s, _| {
             assert!(!s.cache.borrow().bitmaps.has_picture(&VariantPicture::Svg(changed.clone())));
         });
-        ask(&mut cx);
+        cx.executor().advance_clock(REREAD_PAUSE);
         cx.run_until_parked();
         assert_eq!(look(&mut cx), [("loaded", 60.0), ("loaded", 40.0), ("failed", 0.0)]);
+
+        // A file written in two steps, and one that was only touched.
+        let kept = ImageKey::Local(sources[1].clone());
+        let bitmap = |cx: &mut gpui::TestAppContext| {
+            store.update(cx, |s, cx| s.svg_bitmap(&kept, (80, 40), 1, &LoadSource::Local(sources[1].clone()), cx))
+        };
+        assert!(bitmap(&mut cx).is_none());
+        cx.run_until_parked();
+        let drawn = bitmap(&mut cx).expect("a drawn picture").id;
+        ask(&mut cx);
+        std::fs::write(lib.join("new.svg"), "").unwrap();
+        report(&mut cx, &[("new.svg", Action::Modified), ("same.svg", Action::Modified)], false);
+        cx.run_until_parked();
+        assert_eq!(look(&mut cx)[..2], [("loaded", 60.0), ("loaded", 40.0)]);
+        assert!(bitmap(&mut cx).is_some_and(|image| image.id == drawn));
+        write("new.svg", 60);
+        cx.executor().advance_clock(REREAD_PAUSE);
+        cx.run_until_parked();
+        assert_eq!(look(&mut cx)[0], ("loaded", 60.0));
+
+        // Another picture of the same size is drawn before it is shown.
+        let svg = std::fs::read_to_string(lib.join("same.svg")).unwrap();
+        std::fs::write(lib.join("same.svg"), svg.replace("red", "blue")).unwrap();
+        ask(&mut cx);
+        report(&mut cx, &[("same.svg", Action::Modified)], false);
+        assert!(bitmap(&mut cx).is_some_and(|image| image.id == drawn));
+        cx.run_until_parked();
+        assert!(bitmap(&mut cx).is_some_and(|image| image.id != drawn));
 
         // The note is in the background when the deleted file comes back.
         shell.update(&mut cx, |s, w, cx| s.open_paths(vec![lib.join("other.md")], w, cx)).unwrap();

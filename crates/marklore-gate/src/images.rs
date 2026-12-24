@@ -35,9 +35,9 @@ mod html;
 pub use html::render_html_image;
 
 use crate::imgdecode::{
-    DecodeTarget, GifAnimInfo, ImageContent, ImageMeta, ImageProblem, LoadFailure, PaintSource,
+    DecodeTarget, GifAnimInfo, ImageContent, ImageMeta, ImageProblem, LoadFailure, PaintSource, Reread,
     capped_device_size, decode_raster_bytes, downsample, estimate_render_bytes, first_frame_only,
-    load_local, needs_downsampling, raster_want_dims, svg_content, svg_variant_size,
+    load_local, needs_downsampling, raster_want_dims, reread, svg_content, svg_variant_size,
 };
 #[cfg(test)]
 use gpui::SvgRenderer;
@@ -70,6 +70,8 @@ const PREVIEW_VARIANT_BUDGET_BYTES: usize = 2 * 1024 * 1024;
 pub const IMG_GAP_Y: f32 = 20.0;
 /// Placeholder height while an image is decoding and its dimensions are not yet known.
 const LOADING_H: f32 = 48.0;
+/// How long a changed file that cannot be read waits for its writer to finish.
+const REREAD_PAUSE: std::time::Duration = std::time::Duration::from_millis(500);
 /// Gap between images in an `.image-row` (`image-layout.css`).
 pub const ROW_GAP_Y: f32 = 12.0;
 pub const ROW_GAP_X_RATIO: f32 = 0.019;
@@ -490,6 +492,17 @@ impl ImageCache {
         }
     }
 
+    /// Whether a picture of `key` is on screen, or a bitmap of it ready to be.
+    fn shows(&self, key: &ImageKey) -> bool {
+        match self.entries.get(key) {
+            Some(Entry::Loaded { painted_frame, .. }) => self.is_pinned_frame(*painted_frame),
+            Some(Entry::Evicted { meta: ImageMeta::Svg(..) }) => {
+                self.bitmaps.has_picture(&VariantPicture::Svg(key.clone()))
+            }
+            _ => false,
+        }
+    }
+
     /// Drops the entry of `key` with its pictures. Returns the size it was
     /// laid out with and the rows that waited for it or show its problem.
     fn remove_entry(
@@ -594,6 +607,8 @@ pub struct ImageStore {
     /// Pictures whose running raster draws what their file held before it changed.
     outdated_rasters: HashSet<VariantPicture>,
     upgrading: HashMap<ImageKey, (u32, Task<()>, HashSet<usize>)>,
+    /// Shown images whose changed files are being read again.
+    rereading: HashMap<ImageKey, Task<()>>,
     cache: RefCell<ImageCache>,
     defer_svg_raster: std::cell::Cell<bool>,
     svg_raster_deferred: std::cell::Cell<bool>,
@@ -628,6 +643,7 @@ impl ImageStore {
             raster_queue: RasterQueue::default(),
             outdated_rasters: HashSet::new(),
             upgrading: HashMap::new(),
+            rereading: HashMap::new(),
             cache: RefCell::new(ImageCache::new(target, max_parsed_svgs, variant_budget)),
             defer_svg_raster: std::cell::Cell::new(false),
             svg_raster_deferred: std::cell::Cell::new(false),
@@ -1099,40 +1115,125 @@ impl ImageStore {
         (count, rows)
     }
 
-    /// Local images whose files `changed` names are read again when their rows
-    /// are next drawn. Until then a row keeps the height it has, so nothing
-    /// moves before the new size is known.
+    /// Reads the local images again whose files `changed` names: one on screen
+    /// at once, its picture staying until the new one is there, any other when
+    /// its row is next drawn. Such a row keeps the height it has until then.
     pub(crate) fn reload_changed_files(
         &mut self,
         changed: impl Fn(&std::path::Path) -> bool,
         cx: &mut Context<Self>,
     ) {
+        let (shown, hidden): (Vec<ImageKey>, Vec<ImageKey>) = {
+            let c = self.cache.borrow();
+            c.entries
+                .keys()
+                .filter(|k| matches!(k, ImageKey::Local(source) if changed(&source.path)))
+                .cloned()
+                .partition(|k| c.shows(k))
+        };
+        for key in shown {
+            self.reread_shown(key, cx);
+        }
+        if hidden.is_empty() {
+            return;
+        }
         let mut dropped = Vec::new();
-        let rows = self.forget_changed_files(changed, |image| dropped.push(image));
+        let rows = self.forget_files(hidden, |image| dropped.push(image));
         defer_drop_images(dropped, cx);
-        if let Some(rows) = rows {
-            self.wake_rows(rows, cx);
+        self.wake_rows(rows, cx);
+    }
+
+    fn reread_shown(&mut self, key: ImageKey, cx: &mut Context<Self>) {
+        let ImageKey::Local(local) = &key else { return };
+        let source = LoadSource::Local(local.clone());
+        let upgrade = self.upgrading.remove(&key).map_or(0, |(dim, ..)| dim);
+        let (old, old_meta, dim, sizes, budget) = {
+            let c = self.cache.borrow();
+            let (old, meta, dim) = match c.entries.get(&key) {
+                Some(Entry::Loaded { image: ImageContent::Raster(image, _), meta, decoded_max_dim, .. }) => {
+                    (Some(image.clone()), *meta, (*decoded_max_dim).max(upgrade))
+                }
+                Some(Entry::Loaded { meta, .. } | Entry::Evicted { meta }) => (None, *meta, MAX_GPU_TEXTURE_DIM),
+                _ => return,
+            };
+            let pic = old.as_ref().map_or_else(|| VariantPicture::Svg(key.clone()), |i| VariantPicture::Raster(i.id));
+            let sizes: HashSet<VariantSize> =
+                c.row_bitmaps.values().flatten().filter(|(p, _)| *p == pic).map(|(_, size)| *size).collect();
+            (old, meta, dim, sizes.into_iter().collect::<Vec<_>>(), c.decoded_budget())
+        };
+        let key_done = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let mut again = true;
+            let res = loop {
+                let Ok((load, renderer)) = this.update(cx, |_, cx| {
+                    let load = Self::spawn_decode(source.clone(), DecodeTarget::DeviceDim(dim), budget, cx);
+                    (load, cx.svg_renderer())
+                }) else {
+                    return;
+                };
+                match load.await {
+                    Ok(new) => {
+                        let work = async move { reread(old.as_deref(), old_meta, new, sizes, &renderer) };
+                        break Ok(cx.background_executor().spawn(work).await);
+                    }
+                    // Its writer may not be done yet, or puts a new file in its place.
+                    Err(_) if again => {
+                        again = false;
+                        cx.background_executor().timer(REREAD_PAUSE).await;
+                    }
+                    Err(failure) => break Err(failure),
+                }
+            };
+            let _ = this.update(cx, |store, cx| store.finish_reread(key_done, res, cx));
+        });
+        self.rereading.insert(key, task);
+    }
+
+    /// `res` holds nothing when the file still holds the picture shown.
+    fn finish_reread(&mut self, key: ImageKey, res: Result<Option<Reread>, LoadFailure>, cx: &mut Context<Self>) {
+        self.rereading.remove(&key);
+        let shown = matches!(
+            self.cache.borrow().entries.get(&key),
+            Some(Entry::Loaded { .. } | Entry::Evicted { meta: ImageMeta::Svg(..) })
+        );
+        let (res, bitmaps) = match res {
+            _ if !shown => return,
+            Ok(None) => return,
+            Ok(Some(new)) => (Ok((new.image, new.meta, new.max_dim)), new.bitmaps),
+            Err(failure) => (Err(failure), Vec::new()),
+        };
+        let pic = match &res {
+            Ok((ImageContent::Raster(image, _), ..)) => VariantPicture::Raster(image.id),
+            _ => VariantPicture::Svg(key.clone()),
+        };
+        let mut dropped = Vec::new();
+        let mut waiters = self.forget_files(vec![key.clone()], |image| dropped.push(image));
+        defer_drop_images(dropped, cx);
+        {
+            let mut c = self.cache.borrow_mut();
+            waiters.extend(c.row_entries.iter().filter(|(_, keys)| keys.contains(&key)).map(|(row, _)| *row));
+            let meta = match c.entries.remove(&key) {
+                Some(Entry::Evicted { meta }) => Some(meta),
+                _ => None,
+            };
+            c.entries.insert(key.clone(), Entry::Loading { waiters, meta, _task: Task::ready(()) });
+        }
+        self.finish_load(key, res, cx);
+        let mut c = self.cache.borrow_mut();
+        for (size, image) in bitmaps {
+            let bytes = estimate_render_bytes(&image);
+            c.bitmaps.insert(pic.clone(), size, image, bytes);
+            c.bitmaps.mark_painted(&pic, &size);
         }
     }
 
-    /// The rows that waited for the images, or `None` when none was named.
-    fn forget_changed_files(
-        &mut self,
-        changed: impl Fn(&std::path::Path) -> bool,
-        mut drop_image: impl FnMut(Arc<RenderImage>),
-    ) -> Option<HashSet<usize>> {
+    /// Drops what is known of the images but their sizes. Returns the rows
+    /// that waited for them.
+    fn forget_files(&mut self, keys: Vec<ImageKey>, mut drop_image: impl FnMut(Arc<RenderImage>)) -> HashSet<usize> {
         let mut c = self.cache.borrow_mut();
-        let keys: Vec<ImageKey> = c
-            .entries
-            .keys()
-            .filter(|k| matches!(k, ImageKey::Local(source) if changed(&source.path)))
-            .cloned()
-            .collect();
-        if keys.is_empty() {
-            return None;
-        }
         let mut rows = HashSet::new();
         for k in keys {
+            self.rereading.remove(&k);
             if let Some((_, _, waiters)) = self.upgrading.remove(&k) {
                 rows.extend(waiters);
             }
@@ -1147,7 +1248,7 @@ impl ImageStore {
                 c.entries.insert(k, Entry::Evicted { meta });
             }
         }
-        Some(rows)
+        rows
     }
 
     fn wake_rows(&mut self, waiters: HashSet<usize>, cx: &mut App) {
@@ -1571,6 +1672,7 @@ impl ImageStore {
             .collect();
         for k in drop_keys {
             self.upgrading.remove(&k);
+            self.rereading.remove(&k);
             c.remove_entry(&k, &self.raster_queue, &mut drop_image);
         }
     }
@@ -1609,6 +1711,7 @@ impl ImageStore {
         c.decoded_bytes = 0;
         c.anim_starts.clear();
         self.upgrading.clear();
+        self.rereading.clear();
         self.raster_queue.clear();
         c.failed_variants.clear();
         c.bitmaps.clear(|img| dropped.push(img));
@@ -1641,6 +1744,7 @@ impl ImageStore {
         c.active_preview_key = None;
         c.preview_owner_keys.clear();
         self.upgrading.clear();
+        self.rereading.clear();
         self.raster_queue.clear();
         c.bitmaps.clear(|image| dropped.push(image));
         c.row_entries.clear();
@@ -1660,7 +1764,7 @@ impl ImageStore {
     }
 
     pub(crate) fn has_pending_loads(&self) -> bool {
-        if self.raster_queue.len() > 0 || !self.upgrading.is_empty() {
+        if self.raster_queue.len() > 0 || !self.upgrading.is_empty() || !self.rereading.is_empty() {
             return true;
         }
         self.cache
