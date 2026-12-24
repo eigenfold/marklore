@@ -61,6 +61,8 @@ impl Action {
         }
         let whole = e.node_selection() == Some(None);
         let path = &e.caret.path;
+        // At its place beside a block without text: what brings its own text, or needs none, goes there.
+        let beside = e.block_gap.as_ref().is_some_and(|(p, after)| p == path && e.block_gap_fits(p, *after));
         let prose = (whole && e.whole_note_text_range().is_some())
             || (!whole
                 && e.node_selection().is_none()
@@ -79,14 +81,15 @@ impl Action {
                 prose && (e.sel().is_some() || whole)
             }
             Inline(BubbleAction::InlineMath) => {
-                prose && e.sel().is_none_or(|(a, b)| a.path == b.path)
+                let over = if whole { e.whole_note_text_range() } else { e.sel() };
+                beside || (prose && over.is_none_or(|(a, b)| a.path == b.path))
             }
-            Inline(BubbleAction::Link) => prose,
+            Inline(BubbleAction::Link) => prose || beside,
             Inline(BubbleAction::MarkForAi) => false,
-            Image => prose && path.cell.is_none() && !e.img_insert.busy,
+            Image => (beside || (prose && path.cell.is_none())) && !e.img_insert.busy,
             // Over the whole note it does not matter where the caret stands.
             Code | Math if whole => prose,
-            Table | Code | Math | Rule => prose && path.cell.is_none(),
+            Table | Code | Math | Rule => beside || (prose && path.cell.is_none()),
             Style => {
                 prose
                     && path.cell.is_none()
@@ -134,8 +137,12 @@ impl Action {
         e.close_color_picker(false, window, cx);
         match self {
             Inline(BubbleAction::Link) => {
-                // The whole note takes a new link (the form), not the one at the caret.
-                if e.node_selection() == Some(None) || !e.open_link_box(window, cx) {
+                // The whole note, and a place beside a block, take a new link (the
+                // form), not the one at the caret.
+                if e.node_selection() == Some(None)
+                    || e.gap_at_caret().is_some()
+                    || !e.open_link_box(window, cx)
+                {
                     e.open_toolbar_form(FormKind::Link, window, cx);
                 }
                 return;
@@ -413,6 +420,19 @@ impl Editor {
         self.put_toolbar_block(block, split, true, cx)
     }
 
+    /// With the caret at its place beside a block: an empty paragraph there, the
+    /// caret in it, for what is put in. The caller holds the note from before.
+    pub(crate) fn fill_block_gap(&mut self) -> bool {
+        let Some((beside, after)) = self.gap_at_caret() else {
+            return false;
+        };
+        self.block_gap = None;
+        self.caret = self.doc.insert_paragraph_beside_block(&beside, after);
+        self.anchor = None;
+        self.active = None;
+        true
+    }
+
     /// `insert_toolbar_block`; without `undo_step` the caller keeps the note from before.
     fn put_toolbar_block(
         &mut self,
@@ -423,6 +443,8 @@ impl Editor {
     ) -> Option<TextPath> {
         let (a, b) = self.toolbar_range();
         let snap = self.snapshot();
+        let (mut lo, mut hi) = (a.path.block, b.path.block + 1);
+        self.fill_block_gap();
         // Code and Math take in the text of the whole note.
         let over_note = self.node_selection() == Some(None)
             && matches!(block, Block::MathDisplay { .. } | Block::Raw { kind: RawKind::Code, .. });
@@ -436,13 +458,18 @@ impl Editor {
         let placed = if over_note {
             self.doc.place_over_blocks(a.path.block..b.path.block + 1, block)
         } else {
-            let replaced = self.take_selection().is_some();
-            self.doc.place_toolbar_block(&self.caret, block, split || replaced)
+            let replaced = self.take_selection();
+            // The whole note goes with its blocks without text, too.
+            if let Some((from, to)) = replaced {
+                (lo, hi) = (lo.min(from), hi.max(to));
+            }
+            self.doc.place_toolbar_block(&self.caret, block, split || replaced.is_some())
         };
         let Some(path) = placed else {
             self.undo.apply_restore_live(&mut self.doc, snap.blocks, self.doc_rev);
             self.caret = snap.caret;
             self.anchor = snap.anchor;
+            self.block_gap = snap.block_gap;
             return None;
         };
         if over_note {
@@ -469,7 +496,7 @@ impl Editor {
         if undo_step {
             self.push_undo(snap);
         }
-        self.edited_span(a.path.block, b.path.block + 1, cx);
+        self.edited_span(lo, hi, cx);
         if below_rule {
             self.block_gap = Some((path.clone(), true));
         }
@@ -531,6 +558,7 @@ impl Editor {
             }
             return;
         }
+        self.fill_block_gap();
         self.take_selection();
         let start = self.caret.clone();
         self.caret = self.doc.insert_text(&start, label);
@@ -545,6 +573,7 @@ impl Editor {
             self.undo.apply_restore_live(&mut self.doc, snap.blocks, self.doc_rev);
             self.caret = snap.caret;
             self.anchor = snap.anchor;
+            self.block_gap = snap.block_gap;
         }
     }
 

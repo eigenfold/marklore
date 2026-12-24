@@ -9,26 +9,34 @@ impl Editor {
     }
 
     pub(crate) fn apply_inline_math(&mut self, cx: &mut Context<Self>) {
+        // Beside a block, and over the whole note, it does not matter what the caret is on.
+        let beside = self.gap_at_caret().is_some();
+        let whole = self.node_selection() == Some(None);
         if !self.editable
             || self.marked.is_some()
             || self.modal_dialog.is_some()
             || self.link_box.is_some()
             || self.color_picker.open.is_some()
-            || self.node_selection().is_some()
-            || self.doc.is_code(&self.caret.path)
-            || self.doc.is_frontmatter(&self.caret.path)
-            || self.doc.is_local_raw_block(&self.caret.path)
-            || self.doc.is_math_display(&self.caret.path)
-            || self.touches_raw_html_slot()
+            || self.node_selected().is_some()
+            || (!beside
+                && !whole
+                && (self.doc.is_code(&self.caret.path)
+                    || self.doc.is_frontmatter(&self.caret.path)
+                    || self.doc.is_local_raw_block(&self.caret.path)
+                    || self.doc.is_math_display(&self.caret.path)
+                    || self.touches_raw_html_slot()))
         {
             return;
         }
-        let (s, e) = self.sel().unwrap_or_else(|| (self.caret.clone(), self.caret.clone()));
-        if s.path != e.path {
+        let over = if whole { self.whole_note_text_range() } else { self.sel() };
+        if (whole && over.is_none()) || over.as_ref().is_some_and(|(s, e)| s.path != e.path) {
             return;
         }
         self.stored_marks = None;
         let snap = self.snapshot();
+        self.fill_block_gap();
+        self.cells.sel = None;
+        let (s, e) = over.unwrap_or_else(|| (self.caret.clone(), self.caret.clone()));
         if crate::settings::current().formula_edit.inline_uses_popover() {
             if let Some(c) = marklore_core::rules::insert_inline_formula(&mut self.doc, &s, &e) {
                 self.edited_span(s.path.block, e.path.block + 1, cx);
@@ -1273,6 +1281,8 @@ impl EntityInputHandler for Editor {
         self.stop_drag();
         // Typing `$` in Edit mode (when popover is enabled for inline formulas
         // and not escaped by `\`) opens the inline formula popover immediately.
+        // At its place beside a block, whatever that block is, as in an empty paragraph.
+        let beside = self.gap_at_caret().is_some();
         let cfg = crate::settings::current();
         if cfg.type_markdown
             && cfg.formula_edit.inline_uses_popover()
@@ -1281,12 +1291,13 @@ impl EntityInputHandler for Editor {
             && self.marked.is_none()
             && self.cells.sel.is_none()
             && self.node_selection().is_none()
-            && !self.doc.is_code(&self.caret.path)
-            && !self.doc.is_frontmatter(&self.caret.path)
-            && !self.doc.is_local_raw_block(&self.caret.path)
-            && (self.block_gap.is_some() || !self.doc.is_math_display(&self.caret.path))
+            && (beside
+                || (!self.doc.is_code(&self.caret.path)
+                    && !self.doc.is_frontmatter(&self.caret.path)
+                    && !self.doc.is_local_raw_block(&self.caret.path)
+                    && !self.doc.is_math_display(&self.caret.path)))
         {
-            let can_open = if self.block_gap.is_some() {
+            let can_open = if beside {
                 true
             } else {
                 match self.sel() {

@@ -1993,6 +1993,154 @@ mod tests {
         }
     }
 
+    /// Runs `test` on a note in Edit, the caret at the start of its first block.
+    #[cfg(feature = "shot")]
+    fn in_edit(source: &str, test: impl FnOnce(&mut Editor, &mut Window, &mut Context<Editor>)) {
+        use marklore_core::edit::{Caret, TextPath};
+        let mut cx = gpui::TestAppContext::single();
+        let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+        let window = cx.windows().last().copied().unwrap();
+        window
+            .update(&mut cx, |_, w, cx| {
+                ed.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    e.move_to(Caret { path: TextPath::top(0), at: 0 }, false, cx);
+                    test(e, w, cx);
+                });
+            })
+            .unwrap();
+    }
+
+    /// Closes the open formula box with `tex` typed in it.
+    #[cfg(feature = "shot")]
+    fn commit_formula(e: &mut Editor, tex: &str, cx: &mut Context<Editor>) {
+        let input = e.math_pop.as_ref().expect("the box is open").input.clone();
+        input.update(cx, |input, _| input.buf.text = tex.into());
+        assert!(e.finish_math_pop(true, cx));
+    }
+
+    /// A rule over the whole note takes its place, blocks without text too, as
+    /// one undo step, and the page has one row for each block that is left.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_rule_over_the_whole_note_takes_the_place_of_all_its_blocks() {
+        let source = "```\nx\n```\n\none\n\n$$\ny\n$$\n";
+        in_edit(source, |e, w, cx| {
+            e.set_node_sel(None);
+            Action::Rule.run(e, w, cx);
+            assert_eq!(e.doc.save(), "---\n");
+            assert_eq!(e.list.item_count(), e.doc.blocks.len());
+            e.undo(&crate::editor::Undo, w, cx);
+            assert_eq!(e.doc.save(), source);
+            assert_eq!(e.list.item_count(), e.doc.blocks.len());
+        });
+    }
+
+    /// Over a whole note of one paragraph the inline formula takes in its text;
+    /// over several blocks, as over any such selection, the button is grey.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn inline_math_over_the_whole_note_takes_in_the_text_of_its_one_paragraph() {
+        let action = Action::Inline(BubbleAction::InlineMath);
+        in_edit("one two\n", |e, w, cx| {
+            e.set_node_sel(None);
+            action.run(e, w, cx);
+            assert!(e.math_pop.is_some());
+            assert!(e.finish_math_pop(false, cx));
+            assert_eq!(e.doc.save(), "one two\n");
+            assert_eq!(e.node_selection(), Some(None));
+            action.run(e, w, cx);
+            assert!(e.math_pop.is_some());
+            assert!(e.finish_math_pop(true, cx));
+            assert_eq!(e.doc.save(), "$one two$\n");
+        });
+        in_edit("one\n\ntwo\n", |e, w, cx| {
+            e.set_node_sel(None);
+            assert!(!action.enabled(e, cx));
+            action.run(e, w, cx);
+            assert!(e.math_pop.is_none());
+            assert_eq!(e.doc.save(), "one\n\ntwo\n");
+        });
+    }
+
+    /// The formula goes into the cell with the caret; the others are not selected any more.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn inline_math_with_cells_selected_clears_that_selection() {
+        use marklore_core::edit::TextPath;
+        let source = "| a | b |\n| --- | --- |\n| c | d |\n";
+        in_edit(source, |e, w, cx| {
+            let rect = marklore_core::cell::CellRect { table: TextPath::top(0), anchor: (0, 0), head: (1, 1) };
+            e.select_cells(rect, cx);
+            Action::Inline(BubbleAction::InlineMath).run(e, w, cx);
+            assert!(e.math_pop.is_some());
+            assert!(e.cells.sel.is_none());
+            assert!(e.finish_math_pop(false, cx));
+            assert_eq!(e.doc.save(), source);
+        });
+    }
+
+    /// While typing would go on below a rule, the buttons that bring their own
+    /// text put it there; those that work on text are grey.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn buttons_act_at_the_place_below_a_rule() {
+        use marklore_core::edit::{Caret, TextPath};
+        let inline = Action::Inline(BubbleAction::InlineMath);
+        let source = "one\n\n---\n";
+        for (what, saved) in [
+            ("rule", "one\n\n---\n\n---\n"),
+            ("math", "one\n\n---\n\n$$\nx\n$$\n"),
+            ("inline math", "one\n\n---\n\n$x$\n"),
+            ("link", "one\n\n---\n\n[a](https://b.example)\n"),
+        ] {
+            in_edit(source, |e, w, cx| {
+                let place = Some((TextPath::top(1), true));
+                e.move_to(Caret { path: TextPath::top(1), at: 0 }, false, cx);
+                e.block_gap = place.clone();
+                for action in [Action::Rule, Action::Math, Action::Code, Action::Table, Action::Image, inline, Action::Inline(BubbleAction::Link)] {
+                    assert!(action.enabled(e, cx), "{what}");
+                }
+                for action in [Action::Inline(BubbleAction::Bold), Action::Style, Action::BlockStyle(Structure::Quote), Action::Details, Action::Footnote] {
+                    assert!(!action.enabled(e, cx), "{what}");
+                }
+                match what {
+                    "rule" => Action::Rule.run(e, w, cx),
+                    "link" => e.insert_toolbar_link("a", "https://b.example", cx),
+                    _ => {
+                        let action = if what == "math" { Action::Math } else { inline };
+                        action.run(e, w, cx);
+                        assert!(e.finish_math_pop(false, cx));
+                        assert_eq!((e.doc.save().as_str(), &e.block_gap), (source, &place), "{what}");
+                        action.run(e, w, cx);
+                        commit_formula(e, "x", cx);
+                    }
+                }
+                assert_eq!(e.doc.save(), saved, "{what}");
+                assert_eq!(e.list.item_count(), e.doc.blocks.len(), "{what}");
+                e.undo(&crate::editor::Undo, w, cx);
+                assert_eq!((e.doc.save().as_str(), &e.block_gap), (source, &place), "{what}");
+            });
+        }
+    }
+
+    /// `$` typed at the place below a block opens the formula box there,
+    /// whatever that block is.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_dollar_below_any_block_opens_the_formula_box() {
+        use gpui::EntityInputHandler as _;
+        for source in ["```\nx\n```\n", "<div>raw</div>\n", "$$\ny\n$$\n"] {
+            in_edit(source, |e, w, cx| {
+                e.block_gap = Some((marklore_core::edit::TextPath::top(0), true));
+                e.replace_text_in_range(None, "$", w, cx);
+                assert!(e.math_pop.is_some(), "{source:?}");
+                commit_formula(e, "a", cx);
+                assert_eq!(e.doc.save(), format!("{source}\n$a$\n"));
+            });
+        }
+    }
+
     /// The Code form keeps the whole note selected until its block is really
     /// put in: closed, or refused for a picture, it leaves all as it was.
     #[cfg(feature = "shot")]
