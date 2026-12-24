@@ -1463,3 +1463,4 @@ v{version} 已下载，重新启动后生效	v{version} downloaded; restart to a
 帮助	Help
 打开示例笔记库	Open Sample Library
 有新版本时打开 GitHub 发布页，由你下载安装	Opens the GitHub release page when a new version is out; you download and install it
+{n} 个标签页无法打开，未列入导出：{e}	{n} tab(s) could not be opened and are left out of the export: {e}
