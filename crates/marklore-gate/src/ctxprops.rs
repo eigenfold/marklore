@@ -503,6 +503,9 @@ impl Editor {
         if let Some((b, _)) = &mut self.quote_gap {
             *b += 1;
         }
+        if let Some((p, _)) = &mut self.block_gap {
+            p.block += 1;
+        }
         if let Some(p) = &mut self.math_edit.open {
             p.block += 1;
         }

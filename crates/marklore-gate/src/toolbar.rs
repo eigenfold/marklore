@@ -1812,6 +1812,76 @@ mod tests {
         }
     }
 
+    /// Tab and Shift+Tab below a new rule in a list item move the item; typing
+    /// goes on below the rule there.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_goes_on_below_a_new_rule_after_its_list_item_is_moved() {
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::Caret;
+        for (source, back) in [("- one\n- two\n", false), ("- one\n- two\n", true), ("- two\n", true)] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        let path = e.doc.text_paths().pop().unwrap();
+                        e.move_to(Caret { path, at: 3 }, false, cx);
+                        Action::Rule.run(e, w, cx);
+                        assert!(e.block_gap.is_some());
+                        let before = e.caret.path.clone();
+                        e.handle_tab(back, w, cx);
+                        assert_ne!(e.caret.path, before, "{source:?} {back}");
+                        assert_eq!(e.block_gap, Some((e.caret.path.clone(), true)), "{source:?} {back}");
+                        e.replace_text_in_range(None, "three", w, cx);
+                        let saved = e.doc.save();
+                        let at = |s: &str| saved.find(s).unwrap_or_else(|| panic!("{s} missing in {saved:?}"));
+                        assert!(at("two") < at("---") && at("---") < at("three"), "{saved:?}");
+                    });
+                })
+                .unwrap();
+        }
+    }
+
+    /// Typing goes where the caret was put by a jump, not below the rule it
+    /// was at; properties added above leave it below the rule.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_goes_where_a_jump_put_the_caret() {
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::{Caret, TextPath};
+        for what in ["outline", "link", "caret alone", "source", "properties"] {
+            let source = if what == "source" { "---\na: b\n---\n\n[one](b.md)\n" } else { "# Head\n\n[one](b.md)\n" };
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), source, &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        e.move_to(Caret { path: TextPath::top(1), at: 3 }, false, cx);
+                        Action::Rule.run(e, w, cx);
+                        assert!(e.block_gap.is_some());
+                        match what {
+                            "outline" => e.scroll_to_outline_path(&TextPath::top(0), w, cx),
+                            "link" => e.put_caret_on_link(1, 0),
+                            // However the caret got there.
+                            "caret alone" => e.caret = Caret { path: TextPath::top(0), at: 0 },
+                            "source" => e.open_frontmatter_source(0, w, cx),
+                            _ => e.insert_frontmatter_and_open("a: b", cx),
+                        }
+                        e.replace_text_in_range(None, "X", w, cx);
+                        let saved = e.doc.save();
+                        let end = if what == "properties" { "---\n\nX" } else { "---" };
+                        assert!(saved.contains('X') && saved.trim_end().ends_with(end), "{what}: {saved:?}");
+                    });
+                })
+                .unwrap();
+        }
+    }
+
     /// The place below a new rule goes with the rule, and when a match found
     /// takes the selection.
     #[cfg(feature = "shot")]

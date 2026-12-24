@@ -786,6 +786,15 @@ impl Editor {
         }
     }
 
+    /// The place beside the block the caret is at. One whose block the caret
+    /// has left, or that is gone, is cleared: typing goes where the caret is.
+    pub(crate) fn gap_at_caret(&mut self) -> Option<(TextPath, bool)> {
+        if self.block_gap.as_ref().is_some_and(|(p, _)| *p != self.caret.path || self.doc.node(p).is_none()) {
+            self.block_gap = None;
+        }
+        self.block_gap.clone()
+    }
+
     /// Ends the glide, the thumb drag and a held selection of the source pane.
     /// Before the pane is dropped too: its glide would go on asking for frames.
     pub(crate) fn stop_source_scrolling(&self, cx: &mut Context<Self>) {
@@ -2706,6 +2715,8 @@ impl Editor {
         if self.marked.is_none() && self.doc.flat(path).is_some() {
             self.cells.sel = None;
             self.anchor = None;
+            self.block_gap = None;
+            self.quote_gap = None;
             if self.caret.path != *path {
                 self.active = None;
             }

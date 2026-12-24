@@ -871,6 +871,8 @@ impl Editor {
             if s.source_sel.is_none() {
                 self.caret = crate::editor::sanitize_caret(&self.doc, s.caret);
                 self.anchor = s.anchor.map(|a| crate::editor::sanitize_caret(&self.doc, a));
+                self.block_gap = s.block_gap;
+                self.drop_stray_gap();
             }
         }
         if let (Some((a, h)), Some(src)) = (s.source_sel, self.modes.source.clone()) {
