@@ -1780,6 +1780,38 @@ mod tests {
         }
     }
 
+    /// A formula begun below a new rule and cancelled leaves the place there.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn typing_goes_on_below_a_new_rule_after_a_cancelled_formula() {
+        use gpui::EntityInputHandler as _;
+        use marklore_core::edit::{Caret, TextPath};
+        for display in [false, true] {
+            let mut cx = gpui::TestAppContext::single();
+            let ed = crate::editor::state_tests::test_editor_in_window("a.md".into(), "one\n", &mut cx, |_, _| {});
+            let window = cx.windows().last().copied().unwrap();
+            window
+                .update(&mut cx, |_, w, cx| {
+                    ed.update(cx, |e, cx| {
+                        e.set_mode(crate::modes::Mode::Edit, w, cx);
+                        e.move_to(Caret { path: TextPath::top(0), at: 3 }, false, cx);
+                        Action::Rule.run(e, w, cx);
+                        e.replace_text_in_range(None, "$", w, cx);
+                        assert!(e.math_pop.is_some());
+                        if display {
+                            assert!(e.upgrade_math_pop_to_display(cx));
+                        }
+                        assert!(e.finish_math_pop(false, cx));
+                        assert_eq!(e.doc.save(), "one\n\n---\n", "{display}");
+                        e.replace_text_in_range(None, "two", w, cx);
+                        let saved = e.doc.save();
+                        assert!(saved.starts_with("one\n\n---\n") && saved.trim_end().ends_with("\ntwo"), "{display}: {saved:?}");
+                    });
+                })
+                .unwrap();
+        }
+    }
+
     /// The place below a new rule goes with the rule, and when a match found
     /// takes the selection.
     #[cfg(feature = "shot")]

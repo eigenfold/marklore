@@ -563,6 +563,8 @@ impl Editor {
             cx.notify();
         }
         self.refresh_dirty(&self.doc.save());
+        self.block_gap = made.block_gap;
+        self.quote_gap = made.quote_gap;
         // The whole note was selected: it holds for the revision set just now.
         if made.node_sel == Some(None) {
             self.set_node_sel(None);
