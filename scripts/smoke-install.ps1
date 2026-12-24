@@ -344,6 +344,7 @@ try {
                 Copy-Item -LiteralPath $portExe -Destination $installedExe
                 Copy-Item -LiteralPath $portMcp -Destination "$setupFile-new-mcp.tmp"
                 foreach ($name in 'part', 'new-license', 'new-notices') { [IO.File]::WriteAllText("$setupFile-$name.tmp", 'killed setup') }
+                foreach ($name in 'old-app', 'part') { (Get-Item -LiteralPath "$setupFile-$name.tmp").IsReadOnly = $true }
             }
             # The file that setup finds, and the copy that it puts back first.
             $prevAppIds = @($installedExe, "$setupFile-old-app.tmp") | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object { Get-FileId $_ }
@@ -514,6 +515,7 @@ try {
             }
             # What a setup killed after both programs leaves goes with the rest.
             foreach ($name in 'old-app', 'new-license', 'new-notices') { [IO.File]::WriteAllText("$setupFile-$name.tmp", 'killed setup') }
+            (Get-Item -LiteralPath "$setupFile-old-app.tmp").IsReadOnly = $true
             Check "renamed MCP still running before uninstall" (-not $renamedProc.HasExited -and (Test-Path -LiteralPath $renamedBackup))
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $un = Start-Process -FilePath $quiet.Groups[1].Value -ArgumentList "/S" -PassThru -Wait

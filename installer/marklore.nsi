@@ -110,9 +110,20 @@ FunctionEnd
 !define SETUP_FILE "$INSTDIR\marklore-setup"
 
 ; A name must not reach the disk before what it names. $0 is 0 on failure.
+; A copy may be read-only as its source, and a scanner may hold a new file for
+; a moment. Uses $1 and $2.
 !macro markloreFlush FILE
   StrCpy $0 0
-  System::Call 'kernel32::CreateFileW(w "${FILE}", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p .r1'
+  StrCpy $2 20
+  SetFileAttributes "${FILE}" NORMAL
+  ${Do}
+    System::Call 'kernel32::CreateFileW(w "${FILE}", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p .r1'
+    ${If} $1 != -1
+      ${ExitDo}
+    ${EndIf}
+    Sleep 250
+    IntOp $2 $2 - 1
+  ${LoopUntil} $2 == 0
   ${If} $1 != -1
     System::Call 'kernel32::FlushFileBuffers(p r1) i .r0'
     System::Call 'kernel32::CloseHandle(p r1)'
@@ -151,6 +162,14 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; What stays here would stop this setup later, or outlive the uninstall.
+!macro markloreRemoveLeft NAME FAIL
+  ${If} ${FileExists} "${SETUP_FILE}-${NAME}.tmp"
+    SetFileAttributes "${SETUP_FILE}-${NAME}.tmp" NORMAL
+    !insertmacro markloreDeleteChecked "${SETUP_FILE}-${NAME}.tmp" ${FAIL}
+  ${EndIf}
+!macroend
+
 ; Put back or remove what a killed setup or uninstall left.
 !macro markloreRecover FAIL
   ; A new companion that still waits, or no app: the pair was not complete, so
@@ -165,16 +184,16 @@ FunctionEnd
     !insertmacro markloreRecoverFile "license" "LICENSE" ${FAIL}
     !insertmacro markloreRecoverFile "notices" "THIRD-PARTY-NOTICES.txt" ${FAIL}
   ${EndIf}
-  Delete "${SETUP_FILE}-part.tmp"
-  Delete "${SETUP_FILE}-old-app.tmp"
-  Delete "${SETUP_FILE}-old-mcp.tmp"
-  Delete "${SETUP_FILE}-old-license.tmp"
-  Delete "${SETUP_FILE}-old-notices.tmp"
-  Delete "${SETUP_FILE}-new-app.tmp"
-  Delete "${SETUP_FILE}-new-mcp.tmp"
-  Delete "${SETUP_FILE}-new-license.tmp"
-  Delete "${SETUP_FILE}-new-notices.tmp"
-  Delete "${SETUP_FILE}-new-uninstaller.tmp"
+  !insertmacro markloreRemoveLeft "part" ${FAIL}
+  !insertmacro markloreRemoveLeft "old-app" ${FAIL}
+  !insertmacro markloreRemoveLeft "old-mcp" ${FAIL}
+  !insertmacro markloreRemoveLeft "old-license" ${FAIL}
+  !insertmacro markloreRemoveLeft "old-notices" ${FAIL}
+  !insertmacro markloreRemoveLeft "new-app" ${FAIL}
+  !insertmacro markloreRemoveLeft "new-mcp" ${FAIL}
+  !insertmacro markloreRemoveLeft "new-license" ${FAIL}
+  !insertmacro markloreRemoveLeft "new-notices" ${FAIL}
+  !insertmacro markloreRemoveLeft "new-uninstaller" ${FAIL}
 !macroend
 
 !macro markloreRestoreFile BACKUP TARGET ATTR
