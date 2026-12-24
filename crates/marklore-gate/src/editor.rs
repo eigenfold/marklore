@@ -2084,6 +2084,8 @@ impl Editor {
 
     // --- Save baseline, `dirty` and `doc_rev`: their only writers (editor_savebase.rs) ---
     pub(crate) fn saved_text(&self) -> &String { self.baseline.text() }
+    /// Goes up whenever `saved_text` is set anew.
+    pub(crate) fn saved_rev(&self) -> u64 { self.baseline.rev() }
     pub(crate) fn last_saved_id(&self) -> Option<&marklore_core::treeops::FileIdentity> { self.baseline.saved_id() }
     pub(crate) fn is_dirty(&self) -> bool { self.dirty }
     pub(crate) fn doc_rev(&self) -> u64 { self.doc_rev }

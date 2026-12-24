@@ -1225,11 +1225,11 @@ impl Shell {
             let all = plan.relist_all || plan.index_rescan;
             self.start_contents.update(cx, |sc, cx| sc.on_disk_changes(all, &dirs, &notes, cx));
         }
-        let check: Vec<(EntityId, PathBuf)> = plan
+        let check: Vec<(EntityId, PathBuf, u64)> = plan
             .check
             .iter()
             .filter_map(|&i| self.tabs.get(i))
-            .filter_map(|t| t.editor_id().map(|id| (id, t.path.clone())))
+            .filter_map(|t| Some((t.editor_id()?, t.path.clone(), t.editor()?.read(cx).saved_rev())))
             .collect();
         let had_moves = !moved_pairs.is_empty();
         if check.is_empty() && !had_moves {
@@ -1240,17 +1240,14 @@ impl Shell {
         let read = cx.background_executor().spawn(async move {
             let ai_err = ai_store
                 .and_then(|s| crate::treedialogs::sync_ai_moves(&s, &moved_pairs, &roots));
-            let disks = check.into_iter().map(|(id, p)| (id, read_disk(&p), p)).collect::<Vec<_>>();
+            let disks = check.into_iter().map(|(id, p, rev)| (id, read_disk(&p), p, rev)).collect::<Vec<_>>();
             (ai_err, disks)
         });
         cx.spawn_in(window, async move |this, cx| {
             let (ai_err, results) = read.await;
             let _ = this.update_in(cx, |shell, window, cx| {
-                for (id, disk, path) in results {
-                    // Saved under another name since: this is not its file any more.
-                    if shell.index_of(id).is_some_and(|ix| same_path(&shell.tabs[ix].path, &path)) {
-                        shell.apply_disk(id, disk, window, cx);
-                    }
+                for (id, disk, path, rev) in results {
+                    shell.apply_disk_read(id, path, rev, disk, window, cx);
                 }
                 if let Some(err) = ai_err {
                     shell.show_toast(err, false, cx);
@@ -1315,11 +1312,11 @@ impl Shell {
         if self.tree_ops_busy() {
             return false;
         }
-        let check: Vec<(EntityId, PathBuf)> = self
+        let check: Vec<(EntityId, PathBuf, u64)> = self
             .tabs
             .iter()
             .filter(|t| !t.untitled && !t.is_generated_folder(cx))
-            .filter_map(|t| t.editor_id().map(|id| (id, t.path.clone())))
+            .filter_map(|t| Some((t.editor_id()?, t.path.clone(), t.editor()?.read(cx).saved_rev())))
             .collect();
         if check.is_empty() || !self.disk.begin_focus_check(std::time::Instant::now()) {
             return false;
@@ -1327,9 +1324,9 @@ impl Shell {
         let read = cx.background_executor().spawn(async move {
             check
                 .into_iter()
-                .map(|(id, p)| {
+                .map(|(id, p, rev)| {
                     let disk = read_disk(&p);
-                    (id, p, disk)
+                    (id, p, rev, disk)
                 })
                 .collect::<Vec<_>>()
         });
@@ -1340,13 +1337,8 @@ impl Shell {
                 if shell.tree_ops_busy() {
                     return;
                 }
-                for (id, path, disk) in results {
-                    if shell
-                        .index_of(id)
-                        .is_some_and(|ix| same_path(&shell.tabs[ix].path, &path))
-                    {
-                        shell.apply_disk(id, disk, window, cx);
-                    }
+                for (id, path, rev, disk) in results {
+                    shell.apply_disk_read(id, path, rev, disk, window, cx);
                 }
                 shell.disk.focus_checks += 1;
                 cx.notify();
@@ -1377,6 +1369,7 @@ impl Shell {
             return;
         }
         let Some(id) = tab.editor_id() else { return };
+        let rev = tab.editor().map(|e| e.read(cx).saved_rev());
         let path = tab.path.clone();
         let read = cx.background_executor().spawn(async move { read_disk(&path) });
         let expected_path = tab.path.clone();
@@ -1384,16 +1377,47 @@ impl Shell {
             let disk = read.await;
             let _ = this.update_in(cx, |shell, window, cx| {
                 shell.disk.manual_refresh_tasks.remove(&id);
-                if shell
-                    .index_of(id)
-                    .is_some_and(|cur| same_path(&shell.tabs[cur].path, &expected_path))
-                {
-                    shell.disk.manual_refreshes += 1;
-                    shell.apply_disk_inner(id, disk, true, window, cx);
+                let Some(cur) = shell.index_of(id) else { return };
+                if !same_path(&shell.tabs[cur].path, &expected_path) {
+                    return;
                 }
+                if shell.tabs[cur].editor().map(|e| e.read(cx).saved_rev()) != rev {
+                    // Saved while the file was read: see `apply_disk_read`.
+                    return shell.refresh_tab_disk(cur, window, cx);
+                }
+                shell.disk.manual_refreshes += 1;
+                shell.apply_disk_inner(id, disk, true, window, cx);
             });
         });
         self.disk.manual_refresh_tasks.insert(id, task);
+    }
+
+    /// Applies what the file at `path` held when it was read off the UI thread. The read started
+    /// at `rev` of the note's saved text; after a save or reload since then it may be older than
+    /// that text, so the file is read again.
+    fn apply_disk_read(
+        &mut self,
+        id: EntityId,
+        path: PathBuf,
+        rev: u64,
+        disk: Disk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Saved under another name since: this is not its file any more.
+        let Some(ix) = self.index_of(id).filter(|&ix| same_path(&self.tabs[ix].path, &path)) else { return };
+        let Some(now) = self.tabs[ix].editor().map(|e| e.read(cx).saved_rev()) else { return };
+        if now == rev {
+            return self.apply_disk(id, disk, window, cx);
+        }
+        let read = cx.background_executor().spawn(async move { (read_disk(&path), path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let (disk, path) = read.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.apply_disk_read(id, path, now, disk, window, cx);
+            });
+        })
+        .detach();
     }
 
     fn apply_disk(&mut self, id: EntityId, disk: Disk, window: &mut Window, cx: &mut Context<Self>) {
@@ -2892,6 +2916,47 @@ mod tests {
             .unwrap();
         assert_eq!(follow_flagged, follow_before + 1);
         assert_eq!(checks_flagged, checks_after_edit);
+    }
+
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_disk_read_older_than_a_save_is_done_again() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = OwnedTempDir::create_in(&std::env::temp_dir(), "marklore-extsync-old-read", &SEQ);
+        let base = dir.path().canonicalize().unwrap_or_else(|_| dir.path().to_path_buf());
+        let lib = base.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        let note = lib.join("note.md");
+        let text = |n: u32| format!("# Note\n\nv{n}\n");
+        std::fs::write(&note, text(1)).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let shell = crate::showcase::tests::headless_shell(
+            &mut cx,
+            base.join("settings.json"),
+            Some(vec![lib.clone()]),
+            true,
+        );
+        shell.update(&mut cx, |s, w, cx| s.open_paths(vec![note.clone()], w, cx)).unwrap();
+        cx.run_until_parked();
+
+        // The read got the first text, then the second one was saved, and the
+        // third one is in the file by the time the read arrives.
+        let shown = shell
+            .update(&mut cx, |s, w, cx| {
+                let ed = s.editor().unwrap().clone();
+                let rev = ed.read(cx).saved_rev();
+                s.apply_disk(ed.entity_id(), Disk::Text(text(2)), w, cx);
+                assert_ne!(ed.read(cx).saved_rev(), rev);
+                std::fs::write(&note, text(3)).unwrap();
+                s.apply_disk_read(ed.entity_id(), note.clone(), rev, Disk::Text(text(1)), w, cx);
+                ed.read(cx).file_text()
+            })
+            .unwrap();
+        assert_eq!(shown, text(2));
+        cx.run_until_parked();
+        let shown = shell.update(&mut cx, |s, _, cx| s.editor().unwrap().read(cx).file_text()).unwrap();
+        assert_eq!(shown, text(3));
     }
 
     #[cfg(feature = "shot")]
