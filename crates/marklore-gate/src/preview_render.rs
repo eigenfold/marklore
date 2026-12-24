@@ -1261,7 +1261,7 @@ impl Element for PreviewFlatElement {
             return;
         };
         let lay = lay.clone();
-        for (style, hb) in cursors {
+        for (style, hb) in cursors.iter() {
             window.set_cursor_style(*style, hb);
         }
         if let Some(pf) = &self.painted_flats {

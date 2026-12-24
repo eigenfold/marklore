@@ -1,7 +1,7 @@
 //! Resizing and aligning an image in Edit, as Electron's editor does
 //! (`src/rich/image-layout.js`): a click on an image standing in a line of
 //! images selects it; a handle on each side of it changes its width (a
-//! share of the text column, written `width="NN%"`), and a bar above it
+//! share of the text column, written `width="NN%"`), and a bar below it
 //! aligns an image alone on its line (left, centre, right) or gives it back
 //! its own size. Each change is one undo step; what it writes is
 //! `marklore_core::imglayout`.
