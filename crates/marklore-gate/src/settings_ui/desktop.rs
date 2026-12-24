@@ -217,7 +217,7 @@ pub(super) fn row_control(
                     width,
                     disabled,
                     focus,
-                    |shell, _, cx| shell.update_action(cx),
+                    |shell, window, cx| shell.update_action(window, cx),
                     cx,
                 );
             }
@@ -231,7 +231,7 @@ pub(super) fn row_control(
                 half,
                 disabled,
                 focus,
-                |shell, _, cx| shell.update_action(cx),
+                |shell, window, cx| shell.update_action(window, cx),
                 cx,
             );
             let action_el = match action_tip {
