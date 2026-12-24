@@ -103,6 +103,12 @@ fn is_closing_fence(s: &str) -> bool {
     rest.bytes().all(|b| b == b' ' || b == b'\t')
 }
 
+/// Whether a front-matter source holds nothing but blank lines and fences, one
+/// or both of them gone too.
+pub fn frontmatter_is_blank(source: &str) -> bool {
+    source.lines().all(|l| l.trim().is_empty() || is_closing_fence(l))
+}
+
 /// Joins front-matter parts back into a raw block source (`PropertiesView.write`).
 pub fn join_frontmatter_block(lead: &str, yaml: &str, tail: &str) -> String {
     let eol = if lead.ends_with("\r\n") { "\r\n" } else { "\n" };

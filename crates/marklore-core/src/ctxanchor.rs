@@ -12,8 +12,8 @@ use crate::edit::{Step, TextPath};
 use crate::i18n::t;
 use crate::model::{Block, Inline, RawKind, label_text, plain};
 use crate::properties::{
-    PropKind, WriteKind, field_lines, is_yaml_number, read_properties, split_frontmatter_block,
-    split_lines,
+    PropKind, WriteKind, field_lines, frontmatter_is_blank, is_yaml_number, read_properties,
+    split_frontmatter_block, split_lines,
 };
 use crate::slug::{Slugger, for_each_heading, heading_slug, heading_text, walk_blocks};
 
@@ -287,6 +287,28 @@ impl Document {
                 origin: None,
             },
         );
+        true
+    }
+
+    /// Whether editing left nothing in the front-matter block: no property and
+    /// no other line. One that was read blank does not count.
+    pub fn frontmatter_emptied(&self) -> bool {
+        self.blocks.first().is_some_and(|e| {
+            matches!(&e.block, Block::Raw { source, kind: RawKind::FrontMatter } if frontmatter_is_blank(source))
+                && e.origin.and_then(|k| self.slot_node(k)) != Some(&e.block)
+        })
+    }
+
+    /// Takes the front-matter block away. A note that held nothing else keeps
+    /// one empty paragraph.
+    pub fn remove_frontmatter(&mut self) -> bool {
+        if !self.has_frontmatter() {
+            return false;
+        }
+        self.blocks.remove(0);
+        if self.blocks.is_empty() {
+            self.blocks.push(Entry { block: Block::empty_paragraph(), origin: None });
+        }
         true
     }
 }
@@ -1265,6 +1287,43 @@ mod tests {
         let mut empty = Document::open("");
         assert!(empty.insert_frontmatter("title: Test\ntags: []"));
         assert_eq!(empty.save(), "---\ntitle: Test\ntags: []\n---\n\n");
+    }
+
+    /// Without its front matter a note begins with its text, byte-order mark
+    /// and line endings kept; one that held only properties is an empty note.
+    #[test]
+    fn a_note_whose_front_matter_is_taken_away_begins_with_its_text() {
+        for (src, left) in [
+            ("---\na: 1\n---\n\n# Heading\n\nBody.\n", "# Heading\n\nBody.\n"),
+            ("---\na: 1\n---\nBody.\n", "Body.\n"),
+            ("\u{feff}---\r\na: 1\r\n---\r\n\r\nBody.\r\n", "\u{feff}Body.\r\n"),
+            ("---\na: 1\n---\n", "\n"),
+        ] {
+            let mut doc = Document::open(src);
+            assert!(doc.remove_frontmatter());
+            assert_eq!(doc.save(), left);
+            assert!(!doc.has_frontmatter());
+            assert!(doc.first_text_path().is_some(), "{src:?} leaves a place to type");
+            assert!(!doc.remove_frontmatter());
+        }
+    }
+
+    /// Front matter is emptied when no line but blank ones and fences is left
+    /// of it, also when a fence went along; a comment or a property keeps it.
+    #[test]
+    fn front_matter_counts_as_emptied_only_without_any_line() {
+        let after = |source: &str| {
+            let mut doc = Document::open("---\na: 1\n---\n\nBody.\n");
+            doc.set_frontmatter_source(&TextPath::top(0), source.to_string());
+            doc.frontmatter_emptied()
+        };
+        for blank in ["---\n---", "---\n\n---", "---\r\n  \r\n---", "---\n", ""] {
+            assert!(after(blank), "{blank:?}");
+        }
+        for kept in ["---\n# note\n---", "---\na: 1\n---", "---\na: 1\n", "a"] {
+            assert!(!after(kept), "{kept:?}");
+        }
+        assert!(!Document::open("Body.\n").frontmatter_emptied());
     }
 
     #[test]

@@ -9,6 +9,8 @@ mod library;
 pub mod mcp;
 pub mod marks;
 pub mod review;
+#[cfg_attr(windows, allow(unsafe_code))]
+mod run_process;
 pub mod runs;
 pub mod store;
 mod tools;

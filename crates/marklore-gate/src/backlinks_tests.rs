@@ -1164,6 +1164,38 @@ mod render_io {
         });
     }
 
+    /// Without a heading the links to the whole note are counted at its first text, and a
+    /// narrow window keeps the room for the count there.
+    #[test]
+    fn a_note_without_a_heading_counts_its_links_at_its_first_text() {
+        use crate::links::AnchorLookup;
+        use marklore_core::backlinks::BacklinkEntry;
+        let entry = BacklinkEntry {
+            source: PathBuf::from("other.md"),
+            name: "other".into(),
+            fragment: String::new(),
+            section: String::new(),
+            snippet: String::new(),
+            line: 1,
+            column: 1,
+        };
+        for (text, at) in [
+            ("---\ntags: a\n---\n\n<a id=\"x\"></a>\n\nFirst text.\n\nMore.\n", 2),
+            ("First text.\n\n## Part\n\nMore.\n\n# Title\n", 3),
+            ("First text.\n\n## Part\n\nMore.\n", 1),
+        ] {
+            let doc = marklore_core::Document::open(text);
+            let targets = super::super::resolve_backlink_targets(&AnchorLookup::new(&doc), &[entry.clone()]);
+            let found: Vec<_> = targets.iter().map(|t| (t.block_ix, t.is_title, t.count)).collect();
+            assert_eq!(found, vec![(at, true, 1)], "{text}");
+            let room: Vec<_> = (0..doc.blocks.len())
+                .filter(|&ix| super::super::block_can_have_backlink_badge(&doc, ix))
+                .collect();
+            assert!(room.contains(&at), "{text}");
+            assert_eq!(room.contains(&0), at == 0, "{text}");
+        }
+    }
+
     /// The disk is read by the background check, not by sync or the UI executor:
     /// a target created after sync returns is probed while polling only background
     /// tasks, and marks publish once the UI executor drains.

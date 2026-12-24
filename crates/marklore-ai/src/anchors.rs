@@ -1,6 +1,9 @@
 //! Markdown quote anchors shared with Electron's comment-anchors.mjs.
 
+use std::borrow::Cow;
 use std::ops::Range;
+
+use crate::edits::unix;
 
 const CONTEXT: usize = 32;
 pub const MAX_QUOTE: usize = 1000;
@@ -42,8 +45,13 @@ pub(crate) fn utf16_prefix(text: &str, max: usize) -> &str {
 }
 
 /// Locate the occurrence with the closest surrounding text, including
-/// overlapping occurrences. Ties go to the first occurrence.
+/// overlapping occurrences. Ties go to the first occurrence. A mark made in
+/// a note with `\r\n` line ends is found in its text with `\n` as well, the
+/// form the assistant's tools read notes in.
 pub fn locate_anchor(text: &str, quote: &str, prefix: &str, suffix: &str) -> Option<Range<usize>> {
+    let [quote, prefix, suffix] = [quote, prefix, suffix]
+        .map(|part| if text.contains('\r') { Cow::Borrowed(part) } else { unix(part) });
+    let quote = &*quote;
     let step = quote.chars().next()?.len_utf8();
     let prefix: Vec<_> = prefix.encode_utf16().collect();
     let suffix: Vec<_> = suffix.encode_utf16().collect();
@@ -115,6 +123,18 @@ mod tests {
         assert_eq!(locate("first aba; second aba elsewhere", &anchor), Some(18..21));
         assert_eq!(locate("first axe; second axe here", &anchor), None);
         assert_eq!(locate_anchor("aaaa", "aa", "aa", ""), Some(2..4));
+    }
+
+    #[test]
+    fn a_mark_made_with_crlf_line_ends_is_found_in_the_text_without_them() {
+        let text = "One.\r\n\r\nfirst\r\nsecond\r\n\r\nTwo.\r\n\r\nfirst\r\nsecond\r\n\r\nEnd.\r\n";
+        let quote = "first\r\nsecond";
+        let at = text.rfind(quote).unwrap();
+        let anchor = anchor_of(text, at..at + quote.len());
+        assert_eq!(locate(text, &anchor), Some(at..at + quote.len()));
+        let read = unix(text);
+        let at = read.rfind("first\nsecond").unwrap();
+        assert_eq!(locate(&read, &anchor), Some(at..at + quote.len() - 1));
     }
 
     #[test]

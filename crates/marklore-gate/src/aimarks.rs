@@ -26,6 +26,7 @@ use gpui::{
     Size, Stateful, Task, WeakEntity, Window, actions, anchored, deferred, div, point, px, size,
 };
 use marklore_ai::anchors::{self, Anchor as QuoteAnchor};
+use marklore_ai::edits::unix;
 use marklore_ai::marks::{self, Change, Mark, State};
 use marklore_ai::store::Store;
 use marklore_core::edit::{Caret, TextPath};
@@ -189,7 +190,7 @@ pub(crate) struct EditorMarks {
 
 impl Editor {
     pub(crate) fn ai_mark_selection(&self) -> Option<(Caret, Caret)> {
-        if let Some(sel) = self.sel() {
+        if let Some(sel) = self.sel_with_blocks() {
             return Some(sel);
         }
         let rect = self.cells.sel.as_ref()?;
@@ -211,6 +212,25 @@ impl Editor {
             }
         }
         first.zip(last)
+    }
+
+    /// The selection by its carets. A code block or display formula at one of
+    /// its ends that is selected as a block counts with all its text.
+    fn sel_with_blocks(&self) -> Option<(Caret, Caret)> {
+        let Some(range) = self.selection_range() else { return self.sel() };
+        let shown_as_written = |path: &TextPath| self.doc.is_code(path) || self.doc.is_math_display(path);
+        let (mut a, mut b) = match self.sel() {
+            Some(sel) => sel,
+            None if shown_as_written(&range.start.path) => (range.start.clone(), range.end.clone()),
+            None => return None,
+        };
+        if range.start_before && shown_as_written(&a.path) {
+            a.at = 0;
+        }
+        if range.end_after && shown_as_written(&b.path) {
+            b.at = self.doc.flat(&b.path)?.text.len();
+        }
+        (a != b).then_some((a, b))
     }
 
     fn ai_mark_selection_rect(&self, end: &Caret) -> Option<Bounds<Pixels>> {
@@ -676,8 +696,9 @@ impl Shell {
             }
             let p = self.ai_marks.positions(editor.entity_id(), ed);
             let span = p.selected(&ed.doc, &a, &b)?;
-            let from = p.text[..span.start].encode_utf16().count();
-            Some((p.text[span].to_owned(), from))
+            // The assistant's tools count in the note's text with `\n` line ends.
+            let from = unix(&p.text[..span.start]).encode_utf16().count();
+            Some((unix(&p.text[span]).into_owned(), from))
         });
         Some((self.ai_marks.store.clone(), file, selection))
     }
@@ -900,11 +921,35 @@ impl Shell {
         cx.notify();
     }
 
+    /// The assistant reads the marked notes from their files: whether an open
+    /// one holds changes its file does not have yet.
+    fn marked_note_unsaved(&self, cx: &App) -> bool {
+        self.tabs.iter().any(|tab| {
+            tab.editor().is_some_and(|editor| {
+                self.ai_marks.records.iter().any(|m| m.state == State::Open && same_note(&m.file, &tab.path))
+                    && editor.read(cx).has_changes()
+            })
+        })
+    }
+
+    fn copy_ai_ask(&mut self, cx: &mut Context<Self>) {
+        crate::editor::copy_text_or_test(t(ASK), cx);
+        let said = if self.marked_note_unsaved(cx) {
+            t("已复制；有标记的笔记还没有保存，请先保存")
+        } else {
+            t("已复制，粘贴到 AI 的对话里")
+        };
+        self.show_toast(said, false, cx);
+    }
+
     pub(crate) fn start_ai_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ai_marks.run_busy
             || self.ai_marks.run.as_ref().is_some_and(|r| r.status == marks::RunStatus::Running)
         {
             return;
+        }
+        if self.marked_note_unsaved(cx) {
+            return self.show_toast(t("有标记的笔记还没有保存，请先保存"), false, cx);
         }
         let task = crate::ai_runs::start(cx.background_executor());
         self.run_ai_op(window, cx, async move { task.await.map(|_| ()) });
@@ -1002,10 +1047,7 @@ impl Shell {
             }
             PanelFocus::Mark(id) => self.reveal_ai_mark(&id, window, cx),
             PanelFocus::RemoveMark(id) => self.remove_ai_mark(&id, window, cx),
-            PanelFocus::CopyAsk => {
-                crate::editor::copy_text_or_test(t(ASK), cx);
-                self.show_toast(t("已复制，粘贴到 AI 的对话里"), false, cx);
-            }
+            PanelFocus::CopyAsk => self.copy_ai_ask(cx),
             PanelFocus::StartRun => self.start_ai_run(window, cx),
         }
     }
@@ -2313,10 +2355,7 @@ impl Shell {
             let ask_btn = keys::apply_outer_focus(
                 mark_button("ai-marks-ask", t(ASK), keys::BarBtnTone::Secondary)
                     .tooltip(Tooltip::text(t("复制这句话")))
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        crate::editor::copy_text_or_test(t(ASK), cx);
-                        s.show_toast(t("已复制，粘贴到 AI 的对话里"), false, cx);
-                    })),
+                    .on_click(cx.listener(|s, _, _, cx| s.copy_ai_ask(cx))),
                 self.ai_marks.panel_focus == Some(PanelFocus::CopyAsk),
             );
             let ask_row = div()
@@ -3057,6 +3096,115 @@ mod tests {
         vcx.run_until_parked();
         assert!(vcx.update(|_, cx| shell.read(cx).ai_marks.lost.is_empty()));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A display formula selected as a block, alone or at an end of a longer
+    /// selection, is marked with all its text.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_display_formula_selected_as_a_block_is_marked_whole() {
+        use marklore_core::edit::{Caret, TextPath};
+
+        let mut cx = gpui::TestAppContext::single();
+        let (ed, vcx) = cx.add_window_view(|_, cx| {
+            let style = crate::editor::state_tests::test_style();
+            let text = "Take it\n\n\\[x + y\\]\n\nLast\n".to_owned();
+            crate::editor::Editor::from_text("a.md".into(), text, None, style, "test", 100, std::path::PathBuf::new(), cx)
+        });
+        vcx.run_until_parked();
+        let marked = |e: &crate::editor::Editor| {
+            let (a, b) = e.ai_mark_selection()?;
+            let mut map = super::Positions::new(&e.doc);
+            map.selected(&e.doc, &a, &b).map(|r| map.text[r].to_owned())
+        };
+        vcx.update(|_, cx| ed.update(cx, |e, _| {
+            let formula = Caret { path: TextPath::top(1), at: 0 };
+            e.anchor = Some(formula.clone());
+            e.caret = formula;
+            assert_eq!(marked(e), None);
+            e.sel_edge_mut().anchor_before = true;
+            e.sel_edge_mut().head_after = true;
+            assert_eq!(marked(e).as_deref(), Some("x + y"));
+            e.anchor = Some(Caret { path: TextPath::top(0), at: 5 });
+            e.sel_edge_mut().anchor_before = false;
+            assert_eq!(marked(e).as_deref(), Some("it\n\n\\[x + y"));
+        }));
+    }
+
+    /// The assistant reads the marked notes from their files, so a marked note
+    /// with unsaved changes holds it back; other notes do not.
+    #[cfg(feature = "shot")]
+    #[test]
+    fn a_marked_note_with_unsaved_changes_holds_the_assistant_back() {
+        use super::{ASK, PanelFocus, Shell, marks, store_file};
+        use marklore_core::edit::{Caret, TextPath};
+        use marklore_core::i18n::t;
+
+        let dir = marklore_core::paths::canonical_temp_dir().join(format!("marklore-aimarks-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("Notes");
+        std::fs::create_dir_all(&lib).unwrap();
+        let (marked, answered, plain) = (lib.join("a.md"), lib.join("b.md"), lib.join("c.md"));
+        for note in [&marked, &answered, &plain] {
+            std::fs::write(note, "Some text.\n").unwrap();
+        }
+        let store = Store::new(dir.join("ai"));
+        store.write_access(&serde_json::json!({"libraries": [{"path": lib}]})).unwrap();
+        store
+            .change_marks(&store_file(&marked), |list| {
+                list.push(serde_json::json!({"id": "m1", "quote": "Some text.", "text": "Explain"}));
+                Ok(())
+            })
+            .unwrap();
+        store
+            .change_marks(&store_file(&answered), |list| {
+                list.push(serde_json::json!({
+                    "id": "m2", "quote": "Some text.", "text": "Check", "answer": {"text": "Looks good."}
+                }));
+                Ok(())
+            })
+            .unwrap();
+        let snap = marks::snapshot(&store).unwrap();
+        assert_eq!(snap.marks.len(), 2);
+
+        crate::editor::enable_test_clipboard();
+        let mut cx = gpui::TestAppContext::single();
+        let style = crate::editor::state_tests::test_style();
+        let cfg_path = dir.join("settings.cfg");
+        let (shell, vcx) = cx.add_window_view(|window, cx| {
+            Shell::new(None, Default::default(), style, "test", 100, cfg_path, window, cx)
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| shell.update(cx, |s, cx| {
+            s.ai_marks.watcher = None;
+            s.ai_marks.store = store.clone();
+            s.take_ai_marks(snap, w, cx);
+        }));
+        for (note, held) in [(&plain, false), (&answered, false), (&marked, true)] {
+            vcx.update(|w, cx| shell.update(cx, |s, cx| s.open_note_link(note.clone(), None, w, cx)));
+            vcx.run_until_parked();
+            vcx.update(|w, cx| {
+                let editor = shell.read(cx).editor().cloned().expect("the note is open");
+                assert!(!shell.read(cx).marked_note_unsaved(cx));
+                editor.update(cx, |e, cx| {
+                    e.set_mode(crate::modes::Mode::Edit, w, cx);
+                    e.caret = Caret { path: TextPath::top(0), at: 0 };
+                    gpui::EntityInputHandler::replace_text_in_range(e, None, "New. ", w, cx);
+                    assert!(e.has_changes());
+                });
+                assert_eq!(shell.read(cx).marked_note_unsaved(cx), held, "{}", note.display());
+            });
+        }
+        vcx.update(|w, cx| shell.update(cx, |s, cx| {
+            s.start_ai_run(w, cx);
+            assert!(!s.ai_marks.run_busy);
+            assert_eq!(&*s.toast.as_ref().unwrap().message, t("有标记的笔记还没有保存，请先保存"));
+            s.ai_marks.panel_focus = Some(PanelFocus::CopyAsk);
+            s.activate_ai_panel_focus(w, cx);
+            assert_eq!(crate::editor::read_test_clipboard_text().as_deref(), Some(t(ASK)));
+            assert_eq!(&*s.toast.as_ref().unwrap().message, t("已复制；有标记的笔记还没有保存，请先保存"));
+        }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

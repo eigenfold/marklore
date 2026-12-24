@@ -498,6 +498,14 @@ impl Render for Editor {
         let t_render = crate::trace::begin();
         self.snapshot_images();
         self.follow_note_with_drop_line();
+        if self.prop_card.source_emptied {
+            // Changing the note while it is drawn would tell no one.
+            cx.defer_in(window, |e, _, cx| {
+                if e.prop_card.source_emptied {
+                    e.take_away_emptied_frontmatter(cx);
+                }
+            });
+        }
         self.modes.end_preview_press();
         #[cfg(feature = "shot")]
         crate::diagram_view::prune_invisible_paint_state(cx.entity_id(), self.doc_rev);

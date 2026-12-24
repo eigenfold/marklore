@@ -871,6 +871,64 @@ mod tests {
     }
 
     #[test]
+    fn marks_and_the_selection_of_a_note_with_crlf_line_ends_are_found() -> Result<()> {
+        let fixture = setup()?;
+        let store = fixture.store;
+        let note = fixture.notes.join("Windows.md");
+        let text = "One.\r\n\r\nfirst\r\nsecond\r\n\r\nTwo.\r\n\r\nfirst\r\nsecond\r\n";
+        fs::write(&note, text)?;
+        let quote = "first\r\nsecond";
+        let at = text.rfind(quote).unwrap();
+        let anchor = crate::anchors::anchor_of(text, at..at + quote.len());
+        store.change_marks(&note, |marks| {
+            marks.push(json!({
+                "id": "a", "quote": anchor.quote, "prefix": anchor.prefix, "suffix": anchor.suffix, "text": "Join these.",
+            }));
+            Ok(())
+        })?;
+        store.write_context(&json!({"file": note, "selection": {"text": quote}}))?;
+        let mut ai = Server::new(store, "1", None);
+        request(&mut ai, "initialize", json!({}));
+        let context = call(&mut ai, "get_context", json!({}));
+        assert_eq!(context["selection"], json!({"text": "first\nsecond", "line": 3}));
+        assert_eq!(context["marks"][0]["quote"], "first\nsecond");
+        assert_eq!(context["marks"][0]["line"], 8);
+        assert!(context["marks"][0].get("anchor").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_that_has_ended_proposes_nothing_more() -> Result<()> {
+        let fixture = setup()?;
+        let store = fixture.store;
+        let run = store.create_run(json!({}), now())?;
+        let id = run["id"].as_str().unwrap();
+        let edit = json!({"note":"Notes/Plan.md","summary":"x","edits":[{"old_text":"on Friday","new_text":"on Thursday"}]});
+        let note = json!({"note":"Notes/New.md","summary":"x","text":"# New\n"});
+        let mut background = Server::new(store.clone(), "1", Some(id.into()));
+        request(&mut background, "initialize", json!({}));
+        assert_eq!(call(&mut background, "propose_edit", edit.clone())["status"], "pending");
+        store.change_run(id, |run| {
+            run["status"] = json!("stopped");
+            Ok(())
+        })?;
+        for (tool, args) in [("propose_edit", edit.clone()), ("propose_note", note)] {
+            assert_eq!(
+                call(&mut background, tool, args)["error"],
+                "The owner's Marklore has ended this background run. Nothing was proposed."
+            );
+        }
+        assert_eq!(store.list_proposals(now())?.len(), 1);
+        // An assistant the owner started, and one whose run is not known, may propose.
+        for run in [None, Some("abcdefgh-ababab".to_owned())] {
+            let mut other = Server::new(store.clone(), "1", run);
+            request(&mut other, "initialize", json!({}));
+            assert_eq!(call(&mut other, "propose_edit", edit.clone())["status"], "pending");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn serves_context_and_mark_replies_and_isolates_background_runs() -> Result<()> {
         let fixture = setup()?;
         let store = fixture.store;
